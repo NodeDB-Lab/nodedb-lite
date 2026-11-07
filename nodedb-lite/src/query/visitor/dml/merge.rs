@@ -83,7 +83,13 @@ pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
                     .iter()
                     .find(|c| c.kind == MergeClauseKind::Matched);
                 if let Some(arm) = arm {
-                    let write = plan_merge_write(&arm.action, &target_val, source_row, &alias)?;
+                    let write = plan_merge_write(
+                        &arm.action,
+                        &target_val,
+                        source_row,
+                        &alias,
+                        &engine.crs_context(),
+                    )?;
                     planned.push((doc_id.clone(), write));
                 }
             } else {
@@ -93,7 +99,13 @@ pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
                 if let Some(arm) = arm {
                     // No source row for this target — NOT MATCHED BY SOURCE arms
                     // are UPDATE/DELETE only, so an empty source suffices.
-                    let write = plan_merge_write(&arm.action, &target_val, &no_row, &alias)?;
+                    let write = plan_merge_write(
+                        &arm.action,
+                        &target_val,
+                        &no_row,
+                        &alias,
+                        &engine.crs_context(),
+                    )?;
                     planned.push((doc_id.clone(), write));
                 }
             }
@@ -108,7 +120,13 @@ pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
                 if matched_source_keys.contains(source_key) {
                     continue;
                 }
-                let write = plan_merge_write(&arm.action, &no_row, source_row, &alias)?;
+                let write = plan_merge_write(
+                    &arm.action,
+                    &no_row,
+                    source_row,
+                    &alias,
+                    &engine.crs_context(),
+                )?;
                 // An inserted row is keyed by its own `id`.
                 let doc_id = match &write {
                     MergeWrite::Insert(row) => extract_id(row),

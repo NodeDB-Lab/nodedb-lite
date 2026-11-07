@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::document::types::UpdateValue;
 use nodedb_sql::UpdateFromVisitArgs;
 use nodedb_sql::types::SqlPlan;
@@ -74,7 +75,7 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
         let mut planned: Vec<(String, Vec<(String, UpdateValue)>)> = Vec::new();
         for doc_id in &target_ids {
             let target_val = fetch_document_value_pub(engine, &target, doc_id).await?;
-            if !target_matches(&target_val, &target_filters)? {
+            if !target_matches(&target_val, &target_filters, &engine.crs_context())? {
                 continue;
             }
             let Some(join_key) = target_val.get(&t_join).map(value_to_string) else {
@@ -84,7 +85,7 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
                 continue;
             };
             let row = update_from_row(&target_val, source_val, &source_alias);
-            let resolved = resolve_updates(&updates, &Value::Object(row))?;
+            let resolved = resolve_updates(&updates, &Value::Object(row), &engine.crs_context())?;
             planned.push((doc_id.clone(), literal_updates(resolved)?));
         }
 
@@ -124,7 +125,11 @@ fn source_refs(source_alias: &str, plan: &SqlPlan) -> Vec<String> {
 
 /// Whether a target row satisfies the WHERE conjuncts that read only the
 /// target. Every row passes when `filters` is empty.
-fn target_matches(row: &HashMap<String, Value>, filters: &[Filter]) -> Result<bool, LiteError> {
+fn target_matches(
+    row: &HashMap<String, Value>,
+    filters: &[Filter],
+    crs: &CrsContext<'_>,
+) -> Result<bool, LiteError> {
     if filters.is_empty() {
         return Ok(true);
     }
@@ -136,7 +141,7 @@ fn target_matches(row: &HashMap<String, Value>, filters: &[Filter]) -> Result<bo
         rows_affected: 0,
         command: None,
     };
-    Ok(filter_mask(&single, filters)?
+    Ok(filter_mask(&single, filters, crs)?
         .first()
         .copied()
         .unwrap_or(false))

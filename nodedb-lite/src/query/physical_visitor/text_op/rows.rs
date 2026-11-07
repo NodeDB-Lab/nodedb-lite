@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+use nodedb_crs::CrsContext;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::value::Value;
 
@@ -43,8 +44,8 @@ impl TextRowGate {
 
     /// Whether `row` passes every filter. An evaluation error, such as a
     /// division by zero, fails the read.
-    pub(super) fn admits(&self, row: &Value) -> Result<bool, LiteError> {
-        Ok(ScanFilter::all_match_value(&self.filters, row)?)
+    pub(super) fn admits(&self, row: &Value, crs: &CrsContext<'_>) -> Result<bool, LiteError> {
+        Ok(ScanFilter::all_match_value(&self.filters, row, crs)?)
     }
 }
 
@@ -73,13 +74,14 @@ pub(super) fn admitted_ids(
     crdt: &Mutex<CrdtEngine>,
     collection: &str,
     gate: &TextRowGate,
+    crs: &CrsContext<'_>,
 ) -> Result<Option<HashSet<String>>, LiteError> {
     if gate.is_open() {
         return Ok(None);
     }
     let mut admitted = HashSet::new();
     for (id, fields) in collection_rows(crdt, collection) {
-        if gate.admits(&Value::Object(fields))? {
+        if gate.admits(&Value::Object(fields), crs)? {
             admitted.insert(id);
         }
     }

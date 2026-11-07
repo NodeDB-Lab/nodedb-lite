@@ -98,8 +98,13 @@ pub(crate) async fn merge_admitted<S: StorageEngine>(
                     .iter()
                     .find(|c| c.kind == MergeClauseKind::Matched && c.extra_predicate.is_empty());
                 if let Some(arm) = arm {
-                    let write =
-                        plan_merge_write(&arm.action, &target_val, source_val, source_alias)?;
+                    let write = plan_merge_write(
+                        &arm.action,
+                        &target_val,
+                        source_val,
+                        source_alias,
+                        &engine.crs_context(),
+                    )?;
                     planned.push((doc_id.clone(), write));
                 }
             }
@@ -109,7 +114,13 @@ pub(crate) async fn merge_admitted<S: StorageEngine>(
                     c.kind == MergeClauseKind::NotMatchedBySource && c.extra_predicate.is_empty()
                 });
                 if let Some(arm) = arm {
-                    let write = plan_merge_write(&arm.action, &target_val, &no_row, source_alias)?;
+                    let write = plan_merge_write(
+                        &arm.action,
+                        &target_val,
+                        &no_row,
+                        source_alias,
+                        &engine.crs_context(),
+                    )?;
                     planned.push((doc_id.clone(), write));
                 }
             }
@@ -131,7 +142,13 @@ pub(crate) async fn merge_admitted<S: StorageEngine>(
                 .get(source_join_col)
                 .map(value_to_string)
                 .unwrap_or_else(|| key.clone());
-            let write = plan_merge_write(&arm.action, &no_row, source_val, source_alias)?;
+            let write = plan_merge_write(
+                &arm.action,
+                &no_row,
+                source_val,
+                source_alias,
+                &engine.crs_context(),
+            )?;
             planned.push((doc_id, write));
         }
     }

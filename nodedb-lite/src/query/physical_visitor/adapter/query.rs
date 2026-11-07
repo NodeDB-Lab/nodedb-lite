@@ -25,7 +25,7 @@ use crate::query::query_ops::{
     lateral_loop::{LateralLoopSpec, execute_lateral_loop},
     lateral_top_k::{LateralTopKSpec, execute_lateral_top_k},
     recursive_scan::{RecursiveScanSpec, execute_recursive_scan},
-    recursive_value::execute_recursive_value,
+    recursive_value::{RecursiveValueSpec, execute_recursive_value},
 };
 use crate::storage::engine::StorageEngine;
 
@@ -83,6 +83,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     &having,
                     &sort_keys,
                     &grouping_sets,
+                    &engine.crs_context(),
                 )?;
                 result.rows.truncate(limit);
                 Ok(result)
@@ -101,7 +102,13 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let filters = filters.clone();
             Ok(Box::pin(async move {
                 let rows = scan_collection(engine, collection.as_str()).await?;
-                execute_partial_aggregate(rows, &group_by, &aggregates, &filters)
+                execute_partial_aggregate(
+                    rows,
+                    &group_by,
+                    &aggregates,
+                    &filters,
+                    &engine.crs_context(),
+                )
             }))
         }
 
@@ -368,7 +375,16 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let md = *max_depth;
             let dist = *distinct;
             Ok(Box::pin(async move {
-                execute_recursive_value(&cte, &cols, &init, &step, cond.as_deref(), md, dist).await
+                let spec = RecursiveValueSpec {
+                    cte_name: &cte,
+                    columns: &cols,
+                    init_exprs: &init,
+                    step_exprs: &step,
+                    condition: cond.as_deref(),
+                    max_depth: md,
+                    distinct: dist,
+                };
+                execute_recursive_value(&spec, &engine.crs_context())
             }))
         }
 

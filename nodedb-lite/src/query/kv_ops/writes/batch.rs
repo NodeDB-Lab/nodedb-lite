@@ -151,7 +151,7 @@ async fn merge_batch<S: StorageEngine>(
                 // stored body's shape, so a raw row stays raw.
                 let (mut row, shape) = kv_body_columns(&stored)?;
                 let (excluded, _) = kv_body_columns(value)?;
-                apply_patch(&mut row, updates, &excluded)?;
+                apply_patch(&mut row, updates, &excluded, &engine.crs_context())?;
                 let keep = if ttl_ms > 0 { deadline } else { old_deadline };
                 (keep, encode_kv_body(row, shape)?)
             }

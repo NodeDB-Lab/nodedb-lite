@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use nodedb_crs::CrsContext;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
@@ -31,11 +32,12 @@ pub(crate) fn plan_index_ops(
     doc_id: &str,
     old_keys: &BTreeSet<Vec<u8>>,
     new: Option<&Value>,
+    crs: &CrsContext<'_>,
 ) -> Vec<IndexWriteOp> {
     let new_keys: BTreeSet<Vec<u8>> = match new {
         Some(row) => defs
             .iter()
-            .flat_map(|def| entry_keys(def, doc_id, row))
+            .flat_map(|def| entry_keys(def, doc_id, row, crs))
             .collect(),
         None => BTreeSet::new(),
     };
@@ -75,8 +77,8 @@ pub(crate) struct UniqueCandidate {
 
 impl UniqueCandidate {
     /// Whether `stored`, the candidate's current row, holds the value.
-    pub(crate) fn held_by(&self, stored: &Value) -> bool {
-        index_values(&self.def, stored)
+    pub(crate) fn held_by(&self, stored: &Value, crs: &CrsContext<'_>) -> bool {
+        index_values(&self.def, stored, crs)
             .iter()
             .any(|held| held.eq_coerced(&self.value))
     }
@@ -94,6 +96,7 @@ pub(super) fn unique_candidates(
     collection: &str,
     engine: IndexEngine,
     rows: &[(&str, Option<Value>)],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<UniqueCandidate>, LiteError> {
     let defs: Vec<Arc<IndexDef>> = state
         .defs_on(collection, engine)
@@ -112,7 +115,7 @@ pub(super) fn unique_candidates(
             let Some(row) = row else {
                 continue;
             };
-            for value in index_values(def, row) {
+            for value in index_values(def, row, crs) {
                 // An array may repeat an element within one document.
                 if let Some((other, _)) = claimed
                     .iter()
@@ -179,6 +182,7 @@ impl IndexCatalog {
             return;
         }
         let empty = BTreeSet::new();
+        let crs = self.crs_context();
         for id in ids {
             let posting_key = (collection.to_string(), id.to_string());
             // A tombstoned bitemporal row keeps its CRDT copy but is gone.
@@ -188,7 +192,7 @@ impl IndexCatalog {
                 read_row(id)
             };
             let old = state.postings.get(&posting_key).unwrap_or(&empty);
-            let ops = plan_index_ops(&defs, id, old, row.as_ref());
+            let ops = plan_index_ops(&defs, id, old, row.as_ref(), &crs);
             state.apply(collection, id, ops);
         }
     }
@@ -230,9 +234,11 @@ impl IndexCatalog {
         rows: &[(&str, Option<Value>)],
         read_row: impl Fn(&str) -> Option<Value>,
     ) -> Result<(), LiteError> {
-        let candidates = unique_candidates(&self.lock(), collection, IndexEngine::Document, rows)?;
+        let crs = self.crs_context();
+        let candidates =
+            unique_candidates(&self.lock(), collection, IndexEngine::Document, rows, &crs)?;
         for c in candidates {
-            if read_row(&c.other).is_some_and(|stored| c.held_by(&stored)) {
+            if read_row(&c.other).is_some_and(|stored| c.held_by(&stored, &crs)) {
                 return Err(c.violation());
             }
         }
@@ -250,10 +256,11 @@ impl IndexCatalog {
         rows: impl IntoIterator<Item = (String, Value)>,
     ) -> Result<(u64, Vec<WriteOp>), LiteError> {
         let rows: Vec<(String, Value)> = rows.into_iter().collect();
+        let crs = self.crs_context();
         if def.unique {
             let mut seen: Vec<(&str, Value)> = Vec::new();
             for (id, row) in &rows {
-                for value in index_values(&def, row) {
+                for value in index_values(&def, row, &crs) {
                     if let Some((other, _)) = seen
                         .iter()
                         .find(|(owner, v)| owner != id && v.eq_coerced(&value))
@@ -274,7 +281,7 @@ impl IndexCatalog {
             state.put_def(Arc::clone(&def))?;
             let mut count = 0u64;
             for (id, row) in &rows {
-                let ops: Vec<IndexWriteOp> = entry_keys(&def, id, row)
+                let ops: Vec<IndexWriteOp> = entry_keys(&def, id, row, &crs)
                     .into_iter()
                     .map(IndexWriteOp::Put)
                     .collect();
@@ -316,12 +323,14 @@ mod tests {
     fn an_update_replaces_the_old_entry() {
         let defs = vec![def("n", false)];
         let old_row = row("n", Value::Integer(1));
-        let old: BTreeSet<Vec<u8>> = entry_keys(&defs[0], "d", &old_row);
-        let ops = plan_index_ops(&defs, "d", &old, Some(&row("n", Value::Integer(2))));
+        let crs = CrsContext::builtin_only();
+        let old: BTreeSet<Vec<u8>> = entry_keys(&defs[0], "d", &old_row, &crs);
+        let new_row = row("n", Value::Integer(2));
+        let ops = plan_index_ops(&defs, "d", &old, Some(&new_row), &crs);
         assert_eq!(ops.len(), 2);
         assert!(matches!(ops[0], IndexWriteOp::Delete(_)));
         assert!(matches!(ops[1], IndexWriteOp::Put(_)));
-        assert!(plan_index_ops(&defs, "d", &old, Some(&old_row)).is_empty());
+        assert!(plan_index_ops(&defs, "d", &old, Some(&old_row), &crs).is_empty());
     }
 
     #[test]

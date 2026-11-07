@@ -9,6 +9,7 @@
 //! - `exprs`: complex `QExpr` predicates (functions, arithmetic, IS NULL on
 //!   expressions) evaluated row-by-row in post-scan
 
+use nodedb_crs::CrsContext;
 use nodedb_query::expr::types::SqlExpr as QExpr;
 use nodedb_query::value_ops::is_truthy;
 use nodedb_sql::types::SqlValue;
@@ -50,9 +51,9 @@ impl LiteFilter {
     /// `Ok(true)` when `exprs` is empty. Short-circuits on the first `false`
     /// and on the first evaluation error, so a divide-by-zero in a predicate
     /// fails the statement instead of silently dropping the row.
-    pub fn eval_exprs(&self, doc: &Value) -> Result<bool, LiteError> {
+    pub fn eval_exprs(&self, doc: &Value, crs: &CrsContext<'_>) -> Result<bool, LiteError> {
         for e in &self.exprs {
-            if !is_truthy(&e.eval(doc)?) {
+            if !is_truthy(&e.eval(doc, crs)?) {
                 return Ok(false);
             }
         }
@@ -410,6 +411,7 @@ pub(crate) fn sql_value_to_value(v: &SqlValue) -> Result<Value, LiteError> {
         }
         SqlValue::Timestamp(ts) => Ok(Value::NaiveDateTime(*ts)),
         SqlValue::Timestamptz(ts) => Ok(Value::DateTime(*ts)),
+        SqlValue::Geometry(g) => Ok(Value::Geometry(g.clone())),
     }
 }
 
@@ -471,7 +473,8 @@ mod tests {
             }
             Value::Object(map)
         };
-        lf.eval_exprs(&typed).expect("filter evaluation failed")
+        lf.eval_exprs(&typed, &CrsContext::builtin_only())
+            .expect("filter evaluation failed")
     }
 
     #[test]
@@ -577,7 +580,11 @@ mod tests {
             m.insert("age".to_string(), Value::Integer(30));
             m
         });
-        assert!(lf.eval_exprs(&doc_pass).expect("filter evaluation failed"));
+        let crs = CrsContext::builtin_only();
+        assert!(
+            lf.eval_exprs(&doc_pass, &crs)
+                .expect("filter evaluation failed")
+        );
 
         // age=29 → 29+1=30 > 30 → false
         let doc_fail = Value::Object({
@@ -585,7 +592,10 @@ mod tests {
             m.insert("age".to_string(), Value::Integer(29));
             m
         });
-        assert!(!lf.eval_exprs(&doc_fail).expect("filter evaluation failed"));
+        assert!(
+            !lf.eval_exprs(&doc_fail, &crs)
+                .expect("filter evaluation failed")
+        );
     }
 
     #[test]

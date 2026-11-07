@@ -167,7 +167,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 continue;
             };
             let current = Value::Object(loro_value_to_document(&key, &stored).fields);
-            let resolved = resolve_updates(&updates, &current)?;
+            let resolved = resolve_updates(&updates, &current, &self.crs_context())?;
             row_fields.push(
                 resolved
                     .into_iter()

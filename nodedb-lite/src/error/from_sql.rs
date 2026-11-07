@@ -37,7 +37,10 @@ impl From<SqlError> for LiteError {
             SqlError::ObjectNotInPrerequisiteState { object, detail } => {
                 Self::ObjectNotReady { object, detail }
             }
-            SqlError::Unsupported { detail } => Self::Unsupported { detail },
+            // A construct the planner refuses. `0A000`.
+            SqlError::Unsupported { detail } | SqlError::FeatureNotSupported { detail } => {
+                Self::Unsupported { detail }
+            }
             // A statement the object's kind does not take, such as a write to
             // a continuous aggregate. Origin gives it the bad-request class.
             SqlError::WrongObjectType { detail } => Self::BadRequest { detail },
@@ -58,6 +61,7 @@ impl From<SqlError> for LiteError {
             | SqlError::UnknownColumn { .. }
             | SqlError::TextColumn { .. }
             | SqlError::AmbiguousColumn { .. }
+            | SqlError::UngroupedColumn { .. }
             | SqlError::Arity { .. }
             | SqlError::InvalidLimitValue { .. }
             | SqlError::UnevaluableDefault { .. }
@@ -139,6 +143,19 @@ mod tests {
             NodeDbError::from(LiteError::Query("x".into())).code(),
             ErrorCode::PLAN_ERROR
         );
+    }
+
+    #[test]
+    fn an_ungrouped_column_is_a_plan_error() {
+        let mapped = public(SqlError::UngroupedColumn { column: "x".into() });
+        assert_eq!(mapped.code(), ErrorCode::PLAN_ERROR);
+    }
+
+    #[test]
+    fn a_refused_feature_is_not_enabled() {
+        let e = LiteError::from(SqlError::FeatureNotSupported { detail: "x".into() });
+        assert!(matches!(e, LiteError::Unsupported { .. }), "{e:?}");
+        assert_eq!(NodeDbError::from(e).code(), ErrorCode::SQL_NOT_ENABLED);
     }
 
     #[test]

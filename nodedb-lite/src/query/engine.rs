@@ -6,11 +6,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use nodedb_crs::CrsContext;
 use nodedb_mem::MemoryGovernor;
 use nodedb_sql::types::*;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::crs::CrsCatalog;
 use crate::engine::columnar::ColumnarEngine;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
@@ -58,6 +60,9 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     /// Secondary-index definitions and entries. The CRDT store maintains them
     /// on every row write; flush persists them with the CRDT state.
     pub(crate) indexes: Arc<crate::index::IndexCatalog>,
+    /// The user-defined CRSs every expression and filter evaluation resolves
+    /// against. The owning `NodeDbLite` reads the same catalog.
+    pub(crate) crs: Arc<CrsCatalog>,
     /// Durable outbound queue for FTS sync — `None` when sync is disabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fts_outbound: Option<Arc<crate::sync::FtsOutbound<S>>>,
@@ -89,7 +94,8 @@ pub struct LiteQueryEngineParams<S: StorageEngine> {
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     pub fn new(params: LiteQueryEngineParams<S>) -> Self {
-        let indexes = Arc::new(crate::index::IndexCatalog::new());
+        let crs = Arc::new(CrsCatalog::new());
+        let indexes = Arc::new(crate::index::IndexCatalog::with_crs(Arc::clone(&crs)));
         params
             .crdt
             .lock_or_recover()
@@ -114,6 +120,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             sequences: Arc::new(LiteSequenceRegistry::new()),
             kv_local: params.kv_local,
             indexes,
+            crs,
             #[cfg(not(target_arch = "wasm32"))]
             fts_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -139,6 +146,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_kv_outbound(&mut self, q: Arc<crate::sync::KvOutbound<S>>) {
         self.kv_outbound = Some(q);
+    }
+
+    /// The user-defined CRS catalog.
+    pub fn crs(&self) -> &Arc<CrsCatalog> {
+        &self.crs
+    }
+
+    /// A CRS context for one statement.
+    pub(crate) fn crs_context(&self) -> CrsContext<'static> {
+        self.crs.context()
     }
 
     /// The sequence registry SELECT-list accessors read and advance.
@@ -242,7 +259,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // SELECT list, so the list is applied here, as the scan path applies
         // it to a scan.
         if let SqlPlan::PointGet { projection, .. } = plan {
-            super::visitor::project_scan_result(&mut result, projection, &[], &self.sequences)?;
+            super::visitor::project_scan_result(
+                &mut result,
+                projection,
+                &[],
+                &self.sequences,
+                &self.crs_context(),
+            )?;
         }
         Ok(result)
     }

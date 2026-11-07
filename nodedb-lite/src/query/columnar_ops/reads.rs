@@ -86,6 +86,7 @@ pub async fn scan<S: StorageEngine>(
     // (segments flushed after the as-of point didn't exist yet). This is an
     // approximation valid for Lite's granularity (segment-level system time).
     let raw_rows = engine.columnar.list_rows(collection).await?;
+    let crs = engine.crs_context();
 
     // valid_at_ms filtering: look for _ts_valid_from / _ts_valid_until columns.
     let valid_from_idx = col_names.iter().position(|n| n == "_ts_valid_from");
@@ -129,7 +130,7 @@ pub async fn scan<S: StorageEngine>(
         let doc = row_to_object(&col_names, &row);
 
         for f in &filters {
-            if !f.matches_value(&doc)? {
+            if !f.matches_value(&doc, &crs)? {
                 continue 'row;
             }
         }
@@ -143,7 +144,7 @@ pub async fn scan<S: StorageEngine>(
         let mut out = row;
         let doc = row_to_object(&col_names, &out);
         for cc in &computed_cols {
-            out.push(cc.expr.eval(&doc)?);
+            out.push(cc.expr.eval(&doc, &crs)?);
         }
         result_rows.push(out);
     }

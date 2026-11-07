@@ -164,7 +164,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     }),
                 }
             }
-            EngineType::KeyValue => kv_select_key(self, collection, &kv_key_bytes(key)).await,
+            EngineType::KeyValue => kv_select_key(self, collection, &kv_key_bytes(key)?).await,
             // A columnar row is found by scanning for the key column's value.
             EngineType::Columnar | EngineType::Timeseries | EngineType::Spatial => {
                 let mut result = self.execute_scan(collection, engine).await?;

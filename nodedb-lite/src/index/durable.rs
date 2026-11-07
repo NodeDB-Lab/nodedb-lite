@@ -62,9 +62,11 @@ impl IndexCatalog {
                     .1
                     .push((image.doc_id.as_str(), image.row.clone()));
             }
+            // A context is not `Sync`, so none lives across an await.
+            let crs = self.crs_context();
             let mut candidates = Vec::new();
             for (collection, rows) in &collections {
-                candidates.extend(unique_candidates(&state, collection, engine, rows)?);
+                candidates.extend(unique_candidates(&state, collection, engine, rows, &crs)?);
             }
 
             // A row can appear twice in one write (a key moved, then written),
@@ -82,7 +84,7 @@ impl IndexCatalog {
                     .or_else(|| state.postings.get(&posting_key))
                     .cloned()
                     .unwrap_or_default();
-                let planned = plan_index_ops(&defs, &image.doc_id, &old, image.row.as_ref());
+                let planned = plan_index_ops(&defs, &image.doc_id, &old, image.row.as_ref(), &crs);
                 let mut now = old;
                 for op in &planned {
                     match op {
@@ -99,7 +101,7 @@ impl IndexCatalog {
         for candidate in &candidates {
             let stored =
                 read_row(candidate.def.collection.clone(), candidate.other.clone()).await?;
-            if stored.is_some_and(|row| candidate.held_by(&row)) {
+            if stored.is_some_and(|row| candidate.held_by(&row, &self.crs_context())) {
                 return Err(candidate.violation());
             }
         }

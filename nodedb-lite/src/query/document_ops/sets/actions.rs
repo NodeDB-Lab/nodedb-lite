@@ -5,6 +5,7 @@ use crate::error::LiteError;
 use crate::query::assignments::{joined_row, literal_updates, resolve_updates};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::document::merge_types::MergeActionOp;
 use nodedb_types::value::Value;
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ fn build_insert_map(
     values: &[UpdateValue],
     source_val: &HashMap<String, Value>,
     source_alias: &str,
+    crs: &CrsContext<'_>,
 ) -> Result<HashMap<String, Value>, LiteError> {
     let source = Value::Object(joined_row(&HashMap::new(), source_val, source_alias));
     let assignments: Vec<(String, UpdateValue)> = columns
@@ -29,7 +31,7 @@ fn build_insert_map(
         .cloned()
         .zip(values.iter().cloned())
         .collect();
-    resolve_updates(&assignments, &source)
+    resolve_updates(&assignments, &source, crs)
 }
 
 /// One MERGE arm's write for one row, resolved before any row is written.
@@ -52,16 +54,21 @@ pub(in crate::query) fn plan_merge_write(
     target_val: &HashMap<String, Value>,
     source_val: &HashMap<String, Value>,
     source_alias: &str,
+    crs: &CrsContext<'_>,
 ) -> Result<MergeWrite, LiteError> {
     Ok(match action {
         MergeActionOp::Update { updates } => {
             let row = Value::Object(joined_row(target_val, source_val, source_alias));
-            MergeWrite::Update(literal_updates(resolve_updates(updates, &row)?)?)
+            MergeWrite::Update(literal_updates(resolve_updates(updates, &row, crs)?)?)
         }
         MergeActionOp::Delete => MergeWrite::Delete,
-        MergeActionOp::Insert { columns, values } => {
-            MergeWrite::Insert(build_insert_map(columns, values, source_val, source_alias)?)
-        }
+        MergeActionOp::Insert { columns, values } => MergeWrite::Insert(build_insert_map(
+            columns,
+            values,
+            source_val,
+            source_alias,
+            crs,
+        )?),
         MergeActionOp::DoNothing => MergeWrite::Nothing,
     })
 }

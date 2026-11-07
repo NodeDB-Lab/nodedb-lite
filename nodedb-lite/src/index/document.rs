@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use loro::LoroValue;
+use nodedb_crs::CrsContext;
 use nodedb_types::value::Value;
 
 use crate::engine::crdt::CrdtRowWrite;
@@ -45,9 +46,9 @@ fn indexable(value: &Value) -> bool {
 /// The values `def` holds for `row`: none when the row fails the partial
 /// predicate or lacks the field, one per scalar element of an array under an
 /// array index, otherwise the field's scalar value. NULL is never indexed.
-pub(crate) fn index_values(def: &IndexDef, row: &Value) -> Vec<Value> {
+pub(crate) fn index_values(def: &IndexDef, row: &Value, crs: &CrsContext<'_>) -> Vec<Value> {
     if let Some(predicate) = &def.predicate
-        && !predicate.matches(row)
+        && !predicate.matches(row, crs)
     {
         return Vec::new();
     }
@@ -66,9 +67,14 @@ pub(crate) fn index_values(def: &IndexDef, row: &Value) -> Vec<Value> {
 }
 
 /// Every entry key `def` holds for document `doc_id` with contents `row`.
-pub(crate) fn entry_keys(def: &IndexDef, doc_id: &str, row: &Value) -> BTreeSet<Vec<u8>> {
+pub(crate) fn entry_keys(
+    def: &IndexDef,
+    doc_id: &str,
+    row: &Value,
+    crs: &CrsContext<'_>,
+) -> BTreeSet<Vec<u8>> {
     let prefix = def.entry_prefix();
-    index_values(def, row)
+    index_values(def, row, crs)
         .iter()
         .flat_map(key::encode_coercible)
         .map(|encoded| key::entry_key(&prefix, &encoded, doc_id))
@@ -157,12 +163,13 @@ mod tests {
                 Value::String("y".into()),
             ]),
         )]);
-        let values = index_values(&def("tags[]", false, None), &r);
+        let crs = CrsContext::builtin_only();
+        let values = index_values(&def("tags[]", false, None), &r, &crs);
         assert_eq!(
             values,
             vec![Value::String("x".into()), Value::String("y".into())]
         );
-        assert!(index_values(&def("tags", false, None), &r).is_empty());
+        assert!(index_values(&def("tags", false, None), &r, &crs).is_empty());
     }
 
     #[test]
@@ -176,7 +183,11 @@ mod tests {
             ("email", Value::String("A@X".into())),
             ("active", Value::Bool(false)),
         ]);
-        assert_eq!(index_values(&d, &active), vec![Value::String("a@x".into())]);
-        assert!(index_values(&d, &inactive).is_empty());
+        let crs = CrsContext::builtin_only();
+        assert_eq!(
+            index_values(&d, &active, &crs),
+            vec![Value::String("a@x".into())]
+        );
+        assert!(index_values(&d, &inactive, &crs).is_empty());
     }
 }

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::AggregateSpec;
 use nodedb_physical::physical_plan::{PARAMETERIZED_AGGREGATE_FUNCTIONS, SortKeySpec};
 use nodedb_query::EvalError;
@@ -35,17 +36,18 @@ pub fn execute_aggregate(
     having: &[u8],
     sort_keys: &[SortKeySpec],
     grouping_sets: &[Vec<u32>],
+    crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
     let scan_filters = decode_filters(filters)?;
     let having_filters = decode_filters(having)?;
 
-    let filtered = retain_matching(rows, &scan_filters)?;
+    let filtered = retain_matching(rows, &scan_filters, crs)?;
 
     if grouping_sets.is_empty() {
         // Plain GROUP BY — single grouping set containing all group_by columns.
-        let grouped = group_rows(&filtered, group_by)?;
-        let mut result_rows = compute_aggregate_groups(grouped, group_by, aggregates)?;
-        apply_having(&mut result_rows, &having_filters, group_by, aggregates)?;
+        let grouped = group_rows(&filtered, group_by, crs)?;
+        let mut result_rows = compute_aggregate_groups(grouped, group_by, aggregates, crs)?;
+        apply_having(&mut result_rows, &having_filters, group_by, aggregates, crs)?;
         apply_sort(&mut result_rows, sort_keys, group_by, aggregates);
         let columns = make_columns(group_by, aggregates);
         Ok(QueryResult {
@@ -62,8 +64,8 @@ pub fn execute_aggregate(
                 .iter()
                 .filter_map(|&i| group_by.get(i as usize).cloned())
                 .collect();
-            let grouped = group_rows(&filtered, &subset)?;
-            let mut set_rows = compute_aggregate_groups(grouped, &subset, aggregates)?;
+            let grouped = group_rows(&filtered, &subset, crs)?;
+            let mut set_rows = compute_aggregate_groups(grouped, &subset, aggregates, crs)?;
             // Null-fill absent group columns.
             let full_col_count = group_by.len();
             for row in &mut set_rows {
@@ -71,7 +73,7 @@ pub fn execute_aggregate(
                     row.insert(set_indices.len(), Value::Null);
                 }
             }
-            apply_having(&mut set_rows, &having_filters, &subset, aggregates)?;
+            apply_having(&mut set_rows, &having_filters, &subset, aggregates, crs)?;
             all_rows.extend(set_rows);
         }
         apply_sort(&mut all_rows, sort_keys, group_by, aggregates);
@@ -99,16 +101,17 @@ pub fn execute_partial_aggregate(
     group_by: &[String],
     aggregates: &[AggregateSpec],
     filters: &[u8],
+    crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
     // `QueryOp::PartialAggregate` groups by bare column names only, so the
     // column → spec lift is lossless here.
     let group_by: Vec<GroupKeySpec> = group_by.iter().map(GroupKeySpec::column).collect();
     let group_by = group_by.as_slice();
     let scan_filters = decode_filters(filters)?;
-    let filtered = retain_matching(rows, &scan_filters)?;
+    let filtered = retain_matching(rows, &scan_filters, crs)?;
 
-    let grouped = group_rows(&filtered, group_by)?;
-    let result_rows = compute_aggregate_groups(grouped, group_by, aggregates)?;
+    let grouped = group_rows(&filtered, group_by, crs)?;
+    let result_rows = compute_aggregate_groups(grouped, group_by, aggregates, crs)?;
 
     let mut columns = vec!["__partial".to_string()];
     columns.extend(make_columns(group_by, aggregates));
@@ -148,12 +151,13 @@ fn decode_filters(bytes: &[u8]) -> Result<Vec<ScanFilter>, LiteError> {
 pub(crate) fn group_rows(
     rows: &[HashMap<String, Value>],
     group_by: &[GroupKeySpec],
+    crs: &CrsContext<'_>,
 ) -> Result<GroupMap, LiteError> {
     let mut groups: GroupMap = HashMap::new();
     for row in rows {
         let key: Vec<Value> = group_by
             .iter()
-            .map(|spec| group_key_value(row, spec))
+            .map(|spec| group_key_value(row, spec, crs))
             .collect::<Result<Vec<_>, LiteError>>()?;
         let key_str = value_key_str(&key);
         groups
@@ -171,6 +175,7 @@ pub(crate) fn group_rows(
 fn retain_matching(
     rows: Vec<HashMap<String, Value>>,
     filters: &[ScanFilter],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<HashMap<String, Value>>, LiteError> {
     if filters.is_empty() {
         return Ok(rows);
@@ -178,7 +183,7 @@ fn retain_matching(
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
         let doc = Value::Object(row.clone());
-        if ScanFilter::all_match_value(filters, &doc)? {
+        if ScanFilter::all_match_value(filters, &doc, crs)? {
             kept.push(row);
         }
     }
@@ -190,9 +195,13 @@ fn retain_matching(
 /// A spec carrying an expression (e.g. `GROUP BY date_trunc('day', ts)`) is
 /// evaluated against the row; otherwise the named field is extracted directly.
 /// A spec with neither groups everything under `Null`.
-fn group_key_value(row: &HashMap<String, Value>, spec: &GroupKeySpec) -> Result<Value, LiteError> {
+fn group_key_value(
+    row: &HashMap<String, Value>,
+    spec: &GroupKeySpec,
+    crs: &CrsContext<'_>,
+) -> Result<Value, LiteError> {
     match (&spec.expr, &spec.field) {
-        (Some(expr), _) => Ok(expr.eval(&Value::Object(row.clone()))?),
+        (Some(expr), _) => Ok(expr.eval(&Value::Object(row.clone()), crs)?),
         (None, Some(field)) => Ok(row.get(field).cloned().unwrap_or(Value::Null)),
         (None, None) => Ok(Value::Null),
     }
@@ -225,12 +234,13 @@ fn compute_aggregate_groups(
     groups: GroupMap,
     _group_by: &[GroupKeySpec],
     aggregates: &[AggregateSpec],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<Vec<Value>>, LiteError> {
     let mut result = Vec::with_capacity(groups.len());
     for (_key_str, (key_vals, group_rows)) in groups {
         let mut row: Vec<Value> = key_vals;
         for spec in aggregates {
-            let agg_val = compute_one_aggregate(&group_rows, spec)?;
+            let agg_val = compute_one_aggregate(&group_rows, spec, crs)?;
             row.push(agg_val);
         }
         result.push(row);
@@ -241,6 +251,7 @@ fn compute_aggregate_groups(
 fn compute_one_aggregate(
     group: &[HashMap<String, Value>],
     spec: &AggregateSpec,
+    crs: &CrsContext<'_>,
 ) -> Result<Value, LiteError> {
     let func = spec.function.to_uppercase();
     // Lite has no accumulator for a parameterized aggregate (`approx_topk`,
@@ -259,7 +270,7 @@ fn compute_one_aggregate(
     let inputs: Vec<Value> = group
         .iter()
         .map(|row| match &spec.expr {
-            Some(expr) => Ok(expr.eval(&Value::Object(row.clone()))?),
+            Some(expr) => Ok(expr.eval(&Value::Object(row.clone()), crs)?),
             None => Ok(row.get(&spec.field).cloned().unwrap_or(Value::Null)),
         })
         .collect::<Result<_, LiteError>>()?;
@@ -341,7 +352,12 @@ fn total_error(spec: &AggregateSpec, e: EvalError) -> LiteError {
         | EvalError::UnknownFunction { .. }
         | EvalError::VectorDimensionMismatch { .. }
         | EvalError::ArgumentType { .. }
-        | EvalError::InvalidJsonPath { .. }) => LiteError::from(other),
+        | EvalError::InvalidJsonPath { .. }
+        | EvalError::Crs { .. }
+        | EvalError::MixedSrid { .. }
+        | EvalError::Transform { .. }
+        | EvalError::Geometry { .. }
+        | EvalError::ArgumentValue { .. }) => LiteError::from(other),
     }
 }
 
@@ -356,6 +372,7 @@ fn apply_having(
     having: &[ScanFilter],
     group_by: &[GroupKeySpec],
     aggregates: &[AggregateSpec],
+    crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
     if having.is_empty() {
         return Ok(());
@@ -370,7 +387,7 @@ fn apply_having(
             map.insert(col.clone(), val.clone());
         }
         let doc = Value::Object(map);
-        keep.push(ScanFilter::all_match_value(having, &doc)?);
+        keep.push(ScanFilter::all_match_value(having, &doc, crs)?);
     }
     let mut iter = keep.into_iter();
     rows.retain(|_| iter.next().unwrap_or(true));
@@ -500,6 +517,7 @@ mod tests {
             &having_bytes,
             &[],
             &[],
+            &CrsContext::builtin_only(),
         )
         .unwrap();
         // Only group "a" has total=30 > 10; group "b" has total=5.0
@@ -512,7 +530,17 @@ mod tests {
     fn integer_sum_past_i64_does_not_clamp() {
         let rows = make_rows(&[("a", i64::MAX, 1.0), ("a", 1, 1.0)]);
         let aggregates = vec![make_spec("SUM", "count", "total")];
-        let result = execute_aggregate(rows, &[], &aggregates, &[], &[], &[], &[]).unwrap();
+        let result = execute_aggregate(
+            rows,
+            &[],
+            &aggregates,
+            &[],
+            &[],
+            &[],
+            &[],
+            &CrsContext::builtin_only(),
+        )
+        .unwrap();
         assert_eq!(
             result.rows[0][0],
             Value::Decimal(rust_decimal::Decimal::from_i128_with_scale(
@@ -539,6 +567,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &CrsContext::builtin_only(),
         )
         .unwrap_err();
         match err {
@@ -553,8 +582,14 @@ mod tests {
     fn partial_aggregate_prefix_column() {
         let rows = make_rows(&[("x", 1, 1.0)]);
         let aggregates = vec![make_spec("COUNT", "*", "cnt")];
-        let result =
-            execute_partial_aggregate(rows, &["category".to_string()], &aggregates, &[]).unwrap();
+        let result = execute_partial_aggregate(
+            rows,
+            &["category".to_string()],
+            &aggregates,
+            &[],
+            &CrsContext::builtin_only(),
+        )
+        .unwrap();
         assert_eq!(result.columns[0], "__partial");
         assert_eq!(result.rows[0][0], Value::Bool(true));
     }
@@ -577,7 +612,17 @@ mod tests {
             }),
         };
 
-        let result = execute_aggregate(rows, &[doubled], &aggregates, &[], &[], &[], &[]).unwrap();
+        let result = execute_aggregate(
+            rows,
+            &[doubled],
+            &aggregates,
+            &[],
+            &[],
+            &[],
+            &[],
+            &CrsContext::builtin_only(),
+        )
+        .unwrap();
 
         assert_eq!(result.columns[0], "doubled");
         assert_eq!(result.rows.len(), 2);

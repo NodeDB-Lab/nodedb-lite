@@ -58,7 +58,7 @@ pub async fn execute_hash_join<S: StorageEngine>(
     };
 
     let pf = decode_filters(spec.post_filters)?;
-    let joined = apply_filters(joined, &pf)?;
+    let joined = apply_filters(joined, &pf, &engine.crs_context())?;
 
     let joined = apply_projection(joined, spec.projection);
 

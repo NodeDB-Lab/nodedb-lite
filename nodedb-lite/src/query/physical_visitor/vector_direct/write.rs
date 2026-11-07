@@ -127,7 +127,12 @@ where
                     });
                 }
                 (VectorDirectWriteIntent::Upsert, Some(mut stored)) if has_conflict_updates => {
-                    apply_patch(&mut stored, &on_conflict_updates, &incoming)?;
+                    apply_patch(
+                        &mut stored,
+                        &on_conflict_updates,
+                        &incoming,
+                        &engine.crs_context(),
+                    )?;
                     (stored, "UPDATE")
                 }
                 (VectorDirectWriteIntent::Upsert, Some(_)) => (incoming, "UPSERT"),

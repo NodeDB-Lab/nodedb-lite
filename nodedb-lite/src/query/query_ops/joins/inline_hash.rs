@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -16,6 +17,7 @@ pub fn execute_inline_hash_join(
     right_data: &[u8],
     right_alias: Option<&str>,
     spec: &JoinSpec<'_>,
+    crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
     let left_rows = decode_msgpack_rows(left_data)?;
     let right_rows = decode_msgpack_rows(right_data)?;
@@ -33,7 +35,7 @@ pub fn execute_inline_hash_join(
     );
 
     let pf = decode_filters(spec.post_filters)?;
-    let joined = apply_filters(joined, &pf)?;
+    let joined = apply_filters(joined, &pf, crs)?;
     let joined = apply_projection(joined, spec.projection);
     Ok(maps_to_result(joined))
 }

@@ -9,6 +9,7 @@
 //! registry. Rows run in slice order and items in SELECT order, so a later
 //! item reads an earlier alias exactly as SQL left-to-right evaluation does.
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::JoinProjection;
 use nodedb_query::expr::types::SqlExpr as QExpr;
 use nodedb_sql::types::query::{Projection, WindowSpec};
@@ -85,6 +86,7 @@ pub(crate) fn project_scan_result(
     projection: &[Projection],
     window_specs: &[WindowSpec],
     sequences: &LiteSequenceRegistry,
+    crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
     if projection.is_empty()
         || projection
@@ -118,13 +120,13 @@ pub(crate) fn project_scan_result(
                 }
                 Item::Star => out.extend(row.iter().cloned()),
                 Item::Expr { expr, alias } => {
-                    let value = expr.eval(&doc)?;
+                    let value = expr.eval(&doc, crs)?;
                     stamp_alias(&mut doc, alias, &value);
                     out.push(value);
                 }
                 Item::SequenceExpr { expr, alias } => {
-                    let resolved = resolve_accessors(expr, &doc, sequences)?;
-                    let value = resolved.eval(&doc)?;
+                    let resolved = resolve_accessors(expr, &doc, sequences, crs)?;
+                    let value = resolved.eval(&doc, crs)?;
                     stamp_alias(&mut doc, alias, &value);
                     out.push(value);
                 }
@@ -208,21 +210,22 @@ fn resolve_accessors(
     expr: &QExpr,
     doc: &Value,
     sequences: &LiteSequenceRegistry,
+    crs: &CrsContext<'_>,
 ) -> Result<QExpr, LiteError> {
     match expr {
         QExpr::Column(_) | QExpr::Literal(_) | QExpr::OldColumn(_) | QExpr::ExcludedColumn(_) => {
             Ok(expr.clone())
         }
         QExpr::BinaryOp { left, op, right } => Ok(QExpr::BinaryOp {
-            left: Box::new(resolve_accessors(left, doc, sequences)?),
+            left: Box::new(resolve_accessors(left, doc, sequences, crs)?),
             op: *op,
-            right: Box::new(resolve_accessors(right, doc, sequences)?),
+            right: Box::new(resolve_accessors(right, doc, sequences, crs)?),
         }),
         QExpr::Negate(inner) => Ok(QExpr::Negate(Box::new(resolve_accessors(
-            inner, doc, sequences,
+            inner, doc, sequences, crs,
         )?))),
         QExpr::Cast { expr, to_type } => Ok(QExpr::Cast {
-            expr: Box::new(resolve_accessors(expr, doc, sequences)?),
+            expr: Box::new(resolve_accessors(expr, doc, sequences, crs)?),
             to_type: to_type.clone(),
         }),
         QExpr::Case {
@@ -230,45 +233,45 @@ fn resolve_accessors(
             when_thens,
             else_expr,
         } => Ok(QExpr::Case {
-            operand: resolve_boxed(operand.as_deref(), doc, sequences)?,
+            operand: resolve_boxed(operand.as_deref(), doc, sequences, crs)?,
             when_thens: when_thens
                 .iter()
                 .map(|(when, then)| {
                     Ok((
-                        resolve_accessors(when, doc, sequences)?,
-                        resolve_accessors(then, doc, sequences)?,
+                        resolve_accessors(when, doc, sequences, crs)?,
+                        resolve_accessors(then, doc, sequences, crs)?,
                     ))
                 })
                 .collect::<Result<Vec<_>, LiteError>>()?,
-            else_expr: resolve_boxed(else_expr.as_deref(), doc, sequences)?,
+            else_expr: resolve_boxed(else_expr.as_deref(), doc, sequences, crs)?,
         }),
-        QExpr::Coalesce(items) => Ok(QExpr::Coalesce(resolve_list(items, doc, sequences)?)),
+        QExpr::Coalesce(items) => Ok(QExpr::Coalesce(resolve_list(items, doc, sequences, crs)?)),
         QExpr::NullIf(left, right) => Ok(QExpr::NullIf(
-            Box::new(resolve_accessors(left, doc, sequences)?),
-            Box::new(resolve_accessors(right, doc, sequences)?),
+            Box::new(resolve_accessors(left, doc, sequences, crs)?),
+            Box::new(resolve_accessors(right, doc, sequences, crs)?),
         )),
         QExpr::IsNull { expr, negated } => Ok(QExpr::IsNull {
-            expr: Box::new(resolve_accessors(expr, doc, sequences)?),
+            expr: Box::new(resolve_accessors(expr, doc, sequences, crs)?),
             negated: *negated,
         }),
         QExpr::Function { name, args } => {
-            let args = resolve_list(args, doc, sequences)?;
+            let args = resolve_list(args, doc, sequences, crs)?;
             let lowered = name.to_ascii_lowercase();
             match lowered.as_str() {
                 "nextval" => {
-                    let sequence = sequence_name(&lowered, &args, doc)?;
+                    let sequence = sequence_name(&lowered, &args, doc, crs)?;
                     Ok(QExpr::Literal(Value::Integer(
                         sequences.nextval(&sequence)?,
                     )))
                 }
                 "currval" => {
-                    let sequence = sequence_name(&lowered, &args, doc)?;
+                    let sequence = sequence_name(&lowered, &args, doc, crs)?;
                     Ok(QExpr::Literal(Value::Integer(
                         sequences.currval(&sequence)?,
                     )))
                 }
                 "setval" => {
-                    let (sequence, value) = setval_args(&args, doc)?;
+                    let (sequence, value) = setval_args(&args, doc, crs)?;
                     Ok(QExpr::Literal(Value::Integer(
                         sequences.setval(&sequence, value)?,
                     )))
@@ -286,8 +289,9 @@ fn resolve_boxed(
     expr: Option<&QExpr>,
     doc: &Value,
     sequences: &LiteSequenceRegistry,
+    crs: &CrsContext<'_>,
 ) -> Result<Option<Box<QExpr>>, LiteError> {
-    expr.map(|e| resolve_accessors(e, doc, sequences).map(Box::new))
+    expr.map(|e| resolve_accessors(e, doc, sequences, crs).map(Box::new))
         .transpose()
 }
 
@@ -295,15 +299,21 @@ fn resolve_list(
     items: &[QExpr],
     doc: &Value,
     sequences: &LiteSequenceRegistry,
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<QExpr>, LiteError> {
     items
         .iter()
-        .map(|item| resolve_accessors(item, doc, sequences))
+        .map(|item| resolve_accessors(item, doc, sequences, crs))
         .collect()
 }
 
 /// The single sequence-name argument of `nextval` / `currval`.
-fn sequence_name(function: &str, args: &[QExpr], doc: &Value) -> Result<String, LiteError> {
+fn sequence_name(
+    function: &str,
+    args: &[QExpr],
+    doc: &Value,
+    crs: &CrsContext<'_>,
+) -> Result<String, LiteError> {
     let [arg] = args else {
         return Err(LiteError::BadRequest {
             detail: format!(
@@ -312,7 +322,7 @@ fn sequence_name(function: &str, args: &[QExpr], doc: &Value) -> Result<String, 
             ),
         });
     };
-    match arg.eval(doc)? {
+    match arg.eval(doc, crs)? {
         Value::String(name) => Ok(name),
         other => Err(LiteError::BadRequest {
             detail: format!("{function}() sequence name must be text; got {other:?}"),
@@ -321,7 +331,11 @@ fn sequence_name(function: &str, args: &[QExpr], doc: &Value) -> Result<String, 
 }
 
 /// The `(name, value)` arguments of `setval`.
-fn setval_args(args: &[QExpr], doc: &Value) -> Result<(String, i64), LiteError> {
+fn setval_args(
+    args: &[QExpr],
+    doc: &Value,
+    crs: &CrsContext<'_>,
+) -> Result<(String, i64), LiteError> {
     let [name_arg, value_arg] = args else {
         return Err(LiteError::BadRequest {
             detail: format!(
@@ -330,7 +344,7 @@ fn setval_args(args: &[QExpr], doc: &Value) -> Result<(String, i64), LiteError> 
             ),
         });
     };
-    let name = match name_arg.eval(doc)? {
+    let name = match name_arg.eval(doc, crs)? {
         Value::String(name) => name,
         other => {
             return Err(LiteError::BadRequest {
@@ -338,7 +352,7 @@ fn setval_args(args: &[QExpr], doc: &Value) -> Result<(String, i64), LiteError> 
             });
         }
     };
-    let value = match value_arg.eval(doc)? {
+    let value = match value_arg.eval(doc, crs)? {
         Value::Integer(v) => v,
         other => {
             return Err(LiteError::BadRequest {
@@ -410,8 +424,14 @@ mod tests {
                 alias: "total".into(),
             },
         ];
-        project_scan_result(&mut result, &projection, &[], &LiteSequenceRegistry::new())
-            .expect("project");
+        project_scan_result(
+            &mut result,
+            &projection,
+            &[],
+            &LiteSequenceRegistry::new(),
+            &CrsContext::builtin_only(),
+        )
+        .expect("project");
         assert_eq!(result.columns, vec!["id".to_string(), "total".to_string()]);
         assert_eq!(result.rows[0], vec![Value::Integer(1), Value::Integer(20)]);
         assert_eq!(result.rows[1], vec![Value::Integer(2), Value::Integer(15)]);
@@ -432,8 +452,14 @@ mod tests {
             Projection::Column("t.name".into()),
             Projection::Column("id".into()),
         ];
-        project_scan_result(&mut result, &projection, &[], &LiteSequenceRegistry::new())
-            .expect("project");
+        project_scan_result(
+            &mut result,
+            &projection,
+            &[],
+            &LiteSequenceRegistry::new(),
+            &CrsContext::builtin_only(),
+        )
+        .expect("project");
         assert_eq!(result.columns, vec!["name".to_string(), "id".to_string()]);
         assert_eq!(
             result.rows[0],
@@ -451,7 +477,14 @@ mod tests {
             },
             Projection::Column("id".into()),
         ];
-        project_scan_result(&mut result, &projection, &[], &registry_with("s")).expect("project");
+        project_scan_result(
+            &mut result,
+            &projection,
+            &[],
+            &registry_with("s"),
+            &CrsContext::builtin_only(),
+        )
+        .expect("project");
         assert_eq!(result.columns, vec!["n".to_string(), "id".to_string()]);
         assert_eq!(result.rows[0], vec![Value::Integer(1), Value::Integer(1)]);
         assert_eq!(result.rows[1], vec![Value::Integer(2), Value::Integer(2)]);
@@ -470,7 +503,14 @@ mod tests {
                 alias: "c".into(),
             },
         ];
-        project_scan_result(&mut result, &projection, &[], &registry_with("s")).expect("project");
+        project_scan_result(
+            &mut result,
+            &projection,
+            &[],
+            &registry_with("s"),
+            &CrsContext::builtin_only(),
+        )
+        .expect("project");
         assert_eq!(result.rows[1], vec![Value::Integer(2), Value::Integer(2)]);
     }
 
@@ -481,8 +521,14 @@ mod tests {
             expr: accessor("nextval", "missing"),
             alias: "n".into(),
         }];
-        let err = project_scan_result(&mut result, &projection, &[], &LiteSequenceRegistry::new())
-            .expect_err("unknown sequence");
+        let err = project_scan_result(
+            &mut result,
+            &projection,
+            &[],
+            &LiteSequenceRegistry::new(),
+            &CrsContext::builtin_only(),
+        )
+        .expect_err("unknown sequence");
         assert!(err.to_string().contains("does not exist"), "{err}");
     }
 
@@ -494,6 +540,7 @@ mod tests {
             &[Projection::Star],
             &[],
             &LiteSequenceRegistry::new(),
+            &CrsContext::builtin_only(),
         )
         .expect("project");
         assert_eq!(result.columns.len(), 3);

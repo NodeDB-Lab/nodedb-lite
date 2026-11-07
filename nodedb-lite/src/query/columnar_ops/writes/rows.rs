@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Stored-row lookup by primary key and `ON CONFLICT DO UPDATE` merging.
 
+use nodedb_crs::CrsContext;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
@@ -46,9 +47,10 @@ pub(super) fn apply_conflict_updates(
     incoming: &Value,
     updates: &[(String, UpdateValue)],
     col_names: &[String],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<Value>, LiteError> {
     let current = row_to_object(col_names, &existing);
-    let resolved = resolve_updates_with_excluded(updates, &current, incoming)?;
+    let resolved = resolve_updates_with_excluded(updates, &current, incoming, crs)?;
     for (field, value) in resolved {
         if let Some(col_idx) = col_names.iter().position(|n| *n == field)
             && let Some(slot) = existing.get_mut(col_idx)

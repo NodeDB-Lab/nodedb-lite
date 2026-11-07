@@ -190,7 +190,11 @@ pub(crate) async fn update_strict_admitted<S: StorageEngine>(
     let shared = if has_expr(&updates) {
         None
     } else {
-        let resolved = resolve_updates(&updates, &Value::Object(HashMap::new()))?;
+        let resolved = resolve_updates(
+            &updates,
+            &Value::Object(HashMap::new()),
+            &engine.crs_context(),
+        )?;
         Some(coerce_to_columns(resolved, &schema.columns)?)
     };
     let mut changes: Vec<(Value, HashMap<String, Value>)> = Vec::with_capacity(pks.len());
@@ -202,7 +206,8 @@ pub(crate) async fn update_strict_admitted<S: StorageEngine>(
                     continue;
                 };
                 let current = row_object(&schema.columns, &row);
-                coerce_to_columns(resolve_updates(&updates, &current)?, &schema.columns)?
+                let resolved = resolve_updates(&updates, &current, &engine.crs_context())?;
+                coerce_to_columns(resolved, &schema.columns)?
             }
         };
         changes.push((pk.clone(), row_updates));

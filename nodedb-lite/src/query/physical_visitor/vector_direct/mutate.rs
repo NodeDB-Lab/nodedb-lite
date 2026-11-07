@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::{UpdateValue, VectorWriteTargets};
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::result::QueryResult;
@@ -31,6 +32,7 @@ fn resolve_targets(
     crdt: &Mutex<CrdtEngine>,
     collection: &str,
     targets: &VectorWriteTargets,
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<StoredRow>, LiteError> {
     match targets {
         VectorWriteTargets::Surrogates(surrogates) => Ok(surrogates
@@ -43,7 +45,7 @@ fn resolve_targets(
             let mut hits = Vec::new();
             for (doc_id, row) in read_all_rows(crdt, collection) {
                 let doc = Value::Object(row);
-                if ScanFilter::all_match_value(&filters, &doc)?
+                if ScanFilter::all_match_value(&filters, &doc, crs)?
                     && let Value::Object(row) = doc
                 {
                     hits.push((doc_id, row));
@@ -88,7 +90,7 @@ where
             None
         };
         let result = async {
-            let hits = resolve_targets(&crdt, &collection, &targets)?;
+            let hits = resolve_targets(&crdt, &collection, &targets, &engine.crs_context())?;
             let mut removed = 0u64;
             for (doc_id, _) in hits {
                 remove_live_node(&vector_state, &key, &doc_id).await?;
@@ -169,7 +171,7 @@ where
             None
         };
         let result = async {
-            let hits = resolve_targets(&crdt, &collection, &targets)?;
+            let hits = resolve_targets(&crdt, &collection, &targets, &engine.crs_context())?;
             let mut updated = 0u64;
             for (doc_id, mut row) in hits {
                 let dim = match &new_vector {
@@ -183,7 +185,7 @@ where
                 // The patch never targets the vector column: the planner routes
                 // that assignment through `new_vector`.
                 let excluded = HashMap::new();
-                apply_patch(&mut row, &payload_patch, &excluded)?;
+                apply_patch(&mut row, &payload_patch, &excluded, &engine.crs_context())?;
                 write_row(&crdt, &collection, &doc_id, dim, &row, "DirectUpdate")?;
                 reindex_documents(engine, &collection, [doc_id.as_str()])?;
                 updated += 1;

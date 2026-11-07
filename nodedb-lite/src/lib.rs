@@ -54,6 +54,7 @@
 //! [`NodeDb`]: nodedb_client::NodeDb
 
 pub mod config;
+pub mod crs;
 pub mod engine;
 pub mod error;
 pub mod event;

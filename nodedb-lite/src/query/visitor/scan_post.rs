@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use nodedb_crs::CrsContext;
 use nodedb_query::expr::types::SqlExpr as QExpr;
 use nodedb_query::metadata_filter::matches_metadata_filter;
 use nodedb_query::value_ops::compare_values;
-use nodedb_query::window::WindowFuncSpec;
 use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::query::{Projection, SortKey, WindowSpec};
 use nodedb_types::result::QueryResult;
@@ -19,6 +19,7 @@ use crate::error::LiteError;
 use crate::query::expr_convert::convert_sql_expr;
 use crate::query::filter_convert::{LiteFilter, sql_filters_to_metadata};
 use crate::query::visitor::projection::project_scan_result;
+use crate::query::visitor::window_post::apply_window_functions;
 use crate::sequence::LiteSequenceRegistry;
 
 /// Apply WHERE / ORDER BY / window functions / projection / DISTINCT /
@@ -52,19 +53,20 @@ pub(crate) fn apply_scan_post_processing(
         limit,
         offset,
         distinct,
+        crs,
     } = args;
 
     // 1. WHERE — apply both primitive MetadataFilter and complex QExpr predicates.
-    filter_rows(&mut result, filters)?;
+    filter_rows(&mut result, filters, crs)?;
 
     // 2. Window functions
-    apply_window_functions(&mut result, window_specs)?;
+    apply_window_functions(&mut result, window_specs, crs)?;
 
     // 3. ORDER BY
-    sort_rows(&mut result, sort_keys)?;
+    sort_rows(&mut result, sort_keys, crs)?;
 
     // 4. Projection
-    project_scan_result(&mut result, projection, window_specs, sequences)?;
+    project_scan_result(&mut result, projection, window_specs, sequences, crs)?;
 
     // 5. DISTINCT — over the projected row.
     if distinct {
@@ -94,44 +96,22 @@ pub(crate) struct ScanPostArgs<'a> {
     pub limit: Option<usize>,
     pub offset: usize,
     pub distinct: bool,
-}
-
-/// Evaluate `window_specs` over the whole result and append one column per
-/// spec. A no-op when `window_specs` is empty.
-pub(crate) fn apply_window_functions(
-    result: &mut QueryResult,
-    window_specs: &[WindowSpec],
-) -> Result<(), LiteError> {
-    if window_specs.is_empty() {
-        return Ok(());
-    }
-    let converted = convert_window_specs(window_specs)?;
-    let column_index: HashMap<String, usize> = result
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.clone(), i))
-        .collect();
-    let new_cols = nodedb_query::window::evaluate_window_functions_value(
-        &mut result.rows,
-        &column_index,
-        &converted,
-    )
-    .map_err(|e| LiteError::BadRequest {
-        detail: format!("window function evaluation failed: {e}"),
-    })?;
-    result.columns.extend(new_cols);
-    Ok(())
+    /// Resolves the SRIDs of spatial expressions in every stage.
+    pub crs: &'a CrsContext<'a>,
 }
 
 /// Retain only the rows satisfying `filters`, applying both the primitive
 /// `MetadataFilter` form and the complex `QExpr` predicates. A no-op when
 /// `filters` is empty or lowers to nothing.
-pub(crate) fn filter_rows(result: &mut QueryResult, filters: &[Filter]) -> Result<(), LiteError> {
+pub(crate) fn filter_rows(
+    result: &mut QueryResult,
+    filters: &[Filter],
+    crs: &CrsContext<'_>,
+) -> Result<(), LiteError> {
     // Evaluation is fallible (a divide-by-zero predicate must fail the
     // statement, not drop the row), so the keep-decision is computed up front
     // rather than inside a `retain` closure that cannot propagate.
-    let keep = filter_mask(result, filters)?;
+    let keep = filter_mask(result, filters, crs)?;
     let mut iter = keep.into_iter();
     result.rows.retain(|_| iter.next().unwrap_or(true));
     Ok(())
@@ -142,6 +122,7 @@ pub(crate) fn filter_rows(result: &mut QueryResult, filters: &[Filter]) -> Resul
 pub(crate) fn filter_mask(
     result: &QueryResult,
     filters: &[Filter],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<bool>, LiteError> {
     if filters.is_empty() {
         return Ok(vec![true; result.rows.len()]);
@@ -167,7 +148,7 @@ pub(crate) fn filter_mask(
             keep.push(true);
         } else {
             let typed_doc = row_to_typed_value(columns, row);
-            keep.push(lf.eval_exprs(&typed_doc)?);
+            keep.push(lf.eval_exprs(&typed_doc, crs)?);
         }
     }
     Ok(keep)
@@ -191,7 +172,11 @@ pub(crate) fn distinct_rows(result: &mut QueryResult, projection: &[String]) {
 }
 
 /// Sort rows by `sort_keys` in place. A no-op when `sort_keys` is empty.
-pub(crate) fn sort_rows(result: &mut QueryResult, sort_keys: &[SortKey]) -> Result<(), LiteError> {
+pub(crate) fn sort_rows(
+    result: &mut QueryResult,
+    sort_keys: &[SortKey],
+    crs: &CrsContext<'_>,
+) -> Result<(), LiteError> {
     if sort_keys.is_empty() {
         return Ok(());
     }
@@ -203,7 +188,7 @@ pub(crate) fn sort_rows(result: &mut QueryResult, sort_keys: &[SortKey]) -> Resu
     for row in std::mem::take(&mut result.rows) {
         let keys = resolved
             .iter()
-            .map(|sk| extract_key_value(&row, &result.columns, &sk.key))
+            .map(|sk| extract_key_value(&row, &result.columns, &sk.key, crs))
             .collect::<Result<Vec<_>, LiteError>>()?;
         decorated.push((keys, row));
     }
@@ -245,42 +230,6 @@ fn project_row(columns: &[String], row: &[Value], projection: &[String]) -> serd
         map.insert(name.clone(), value);
     }
     serde_json::Value::Object(map)
-}
-
-fn convert_window_specs(specs: &[WindowSpec]) -> Result<Vec<WindowFuncSpec>, LiteError> {
-    specs.iter().map(convert_one_window_spec).collect()
-}
-
-fn convert_one_window_spec(spec: &WindowSpec) -> Result<WindowFuncSpec, LiteError> {
-    let args: Result<Vec<_>, _> = spec.args.iter().map(convert_sql_expr).collect();
-    let partition_by: Result<Vec<_>, LiteError> = spec
-        .partition_by
-        .iter()
-        .map(|e| {
-            convert_sql_expr(e).map_err(|err| LiteError::BadRequest {
-                detail: format!("PARTITION BY expression cannot be lowered: {err}"),
-            })
-        })
-        .collect();
-    let order_by: Result<Vec<_>, LiteError> = spec
-        .order_by
-        .iter()
-        .map(|k| {
-            let expr = convert_sql_expr(&k.expr).map_err(|err| LiteError::BadRequest {
-                detail: format!("ORDER BY expression cannot be lowered: {err}"),
-            })?;
-            Ok((expr, k.ascending))
-        })
-        .collect();
-
-    Ok(WindowFuncSpec {
-        alias: spec.alias.clone(),
-        func_name: spec.function.to_lowercase(),
-        args: args?,
-        partition_by: partition_by?,
-        order_by: order_by?,
-        frame: spec.frame.clone(),
-    })
 }
 
 /// Per-sort-key descriptor resolved to either a column index or a query-side expression.
@@ -346,12 +295,13 @@ fn extract_key_value(
     row: &[Value],
     columns: &[String],
     key: &ResolvedKey,
+    crs: &CrsContext<'_>,
 ) -> Result<Value, LiteError> {
     match key {
         ResolvedKey::ColIndex(idx) => Ok(row.get(*idx).cloned().unwrap_or(Value::Null)),
         ResolvedKey::Expr(expr) => {
             let doc = row_to_typed_value(columns, row);
-            Ok(expr.eval(&doc)?)
+            Ok(expr.eval(&doc, crs)?)
         }
     }
 }

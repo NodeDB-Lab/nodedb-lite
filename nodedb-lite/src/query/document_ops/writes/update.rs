@@ -53,7 +53,7 @@ pub(crate) async fn point_update_admitted<S: StorageEngine>(
             return Ok(affected(0, "UPDATE"));
         };
         let current = row_object(&schema.columns, &row);
-        let resolved = resolve_updates(updates, &current)?;
+        let resolved = resolve_updates(updates, &current, &engine.crs_context())?;
         let field_updates = coerce_to_columns(resolved, &schema.columns)?;
         let updated = engine
             .strict
@@ -73,7 +73,7 @@ pub(crate) async fn point_update_admitted<S: StorageEngine>(
             None => Value::Object(HashMap::new()),
         };
         // Every assignment reads the pre-image, so resolve before merging.
-        let resolved = resolve_updates(updates, &current)?;
+        let resolved = resolve_updates(updates, &current, &engine.crs_context())?;
         let mut merged: HashMap<String, loro::LoroValue> = match current {
             Value::Object(map) => map
                 .into_iter()

@@ -87,6 +87,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self.governor
     }
 
+    /// Access the user-defined CRS catalog every expression and filter
+    /// evaluation resolves against. It is empty until a definition fills it.
+    pub fn crs_catalog(&self) -> &Arc<crate::crs::CrsCatalog> {
+        self.query_engine.crs()
+    }
+
     /// Access the sequence registry that `nextval` / `currval` / `setval`
     /// in a SELECT list read. Register a `LiteSequenceDef` here before
     /// querying it.

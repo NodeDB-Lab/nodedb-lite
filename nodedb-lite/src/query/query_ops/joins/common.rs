@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::JoinProjection;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::result::QueryResult;
@@ -57,6 +58,7 @@ pub fn decode_filters(bytes: &[u8]) -> Result<Vec<ScanFilter>, LiteError> {
 pub fn apply_filters(
     rows: Vec<HashMap<String, Value>>,
     filters: &[ScanFilter],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<HashMap<String, Value>>, LiteError> {
     if filters.is_empty() {
         return Ok(rows);
@@ -64,7 +66,7 @@ pub fn apply_filters(
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
         let doc = Value::Object(row.clone());
-        if ScanFilter::all_match_value(filters, &doc)? {
+        if ScanFilter::all_match_value(filters, &doc, crs)? {
             kept.push(row);
         }
     }

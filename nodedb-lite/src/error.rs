@@ -242,7 +242,9 @@ pub(crate) fn is_corruption(e: &LiteError) -> bool {
 /// statement rather than fold the row to `NULL`. Mapped to
 /// [`LiteError::Query`] so it surfaces to the caller instead of silently
 /// filtering rows out. An exact aggregate total out of range is
-/// [`LiteError::NumericValueOutOfRange`], the class Origin gives it.
+/// [`LiteError::NumericValueOutOfRange`], the class Origin gives it. A CRS,
+/// SRID, transform, geometry or argument-value fault is
+/// [`LiteError::DataException`], SQLSTATE `22000`, as on Origin.
 impl From<nodedb_query::EvalError> for LiteError {
     fn from(e: nodedb_query::EvalError) -> Self {
         use nodedb_query::EvalError as Ee;
@@ -255,6 +257,23 @@ impl From<nodedb_query::EvalError> for LiteError {
             | Ee::VectorDimensionMismatch { .. }
             | Ee::ArgumentType { .. }
             | Ee::InvalidJsonPath { .. }) => Self::Query(e.to_string()),
+            e @ (Ee::Crs { .. }
+            | Ee::MixedSrid { .. }
+            | Ee::Transform { .. }
+            | Ee::Geometry { .. }
+            | Ee::ArgumentValue { .. }) => Self::DataException {
+                detail: e.to_string(),
+            },
+        }
+    }
+}
+
+/// A value that has no raw byte form, such as a geometry used as a KV key.
+/// A bad-request error, as on Origin.
+impl From<nodedb_types::NotScalar> for LiteError {
+    fn from(e: nodedb_types::NotScalar) -> Self {
+        Self::BadRequest {
+            detail: e.to_string(),
         }
     }
 }
@@ -420,6 +439,35 @@ mod tests {
         assert_eq!(e.to_string(), "column 'v': expected a number");
         let ndb: nodedb_types::error::NodeDbError = e.into();
         assert_eq!(ndb.code(), nodedb_types::error::ErrorCode::TYPE_MISMATCH);
+    }
+
+    #[test]
+    fn an_srid_or_geometry_fault_is_a_data_exception() {
+        use nodedb_query::EvalError;
+        for e in [
+            EvalError::MixedSrid {
+                function: "st_intersects",
+                left: 4326,
+                right: 32648,
+            },
+            EvalError::ArgumentValue {
+                function: "st_buffer",
+                position: 2,
+                reason: "must be finite".into(),
+            },
+        ] {
+            let text = e.to_string();
+            match LiteError::from(e) {
+                LiteError::DataException { detail } => assert_eq!(detail, text),
+                other => panic!("expected DataException, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_scalar_value_is_a_bad_request() {
+        let e = LiteError::from(nodedb_types::NotScalar { kind: "array" });
+        assert!(matches!(e, LiteError::BadRequest { .. }), "{e:?}");
     }
 
     #[test]

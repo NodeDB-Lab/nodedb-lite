@@ -15,6 +15,7 @@ mod search;
 mod set_ops;
 mod timeseries;
 mod vector_primary;
+mod window_post;
 
 pub(super) use adapter::LiteVisitor;
 pub(super) use projection::project_scan_result;

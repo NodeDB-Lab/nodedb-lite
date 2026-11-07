@@ -88,7 +88,7 @@ pub(super) fn bm25_score_scan<'a, S: StorageEngine + 'a>(
     let fts_state = Arc::clone(&engine.fts_state);
     let crdt = Arc::clone(&engine.crdt);
     Ok(Box::pin(async move {
-        let admitted = admitted_ids(&crdt, &collection, &gate)?;
+        let admitted = admitted_ids(&crdt, &collection, &gate, &engine.crs_context())?;
         let scores = ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
         let ordered: BTreeSet<String> = match admitted {
             Some(ids) => ids.into_iter().collect(),

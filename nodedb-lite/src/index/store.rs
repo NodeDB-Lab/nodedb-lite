@@ -24,8 +24,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use nodedb_crs::CrsContext;
 use nodedb_types::Namespace;
 
+use crate::crs::CrsCatalog;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -243,11 +245,26 @@ pub struct IndexCatalog {
     /// its history, and for reading by every bitemporal document write, so no
     /// write lands between the history read and the build.
     pub(crate) bitemporal_build: tokio::sync::RwLock<()>,
+    /// The user-defined CRSs a partial-index predicate resolves against.
+    crs: Arc<CrsCatalog>,
 }
 
 impl IndexCatalog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A catalog whose predicates resolve against `crs`.
+    pub fn with_crs(crs: Arc<CrsCatalog>) -> Self {
+        Self {
+            crs,
+            ..Self::default()
+        }
+    }
+
+    /// A context for one statement.
+    pub(super) fn crs_context(&self) -> CrsContext<'static> {
+        self.crs.context()
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, IndexState> {

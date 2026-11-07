@@ -3,16 +3,18 @@
 use crate::error::LiteError;
 use crate::query::filter_convert::sql_value_to_value;
 use nodedb_sql::types_expr::SqlValue;
+use nodedb_types::value::Value;
 
 // ── Value encoding ────────────────────────────────────────────────────────────
 
 /// Raw bytes for a lone `value` column, by Origin's rule: a scalar encodes
 /// as `nodedb_types::scalar_to_raw_bytes` writes it, and an array is
-/// PostgreSQL array text.
-fn sql_value_raw_bytes(v: &SqlValue) -> Vec<u8> {
+/// PostgreSQL array text. A geometry is not a scalar and is refused with
+/// [`LiteError::BadRequest`].
+fn sql_value_raw_bytes(v: &SqlValue) -> Result<Vec<u8>, LiteError> {
     match v {
-        SqlValue::Bytes(b) => b.clone(),
-        SqlValue::Array(values) => pg_array_text(values).into_bytes(),
+        SqlValue::Bytes(b) => Ok(b.clone()),
+        SqlValue::Array(values) => Ok(pg_array_text(values).into_bytes()),
         SqlValue::Int(_)
         | SqlValue::Float(_)
         | SqlValue::Decimal(_)
@@ -20,7 +22,10 @@ fn sql_value_raw_bytes(v: &SqlValue) -> Vec<u8> {
         | SqlValue::Bool(_)
         | SqlValue::Null
         | SqlValue::Timestamp(_)
-        | SqlValue::Timestamptz(_) => pg_text(v).into_bytes(),
+        | SqlValue::Timestamptz(_) => Ok(pg_text(v).into_bytes()),
+        SqlValue::Geometry(g) => Ok(nodedb_types::scalar_to_raw_bytes(&Value::Geometry(
+            g.clone(),
+        ))?),
     }
 }
 
@@ -40,6 +45,8 @@ fn pg_text(v: &SqlValue) -> String {
         }
         SqlValue::Array(values) => pg_array_text(values),
         SqlValue::Null => String::new(),
+        // GeoJSON text, with a `crs` member for a non-WGS 84 SRID.
+        SqlValue::Geometry(g) => nodedb_types::geometry::geojson_tree(g).to_string(),
     }
 }
 
@@ -73,7 +80,7 @@ fn pg_array_string_needs_quotes(value: &str) -> bool {
 /// Origin row apply stores.
 pub(super) fn encode_kv_value(value_cols: &[(String, SqlValue)]) -> Result<Vec<u8>, LiteError> {
     if value_cols.len() == 1 && value_cols[0].0 == "value" {
-        return Ok(sql_value_raw_bytes(&value_cols[0].1));
+        return sql_value_raw_bytes(&value_cols[0].1);
     }
     let mut map = std::collections::HashMap::with_capacity(value_cols.len());
     for (col, sv) in value_cols {
@@ -104,7 +111,11 @@ mod tests {
             ),
         ];
         for (sql, expected) in cases {
-            assert_eq!(super::sql_value_raw_bytes(&sql), expected, "{sql:?}");
+            assert_eq!(
+                super::sql_value_raw_bytes(&sql).expect("raw bytes"),
+                expected,
+                "{sql:?}"
+            );
         }
     }
 }

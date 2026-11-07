@@ -27,19 +27,23 @@ use crate::storage::engine::StorageEngine;
 
 /// The key bytes a SQL value names: strings and bytes as they are, integers
 /// as decimal text, anything else as its debug text. A SQL insert stores
-/// its key by the same rule.
-pub(crate) fn kv_key_bytes(v: &SqlValue) -> Vec<u8> {
+/// its key by the same rule. A geometry is not a scalar and is refused with
+/// [`LiteError::BadRequest`], as Origin refuses it.
+pub(crate) fn kv_key_bytes(v: &SqlValue) -> Result<Vec<u8>, LiteError> {
     match v {
-        SqlValue::String(s) => s.as_bytes().to_vec(),
-        SqlValue::Bytes(b) => b.clone(),
-        SqlValue::Int(i) => i.to_string().into_bytes(),
+        SqlValue::String(s) => Ok(s.as_bytes().to_vec()),
+        SqlValue::Bytes(b) => Ok(b.clone()),
+        SqlValue::Int(i) => Ok(i.to_string().into_bytes()),
         SqlValue::Float(_)
         | SqlValue::Decimal(_)
         | SqlValue::Bool(_)
         | SqlValue::Null
         | SqlValue::Timestamp(_)
         | SqlValue::Timestamptz(_)
-        | SqlValue::Array(_) => format!("{v:?}").into_bytes(),
+        | SqlValue::Array(_) => Ok(format!("{v:?}").into_bytes()),
+        SqlValue::Geometry(g) => Ok(nodedb_types::scalar_to_raw_bytes(&Value::Geometry(
+            g.clone(),
+        ))?),
     }
 }
 
@@ -149,6 +153,17 @@ mod tests {
     use crate::query::engine::test_engine;
     use crate::query::kv_ops::body::encode_kv_map;
     use crate::query::kv_ops::writes::kv_put;
+
+    #[test]
+    fn a_geometry_key_is_a_bad_request() {
+        use nodedb_types::geometry::{Geometry, SridGeometry};
+
+        let point = SridGeometry::wgs84(Geometry::Point {
+            coordinates: [1.0, 2.0],
+        });
+        let err = kv_key_bytes(&SqlValue::Geometry(point)).expect_err("a geometry is no key");
+        assert!(matches!(err, LiteError::BadRequest { .. }), "{err:?}");
+    }
 
     #[tokio::test]
     async fn raw_and_typed_rows_share_one_rectangular_shape() {

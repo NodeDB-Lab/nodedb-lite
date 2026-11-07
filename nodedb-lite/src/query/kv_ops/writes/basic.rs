@@ -177,7 +177,7 @@ pub async fn kv_insert_on_conflict_update<S: StorageEngine>(
     let (mut map, shape) = kv_body_columns(old_user_bytes)?;
     let (excluded, _) = kv_body_columns(value)?;
 
-    apply_patch(&mut map, updates, &excluded)?;
+    apply_patch(&mut map, updates, &excluded, &engine.crs_context())?;
 
     let new_user_bytes = encode_kv_body(map, shape)?;
 

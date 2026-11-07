@@ -139,7 +139,7 @@ pub(super) fn lower_timeseries_scan<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         let result = fut.await?;
         let mut result = apply_having_result(result, &having, &agg_alias_map);
-        sort_rows(&mut result, &sort_keys)?;
+        sort_rows(&mut result, &sort_keys, &engine.crs_context())?;
         if limit > 0 {
             result.rows.truncate(limit);
         }

@@ -309,7 +309,7 @@ mod tests {
         ]));
         convert_sql_expr(expr)
             .expect("lower")
-            .eval(&doc)
+            .eval(&doc, &nodedb_crs::CrsContext::builtin_only())
             .expect("eval")
     }
 

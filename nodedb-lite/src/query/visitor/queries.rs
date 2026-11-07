@@ -33,9 +33,9 @@ use super::adapter::LiteFut;
 use super::having_eval::{apply_having_result, make_agg_alias_map};
 use super::projection::join_projections;
 use super::scan_post::{
-    ScanPostArgs, apply_scan_post_processing, apply_window_functions, distinct_rows, filter_rows,
-    project_rows, sort_rows,
+    ScanPostArgs, apply_scan_post_processing, distinct_rows, filter_rows, project_rows, sort_rows,
 };
+use super::window_post::apply_window_functions;
 
 /// Convert a `nodedb_sql` `AggregateExpr` to a physical `AggregateSpec`.
 ///
@@ -197,7 +197,16 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         let source_result = engine.execute_plan_admitted(&input, permit).await?;
         let rows = result_to_maps(source_result);
-        let result = execute_aggregate(rows, &group_cols, &agg_specs, &[], &[], &sort_pairs, &gs)?;
+        let result = execute_aggregate(
+            rows,
+            &group_cols,
+            &agg_specs,
+            &[],
+            &[],
+            &sort_pairs,
+            &gs,
+            &engine.crs_context(),
+        )?;
         // LIMIT counts the groups HAVING keeps, in the sorted order.
         let mut result = apply_having_result(result, &having_post, &agg_alias_map);
         result.rows.truncate(limit);
@@ -249,6 +258,7 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
                 projection: &proj,
                 post_filters: &post_filters_bytes,
             },
+            &engine.crs_context(),
         )
     }))
 }
@@ -293,6 +303,7 @@ pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
             0,
         )
         .await?;
+        let crs = engine.crs_context();
         apply_scan_post_processing(
             raw,
             ScanPostArgs {
@@ -304,6 +315,7 @@ pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
                 limit,
                 offset,
                 distinct,
+                crs: &crs,
             },
         )
     }))
@@ -412,11 +424,12 @@ pub(super) fn lower_subquery<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         let mut result = engine.execute_plan_admitted(&input, permit).await?;
 
-        filter_rows(&mut result, &filters)?;
+        let crs = engine.crs_context();
+        filter_rows(&mut result, &filters, &crs)?;
 
-        apply_window_functions(&mut result, &window_functions)?;
+        apply_window_functions(&mut result, &window_functions, &crs)?;
 
-        sort_rows(&mut result, &sort_keys)?;
+        sort_rows(&mut result, &sort_keys, &crs)?;
 
         if distinct {
             distinct_rows(&mut result, &projection);

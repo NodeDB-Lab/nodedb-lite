@@ -68,6 +68,7 @@ pub(crate) fn document_targets<S: StorageEngine>(
             command: None,
         },
         filters,
+        &engine.crs_context(),
     )?;
     Ok(docs
         .into_iter()
@@ -100,6 +101,7 @@ pub(crate) async fn strict_targets<S: StorageEngine>(
             command: None,
         },
         filters,
+        &engine.crs_context(),
     )?;
     Ok(rows
         .into_iter()

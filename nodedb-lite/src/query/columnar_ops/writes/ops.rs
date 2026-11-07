@@ -145,6 +145,7 @@ pub async fn insert<S: StorageEngine>(
                                 &incoming_obj,
                                 on_conflict_updates,
                                 &col_names,
+                                &engine.crs_context(),
                             )?
                         }
                         None => row_values,
@@ -224,11 +225,12 @@ pub async fn update<S: StorageEngine>(
     }
 
     let all_rows = engine.columnar.list_rows(collection).await?;
+    let crs = engine.crs_context();
 
     let mut pending: Vec<(Value, Vec<Value>)> = Vec::new();
     for row in all_rows {
         let doc = row_to_object(&col_names, &row);
-        if !ScanFilter::all_match_value(&filters, &doc)? {
+        if !ScanFilter::all_match_value(&filters, &doc, &crs)? {
             continue;
         }
         let pk = row.get(pk_idx).cloned().unwrap_or(Value::Null);
@@ -236,7 +238,7 @@ pub async fn update<S: StorageEngine>(
         for (col_idx, assigned) in &assignments {
             let value = match assigned {
                 Assigned::Literal(value) => value.clone(),
-                Assigned::Expr(expr) => expr.eval(&doc)?,
+                Assigned::Expr(expr) => expr.eval(&doc, &crs)?,
             };
             if let Some(slot) = new_values.get_mut(*col_idx) {
                 *slot = value;
@@ -293,11 +295,12 @@ pub async fn delete<S: StorageEngine>(
     };
 
     let all_rows = engine.columnar.list_rows(collection).await?;
+    let crs = engine.crs_context();
 
     let mut pks_to_delete: Vec<Value> = Vec::new();
     for row in all_rows {
         let doc = row_to_object(&col_names, &row);
-        let matches = filters.is_empty() || ScanFilter::all_match_value(&filters, &doc)?;
+        let matches = filters.is_empty() || ScanFilter::all_match_value(&filters, &doc, &crs)?;
         if matches {
             pks_to_delete.push(row.get(pk_idx).cloned().unwrap_or(Value::Null));
         }

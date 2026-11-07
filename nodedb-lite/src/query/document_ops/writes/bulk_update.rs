@@ -53,7 +53,11 @@ pub(crate) async fn bulk_update_admitted<S: StorageEngine>(
     let shared = if has_expr(updates) {
         None
     } else {
-        Some(resolve_updates(updates, &Value::Object(HashMap::new()))?)
+        Some(resolve_updates(
+            updates,
+            &Value::Object(HashMap::new()),
+            &engine.crs_context(),
+        )?)
     };
 
     if is_strict(engine, collection) {
@@ -73,7 +77,11 @@ pub(crate) async fn bulk_update_admitted<S: StorageEngine>(
             };
             let resolved = match &shared {
                 Some(resolved) => resolved.clone(),
-                None => resolve_updates(updates, &row_object(&schema.columns, row))?,
+                None => resolve_updates(
+                    updates,
+                    &row_object(&schema.columns, row),
+                    &engine.crs_context(),
+                )?,
             };
             changes.push((pk.clone(), coerce_to_columns(resolved, &schema.columns)?));
         }
@@ -95,7 +103,7 @@ pub(crate) async fn bulk_update_admitted<S: StorageEngine>(
                         Some(val) => loro_value_to_ndb_value(&val),
                         None => Value::Object(HashMap::new()),
                     };
-                    resolve_updates(updates, &current)?
+                    resolve_updates(updates, &current, &engine.crs_context())?
                 }
             };
             row_fields.push(

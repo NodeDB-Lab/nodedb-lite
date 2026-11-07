@@ -10,6 +10,7 @@ use nodedb_types::value::Value;
 
 use super::super::convert::value_to_loro;
 use super::super::{LockExt, NodeDbLite};
+use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -30,6 +31,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .fts_state
             .try_admit_mutation("bulk_update")
             .map_err(NodeDbError::from)?;
+        let crs = self.query_engine.crs_context();
         let result = (|| {
             // Single lock for scan + write: no gap for concurrent modifications.
             let mut crdt = self.crdt.lock_or_recover();
@@ -42,8 +44,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     let json = serde_json::to_value(&doc.fields).unwrap_or_default();
                     let msgpack = nodedb_types::json_msgpack::json_to_msgpack_or_empty(&json);
                     if filters.is_empty()
-                        || nodedb_query::ScanFilter::all_match_binary(filters, &msgpack)
-                            .map_err(|_| NodeDbError::division_by_zero())?
+                        || nodedb_query::ScanFilter::all_match_binary(filters, &msgpack, &crs)
+                            .map_err(|e| NodeDbError::from(LiteError::from(e)))?
                     {
                         matching_ids.push(id);
                     }
@@ -93,6 +95,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .fts_state
             .try_admit_mutation("bulk_delete")
             .map_err(NodeDbError::from)?;
+        let crs = self.query_engine.crs_context();
         let result = (|| {
             let mut crdt = self.crdt.lock_or_recover();
             let ids = crdt.list_ids(collection);
@@ -104,8 +107,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     let json = serde_json::to_value(&doc.fields).unwrap_or_default();
                     let msgpack = nodedb_types::json_msgpack::json_to_msgpack_or_empty(&json);
                     if filters.is_empty()
-                        || nodedb_query::ScanFilter::all_match_binary(filters, &msgpack)
-                            .map_err(|_| NodeDbError::division_by_zero())?
+                        || nodedb_query::ScanFilter::all_match_binary(filters, &msgpack, &crs)
+                            .map_err(|e| NodeDbError::from(LiteError::from(e)))?
                     {
                         matching_ids.push(id);
                     }

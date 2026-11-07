@@ -41,11 +41,16 @@ enum KvTargets {
 }
 
 impl KvTargets {
-    fn of(filters: &[Filter], target_keys: &[SqlValue]) -> Self {
+    fn of(filters: &[Filter], target_keys: &[SqlValue]) -> Result<Self, LiteError> {
         if target_keys.is_empty() {
-            Self::Matching(filters.to_vec())
+            Ok(Self::Matching(filters.to_vec()))
         } else {
-            Self::Keys(target_keys.iter().map(kv_key_bytes).collect())
+            Ok(Self::Keys(
+                target_keys
+                    .iter()
+                    .map(kv_key_bytes)
+                    .collect::<Result<_, _>>()?,
+            ))
         }
     }
 
@@ -59,7 +64,7 @@ impl KvTargets {
             Self::Keys(keys) => Ok(keys),
             Self::Matching(filters) => {
                 let (rows, keys) = kv_select_entries(engine, collection).await?;
-                let keep = filter_mask(&rows, &filters)?;
+                let keep = filter_mask(&rows, &filters, &engine.crs_context())?;
                 Ok(keys
                     .into_iter()
                     .zip(keep)
@@ -77,7 +82,7 @@ pub(super) fn lower_kv_delete<'a, S: StorageEngine + 'a>(
     filters: &[Filter],
     target_keys: &[SqlValue],
 ) -> Result<LiteFut<'a>, LiteError> {
-    let targets = KvTargets::of(filters, target_keys);
+    let targets = KvTargets::of(filters, target_keys)?;
     let collection = collection.to_owned();
     Ok(Box::pin(async move {
         let keys = targets.resolve(engine, &collection).await?;
@@ -114,7 +119,7 @@ pub(super) fn lower_kv_update<'a, S: StorageEngine + 'a>(
     filters: &[Filter],
     target_keys: &[SqlValue],
 ) -> Result<LiteFut<'a>, LiteError> {
-    let targets = KvTargets::of(filters, target_keys);
+    let targets = KvTargets::of(filters, target_keys)?;
     let mut updates: Vec<(String, Vec<u8>)> = Vec::with_capacity(assignments.len());
     for (field, expr) in assignments {
         let SqlExpr::Literal(literal) = expr else {

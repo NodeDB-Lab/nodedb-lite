@@ -188,7 +188,7 @@ pub(super) fn hybrid_search<'a, S: StorageEngine + 'a>(
     let crdt = Arc::clone(&engine.crdt);
     let vector_state = Arc::clone(&engine.vector_state);
     Ok(Box::pin(async move {
-        let admitted = admitted_ids(&crdt, &legs.collection, &gate)?;
+        let admitted = admitted_ids(&crdt, &legs.collection, &gate, &engine.crs_context())?;
         let (text_results, vector_results) = legs
             .run(&fts_state, &vector_state, &crdt, admitted.as_ref())
             .await?;
@@ -239,7 +239,7 @@ pub(super) fn hybrid_search_triple<'a, S: StorageEngine + 'a>(
     let vector_state = Arc::clone(&engine.vector_state);
     let csr = Arc::clone(&engine.csr);
     Ok(Box::pin(async move {
-        let admitted = admitted_ids(&crdt, &legs.collection, &gate)?;
+        let admitted = admitted_ids(&crdt, &legs.collection, &gate, &engine.crs_context())?;
         // Legs 1 and 2: text search and vector search.
         let (text_results, vector_results) = legs
             .run(&fts_state, &vector_state, &crdt, admitted.as_ref())

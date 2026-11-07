@@ -37,13 +37,14 @@ pub async fn execute_nested_loop_join<S: StorageEngine>(
 
     let effective_limit = if limit == 0 { usize::MAX } else { limit };
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
+    let crs = engine.crs_context();
 
     'outer: for left_row in &left_rows {
         let mut matched = false;
         for right_row in &right_rows {
             let merged = merge_rows(left_row, right_row, None);
             let doc = Value::Object(merged.clone());
-            let passes = ScanFilter::all_match_value(&filters, &doc)?;
+            let passes = ScanFilter::all_match_value(&filters, &doc, &crs)?;
             if passes {
                 matched = true;
                 if join_type != "semi" && join_type != "anti" {
@@ -86,7 +87,7 @@ pub async fn execute_nested_loop_join<S: StorageEngine>(
             for left_row in &left_rows {
                 let merged = merge_rows(left_row, right_row, None);
                 let doc = Value::Object(merged);
-                if ScanFilter::all_match_value(&filters, &doc)? {
+                if ScanFilter::all_match_value(&filters, &doc, &crs)? {
                     any_match = true;
                     break;
                 }
@@ -139,7 +140,7 @@ mod tests {
         let doc = Value::Object(merged);
         assert!(
             filter
-                .matches_value(&doc)
+                .matches_value(&doc, &nodedb_crs::CrsContext::builtin_only())
                 .expect("filter evaluation failed")
         );
     }

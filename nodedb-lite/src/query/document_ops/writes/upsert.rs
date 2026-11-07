@@ -89,6 +89,7 @@ pub(crate) async fn upsert_admitted<S: StorageEngine>(
                     on_conflict_updates,
                     &row_object(&schema.columns, &row),
                     &Value::Object(incoming),
+                    &engine.crs_context(),
                 )?;
                 let field_updates = coerce_to_columns(resolved, &schema.columns)?;
                 engine
@@ -125,6 +126,7 @@ pub(crate) async fn upsert_admitted<S: StorageEngine>(
                     on_conflict_updates,
                     &loro_value_to_ndb_value(&stored),
                     &Value::Object(incoming),
+                    &engine.crs_context(),
                 )?;
                 let assigned: Vec<(String, loro::LoroValue)> = resolved
                     .into_iter()

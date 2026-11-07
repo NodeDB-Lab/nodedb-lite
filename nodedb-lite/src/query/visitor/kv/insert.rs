@@ -61,7 +61,7 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
     let mut ops: Vec<KvOp> = Vec::with_capacity(entries.len());
 
     for (key_val, value_cols) in entries {
-        let key = kv_key_bytes(key_val);
+        let key = kv_key_bytes(key_val)?;
         let value = encode_kv_value(value_cols)?;
 
         let op = match intent {

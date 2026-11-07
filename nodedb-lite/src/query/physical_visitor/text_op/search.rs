@@ -86,7 +86,7 @@ pub(super) fn text_search<'a, S: StorageEngine + 'a>(
     let fts_state = Arc::clone(&engine.fts_state);
     let crdt = Arc::clone(&engine.crdt);
     Ok(Box::pin(async move {
-        let admitted = admitted_ids(&crdt, &collection, &gate)?;
+        let admitted = admitted_ids(&crdt, &collection, &gate, &engine.crs_context())?;
         let results = run_text_search(
             &fts_state,
             &crdt,
@@ -125,7 +125,7 @@ pub(super) fn phrase_search<'a, S: StorageEngine + 'a>(
     let fts_state = Arc::clone(&engine.fts_state);
     let crdt = Arc::clone(&engine.crdt);
     Ok(Box::pin(async move {
-        let admitted = admitted_ids(&crdt, &collection, &gate)?;
+        let admitted = admitted_ids(&crdt, &collection, &gate, &engine.crs_context())?;
         let params = TextSearchParams::default();
         // Every phrase match is ranked, so the admitted ones are kept before
         // `top_k` applies.

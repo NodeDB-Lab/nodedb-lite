@@ -87,7 +87,8 @@ pub(crate) async fn update_from_join_admitted<S: StorageEngine>(
             continue;
         };
         let row = Value::Object(joined_row(&target_val, source_val, source_alias));
-        planned.push((doc_id, literal_updates(resolve_updates(updates, &row)?)?));
+        let resolved = resolve_updates(updates, &row, &engine.crs_context())?;
+        planned.push((doc_id, literal_updates(resolved)?));
     }
 
     for (doc_id, resolved) in &planned {

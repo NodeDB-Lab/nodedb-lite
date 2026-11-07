@@ -145,6 +145,7 @@ fn coerce_instant(v: &SqlValue, col_type: &ColumnType) -> Result<NdbDateTime, Li
         SqlValue::Bool(b) => Err(refused(b.to_string())),
         SqlValue::Bytes(_) => Err(refused("a byte string".to_string())),
         SqlValue::Array(_) => Err(refused("an array".to_string())),
+        SqlValue::Geometry(_) => Err(refused("a geometry".to_string())),
     }
 }
 
@@ -158,6 +159,8 @@ pub fn sql_value_to_string(v: &SqlValue) -> String {
         SqlValue::Decimal(d) => d.to_string(),
         SqlValue::Timestamp(at) | SqlValue::Timestamptz(at) => at.to_iso8601(),
         SqlValue::Null | SqlValue::Bytes(_) | SqlValue::Array(_) => String::new(),
+        // GeoJSON text, with a `crs` member for a non-WGS 84 SRID.
+        SqlValue::Geometry(g) => nodedb_types::geometry::geojson_tree(g).to_string(),
     }
 }
 

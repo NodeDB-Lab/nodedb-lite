@@ -66,6 +66,7 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
             Some(raw) => raw,
             None => engine.execute_scan(&collection, &engine_type).await?,
         };
+        let crs = engine.crs_context();
         apply_scan_post_processing(
             raw,
             ScanPostArgs {
@@ -77,6 +78,7 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
                 limit,
                 offset,
                 distinct,
+                crs: &crs,
             },
         )
     }))
