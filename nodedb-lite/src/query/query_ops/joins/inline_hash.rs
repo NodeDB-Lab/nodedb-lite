@@ -9,7 +9,6 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
-use super::common::{apply_filters, apply_projection, decode_filters, hash_join, maps_to_result};
 use super::spec::JoinSpec;
 
 pub fn execute_inline_hash_join(
@@ -22,22 +21,7 @@ pub fn execute_inline_hash_join(
     let left_rows = decode_msgpack_rows(left_data)?;
     let right_rows = decode_msgpack_rows(right_data)?;
 
-    let (left_keys, right_keys) = spec.split_keys();
-
-    let joined = hash_join(
-        right_rows,
-        left_rows,
-        &right_keys,
-        &left_keys,
-        spec.join_type,
-        right_alias,
-        spec.effective_limit(),
-    );
-
-    let pf = decode_filters(spec.post_filters)?;
-    let joined = apply_filters(joined, &pf, crs)?;
-    let joined = apply_projection(joined, spec.projection);
-    Ok(maps_to_result(joined))
+    super::emission::execute(left_rows, right_rows, right_alias, None, spec, crs)
 }
 
 fn decode_msgpack_rows(bytes: &[u8]) -> Result<Vec<HashMap<String, Value>>, LiteError> {

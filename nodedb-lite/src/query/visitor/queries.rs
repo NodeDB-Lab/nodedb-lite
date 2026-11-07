@@ -7,7 +7,6 @@ use nodedb_physical::physical_plan::document::DocumentOp;
 use nodedb_physical::physical_plan::query::AggregateSpec;
 use nodedb_physical::physical_plan::{PARAMETERIZED_AGGREGATE_FUNCTIONS, SortKeySpec};
 use nodedb_query::expr::GroupKeySpec;
-use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::query::{AggregateExpr, SortKey};
 use nodedb_sql::types_expr::{SqlExpr, SqlValue};
 use nodedb_sql::{
@@ -17,7 +16,7 @@ use nodedb_sql::{
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::expr_convert::convert_sql_expr;
-use crate::query::filter_convert::{sql_filters_to_metadata, sql_value_to_value};
+use crate::query::filter_convert::sql_value_to_value;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::query::query_ops::aggregate::{
     AggregatePlan, apply_group_key_aliases, execute_aggregate,
@@ -87,21 +86,6 @@ fn sort_key_to_spec(k: &SortKey) -> SortKeySpec {
             // ASC → NULLS LAST, DESC → NULLS FIRST.
             nulls_first: !k.ascending,
         },
-    }
-}
-
-/// Encode `Vec<Filter>` → msgpack bytes via `ScanFilter`.
-fn encode_filters(filters: &[Filter]) -> Result<Vec<u8>, LiteError> {
-    if filters.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Complex QExpr predicates are evaluated post-scan; only primitive conditions
-    // are pushed to the physical visitor via serialized MetadataFilter.
-    match sql_filters_to_metadata(filters, &[])?.meta {
-        None => Ok(Vec::new()),
-        Some(mf) => zerompk::to_msgpack_vec(&mf).map_err(|e| LiteError::Serialization {
-            detail: format!("encode filters: {e}"),
-        }),
     }
 }
 
@@ -199,8 +183,10 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
         limit,
         projection,
         filters,
-        ..
+        condition,
     } = args;
+    let condition = condition.cloned();
+    let filters = filters.to_vec();
     let left = left.clone();
     let right = right.clone();
     let on = on.to_vec();
@@ -208,7 +194,6 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
     // JoinType debug output: Inner, Left, Right, Full — lower to string for hash join.
     let join_type_str = format!("{join_type:?}").to_lowercase();
     let proj = join_projections(projection, "JOIN")?;
-    let post_filters_bytes = encode_filters(filters)?;
 
     Ok(Box::pin(async move {
         let left_result = engine
@@ -236,6 +221,23 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
                 ))
             })
             .collect::<Result<Vec<_>, LiteError>>()?;
+        let resolve = |key: &str| super::join_input::resolve_column(&left_input, &right_input, key);
+        let residual = condition
+            .as_ref()
+            .map(|condition| {
+                crate::query::expr_convert::convert_sql_expr_qualified(condition, &resolve)
+                    .map(super::join_predicate::expression)
+            })
+            .transpose()?;
+        let post_filters = super::join_predicate::compile(&filters, &resolve)?;
+        let post_filters_bytes =
+            zerompk::to_msgpack_vec(&post_filters).map_err(|error| LiteError::Serialization {
+                detail: format!("encode JOIN filters: {error}"),
+            })?;
+        let mut left_columns: Vec<_> = left_input.fields.iter().cloned().collect();
+        let mut right_columns: Vec<_> = right_input.fields.iter().cloned().collect();
+        left_columns.sort();
+        right_columns.sort();
         let left_bytes = left_input.encode()?;
         let right_bytes = right_input.encode()?;
 
@@ -249,6 +251,10 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
                 limit,
                 projection: &proj,
                 post_filters: &post_filters_bytes,
+                residual: residual.as_ref(),
+                left_columns: &left_columns,
+                right_columns: &right_columns,
+                sql_limit: Some(limit),
             },
             &engine.crs_context(),
         )
@@ -407,3 +413,7 @@ pub(super) fn lower_subquery<'a, S: StorageEngine + 'a>(
         )
     }))
 }
+
+#[cfg(test)]
+#[path = "join_semantics_tests.rs"]
+mod join_semantics_tests;

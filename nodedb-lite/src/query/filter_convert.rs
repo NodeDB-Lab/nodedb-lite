@@ -243,10 +243,18 @@ fn combine_arms(
 /// equivalent `QExpr::BinaryOp` so that `And`/`Or`/`Not` subtrees that mix
 /// primitives and expressions work correctly.
 pub(crate) fn filter_to_qexpr(f: &Filter) -> Result<QExpr, LiteError> {
+    filter_to_qexpr_with(f, &convert_sql_expr, &|field| Ok(field.to_string()))
+}
+
+pub(crate) fn filter_to_qexpr_with(
+    f: &Filter,
+    convert_expr: &dyn Fn(&nodedb_sql::types_expr::SqlExpr) -> Result<QExpr, LiteError>,
+    resolve: &dyn Fn(&str) -> Result<String, LiteError>,
+) -> Result<QExpr, LiteError> {
     use nodedb_query::expr::types::BinaryOp;
     match &f.expr {
         FilterExpr::Comparison { field, op, value } => {
-            let left = QExpr::Column(field.clone());
+            let left = QExpr::Column(resolve(field)?);
             let right = QExpr::Literal(sql_value_to_value(value)?);
             let qop = match op {
                 CompareOp::Eq => BinaryOp::Eq,
@@ -264,7 +272,7 @@ pub(crate) fn filter_to_qexpr(f: &Filter) -> Result<QExpr, LiteError> {
         }
         FilterExpr::InList { field, values } => {
             // Rewrite as OR of equality checks.
-            let col = QExpr::Column(field.clone());
+            let col = QExpr::Column(resolve(field)?);
             let arms: Result<Vec<QExpr>, LiteError> = values
                 .iter()
                 .map(|v| {
@@ -279,7 +287,7 @@ pub(crate) fn filter_to_qexpr(f: &Filter) -> Result<QExpr, LiteError> {
             Ok(combine_arms(arms?, BinaryOp::Or, false))
         }
         FilterExpr::Between { field, low, high } => {
-            let col = QExpr::Column(field.clone());
+            let col = QExpr::Column(resolve(field)?);
             let lo = QExpr::Literal(sql_value_to_value(low)?);
             let hi = QExpr::Literal(sql_value_to_value(high)?);
             let gte = QExpr::BinaryOp {
@@ -299,30 +307,36 @@ pub(crate) fn filter_to_qexpr(f: &Filter) -> Result<QExpr, LiteError> {
             })
         }
         FilterExpr::IsNull { field } => Ok(QExpr::IsNull {
-            expr: Box::new(QExpr::Column(field.clone())),
+            expr: Box::new(QExpr::Column(resolve(field)?)),
             negated: false,
         }),
         FilterExpr::IsNotNull { field } => Ok(QExpr::IsNull {
-            expr: Box::new(QExpr::Column(field.clone())),
+            expr: Box::new(QExpr::Column(resolve(field)?)),
             negated: true,
         }),
         FilterExpr::And(sub) => {
-            let arms: Result<Vec<QExpr>, LiteError> = sub.iter().map(filter_to_qexpr).collect();
+            let arms: Result<Vec<QExpr>, LiteError> = sub
+                .iter()
+                .map(|f| filter_to_qexpr_with(f, convert_expr, resolve))
+                .collect();
             Ok(combine_arms(arms?, BinaryOp::And, true))
         }
         FilterExpr::Or(sub) => {
-            let arms: Result<Vec<QExpr>, LiteError> = sub.iter().map(filter_to_qexpr).collect();
+            let arms: Result<Vec<QExpr>, LiteError> = sub
+                .iter()
+                .map(|f| filter_to_qexpr_with(f, convert_expr, resolve))
+                .collect();
             Ok(combine_arms(arms?, BinaryOp::Or, false))
         }
         FilterExpr::Not(inner) => {
-            let inner_q = filter_to_qexpr(inner)?;
+            let inner_q = filter_to_qexpr_with(inner, convert_expr, resolve)?;
             Ok(QExpr::BinaryOp {
                 left: Box::new(inner_q),
                 op: BinaryOp::Eq,
                 right: Box::new(QExpr::Literal(Value::Bool(false))),
             })
         }
-        FilterExpr::Expr(sql_expr) => convert_sql_expr(sql_expr),
+        FilterExpr::Expr(sql_expr) => convert_expr(sql_expr),
     }
 }
 

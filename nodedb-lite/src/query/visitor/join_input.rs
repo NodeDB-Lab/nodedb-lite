@@ -11,7 +11,8 @@ use crate::error::LiteError;
 
 pub(super) struct JoinInput {
     rows: Vec<HashMap<String, Value>>,
-    fields: HashSet<String>,
+    pub(super) fields: HashSet<String>,
+    dynamic_qualifiers: HashSet<String>,
     qualifier: Option<String>,
 }
 
@@ -37,7 +38,20 @@ impl JoinInput {
         let qualifier = qualifier(plan);
         let document_envelope = shape != RowShape::Relational;
         let mut rows = Vec::with_capacity(result.rows.len());
-        let mut fields = HashSet::new();
+        let mut fields: HashSet<String> = if document_envelope {
+            HashSet::new()
+        } else {
+            result
+                .columns
+                .iter()
+                .map(|field| match &qualifier {
+                    Some(qualifier) => format!("{qualifier}.{field}"),
+                    None => field.clone(),
+                })
+                .collect()
+        };
+        let mut dynamic_qualifiers = HashSet::new();
+        collect_dynamic_qualifiers(plan, &mut dynamic_qualifiers);
         for row in result.rows {
             let values = if document_envelope {
                 let Value::Object(values) = shape.row_value(&result.columns, &row)? else {
@@ -66,6 +80,7 @@ impl JoinInput {
         Ok(Self {
             rows,
             fields,
+            dynamic_qualifiers,
             qualifier,
         })
     }
@@ -91,12 +106,14 @@ impl JoinInput {
                 return Ok(field.clone());
             }
         }
-        // An empty schemaless input has no observed field schema.
-        if self.rows.is_empty() {
-            return Ok(match &self.qualifier {
-                Some(qualifier) if !key.contains('.') => format!("{qualifier}.{key}"),
-                _ => key.to_string(),
-            });
+        if let Some((qualifier, _)) = key.split_once('.') {
+            if self.dynamic_qualifiers.contains(qualifier) {
+                return Ok(key.to_string());
+            }
+        } else if let Some(qualifier) = &self.qualifier
+            && self.dynamic_qualifiers.contains(qualifier)
+        {
+            return Ok(format!("{qualifier}.{key}"));
         }
         Err(LiteError::BadRequest {
             detail: format!(
@@ -110,6 +127,72 @@ impl JoinInput {
             detail: format!("encode JOIN input rows: {error}"),
         })
     }
+}
+
+fn collect_dynamic_qualifiers(plan: &SqlPlan, names: &mut HashSet<String>) {
+    match plan {
+        SqlPlan::Scan {
+            collection,
+            alias,
+            engine: nodedb_sql::types::EngineType::DocumentSchemaless,
+            ..
+        }
+        | SqlPlan::PointGet {
+            collection,
+            alias,
+            engine: nodedb_sql::types::EngineType::DocumentSchemaless,
+            ..
+        } => {
+            names.insert(alias.as_deref().unwrap_or(collection).to_string());
+        }
+        SqlPlan::Join { left, right, .. } => {
+            collect_dynamic_qualifiers(left, names);
+            collect_dynamic_qualifiers(right, names);
+        }
+        SqlPlan::Cte(plan) => collect_dynamic_qualifiers(&plan.outer, names),
+        SqlPlan::Subquery { input, .. } => collect_dynamic_qualifiers(input, names),
+        _ => {}
+    }
+}
+
+pub(super) fn resolve_column(
+    left: &JoinInput,
+    right: &JoinInput,
+    key: &str,
+) -> Result<String, LiteError> {
+    if left.fields.contains(key) && right.fields.contains(key) {
+        return Err(LiteError::BadRequest {
+            detail: format!("JOIN column '{key}' matches both inputs. Qualify the column"),
+        });
+    }
+    if left.fields.contains(key) || right.fields.contains(key) {
+        return Ok(key.into());
+    }
+    if key.contains('.') {
+        return left
+            .resolve_key(key, "left")
+            .or_else(|_| right.resolve_key(key, "right"));
+    }
+    let candidates: HashSet<_> = left
+        .fields
+        .iter()
+        .chain(right.fields.iter())
+        .filter(|field| {
+            field
+                .rsplit_once('.')
+                .is_some_and(|(_, column)| column == key)
+        })
+        .collect();
+    if candidates.len() == 1
+        && let Some(column) = candidates.into_iter().next()
+    {
+        return Ok(column.clone());
+    }
+    Err(LiteError::BadRequest {
+        detail: format!(
+            "JOIN column '{key}' is absent or ambiguous. Qualify an existing input column"
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -127,6 +210,45 @@ mod tests {
             ],
             fields: fields.iter().map(|field| (*field).into()).collect(),
             qualifier: None,
+            dynamic_qualifiers: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn schemaless_point_inputs_allow_missing_fields_only_for_their_qualifier() {
+        let plan = SqlPlan::PointGet {
+            collection: "documents".into(),
+            alias: Some("d".into()),
+            engine: EngineType::DocumentSchemaless,
+            key_column: "id".into(),
+            key_value: nodedb_sql::types_expr::SqlValue::String("one".into()),
+            projection: Vec::new(),
+        };
+        for rows in [Vec::new(), vec![vec![Value::String("one".into())]]] {
+            let input = JoinInput::new(
+                &plan,
+                QueryResult {
+                    columns: vec!["id".into()],
+                    rows,
+                    rows_affected: 0,
+                    command: None,
+                },
+                RowShape::Relational,
+            )
+            .expect("point input");
+            assert_eq!(
+                input
+                    .resolve_key("d.optional", "left")
+                    .expect("optional key"),
+                "d.optional"
+            );
+            assert_eq!(
+                input
+                    .resolve_key("optional", "left")
+                    .expect("optional bare key"),
+                "d.optional"
+            );
+            assert!(input.resolve_key("wrong.optional", "left").is_err());
         }
     }
 
@@ -146,6 +268,17 @@ mod tests {
             input(&["left.value"]).resolve_key("tenant", "left"),
             Err(LiteError::BadRequest { .. })
         ));
+    }
+
+    #[test]
+    fn bare_predicate_columns_reject_duplicate_exact_names() {
+        assert!(resolve_column(&input(&["value"]), &input(&["value"]), "value").is_err());
+        assert_eq!(
+            resolve_column(&input(&["value"]), &input(&["r.value"]), "value")
+                .expect("exact column"),
+            "value"
+        );
+        assert!(resolve_column(&input(&["l.value"]), &input(&["r.value"]), "value").is_err());
     }
 
     #[test]

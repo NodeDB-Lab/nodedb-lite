@@ -11,9 +11,8 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::common::{
-    apply_filters, apply_projection, decode_filters, hash_join, maps_to_result, scan_collection,
-};
+use super::common::scan_collection_with_columns;
+
 use super::spec::{CollectionSide, JoinSpec};
 
 pub async fn execute_hash_join<S: StorageEngine>(
@@ -23,48 +22,32 @@ pub async fn execute_hash_join<S: StorageEngine>(
     spec: &JoinSpec<'_>,
 ) -> Result<QueryResult, LiteError> {
     // A hash join carries no system-time scope: it reads current rows.
-    let left_rows = scan_collection(engine, left.collection, SystemTimeScope::Current).await?;
-    let right_rows = scan_collection(engine, right.collection, SystemTimeScope::Current).await?;
+    let (left_columns, left_rows) =
+        scan_collection_with_columns(engine, left.collection, SystemTimeScope::Current).await?;
+    let (right_columns, right_rows) =
+        scan_collection_with_columns(engine, right.collection, SystemTimeScope::Current).await?;
 
-    let (left_keys, right_keys) = spec.split_keys();
-
-    let joined = hash_join(
-        right_rows,
-        left_rows,
-        &right_keys,
-        &left_keys,
-        spec.join_type,
-        right.alias,
-        spec.effective_limit(),
-    );
-
-    // Apply left alias prefix to left columns (post-join).
-    let joined = if let Some(alias) = left.alias {
-        joined
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|(k, v)| {
-                        // Only prefix keys that don't already have a dot (right alias already applied).
-                        if !k.contains('.') {
-                            (format!("{alias}.{k}"), v)
-                        } else {
-                            (k, v)
-                        }
-                    })
-                    .collect()
-            })
-            .collect()
-    } else {
-        joined
+    let spec = JoinSpec {
+        left_columns: if spec.left_columns.is_empty() {
+            &left_columns
+        } else {
+            spec.left_columns
+        },
+        right_columns: if spec.right_columns.is_empty() {
+            &right_columns
+        } else {
+            spec.right_columns
+        },
+        ..*spec
     };
-
-    let pf = decode_filters(spec.post_filters)?;
-    let joined = apply_filters(joined, &pf, &engine.crs_context())?;
-
-    let joined = apply_projection(joined, spec.projection);
-
-    Ok(maps_to_result(joined))
+    super::emission::execute(
+        left_rows,
+        right_rows,
+        right.alias,
+        left.alias,
+        &spec,
+        &engine.crs_context(),
+    )
 }
 
 #[cfg(test)]
@@ -110,7 +93,8 @@ mod tests {
             "inner",
             None,
             usize::MAX,
-        );
+        )
+        .expect("join");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["name"], Value::String("Alice".into()));
     }
@@ -133,7 +117,8 @@ mod tests {
             "left",
             None,
             usize::MAX,
-        );
+        )
+        .expect("join");
         assert_eq!(result.len(), 2);
     }
 
@@ -152,7 +137,8 @@ mod tests {
             "semi",
             None,
             usize::MAX,
-        );
+        )
+        .expect("join");
         assert_eq!(result.len(), 1);
         assert!(result[0].contains_key("id"));
         // Semi join must not include right-side columns.

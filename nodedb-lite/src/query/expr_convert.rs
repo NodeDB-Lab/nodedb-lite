@@ -27,7 +27,7 @@ use crate::query::filter_convert::sql_value_to_value;
 ///
 /// A subquery or a wildcard has no evaluator form and is a `BadRequest`.
 pub(crate) fn convert_sql_expr(expr: &SExpr) -> Result<QExpr, LiteError> {
-    convert(expr, &[])
+    convert(expr, &[], false, None)
 }
 
 /// [`convert_sql_expr`] for an expression that reads a joined source row.
@@ -40,18 +40,33 @@ pub(crate) fn convert_sql_expr_with_source(
     expr: &SExpr,
     source_refs: &[String],
 ) -> Result<QExpr, LiteError> {
-    convert(expr, source_refs)
+    convert(expr, source_refs, false, None)
 }
 
-fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
+type ColumnResolver<'a> = dyn Fn(&str) -> Result<String, LiteError> + 'a;
+
+pub(crate) fn convert_sql_expr_qualified(
+    expr: &SExpr,
+    resolve: &ColumnResolver<'_>,
+) -> Result<QExpr, LiteError> {
+    convert(expr, &[], true, Some(resolve))
+}
+
+fn convert(
+    expr: &SExpr,
+    source_refs: &[String],
+    qualified: bool,
+    resolve: Option<&ColumnResolver<'_>>,
+) -> Result<QExpr, LiteError> {
     match expr {
         // `EXCLUDED.col` (`INSERT ... ON CONFLICT DO UPDATE`) resolves
         // against the incoming row via `eval_with_excluded`, mirroring
         // Origin's `sql_expr_to_bridge_expr`.
         SExpr::Column { table, name }
-            if table
-                .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("excluded")) =>
+            if !qualified
+                && table
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("excluded")) =>
         {
             Ok(QExpr::ExcludedColumn(name.clone()))
         }
@@ -62,7 +77,20 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
             let alias = source_refs.first().map_or(table.as_str(), String::as_str);
             Ok(QExpr::Column(format!("{alias}.{name}")))
         }
-        SExpr::Column { name, .. } => Ok(QExpr::Column(name.clone())),
+        SExpr::Column {
+            table: Some(table),
+            name,
+        } if qualified => {
+            let key = format!("{table}.{name}");
+            Ok(QExpr::Column(match resolve {
+                Some(resolve) => resolve(&key)?,
+                None => key,
+            }))
+        }
+        SExpr::Column { name, .. } => Ok(QExpr::Column(match resolve {
+            Some(resolve) => resolve(name)?,
+            None => name.clone(),
+        })),
 
         SExpr::Literal(v) => {
             let val = sql_value_to_value(v)?;
@@ -70,8 +98,8 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
         }
 
         SExpr::BinaryOp { left, op, right } => {
-            let ql = convert(left, source_refs)?;
-            let qr = convert(right, source_refs)?;
+            let ql = convert(left, source_refs, qualified, resolve)?;
+            let qr = convert(right, source_refs, qualified, resolve)?;
             let qop = convert_binary_op(*op)?;
             Ok(QExpr::BinaryOp {
                 left: Box::new(ql),
@@ -81,7 +109,7 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
         }
 
         SExpr::UnaryOp { op, expr } => {
-            let inner = convert(expr, source_refs)?;
+            let inner = convert(expr, source_refs, qualified, resolve)?;
             match op {
                 UnaryOp::Neg => Ok(QExpr::Negate(Box::new(inner))),
                 UnaryOp::Not => Ok(QExpr::BinaryOp {
@@ -93,8 +121,10 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
         }
 
         SExpr::Function { name, args, .. } => {
-            let qargs: Result<Vec<QExpr>, LiteError> =
-                args.iter().map(|a| convert(a, source_refs)).collect();
+            let qargs: Result<Vec<QExpr>, LiteError> = args
+                .iter()
+                .map(|a| convert(a, source_refs, qualified, resolve))
+                .collect();
             Ok(QExpr::Function {
                 name: name.clone(),
                 args: qargs?,
@@ -108,15 +138,20 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
         } => {
             let qoperand = operand
                 .as_ref()
-                .map(|e| convert(e, source_refs).map(Box::new))
+                .map(|e| convert(e, source_refs, qualified, resolve).map(Box::new))
                 .transpose()?;
             let qwhen: Result<Vec<(QExpr, QExpr)>, LiteError> = when_then
                 .iter()
-                .map(|(cond, val)| Ok((convert(cond, source_refs)?, convert(val, source_refs)?)))
+                .map(|(cond, val)| {
+                    Ok((
+                        convert(cond, source_refs, qualified, resolve)?,
+                        convert(val, source_refs, qualified, resolve)?,
+                    ))
+                })
                 .collect();
             let qelse = else_expr
                 .as_ref()
-                .map(|e| convert(e, source_refs).map(Box::new))
+                .map(|e| convert(e, source_refs, qualified, resolve).map(Box::new))
                 .transpose()?;
             Ok(QExpr::Case {
                 operand: qoperand,
@@ -126,7 +161,7 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
         }
 
         SExpr::Cast { expr, to_type } => {
-            let inner = convert(expr, source_refs)?;
+            let inner = convert(expr, source_refs, qualified, resolve)?;
             let ct = convert_cast_type(to_type)?;
             Ok(QExpr::Cast {
                 expr: Box::new(inner),
@@ -135,7 +170,7 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
         }
 
         SExpr::IsNull { expr, negated } => {
-            let inner = convert(expr, source_refs)?;
+            let inner = convert(expr, source_refs, qualified, resolve)?;
             Ok(QExpr::IsNull {
                 expr: Box::new(inner),
                 negated: *negated,
@@ -147,7 +182,7 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
             list,
             negated,
         } => {
-            let target = convert(expr, source_refs)?;
+            let target = convert(expr, source_refs, qualified, resolve)?;
             let (eq_op, combine_op) = if *negated {
                 (QBinaryOp::NotEq, QBinaryOp::And)
             } else {
@@ -158,7 +193,7 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
                 let test = QExpr::BinaryOp {
                     left: Box::new(target.clone()),
                     op: eq_op,
-                    right: Box::new(convert(item, source_refs)?),
+                    right: Box::new(convert(item, source_refs, qualified, resolve)?),
                 };
                 lowered = Some(match lowered {
                     None => test,
@@ -178,9 +213,9 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
             high,
             negated,
         } => {
-            let e = convert(expr, source_refs)?;
-            let lo = convert(low, source_refs)?;
-            let hi = convert(high, source_refs)?;
+            let e = convert(expr, source_refs, qualified, resolve)?;
+            let lo = convert(low, source_refs, qualified, resolve)?;
+            let hi = convert(high, source_refs, qualified, resolve)?;
             let (low_op, high_op, combine_op) = if *negated {
                 (QBinaryOp::Lt, QBinaryOp::Gt, QBinaryOp::Or)
             } else {
@@ -210,7 +245,10 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
             let name = if *case_insensitive { "ilike" } else { "like" };
             let call = QExpr::Function {
                 name: name.into(),
-                args: vec![convert(expr, source_refs)?, convert(pattern, source_refs)?],
+                args: vec![
+                    convert(expr, source_refs, qualified, resolve)?,
+                    convert(pattern, source_refs, qualified, resolve)?,
+                ],
             };
             Ok(if *negated {
                 QExpr::Negate(Box::new(call))
@@ -222,7 +260,7 @@ fn convert(expr: &SExpr, source_refs: &[String]) -> Result<QExpr, LiteError> {
         SExpr::ArrayLiteral(elems) => {
             let lowered = elems
                 .iter()
-                .map(|e| convert(e, source_refs))
+                .map(|e| convert(e, source_refs, qualified, resolve))
                 .collect::<Result<Vec<QExpr>, LiteError>>()?;
             let literals: Option<Vec<nodedb_types::Value>> = lowered
                 .iter()

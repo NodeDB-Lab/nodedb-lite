@@ -14,7 +14,10 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::common::{maps_to_result, merge_rows, scan_collection};
+use super::common::{
+    columns_with_rows, join_key, maps_to_result_with_columns, merge_rows,
+    scan_collection_with_columns,
+};
 use crate::query::query_ops::aggregate::value_cmp;
 
 /// Inputs of a sort-merge join of two collections.
@@ -42,8 +45,10 @@ pub async fn execute_sort_merge_join<S: StorageEngine>(
         pre_sorted,
         scope,
     } = spec;
-    let mut left_rows = scan_collection(engine, left_collection, scope).await?;
-    let mut right_rows = scan_collection(engine, right_collection, scope).await?;
+    let (mut columns, mut left_rows) =
+        scan_collection_with_columns(engine, left_collection, scope).await?;
+    let (right_columns, mut right_rows) =
+        scan_collection_with_columns(engine, right_collection, scope).await?;
 
     let left_keys: Vec<String> = on.iter().map(|(l, _)| l.clone()).collect();
     let right_keys: Vec<String> = on.iter().map(|(_, r)| r.clone()).collect();
@@ -54,6 +59,11 @@ pub async fn execute_sort_merge_join<S: StorageEngine>(
     }
 
     let effective_limit = if limit == 0 { usize::MAX } else { limit };
+    columns = columns_with_rows(&columns, &left_rows);
+    if !matches!(join_type, "semi" | "anti") {
+        columns.extend(right_columns);
+        columns.extend(columns_with_rows(&[], &right_rows));
+    }
     let output = merge_sorted(
         left_rows,
         right_rows,
@@ -62,13 +72,7 @@ pub async fn execute_sort_merge_join<S: StorageEngine>(
         join_type,
         effective_limit,
     );
-    Ok(maps_to_result(output))
-}
-
-fn row_key(row: &HashMap<String, Value>, keys: &[String]) -> Vec<Value> {
-    keys.iter()
-        .map(|k| row.get(k).cloned().unwrap_or(Value::Null))
-        .collect()
+    Ok(maps_to_result_with_columns(output, columns))
 }
 
 fn compare_row_keys(
@@ -113,11 +117,11 @@ fn merge_sorted(
     let mut right_matched = vec![false; right.len()];
 
     while li < left.len() && output.len() < limit {
-        let lk = row_key(&left[li], left_keys);
+        let lk = join_key(&left[li], left_keys);
 
         // Advance right past rows with smaller keys.
         while ri < right.len() {
-            let rk = row_key(&right[ri], right_keys);
+            let rk = join_key(&right[ri], right_keys);
             if key_cmp(&rk, &lk) != std::cmp::Ordering::Less {
                 break;
             }
@@ -127,8 +131,8 @@ fn merge_sorted(
         // Collect all right rows matching the current left key.
         let mut match_ri = ri;
         let mut matched = false;
-        while match_ri < right.len() {
-            let rk = row_key(&right[match_ri], right_keys);
+        while !lk.iter().any(|value| matches!(value, Value::Null)) && match_ri < right.len() {
+            let rk = join_key(&right[match_ri], right_keys);
             if key_cmp(&rk, &lk) != std::cmp::Ordering::Equal {
                 break;
             }
@@ -137,16 +141,10 @@ fn merge_sorted(
 
             match join_type {
                 "semi" => {
-                    if output.is_empty()
-                        || !output
-                            .last()
-                            .map(|r: &HashMap<String, Value>| row_key(r, left_keys) == lk)
-                            .unwrap_or(false)
-                    {
-                        output.push(left[li].clone());
-                    }
+                    output.push(left[li].clone());
+                    break;
                 }
-                "anti" => {}
+                "anti" => break,
                 _ => {
                     let merged = merge_rows(&left[li], &right[match_ri], None);
                     output.push(merged);
@@ -174,7 +172,7 @@ fn merge_sorted(
     }
 
     // Unmatched right rows for right/full outer.
-    if join_type == "right" || join_type == "full" {
+    if output.len() < limit && (join_type == "right" || join_type == "full") {
         for (idx, right_row) in right.iter().enumerate() {
             if !right_matched[idx] {
                 output.push(right_row.clone());
@@ -202,6 +200,64 @@ mod tests {
     }
 
     #[test]
+    fn sort_merge_anti_discards_duplicate_matches_and_keeps_each_unmatched_row() {
+        let mut left = vec![row(&[("l.key", Value::Integer(1))]); 1024];
+        left.extend([
+            row(&[("l.key", Value::Integer(2))]),
+            row(&[("l.key", Value::Integer(2))]),
+        ]);
+        let right = vec![row(&[("r.key", Value::Integer(1))]); 1024];
+        let result = merge_sorted(
+            left,
+            right,
+            &["l.key".into()],
+            &["r.key".into()],
+            "anti",
+            usize::MAX,
+        );
+        assert_eq!(
+            result,
+            [
+                row(&[("l.key", Value::Integer(2))]),
+                row(&[("l.key", Value::Integer(2))])
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_merge_null_keys_and_duplicate_semi_rows_match_hash_semantics() {
+        for kind in ["inner", "left", "right", "full", "semi", "anti"] {
+            let left = vec![
+                row(&[("l.key", Value::Null)]),
+                row(&[("l.key", Value::Integer(1))]),
+                row(&[("l.key", Value::Integer(1))]),
+            ];
+            let right = vec![
+                row(&[("r.key", Value::Null)]),
+                row(&[("r.key", Value::Integer(1))]),
+            ];
+            let mut left = left;
+            let mut right = right;
+            let left_keys = ["l.key".into()];
+            let right_keys = ["r.key".into()];
+            left.sort_by(|a, b| compare_row_keys(a, b, &left_keys));
+            right.sort_by(|a, b| compare_row_keys(a, b, &right_keys));
+            let expected = super::super::common::hash_join(
+                right.clone(),
+                left.clone(),
+                &right_keys,
+                &left_keys,
+                kind,
+                None,
+                usize::MAX,
+            )
+            .expect("hash join");
+            let merged = merge_sorted(left, right, &left_keys, &right_keys, kind, usize::MAX);
+            assert_eq!(merged, expected, "{kind}");
+        }
+    }
+
+    #[test]
     fn sort_merge_pre_sorted_both_sides() {
         // Both sides are pre-sorted by "id".
         let left = vec![
@@ -213,7 +269,6 @@ mod tests {
             row(&[("rid", Value::Integer(1)), ("rv", Value::Integer(100))]),
             row(&[("rid", Value::Integer(3)), ("rv", Value::Integer(300))]),
         ];
-        let on = vec![("id".to_string(), "rid".to_string())];
         let result = merge_sorted(
             left,
             right,
@@ -235,6 +290,5 @@ mod tests {
             .collect();
         assert!(vals.contains(&100));
         assert!(vals.contains(&300));
-        let _ = on;
     }
 }

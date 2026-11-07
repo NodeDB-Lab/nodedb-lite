@@ -206,6 +206,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         limit: lim,
                         projection: &proj,
                         post_filters: &pf,
+                        ..JoinSpec::default()
                     },
                 )
                 .await
