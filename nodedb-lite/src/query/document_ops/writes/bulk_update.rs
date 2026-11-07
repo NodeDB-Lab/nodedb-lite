@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::super::history_writes::HistoryWrite;
 use super::super::is_strict;
 use super::super::reads::{loro_value_to_ndb_value, ndb_value_to_loro};
 use super::super::write_helpers::{affected, strict_schema};
 use super::UpdateValue;
-use crate::engine::crdt::{CrdtRowOp, CrdtRowWrite};
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::assignments::{coerce_to_columns, has_expr, resolve_updates, row_object};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{reindex_documents, reindex_strict_rows};
+use crate::query::text_index::{reindex_documents_at, reindex_strict_rows};
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -92,60 +93,56 @@ pub(crate) async fn bulk_update_admitted<S: StorageEngine>(
         reindex_strict_rows(engine, collection, &pks).await?;
         Ok(affected(affected_n, "UPDATE"))
     } else {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let ids = crdt.list_ids(collection);
-        let mut row_fields: Vec<Vec<(String, loro::LoroValue)>> = Vec::with_capacity(ids.len());
-        for id in &ids {
-            let resolved = match &shared {
-                Some(resolved) => resolved.clone(),
-                None => {
-                    let current = match crdt.read(collection, id) {
-                        Some(val) => loro_value_to_ndb_value(&val),
-                        None => Value::Object(HashMap::new()),
-                    };
-                    resolve_updates(updates, &current, &engine.crs_context())?
-                }
-            };
-            row_fields.push(
-                resolved
-                    .into_iter()
-                    .map(|(k, v)| (k, ndb_value_to_loro(v)))
-                    .collect(),
-            );
-        }
-        let slices: Vec<Vec<(&str, loro::LoroValue)>> = row_fields
-            .iter()
-            .map(|fields| {
-                fields
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect()
-            })
-            .collect();
-        let rows: Vec<CrdtRowOp<'_>> = ids
-            .iter()
-            .zip(&slices)
-            .map(|(id, fields)| {
-                (
-                    CrdtRowWrite::SetFields,
-                    collection,
-                    id.as_str(),
-                    fields.as_slice(),
-                )
-            })
-            .collect();
-        crdt.check_unique_writes(&rows)?;
-        let mut affected_n: u64 = 0;
-        for (id, fields) in ids.iter().zip(&slices) {
-            // A merge: fields the update does not assign keep their values.
-            crdt.set_fields_deferred(collection, id, fields)?;
-            affected_n += 1;
-        }
-        crdt.flush_deltas().map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
-        drop(crdt);
-        reindex_documents(engine, collection, ids.iter().map(String::as_str))?;
+        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+        let ids = {
+            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            let ids = crdt.list_ids(collection);
+            let mut row_fields: Vec<Vec<(String, loro::LoroValue)>> = Vec::with_capacity(ids.len());
+            for id in &ids {
+                let resolved = match &shared {
+                    Some(resolved) => resolved.clone(),
+                    None => {
+                        let current = match crdt.read(collection, id) {
+                            Some(val) => loro_value_to_ndb_value(&val),
+                            None => Value::Object(HashMap::new()),
+                        };
+                        resolve_updates(updates, &current, &engine.crs_context())?
+                    }
+                };
+                row_fields.push(
+                    resolved
+                        .into_iter()
+                        .map(|(k, v)| (k, ndb_value_to_loro(v)))
+                        .collect(),
+                );
+            }
+            let slices: Vec<Vec<(&str, loro::LoroValue)>> = row_fields
+                .iter()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.clone()))
+                        .collect()
+                })
+                .collect();
+            let rows: Vec<_> = ids
+                .iter()
+                .zip(&slices)
+                .map(|(id, fields)| (id.as_str(), CrdtUnitWrite::SetFields(fields)))
+                .collect();
+            history.apply(&mut crdt, collection, &rows)?;
+            ids
+        };
+        let affected_n = ids.len() as u64;
+        history
+            .record(engine, collection, ids.iter().map(String::as_str))
+            .await?;
+        reindex_documents_at(
+            engine,
+            collection,
+            ids.iter().map(String::as_str),
+            history.ordinal(),
+        )?;
         Ok(affected(affected_n, "UPDATE"))
     }
 }

@@ -214,15 +214,22 @@ pub fn index_row_text(
     values: &[Value],
     fts: &Mutex<FtsCollectionManager>,
 ) -> Result<(), LiteError> {
-    let text_columns: HashMap<String, Value> = columns
+    let text_columns = row_text_fields(columns, values);
+    fts.lock_or_recover()
+        .index_document_fields(collection, row_id, &text_columns)
+        .map(|_| ())
+}
+
+pub(crate) fn row_text_fields(
+    columns: &[nodedb_types::columnar::ColumnDef],
+    values: &[Value],
+) -> HashMap<String, Value> {
+    columns
         .iter()
         .zip(values)
         .filter(|(col, _)| matches!(col.column_type, ColumnType::String))
         .map(|(col, val)| (col.name.clone(), val.clone()))
-        .collect();
-    fts.lock_or_recover()
-        .index_document_fields(collection, row_id, &text_columns)
-        .map(|_| ())
+        .collect()
 }
 
 /// Index a spatial-profile columnar row's Point geometry as a geohash in

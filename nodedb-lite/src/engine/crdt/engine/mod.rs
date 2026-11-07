@@ -15,6 +15,7 @@
 
 mod checkpoint;
 mod deferred;
+mod forget;
 mod index_hook;
 mod lifecycle;
 mod list_ops;
@@ -30,6 +31,7 @@ pub mod types;
 mod unit;
 
 pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind};
+pub use forget::ForgottenCollection;
 pub use lifecycle::TrackedImport;
 pub use types::{CrdtBatchOp, CrdtEngine, CrdtField, CrdtRowOp, CrdtRowWrite, PendingDelta};
 pub use unit::{CrdtUnit, CrdtUnitWrite};

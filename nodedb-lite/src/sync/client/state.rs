@@ -19,8 +19,16 @@ type PendingArrayAcks = std::collections::HashMap<String, ArrayAckMsg>;
 /// Pending array catch-up requests keyed by array name, sent in name order.
 type PendingArrayCatchups = std::collections::BTreeMap<String, ArrayCatchupRequestMsg>;
 
+/// What one in-flight mutation targets: collection, document id, and the
+/// collection incarnation it was stamped with.
+pub(super) type DeltaTarget = (String, String, Hlc);
+
+use nodedb_types::hlc::Hlc;
+
+use super::announce::AnnounceTracker;
 use super::array_push::ArrayPushWindow;
 use super::config::{SyncConfig, SyncState};
+use super::status::SyncFaults;
 use crate::sync::clock::VectorClock;
 use crate::sync::compensation::{CompensationHandler, CompensationRegistry};
 use crate::sync::flow_control::{FlowControlConfig, FlowController, SyncMetrics};
@@ -97,13 +105,18 @@ pub struct SyncClient {
     /// the epoch stays the same across reconnects and will still be fenced.
     /// In that case the operator must restart the db process to mint a new epoch.
     pub(crate) fenced: Arc<AtomicBool>,
-    /// Collection names already announced (via `CollectionSchema`, opcode
-    /// `0x13`) to Origin during the current session.
-    ///
-    /// Cleared whenever `session_id` is (re)set on handshake so each new
-    /// session re-announces every collection with pending deltas, mirroring
-    /// Origin's per-session announced set in `session_handler/announce.rs`.
-    pub(super) announced_collections: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Per-session `CollectionSchema` (opcode `0x13`) announce state: what
+    /// was sent, what Origin answered, and the retry backoff of each
+    /// retryable refusal. Reset on every accepted handshake.
+    pub(super) announces: Arc<Mutex<AnnounceTracker>>,
+    /// The incarnation Origin reported for each collection, by name. Loaded
+    /// from storage on connect. Every CRDT delta for a collection states it.
+    pub(super) incarnations: Arc<Mutex<std::collections::HashMap<String, Hlc>>>,
+    /// Faults the application must act on. Read by `sync_faults`.
+    pub(super) faults: Arc<Mutex<SyncFaults>>,
+    /// Set by a `TokenRefreshRequired` hint, cleared once a `TokenRefresh`
+    /// goes out.
+    pub(super) token_refresh_requested: Arc<AtomicBool>,
     /// Highest `RowPushMsg.sequence` applied so far, keyed by
     /// `(peer_id, collection)`.
     ///
@@ -123,14 +136,17 @@ pub struct SyncClient {
     /// is only allocated the first time a given collection is seen.
     pub(super) row_push_watermark:
         Arc<Mutex<std::collections::HashMap<u64, std::collections::HashMap<String, u64>>>>,
-    /// What each pushed mutation targets: `mutation_id → (collection, document_id)`.
+    /// What each pushed mutation targets:
+    /// `mutation_id → (collection, document_id, collection_incarnation)`.
     ///
     /// `DeltaAckMsg` and `DeltaRejectMsg` identify a delta by mutation id
     /// alone, so this is the only way a rejection can be reported to the
-    /// application against the row it refused. Entries are removed when the
-    /// mutation is acknowledged or rejected, so the map tracks the in-flight
-    /// window rather than growing with the session.
-    pub(super) delta_targets: Arc<Mutex<std::collections::HashMap<u64, (String, String)>>>,
+    /// application against the row it refused. The incarnation tells a stale
+    /// refusal for the held incarnation from one for an older incarnation.
+    /// Entries are removed when the mutation is acknowledged or rejected, so
+    /// the map tracks the in-flight window rather than growing with the
+    /// session.
+    pub(super) delta_targets: Arc<Mutex<std::collections::HashMap<u64, DeltaTarget>>>,
     /// `RowPushReject` frames waiting for the next push tick, one per
     /// `RowPush` this replica refused. Bounded by `ROW_PUSH_REJECT_CAP`.
     pub(super) pending_row_push_rejects: Arc<Mutex<Vec<RowPushRejectMsg>>>,
@@ -177,7 +193,10 @@ impl SyncClient {
             token_refresh_backoff_ms: Arc::new(Mutex::new(
                 crate::sync::client::token::TOKEN_REFRESH_MIN_BACKOFF_MS,
             )),
-            announced_collections: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            announces: Arc::new(Mutex::new(AnnounceTracker::default())),
+            incarnations: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            faults: Arc::new(Mutex::new(SyncFaults::default())),
+            token_refresh_requested: Arc::new(AtomicBool::new(false)),
             row_push_watermark: Arc::new(Mutex::new(std::collections::HashMap::new())),
             delta_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_row_push_rejects: Arc::new(Mutex::new(Vec::new())),
@@ -285,12 +304,6 @@ impl SyncClient {
     /// re-registration; if Origin still fences it the flag is set again.
     pub fn clear_fenced(&self) {
         self.fenced.store(false, Ordering::Release);
-    }
-
-    /// Access the per-session set of collections already announced via
-    /// `CollectionSchema` (opcode `0x13`).
-    pub(crate) fn announced_collections(&self) -> &Arc<Mutex<std::collections::HashSet<String>>> {
-        &self.announced_collections
     }
 
     /// Access the per-session array push state.

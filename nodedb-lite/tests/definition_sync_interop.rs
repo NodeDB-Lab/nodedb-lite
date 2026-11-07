@@ -207,10 +207,11 @@ async fn definition_sync_trigger_put() {
     )
     .await;
 
+    // Origin's trigger grammar puts the BEGIN body right after the header, with no AS.
     pg.execute(
         "CREATE OR REPLACE TRIGGER log_insert \
          AFTER INSERT ON trigger_test_col \
-         FOR EACH ROW AS BEGIN END",
+         FOR EACH ROW BEGIN END",
     )
     .await;
 

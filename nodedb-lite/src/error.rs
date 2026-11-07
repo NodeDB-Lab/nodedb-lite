@@ -1,7 +1,10 @@
 //! Error types for NodeDB-Lite.
 
 mod from_crdt;
+mod from_crs;
 mod from_sql;
+
+use from_crs::custom_crs_error;
 
 /// Errors specific to the Lite embedded engine.
 #[derive(Debug, thiserror::Error)]
@@ -158,6 +161,17 @@ pub enum LiteError {
     /// such as a document absent at the requested version. SQLSTATE `42704`.
     #[error("{object} does not exist")]
     UndefinedObject { object: String },
+
+    /// The user-defined CRS set refused a change. A code outside the user
+    /// range is a data exception. A live or dropped code already exists. A
+    /// drop of a code that is not live names an undefined object.
+    #[error(transparent)]
+    CustomCrs(#[from] nodedb_crs::CustomCrsError),
+
+    /// A drop refused while other definitions name `object`. `detail` names
+    /// every dependent. SQLSTATE `2BP01`.
+    #[error("{detail}")]
+    DependentObjectsExist { object: String, detail: String },
 
     /// The object exists, but not in the state the request needs, such as a
     /// CRDT version below the compaction boundary. SQLSTATE `55000`.
@@ -338,6 +352,10 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
                 NodeDbError::program_limit_exceeded(detail)
             }
             LiteError::UndefinedObject { object } => NodeDbError::undefined_object(object),
+            LiteError::CustomCrs(e) => custom_crs_error(e),
+            LiteError::DependentObjectsExist { object, detail } => {
+                NodeDbError::dependent_objects_exist(object, detail)
+            }
             LiteError::ObjectNotReady { object, detail } => {
                 NodeDbError::object_not_ready(object, detail)
             }

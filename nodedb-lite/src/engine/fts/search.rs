@@ -10,6 +10,7 @@ use nodedb_types::result::SearchResult;
 use nodedb_types::text_search::TextSearchParams;
 
 use crate::engine::crdt::CrdtEngine;
+use crate::engine::fts::manager::CutScope;
 use crate::engine::fts::state::FtsState;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
@@ -74,9 +75,42 @@ pub(crate) fn run_text_search(
             SearchResult {
                 id: r.doc_id,
                 node_id: None,
-                distance: 1.0 - (r.score / 20.0).min(1.0),
+                distance: score_distance(r.score),
                 metadata,
             }
         })
         .collect())
+}
+
+/// [`run_text_search`] at the cut `cut`, through the `field` index's cut
+/// view. A hit carries no metadata: the caller reads bodies at the cut.
+pub(crate) fn run_text_search_at(
+    fts_state: &FtsState,
+    collection: &str,
+    field: &str,
+    query: &str,
+    top_k: usize,
+    cut: CutScope<'_>,
+) -> Result<Vec<SearchResult>, LiteError> {
+    let raw = fts_state
+        .manager
+        .lock_or_recover()
+        .search_at(collection, field, query, top_k, cut)?;
+    Ok(raw
+        .into_iter()
+        .map(|r| SearchResult {
+            id: r.doc_id,
+            node_id: None,
+            distance: score_distance(r.score),
+            metadata: HashMap::new(),
+        })
+        .collect())
+}
+
+/// BM25 score at which a hit reaches distance `0.0`.
+const SCORE_AT_ZERO_DISTANCE: f32 = 20.0;
+
+/// The distance in `[0.0, 1.0]` of a BM25 `score`. Lower is better.
+fn score_distance(score: f32) -> f32 {
+    1.0 - (score / SCORE_AT_ZERO_DISTANCE).min(1.0)
 }

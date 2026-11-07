@@ -23,7 +23,7 @@ use nodedb_types::sync::wire::SyncMessageType;
 pub mod common;
 
 use common::mock_delegate::MockDelegate;
-use common::ws_origin::{MockOrigin, await_until, collect_frames_for, send_frame};
+use common::ws_origin::{MockOrigin, await_until, collect_frames_for, next_data_frame, send_frame};
 
 /// Window for observing outbound traffic. The push loop ticks every 100ms, so
 /// this covers several ticks — enough for a missing per-session dedup to show
@@ -426,7 +426,7 @@ async fn dispatch_row_push_carries_delete_explicitly() {
 
 /// A `CollectionSchema` (0x13) frame for a collection must be sent before the
 /// first `DeltaPush` frame for that collection, and later push ticks must NOT
-/// re-announce it (per-session dedup via `announced_collections`).
+/// re-announce it (per-session dedup via the announce tracker).
 #[tokio::test]
 async fn collection_schema_announced_before_first_delta_and_deduped() {
     let origin = MockOrigin::bind().await;
@@ -459,22 +459,32 @@ async fn collection_schema_announced_before_first_delta_and_deduped() {
     let _guard = spawn_loop(&client, &mock);
 
     let mut ws = origin.accept_handshaked().await;
-    let frames = collect_frames_for(&mut ws, PUSH_OBSERVATION_WINDOW).await;
+    let announce = next_data_frame(&mut ws).await.expect("the announce");
+    assert_eq!(announce.msg_type, SyncMessageType::CollectionSchema);
+    // Origin answers every announce with the collection's incarnation. The
+    // delta waits for that answer.
+    let mut answer: nodedb_types::sync::wire::CollectionSchemaSyncMsg =
+        announce.decode_body().expect("announce body");
+    answer.creation_hlc = nodedb_types::hlc::Hlc::new(4_000, 0);
+    send_frame(&mut ws, SyncMessageType::CollectionSchema, &answer).await;
+
+    let frames: Vec<_> = collect_frames_for(&mut ws, PUSH_OBSERVATION_WINDOW)
+        .await
+        .into_iter()
+        .filter(|f| f.msg_type != SyncMessageType::PingPong)
+        .collect();
+    let first = frames.first().expect("a delta frame after the answer");
+    assert_eq!(first.msg_type, SyncMessageType::DeltaPush);
+    let push: nodedb_types::sync::wire::DeltaPushMsg = first.decode_body().expect("push body");
+    assert_eq!(
+        push.collection_incarnation,
+        nodedb_types::hlc::Hlc::new(4_000, 0)
+    );
 
     assert!(
-        frames.len() >= 2,
-        "expected at least a schema frame followed by a delta frame, got {}",
-        frames.len()
-    );
-    assert_eq!(frames[0].msg_type, SyncMessageType::CollectionSchema);
-    assert_eq!(frames[1].msg_type, SyncMessageType::DeltaPush);
-
-    let schema_count = frames
-        .iter()
-        .filter(|f| f.msg_type == SyncMessageType::CollectionSchema)
-        .count();
-    assert_eq!(
-        schema_count, 1,
+        frames
+            .iter()
+            .all(|f| f.msg_type != SyncMessageType::CollectionSchema),
         "collection must be announced only once per session"
     );
 }

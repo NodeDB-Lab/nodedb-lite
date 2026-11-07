@@ -88,12 +88,17 @@ pub fn crc32c_of(data: &[u8]) -> u32 {
 }
 
 /// A `DeltaPushMsg` with correct CRC32C over `delta`.
+///
+/// `collection_incarnation` is the value Origin answered the collection's
+/// announce with. A test that never reaches the incarnation check passes
+/// `Hlc::ZERO`.
 pub fn push_msg_with_crc(
     collection: &str,
     document_id: &str,
     mutation_id: u64,
     peer_id: u64,
     delta: Vec<u8>,
+    collection_incarnation: nodedb_types::hlc::Hlc,
 ) -> DeltaPushMsg {
     let checksum = crc32c_of(&delta);
     DeltaPushMsg {
@@ -109,16 +114,19 @@ pub fn push_msg_with_crc(
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation,
     }
 }
 
-/// A `DeltaPushMsg` with checksum=0 (legacy / skip-CRC path).
+/// A `DeltaPushMsg` with checksum=0, which Origin rejects as a CRC mismatch. See
+/// [`push_msg_with_crc`] for `collection_incarnation`.
 pub fn push_msg_no_crc(
     collection: &str,
     document_id: &str,
     mutation_id: u64,
     peer_id: u64,
     delta: Vec<u8>,
+    collection_incarnation: nodedb_types::hlc::Hlc,
 ) -> DeltaPushMsg {
     DeltaPushMsg {
         collection: collection.into(),
@@ -133,6 +141,7 @@ pub fn push_msg_no_crc(
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation,
     }
 }
 

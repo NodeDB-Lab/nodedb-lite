@@ -88,7 +88,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Access the user-defined CRS catalog every expression and filter
-    /// evaluation resolves against. It is empty until a definition fills it.
+    /// evaluation resolves against. Open loads the stored set into it.
     pub fn crs_catalog(&self) -> &Arc<crate::crs::CrsCatalog> {
         self.query_engine.crs()
     }

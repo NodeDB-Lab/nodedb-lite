@@ -33,6 +33,12 @@ pub struct MockDelegate {
     kv_retired: std::sync::Mutex<Vec<u64>>,
     stream_acks: std::sync::Mutex<Vec<(u64, u64)>>,
     in_flight_clears: AtomicU64,
+    /// The stored collection incarnations. They outlive a client, as storage
+    /// outlives a restart.
+    incarnations: std::sync::Mutex<std::collections::HashMap<String, nodedb_types::hlc::Hlc>>,
+    /// Collections passed to `drop_collection_sync_state`, in order.
+    dropped_collections: std::sync::Mutex<Vec<String>>,
+    reannouncements: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Array catch-up, snapshot, and push-queue state.
     pub array: super::mock_array::MockArrayState,
 }
@@ -66,8 +72,28 @@ impl MockDelegate {
             kv_retired: std::sync::Mutex::new(Vec::new()),
             stream_acks: std::sync::Mutex::new(Vec::new()),
             in_flight_clears: AtomicU64::new(0),
+            incarnations: std::sync::Mutex::new(std::collections::HashMap::new()),
+            dropped_collections: std::sync::Mutex::new(Vec::new()),
+            reannouncements: std::sync::Mutex::new(std::collections::HashSet::new()),
             array: super::mock_array::MockArrayState::default(),
         }
+    }
+
+    /// The stored incarnation of `collection`, if any.
+    pub fn stored_incarnation(&self, collection: &str) -> Option<nodedb_types::hlc::Hlc> {
+        self.incarnations
+            .lock()
+            .expect("incarnations lock")
+            .get(collection)
+            .copied()
+    }
+
+    /// Collections whose local sync state was dropped, in order.
+    pub fn dropped_collections(&self) -> Vec<String> {
+        self.dropped_collections
+            .lock()
+            .expect("dropped_collections lock")
+            .clone()
     }
 
     /// Make `apply_remote_row` refuse every row with a serialization error.
@@ -208,7 +234,7 @@ impl SyncDelegate for MockDelegate {
         Ok(())
     }
 
-    fn import_remote(&self, collection: &str, data: &[u8]) {
+    async fn import_remote(&self, collection: &str, data: &[u8]) {
         self.imported
             .lock()
             .expect("imported lock")
@@ -410,6 +436,51 @@ impl SyncDelegate for MockDelegate {
             .expect("collection_metas lock")
             .get(name)
             .cloned()
+    }
+
+    async fn load_collection_incarnations(
+        &self,
+    ) -> std::collections::HashMap<String, nodedb_types::hlc::Hlc> {
+        self.incarnations.lock().expect("incarnations lock").clone()
+    }
+    async fn pending_collection_reannouncements(&self) -> Vec<String> {
+        self.reannouncements
+            .lock()
+            .expect("reannouncements lock")
+            .iter()
+            .cloned()
+            .collect()
+    }
+    async fn persist_collection_incarnation(
+        &self,
+        collection: &str,
+        incarnation: Option<nodedb_types::hlc::Hlc>,
+    ) -> Result<(), nodedb_types::error::NodeDbError> {
+        let mut reannouncements = self.reannouncements.lock().expect("reannouncements lock");
+        if incarnation.is_none() {
+            reannouncements.insert(collection.to_string());
+        } else {
+            reannouncements.remove(collection);
+        }
+        let mut stored = self.incarnations.lock().expect("incarnations lock");
+        match incarnation {
+            Some(hlc) => stored.insert(collection.to_string(), hlc),
+            None => stored.remove(collection),
+        };
+        Ok(())
+    }
+    async fn drop_collection_sync_state(
+        &self,
+        collection: &str,
+    ) -> Result<usize, nodedb_types::error::NodeDbError> {
+        self.dropped_collections
+            .lock()
+            .expect("dropped_collections lock")
+            .push(collection.to_string());
+        let mut pending = self.pending.lock().expect("pending lock");
+        let before = pending.len();
+        pending.retain(|delta| delta.collection != collection);
+        Ok(before - pending.len())
     }
 
     async fn persist_columnar_seq(

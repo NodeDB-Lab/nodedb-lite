@@ -282,17 +282,21 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             target_collection,
             source,
         } => {
-            let (source, limit) = copy_source("DocumentOp::InsertSelect", source)?;
+            let copy = copy_source("DocumentOp::InsertSelect", source)?;
             let target = target_collection.clone();
-            let source = source.to_string();
-            let limit = limit.unwrap_or(usize::MAX);
+            let source = copy.collection.to_string();
+            let limit = copy.limit.unwrap_or(usize::MAX);
+            let source_time = copy.system_time;
             Ok(Box::pin(async move {
                 document_ops::sets::insert_select_coordinated(
                     engine,
                     permit,
-                    target.as_str(),
-                    &source,
-                    limit,
+                    document_ops::sets::CopyRead {
+                        target_collection: target.as_str(),
+                        source_collection: &source,
+                        source_limit: limit,
+                        source_time,
+                    },
                 )
                 .await
             }))
@@ -327,8 +331,9 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         .into(),
                 });
             }
-            let source = join_source("DocumentOp::UpdateFromJoin", source, source_rows.as_deref())?
-                .to_string();
+            let (source, source_time) =
+                join_source("DocumentOp::UpdateFromJoin", source, source_rows.as_deref())?;
+            let source = source.to_string();
             let target = target_collection.clone();
             let alias = source_alias.clone();
             let target_join = target_join_col.clone();
@@ -344,6 +349,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         source_alias: &alias,
                         target_join_col: &target_join,
                         source_join_col: &source_join,
+                        source_time,
                     },
                     &updates,
                 )
@@ -370,8 +376,9 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 &[rls_filters.as_slice()],
                 rls_write_check,
             )?;
-            let source =
-                join_source("DocumentOp::Merge", source, source_rows.as_deref())?.to_string();
+            let (source, source_time) =
+                join_source("DocumentOp::Merge", source, source_rows.as_deref())?;
+            let source = source.to_string();
             let target = target_collection.clone();
             let alias = source_alias.clone();
             let target_join = target_join_col.clone();
@@ -387,6 +394,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         source_alias: &alias,
                         target_join_col: &target_join,
                         source_join_col: &source_join,
+                        source_time,
                     },
                     &clauses,
                 )

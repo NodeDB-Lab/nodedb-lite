@@ -18,7 +18,7 @@ pub use constants::PUSH_DRAIN_LIMIT;
 
 pub use array::KvOpLogStore;
 #[cfg(feature = "sync")]
-pub use client::{SyncClient, SyncConfig, SyncState};
+pub use client::{SyncClient, SyncConfig, SyncFault, SyncState};
 pub use clock::VectorClock;
 pub use compensation::{CompensationEvent, CompensationHandler, CompensationRegistry};
 pub use delegate::SyncDelegate;

@@ -8,6 +8,7 @@
 //! path: `engine::fts::maintain` for schemaless documents and
 //! `engine::index_integration` for strict rows.
 
+use nodedb_fts::UNVERSIONED;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::maintain;
@@ -41,12 +42,25 @@ pub(crate) fn reindex_documents<'a, S: StorageEngine>(
     collection: &str,
     doc_ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), LiteError> {
+    reindex_documents_at(engine, collection, doc_ids, UNVERSIONED)
+}
+
+/// [`reindex_documents`] for a write whose document versions the history
+/// stores at system-time ordinal `ordinal`. Each replaced text ends there,
+/// so a text search at an earlier cut still finds it.
+pub(crate) fn reindex_documents_at<'a, S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    doc_ids: impl IntoIterator<Item = &'a str>,
+    ordinal: i64,
+) -> Result<(), LiteError> {
     maintain::reindex_crdt_documents(
         &engine.fts_state,
         &engine.crdt,
         outbound(engine),
         collection,
         doc_ids,
+        ordinal,
     )
 }
 
@@ -59,6 +73,9 @@ pub(crate) fn index_strict_rows<'a, S: StorageEngine>(
     let Some(schema) = engine.strict.schema(collection) else {
         return Ok(());
     };
+    if schema.bitemporal {
+        return Ok(());
+    }
     for values in rows {
         index_row_text(
             collection,
@@ -128,6 +145,9 @@ pub(crate) async fn reindex_strict_rows<S: StorageEngine>(
     let Some(schema) = engine.strict.schema(collection) else {
         return Ok(());
     };
+    if schema.bitemporal {
+        return Ok(());
+    }
     for pk in pks {
         match engine.strict.get(collection, pk).await? {
             Some(values) => index_row_text(

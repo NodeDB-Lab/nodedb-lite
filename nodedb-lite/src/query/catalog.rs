@@ -10,6 +10,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use nodedb_array::schema::ArraySchema;
+use nodedb_crs::{CrsContext, CustomCrsSet};
+use nodedb_sql::catalog::ArrayCatalogView;
 use nodedb_sql::types::*;
 use nodedb_types::collection::CollectionType;
 use nodedb_types::columnar::{ColumnarProfile, DocumentMode};
@@ -22,6 +25,7 @@ use crate::index::IndexCatalog;
 use crate::nodedb::collection::CollectionMeta;
 use crate::storage::engine::StorageEngine;
 
+use super::catalog_array::array_catalog_view;
 use super::catalog_columns::{
     columns_from_columnar_schema, columns_from_fields, columns_from_strict_schema, parse_kv_config,
     parse_strict_config,
@@ -36,12 +40,16 @@ pub struct LiteCatalog<S: StorageEngine> {
     /// query engine (async) before planning, so `get_collection` can surface
     /// the real engine/bitemporal/columns without touching async storage.
     metas: HashMap<String, CollectionMeta>,
-    /// Names of the arrays the array engine holds, snapshotted before
-    /// planning. The planner refuses table-shaped statements such as
-    /// `TRUNCATE` on an array by name.
-    array_names: Vec<String>,
+    /// Schemas of the arrays the array engine holds, keyed by name and
+    /// snapshotted before planning. The array DML and `ALTER ARRAY`
+    /// planners check a statement against them. The planner refuses
+    /// table-shaped statements such as `TRUNCATE` on an array by name.
+    arrays: HashMap<String, ArraySchema>,
     /// Secondary indexes the planner may rewrite equality lookups onto.
     indexes: Option<Arc<IndexCatalog>>,
+    /// The user-defined CRSs SRIDs in the statement resolve against, after
+    /// the built-in registry misses.
+    crs: Arc<CustomCrsSet>,
 }
 
 impl<S: StorageEngine> LiteCatalog<S> {
@@ -56,9 +64,16 @@ impl<S: StorageEngine> LiteCatalog<S> {
             strict,
             columnar,
             metas,
-            array_names: Vec::new(),
+            arrays: HashMap::new(),
             indexes: None,
+            crs: Arc::new(CustomCrsSet::new()),
         }
+    }
+
+    /// Resolve SRIDs against `crs` as well as the built-in registry.
+    pub fn with_crs(mut self, crs: Arc<CustomCrsSet>) -> Self {
+        self.crs = crs;
+        self
     }
 
     /// Surface the document indexes of `indexes` to the planner.
@@ -67,9 +82,9 @@ impl<S: StorageEngine> LiteCatalog<S> {
         self
     }
 
-    /// Register the array names the planner can see.
-    pub fn with_arrays(mut self, array_names: Vec<String>) -> Self {
-        self.array_names = array_names;
+    /// Register the array schemas the planner can see, keyed by name.
+    pub fn with_arrays(mut self, arrays: HashMap<String, ArraySchema>) -> Self {
+        self.arrays = arrays;
         self
     }
 
@@ -215,7 +230,11 @@ impl<S: StorageEngine> LiteCatalog<S> {
 
 impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
     fn array_exists(&self, name: &str) -> bool {
-        self.array_names.iter().any(|n| n == name)
+        self.arrays.contains_key(name)
+    }
+
+    fn lookup_array(&self, name: &str) -> Option<ArrayCatalogView> {
+        self.arrays.get(name).map(array_catalog_view)
     }
 
     fn get_collection(
@@ -234,6 +253,10 @@ impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
             info.indexes = indexes.planner_specs(name);
         }
         Ok(info)
+    }
+
+    fn crs_context(&self) -> CrsContext<'_> {
+        CrsContext::new(&self.crs)
     }
 }
 

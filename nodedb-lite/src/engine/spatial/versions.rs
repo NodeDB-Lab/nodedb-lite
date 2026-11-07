@@ -113,6 +113,9 @@ mod tests {
         assert_eq!(mgr.ended_len("c", "loc"), 1);
         assert_eq!(mgr.purge_versions_below("c", "loc", now), 1);
         assert_eq!(mgr.ended_len("c", "loc"), 0);
-        assert!(mgr.search_at("c", "loc", &everywhere, cut).is_empty());
+        assert_eq!(mgr.search_at("c", "loc", &everywhere, now), vec!["b"]);
+        // The purge drops the starts at or below the horizon too, so the
+        // live entry holds at every cut below it.
+        assert_eq!(mgr.search_at("c", "loc", &everywhere, cut), vec!["b"]);
     }
 }

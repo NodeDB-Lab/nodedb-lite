@@ -291,7 +291,7 @@ mod tests {
             .await
             .expect("slice");
         let mut b1: Vec<CellValue> = cells.into_iter().map(|c| c.attrs[0].clone()).collect();
-        b1.sort_by(|a, b| a.as_i64().cmp(&b.as_i64()));
+        b1.sort_by_key(CellValue::as_i64);
         assert_eq!(
             b1,
             vec![CellValue::UInt16(10), CellValue::UInt16(20)],

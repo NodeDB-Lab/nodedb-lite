@@ -7,6 +7,7 @@ use crate::error::LiteError;
 use crate::query::assignments::{joined_row, literal_updates, resolve_updates};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 /// UpdateFromJoin: update target rows matched by an equi-join with a source collection.
@@ -36,6 +37,7 @@ pub async fn update_from_join<S: StorageEngine>(
             source_alias,
             target_join_col,
             source_join_col,
+            source_time: SystemTimeScope::Current,
         },
         updates,
     )
@@ -68,9 +70,11 @@ pub(crate) async fn update_from_join_admitted<S: StorageEngine>(
         source_alias,
         target_join_col,
         source_join_col,
+        source_time,
     } = join;
-    // Step 1: build join map from source collection.
-    let source_map = build_join_map(engine, source_collection, source_join_col).await?;
+    // Step 1: build join map from source collection at its system time.
+    let source_map =
+        build_join_map(engine, source_collection, source_join_col, source_time).await?;
 
     // Step 2: scan target collection to find matching rows. Every post-image
     // is resolved before the first write, so an assignment that fails leaves
@@ -168,6 +172,7 @@ mod tests {
                     source_alias: "s",
                     target_join_col: "id",
                     source_join_col: "id",
+                    source_time: nodedb_types::SystemTimeScope::Current,
                 },
                 &updates,
             ),

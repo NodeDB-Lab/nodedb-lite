@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_fts::UNVERSIONED;
 use nodedb_types::Value;
 
 use crate::engine::fts::maintain;
@@ -51,12 +52,26 @@ impl<S: StorageEngine> NodeDbLite<S> {
         doc_id: &str,
         fields: &HashMap<String, Value>,
     ) -> Result<(), LiteError> {
+        self.index_document_text_at(collection, doc_id, fields, UNVERSIONED)
+    }
+
+    /// [`Self::index_document_text`] for a document version stored at
+    /// system-time ordinal `ordinal`. The replaced text ends there, so a text
+    /// search at an earlier cut still finds it.
+    pub(crate) fn index_document_text_at(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        fields: &HashMap<String, Value>,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
         maintain::index_document(
             &self.fts_state,
             self.fts_outbound_for(collection, Some(fields)),
             collection,
             doc_id,
             fields,
+            ordinal,
         )
     }
 
@@ -67,11 +82,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         doc_id: &str,
     ) -> Result<(), LiteError> {
+        self.remove_document_text_at(collection, doc_id, UNVERSIONED)
+    }
+
+    /// [`Self::remove_document_text`] for a tombstone stored at system-time
+    /// ordinal `ordinal`. The removed text ends there.
+    pub(crate) fn remove_document_text_at(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
         maintain::remove_document(
             &self.fts_state,
             self.fts_outbound_for(collection, None),
             collection,
             doc_id,
+            ordinal,
         )
     }
 
@@ -89,6 +116,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             None::<&FtsOutbound<S>>,
             collection,
             doc_ids,
+            UNVERSIONED,
         )
     }
 }

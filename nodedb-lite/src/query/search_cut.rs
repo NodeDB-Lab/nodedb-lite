@@ -4,9 +4,9 @@
 //! A current search reads the live index. A search at `AS OF SYSTEM TIME`
 //! ranks the index entry of each row visible at the cut and reads each
 //! candidate's body at the same cut. Lite keeps index history for every
-//! collection, but bodies at a cut only for a bitemporal schemaless document
-//! collection. A search reads one state, so `AS OF SYSTEM TIME NULL` is no
-//! search input, as on Origin.
+//! collection, but bodies at a cut only for a bitemporal schemaless or
+//! strict document collection. A search reads one state, so
+//! `AS OF SYSTEM TIME NULL` is no search input, as on Origin.
 
 use std::collections::HashMap;
 
@@ -20,6 +20,7 @@ use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::query::document_ops::history_reads::body_object;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::engine_read::parse_pk_value;
 use crate::storage::engine::StorageEngine;
 
 /// The system time a search of `collection` reads at, checked at plan time
@@ -47,9 +48,9 @@ pub(crate) fn search_system_time(
 /// the current state.
 ///
 /// `AsOf(ms)` reads at the last ordinal of `ms` on a bitemporal schemaless
-/// document collection. Any other collection answers
+/// or strict document collection. Any other collection answers
 /// `LiteError::Unsupported`: a plain one keeps no history, and Lite reads no
-/// strict or columnar body at a cut. `Pinned` and `TxnSnapshot` answer
+/// columnar body at a cut. `Pinned` and `TxnSnapshot` answer
 /// `LiteError::Unsupported`. `AllVersions` answers `LiteError::BadRequest`.
 pub(crate) async fn search_cut<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
@@ -69,18 +70,17 @@ pub(crate) async fn search_cut<S: StorageEngine>(
             })
         }
         SystemTimeScope::AsOf(_) => {
-            if is_bitemporal(&*engine.storage, collection).await? {
-                return Ok(scope.as_of_ordinal());
-            }
-            let other = engine
+            let strict_bitemporal = engine
                 .strict
                 .schema(collection)
-                .is_some_and(|s| s.bitemporal)
-                || engine.columnar.is_bitemporal(collection);
-            let detail = if other {
+                .is_some_and(|s| s.bitemporal);
+            if strict_bitemporal || is_bitemporal(&*engine.storage, collection).await? {
+                return Ok(scope.as_of_ordinal());
+            }
+            let detail = if engine.columnar.is_bitemporal(collection) {
                 format!(
-                    "{what} on '{collection}' at {scope:?}: Lite reads no strict or columnar \
-                     row body at a cut for an index search"
+                    "{what} on '{collection}' at {scope:?}: Lite reads no columnar row body \
+                     at a cut for an index search"
                 )
             } else {
                 format!(
@@ -110,12 +110,38 @@ pub(crate) async fn collection_is_bitemporal<S: StorageEngine>(
 
 /// The fields of document `doc_id` of `collection` visible at ordinal `at`.
 /// `None` when no live version is visible there.
+///
+/// A strict collection of `strict` reads its row history, with `doc_id`
+/// parsed as its primary key. The fields are the schema columns. With no
+/// strict engine, every collection reads as schemaless.
 pub(crate) async fn body_at<S: StorageEngine>(
     storage: &S,
+    strict: Option<&StrictEngine<S>>,
     collection: &str,
     doc_id: &str,
     at: i64,
 ) -> Result<Option<HashMap<String, Value>>, LiteError> {
+    if let Some((strict, schema)) =
+        strict.and_then(|engine| engine.schema(collection).map(|schema| (engine, schema)))
+    {
+        let pk_column = schema
+            .columns
+            .iter()
+            .find(|c| c.primary_key)
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("strict collection '{collection}' has no primary key column"),
+            })?;
+        let pk = parse_pk_value(doc_id, &pk_column.column_type);
+        let row = strict.get_at(collection, &pk, at, None).await?;
+        return Ok(row.map(|values| {
+            schema
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .zip(values)
+                .collect()
+        }));
+    }
     match versioned_get_as_of(storage, collection, doc_id, at, None).await? {
         Some(version) => body_object(collection, &version.body).map(Some),
         None => Ok(None),

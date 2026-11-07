@@ -1,7 +1,8 @@
 //! Handshake: build outgoing `HandshakeMsg`, process incoming `HandshakeAckMsg`.
 
-use nodedb_types::sync::wire::{HandshakeAckMsg, HandshakeMsg};
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
+use nodedb_types::sync::wire::{
+    HandshakeAckMsg, HandshakeMsg, SYNC_WIRE_VERSION, SyncWireVersionMismatch,
+};
 
 use super::config::SyncState;
 use super::state::SyncClient;
@@ -30,12 +31,25 @@ impl SyncClient {
             client_version: self.config.client_version.clone(),
             lite_id: identity.lite_id.clone(),
             epoch: identity.epoch,
-            wire_version: WIRE_FORMAT_VERSION,
+            wire_version: SYNC_WIRE_VERSION,
         }
     }
 
     /// Process a handshake acknowledgment from Origin.
+    ///
+    /// An ack at another sync wire version is refused whatever its `success`
+    /// flag says: frames of the other layout do not decode. The mismatch is
+    /// recorded as a [`SyncFault::WireVersion`](super::SyncFault::WireVersion).
     pub async fn handle_handshake_ack(&self, ack: &HandshakeAckMsg) -> bool {
+        if let Some(mismatch) = wire_version_mismatch(ack) {
+            tracing::error!(
+                client = mismatch.client,
+                server = mismatch.server,
+                "Origin speaks another sync wire version; sync stops"
+            );
+            self.faults.lock().await.set_wire(mismatch);
+            return false;
+        }
         if !ack.success {
             tracing::warn!(
                 error = ack.error.as_deref().unwrap_or("unknown"),
@@ -46,9 +60,10 @@ impl SyncClient {
 
         *self.session_id.lock().await = Some(ack.session_id.clone());
         // New session — every collection must be re-announced before its
-        // first delta so Origin materializes it, even if it was already
-        // announced in a prior session.
-        self.announced_collections.lock().await.clear();
+        // first delta so Origin materializes it and answers its incarnation,
+        // even if it was already announced in a prior session.
+        self.announces.lock().await.reset();
+        self.faults.lock().await.clear_session();
 
         let mut clock = self.clock.lock().await;
         for (peer_hex, &counter) in &ack.server_clock {
@@ -70,6 +85,22 @@ impl SyncClient {
         );
         true
     }
+
+    /// The wire version mismatch of the last refused handshake, if any.
+    pub(crate) async fn wire_version_fault(&self) -> Option<SyncWireVersionMismatch> {
+        self.faults.lock().await.wire()
+    }
+}
+
+/// The mismatch an ack shows: a refusal at another version, or an accept
+/// at another version.
+fn wire_version_mismatch(ack: &HandshakeAckMsg) -> Option<SyncWireVersionMismatch> {
+    ack.wire_version_mismatch().or_else(|| {
+        (ack.server_wire_version != SYNC_WIRE_VERSION).then_some(SyncWireVersionMismatch {
+            client: SYNC_WIRE_VERSION,
+            server: ack.server_wire_version,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -147,5 +178,49 @@ mod tests {
 
         assert!(!client.handle_handshake_ack(&ack).await);
         assert_eq!(client.state().await, SyncState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn a_handshake_states_the_sync_wire_version() {
+        let client = SyncClient::new(make_config());
+        let identity = crate::identity::LiteIdentity {
+            lite_id: "lite-1".into(),
+            epoch: 1,
+            peer_id: 7,
+        };
+        let hs = client.build_handshake(&identity).await;
+        assert_eq!(hs.wire_version, SYNC_WIRE_VERSION);
+        assert_eq!(hs.check_wire_version(), Ok(()));
+    }
+
+    /// An ack at another sync wire version is refused, accepted or not, and
+    /// the mismatch is a fault the application can read.
+    #[tokio::test]
+    async fn an_ack_at_another_wire_version_is_a_fault() {
+        for success in [true, false] {
+            let client = SyncClient::new(make_config());
+            let ack = HandshakeAckMsg {
+                success,
+                session_id: "sess".into(),
+                server_clock: std::collections::HashMap::new(),
+                error: None,
+                fork_detected: false,
+                server_wire_version: SYNC_WIRE_VERSION + 1,
+                producer_id: 0,
+                accepted_epoch: 0,
+                delta_signing_key: [0u8; 32],
+            };
+            assert!(!client.handle_handshake_ack(&ack).await);
+            let mismatch = SyncWireVersionMismatch {
+                client: SYNC_WIRE_VERSION,
+                server: SYNC_WIRE_VERSION + 1,
+            };
+            assert_eq!(client.wire_version_fault().await, Some(mismatch));
+            assert_eq!(
+                client.sync_faults().await,
+                vec![super::super::SyncFault::WireVersion(mismatch)]
+            );
+            assert_eq!(client.state().await, SyncState::Disconnected);
+        }
     }
 }

@@ -95,6 +95,26 @@ impl CrdtEngine {
         self.unpersisted_deltas.remove(&mutation_id);
     }
 
+    /// Suppress deltas from this synchronous mutation, including its error compensation.
+    /// Suppression retains preexisting deltas and advances mutation counters normally.
+    pub(crate) fn with_queue_suppressed<T>(&mut self, mutation: impl FnOnce(&mut Self) -> T) -> T {
+        let first = self
+            .next_mutation_id
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let result = mutation(self);
+        let appended: Vec<u64> = self
+            .pending_deltas
+            .iter()
+            .rev()
+            .take_while(|delta| delta.mutation_id >= first)
+            .map(|delta| delta.mutation_id)
+            .collect();
+        for mutation_id in appended {
+            self.drop_pending(mutation_id);
+        }
+        result
+    }
+
     /// Assign a stable stream seq to a pending delta the first time it is sent.
     ///
     /// If the delta already has a non-zero seq (assigned on a previous send)

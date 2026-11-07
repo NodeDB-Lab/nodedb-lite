@@ -6,6 +6,7 @@ mod definition_apply;
 mod delegate_impl;
 mod fts_handlers;
 mod import_collection_schema;
+mod incarnation;
 mod kv_handlers;
 mod outbound_state;
 mod producer_state;

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use nodedb_array::schema::ArraySchema;
 use nodedb_crs::CrsContext;
 use nodedb_mem::MemoryGovernor;
 use nodedb_sql::types::*;
@@ -48,6 +49,10 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     pub(crate) cancellation: CancellationRegistry,
     /// Per-collection CSR graph indices shared with the owning NodeDbLite.
     pub(crate) csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    /// The edge write gates of `csr`. The owning `NodeDbLite` graph API
+    /// takes these gates too, so an API edge unit and a SQL edge unit on
+    /// one collection never interleave.
+    pub(crate) edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates,
     /// Memory budget governor, shared with the owning NodeDbLite.
     pub(crate) governor: Arc<MemoryGovernor>,
     /// Sequence registry backing `nextval` / `currval` / `setval` in a
@@ -105,7 +110,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .lock_or_recover()
             .set_index_catalog(Arc::clone(&indexes));
         params.strict.set_index_catalog(Arc::clone(&indexes));
+        params.strict.set_text_state(Arc::clone(&params.fts_state));
         params.kv_local.set_index_catalog(Arc::clone(&indexes));
+        params
+            .vector_state
+            .set_strict_engine(Arc::clone(&params.strict));
         Self {
             crdt: params.crdt,
             strict: params.strict,
@@ -120,6 +129,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             spatial: params.spatial,
             cancellation: CancellationRegistry::new(),
             csr: params.csr,
+            edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates::default(),
             governor: params.governor,
             sequences: Arc::new(LiteSequenceRegistry::new()),
             kv_local: params.kv_local,
@@ -209,13 +219,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             crate::nodedb::collection::ddl::load_persisted_collection_metas(self.storage.as_ref())
                 .await
                 .unwrap_or_default();
-        let array_names: Vec<String> = self
+        let arrays: HashMap<String, ArraySchema> = self
             .array_state
             .lock()
             .await
             .arrays
-            .keys()
-            .cloned()
+            .iter()
+            .map(|(name, state)| (name.clone(), state.schema.clone()))
             .collect();
         let catalog = LiteCatalog::new(
             Arc::clone(&self.crdt),
@@ -223,8 +233,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             Arc::clone(&self.columnar),
             metas,
         )
-        .with_arrays(array_names)
-        .with_indexes(Arc::clone(&self.indexes));
+        .with_arrays(arrays)
+        .with_indexes(Arc::clone(&self.indexes))
+        .with_crs(self.crs.snapshot());
 
         let sql_params: Vec<nodedb_sql::ParamValue> = params.iter().map(value_to_param).collect();
 

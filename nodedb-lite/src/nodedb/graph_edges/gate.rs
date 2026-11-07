@@ -2,11 +2,13 @@
 
 //! The per-collection write gate of the edge units.
 //!
-//! An edge unit holds its collection's gate from its first history read to
-//! its commit or its revert. No other unit on the collection runs between
-//! them. So a revert puts back the state before its own unit, never over a
-//! concurrent unit's write, and a history read always sees the history the
-//! unit's batch extends.
+//! An edge unit holds the gate of each collection it writes, from its first
+//! history read to its commit or its revert. No other unit on the collection
+//! runs between them. So a revert puts back the state before its own unit,
+//! never over a concurrent unit's write, and a history read always sees the
+//! history the unit's batch extends.
+//!
+//! The graph API and the SQL edge handlers share one set of gates.
 //!
 //! The gate is a `tokio` mutex, so a unit holds it across its awaits. No
 //! `std` guard is held across an await.
@@ -28,41 +30,87 @@ pub(crate) struct EdgeWriteGates {
 
 /// A held gate. Dropping it releases the gate, and removes it from the map
 /// when no other unit holds or waits for it.
-pub(super) struct EdgeWriteGuard<'g> {
+pub(crate) struct EdgeWriteGuard<'g> {
+    guard: Option<OwnedMutexGuard<()>>,
+    _lease: EdgeGateLease<'g>,
+}
+
+/// Every holder and waiter owns a lease before it starts acquiring the mutex.
+struct EdgeGateLease<'g> {
     gates: &'g EdgeWriteGates,
     collection: String,
-    guard: Option<OwnedMutexGuard<()>>,
+    gate: Gate,
 }
 
 impl EdgeWriteGates {
-    /// Wait for the gate of `collection` and hold it.
-    pub(super) async fn lock(&self, collection: &str) -> EdgeWriteGuard<'_> {
+    fn lease(&self, collection: &str) -> EdgeGateLease<'_> {
         let gate = {
             let mut gates = self.gates.lock_or_recover();
             Arc::clone(gates.entry(collection.to_string()).or_default())
         };
-        EdgeWriteGuard {
+        EdgeGateLease {
             gates: self,
             collection: collection.to_string(),
-            guard: Some(gate.lock_owned().await),
+            gate,
         }
+    }
+
+    /// Wait for the gate of `collection` and hold it.
+    pub(crate) async fn lock(&self, collection: &str) -> EdgeWriteGuard<'_> {
+        let lease = self.lease(collection);
+        let guard = Arc::clone(&lease.gate).lock_owned().await;
+        EdgeWriteGuard {
+            guard: Some(guard),
+            _lease: lease,
+        }
+    }
+
+    /// Take the gate without waiting. Contention leaves the collection unchanged.
+    pub(crate) fn try_lock(
+        &self,
+        collection: &str,
+    ) -> Result<EdgeWriteGuard<'_>, crate::error::LiteError> {
+        let lease = self.lease(collection);
+        let guard = Arc::clone(&lease.gate).try_lock_owned().map_err(|_| crate::error::LiteError::Backpressure {
+            detail: format!("edge mutation admission busy for '{collection}': retry after the current mutation"),
+        })?;
+        Ok(EdgeWriteGuard {
+            guard: Some(guard),
+            _lease: lease,
+        })
+    }
+
+    /// Wait for the gate of every collection in `collections` and hold them
+    /// all. A name given twice takes its gate once.
+    ///
+    /// Every unit takes its gates in name order, so two units never wait on
+    /// each other.
+    pub(super) async fn lock_all(&self, collections: &[&str]) -> Vec<EdgeWriteGuard<'_>> {
+        let mut names: Vec<&str> = collections.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        let mut guards = Vec::with_capacity(names.len());
+        for name in names {
+            guards.push(self.lock(name).await);
+        }
+        guards
     }
 }
 
 impl Drop for EdgeWriteGuard<'_> {
     fn drop(&mut self) {
-        let Some(guard) = self.guard.take() else {
-            return;
-        };
-        {
-            // Every unit clones the gate under this lock, so the count is
-            // stable while it is held. The map and this guard make two.
-            let mut gates = self.gates.gates.lock_or_recover();
-            if Arc::strong_count(OwnedMutexGuard::mutex(&guard)) == 2 {
-                gates.remove(&self.collection);
-            }
+        // Release ownership before the lease checks whether another holder or waiter remains.
+        drop(self.guard.take());
+    }
+}
+
+impl Drop for EdgeGateLease<'_> {
+    fn drop(&mut self) {
+        let mut gates = self.gates.gates.lock_or_recover();
+        // Acquisition and removal share this lock. Only the map and this lease remain at two references.
+        if Arc::strong_count(&self.gate) == 2 {
+            gates.remove(&self.collection);
         }
-        drop(guard);
     }
 }
 
@@ -89,9 +137,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lock_all_takes_each_named_gate_once() {
+        let gates = EdgeWriteGates::default();
+        let held = gates.lock_all(&["h", "g", "h"]).await;
+        assert_eq!(held.len(), 2);
+        let mut waiting = Box::pin(gates.lock("h"));
+        assert!(futures_poll_once(waiting.as_mut()).is_none());
+        drop(held);
+        assert!(futures_poll_once(waiting.as_mut()).is_some());
+    }
+
+    #[tokio::test]
     async fn a_released_gate_leaves_the_map() {
         let gates = EdgeWriteGates::default();
         drop(gates.lock("g").await);
+        assert!(gates.gates.lock_or_recover().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_releases_the_last_gate_lease() {
+        let gates = EdgeWriteGates::default();
+        let first = gates.lock("g").await;
+        let mut waiting = Box::pin(gates.lock("g"));
+        assert!(futures_poll_once(waiting.as_mut()).is_none());
+        drop(first);
+        assert_eq!(gates.gates.lock_or_recover().len(), 1);
+        drop(waiting);
+        assert!(gates.gates.lock_or_recover().is_empty());
+        let next = gates.try_lock("g").expect("the gate is free");
+        assert!(gates.try_lock("g").is_err());
+        drop(next);
         assert!(gates.gates.lock_or_recover().is_empty());
     }
 

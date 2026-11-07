@@ -216,13 +216,16 @@ pub type OriginWs =
 /// rejects a descriptor whose tenant differs from the session's, so these are
 /// not free parameters.
 ///
-/// The announce is create-only and Origin replies with no frame; frames are
-/// processed in order per session, so a delta sent afterwards on the same
-/// socket always observes the collection.
-pub async fn announce_collection(ws: &mut OriginWs, name: &str) {
-    use futures::SinkExt;
+/// The announce is create-only. Origin answers it with a `CollectionSchema`
+/// frame that carries the collection's incarnation, which this returns.
+/// Every `DeltaPushMsg` for the collection must state it as
+/// `collection_incarnation`: Origin refuses any other value. Panics when
+/// Origin refuses the announce.
+pub async fn announce_collection(ws: &mut OriginWs, name: &str) -> nodedb_types::hlc::Hlc {
+    use futures::{SinkExt, StreamExt};
     use nodedb_types::sync::wire::{
-        CollectionDescriptor, CollectionSchemaSyncMsg, SyncFrame, SyncMessageType,
+        CollectionDescriptor, CollectionSchemaRejectMsg, CollectionSchemaSyncMsg, SyncFrame,
+        SyncMessageType,
     };
     use tokio_tungstenite::tungstenite::Message;
 
@@ -252,6 +255,33 @@ pub async fn announce_collection(ws: &mut OriginWs, name: &str) {
     ws.send(Message::Binary(bytes.into()))
         .await
         .expect("send CollectionSchema announce");
+
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the answer to announce '{name}'"))
+            .expect("stream ended before the announce answer")
+            .expect("WebSocket error waiting for the announce answer");
+        let Message::Binary(bytes) = msg else {
+            continue;
+        };
+        let frame = SyncFrame::from_bytes(&bytes).expect("decode announce answer frame");
+        match frame.msg_type {
+            SyncMessageType::CollectionSchema => {
+                let answer: CollectionSchemaSyncMsg =
+                    frame.decode_body().expect("decode CollectionSchema answer");
+                if answer.descriptor.name == name {
+                    return answer.creation_hlc;
+                }
+            }
+            SyncMessageType::CollectionSchemaReject => {
+                let reject: CollectionSchemaRejectMsg =
+                    frame.decode_body().expect("decode CollectionSchemaReject");
+                panic!("Origin refused the announce of '{name}': {reject:?}");
+            }
+            _ => continue,
+        }
+    }
 }
 
 /// Connect to Origin and complete the sync handshake in trust mode (empty JWT).
@@ -262,8 +292,9 @@ pub async fn connect_and_handshake(ws_url: &str) -> OriginWs {
 
     use futures::SinkExt;
     use futures::StreamExt;
-    use nodedb_types::sync::wire::{HandshakeAckMsg, HandshakeMsg, SyncFrame, SyncMessageType};
-    use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
+    use nodedb_types::sync::wire::{
+        HandshakeAckMsg, HandshakeMsg, SYNC_WIRE_VERSION, SyncFrame, SyncMessageType,
+    };
     use tokio_tungstenite::tungstenite::Message;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
@@ -277,7 +308,7 @@ pub async fn connect_and_handshake(ws_url: &str) -> OriginWs {
         client_version: "interop-test".into(),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
     };
 
     let frame_bytes = SyncFrame::try_encode(SyncMessageType::Handshake, &hs)

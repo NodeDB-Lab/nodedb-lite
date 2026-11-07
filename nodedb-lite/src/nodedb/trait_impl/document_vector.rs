@@ -2,6 +2,7 @@
 
 //! Combined document and vector source mutations.
 
+use nodedb_fts::UNVERSIONED;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
@@ -93,8 +94,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
 
-            // For bitemporal collections, record versioned history (outside the CRDT lock).
-            if bitemporal {
+            // For bitemporal collections, record versioned history (outside
+            // the CRDT lock). The text index writes at the version's ordinal.
+            let text_ordinal = if bitemporal {
                 let system_from = next_system_ordinal();
                 let body = document_to_msgpack(&doc);
                 versioned_put(
@@ -109,7 +111,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )
                 .await
                 .map_err(NodeDbError::storage)?;
-            }
+                system_from
+            } else {
+                UNVERSIONED
+            };
             // Make the vector durable in the SAME write that makes the document
             // durable. Before this, a vector lived only in the in-memory HNSW
             // until some later flush wrote the segment, so an acknowledged write
@@ -130,7 +135,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .map_err(NodeDbError::storage)?;
             }
 
-            self.index_document_text(doc_collection, &doc_id, &doc.fields)?;
+            self.index_document_text_at(doc_collection, &doc_id, &doc.fields, text_ordinal)?;
             self.index_document_sparse(doc_collection, &doc_id, &doc.fields);
 
             // HNSW insert (no CRDT lock needed — vector_state uses its own locks).

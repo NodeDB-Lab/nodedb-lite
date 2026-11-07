@@ -24,6 +24,8 @@ use super::types::{CrdtEngine, CrdtField, CrdtRowOp, CrdtRowWrite};
 pub enum CrdtUnitWrite<'a> {
     /// Replace the row's scalar fields with exactly these, as `upsert` does.
     Upsert(&'a [CrdtField<'a>]),
+    /// Merge scalar fields while retaining unassigned fields.
+    SetFields(&'a [CrdtField<'a>]),
     /// Remove the row. An absent row stays absent.
     Delete,
 }
@@ -52,6 +54,9 @@ impl CrdtEngine {
             .filter_map(|&(id, write)| match write {
                 CrdtUnitWrite::Upsert(fields) => {
                     Some((CrdtRowWrite::Upsert, collection, id, fields))
+                }
+                CrdtUnitWrite::SetFields(fields) => {
+                    Some((CrdtRowWrite::SetFields, collection, id, fields))
                 }
                 CrdtUnitWrite::Delete => None,
             })
@@ -87,6 +92,17 @@ impl CrdtEngine {
                             .map_err(|e| LiteError::crdt("CRDT unit upsert", e))
                     },
                 ),
+                CrdtUnitWrite::SetFields(fields) => self.with_delta_capture(
+                    collection,
+                    id,
+                    "unit set fields",
+                    Rollback::RowImage,
+                    |state| {
+                        state
+                            .set_fields(collection, id, fields)
+                            .map_err(|e| LiteError::crdt("CRDT unit set fields", e))
+                    },
+                ),
                 // A delete holds no row image of its own. The unit reverts
                 // its row with the rest when it fails.
                 CrdtUnitWrite::Delete => {
@@ -107,7 +123,7 @@ impl CrdtEngine {
             if let Err(error) = written {
                 return Err(self.revert_after_error(unit, error));
             }
-            if matches!(write, CrdtUnitWrite::Upsert(_)) {
+            if !matches!(write, CrdtUnitWrite::Delete) {
                 unit.rows.push((id.to_string(), image));
             }
         }
@@ -237,6 +253,31 @@ mod tests {
         let peer = replayed(&engine, "e");
         assert!(!peer.row_exists("e", "fresh"));
         assert_eq!(peer.read_row("e", "kept"), before_kept);
+    }
+
+    #[test]
+    fn a_field_merge_preserves_unassigned_fields_and_reverts_on_every_replica() {
+        let mut engine = CrdtEngine::new(1).unwrap();
+        engine
+            .upsert(
+                "docs",
+                "row",
+                &[("value", string("before")), ("kept", string("retained"))],
+            )
+            .unwrap();
+        let before = engine.read("docs", "row");
+        let assigned = [("value", string("after"))];
+        let unit = engine
+            .apply_unit("docs", &[("row", CrdtUnitWrite::SetFields(&assigned))])
+            .unwrap();
+        let Some(loro::LoroValue::Map(fields)) = engine.read("docs", "row") else {
+            panic!("row excludes its field map");
+        };
+        assert_eq!(fields.get("kept"), Some(&string("retained")));
+        assert_eq!(fields.get("value"), Some(&string("after")));
+        engine.revert_unit(unit).unwrap();
+        assert_eq!(engine.read("docs", "row"), before);
+        assert_eq!(replayed(&engine, "docs").read_row("docs", "row"), before);
     }
 
     #[test]

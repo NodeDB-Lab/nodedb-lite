@@ -39,9 +39,6 @@ pub struct NodeDbLite<S: StorageEngine> {
     pub(crate) vector_state: Arc<VectorState<S>>,
     /// Per-collection CSR graph indices, keyed by collection name.
     pub(crate) csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
-    /// Serializes the edge write units of each graph collection, so a
-    /// unit's revert never overwrites a concurrent unit's write.
-    pub(crate) edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates,
     /// CRDT engine for delta generation and sync.
     /// Arc-wrapped for sharing with the query engine's TableProvider.
     pub(crate) crdt: Arc<Mutex<CrdtEngine>>,

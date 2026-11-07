@@ -45,7 +45,11 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
     let limit = args.limit;
     let offset = args.offset;
     let distinct = args.distinct;
+    let temporal = *args.temporal;
+    // The secondary indexes hold current entries only, so a temporal scan
+    // reads its rows from history.
     let index_engine = match engine_type {
+        _ if temporal.is_temporal() => None,
         EngineType::DocumentSchemaless => Some(IndexEngine::Document),
         EngineType::DocumentStrict => Some(IndexEngine::Strict),
         EngineType::KeyValue => Some(IndexEngine::KeyValue),
@@ -64,7 +68,11 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
         };
         let raw = match indexed {
             Some(raw) => raw,
-            None => engine.execute_scan(&collection, &engine_type).await?,
+            None => {
+                engine
+                    .execute_scan_at(&collection, &engine_type, &temporal)
+                    .await?
+            }
         };
         let crs = engine.crs_context();
         apply_scan_post_processing(

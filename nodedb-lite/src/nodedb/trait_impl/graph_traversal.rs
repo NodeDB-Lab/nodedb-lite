@@ -11,10 +11,7 @@ use nodedb_types::{
 };
 
 use crate::{
-    engine::graph::{
-        properties::{PropertyMap, load_sql_properties},
-        traversal::DEFAULT_MAX_VISITED,
-    },
+    engine::graph::traversal::DEFAULT_MAX_VISITED,
     nodedb::{LockExt, NodeDbLite, convert::loro_value_to_document},
     storage::engine::StorageEngine,
 };
@@ -24,7 +21,6 @@ use super::graph_walk::{WalkParams, walk};
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Traverse matching edges in `direction`, preserving their stored orientation.
     ///
-    /// SQL property reads reject more than 100,000 records or 64 MiB serialized bytes.
     /// Edge caches reject more than 100,000 physical edges or 64 MiB identity and property bytes.
     pub(super) async fn graph_traverse_impl(
         &self,
@@ -75,14 +71,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 edges: Vec::new(),
             });
         }
-        let filtered = has_properties(edge_filter);
-        let sql = if filtered {
-            load_sql_properties(self.storage.as_ref(), collection).await?
-        } else {
-            PropertyMap::new()
-        };
-        // CRDT precedes CSR. Neither guard survives an async storage operation.
-        let (mut result, nodes) = {
+        // CRDT precedes CSR.
+        let (result, nodes) = {
             let crdt = self.crdt.lock_or_recover();
             let csr_map = self.csr.lock_or_recover();
             let Some(csr) = csr_map.get(collection) else {
@@ -94,7 +84,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let result = walk(
                 csr,
                 &crdt,
-                &sql,
                 WalkParams {
                     collection,
                     start: start.as_str(),
@@ -118,21 +107,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .collect();
             (result, nodes)
         };
-        if !filtered && !result.missing_properties.is_empty() {
-            let sql = load_sql_properties(self.storage.as_ref(), collection).await?;
-            for edge in &mut result.edges {
-                let key = (
-                    edge.from.as_str().to_owned(),
-                    edge.label.clone(),
-                    edge.to.as_str().to_owned(),
-                );
-                if result.missing_properties.contains(&key)
-                    && let Some(properties) = sql.get(&key)
-                {
-                    edge.properties.clone_from(properties);
-                }
-            }
-        }
         Ok(SubGraph {
             nodes,
             edges: result.edges,
@@ -183,7 +157,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 return Ok(None);
             }
         }
-        let sql = load_sql_properties(self.storage.as_ref(), collection).await?;
         let crdt = self.crdt.lock_or_recover();
         let csr_map = self.csr.lock_or_recover();
         let Some(csr) = csr_map.get(collection) else {
@@ -192,7 +165,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let result = walk(
             csr,
             &crdt,
-            &sql,
             WalkParams {
                 collection,
                 start: from.as_str(),
@@ -256,28 +228,20 @@ mod tests {
         }
     }
 
-    async fn open_stored_graph()
-    -> Result<Arc<NodeDbLite<PagedbStorageMem>>, Box<dyn std::error::Error>> {
-        use crate::{
-            engine::graph::CsrIndex,
-            query::graph_ops::edges::{EdgePutArgs, edge_put},
-            storage::{checksum, engine::StorageEngine},
-        };
-        use nodedb_types::Namespace;
-        use std::collections::HashMap;
-        use std::sync::Mutex;
+    /// A database whose `graph` holds the SQL edges `a->b` and `a->empty`,
+    /// each with the properties of `props(9)` and `sql_only: true`.
+    async fn open_sql_graph() -> Arc<NodeDbLite<PagedbStorageMem>> {
+        use crate::query::graph_ops::edges::{EdgePutArgs, edge_put};
 
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await?);
-        let memory = crate::query::graph_ops::test_memory();
-        let csr = Arc::new(Mutex::new(HashMap::<String, CsrIndex>::new()));
+        let db = NodeDbLite::open(PagedbStorageMem::open_in_memory().await.unwrap())
+            .await
+            .unwrap();
         for dst in ["b", "empty"] {
             let mut fields = props(9).fields;
             fields.insert("sql_only".into(), Value::Bool(true));
-            let properties = zerompk::to_msgpack_vec(&Value::Object(fields))?;
+            let properties = zerompk::to_msgpack_vec(&Value::Object(fields)).unwrap();
             edge_put(
-                &storage,
-                &csr,
-                &memory,
+                db.edge_unit_handles(),
                 EdgePutArgs {
                     collection: "graph",
                     src_id: "a",
@@ -288,50 +252,46 @@ mod tests {
                     valid_until_ms: None,
                 },
             )
-            .await?;
-        }
-        let checkpoint = {
-            let graph = csr
-                .lock()
-                .map_err(|_| std::io::Error::other("graph fixture lock is poisoned"))?;
-            let index = graph
-                .get("graph")
-                .ok_or_else(|| std::io::Error::other("graph fixture has no CSR index"))?;
-            index.checkpoint_to_bytes()?
-        };
-        storage
-            .put(Namespace::Graph, b"csr:graph", &checksum::wrap(&checkpoint))
-            .await?;
-        let collections = zerompk::to_msgpack_vec(&vec!["graph".to_owned()])?;
-        storage
-            .put(Namespace::Meta, b"meta:csr_collections", &collections)
-            .await?;
-        let storage = Arc::try_unwrap(storage)
-            .map_err(|_| std::io::Error::other("graph fixture retains storage owners"))?;
-        Ok(NodeDbLite::open(storage).await?)
-    }
-
-    #[tokio::test]
-    async fn stored_graph_properties_and_crdt_precedence_keep_complete_rows() {
-        let db = open_stored_graph().await.unwrap();
-        db.graph_insert_edge("graph", &node("a"), &node("empty"), "LINK", None)
             .await
             .unwrap();
+        }
+        db
+    }
+
+    /// A SQL edge and an API edge with one identity are one edge. The last
+    /// write sets its properties.
+    #[tokio::test]
+    async fn sql_and_api_writes_of_one_edge_share_its_row() {
+        let db = open_sql_graph().await;
         let filter = score_filter();
         let sql = db
             .graph_traverse("graph", &node("a"), 1, Direction::Out, Some(&filter))
             .await
             .unwrap();
-        assert_eq!(sql.edges.len(), 1);
+        assert_eq!(sql.edges.len(), 2);
+        assert!(
+            sql.edges
+                .iter()
+                .all(|edge| edge.properties.get("sql_only") == Some(&Value::Bool(true)))
+        );
+
+        db.graph_insert_edge("graph", &node("a"), &node("empty"), "LINK", None)
+            .await
+            .unwrap();
+        let filtered = db
+            .graph_traverse("graph", &node("a"), 1, Direction::Out, Some(&filter))
+            .await
+            .unwrap();
+        assert_eq!(filtered.edges.len(), 1);
         assert_eq!(
-            sql.edges[0].properties.get("sql_only"),
+            filtered.edges[0].properties.get("sql_only"),
             Some(&Value::Bool(true))
         );
         let unfiltered = db
             .graph_traverse("graph", &node("a"), 1, Direction::Out, None)
             .await
             .unwrap();
-        assert_eq!(unfiltered.edges[0].properties, sql.edges[0].properties);
+        assert_eq!(unfiltered.edges.len(), 2, "one edge per identity");
         db.graph_insert_edge("graph", &node("a"), &node("b"), "LINK", Some(props(10)))
             .await
             .unwrap();

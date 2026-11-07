@@ -2,9 +2,10 @@
 
 //! Private collection candidates reserve IDs from the live manager.
 
+use nodedb_fts::UNVERSIONED;
 use nodedb_mem::MemoryGovernor;
 use nodedb_types::{Surrogate, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::registry::{
@@ -105,28 +106,73 @@ impl CollectionReplacement {
         surrogate: Surrogate,
         fields: &HashMap<String, Value>,
     ) -> Result<(), LiteError> {
+        self.index_version(surrogate, fields, UNVERSIONED)
+    }
+
+    /// Replay a live version of document `surrogate` stored at system-time
+    /// ordinal `ordinal`: its text replaces the document's text in every
+    /// index, and the replaced text ends at `ordinal`.
+    pub(crate) fn index_version(
+        &mut self,
+        surrogate: Surrogate,
+        fields: &HashMap<String, Value>,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
         let texts = super::fields::selected_texts(fields, self.record.declaration.as_ref());
         let whole = super::fields::joined_text(&texts);
-        self.index_text("", surrogate, &whole)?;
+        self.index_text("", surrogate, &whole, ordinal)?;
+        let mut written: HashSet<String> = HashSet::from([index_key(&self.collection, "")]);
         for (field, text) in texts {
             if !field.is_empty() {
-                self.index_text(field, surrogate, text)?;
+                self.index_text(field, surrogate, text, ordinal)?;
+                written.insert(index_key(&self.collection, field));
+            }
+        }
+        self.retract_except(surrogate, &written, ordinal)
+    }
+
+    /// Replay a tombstone of document `surrogate` stored at system-time
+    /// ordinal `ordinal`: the document's text ends there in every index.
+    pub(crate) fn remove_version(
+        &mut self,
+        surrogate: Surrogate,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
+        self.retract_except(surrogate, &HashSet::new(), ordinal)
+    }
+
+    /// End the text of `surrogate` at `ordinal` in every index outside `kept`.
+    fn retract_except(
+        &mut self,
+        surrogate: Surrogate,
+        kept: &HashSet<String>,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
+        for (key, index) in self.indices.iter_mut() {
+            if !kept.contains(key) {
+                super::versioned::retract_at(&self.collection, index, key, surrogate, ordinal)?;
             }
         }
         Ok(())
     }
 
+    /// Replace the text of `surrogate` in the `field` index with `text`, at
+    /// system-time ordinal `ordinal`. Empty text removes the document.
     fn index_text(
         &mut self,
         field: &str,
         surrogate: Surrogate,
         text: &str,
+        ordinal: i64,
     ) -> Result<(), LiteError> {
+        let key = index_key(&self.collection, field);
         if text.is_empty() {
+            if let Some(index) = self.indices.get_mut(&key) {
+                super::versioned::retract_at(&self.collection, index, &key, surrogate, ordinal)?;
+            }
             return Ok(());
         }
         self.ensure_index(field)?;
-        let key = index_key(&self.collection, field);
         let tokens = self
             .indices
             .get(&key)
@@ -147,16 +193,14 @@ impl CollectionReplacement {
                 )
             })?
             .reserve_write(Arc::clone(&self.governor), &key, surrogate, &tokens)?;
-        self.indices
-            .get(&key)
-            .ok_or_else(|| {
-                fts_err(
-                    &self.collection,
-                    format!("candidate index '{key}' is absent"),
-                )
-            })?
-            .index_analyzed_document(0, 0, &key, surrogate, &tokens)
-            .map_err(|error| fts_err(&self.collection, error))
+        let index = self.indices.get_mut(&key).ok_or_else(|| {
+            fts_err(
+                &self.collection,
+                format!("candidate index '{key}' is absent"),
+            )
+        })?;
+        super::versioned::retract_at(&self.collection, index, &key, surrogate, ordinal)?;
+        super::versioned::index_at(&self.collection, index, &key, surrogate, &tokens, ordinal)
     }
 
     fn ensure_index(&mut self, field: &str) -> Result<(), LiteError> {

@@ -237,6 +237,10 @@ async fn compensation_event_names_the_rejected_collection_and_document() {
                 seq: 0,
             }],
             42,
+            &std::collections::HashMap::from([(
+                "orders".to_string(),
+                nodedb_types::hlc::Hlc::new(1_000, 0),
+            )]),
         )
         .await;
 

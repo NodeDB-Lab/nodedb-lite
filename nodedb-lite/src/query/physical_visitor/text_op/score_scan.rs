@@ -5,22 +5,26 @@
 //! The rows are the stored rows of the collection the filters admit. With
 //! no filter, a document a score's index holds is a row too, so indexed
 //! rows of every engine appear. Rows are in document-id order unless the
-//! bound orders them by a score column.
+//! bound orders them by a score column. A scan at a system-time cut lists
+//! the document bodies visible at the cut, scored through each index's cut
+//! view.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::{ScoreScanBound, ScoreScanOrder, TextScoreSpec};
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
-use super::rows::{TextRowGate, admitted_ids, collection_ids};
+use super::rows::{TextRowGate, admitted_at, admitted_current, collection_ids};
 use super::scores::ScoreColumns;
 
 /// `TextOp::BM25ScoreScan` inputs.
@@ -30,6 +34,8 @@ pub(super) struct ScoreScanArgs<'o> {
     pub rls_filters: &'o [u8],
     pub scores: &'o [TextScoreSpec],
     pub bound: Option<&'o ScoreScanBound>,
+    /// The system time the scan reads at.
+    pub system_time: SystemTimeScope,
 }
 
 /// Order two scores under `order`. A missing score is `null`.
@@ -85,18 +91,33 @@ pub(super) fn bm25_score_scan<'a, S: StorageEngine + 'a>(
     let collection = args.collection.to_owned();
     let specs = args.scores.to_vec();
     let bound = args.bound.cloned();
+    let system_time = args.system_time;
     let fts_state = Arc::clone(&engine.fts_state);
     let crdt = Arc::clone(&engine.crdt);
     Ok(Box::pin(async move {
-        let admitted = admitted_ids(&crdt, &collection, &gate, &engine.crs_context())?;
-        let scores = ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
-        let ordered: BTreeSet<String> = match admitted {
-            Some(ids) => ids.into_iter().collect(),
-            None => collection_ids(&crdt, &collection)
-                .into_iter()
-                .chain(scores.held_ids().cloned())
-                .collect(),
-        };
+        let (ordered, scores): (BTreeSet<String>, ScoreColumns) =
+            match search_cut(engine, "text score scan", &collection, system_time).await? {
+                None => {
+                    let admitted = admitted_current(engine, &collection, &gate).await?;
+                    let scores =
+                        ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
+                    let ordered = match admitted {
+                        Some(ids) => ids.into_iter().collect(),
+                        None => collection_ids(&crdt, &collection)
+                            .into_iter()
+                            .chain(scores.held_ids().cloned())
+                            .collect(),
+                    };
+                    (ordered, scores)
+                }
+                // The rows are the document bodies visible at the cut.
+                Some(at) => {
+                    let admitted = admitted_at(engine, &collection, &gate, at).await?;
+                    let scores =
+                        ScoreColumns::compute_at(&fts_state, &collection, &specs, &admitted, at)?;
+                    (admitted.into_iter().collect(), scores)
+                }
+            };
         let mut ids: Vec<String> = ordered.into_iter().collect();
         if let Some(bound) = &bound {
             ids = apply_bound(ids, &scores, bound)?;

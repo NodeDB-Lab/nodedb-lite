@@ -12,6 +12,8 @@ use nodedb_physical::physical_plan::TextScoreSpec;
 use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::FtsCollectionManager;
+use crate::engine::fts::manager::CutScope;
 use crate::engine::fts::state::FtsState;
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
@@ -36,31 +38,65 @@ impl ScoreColumns {
         specs: &[TextScoreSpec],
         admitted: Option<&HashSet<String>>,
     ) -> Result<Self, LiteError> {
+        Self::compute_with(fts_state, specs, |mgr, spec, params| {
+            mgr.scan_all_with_scores(
+                collection,
+                spec.field.as_deref().unwrap_or(""),
+                &spec.query,
+                params,
+                admitted,
+            )
+        })
+    }
+
+    /// [`Self::compute`] at system-time ordinal `at`: every document of
+    /// `admitted` each spec's index holds at the cut.
+    pub(super) fn compute_at(
+        fts_state: &FtsState,
+        collection: &str,
+        specs: &[TextScoreSpec],
+        admitted: &HashSet<String>,
+        at: i64,
+    ) -> Result<Self, LiteError> {
+        Self::compute_with(fts_state, specs, |mgr, spec, params| {
+            mgr.scan_all_with_scores_at(
+                collection,
+                spec.field.as_deref().unwrap_or(""),
+                &spec.query,
+                CutScope {
+                    params,
+                    allowed: admitted,
+                    at,
+                },
+            )
+        })
+    }
+
+    /// One column per spec, each scored by `scan` under one manager lock.
+    fn compute_with(
+        fts_state: &FtsState,
+        specs: &[TextScoreSpec],
+        scan: impl Fn(
+            &FtsCollectionManager,
+            &TextScoreSpec,
+            &TextSearchParams,
+        ) -> Result<Vec<(String, f32)>, LiteError>,
+    ) -> Result<Self, LiteError> {
         if specs.is_empty() {
             return Ok(Self {
                 columns: Vec::new(),
             });
         }
-        let mgr = fts_state.manager.lock_or_recover();
+        let mgr: &FtsCollectionManager = &fts_state.manager.lock_or_recover();
         let mut columns = Vec::with_capacity(specs.len());
         for spec in specs {
             let params = TextSearchParams {
                 mode: spec.mode,
                 fuzzy: spec.fuzzy,
             };
-            let scores = mgr
-                .scan_all_with_scores(
-                    collection,
-                    spec.field.as_deref().unwrap_or(""),
-                    &spec.query,
-                    &params,
-                    admitted,
-                )?
-                .into_iter()
-                .collect();
             columns.push(ScoreColumn {
                 alias: spec.alias.clone(),
-                scores,
+                scores: scan(mgr, spec, &params)?.into_iter().collect(),
             });
         }
         Ok(Self { columns })

@@ -310,9 +310,8 @@ async fn sequence_gap_detection_and_resync_on_real_connection() {
 ///   3. Import the snapshot into a "local" CrdtEngine (as import_remote does).
 ///   4. Query the local engine to confirm the document is accessible.
 ///
-/// This is the same call sequence as `dispatch_frame` → ShapeSnapshot arm:
-///   `delegate.import_remote(collection, &snapshot.data)` then
-///   `client.handle_shape_snapshot`.
+/// This test calls synchronous `CrdtEngine::import_remote` directly.
+/// The ShapeSnapshot dispatch awaits `SyncDelegate::import_remote` before updating client state.
 /// The full SQL surface (execute_sql) is exercised in `sync_interop_delta_ack.rs`
 /// via the nodedb-client trait; here we verify the CRDT layer that backs it.
 #[tokio::test]

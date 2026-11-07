@@ -192,7 +192,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
             s.mutation.memtable_mut().add_column(
                 column.name.clone(),
-                column.column_type.clone(),
+                column.column_type,
                 column.nullable,
             );
             let mut snapshot = s

@@ -51,7 +51,8 @@ async fn send_delta_expect_ack(ws: &mut Ws, msg: &DeltaPushMsg) -> DeltaAckMsg {
                 return frame.decode_body::<DeltaAckMsg>().expect("decode DeltaAck");
             }
             SyncMessageType::DeltaReject => {
-                panic!("expected DeltaAck, got DeltaReject for the delta");
+                let reject = frame.decode_body::<nodedb_types::sync::wire::DeltaRejectMsg>();
+                panic!("expected DeltaAck, got DeltaReject for the delta: {reject:?}");
             }
             _ => continue, // skip unrelated frames (snapshots, pings, etc.)
         }
@@ -85,7 +86,7 @@ async fn fenced_resend_same_seq_is_deduped_by_gate() {
         "fenced handshake must assign a non-zero producer_id (gate is live, not the no-op sentinel)"
     );
 
-    announce_collection(&mut ws, "dedup_col").await;
+    let incarnation = announce_collection(&mut ws, "dedup_col").await;
 
     // Build a real Loro delta.
     let mut engine = CrdtEngine::new(7001).expect("create CrdtEngine");
@@ -93,6 +94,8 @@ async fn fenced_resend_same_seq_is_deduped_by_gate() {
         .upsert("dedup_col", "doc-1", &[("x", loro::LoroValue::I64(1))])
         .expect("upsert");
     let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+    // Origin checks CRC32C on every non-empty delta.
+    let checksum = crc32c::crc32c(&delta_bytes);
 
     let push = DeltaPushMsg {
         collection: "dedup_col".into(),
@@ -100,13 +103,14 @@ async fn fenced_resend_same_seq_is_deduped_by_gate() {
         delta: delta_bytes,
         peer_id: 7001,
         mutation_id: 1,
-        checksum: 0,
+        checksum,
         device_valid_time_ms: None,
         producer_id: ack.producer_id,
         epoch: ack.accepted_epoch,
         seq: 1,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
 
     // First send at seq=1: applied.

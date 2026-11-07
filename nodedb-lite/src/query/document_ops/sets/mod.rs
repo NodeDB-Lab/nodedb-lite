@@ -8,7 +8,7 @@ mod merge;
 mod source;
 pub(in crate::query) use actions::{MergeWrite, apply_merge_write, plan_merge_write};
 pub use copy::insert_select;
-pub(crate) use copy::insert_select_coordinated;
+pub(crate) use copy::{CopyRead, insert_select_coordinated};
 pub use join::update_from_join;
 pub(crate) use join::update_from_join_coordinated;
 pub use materialize::materialize_scan;

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::super::history_writes::HistoryWrite;
 use super::super::is_strict;
 use super::super::reads::{loro_value_to_ndb_value, ndb_value_to_loro};
 use super::super::write_helpers::{affected, strict_schema};
 use super::UpdateValue;
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::assignments::{coerce_to_columns, resolve_updates, row_object};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{reindex_documents, reindex_strict_rows};
+use crate::query::text_index::{reindex_documents_at, reindex_strict_rows};
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -62,12 +64,14 @@ pub(crate) async fn point_update_admitted<S: StorageEngine>(
         reindex_strict_rows(engine, collection, &[pk]).await?;
         Ok(affected(if updated { 1 } else { 0 }, "UPDATE"))
     } else {
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        if !crdt.exists(collection, document_id) {
-            return Ok(affected(0, "UPDATE"));
-        }
-        let existing_val = crdt.read(collection, document_id);
-        drop(crdt);
+        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+        let existing_val = {
+            let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            if !crdt.exists(collection, document_id) {
+                return Ok(affected(0, "UPDATE"));
+            }
+            crdt.read(collection, document_id)
+        };
         let current = match existing_val {
             Some(val) => loro_value_to_ndb_value(&val),
             None => Value::Object(HashMap::new()),
@@ -88,12 +92,16 @@ pub(crate) async fn point_update_admitted<S: StorageEngine>(
             .iter()
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect();
-        engine
-            .crdt
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .upsert(collection, document_id, &loro_fields)?;
-        reindex_documents(engine, collection, [document_id])?;
+        {
+            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            history.apply(
+                &mut crdt,
+                collection,
+                &[(document_id, CrdtUnitWrite::Upsert(&loro_fields))],
+            )?;
+        }
+        history.record(engine, collection, [document_id]).await?;
+        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
         Ok(affected(1, "UPDATE"))
     }
 }

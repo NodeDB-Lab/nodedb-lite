@@ -228,6 +228,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 kv_local: Arc::clone(&kv_local),
             });
 
+        // Load the stored user-defined CRS set before any rebuild below
+        // resolves an SRID. An index on a custom SRID then rebuilds.
+        query_engine
+            .crs()
+            .load(&*storage)
+            .await
+            .map_err(NodeDbError::from)?;
+
         // Wire the outbound queues into the query engine so that SQL-path
         // writes (SpatialOp::Insert, FtsIndexOp, KV, array) also enqueue for sync.
         // The queues exist only on native targets, so only native rebinds the
@@ -254,7 +262,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             storage,
             vector_state,
             csr: csr_arc,
-            edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates::default(),
             crdt,
             governor,
             vector_mem_token: Mutex::new(None),
@@ -373,15 +380,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map_err(NodeDbError::storage)?;
 
         // Rebuild CSR graph indices when no checkpoint was written before the
-        // previous process exited. Pass 1 reads CRDT edge documents; Pass 2
-        // scans the durable Namespace::Graph KV edge store; Pass 3 reads
-        // Namespace::GraphHistory for bitemporal collections.
+        // previous process exited. Pass 1 reads CRDT edge documents. Pass 2
+        // reads Namespace::GraphHistory for bitemporal collections.
         // The guard is a statement temporary, so it is released before the
         // rebuild awaits. `db` is not shared yet, so the emptiness check
         // cannot go stale before the rebuild runs.
         let csr_empty = db.csr.lock_or_recover().is_empty();
         if csr_empty {
-            db.rebuild_graph_indices().await;
+            db.rebuild_graph_indices().await?;
         }
 
         // ── Spawn the background maintenance tasks the config asked for ──

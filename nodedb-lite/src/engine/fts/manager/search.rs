@@ -84,7 +84,7 @@ impl FtsCollectionManager {
             .map_err(|e| search_err(collection, e))
     }
 
-    fn materialize_results(
+    pub(super) fn materialize_results(
         &self,
         collection: &str,
         results: Vec<TextSearchResult>,

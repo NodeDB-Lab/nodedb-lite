@@ -35,7 +35,8 @@ use super::run::{AnnTuning, SearchFilter, VectorSearchRequest};
 type RankedDoc = (String, f32);
 
 /// Run `request` at ordinal `at`. The result shape matches
-/// [`super::run_vector_search`].
+/// [`super::run_vector_search`]. A strict row's body comes from the strict
+/// engine the query engine attached to `vector_state`.
 ///
 /// Fails when the query width differs from the index width, when the ANN
 /// options are invalid, or when a body read fails.
@@ -145,7 +146,8 @@ pub(crate) async fn run_vector_search_at<S: StorageEngine>(
         let mut results = Vec::with_capacity(k);
         for (doc_id, distance) in ranked {
             if !bodies.contains_key(&doc_id) {
-                let body = body_at(&*vector_state.storage, collection, &doc_id, at).await?;
+                let strict = vector_state.strict.get().map(Arc::as_ref);
+                let body = body_at(&*vector_state.storage, strict, collection, &doc_id, at).await?;
                 bodies.insert(doc_id.clone(), body);
             }
             let Some(Some(fields)) = bodies.get(&doc_id) else {

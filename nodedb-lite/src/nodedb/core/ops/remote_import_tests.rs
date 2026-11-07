@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use nodedb_types::value::Value;
+
+use crate::storage::pagedb_storage::PagedbStorageMem;
+
+use crate::nodedb::{LockExt, NodeDbLite};
+
+async fn open_db() -> Arc<NodeDbLite<PagedbStorageMem>> {
+    let storage = PagedbStorageMem::open_in_memory()
+        .await
+        .expect("open in-memory storage");
+    NodeDbLite::open(storage).await.expect("open NodeDbLite")
+}
+
+#[tokio::test]
+async fn a_pushed_document_row_lands_in_its_loro_document() {
+    let db = open_db().await;
+    let mut fields = HashMap::new();
+    fields.insert("name".to_string(), Value::String("ada".into()));
+    let row = nodedb_types::value_to_msgpack(&Value::Object(fields)).expect("encode");
+
+    db.apply_remote_row("people", "p1", &row, false)
+        .await
+        .expect("apply row");
+
+    let stored = db.crdt.lock_or_recover().read("people", "p1");
+    let Some(loro::LoroValue::Map(map)) = stored else {
+        panic!("row p1 is not a map: {stored:?}");
+    };
+    assert_eq!(
+        map.get("name"),
+        Some(&loro::LoroValue::String("ada".to_string().into()))
+    );
+    assert!(db.pending_crdt_deltas().expect("pending").is_empty());
+}
+
+#[tokio::test]
+async fn a_pushed_document_payload_that_is_not_a_row_map_is_refused() {
+    let db = open_db().await;
+    let scalar = nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("encode");
+
+    let err = db
+        .apply_remote_row("people", "p1", &scalar, false)
+        .await
+        .expect_err("a scalar is not a row");
+    assert!(err.message().contains("not a row map"), "{err}");
+}
+fn remote_edge_snapshot() -> Vec<u8> {
+    let mut source = crate::engine::crdt::CrdtEngine::new(37).expect("source engine");
+    source
+        .upsert(
+            "__edges__g",
+            "1:a|1:E|1:b|0",
+            &[
+                ("src", loro::LoroValue::String("a".into())),
+                ("label", loro::LoroValue::String("E".into())),
+                ("dst", loro::LoroValue::String("b".into())),
+            ],
+        )
+        .expect("edge row");
+    source.pending_deltas()[0].delta_bytes.clone()
+}
+
+#[tokio::test]
+async fn a_synchronous_edge_import_returns_backpressure_while_the_gate_is_held() {
+    let db = open_db().await;
+    let held = db.query_engine.edge_write_gates.lock("g").await;
+    let error = db
+        .import_remote_deltas("__edges__g", &remote_edge_snapshot())
+        .expect_err("the graph write gate is held");
+    assert!(
+        error.message().contains("edge mutation admission busy"),
+        "{error}"
+    );
+    assert!(
+        !db.crdt
+            .lock_or_recover()
+            .exists("__edges__g", "1:a|1:E|1:b|0")
+    );
+    drop(held);
+    db.import_remote_deltas("__edges__g", &remote_edge_snapshot())
+        .expect("import edge");
+    assert!(db.csr.lock_or_recover()["g"].node_id_raw("a").is_some());
+}
+
+#[tokio::test]
+async fn an_async_edge_import_waits_for_the_graph_write_gate() {
+    let db = open_db().await;
+    let held = db.query_engine.edge_write_gates.lock("g").await;
+    let snapshot = remote_edge_snapshot();
+    let mut import = Box::pin(db.import_remote_deltas_async("__edges__g", &snapshot));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut import)
+            .await
+            .is_err()
+    );
+    assert!(
+        !db.crdt
+            .lock_or_recover()
+            .exists("__edges__g", "1:a|1:E|1:b|0")
+    );
+    drop(held);
+    import.await.expect("import edge");
+    assert!(db.csr.lock_or_recover()["g"].node_id_raw("a").is_some());
+}
+
+#[tokio::test]
+async fn remote_edge_rows_refresh_graph_traversal_after_insert_and_delete() {
+    use nodedb_client::NodeDbGraph;
+    use nodedb_types::{graph::Direction, id::NodeId};
+    let db = open_db().await;
+    let held = db.query_engine.edge_write_gates.lock("g").await;
+    let payload = nodedb_types::value_to_msgpack(&nodedb_types::Value::Object(HashMap::from([
+        ("src".into(), Value::String("a".into())),
+        ("label".into(), Value::String("E".into())),
+        ("dst".into(), Value::String("b".into())),
+    ])))
+    .expect("encode edge");
+    let id = nodedb_types::id::EdgeId::try_first(
+        NodeId::try_new("a").expect("a"),
+        NodeId::try_new("b").expect("b"),
+        "E",
+    )
+    .expect("edge")
+    .to_string();
+    let mut apply = Box::pin(db.apply_remote_row("__edges__g", &id, &payload, false));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut apply)
+            .await
+            .is_err()
+    );
+    drop(held);
+    apply.await.expect("apply edge");
+    let start = NodeId::try_new("a").expect("node");
+    assert_eq!(
+        db.graph_traverse("g", &start, 1, Direction::Out, None)
+            .await
+            .expect("traverse")
+            .edges
+            .len(),
+        1
+    );
+    db.apply_remote_row("__edges__g", &id, &[], true)
+        .await
+        .expect("delete edge");
+    assert!(
+        db.graph_traverse("g", &start, 1, Direction::Out, None)
+            .await
+            .expect("traverse")
+            .edges
+            .is_empty()
+    );
+    assert!(db.pending_crdt_deltas().expect("pending deltas").is_empty());
+}
+#[tokio::test]
+async fn canonical_remote_edge_deltas_remove_deleted_adjacency() {
+    let db = open_db().await;
+    let mut source = crate::engine::crdt::CrdtEngine::new(38).expect("source");
+    let id = "1:a|1:E|1:b|0";
+    source
+        .upsert(
+            "__edges__g",
+            id,
+            &[
+                ("src", loro::LoroValue::String("a".into())),
+                ("label", loro::LoroValue::String("E".into())),
+                ("dst", loro::LoroValue::String("b".into())),
+            ],
+        )
+        .expect("edge");
+    db.import_remote_deltas("__edges__g", &source.pending_deltas()[0].delta_bytes)
+        .expect("import");
+    source.delete("__edges__g", id).expect("delete");
+    db.import_remote_deltas("__edges__g", &source.pending_deltas()[1].delta_bytes)
+        .expect("import delete");
+    assert_eq!(db.csr.lock_or_recover()["g"].edge_count(), 0);
+}
+
+#[tokio::test]
+async fn a_remote_edge_delta_with_changed_key_endpoints_clears_adjacency_and_returns_an_error() {
+    let db = open_db().await;
+    let mut source = crate::engine::crdt::CrdtEngine::new(39).expect("source");
+    let id = "1:a|1:E|1:b|0";
+    source
+        .upsert(
+            "__edges__g",
+            id,
+            &[
+                ("src", loro::LoroValue::String("a".into())),
+                ("label", loro::LoroValue::String("E".into())),
+                ("dst", loro::LoroValue::String("b".into())),
+            ],
+        )
+        .expect("edge");
+    db.import_remote_deltas("__edges__g", &source.pending_deltas()[0].delta_bytes)
+        .expect("import");
+    source
+        .set_fields(
+            "__edges__g",
+            id,
+            &[("dst", loro::LoroValue::String("c".into()))],
+        )
+        .expect("change");
+    let error = db
+        .import_remote_deltas("__edges__g", &source.pending_deltas()[1].delta_bytes)
+        .expect_err("key endpoints differ");
+    assert!(error.message().contains("disagrees with its edge key"));
+    assert_eq!(db.csr.lock_or_recover()["g"].edge_count(), 0);
+    db.csr.lock_or_recover().clear();
+    db.rebuild_graph_indices().await.expect("rebuild graph");
+    assert_eq!(db.csr.lock_or_recover()["g"].edge_count(), 0);
+}
+
+#[tokio::test]
+async fn opening_a_store_with_a_corrupt_graph_history_key_returns_the_read_error() {
+    use crate::storage::engine::StorageEngine;
+    let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
+    crate::engine::graph::history::set_bitemporal(&storage, "g", true)
+        .await
+        .expect("graph metadata");
+    let mut key = 1_u32.to_be_bytes().to_vec();
+    key.extend_from_slice(b"g");
+    key.push(0);
+    storage
+        .put(nodedb_types::Namespace::GraphHistory, &key, &[0; 8])
+        .await
+        .expect("corrupt history row");
+    let error = match NodeDbLite::open(storage).await {
+        Ok(_) => panic!("a corrupt graph history key must stop open"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .message()
+            .contains("graph history key: no edge key length"),
+        "{error}"
+    );
+}

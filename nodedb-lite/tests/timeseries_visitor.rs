@@ -106,21 +106,34 @@ fn ts_scan_system_as_of_cutoff() {
 
 // ── Gap-fill strategies ───────────────────────────────────────────────────────
 
-/// Bucketed scan over data at 1000, 2000, 4000 with a 1000 ms bucket.
+/// Bucketed scan over data at 1000, 2000, 4000 with a 1000 ms bucket. Each
+/// row is the bucket, then `count(*)`, then `sum(value)`.
 fn gap_fill_scan(gap_fill: &str) -> Result<QueryResult, LiteError> {
     let eng = ingest_samples("metrics", &[(1000, 10.0), (2000, 20.0), (4000, 40.0)]);
+    let aggregates = [
+        ("count".to_string(), "*".to_string()),
+        ("sum".to_string(), "value".to_string()),
+    ];
     bucket_scan(
         &eng,
         "metrics",
         &BucketScanParams {
             range: TimeRange::new(0, 5000),
             bucket_ms: 1000,
-            aggregates: &[],
+            aggregates: &aggregates,
             gap_fill,
             projection: &[],
             limit: 0,
+            output_columns: &[],
         },
     )
+}
+
+fn has_bucket(result: &QueryResult, bucket: i64) -> bool {
+    result
+        .rows
+        .iter()
+        .any(|row| row[0] == Value::Integer(bucket))
 }
 
 fn bucket_row(result: &QueryResult, bucket: i64) -> Vec<Value> {
@@ -176,16 +189,28 @@ fn gap_fill_prev_carries_the_last_bucket_forward() {
 }
 
 #[test]
-fn gap_fill_null_and_none_emit_null_for_missing_buckets() {
-    for strategy in ["null", "none", ""] {
+fn gap_fill_null_emits_null_for_missing_buckets() {
+    let result = gap_fill_scan("null").expect("scan");
+    let filled = bucket_row(&result, 3000);
+    assert!(
+        filled[1..].iter().all(|v| *v == Value::Null),
+        "null filled with {filled:?}"
+    );
+    let present = bucket_row(&result, 2000);
+    assert_eq!(present[1], Value::Integer(1));
+}
+
+/// `none` and an empty strategy fill nothing, as Origin's bucketed scan does.
+#[test]
+fn gap_fill_none_emits_only_buckets_with_samples() {
+    for strategy in ["none", ""] {
         let result = gap_fill_scan(strategy).expect("scan");
-        let filled = bucket_row(&result, 3000);
         assert!(
-            filled[1..].iter().all(|v| *v == Value::Null),
-            "strategy {strategy:?} filled with {filled:?}"
+            !has_bucket(&result, 3000),
+            "strategy {strategy:?} filled bucket 3000: {:?}",
+            result.rows
         );
-        let present = bucket_row(&result, 2000);
-        assert_eq!(present[1], Value::Integer(1));
+        assert_eq!(bucket_row(&result, 2000)[1], Value::Integer(1));
     }
 }
 

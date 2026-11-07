@@ -1,5 +1,6 @@
 pub(crate) mod assignments;
 pub mod catalog;
+mod catalog_array;
 mod catalog_columns;
 pub mod coerce;
 pub mod columnar_dml;

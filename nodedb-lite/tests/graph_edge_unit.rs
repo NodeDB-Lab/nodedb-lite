@@ -45,6 +45,23 @@ impl StorageEngine for HistoryFaultStorage {
     async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError> {
         self.inner.scan_prefix(ns, prefix).await
     }
+    async fn scan_range(
+        &self,
+        ns: Namespace,
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        self.inner.scan_range(ns, start, limit).await
+    }
+    async fn scan_range_bounded(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        self.inner.scan_range_bounded(ns, start, end, limit).await
+    }
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
         let touches_history = ops.iter().any(|op| match op {
             WriteOp::Put { ns, .. } | WriteOp::Delete { ns, .. } => *ns == Namespace::GraphHistory,
@@ -105,19 +122,21 @@ async fn edge_count<S: StorageEngine>(db: &NodeDbLite<S>, collection: &str) -> u
         .map_or(0, |s| s.edge_count)
 }
 
+/// The live edges that leave `from`. A one-hop traversal also returns the
+/// edges between the nodes it reaches, so the count keeps only edges from
+/// `from`.
 async fn out_degree<S: StorageEngine>(db: &NodeDbLite<S>, collection: &str, from: &str) -> usize {
     db.graph_traverse(collection, &node(from), 1, Direction::Out, None)
         .await
         .unwrap()
         .edges
-        .len()
+        .iter()
+        .filter(|edge| edge.from.as_str() == from)
+        .count()
 }
 
 async fn history_rows<S: StorageEngine>(db: &NodeDbLite<S>, collection: &str) -> usize {
-    let mut prefix = collection.as_bytes().to_vec();
-    prefix.push(b':');
-    db.storage()
-        .scan_prefix(Namespace::GraphHistory, &prefix)
+    history::collection_rows(db.storage(), collection)
         .await
         .unwrap()
         .len()
@@ -270,9 +289,10 @@ async fn a_failed_unit_does_not_revert_a_concurrent_write_to_the_same_edge() {
     let (db, _) = open_faulty("h").await;
     db.storage().fail_next_history.store(true, Ordering::SeqCst);
 
+    let (one, two) = ([edge("a", "b", "E")], [edge("a", "b", "E")]);
     let (first, second) = tokio::join!(
-        db.graph_insert_edges("h", &[edge("a", "b", "E")]),
-        db.graph_insert_edges("h", &[edge("a", "b", "E")]),
+        db.graph_insert_edges("h", &one),
+        db.graph_insert_edges("h", &two),
     );
     assert_eq!(
         u8::from(first.is_ok()) + u8::from(second.is_ok()),

@@ -74,24 +74,7 @@ pub(crate) async fn current_document_page<S: StorageEngine>(
             .saturating_add(value.len());
         let version = decode_value(&value)?;
         if version.is_live() {
-            let fields = if version.body.is_empty() {
-                HashMap::new()
-            } else {
-                match nodedb_types::json_msgpack::value_from_msgpack(&version.body).map_err(
-                    |error| invalid(collection, format!("current document '{id}': {error}")),
-                )? {
-                    Value::Object(fields) => fields,
-                    other => {
-                        return Err(invalid(
-                            collection,
-                            format!(
-                                "current document '{id}' is {}, expected object",
-                                other.type_name()
-                            ),
-                        ));
-                    }
-                }
-            };
+            let fields = super::version_page::object_fields(collection, id, &version.body)?;
             result.entries.push((key.clone(), id.to_owned(), fields));
         }
         result.last_key = Some(key);

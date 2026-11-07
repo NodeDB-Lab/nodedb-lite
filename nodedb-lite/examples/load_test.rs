@@ -12,7 +12,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_types::sync::wire::*;
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
 
 const ORIGIN_WS: &str = "ws://127.0.0.1:9090";
 const NUM_CLIENTS: u32 = 100;
@@ -116,7 +115,7 @@ async fn run_client(
         client_version: format!("load-test-{id}"),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
     };
     if ws
         .send(Message::Binary(
@@ -151,6 +150,13 @@ async fn run_client(
         }
     }
 
+    // Announce the collection. Origin answers with the incarnation every
+    // delta for it must state.
+    let Some(incarnation) = announce(&mut ws, "load_test").await else {
+        errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+
     // Send a real Loro delta.
     let mut engine = match CrdtEngine::new(1000 + id as u64) {
         Ok(e) => e,
@@ -173,13 +179,14 @@ async fn run_client(
             delta: delta.delta_bytes.clone(),
             peer_id: 1000 + id as u64,
             mutation_id: 1,
-            checksum: 0,
+            checksum: crc32c::crc32c(&delta.delta_bytes),
             device_valid_time_ms: None,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         if ws
             .send(Message::Binary(
@@ -211,4 +218,54 @@ async fn run_client(
     }
 
     let _ = ws.close(None).await;
+}
+
+/// Announce a schemaless CRDT collection and return the incarnation Origin
+/// answers with, or `None` when Origin refuses or the session fails.
+async fn announce(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    name: &str,
+) -> Option<nodedb_types::hlc::Hlc> {
+    let msg = CollectionSchemaSyncMsg {
+        descriptor: CollectionDescriptor {
+            tenant_id: 1,
+            database_id: nodedb_types::id::DatabaseId::DEFAULT,
+            name: name.to_string(),
+            collection_type: nodedb_types::collection::CollectionType::document(),
+            bitemporal: false,
+            crdt: true,
+            fields: Vec::new(),
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::default(),
+            declared_primary_key: None,
+            descriptor_version: 1,
+        },
+        creation_hlc: nodedb_types::hlc::Hlc::ZERO,
+    };
+    let frame = SyncFrame::try_encode(SyncMessageType::CollectionSchema, &msg)?;
+    ws.send(Message::Binary(frame.to_bytes().into()))
+        .await
+        .ok()?;
+    loop {
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next())
+            .await
+            .ok()??
+            .ok()?;
+        let Some(frame) = SyncFrame::from_bytes(resp.into_data().as_ref()) else {
+            continue;
+        };
+        match frame.msg_type {
+            SyncMessageType::CollectionSchema => {
+                let answer: CollectionSchemaSyncMsg = frame.decode_body()?;
+                if answer.descriptor.name == name {
+                    return Some(answer.creation_hlc);
+                }
+            }
+            SyncMessageType::CollectionSchemaReject => return None,
+            _ => continue,
+        }
+    }
 }

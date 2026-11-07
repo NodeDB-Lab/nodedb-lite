@@ -5,8 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nodedb_fts::IndexScope;
-use nodedb_fts::backend::FtsBackend;
+use nodedb_fts::UNVERSIONED;
 use nodedb_types::Surrogate;
 use nodedb_types::value::Value;
 
@@ -40,26 +39,40 @@ impl FtsCollectionManager {
         doc_id: &str,
         fields: &HashMap<String, Value>,
     ) -> Result<Vec<(String, String)>, LiteError> {
+        self.index_document_fields_at(collection, doc_id, fields, UNVERSIONED)
+    }
+
+    /// [`Self::index_document_fields`] as a write at system-time ordinal
+    /// `ordinal`: each replaced text ends there, and each new text starts
+    /// there. [`UNVERSIONED`] keeps no history.
+    pub fn index_document_fields_at(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        fields: &HashMap<String, Value>,
+        ordinal: i64,
+    ) -> Result<Vec<(String, String)>, LiteError> {
         let texts = super::fields::selected_texts(fields, self.declaration_for(collection));
         let text = super::fields::joined_text(&texts);
-        self.index_document(collection, doc_id, &text)?;
-
         let whole = index_key(collection, "");
+        self.index_text(collection, &whole, doc_id, &text, ordinal)?;
+
         let mut indexed: HashSet<String> = HashSet::new();
         let mut pairs = Vec::with_capacity(texts.len());
         for (field, value) in texts {
             if field.is_empty() {
                 continue;
             }
-            self.index_field(collection, field, doc_id, value)?;
-            indexed.insert(index_key(collection, field));
+            let key = index_key(collection, field);
+            self.index_text(collection, &key, doc_id, value, ordinal)?;
+            indexed.insert(key);
             pairs.push((field.to_owned(), value.to_owned()));
         }
 
         let system = index_key(collection, "_geohash");
         for key in self.collection_keys(collection) {
             if key != whole && key != system && !indexed.contains(&key) {
-                self.retract(collection, &key, doc_id)?;
+                self.retract(collection, &key, doc_id, ordinal)?;
             }
         }
         Ok(pairs)
@@ -67,9 +80,24 @@ impl FtsCollectionManager {
 
     /// Remove a document from every index of `collection`: the
     /// whole-document index and each per-field index.
-    pub fn remove_document_fields(&self, collection: &str, doc_id: &str) -> Result<(), LiteError> {
+    pub fn remove_document_fields(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+    ) -> Result<(), LiteError> {
+        self.remove_document_fields_at(collection, doc_id, UNVERSIONED)
+    }
+
+    /// [`Self::remove_document_fields`] as a write at system-time ordinal
+    /// `ordinal`: each removed text ends there.
+    pub fn remove_document_fields_at(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
         for key in self.collection_keys(collection) {
-            self.retract(collection, &key, doc_id)?;
+            self.retract(collection, &key, doc_id, ordinal)?;
         }
         Ok(())
     }
@@ -89,12 +117,18 @@ impl FtsCollectionManager {
         doc_id: &str,
         text: &str,
     ) -> Result<(), LiteError> {
-        self.index_text(collection, &index_key(collection, ""), doc_id, text)
+        self.index_text(
+            collection,
+            &index_key(collection, ""),
+            doc_id,
+            text,
+            UNVERSIONED,
+        )
     }
 
     /// Remove a document from the whole-document index.
-    pub fn remove_document(&self, collection: &str, doc_id: &str) -> Result<(), LiteError> {
-        self.retract(collection, &index_key(collection, ""), doc_id)
+    pub fn remove_document(&mut self, collection: &str, doc_id: &str) -> Result<(), LiteError> {
+        self.retract(collection, &index_key(collection, ""), doc_id, UNVERSIONED)
     }
 
     // ── Per-field index ───────────────────────────────────────────────────────
@@ -113,32 +147,45 @@ impl FtsCollectionManager {
         doc_id: &str,
         text: &str,
     ) -> Result<(), LiteError> {
-        self.index_text(collection, &index_key(collection, field), doc_id, text)
+        self.index_text(
+            collection,
+            &index_key(collection, field),
+            doc_id,
+            text,
+            UNVERSIONED,
+        )
     }
 
     /// Remove a document's entry from the `field` index of a collection.
     pub fn remove_field(
-        &self,
+        &mut self,
         collection: &str,
         field: &str,
         doc_id: &str,
     ) -> Result<(), LiteError> {
-        self.retract(collection, &index_key(collection, field), doc_id)
+        self.retract(
+            collection,
+            &index_key(collection, field),
+            doc_id,
+            UNVERSIONED,
+        )
     }
 
     // ── Shared primitives ─────────────────────────────────────────────────────
 
     /// Replace `doc_id`'s entry in the index under `key` with `text`,
-    /// creating the index on first use. Empty text removes the entry.
+    /// creating the index on first use. Empty text removes the entry. The
+    /// write runs at system-time ordinal `ordinal`.
     fn index_text(
         &mut self,
         collection: &str,
         key: &str,
         doc_id: &str,
         text: &str,
+        ordinal: i64,
     ) -> Result<(), LiteError> {
         if text.is_empty() {
-            return self.retract(collection, key, doc_id);
+            return self.retract(collection, key, doc_id, ordinal);
         }
         let surrogate = self.surrogate_for(collection, doc_id)?;
         if !self.indices.contains_key(key) {
@@ -168,36 +215,33 @@ impl FtsCollectionManager {
                 surrogate,
                 &tokens,
             )?;
-        self.retract(collection, key, doc_id)?;
+        self.retract(collection, key, doc_id, ordinal)?;
         let idx = self
             .indices
-            .get(key)
+            .get_mut(key)
             .ok_or_else(|| fts_err(collection, format!("index '{key}' vanished mid-write")))?;
-        idx.index_analyzed_document(0, 0, key, surrogate, &tokens)
-            .map_err(|e| fts_err(collection, e))
+        super::versioned::index_at(collection, idx, key, surrogate, &tokens, ordinal)
     }
 
-    /// Remove `doc_id` from the index under `key`, if the index holds it.
+    /// Remove `doc_id` from the index under `key`, if the index holds it,
+    /// ending its text at system-time ordinal `ordinal`.
     ///
     /// An index holds a document exactly when it records the document's
     /// length, so absent documents skip the posting scan a removal costs.
-    fn retract(&self, collection: &str, key: &str, doc_id: &str) -> Result<(), LiteError> {
+    fn retract(
+        &mut self,
+        collection: &str,
+        key: &str,
+        doc_id: &str,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
         let Some(surrogate) = self.lookup_surrogate(doc_id) else {
             return Ok(());
         };
-        let Some(idx) = self.indices.get(key) else {
+        let Some(idx) = self.indices.get_mut(key) else {
             return Ok(());
         };
-        let held = idx
-            .backend()
-            .read_doc_length(0, 0, IndexScope::document(key), surrogate)
-            .map_err(|e| fts_err(collection, e))?
-            .is_some();
-        if held {
-            idx.remove_document(0, 0, key, surrogate)
-                .map_err(|e| fts_err(collection, e))?;
-        }
-        Ok(())
+        super::versioned::retract_at(collection, idx, key, surrogate, ordinal)
     }
 
     // ── Origin-surrogate reverse map (for FtsIndexDoc / FtsDeleteDoc sync) ────

@@ -13,7 +13,8 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_types::sync::wire::{
-    DeltaAckMsg, DeltaPushMsg, PingPongMsg, SyncFrame, SyncMessageType, VectorClockSyncMsg,
+    DeltaAckMsg, DeltaPushMsg, DeltaRejectMsg, PingPongMsg, SyncFrame, SyncMessageType,
+    VectorClockSyncMsg,
 };
 use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
 use tokio_tungstenite::tungstenite::Message;
@@ -67,7 +68,7 @@ async fn real_loro_delta_gets_acked() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
-    announce_collection(&mut ws, "interop_test").await;
+    let incarnation = announce_collection(&mut ws, "interop_test").await;
 
     let mut engine = CrdtEngine::new(1001).expect("create CrdtEngine");
     engine
@@ -87,13 +88,15 @@ async fn real_loro_delta_gets_acked() {
         delta: deltas[0].delta_bytes.clone(),
         peer_id: 1001,
         mutation_id: 1,
-        checksum: 0,
+        // Origin checks CRC32C on every non-empty delta.
+        checksum: crc32c::crc32c(&deltas[0].delta_bytes),
         device_valid_time_ms: None,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
 
     let frame = push_and_recv(&mut ws, &msg).await;
@@ -121,7 +124,7 @@ async fn empty_delta_is_rejected() {
     // Announce so the rejection can only be the empty payload. Without the
     // collection, Origin refuses with "collection not found" and the test
     // would pass even if the empty-delta check were removed.
-    announce_collection(&mut ws, "interop_test").await;
+    let incarnation = announce_collection(&mut ws, "interop_test").await;
 
     let msg = DeltaPushMsg {
         collection: "interop_test".into(),
@@ -136,6 +139,7 @@ async fn empty_delta_is_rejected() {
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
 
     let frame = push_and_recv(&mut ws, &msg).await;
@@ -146,6 +150,10 @@ async fn empty_delta_is_rejected() {
         "empty delta must be rejected, got {:?}",
         frame.msg_type
     );
+    let reject: DeltaRejectMsg = frame.decode_body().expect("decode DeltaRejectMsg");
+    assert_eq!(reject.mutation_id, msg.mutation_id);
+    assert_eq!(reject.reason, "empty delta");
+    assert!(reject.compensation.is_none());
 }
 
 /// §7.3c — CRC32C checksum mismatch is rejected.
@@ -158,10 +166,10 @@ async fn crc_mismatch_delta_is_rejected() {
     let mut ws = connect_and_handshake(_server.ws_url).await;
     // Announce so the rejection can only be the checksum mismatch — see the
     // note in `empty_delta_is_rejected`.
-    announce_collection(&mut ws, "interop_test").await;
+    let incarnation = announce_collection(&mut ws, "interop_test").await;
 
     let payload = vec![1u8, 2, 3, 4, 5];
-    let bad_checksum = 0xDEAD_BEEFu32;
+    let bad_checksum = crc32c::crc32c(&payload) ^ 1;
 
     let msg = DeltaPushMsg {
         collection: "interop_test".into(),
@@ -176,6 +184,7 @@ async fn crc_mismatch_delta_is_rejected() {
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
 
     let frame = push_and_recv(&mut ws, &msg).await;
@@ -185,6 +194,17 @@ async fn crc_mismatch_delta_is_rejected() {
         SyncMessageType::DeltaReject,
         "CRC mismatch must be rejected, got {:?}",
         frame.msg_type
+    );
+    let reject: DeltaRejectMsg = frame.decode_body().expect("decode DeltaRejectMsg");
+    assert_eq!(reject.mutation_id, msg.mutation_id);
+    assert_eq!(
+        reject.compensation.as_ref().map(|hint| hint.code()),
+        Some("INTEGRITY_VIOLATION"),
+        "CRC mismatch must produce an integrity rejection: {reject:?}"
+    );
+    assert!(
+        reject.reason.contains("CRC32C"),
+        "reject reason must name CRC32C: {reject:?}"
     );
 }
 
@@ -196,7 +216,7 @@ async fn sequential_deltas_all_acked() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
-    announce_collection(&mut ws, "interop_seq").await;
+    let incarnation = announce_collection(&mut ws, "interop_seq").await;
 
     let mut engine = CrdtEngine::new(1004).expect("create CrdtEngine");
 
@@ -216,19 +236,21 @@ async fn sequential_deltas_all_acked() {
             .map(|d| d.delta_bytes.clone())
             .unwrap_or_else(|| deltas[0].delta_bytes.clone());
 
+        let checksum = crc32c::crc32c(&delta_bytes);
         let msg = DeltaPushMsg {
             collection: "interop_seq".into(),
             document_id: format!("doc-{i}"),
             delta: delta_bytes,
             peer_id: 1004,
             mutation_id: i,
-            checksum: 0,
+            checksum,
             device_valid_time_ms: None,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
 
         let frame = push_and_recv(&mut ws, &msg).await;

@@ -11,7 +11,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_types::sync::wire::*;
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
 
 const ORIGIN_WS: &str = "ws://127.0.0.1:9090";
 
@@ -28,7 +27,7 @@ async fn connect_and_handshake()
         client_version: "live-test".into(),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::Handshake, &hs)
@@ -51,6 +50,67 @@ async fn connect_and_handshake()
         .unwrap();
     assert!(ack.success, "handshake failed: {:?}", ack.error);
     ws
+}
+
+/// Announce a schemaless CRDT collection and return the incarnation Origin
+/// answers with. Every `DeltaPushMsg` for the collection must state it.
+async fn announce(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    name: &str,
+) -> Result<nodedb_types::hlc::Hlc, String> {
+    let msg = CollectionSchemaSyncMsg {
+        descriptor: CollectionDescriptor {
+            tenant_id: 1,
+            database_id: nodedb_types::id::DatabaseId::DEFAULT,
+            name: name.to_string(),
+            collection_type: nodedb_types::collection::CollectionType::document(),
+            bitemporal: false,
+            crdt: true,
+            fields: Vec::new(),
+            primary: nodedb_types::PrimaryEngine::Document,
+            vector_primary: None,
+            partition_strategy: nodedb_types::PartitionStrategy::default(),
+            declared_primary_key: None,
+            descriptor_version: 1,
+        },
+        creation_hlc: nodedb_types::hlc::Hlc::ZERO,
+    };
+    ws.send(Message::Binary(
+        SyncFrame::try_encode(SyncMessageType::CollectionSchema, &msg)
+            .ok_or("encode announce")?
+            .to_bytes()
+            .into(),
+    ))
+    .await
+    .map_err(|e| format!("send announce: {e}"))?;
+
+    loop {
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .map_err(|_| "announce answer timeout")?
+            .ok_or("closed before the announce answer")?
+            .map_err(|e| format!("read: {e}"))?;
+        let Some(frame) = SyncFrame::from_bytes(resp.into_data().as_ref()) else {
+            continue;
+        };
+        match frame.msg_type {
+            SyncMessageType::CollectionSchema => {
+                let answer: CollectionSchemaSyncMsg =
+                    frame.decode_body().ok_or("decode announce answer")?;
+                if answer.descriptor.name == name {
+                    return Ok(answer.creation_hlc);
+                }
+            }
+            SyncMessageType::CollectionSchemaReject => {
+                let reject: CollectionSchemaRejectMsg =
+                    frame.decode_body().ok_or("decode announce reject")?;
+                return Err(format!("announce of '{name}' refused: {reject:?}"));
+            }
+            _ => continue,
+        }
+    }
 }
 
 #[tokio::main]
@@ -111,7 +171,7 @@ async fn test_handshake() -> Result<(), String> {
         client_version: "test-handshake".into(),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::Handshake, &hs)
@@ -141,21 +201,26 @@ async fn test_handshake() -> Result<(), String> {
 
 async fn test_delta_push() -> Result<(), String> {
     let mut ws = connect_and_handshake().await;
+    let incarnation = announce(&mut ws, "live_test").await?;
 
+    let payload = nodedb_types::json_to_msgpack(&serde_json::json!({"key": "value"}))
+        .map_err(|e| format!("serialize: {e}"))?;
+    // Origin checks CRC32C on every non-empty delta.
+    let checksum = crc32c::crc32c(&payload);
     let delta = DeltaPushMsg {
         collection: "live_test".into(),
         document_id: "d1".into(),
-        delta: nodedb_types::json_to_msgpack(&serde_json::json!({"key": "value"}))
-            .map_err(|e| format!("serialize: {e}"))?,
+        delta: payload,
         peer_id: 42,
         mutation_id: 1,
-        checksum: 0,
+        checksum,
         device_valid_time_ms: None,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::DeltaPush, &delta)
@@ -310,6 +375,7 @@ async fn test_shape_subscribe() -> Result<(), String> {
 /// Test with real Loro CRDT deltas (not raw JSON).
 async fn test_real_loro_delta() -> Result<(), String> {
     let mut ws = connect_and_handshake().await;
+    let incarnation = announce(&mut ws, "users").await?;
 
     // Generate a real Loro delta using the CRDT engine.
     let mut engine = CrdtEngine::new(100).map_err(|e| format!("crdt engine: {e}"))?;
@@ -333,13 +399,14 @@ async fn test_real_loro_delta() -> Result<(), String> {
         delta: deltas[0].delta_bytes.clone(),
         peer_id: 100,
         mutation_id: 1,
-        checksum: 0,
+        checksum: crc32c::crc32c(&deltas[0].delta_bytes),
         device_valid_time_ms: None,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::DeltaPush, &delta_msg)
@@ -370,6 +437,7 @@ async fn test_real_loro_delta() -> Result<(), String> {
 /// Test two concurrent deltas from different peers.
 async fn test_concurrent_deltas() -> Result<(), String> {
     let mut ws = connect_and_handshake().await;
+    let incarnation = announce(&mut ws, "notes").await?;
 
     // Peer 1 writes.
     let mut engine1 = CrdtEngine::new(201).map_err(|e| format!("engine1: {e}"))?;
@@ -403,13 +471,14 @@ async fn test_concurrent_deltas() -> Result<(), String> {
             delta: deltas[0].delta_bytes.clone(),
             peer_id: 200 + i as u64 + 1,
             mutation_id: i as u64 + 1,
-            checksum: 0,
+            checksum: crc32c::crc32c(&deltas[0].delta_bytes),
             device_valid_time_ms: None,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         ws.send(Message::Binary(
             SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
@@ -447,25 +516,28 @@ async fn test_concurrent_deltas() -> Result<(), String> {
 /// Requires: `CREATE RLS POLICY require_active ON orders FOR WRITE USING (status eq active)`
 async fn test_rls_violation() -> Result<(), String> {
     let mut ws = connect_and_handshake().await;
+    let incarnation = announce(&mut ws, "orders").await?;
 
     // Delta with status=draft — violates the RLS write policy.
     let violating_data = serde_json::json!({"status": "draft", "order_id": "ord-999"});
     let delta_bytes =
         nodedb_types::json_to_msgpack(&violating_data).map_err(|e| format!("serialize: {e}"))?;
 
+    let checksum = crc32c::crc32c(&delta_bytes);
     let msg = DeltaPushMsg {
         collection: "orders".into(),
         document_id: "ord-999".into(),
         delta: delta_bytes,
         peer_id: 500,
         mutation_id: 99,
-        checksum: 0,
+        checksum,
         device_valid_time_ms: None,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
@@ -500,6 +572,7 @@ async fn test_rls_violation() -> Result<(), String> {
 /// Test that ShapeSnapshot includes a real WAL LSN (not 0).
 async fn test_shape_snapshot_lsn() -> Result<(), String> {
     let mut ws = connect_and_handshake().await;
+    let incarnation = announce(&mut ws, "lsn_test").await?;
 
     // First push a delta so the WAL advances beyond LSN 0.
     let mut engine = CrdtEngine::new(300).map_err(|e| format!("engine: {e}"))?;
@@ -514,13 +587,14 @@ async fn test_shape_snapshot_lsn() -> Result<(), String> {
             delta: d.delta_bytes.clone(),
             peer_id: 300,
             mutation_id: 1,
-            checksum: 0,
+            checksum: crc32c::crc32c(&d.delta_bytes),
             device_valid_time_ms: None,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         ws.send(Message::Binary(
             SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)

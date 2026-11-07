@@ -14,14 +14,14 @@ use super::search::Resolved;
 use crate::error::LiteError;
 
 /// Positions of one analyzed term, per document.
-type TermPositions = HashMap<Surrogate, Vec<u32>>;
+pub(super) type TermPositions = HashMap<Surrogate, Vec<u32>>;
 
 /// Postings of `term` in the resolved index, as document → positions.
 ///
 /// The resolved index key is the memtable collection, with the
 /// whole-document scope. Lite is single-database and single-tenant, so both
 /// ids are 0.
-fn term_positions(index: &Resolved<'_>, term: &str) -> TermPositions {
+pub(super) fn term_positions(index: &Resolved<'_>, term: &str) -> TermPositions {
     index
         .idx
         .memtable()
@@ -33,7 +33,7 @@ fn term_positions(index: &Resolved<'_>, term: &str) -> TermPositions {
 
 /// The earliest position `p` at which term `i` of the phrase sits at
 /// `p + i` for every term, if any.
-fn phrase_anchor(doc: Surrogate, per_term: &[TermPositions]) -> Option<u32> {
+pub(super) fn phrase_anchor(doc: Surrogate, per_term: &[TermPositions]) -> Option<u32> {
     let (first, rest) = per_term.split_first()?;
     let anchors = first.get(&doc)?;
     let rest: Vec<&Vec<u32>> = rest.iter().map(|t| t.get(&doc)).collect::<Option<_>>()?;
@@ -44,6 +44,15 @@ fn phrase_anchor(doc: Surrogate, per_term: &[TermPositions]) -> Option<u32> {
                 .is_some_and(|want| positions.binary_search(&want).is_ok())
         })
     })
+}
+
+/// Score lost per position the phrase starts after the first token.
+const POSITION_DECAY: f32 = 0.01;
+
+/// The score of a phrase match: its BM25 `score` with a bonus for an
+/// `earliest` start near the document's first token.
+pub(super) fn phrase_score(score: f32, earliest: u32) -> f32 {
+    score / (1.0 + earliest as f32 * POSITION_DECAY)
 }
 
 impl FtsCollectionManager {
@@ -110,10 +119,9 @@ impl FtsCollectionManager {
             .into_iter()
             .map(|(doc, earliest)| -> Result<FtsResult, LiteError> {
                 let (score, fuzzy) = scores.get(&doc).copied().unwrap_or((0.0, false));
-                let position_bonus = 1.0 / (1.0 + earliest as f32 * 0.01);
                 Ok(FtsResult {
                     doc_id: self.doc_id_of(collection, doc)?.to_owned(),
-                    score: score * position_bonus,
+                    score: phrase_score(score, earliest),
                     fuzzy,
                 })
             })

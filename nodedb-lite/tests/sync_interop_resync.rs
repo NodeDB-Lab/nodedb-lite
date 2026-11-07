@@ -17,7 +17,7 @@ use nodedb_types::sync::wire::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
-use common::origin::{OriginServer, connect_and_handshake};
+use common::origin::{OriginServer, announce_collection, connect_and_handshake};
 
 // ── helper ────────────────────────────────────────────────────────────────────
 
@@ -94,12 +94,15 @@ async fn snapshot_lsn_reflects_wal_state() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "lsn_verify").await;
 
     let mut engine = CrdtEngine::new(4001).expect("create engine");
     engine
         .upsert("lsn_verify", "doc-lsn", &[("x", loro::LoroValue::I64(1))])
         .expect("upsert");
     let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+    // Origin checks CRC32C on every non-empty delta.
+    let checksum = crc32c::crc32c(&delta_bytes);
 
     let push_msg = DeltaPushMsg {
         collection: "lsn_verify".into(),
@@ -107,13 +110,14 @@ async fn snapshot_lsn_reflects_wal_state() {
         delta: delta_bytes,
         peer_id: 4001,
         mutation_id: 1,
-        checksum: 0,
+        checksum,
         device_valid_time_ms: None,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     let bytes = SyncFrame::try_encode(SyncMessageType::DeltaPush, &push_msg)
         .expect("encode DeltaPush")
@@ -140,6 +144,7 @@ async fn concurrent_deltas_from_two_peers() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "concurrent").await;
 
     let mut engine1 = CrdtEngine::new(4002).expect("create engine1");
     engine1
@@ -164,19 +169,21 @@ async fn concurrent_deltas_from_two_peers() {
         (4003u64, 2u64, &engine2, "doc-p2"),
     ] {
         let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+        let checksum = crc32c::crc32c(&delta_bytes);
         let msg = DeltaPushMsg {
             collection: "concurrent".into(),
             document_id: doc_id.into(),
             delta: delta_bytes,
             peer_id,
             mutation_id,
-            checksum: 0,
+            checksum,
             device_valid_time_ms: None,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         let bytes = SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
             .expect("encode DeltaPush")

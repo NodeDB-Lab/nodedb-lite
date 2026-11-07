@@ -42,6 +42,7 @@ pub struct StrictEngine<S: StorageEngine> {
     /// Secondary indexes whose entries every row write commits in its own
     /// storage batch. Set once by the query engine.
     pub(super) indexes: std::sync::OnceLock<Arc<crate::index::IndexCatalog>>,
+    pub(super) text: std::sync::OnceLock<Arc<crate::engine::fts::FtsState>>,
 }
 
 pub struct CollectionState {
@@ -140,6 +141,7 @@ impl<S: StorageEngine> StrictEngine<S> {
             storage,
             collections: RwLock::new(HashMap::new()),
             indexes: std::sync::OnceLock::new(),
+            text: std::sync::OnceLock::new(),
         }
     }
 

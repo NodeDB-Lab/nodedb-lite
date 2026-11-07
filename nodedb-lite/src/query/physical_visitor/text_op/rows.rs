@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+use nodedb_columnar::VersionCut;
 use nodedb_crs::CrsContext;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::value::Value;
@@ -19,7 +20,10 @@ use crate::engine::crdt::CrdtEngine;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
 use crate::nodedb::lock_ext::LockExt;
+use crate::query::document_ops::history_reads::{HistoryCut, documents_at};
+use crate::query::engine::LiteQueryEngine;
 use crate::query::scan_filter_convert::decode_scan_filters;
+use crate::storage::engine::StorageEngine;
 
 /// One stored row: its document id and fields.
 pub(super) type TextRow = (String, HashMap<String, Value>);
@@ -86,6 +90,70 @@ pub(super) fn admitted_ids(
         }
     }
     Ok(Some(admitted))
+}
+
+/// Current strict rows use schema columns for residual and RLS filters.
+pub(super) async fn admitted_current<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    gate: &TextRowGate,
+) -> Result<Option<HashSet<String>>, LiteError> {
+    let Some(schema) = engine.strict.schema(collection) else {
+        return admitted_ids(&engine.crdt, collection, gate, &engine.crs_context());
+    };
+    let crs = engine.crs_context();
+    let mut admitted = HashSet::new();
+    let mut cursor = None;
+    loop {
+        let page = engine
+            .strict
+            .text_rows_page(collection, cursor.as_deref(), 1024, 1024 * 1024)
+            .await?;
+        if page.entries.is_empty() {
+            break;
+        }
+        for (key, values) in page.entries {
+            let id = crate::engine::index_integration::row_id(&schema.columns, &values);
+            if gate.is_open() {
+                admitted.insert(id);
+            } else {
+                let fields = schema
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .zip(values)
+                    .collect();
+                if gate.admits(&Value::Object(fields), &crs)? {
+                    admitted.insert(id);
+                }
+            }
+            cursor = Some(key);
+        }
+    }
+    Ok(Some(admitted))
+}
+
+/// The ids of the documents of `collection` visible at ordinal `at` that the
+/// gate admits. The rows are the document bodies at the cut.
+pub(super) async fn admitted_at<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    gate: &TextRowGate,
+    at: i64,
+) -> Result<HashSet<String>, LiteError> {
+    let cut = HistoryCut {
+        cut: VersionCut::At(at),
+        valid_at_ms: None,
+    };
+    let rows = documents_at(engine, collection, cut).await?;
+    let crs = engine.crs_context();
+    let mut admitted = HashSet::new();
+    for (id, fields) in rows {
+        if gate.is_open() || gate.admits(&Value::Object(fields), &crs)? {
+            admitted.insert(id);
+        }
+    }
+    Ok(admitted)
 }
 
 /// Whether `id` is eligible under the result of [`admitted_ids`].

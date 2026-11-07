@@ -15,6 +15,7 @@ use nodedb_sql::types_array::{
 
 use crate::engine::array::errors::array_error;
 use crate::error::LiteError;
+use crate::query::catalog_array::attr_meta_ast;
 
 /// The engine form of `ast`.
 pub(super) fn meta_from_ast(ast: &ArrayAttrMetaAst) -> AttrMeta {
@@ -23,16 +24,6 @@ pub(super) fn meta_from_ast(ast: &ArrayAttrMetaAst) -> AttrMeta {
         scale: ast.scale,
         offset: ast.offset,
         units: ast.units.clone(),
-    }
-}
-
-/// The SQL form of `meta`.
-fn meta_ast(meta: &AttrMeta) -> ArrayAttrMetaAst {
-    ArrayAttrMetaAst {
-        nodata: meta.nodata,
-        scale: meta.scale,
-        offset: meta.offset,
-        units: meta.units.clone(),
     }
 }
 
@@ -89,7 +80,7 @@ pub(super) fn remeta_schema(
 ) -> Result<ArraySchema, LiteError> {
     let current = schema
         .attr(&change.attr)
-        .map(|a| meta_ast(&a.meta))
+        .map(|a| attr_meta_ast(&a.meta))
         .ok_or_else(|| LiteError::BadRequest {
             detail: format!("{statement}: no attr '{}'", change.attr),
         })?;

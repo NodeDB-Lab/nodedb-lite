@@ -8,7 +8,7 @@
 //! - `columnar_text` — Columnar FTS and system geohash recovery.
 //! - `sparse` — Sparse recovery from CRDT and DocumentHistory.
 //! - `spatial` — Spatial recovery from CRDT geometry fields.
-//! - `graph` — CSR adjacency rebuild (CRDT + Namespace::Graph KV + GraphHistory)
+//! - `graph` — CSR adjacency rebuild (CRDT + GraphHistory)
 //! - `graph_edge_migration` — one-time legacy edge CRDT key rewrite
 
 mod columnar_text;

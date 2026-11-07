@@ -180,7 +180,7 @@ impl VectorSpans {
     }
 
     /// The spans of `index_key`, created empty on first use.
-    pub fn index_mut(&mut self, index_key: &str) -> &mut IndexSpans {
+    pub fn index_entry(&mut self, index_key: &str) -> &mut IndexSpans {
         self.indexes.entry(index_key.to_owned()).or_default()
     }
 
@@ -277,9 +277,9 @@ mod tests {
     #[test]
     fn entries_round_trip() {
         let mut all = VectorSpans::default();
-        all.index_mut("c").record_live(1, "a", 10);
-        all.index_mut("c").end(1, "a", 20);
-        all.index_mut("c:f").record_live(0, "b", 5);
+        all.index_entry("c").record_live(1, "a", 10);
+        all.index_entry("c").end(1, "a", 20);
+        all.index_entry("c:f").record_live(0, "b", 5);
         let back = VectorSpans::from_entries(all.to_entries());
         assert_eq!(back.to_entries(), all.to_entries());
         assert_eq!(back.index("c").and_then(|s| s.ended_doc(1)), Some("a"));

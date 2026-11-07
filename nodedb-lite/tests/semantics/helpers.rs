@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use nodedb_types::sync::wire::{HandshakeAckMsg, HandshakeMsg, SyncFrame, SyncMessageType};
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
+use nodedb_types::sync::wire::{
+    HandshakeAckMsg, HandshakeMsg, SYNC_WIRE_VERSION, SyncFrame, SyncMessageType,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 pub type Ws =
@@ -55,6 +56,6 @@ pub fn minimal_hs() -> HandshakeMsg {
         client_version: "semantics-test".into(),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
     }
 }

@@ -1,7 +1,8 @@
-//! `SyncDelegate` trait implementation for `NodeDbLite` — bridges the sync
-//! transport to NodeDbLite's engines. Split out of `mod.rs` to keep that file
-//! to module declarations only (a single trait impl cannot be split across
-//! multiple `impl` blocks, so it lives here as one file).
+//! `SyncDelegate` for `NodeDbLite`. One trait impl cannot span files, so it
+//! lives here whole. The bodies call the sibling handler modules.
+
+#[cfg(not(target_arch = "wasm32"))]
+use nodedb_types::{error::NodeDbError, hlc::Hlc};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::storage::engine::StorageEngine;
@@ -77,8 +78,8 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         }
     }
 
-    fn import_remote(&self, collection: &str, data: &[u8]) {
-        if let Err(e) = self.import_remote_deltas(collection, data) {
+    async fn import_remote(&self, collection: &str, data: &[u8]) {
+        if let Err(e) = self.import_remote_deltas_async(collection, data).await {
             tracing::warn!(
                 collection = %collection,
                 error = %e,
@@ -414,7 +415,25 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::producer_state::get_collection_meta_impl(self, name).await
     }
 
-    // ── Stable seq persistence ────────────────────────────────────────────────
+    async fn load_collection_incarnations(&self) -> std::collections::HashMap<String, Hlc> {
+        super::incarnation::load_incarnations_impl(self).await
+    }
+
+    async fn pending_collection_reannouncements(&self) -> Vec<String> {
+        super::incarnation::load_reannouncements_impl(self).await
+    }
+
+    async fn persist_collection_incarnation(
+        &self,
+        collection: &str,
+        incarnation: Option<Hlc>,
+    ) -> Result<(), NodeDbError> {
+        super::incarnation::persist_incarnation_impl(self, collection, incarnation).await
+    }
+
+    async fn drop_collection_sync_state(&self, collection: &str) -> Result<usize, NodeDbError> {
+        NodeDbLite::drop_collection_sync_state(self, collection).await
+    }
 
     async fn persist_columnar_seq(
         &self,

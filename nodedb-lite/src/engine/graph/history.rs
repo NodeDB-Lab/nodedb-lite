@@ -5,7 +5,11 @@
 //! `Namespace::GraphHistory`.
 //!
 //! History key layout:
-//!   `{collection}:{edge_id_str}:{system_from_8be}`
+//!   `{collection_len_4be}{collection}{edge_key_len_4be}{edge_key}{system_from_8be}`
+//!
+//! Each name carries its byte length. So the prefix of one collection never
+//! opens a row of another, and the prefix of one edge never opens a row of
+//! another edge. `edge_key` is the `EdgeId` display form.
 //!
 //! History value layout:
 //!   `{edge_props_msgpack}{valid_from_ms_8be}{valid_until_ms_8be}{system_to_8be}`
@@ -40,6 +44,9 @@ const HISTORY_TRAILER_LEN: usize = 8;
 
 /// Size of the valid-time pair stored before the `system_to` trailer.
 const VALID_TIME_LEN: usize = 16;
+
+/// Size of the big-endian `system_from` ordinal that ends every history key.
+const SYSTEM_FROM_LEN: usize = 8;
 
 /// Sentinel value for `system_to` that marks an edge as "still current"
 /// (not yet deleted). Equal to `i64::MAX as u64` so it remains within the
@@ -101,6 +108,17 @@ pub struct EdgeVersion {
     pub valid: EdgeValidTime,
     /// The edge's `src`, `dst`, `label` and properties.
     pub properties: Value,
+}
+
+/// One stored history row of a collection, with its key decoded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryRow {
+    /// The `EdgeId` display form of the row's edge.
+    pub edge_key: String,
+    /// The system-time ordinal the version starts at, in nanoseconds.
+    pub system_from: i64,
+    /// The raw value: properties, valid time, then the `system_to` trailer.
+    pub value: Vec<u8>,
 }
 
 /// Query whether a graph collection has bitemporal tracking enabled.
@@ -165,7 +183,7 @@ pub fn edge_insert_op(
     value.extend_from_slice(&SYSTEM_TO_CURRENT.to_be_bytes());
     Ok(WriteOp::Put {
         ns: Namespace::GraphHistory,
-        key: history_key(collection, edge_key, system_from),
+        key: history_key(collection, edge_key, system_from)?,
         value,
     })
 }
@@ -181,14 +199,14 @@ pub async fn edge_delete_ops<S: StorageEngine>(
     edge_key: &str,
     system_to: i64,
 ) -> Result<Vec<WriteOp>, LiteError> {
-    let prefix = edge_history_prefix(collection, edge_key);
+    let prefix = edge_history_prefix(collection, edge_key)?;
     let entries = storage
         .scan_prefix(Namespace::GraphHistory, &prefix)
         .await?;
 
     let mut ops: Vec<WriteOp> = Vec::new();
     for (key, value) in entries {
-        if !names_this_edge(&key, &prefix) || extract_system_to(&value) != Some(SYSTEM_TO_CURRENT) {
+        if extract_system_to(&value) != Some(SYSTEM_TO_CURRENT) {
             continue;
         }
         let payload_end = value.len() - HISTORY_TRAILER_LEN;
@@ -209,23 +227,59 @@ pub async fn edge_versions<S: StorageEngine>(
     collection: &str,
     edge_key: &str,
 ) -> Result<Vec<EdgeVersion>, LiteError> {
-    let prefix = edge_history_prefix(collection, edge_key);
+    let prefix = edge_history_prefix(collection, edge_key)?;
     let entries = storage
         .scan_prefix(Namespace::GraphHistory, &prefix)
         .await?;
     entries
         .iter()
-        .filter(|(key, _)| names_this_edge(key, &prefix))
         .map(|(key, value)| decode_version(&key[prefix.len()..], value))
         .collect()
 }
 
-/// Whether `key` is a row of the edge whose prefix is `prefix`.
+/// Every stored history row of `collection`, in key order.
 ///
-/// The prefix of edge `a` also opens every row of an edge whose key starts
-/// with `a:`. Only a row of `a` itself ends 8 bytes after the prefix.
-fn names_this_edge(key: &[u8], prefix: &[u8]) -> bool {
-    key.len() == prefix.len() + 8 && key.starts_with(prefix)
+/// A key that does not decode is a corrupted row, and the read fails.
+pub async fn collection_rows<S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+) -> Result<Vec<HistoryRow>, LiteError> {
+    let prefix = collection_history_prefix(collection)?;
+    let entries = storage
+        .scan_prefix(Namespace::GraphHistory, &prefix)
+        .await?;
+    entries
+        .into_iter()
+        .map(|(key, value)| -> Result<HistoryRow, LiteError> {
+            let (edge_key, system_from) = split_row_key(&key[prefix.len()..])?;
+            Ok(HistoryRow {
+                edge_key: edge_key.to_owned(),
+                system_from,
+                value,
+            })
+        })
+        .collect()
+}
+
+/// Split the part of a history key after its collection prefix into the
+/// edge key and the `system_from` ordinal.
+fn split_row_key(tail: &[u8]) -> Result<(&str, i64), LiteError> {
+    let corrupt = |what: &str| LiteError::Corrupted {
+        detail: format!("graph history key: {what}"),
+    };
+    let (len, rest) = tail
+        .split_first_chunk::<4>()
+        .ok_or_else(|| corrupt("no edge key length"))?;
+    let len = u32::from_be_bytes(*len) as usize;
+    if rest.len() != len.saturating_add(SYSTEM_FROM_LEN) {
+        return Err(corrupt("edge key length does not match the key"));
+    }
+    let (edge_key, system_from) = rest.split_at(len);
+    let edge_key = std::str::from_utf8(edge_key).map_err(|_| corrupt("edge key is not UTF-8"))?;
+    let system_from: [u8; SYSTEM_FROM_LEN] = system_from
+        .try_into()
+        .map_err(|_| corrupt("no 8-byte system time"))?;
+    Ok((edge_key, u64::from_be_bytes(system_from) as i64))
 }
 
 /// The valid time of a raw history value, or `None` for a value too short
@@ -272,7 +326,7 @@ pub async fn purge_edge_history_before<S: StorageEngine>(
     collection: &str,
     cutoff: i64,
 ) -> Result<u64, LiteError> {
-    let prefix = collection_history_prefix(collection);
+    let prefix = collection_history_prefix(collection)?;
     let entries = storage
         .scan_prefix(Namespace::GraphHistory, &prefix)
         .await?;
@@ -302,27 +356,41 @@ pub async fn purge_edge_history_before<S: StorageEngine>(
     Ok(count)
 }
 
-/// Compose history key: `{collection}:{edge_key}:{system_from_8be}`.
-fn history_key(collection: &str, edge_key: &str, system_from: i64) -> Vec<u8> {
-    let mut key = edge_history_prefix(collection, edge_key);
+/// The history key of one edge version: the edge's prefix, then the
+/// big-endian `system_from`.
+fn history_key(collection: &str, edge_key: &str, system_from: i64) -> Result<Vec<u8>, LiteError> {
+    let mut key = edge_history_prefix(collection, edge_key)?;
     key.extend_from_slice(&(system_from as u64).to_be_bytes());
-    key
+    Ok(key)
 }
 
-/// Prefix for scanning all history rows of one edge: `{collection}:{edge_key}:`.
-fn edge_history_prefix(collection: &str, edge_key: &str) -> Vec<u8> {
-    let mut prefix = collection.as_bytes().to_vec();
-    prefix.push(b':');
-    prefix.extend_from_slice(edge_key.as_bytes());
-    prefix.push(b':');
-    prefix
+/// The prefix of every history row of one edge: the collection's prefix,
+/// then the length-prefixed edge key.
+fn edge_history_prefix(collection: &str, edge_key: &str) -> Result<Vec<u8>, LiteError> {
+    let mut prefix = collection_history_prefix(collection)?;
+    push_name(&mut prefix, edge_key)?;
+    Ok(prefix)
 }
 
-/// Prefix for scanning all history rows of a collection: `{collection}:`.
-fn collection_history_prefix(collection: &str) -> Vec<u8> {
-    let mut prefix = collection.as_bytes().to_vec();
-    prefix.push(b':');
-    prefix
+/// The prefix of every history row of a collection: the length-prefixed
+/// collection name.
+fn collection_history_prefix(collection: &str) -> Result<Vec<u8>, LiteError> {
+    let mut prefix = Vec::with_capacity(4 + collection.len());
+    push_name(&mut prefix, collection)?;
+    Ok(prefix)
+}
+
+/// Append `name` to `key` after its 4-byte big-endian byte length.
+fn push_name(key: &mut Vec<u8>, name: &str) -> Result<(), LiteError> {
+    let len = u32::try_from(name.len()).map_err(|_| LiteError::BadRequest {
+        detail: format!(
+            "graph history: a name of {} bytes is longer than a history key can hold",
+            name.len()
+        ),
+    })?;
+    key.extend_from_slice(&len.to_be_bytes());
+    key.extend_from_slice(name.as_bytes());
+    Ok(())
 }
 
 /// Extract the `system_to` ordinal trailer from a history value.
@@ -349,9 +417,67 @@ mod tests {
     #[test]
     fn history_key_ordering() {
         // An earlier system_from sorts before a later one under one edge_key.
-        let k1 = history_key("social", "a->b:follows", 1_000);
-        let k2 = history_key("social", "a->b:follows", 2_000);
+        let k1 = history_key("social", "a->b:follows", 1_000).unwrap();
+        let k2 = history_key("social", "a->b:follows", 2_000).unwrap();
         assert!(k1 < k2);
+    }
+
+    /// Collection `a` and collection `a:b` share no history row. The old
+    /// `{collection}:{edge_key}:` layout gave edge `b:E` of `a` and edge
+    /// `E` of `a:b` the same key.
+    #[tokio::test]
+    async fn a_collection_prefix_never_opens_another_collection() {
+        let storage = crate::PagedbStorageMem::open_in_memory().await.unwrap();
+        let open = EdgeValidTime::resolve(None, None, 1_000).unwrap();
+        let ops = [
+            edge_insert_op("a", "b:E", &Value::Integer(1), 1_000, open).unwrap(),
+            edge_insert_op("a:b", "E", &Value::Integer(2), 1_000, open).unwrap(),
+            edge_insert_op("a:b", "F", &Value::Integer(3), 1_000, open).unwrap(),
+        ];
+        storage.batch_write(&ops).await.unwrap();
+
+        let rows = collection_rows(&storage, "a").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].edge_key, "b:E");
+        assert_eq!(rows[0].system_from, 1_000);
+        let rows = collection_rows(&storage, "a:b").await.unwrap();
+        let keys: Vec<&str> = rows.iter().map(|r| r.edge_key.as_str()).collect();
+        assert_eq!(keys, ["E", "F"]);
+
+        let versions = edge_versions(&storage, "a", "b:E").await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].properties, Value::Integer(1));
+        let versions = edge_versions(&storage, "a:b", "E").await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].properties, Value::Integer(2));
+
+        // Ending and purging the edges of `a` leaves every row of `a:b`.
+        let ended = edge_delete_ops(&storage, "a", "b:E", 2_000).await.unwrap();
+        assert_eq!(ended.len(), 1);
+        storage.batch_write(&ended).await.unwrap();
+        assert_eq!(
+            purge_edge_history_before(&storage, "a", 3_000)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(collection_rows(&storage, "a").await.unwrap().is_empty());
+        assert_eq!(collection_rows(&storage, "a:b").await.unwrap().len(), 2);
+        assert_eq!(
+            edge_versions(&storage, "a:b", "E").await.unwrap()[0].system_to,
+            None
+        );
+    }
+
+    #[test]
+    fn a_key_with_a_wrong_edge_key_length_is_corrupted() {
+        let mut tail = 5u32.to_be_bytes().to_vec();
+        tail.extend_from_slice(b"E");
+        tail.extend_from_slice(&1u64.to_be_bytes());
+        assert!(matches!(
+            split_row_key(&tail),
+            Err(LiteError::Corrupted { .. })
+        ));
     }
 
     #[test]

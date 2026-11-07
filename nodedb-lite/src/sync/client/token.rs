@@ -7,7 +7,9 @@
 //! itself is wrapped in a 30-second timeout so a hung provider cannot block
 //! the sync task indefinitely.
 
-use nodedb_types::sync::wire::{TokenRefreshAckMsg, TokenRefreshMsg};
+use std::sync::atomic::Ordering;
+
+use nodedb_types::sync::wire::{TokenRefreshAckMsg, TokenRefreshMsg, TokenRefreshRequiredMsg};
 
 use super::state::SyncClient;
 
@@ -118,6 +120,51 @@ impl SyncClient {
             );
             self.apply_backoff().await;
         }
+    }
+
+    /// Handle a `TokenRefreshRequired` hint: the session's token entered
+    /// Origin's refresh window.
+    ///
+    /// With a token provider, the next push tick fetches a fresh token and
+    /// sends `TokenRefresh`. Without one, the hint is recorded as a
+    /// [`SyncFault::TokenRefreshUnavailable`](super::SyncFault::TokenRefreshUnavailable).
+    /// Origin sends one hint per token, so the request stays set until a
+    /// refresh goes out.
+    pub async fn handle_token_refresh_required(&self, msg: &TokenRefreshRequiredMsg) {
+        if self.config.token_provider.is_none() {
+            tracing::error!(
+                expires_in_secs = msg.expires_in_secs,
+                "Origin asks for a token refresh, and the sync config has no token provider"
+            );
+            self.faults.lock().await.set_token(msg.expires_in_secs);
+            return;
+        }
+        tracing::info!(
+            expires_in_secs = msg.expires_in_secs,
+            "Origin asks for a token refresh"
+        );
+        self.token_refresh_requested.store(true, Ordering::Release);
+    }
+
+    /// The `TokenRefresh` a hint asked for, when one is due.
+    ///
+    /// Returns `None` with no hint pending, while the refresh backoff runs,
+    /// or when the provider fails. A failed attempt keeps the request, so a
+    /// later tick retries it. A refresh already in flight serves the hint.
+    pub(crate) async fn take_requested_token_refresh(&self) -> Option<TokenRefreshMsg> {
+        if !self.token_refresh_requested.load(Ordering::Acquire) {
+            return None;
+        }
+        if *self.token_refresh_pending.lock().await {
+            self.token_refresh_requested.store(false, Ordering::Release);
+            return None;
+        }
+        if !self.is_refresh_backoff_elapsed().await {
+            return None;
+        }
+        let msg = self.initiate_token_refresh().await?;
+        self.token_refresh_requested.store(false, Ordering::Release);
+        Some(msg)
     }
 
     /// Pause delta push due to auth failure. Called when Origin rejects
@@ -253,6 +300,55 @@ mod tests {
         // Simulate a very old last attempt.
         *client.token_last_attempt_ms.lock().await = 0;
         assert!(client.is_refresh_backoff_elapsed().await);
+    }
+
+    /// A refresh hint with a provider sends one `TokenRefresh` with the
+    /// provider's token, and the request ends there.
+    #[tokio::test]
+    async fn a_refresh_hint_with_a_provider_refreshes_once() {
+        let client = SyncClient::new(make_config_with_provider(Some("hinted-jwt")));
+        assert!(client.take_requested_token_refresh().await.is_none());
+
+        client
+            .handle_token_refresh_required(&TokenRefreshRequiredMsg {
+                expires_in_secs: 30,
+            })
+            .await;
+        let msg = client.take_requested_token_refresh().await;
+        assert_eq!(msg.map(|m| m.new_token).as_deref(), Some("hinted-jwt"));
+        assert!(client.take_requested_token_refresh().await.is_none());
+        assert!(client.sync_faults().await.is_empty());
+    }
+
+    /// A failed provider keeps the request for a later tick.
+    #[tokio::test]
+    async fn a_refresh_hint_survives_a_failed_provider() {
+        let client = SyncClient::new(make_config_with_provider(None));
+        client
+            .handle_token_refresh_required(&TokenRefreshRequiredMsg {
+                expires_in_secs: 30,
+            })
+            .await;
+        assert!(client.take_requested_token_refresh().await.is_none());
+        assert!(client.token_refresh_requested.load(Ordering::Acquire));
+    }
+
+    /// Without a provider, the hint is a fault the application reads.
+    #[tokio::test]
+    async fn a_refresh_hint_without_a_provider_is_a_fault() {
+        let client = SyncClient::new(SyncConfig::new("wss://localhost:9090/sync", "t"));
+        client
+            .handle_token_refresh_required(&TokenRefreshRequiredMsg {
+                expires_in_secs: 12,
+            })
+            .await;
+        assert!(client.take_requested_token_refresh().await.is_none());
+        assert_eq!(
+            client.sync_faults().await,
+            vec![crate::sync::client::SyncFault::TokenRefreshUnavailable {
+                expires_in_secs: 12
+            }]
+        );
     }
 
     #[tokio::test]

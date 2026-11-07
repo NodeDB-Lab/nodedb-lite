@@ -94,7 +94,7 @@ impl<S: StorageEngine> StrictEngine<S> {
     /// Commit strict row writes `ops` of `collection` — puts of encoded
     /// tuples and deletes — with the index entries they imply, in one storage
     /// batch. A write a unique index refuses commits nothing.
-    pub(crate) async fn commit(
+    pub(super) async fn commit_indexed(
         &self,
         collection: &str,
         ops: Vec<WriteOp>,

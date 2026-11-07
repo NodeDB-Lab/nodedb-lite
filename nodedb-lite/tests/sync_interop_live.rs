@@ -13,13 +13,12 @@ use futures::{SinkExt, StreamExt};
 use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_types::sync::shape::{ShapeDefinition, ShapeType};
 use nodedb_types::sync::wire::{
-    DeltaPushMsg, HandshakeMsg, PingPongMsg, ShapeSnapshotMsg, ShapeSubscribeMsg, SyncFrame,
-    SyncMessageType, VectorClockSyncMsg,
+    DeltaPushMsg, HandshakeMsg, PingPongMsg, SYNC_WIRE_VERSION, ShapeSnapshotMsg,
+    ShapeSubscribeMsg, SyncFrame, SyncMessageType, VectorClockSyncMsg,
 };
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
 use tokio_tungstenite::tungstenite::Message;
 
-use common::origin::{OriginServer, connect_and_handshake};
+use common::origin::{OriginServer, announce_collection, connect_and_handshake};
 
 // ── handshake ─────────────────────────────────────────────────────────────────
 
@@ -40,7 +39,7 @@ async fn live_handshake() {
         client_version: "live-test".into(),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::Handshake, &hs)
@@ -73,23 +72,27 @@ async fn live_delta_push() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "live_test").await;
 
     let payload =
         nodedb_types::json_to_msgpack(&serde_json::json!({"key": "value"})).expect("serialize");
 
+    // Origin checks CRC32C on every non-empty delta.
+    let checksum = crc32c::crc32c(&payload);
     let delta = DeltaPushMsg {
         collection: "live_test".into(),
         document_id: "d1".into(),
         delta: payload,
         peer_id: 42,
         mutation_id: 1,
-        checksum: 0,
+        checksum,
         device_valid_time_ms: None,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::DeltaPush, &delta)
@@ -260,6 +263,7 @@ async fn live_real_loro_delta_push() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "users").await;
 
     let mut engine = CrdtEngine::new(100).expect("crdt engine");
     engine
@@ -279,13 +283,14 @@ async fn live_real_loro_delta_push() {
         delta: deltas[0].delta_bytes.clone(),
         peer_id: 100,
         mutation_id: 1,
-        checksum: 0,
+        checksum: crc32c::crc32c(&deltas[0].delta_bytes),
         device_valid_time_ms: None,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
@@ -320,6 +325,7 @@ async fn live_concurrent_delta_push() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "notes").await;
 
     let mut engine1 = CrdtEngine::new(201).expect("engine1");
     engine1
@@ -348,13 +354,14 @@ async fn live_concurrent_delta_push() {
             delta: deltas[0].delta_bytes.clone(),
             peer_id: 200 + i as u64 + 1,
             mutation_id: i as u64 + 1,
-            checksum: 0,
+            checksum: crc32c::crc32c(&deltas[0].delta_bytes),
             device_valid_time_ms: None,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         ws.send(Message::Binary(
             SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
@@ -398,6 +405,7 @@ async fn live_shape_snapshot_with_wal_lsn() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "lsn_test").await;
 
     let mut engine = CrdtEngine::new(300).expect("engine");
     engine
@@ -410,13 +418,14 @@ async fn live_shape_snapshot_with_wal_lsn() {
             delta: d.delta_bytes.clone(),
             peer_id: 300,
             mutation_id: 1,
-            checksum: 0,
+            checksum: crc32c::crc32c(&d.delta_bytes),
             device_valid_time_ms: None,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         ws.send(Message::Binary(
             SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::super::history_writes::HistoryWrite;
 use super::super::is_strict;
 use super::super::write_helpers::affected;
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{reindex_documents, reindex_strict_rows};
+use crate::query::text_index::{reindex_documents_at, reindex_strict_rows};
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -44,16 +46,20 @@ pub(crate) async fn point_delete_admitted<S: StorageEngine>(
         reindex_strict_rows(engine, collection, &[pk]).await?;
         Ok(affected(if deleted { 1 } else { 0 }, "DELETE"))
     } else {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        if !crdt.exists(collection, document_id) {
-            return Ok(affected(0, "DELETE"));
+        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+        {
+            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            if !crdt.exists(collection, document_id) {
+                return Ok(affected(0, "DELETE"));
+            }
+            history.apply(
+                &mut crdt,
+                collection,
+                &[(document_id, CrdtUnitWrite::Delete)],
+            )?;
         }
-        crdt.delete(collection, document_id)
-            .map_err(|e| LiteError::Storage {
-                detail: e.to_string(),
-            })?;
-        drop(crdt);
-        reindex_documents(engine, collection, [document_id])?;
+        history.record(engine, collection, [document_id]).await?;
+        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
         Ok(affected(1, "DELETE"))
     }
 }

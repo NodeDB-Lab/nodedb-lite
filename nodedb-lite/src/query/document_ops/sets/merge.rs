@@ -9,6 +9,7 @@ use crate::storage::engine::StorageEngine;
 use nodedb_physical::physical_plan::document::merge_types::{
     MergeActionOp, MergeClauseKind, MergeClauseOp,
 };
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 use std::collections::HashMap;
@@ -39,6 +40,7 @@ pub async fn merge<S: StorageEngine>(
             source_alias,
             target_join_col,
             source_join_col,
+            source_time: SystemTimeScope::Current,
         },
         clauses,
     )
@@ -71,9 +73,12 @@ pub(crate) async fn merge_admitted<S: StorageEngine>(
         source_alias,
         target_join_col,
         source_join_col,
+        source_time,
     } = join;
-    // Build source join map: source_join_col_value → document value map.
-    let source_map = build_join_map(engine, source_collection, source_join_col).await?;
+    // Build source join map at the source's system time:
+    // source_join_col_value → document value map.
+    let source_map =
+        build_join_map(engine, source_collection, source_join_col, source_time).await?;
 
     // Scan target rows and track which source keys were matched. Every
     // arm's write is resolved before the first one applies, so an

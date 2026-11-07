@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::super::history_writes::HistoryWrite;
 use super::super::is_strict;
 use super::super::reads::msgpack_bytes_to_crdt_fields;
 use super::super::write_helpers::affected;
 use super::super::write_helpers::{decode_strict_fields, fields_to_values, strict_schema};
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{index_strict_rows, reindex_documents, reindex_strict_rows};
+use crate::query::text_index::{index_strict_rows, reindex_documents_at, reindex_strict_rows};
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -56,7 +58,7 @@ pub(crate) async fn point_put_admitted<S: StorageEngine>(
                 .await?;
         } else {
             let schema = strict_schema(engine, collection)?;
-            let values = fields_to_values(&fields, &schema.columns);
+            let values = fields_to_values(&fields, &schema);
             engine.strict.insert(collection, &values).await?;
         }
         reindex_strict_rows(engine, collection, &[existing_pk]).await?;
@@ -66,12 +68,17 @@ pub(crate) async fn point_put_admitted<S: StorageEngine>(
             .iter()
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect();
-        engine
-            .crdt
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .upsert(collection, document_id, &loro_fields)?;
-        reindex_documents(engine, collection, [document_id])?;
+        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+        {
+            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            history.apply(
+                &mut crdt,
+                collection,
+                &[(document_id, CrdtUnitWrite::Upsert(&loro_fields))],
+            )?;
+        }
+        history.record(engine, collection, [document_id]).await?;
+        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
     }
     Ok(affected(1, "INSERT"))
 }
@@ -150,7 +157,7 @@ pub(crate) async fn point_insert_admitted<S: StorageEngine>(
         }
         let fields = decode_strict_fields(value_bytes)?;
         let schema = strict_schema(engine, collection)?;
-        let values = fields_to_values(&fields, &schema.columns);
+        let values = fields_to_values(&fields, &schema);
         engine.strict.insert(collection, &values).await?;
         index_strict_rows(engine, collection, [values.as_slice()])?;
     } else {
@@ -159,20 +166,27 @@ pub(crate) async fn point_insert_admitted<S: StorageEngine>(
             .iter()
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect();
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        if crdt.exists(collection, document_id) {
-            if if_absent {
-                return Ok(affected(0, "INSERT"));
+        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+        {
+            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            if crdt.exists(collection, document_id) {
+                if if_absent {
+                    return Ok(affected(0, "INSERT"));
+                }
+                return Err(LiteError::BadRequest {
+                    detail: format!(
+                        "duplicate key value violates unique constraint on '{collection}' (id = '{document_id}')"
+                    ),
+                });
             }
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "duplicate key value violates unique constraint on '{collection}' (id = '{document_id}')"
-                ),
-            });
+            history.apply(
+                &mut crdt,
+                collection,
+                &[(document_id, CrdtUnitWrite::Upsert(&loro_fields))],
+            )?;
         }
-        crdt.upsert(collection, document_id, &loro_fields)?;
-        drop(crdt);
-        reindex_documents(engine, collection, [document_id])?;
+        history.record(engine, collection, [document_id]).await?;
+        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
     }
     Ok(affected(1, "INSERT"))
 }

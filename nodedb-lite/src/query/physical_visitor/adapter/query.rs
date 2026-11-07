@@ -14,7 +14,9 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::scan_collection;
 use crate::query::query_ops::{
-    aggregate::{apply_group_key_aliases, execute_aggregate, execute_partial_aggregate},
+    aggregate::{
+        AggregatePlan, apply_group_key_aliases, execute_aggregate, execute_partial_aggregate,
+    },
     facets::execute_facet_counts,
     joins::{
         hash::execute_hash_join,
@@ -82,12 +84,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 let rows = scan_collection(engine, collection.as_str(), scope).await?;
                 let mut result = execute_aggregate(
                     rows,
-                    &group_by,
-                    &aggregates,
-                    &filters,
-                    &having,
-                    &sort_keys,
-                    &grouping_sets,
+                    AggregatePlan {
+                        group_by: &group_by,
+                        aggregates: &aggregates,
+                        filters: &filters,
+                        having: &having,
+                        sort_keys: &sort_keys,
+                        grouping_sets: &grouping_sets,
+                    },
                     &engine.crs_context(),
                 )?;
                 result.rows.truncate(limit);

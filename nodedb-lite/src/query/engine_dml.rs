@@ -8,9 +8,10 @@ use nodedb_types::value::Value;
 
 use super::assignments::{convert_assignments, resolve_updates};
 use super::dml_targets::document_targets;
+use super::document_ops::history_writes::HistoryWrite;
 use super::engine::{LiteQueryEngine, sql_value_to_string};
-use super::text_index::reindex_documents;
-use crate::engine::crdt::{CrdtRowOp, CrdtRowWrite};
+use super::text_index::reindex_documents_at;
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::nodedb::convert::{loro_value_to_document, value_to_loro};
 use crate::storage::engine::StorageEngine;
@@ -64,57 +65,56 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await;
         }
         // CRDT / schemaless path.
-        let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        // Every row is checked before any is written, so a statement that
-        // fails writes nothing.
-        let mut planned: Vec<(String, Vec<(&str, loro::LoroValue)>)> =
-            Vec::with_capacity(rows.len());
-        let mut planned_ids = std::collections::HashSet::with_capacity(rows.len());
-        for row in rows {
-            let id = row
-                .iter()
-                .find(|(k, _)| match primary_key {
-                    Some(pk) => k == pk,
-                    None => k == "id",
-                })
-                .map(|(_, v)| sql_value_to_string(v))
-                .unwrap_or_default();
-            if crdt.exists(collection, &id) || planned_ids.contains(&id) {
-                if if_absent {
-                    continue;
+        let mut history = HistoryWrite::begin(self, permit, collection).await?;
+        let written: Vec<String> = {
+            let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            // Every row is checked before any is written, so a statement that
+            // fails writes nothing.
+            let mut planned: Vec<(String, Vec<(&str, loro::LoroValue)>)> =
+                Vec::with_capacity(rows.len());
+            let mut planned_ids = std::collections::HashSet::with_capacity(rows.len());
+            for row in rows {
+                let id = row
+                    .iter()
+                    .find(|(k, _)| match primary_key {
+                        Some(pk) => k == pk,
+                        None => k == "id",
+                    })
+                    .map(|(_, v)| sql_value_to_string(v))
+                    .unwrap_or_default();
+                if crdt.exists(collection, &id) || planned_ids.contains(&id) {
+                    if if_absent {
+                        continue;
+                    }
+                    return Err(LiteError::UniqueViolation {
+                        collection: collection.to_string(),
+                        detail: format!("primary key (id)=({id}) already exists"),
+                    });
                 }
-                return Err(LiteError::UniqueViolation {
-                    collection: collection.to_string(),
-                    detail: format!("primary key (id)=({id}) already exists"),
-                });
+                let fields = row
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), sql_value_to_loro(v)))
+                    .collect();
+                planned_ids.insert(id.clone());
+                planned.push((id, fields));
             }
-            let fields = row
+            let writes: Vec<_> = planned
                 .iter()
-                .map(|(k, v)| (k.as_str(), sql_value_to_loro(v)))
+                .map(|(id, fields)| (id.as_str(), CrdtUnitWrite::Upsert(fields)))
                 .collect();
-            planned_ids.insert(id.clone());
-            planned.push((id, fields));
-        }
-        let checks: Vec<CrdtRowOp<'_>> = planned
-            .iter()
-            .map(|(id, fields)| {
-                (
-                    CrdtRowWrite::Upsert,
-                    collection,
-                    id.as_str(),
-                    fields.as_slice(),
-                )
-            })
-            .collect();
-        crdt.check_unique_writes(&checks)?;
-        let mut written: Vec<String> = Vec::with_capacity(planned.len());
-        for (id, fields) in &planned {
-            crdt.upsert(collection, id, fields)?;
-            written.push(id.clone());
-        }
+            history.apply(&mut crdt, collection, &writes)?;
+            planned.into_iter().map(|(id, _)| id).collect()
+        };
         let affected = written.len() as u64;
-        drop(crdt);
-        reindex_documents(self, collection, written.iter().map(String::as_str))?;
+        history
+            .record(self, collection, written.iter().map(String::as_str))
+            .await?;
+        reindex_documents_at(
+            self,
+            collection,
+            written.iter().map(String::as_str),
+            history.ordinal(),
+        )?;
         Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -156,51 +156,53 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let targets = document_targets(self, collection, filters, target_keys)?;
         let updates = convert_assignments(assignments)?;
         // CRDT / schemaless path.
-        let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        // UPDATE changes existing rows only, and only the assigned fields.
-        // Each assignment resolves against its row's pre-image, in the
-        // document's SQL read shape the WHERE saw.
-        let mut written: Vec<String> = Vec::with_capacity(targets.len());
-        let mut row_fields: Vec<Vec<(String, loro::LoroValue)>> = Vec::with_capacity(targets.len());
-        for key in targets {
-            let Some(stored) = crdt.read(collection, &key) else {
-                continue;
-            };
-            let current = Value::Object(loro_value_to_document(&key, &stored).fields);
-            let resolved = resolve_updates(&updates, &current, &self.crs_context())?;
-            row_fields.push(
-                resolved
-                    .into_iter()
-                    .map(|(field, value)| (field, value_to_loro(&value)))
-                    .collect(),
-            );
-            written.push(key);
-        }
-        let fields: Vec<Vec<(&str, loro::LoroValue)>> = row_fields
-            .iter()
-            .map(|row| row.iter().map(|(k, v)| (k.as_str(), v.clone())).collect())
-            .collect();
-        // Every row is checked before any is written, so a statement that
-        // fails writes nothing.
-        let checks: Vec<CrdtRowOp<'_>> = written
-            .iter()
-            .zip(&fields)
-            .map(|(id, row)| {
-                (
-                    CrdtRowWrite::SetFields,
-                    collection,
-                    id.as_str(),
-                    row.as_slice(),
-                )
-            })
-            .collect();
-        crdt.check_unique_writes(&checks)?;
-        for (key_str, row) in written.iter().zip(&fields) {
-            crdt.set_fields(collection, key_str, row)?;
-        }
+        let mut history = HistoryWrite::begin(self, permit, collection).await?;
+        let written: Vec<String> = {
+            let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            // UPDATE changes existing rows only, and only the assigned fields.
+            // Each assignment resolves against its row's pre-image, in the
+            // document's SQL read shape the WHERE saw.
+            let mut written: Vec<String> = Vec::with_capacity(targets.len());
+            let mut row_fields: Vec<Vec<(String, loro::LoroValue)>> =
+                Vec::with_capacity(targets.len());
+            for key in targets {
+                let Some(stored) = crdt.read(collection, &key) else {
+                    continue;
+                };
+                let current = Value::Object(loro_value_to_document(&key, &stored).fields);
+                let resolved = resolve_updates(&updates, &current, &self.crs_context())?;
+                row_fields.push(
+                    resolved
+                        .into_iter()
+                        .map(|(field, value)| (field, value_to_loro(&value)))
+                        .collect(),
+                );
+                written.push(key);
+            }
+            let fields: Vec<Vec<(&str, loro::LoroValue)>> = row_fields
+                .iter()
+                .map(|row| row.iter().map(|(k, v)| (k.as_str(), v.clone())).collect())
+                .collect();
+            // Every row is checked before any is written, so a statement that
+            // fails writes nothing.
+            let writes: Vec<_> = written
+                .iter()
+                .zip(&fields)
+                .map(|(id, fields)| (id.as_str(), CrdtUnitWrite::SetFields(fields)))
+                .collect();
+            history.apply(&mut crdt, collection, &writes)?;
+            written
+        };
         let affected = written.len() as u64;
-        drop(crdt);
-        reindex_documents(self, collection, written.iter().map(String::as_str))?;
+        history
+            .record(self, collection, written.iter().map(String::as_str))
+            .await?;
+        reindex_documents_at(
+            self,
+            collection,
+            written.iter().map(String::as_str),
+            history.ordinal(),
+        )?;
         Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -233,19 +235,33 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         let targets = document_targets(self, collection, filters, target_keys)?;
         // CRDT / schemaless path.
-        let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let mut affected = 0;
-        let mut removed: Vec<String> = Vec::with_capacity(targets.len());
-        for key_str in targets {
-            if !crdt.exists(collection, &key_str) {
-                continue;
+        let mut history = HistoryWrite::begin(self, permit, collection).await?;
+        let removed: Vec<String> = {
+            let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            let mut removed: Vec<String> = Vec::with_capacity(targets.len());
+            for key_str in targets {
+                if !crdt.exists(collection, &key_str) {
+                    continue;
+                }
+                removed.push(key_str);
             }
-            crdt.delete(collection, &key_str)?;
-            affected += 1;
-            removed.push(key_str);
-        }
-        drop(crdt);
-        reindex_documents(self, collection, removed.iter().map(String::as_str))?;
+            let writes: Vec<_> = removed
+                .iter()
+                .map(|id| (id.as_str(), CrdtUnitWrite::Delete))
+                .collect();
+            history.apply(&mut crdt, collection, &writes)?;
+            removed
+        };
+        let affected = removed.len() as u64;
+        history
+            .record(self, collection, removed.iter().map(String::as_str))
+            .await?;
+        reindex_documents_at(
+            self,
+            collection,
+            removed.iter().map(String::as_str),
+            history.ordinal(),
+        )?;
         Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),

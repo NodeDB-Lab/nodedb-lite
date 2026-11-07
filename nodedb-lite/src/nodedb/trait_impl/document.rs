@@ -10,14 +10,17 @@
 //! table) rather than the CRDT store.  The CRDT store still receives the write
 //! via `document_put` so that sync and current-state access both work, but for
 //! bitemporal collections the history table is authoritative for reads and
-//! `document_delete` appends a tombstone rather than performing a hard delete.
+//! `document_delete` appends a tombstone and removes the current CRDT row.
 
+use nodedb_fts::UNVERSIONED;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::document::history::ops::{
     is_bitemporal, versioned_get_as_of, versioned_get_current, versioned_put, versioned_tombstone,
 };
+use crate::query::document_ops::history_writes::HistoryWrite;
 // Note: versioned_get_current is used only for the non-as_of path of document_get.
 use crate::engine::document::history::value::DecodedVersion;
 use crate::nodedb::LockExt;
@@ -106,8 +109,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
 
-            // For bitemporal collections, also record the versioned history entry.
-            if bitemporal {
+            // For bitemporal collections, also record the versioned history
+            // entry. The text index writes at the version's ordinal.
+            let text_ordinal = if bitemporal {
                 let system_from = next_system_ordinal();
                 let body = document_to_msgpack(&doc);
                 versioned_put(
@@ -123,9 +127,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )
                 .await
                 .map_err(NodeDbError::storage)?;
-            }
+                system_from
+            } else {
+                UNVERSIONED
+            };
 
-            self.index_document_text(collection, &doc_id, &doc.fields)?;
+            self.index_document_text_at(collection, &doc_id, &doc.fields, text_ordinal)?;
             self.index_document_sparse(collection, &doc_id, &doc.fields);
 
             Ok(())
@@ -136,12 +143,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Delete a document.
     ///
-    /// For bitemporal collections: appends a Tombstone version to the history
-    /// table (preserves history for AS-OF queries) but does NOT hard-delete from
-    /// the CRDT store — the LIVE history entry takes precedence for reads via
-    /// `document_get` which now routes through `versioned_get_current`.
-    ///
-    /// For plain collections: hard-delete from CRDT + FTS removal (unchanged).
+    /// Bitemporal deletion owns CRDT undo until its tombstone persists.
+    /// A storage error or cancellation compensates the current row and outbound state.
     pub(super) async fn document_delete_impl(
         &self,
         collection: &str,
@@ -153,24 +156,45 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .await
                 .map_err(NodeDbError::storage)?
             {
-                let _index_build = self.hold_bitemporal_build(true).await;
-                let system_from = next_system_ordinal();
+                let mut history =
+                    HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
+                        .await
+                        .map_err(NodeDbError::storage)?;
+                {
+                    let mut crdt = self.crdt.lock_or_recover();
+                    let sync = crdt.read(collection, id).is_none_or(|stored| {
+                        self.should_sync_doc(
+                            collection,
+                            &loro_value_to_document(id, &stored).fields,
+                        )
+                    });
+                    history
+                        .apply_with_sync(
+                            &mut crdt,
+                            collection,
+                            &[(id, CrdtUnitWrite::Delete)],
+                            sync,
+                        )
+                        .map_err(NodeDbError::storage)?;
+                }
+                let system_from = history.ordinal();
                 // Wall-clock valid_from, so a "valid as-of now" query sees
                 // the deletion at once.
-                versioned_tombstone(
+                let persisted = versioned_tombstone(
                     &*self.storage,
                     collection,
                     id,
                     system_from,
                     Some(now_millis_i64()),
                 )
-                .await
-                .map_err(NodeDbError::storage)?;
-                // The CRDT copy stays for sync, so the secondary indexes drop the
-                // row here rather than following the CRDT store.
+                .await;
+                history
+                    .finish_persistence(persisted)
+                    .map_err(NodeDbError::storage)?;
                 self.query_engine.indexes.tombstone(collection, [id]);
                 // FTS removal still applies — the document is logically gone now.
-                self.remove_document_text(collection, id)?;
+                // The text ends at the tombstone's ordinal.
+                self.remove_document_text_at(collection, id, system_from)?;
                 self.remove_document_sparse(collection, id);
                 return Ok(());
             }
@@ -281,7 +305,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         .await
         .map_err(NodeDbError::storage)?;
 
-        self.index_document_text(collection, &doc_id, &doc.fields)?;
+        self.index_document_text_at(collection, &doc_id, &doc.fields, system_from)?;
         self.index_document_sparse(collection, &doc_id, &doc.fields);
 
         Ok(())

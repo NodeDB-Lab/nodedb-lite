@@ -41,7 +41,7 @@ pub(crate) fn bind_node<S: StorageEngine>(
         .bind(index_key, doc_id, node);
     {
         let mut spans = state.node_spans.lock_or_recover();
-        let spans = spans.index_mut(index_key);
+        let spans = spans.index_entry(index_key);
         spans.record_live(node, doc_id, ordinal);
         if let Some(old) = displaced {
             spans.end(old, doc_id, ordinal);
@@ -68,11 +68,11 @@ pub(crate) fn unbind_node<S: StorageEngine>(
         .vector_id_map
         .lock_or_recover()
         .unbind_doc(index_key, doc_id)?;
-    state.node_spans.lock_or_recover().index_mut(index_key).end(
-        node,
-        doc_id,
-        next_system_ordinal(),
-    );
+    state
+        .node_spans
+        .lock_or_recover()
+        .index_entry(index_key)
+        .end(node, doc_id, next_system_ordinal());
     if let Some(index) = index {
         index.delete(node);
     }

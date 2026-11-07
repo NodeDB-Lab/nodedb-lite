@@ -11,6 +11,8 @@ use crate::nodedb::core::types::{NodeDbLite, SyncGate};
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
 
+use super::remote_edges::{check_remote_edge_key, remote_edge_tuple};
+
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Install a per-document [`SyncGate`]. Documents the gate rejects are kept
     /// local-only (excluded from CRDT delta, FTS, and vector sync channels).
@@ -68,25 +70,42 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// The collection must be supplied by the caller: each collection has its
     /// own document, and the update bytes alone do not identify which one.
     pub fn import_remote_deltas(&self, collection: &str, data: &[u8]) -> NodeDbResult<()> {
+        let _edge_guard = collection
+            .strip_prefix("__edges__")
+            .map(|graph| self.query_engine.edge_write_gates.try_lock(graph))
+            .transpose()
+            .map_err(NodeDbError::from)?;
         let guard = self
             .fts_state
             .try_admit_mutation("import_remote_deltas")
             .map_err(NodeDbError::from)?;
-        let result = (|| {
-            let imported = self
-                .crdt
-                .lock_or_recover()
-                .import_remote(collection, data)
-                .map_err(NodeDbError::storage)?;
-            // Re-index the rows the delta changed. They came from a peer, so
-            // nothing is staged back.
-            self.reindex_documents_local(
-                collection,
-                imported.changed_rows.iter().map(String::as_str),
-            )?;
-            Ok(())
-        })();
+        let result = self.import_remote_deltas_admitted(collection, data);
         guard.finish(result)
+    }
+
+    /// Import remote deltas after asynchronous mutation admission.
+    pub(crate) async fn import_remote_deltas_async(
+        &self,
+        collection: &str,
+        data: &[u8],
+    ) -> NodeDbResult<()> {
+        let guard = self.fts_state.admit_mutation().await;
+        let _edge_guard = match collection.strip_prefix("__edges__") {
+            Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
+            None => None,
+        };
+        guard.finish(self.import_remote_deltas_admitted(collection, data))
+    }
+
+    fn import_remote_deltas_admitted(&self, collection: &str, data: &[u8]) -> NodeDbResult<()> {
+        let imported = self
+            .crdt
+            .lock_or_recover()
+            .import_remote(collection, data)
+            .map_err(NodeDbError::storage)?;
+        self.refresh_remote_edge_delta(collection, &imported.changed_rows)?;
+        self.reindex_documents_local(collection, imported.changed_rows.iter().map(String::as_str))?;
+        Ok(())
     }
 
     /// Apply a server-originated row post-image from Origin.
@@ -112,6 +131,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         delete: bool,
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await;
+        let _edge_guard = match collection.strip_prefix("__edges__") {
+            Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
+            None => None,
+        };
         let result = async {
             if self.is_kv_collection(collection).await? {
                 return self
@@ -136,6 +159,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         use nodedb_types::value::Value;
 
         let mut crdt = self.crdt.lock_or_recover();
+        let prior_edge = collection
+            .starts_with("__edges__")
+            .then(|| {
+                crdt.read(collection, document_id)
+                    .and_then(remote_edge_tuple)
+            })
+            .flatten();
         let mutation_id = if delete {
             crdt.delete(collection, document_id)
                 .map_err(NodeDbError::storage)?
@@ -161,6 +191,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .iter()
                 .map(|(k, v)| (k.as_str(), value_to_loro(v)))
                 .collect();
+            if collection.starts_with("__edges__") {
+                let text = |name: &str| match fields.get(name) {
+                    Some(Value::String(value)) => Some(value.clone()),
+                    _ => None,
+                };
+                if let (Some(src), Some(label), Some(dst)) =
+                    (text("src"), text("label"), text("dst"))
+                {
+                    check_remote_edge_key(collection, document_id, &(src, label, dst))?;
+                }
+            }
             crdt.upsert(collection, document_id, &loro_fields)
                 .map_err(NodeDbError::from)?
         };
@@ -170,6 +211,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // Keep the text index on the row as it now stands. The row came from
         // Origin, so nothing is staged back to it.
+        self.refresh_remote_edge_rows(collection, [document_id], prior_edge.into_iter().collect())?;
         self.reindex_documents_local(collection, [document_id])?;
         Ok(())
     }
@@ -245,57 +287,5 @@ impl<S: StorageEngine> NodeDbLite<S> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
     pub async fn stop_sync(&self) -> bool {
         self.tasks.stop(crate::tasks::TaskKind::Sync).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use nodedb_types::value::Value;
-
-    use crate::storage::pagedb_storage::PagedbStorageMem;
-
-    use super::*;
-
-    async fn open_db() -> Arc<NodeDbLite<PagedbStorageMem>> {
-        let storage = PagedbStorageMem::open_in_memory()
-            .await
-            .expect("open in-memory storage");
-        NodeDbLite::open(storage).await.expect("open NodeDbLite")
-    }
-
-    #[tokio::test]
-    async fn a_pushed_document_row_lands_in_its_loro_document() {
-        let db = open_db().await;
-        let mut fields = HashMap::new();
-        fields.insert("name".to_string(), Value::String("ada".into()));
-        let row = nodedb_types::value_to_msgpack(&Value::Object(fields)).expect("encode");
-
-        db.apply_remote_row("people", "p1", &row, false)
-            .await
-            .expect("apply row");
-
-        let stored = db.crdt.lock_or_recover().read("people", "p1");
-        let Some(loro::LoroValue::Map(map)) = stored else {
-            panic!("row p1 is not a map: {stored:?}");
-        };
-        assert_eq!(
-            map.get("name"),
-            Some(&loro::LoroValue::String("ada".to_string().into()))
-        );
-        assert!(db.pending_crdt_deltas().expect("pending").is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_pushed_document_payload_that_is_not_a_row_map_is_refused() {
-        let db = open_db().await;
-        let scalar = nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("encode");
-
-        let err = db
-            .apply_remote_row("people", "p1", &scalar, false)
-            .await
-            .expect_err("a scalar is not a row");
-        assert!(err.message().contains("not a row map"), "{err}");
     }
 }

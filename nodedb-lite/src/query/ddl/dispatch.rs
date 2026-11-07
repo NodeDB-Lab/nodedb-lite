@@ -9,7 +9,7 @@
 //! with no `COLLECTION` keyword at all — which is why the plainest form of the
 //! statement, `CREATE COLLECTION <name>`, did not work.
 
-use nodedb_sql::ddl_ast::statement::{CollectionStmt, NodedbStatement};
+use nodedb_sql::ddl_ast::statement::{CollectionStmt, MiscStmt, NodedbStatement};
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
@@ -139,8 +139,23 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             Err(e) => return Some(Err(LiteError::Query(e.to_string()))),
         };
 
-        let NodedbStatement::Collection(collection) = statement else {
-            return None;
+        let collection = match statement {
+            NodedbStatement::Collection(collection) => collection,
+            NodedbStatement::Misc(MiscStmt::CreateSpatialRefSys {
+                srid,
+                name,
+                format,
+                definition,
+            }) => {
+                return Some(
+                    self.handle_create_spatial_ref_sys(srid, &name, format, &definition)
+                        .await,
+                );
+            }
+            NodedbStatement::Misc(MiscStmt::DropSpatialRefSys { srid }) => {
+                return Some(self.handle_drop_spatial_ref_sys(srid).await);
+            }
+            _ => return None,
         };
 
         match collection {

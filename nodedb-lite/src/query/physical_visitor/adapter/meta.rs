@@ -284,11 +284,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 meta_ops::handle_delete_synonym_group(engine, tid, &n).await
             }))
         }
-        // The set is whole: every statement that starts after the replace
-        // resolves against it, as on an Origin core.
+        // The set is whole. The install stores it, then every statement that
+        // starts after it resolves against the set, as on an Origin core.
         MetaOp::SetCustomCrsSet { set } => {
-            engine.crs.replace(set.clone());
-            Ok(Box::pin(async move { Ok(QueryResult::empty()) }))
+            let set = set.clone();
+            Ok(Box::pin(async move {
+                engine.install_custom_crs_set(set).await?;
+                Ok(QueryResult::empty())
+            }))
         }
         MetaOp::RebuildIndex {
             collection,
@@ -622,19 +625,26 @@ mod tests {
         ));
     }
 
+    /// The installed set is the one statements resolve against, and the
+    /// one a reopen loads.
     #[tokio::test]
-    async fn set_custom_crs_set_replaces_the_set() {
+    async fn set_custom_crs_set_stores_and_replaces_the_set() {
         let engine = test_engine().await;
         let before = engine.crs.snapshot();
-        run(
-            &engine,
-            MetaOp::SetCustomCrsSet {
-                set: nodedb_crs::CustomCrsSet::default(),
-            },
-        )
-        .await
-        .expect("set");
+        let srid = nodedb_crs::Srid::new(910_030).expect("user code");
+        let def = nodedb_crs::parse_proj_string(srid, "tm", "+proj=tmerc +lon_0=101 +ellps=GRS80")
+            .expect("parses");
+        let mut set = nodedb_crs::CustomCrsSet::new();
+        set.define(def).expect("define");
+        run(&engine, MetaOp::SetCustomCrsSet { set: set.clone() })
+            .await
+            .expect("set");
         assert!(!Arc::ptr_eq(&before, &engine.crs.snapshot()));
+        assert_eq!(*engine.crs.snapshot(), set);
+
+        let reopened = crate::crs::CrsCatalog::new();
+        reopened.load(&*engine.storage).await.expect("load");
+        assert_eq!(*reopened.snapshot(), set);
     }
 
     #[tokio::test]

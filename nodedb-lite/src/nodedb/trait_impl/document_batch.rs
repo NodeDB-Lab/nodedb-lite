@@ -23,6 +23,7 @@
 //! FTS indexing, bitemporal history writes, and HNSW inserts run after
 //! the CRDT lock is released — matching the ordering of the single-item path.
 
+use nodedb_fts::UNVERSIONED;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
@@ -180,25 +181,30 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let now_ms = now_millis_i64();
 
             for (item, (doc_id, _, _)) in items.iter().zip(&resolved) {
-                if is_bitemporal(&*self.storage, item.doc_collection)
+                // The text index writes at the version's ordinal.
+                let text_ordinal = if is_bitemporal(&*self.storage, item.doc_collection)
                     .await
                     .map_err(NodeDbError::storage)?
                 {
                     let body = document_to_msgpack(&item.doc);
                     // Each item takes its own ordinal: two items of one
                     // document keep two distinct versions.
+                    let system_from = next_system_ordinal();
                     versioned_put(
                         &*self.storage,
                         item.doc_collection,
                         doc_id,
                         &body,
-                        next_system_ordinal(),
+                        system_from,
                         Some(now_ms),
                         None,
                     )
                     .await
                     .map_err(NodeDbError::storage)?;
-                }
+                    system_from
+                } else {
+                    UNVERSIONED
+                };
                 // Same durability contract as the single-document path: the
                 // vector is persisted in the same write that makes the document
                 // durable, so the in-memory HNSW below is a derived index rather
@@ -217,7 +223,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         .map_err(NodeDbError::storage)?;
                 }
 
-                self.index_document_text(item.doc_collection, doc_id, &item.doc.fields)?;
+                self.index_document_text_at(
+                    item.doc_collection,
+                    doc_id,
+                    &item.doc.fields,
+                    text_ordinal,
+                )?;
                 self.index_document_sparse(item.doc_collection, doc_id, &item.doc.fields);
 
                 if let Some(embedding) = item.embedding

@@ -34,6 +34,16 @@ pub(super) async fn connect_and_run(
         .load_producer_state(persisted_producer_id, persisted_accepted_epoch)
         .await;
 
+    // The stored incarnations let this session tell a collection Origin
+    // dropped and created again from one it still holds.
+    client
+        .load_incarnations(delegate.load_collection_incarnations().await)
+        .await;
+
+    for collection in delegate.pending_collection_reannouncements().await {
+        client.forget_incarnation(&collection).await;
+    }
+
     // Reset per-connection inbound state (shape LSN gaps, flow control).
     // The per-stream seq frontier (StreamSeqTracker) is NOT reset here —
     // it is loaded once from storage at startup and never cleared on reconnect

@@ -27,17 +27,32 @@ type GroupMap = HashMap<String, (Vec<Value>, Vec<HashMap<String, Value>>)>;
 
 // ─── Public entry points ─────────────────────────────────────────────────────
 
+/// The plan parts of a full Aggregate. `filters` and `having` are encoded
+/// `ScanFilter` lists. An empty `grouping_sets` means one plain GROUP BY.
+#[derive(Clone, Copy)]
+pub struct AggregatePlan<'p> {
+    pub group_by: &'p [GroupKeySpec],
+    pub aggregates: &'p [AggregateSpec],
+    pub filters: &'p [u8],
+    pub having: &'p [u8],
+    pub sort_keys: &'p [SortKeySpec],
+    pub grouping_sets: &'p [Vec<u32>],
+}
+
 /// Execute a full Aggregate: apply filters, group, aggregate, HAVING, sort.
 pub fn execute_aggregate(
     rows: Vec<HashMap<String, Value>>,
-    group_by: &[GroupKeySpec],
-    aggregates: &[AggregateSpec],
-    filters: &[u8],
-    having: &[u8],
-    sort_keys: &[SortKeySpec],
-    grouping_sets: &[Vec<u32>],
+    plan: AggregatePlan<'_>,
     crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
+    let AggregatePlan {
+        group_by,
+        aggregates,
+        filters,
+        having,
+        sort_keys,
+        grouping_sets,
+    } = plan;
     let scan_filters = decode_filters(filters)?;
     let having_filters = decode_filters(having)?;
 
@@ -481,6 +496,21 @@ mod tests {
     use nodedb_physical::physical_plan::query::AggregateSpec;
     use nodedb_query::expr::{BinaryOp, SqlExpr};
 
+    /// A plan with no filters, HAVING, sort or grouping sets.
+    fn plain_plan<'p>(
+        group_by: &'p [GroupKeySpec],
+        aggregates: &'p [AggregateSpec],
+    ) -> AggregatePlan<'p> {
+        AggregatePlan {
+            group_by,
+            aggregates,
+            filters: &[],
+            having: &[],
+            sort_keys: &[],
+            grouping_sets: &[],
+        }
+    }
+
     fn make_spec(function: &str, field: &str, alias: &str) -> AggregateSpec {
         AggregateSpec {
             function: function.to_string(),
@@ -523,12 +553,14 @@ mod tests {
 
         let result = execute_aggregate(
             rows,
-            &[GroupKeySpec::column("category")],
-            &aggregates,
-            &[],
-            &having_bytes,
-            &[],
-            &[],
+            AggregatePlan {
+                group_by: &[GroupKeySpec::column("category")],
+                aggregates: &aggregates,
+                filters: &[],
+                having: &having_bytes,
+                sort_keys: &[],
+                grouping_sets: &[],
+            },
             &CrsContext::builtin_only(),
         )
         .unwrap();
@@ -544,12 +576,7 @@ mod tests {
         let aggregates = vec![make_spec("SUM", "count", "total")];
         let result = execute_aggregate(
             rows,
-            &[],
-            &aggregates,
-            &[],
-            &[],
-            &[],
-            &[],
+            plain_plan(&[], &aggregates),
             &CrsContext::builtin_only(),
         )
         .unwrap();
@@ -573,12 +600,7 @@ mod tests {
         let aggregates = vec![make_spec("SUM", "amount", "total")];
         let err = execute_aggregate(
             vec![row(max), row(max)],
-            &[],
-            &aggregates,
-            &[],
-            &[],
-            &[],
-            &[],
+            plain_plan(&[], &aggregates),
             &CrsContext::builtin_only(),
         )
         .unwrap_err();
@@ -624,14 +646,10 @@ mod tests {
             }),
         };
 
+        let group_by = [doubled];
         let result = execute_aggregate(
             rows,
-            &[doubled],
-            &aggregates,
-            &[],
-            &[],
-            &[],
-            &[],
+            plain_plan(&group_by, &aggregates),
             &CrsContext::builtin_only(),
         )
         .unwrap();

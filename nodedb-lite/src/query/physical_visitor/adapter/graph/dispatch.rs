@@ -351,10 +351,16 @@ mod tests {
             .await
             .unwrap();
         let open = EdgeValidTime::resolve(None, None, 1_000).unwrap();
-        let insert =
-            history::edge_insert_op("social", "a->b:E", &Value::Null, 1_000, open).unwrap();
+        let key = nodedb_types::id::EdgeId::try_first(
+            nodedb_types::id::NodeId::from_validated("a".into()),
+            nodedb_types::id::NodeId::from_validated("b".into()),
+            "E",
+        )
+        .unwrap()
+        .to_string();
+        let insert = history::edge_insert_op("social", &key, &Value::Null, 1_000, open).unwrap();
         storage.batch_write(&[insert]).await.unwrap();
-        let ended = history::edge_delete_ops(storage, "social", "a->b:E", 5_000)
+        let ended = history::edge_delete_ops(storage, "social", &key, 5_000)
             .await
             .unwrap();
         storage.batch_write(&ended).await.unwrap();

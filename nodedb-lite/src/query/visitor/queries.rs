@@ -24,7 +24,9 @@ use crate::query::engine::LiteQueryEngine;
 use crate::query::expr_convert::convert_sql_expr;
 use crate::query::filter_convert::{sql_filters_to_metadata, sql_value_to_value};
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
-use crate::query::query_ops::aggregate::{apply_group_key_aliases, execute_aggregate};
+use crate::query::query_ops::aggregate::{
+    AggregatePlan, apply_group_key_aliases, execute_aggregate,
+};
 use crate::query::query_ops::joins::inline_hash::execute_inline_hash_join;
 use crate::query::query_ops::joins::spec::JoinSpec;
 use crate::storage::engine::StorageEngine;
@@ -200,12 +202,14 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
         let rows = result_to_maps(source_result);
         let result = execute_aggregate(
             rows,
-            &group_cols,
-            &agg_specs,
-            &[],
-            &[],
-            &sort_pairs,
-            &gs,
+            AggregatePlan {
+                group_by: &group_cols,
+                aggregates: &agg_specs,
+                filters: &[],
+                having: &[],
+                sort_keys: &sort_pairs,
+                grouping_sets: &gs,
+            },
             &engine.crs_context(),
         )?;
         // LIMIT counts the groups HAVING keeps, in the sorted order.

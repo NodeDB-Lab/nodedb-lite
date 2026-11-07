@@ -46,6 +46,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
             filters,
             rls_filters,
             scores,
+            system_time,
         } => text_search(
             engine,
             SearchArgs {
@@ -60,6 +61,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
                 filters,
                 rls_filters,
                 scores,
+                system_time: *system_time,
             },
         ),
 
@@ -69,6 +71,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
             rls_filters,
             scores,
             bound,
+            system_time,
         } => bm25_score_scan(
             engine,
             ScoreScanArgs {
@@ -77,6 +80,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
                 rls_filters,
                 scores,
                 bound: bound.as_ref(),
+                system_time: *system_time,
             },
         ),
 
@@ -89,6 +93,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
             filters,
             rls_filters,
             scores,
+            system_time,
         } => phrase_search(
             engine,
             PhraseArgs {
@@ -99,6 +104,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
                 filters,
                 rls_filters,
                 scores,
+                system_time: *system_time,
             },
         ),
 
@@ -117,6 +123,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
             filter_bitmap: _,
             rls_filters,
             score_alias,
+            system_time,
         } => hybrid_search(
             engine,
             HybridArgs {
@@ -132,6 +139,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
                 vector_weight: *vector_weight,
                 rls_filters,
                 score_alias: score_alias.as_deref(),
+                system_time: *system_time,
             },
         ),
 
@@ -153,6 +161,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
             filter_bitmap: _,
             rls_filters,
             score_alias,
+            system_time,
         } => hybrid_search_triple(
             engine,
             HybridTripleArgs {
@@ -171,6 +180,7 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
                 rrf_k: *rrf_k,
                 rls_filters,
                 score_alias: score_alias.as_deref(),
+                system_time: *system_time,
             },
         ),
 

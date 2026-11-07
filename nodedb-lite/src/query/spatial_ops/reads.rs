@@ -15,7 +15,7 @@ use nodedb_types::{BoundingBox, Surrogate, SurrogateBitmap, SystemTimeScope};
 
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
-use crate::query::document_ops::history_reads::{HistoryCut, history_rows};
+use crate::query::document_ops::history_reads::{HistoryCut, documents_at};
 use crate::query::engine::LiteQueryEngine;
 use crate::query::search_cut::{body_at, search_cut};
 use crate::storage::engine::StorageEngine;
@@ -133,7 +133,9 @@ async fn candidate_rows<S: StorageEngine>(
         (Some(ids), Some(at)) => {
             let mut rows = Vec::with_capacity(ids.len());
             for id in ids {
-                if let Some(fields) = body_at(&*engine.storage, collection, &id, at).await? {
+                if let Some(fields) =
+                    body_at(&*engine.storage, Some(&*engine.strict), collection, &id, at).await?
+                {
                     rows.push((id, fields));
                 }
             }
@@ -156,7 +158,7 @@ async fn candidate_rows<S: StorageEngine>(
                 cut: VersionCut::At(at),
                 valid_at_ms: None,
             };
-            history_rows(&*engine.storage, collection, cut).await
+            documents_at(engine, collection, cut).await
         }
     }
 }

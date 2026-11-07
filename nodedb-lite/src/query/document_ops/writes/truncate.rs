@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::super::history_writes::HistoryWrite;
 use super::super::is_strict;
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::truncate::{clear_spatial, truncated};
 use crate::storage::engine::StorageEngine;
-use crate::storage::engine::WriteOp;
-use nodedb_types::Namespace;
 use nodedb_types::result::QueryResult;
 
 /// Truncate: delete ALL documents in a collection, then the overlays they
@@ -40,52 +40,76 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     let _permit = permit;
     crate::engine::fts::checkpoint::persist_checkpoint_incomplete(engine.storage.as_ref()).await?;
     if is_strict(engine, collection) {
-        let prefix = format!("{collection}:");
-        let all_entries = engine
-            .storage
-            .scan_prefix(Namespace::Strict, prefix.as_bytes())
-            .await?;
-        let mut ops: Vec<WriteOp> = Vec::with_capacity(all_entries.len());
-        for (key, _) in all_entries {
-            ops.push(WriteOp::Delete {
-                ns: Namespace::Strict,
-                key,
-            });
+        // Each deleted row takes its index entries and, on a bitemporal
+        // collection, its history end with it in the same batch.
+        engine.strict.truncate_rows(collection).await?;
+        if !engine
+            .strict
+            .schema(collection)
+            .is_some_and(|schema| schema.bitemporal)
+        {
+            clear_text(engine, collection, None)?;
         }
-        // Each deleted row takes its index entries with it in the same batch.
-        engine.strict.commit(collection, ops).await?;
     } else {
+        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
         let ids = {
             let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             let ids = crdt.list_ids(collection);
-            crdt.clear_collection(collection)
-                .map_err(|e| LiteError::Storage {
-                    detail: e.to_string(),
-                })?;
+            let rows: Vec<_> = ids
+                .iter()
+                .map(|id| (id.as_str(), CrdtUnitWrite::Delete))
+                .collect();
+            history.apply(&mut crdt, collection, &rows)?;
             ids
         };
-        let mut sparse = engine
-            .sparse_state
-            .manager
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?;
-        for id in &ids {
-            sparse.remove_document_all_fields(collection, id);
+        history
+            .record(engine, collection, ids.iter().map(String::as_str))
+            .await?;
+        {
+            let mut sparse = engine
+                .sparse_state
+                .manager
+                .lock()
+                .map_err(|_| LiteError::LockPoisoned)?;
+            for id in &ids {
+                sparse.remove_document_all_fields(collection, id);
+            }
         }
-    }
-    {
-        let mut manager = engine
-            .fts_state
-            .manager
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?;
-        manager.remove_collection_postings(collection);
-        manager.ensure_declaration_indices()?;
+        let closed = history
+            .keeps_history()
+            .then(|| (ids.as_slice(), history.ordinal()));
+        clear_text(engine, collection, closed)?;
     }
     clear_spatial(engine, collection)?;
     crate::query::physical_visitor::clear_collection_indexes(&engine.vector_state, collection)
         .await?;
     Ok(truncated())
+}
+
+/// Remove the text entries of a truncated collection.
+///
+/// `closed` names each truncated document and the ordinal its history closes
+/// at. Each text then ends at that ordinal, so a text search at an earlier
+/// cut still finds it. `None` drops every posting of the collection.
+fn clear_text<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    closed: Option<(&[String], i64)>,
+) -> Result<(), LiteError> {
+    let mut manager = engine
+        .fts_state
+        .manager
+        .lock()
+        .map_err(|_| LiteError::LockPoisoned)?;
+    match closed {
+        Some((ids, ordinal)) => {
+            for id in ids {
+                manager.remove_document_fields_at(collection, id, ordinal)?;
+            }
+        }
+        None => manager.remove_collection_postings(collection),
+    }
+    manager.ensure_declaration_indices()
 }
 
 #[cfg(test)]

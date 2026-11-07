@@ -56,13 +56,14 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
         // successful (idempotent) apply, not a failure to replicate.
         Ok(imported) => {
             // Re-index the rows the delta changed. It came from a peer, so
-            // nothing is staged back.
+            // nothing is staged back. A peer delta stores no document version.
             crate::engine::fts::maintain::reindex_crdt_documents(
                 &engine.fts_state,
                 &engine.crdt,
                 None::<&crate::engine::fts::maintain::FtsOutbound<S>>,
                 collection,
                 imported.changed_rows.iter().map(String::as_str),
+                nodedb_fts::UNVERSIONED,
             )?;
             let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             crdt.acknowledge(mutation_id);
@@ -121,13 +122,14 @@ pub(crate) async fn handle_import_snapshot_admitted<S: StorageEngine>(
         .map_err(|_| LiteError::LockPoisoned)?
         .import_local_tracked(collection, bytes)?;
     // Re-index the rows the snapshot changed. It is this device's own state,
-    // so nothing is staged for Origin.
+    // so nothing is staged for Origin. A snapshot stores no document version.
     crate::engine::fts::maintain::reindex_crdt_documents(
         &engine.fts_state,
         &engine.crdt,
         None::<&crate::engine::fts::maintain::FtsOutbound<S>>,
         collection,
         imported.changed_rows.iter().map(String::as_str),
+        nodedb_fts::UNVERSIONED,
     )?;
     Ok(QueryResult {
         columns: vec![],

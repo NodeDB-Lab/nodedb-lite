@@ -12,6 +12,9 @@ use nodedb_sql::types::*;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use nodedb_sql::temporal::{TemporalScope, ValidTime};
+
+use super::document_ops::history_reads;
 use super::document_rows;
 use super::engine::{LiteQueryEngine, sql_value_to_string, sql_value_to_value};
 use super::kv_ops::sql_read::{kv_key_bytes, kv_select_all, kv_select_key};
@@ -19,6 +22,73 @@ use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
+    /// The rows of a scan of `collection` at `temporal`.
+    ///
+    /// A document collection at a system-time cut or a valid time reads its
+    /// history through [`history_reads`]. A schemaless row is the `id` /
+    /// `document` pair, with `_ts_system`, `_ts_valid_from` and
+    /// `_ts_valid_until` in the document on an all-versions read. A strict
+    /// row is its schema columns. A scope with no history read answers
+    /// [`Self::execute_scan`]. A valid-time range answers
+    /// `LiteError::Unsupported`.
+    pub(in crate::query) async fn execute_scan_at(
+        &self,
+        collection: &str,
+        engine: &EngineType,
+        temporal: &TemporalScope,
+    ) -> Result<QueryResult, LiteError> {
+        let document = matches!(
+            engine,
+            EngineType::DocumentSchemaless | EngineType::DocumentStrict
+        );
+        if !document || !temporal.is_temporal() {
+            return self.execute_scan(collection, engine).await;
+        }
+        let valid_at_ms = match temporal.valid_time {
+            ValidTime::Any => None,
+            ValidTime::At(ms) => Some(ms),
+            ValidTime::Range(lo, hi) => {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "FOR VALID_TIME FROM {lo} TO {hi} on document collection \
+                         '{collection}' is not supported; use FOR VALID_TIME CONTAINS <t>"
+                    ),
+                });
+            }
+        };
+        let Some(cut) =
+            history_reads::history_cut(self, collection, temporal.system_time, valid_at_ms).await?
+        else {
+            return self.execute_scan(collection, engine).await;
+        };
+        if *engine == EngineType::DocumentStrict {
+            let schema = self
+                .strict
+                .schema(collection)
+                .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
+            return Ok(QueryResult {
+                columns: schema.columns.iter().map(|c| c.name.clone()).collect(),
+                rows: self
+                    .strict
+                    .rows_at(collection, cut.cut, cut.valid_at_ms)
+                    .await?,
+                rows_affected: 0,
+                command: None,
+            });
+        }
+        let rows = history_reads::history_rows(&*self.storage, collection, cut)
+            .await?
+            .into_iter()
+            .map(|(id, fields)| document_rows::value_row(&id, Value::Object(fields)))
+            .collect();
+        Ok(QueryResult {
+            columns: document_rows::columns(),
+            rows,
+            rows_affected: 0,
+            command: None,
+        })
+    }
+
     pub(in crate::query) async fn execute_scan(
         &self,
         collection: &str,
@@ -33,16 +103,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     &*self.storage,
                     collection,
                 )
-                .await
-                .unwrap_or(false);
+                .await?;
 
                 if is_bt {
                     let live_docs = crate::engine::document::history::ops::scan_live_documents(
                         &*self.storage,
                         collection,
                     )
-                    .await
-                    .map_err(|e| LiteError::Query(e.to_string()))?;
+                    .await?;
                     let rows = live_docs
                         .iter()
                         .map(|(id, body)| document_rows::body_row(id, body))
@@ -118,6 +186,30 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let key_str = sql_value_to_string(key);
         match engine {
             EngineType::DocumentSchemaless => {
+                // A bitemporal collection answers from its history, as its
+                // scan does: a deleted document keeps its CRDT copy.
+                let history = crate::engine::document::history::ops::is_bitemporal(
+                    &*self.storage,
+                    collection,
+                )
+                .await?;
+                if history {
+                    let version = crate::engine::document::history::ops::versioned_get_current(
+                        &*self.storage,
+                        collection,
+                        &key_str,
+                    )
+                    .await?;
+                    return Ok(QueryResult {
+                        columns: document_rows::columns(),
+                        rows: version
+                            .map(|v| document_rows::body_row(&key_str, &v.body))
+                            .into_iter()
+                            .collect(),
+                        rows_affected: 0,
+                        command: None,
+                    });
+                }
                 let crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
                 match crdt.read(collection, &key_str) {
                     Some(val) => {

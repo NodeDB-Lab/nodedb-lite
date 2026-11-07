@@ -8,12 +8,13 @@
 //! engine boundary.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nodedb_mem::ScopedMemory;
 use nodedb_types::collection_config::VectorPrimaryConfig;
 use nodedb_vector::rerank::CodecSidecar;
 
+use crate::engine::strict::StrictEngine;
 use crate::engine::vector::HnswIndex;
 use crate::engine::vector::id_map::VectorIdMap;
 use crate::engine::vector::spans::VectorSpans;
@@ -60,6 +61,9 @@ pub struct VectorState<S: StorageEngine> {
     pub(crate) evicted: Mutex<HashSet<String>>,
     /// Memory scope for codec sidecar and rerank allocations owned by this state.
     pub(crate) memory: ScopedMemory,
+    /// The strict engine a search at a cut reads strict row bodies from.
+    /// Set once, when the query engine is built.
+    pub(crate) strict: OnceLock<Arc<StrictEngine<S>>>,
 }
 
 /// Restored state for [`VectorState::from_restored`].
@@ -88,7 +92,14 @@ impl<S: StorageEngine> VectorState<S> {
             unloadable: Mutex::new(HashSet::new()),
             evicted: Mutex::new(HashSet::new()),
             memory,
+            strict: OnceLock::new(),
         }
+    }
+
+    /// Read strict row bodies at a cut from `strict`. A second call keeps
+    /// the first engine.
+    pub fn set_strict_engine(&self, strict: Arc<StrictEngine<S>>) {
+        let _ = self.strict.set(strict);
     }
 
     pub fn from_restored(restored: RestoredVectorState<S>) -> Self {
@@ -103,6 +114,7 @@ impl<S: StorageEngine> VectorState<S> {
             unloadable: Mutex::new(HashSet::new()),
             evicted: Mutex::new(HashSet::new()),
             memory: restored.memory,
+            strict: OnceLock::new(),
         }
     }
 }

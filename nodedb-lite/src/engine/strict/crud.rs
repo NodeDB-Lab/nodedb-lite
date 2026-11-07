@@ -217,6 +217,10 @@ impl<S: StorageEngine> StrictEngine<S> {
     }
 
     /// Update a row by replacing with complete new values (for CRDT adapter).
+    ///
+    /// On a bitemporal collection the write ends the old version and starts
+    /// the new one at a fresh ordinal, in the row's batch, as
+    /// [`Self::update_many`] does.
     pub async fn update_by_values(
         &self,
         collection: &str,
@@ -226,23 +230,32 @@ impl<S: StorageEngine> StrictEngine<S> {
         let state = self.get_state(collection)?;
         let key = state.storage_key_from_pk(collection, pk);
 
-        if self.storage.get(Namespace::Strict, &key).await?.is_none() {
+        let Some(existing) = self.storage.get(Namespace::Strict, &key).await? else {
             return Ok(false);
-        }
+        };
 
-        let new_tuple = state
-            .encoder
-            .encode(new_values)
-            .map_err(strict_err_to_lite)?;
-        self.commit(
-            collection,
-            vec![WriteOp::Put {
-                ns: Namespace::Strict,
-                key,
-                value: new_tuple,
-            }],
-        )
-        .await?;
+        let stamp = state.schema.bitemporal.then(next_system_ordinal);
+        let values = match stamp {
+            Some(stamp) => stamp_system_from(new_values, stamp),
+            None => new_values.to_vec(),
+        };
+        let new_tuple = state.encoder.encode(&values).map_err(strict_err_to_lite)?;
+        let mut ops = Vec::with_capacity(3);
+        if let Some(stamp) = stamp {
+            let pk_bytes = &key[collection.len() + 1..];
+            ops.push(self.history_supersession_op(collection, pk_bytes, &existing, stamp)?);
+            ops.push(WriteOp::Put {
+                ns: Namespace::StrictHistory,
+                key: history_key(collection, stamp, pk_bytes),
+                value: history_value(&new_tuple, i64::MAX),
+            });
+        }
+        ops.push(WriteOp::Put {
+            ns: Namespace::Strict,
+            key,
+            value: new_tuple,
+        });
+        self.commit(collection, ops).await?;
         Ok(true)
     }
 

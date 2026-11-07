@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::super::history_writes::HistoryWrite;
 use super::super::is_strict;
 use super::super::reads::{
     loro_value_to_ndb_value, msgpack_bytes_to_crdt_fields, ndb_value_to_loro,
@@ -6,10 +7,11 @@ use super::super::reads::{
 use super::super::write_helpers::affected;
 use super::super::write_helpers::{decode_strict_fields, fields_to_values, strict_schema};
 use super::UpdateValue;
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::assignments::{coerce_to_columns, resolve_updates_with_excluded, row_object};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{reindex_documents, reindex_strict_rows};
+use crate::query::text_index::{reindex_documents_at, reindex_strict_rows};
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -104,51 +106,62 @@ pub(crate) async fn upsert_admitted<S: StorageEngine>(
             }
             None => {
                 let fields = decode_strict_fields(value_bytes)?;
-                let values = fields_to_values(&fields, &schema.columns);
+                let values = fields_to_values(&fields, &schema);
                 engine.strict.insert(collection, &values).await?;
             }
         }
         reindex_strict_rows(engine, collection, &[pk]).await?;
     } else {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let stored = if on_conflict_updates.is_empty() {
-            None
-        } else {
-            crdt.read(collection, document_id)
-        };
-        match stored {
-            Some(stored) => {
-                // Each assignment reads the stored row, with `EXCLUDED.col`
-                // bound to the incoming row. Unassigned fields keep their values.
-                let incoming: HashMap<String, Value> =
-                    decode_strict_fields(value_bytes)?.into_iter().collect();
-                let resolved = resolve_updates_with_excluded(
-                    on_conflict_updates,
-                    &loro_value_to_ndb_value(&stored),
-                    &Value::Object(incoming),
-                    &engine.crs_context(),
-                )?;
-                let assigned: Vec<(String, loro::LoroValue)> = resolved
-                    .into_iter()
-                    .map(|(k, v)| (k, ndb_value_to_loro(v)))
-                    .collect();
-                let fields: Vec<(&str, loro::LoroValue)> = assigned
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect();
-                crdt.set_fields(collection, document_id, &fields)?;
-            }
-            None => {
-                let crdt_fields = msgpack_bytes_to_crdt_fields(value_bytes)?;
-                let loro_fields: Vec<(&str, loro::LoroValue)> = crdt_fields
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect();
-                crdt.upsert(collection, document_id, &loro_fields)?;
+        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+        {
+            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            let stored = if on_conflict_updates.is_empty() {
+                None
+            } else {
+                crdt.read(collection, document_id)
+            };
+            match stored {
+                Some(stored) => {
+                    // Each assignment reads the stored row, with `EXCLUDED.col`
+                    // bound to the incoming row. Unassigned fields keep their values.
+                    let incoming: HashMap<String, Value> =
+                        decode_strict_fields(value_bytes)?.into_iter().collect();
+                    let resolved = resolve_updates_with_excluded(
+                        on_conflict_updates,
+                        &loro_value_to_ndb_value(&stored),
+                        &Value::Object(incoming),
+                        &engine.crs_context(),
+                    )?;
+                    let assigned: Vec<(String, loro::LoroValue)> = resolved
+                        .into_iter()
+                        .map(|(k, v)| (k, ndb_value_to_loro(v)))
+                        .collect();
+                    let fields: Vec<(&str, loro::LoroValue)> = assigned
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.clone()))
+                        .collect();
+                    history.apply(
+                        &mut crdt,
+                        collection,
+                        &[(document_id, CrdtUnitWrite::SetFields(&fields))],
+                    )?;
+                }
+                None => {
+                    let crdt_fields = msgpack_bytes_to_crdt_fields(value_bytes)?;
+                    let loro_fields: Vec<(&str, loro::LoroValue)> = crdt_fields
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.clone()))
+                        .collect();
+                    history.apply(
+                        &mut crdt,
+                        collection,
+                        &[(document_id, CrdtUnitWrite::Upsert(&loro_fields))],
+                    )?;
+                }
             }
         }
-        drop(crdt);
-        reindex_documents(engine, collection, [document_id])?;
+        history.record(engine, collection, [document_id]).await?;
+        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
     }
     Ok(affected(1, "UPSERT"))
 }

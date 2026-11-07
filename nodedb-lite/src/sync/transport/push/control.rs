@@ -49,6 +49,17 @@ where
         return ControlFlow::Break(());
     }
 
+    // Origin's `TokenRefreshRequired` hint: refresh before the token expires.
+    if let Some(refresh_msg) = client.take_requested_token_refresh().await {
+        encode_and_send(
+            sink,
+            SyncMessageType::TokenRefresh,
+            &refresh_msg,
+            "TokenRefresh (hinted)",
+        )
+        .await?;
+    }
+
     if let Some(resync) = client.take_pending_resync().await {
         encode_and_send(
             sink,
@@ -132,9 +143,11 @@ where
 /// Origin's announce-before-shape-snapshot ordering in
 /// `session_handler/announce.rs`.
 ///
-/// Idempotent per session via the client's `announced_collections` set: the
-/// first call for a name sends the frame and records it; subsequent calls
-/// short-circuit. Called by every outbound engine push (CRDT, columnar,
+/// Idempotent per session via the client's announce tracker: the first call
+/// for a name sends the frame and records it; subsequent calls
+/// short-circuit. Origin answers with the collection's incarnation, or with a
+/// refusal. A retryable refusal makes the collection due again after its
+/// backoff. Called by every outbound engine push (CRDT, columnar,
 /// vector, fts, spatial, timeseries) immediately before it emits data for a
 /// collection, so the announce ordering holds regardless of which engine
 /// carries the collection's first write. A missing/unreconstructable
@@ -151,17 +164,19 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    if !client
+        .announces()
+        .lock()
+        .await
+        .is_due(name, crate::runtime::now_millis())
     {
-        let announced = client.announced_collections().lock().await;
-        if announced.contains(name) {
-            return ControlFlow::Continue(());
-        }
+        return ControlFlow::Continue(());
     }
 
     let Some(meta) = delegate.get_collection_meta(name).await else {
         tracing::debug!(
             collection = %name,
-            "no persisted metadata; skipping schema announce (implicit collection)"
+            "no collection metadata; skipping schema announce, its CRDT deltas wait"
         );
         return ControlFlow::Continue(());
     };
@@ -170,6 +185,8 @@ where
         return ControlFlow::Continue(());
     };
 
+    // A client announce states no incarnation: Origin assigns it and answers
+    // with it.
     let msg = CollectionSchemaSyncMsg {
         descriptor,
         creation_hlc: Hlc::ZERO,
@@ -178,16 +195,14 @@ where
         tracing::error!(collection = %name, "failed to encode CollectionSchema frame; skipping");
         return ControlFlow::Continue(());
     };
+    // Marked before the send: the answer can arrive before the send returns,
+    // and a refusal recorded first must not be overwritten. A failed send
+    // ends the session, and the next session announces again.
+    client.announces().lock().await.mark_sent(name);
     if let Err(e) = send_binary(sink, frame).await {
         tracing::warn!(collection = %name, error = %e, "CollectionSchema send failed");
         return ControlFlow::Break(());
     }
-
-    client
-        .announced_collections()
-        .lock()
-        .await
-        .insert(name.to_string());
     tracing::debug!(collection = %name, "announced CollectionSchema to Origin");
 
     ControlFlow::Continue(())
@@ -196,6 +211,10 @@ where
 /// Announce collection schemas for every collection with pending CRDT deltas
 /// that hasn't already been announced in this session, so Origin materializes
 /// the collection before its deltas arrive.
+///
+/// A collection whose incarnation Lite forgot is announced too, with or
+/// without pending deltas. Dropping its local state also drops its deltas,
+/// and the answer still has to set the current incarnation.
 pub(in crate::sync::transport) async fn push_collection_schemas<S>(
     client: &Arc<SyncClient>,
     delegate: &Arc<dyn SyncDelegate>,
@@ -205,12 +224,11 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let pending = delegate.pending_deltas();
-    if pending.is_empty() {
+    let mut names = client.announces().lock().await.relearn_names();
+    names.extend(delegate.pending_deltas().into_iter().map(|d| d.collection));
+    if names.is_empty() {
         return ControlFlow::Continue(());
     }
-
-    let mut names: Vec<String> = pending.into_iter().map(|d| d.collection).collect();
     names.sort_unstable();
     names.dedup();
 
@@ -231,6 +249,10 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    // Read before the pending queue. A recreated collection's local state is
+    // dropped before its new incarnation is held, so a delta read after this
+    // map never predates the drop and carries the incarnation it was built on.
+    let incarnations = client.sendable_incarnations().await;
     let pending = delegate.pending_deltas();
     if pending.is_empty() {
         return ControlFlow::Continue(());
@@ -245,7 +267,7 @@ where
     // session rotates it, and the rows queued by that rotation must go out
     // under the new identity or be refused again.
     let mut msgs = client
-        .build_delta_pushes(&pending, delegate.sync_identity().peer_id)
+        .build_delta_pushes(&pending, delegate.sync_identity().peer_id, &incarnations)
         .await;
     if msgs.is_empty() {
         return ControlFlow::Continue(()); // flow control window full — wait for ACKs

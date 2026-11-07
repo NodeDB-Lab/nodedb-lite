@@ -1,34 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The edge insert unit behind `graph_insert_edge`, `graph_insert_edges`
-//! and `batch_graph_insert_edges`.
+//! The edge insert unit behind `graph_insert_edge`, `graph_insert_edges`,
+//! `batch_graph_insert_edges` and the SQL `EdgePut` handlers.
 //!
 //! The unit runs in this order:
 //!
-//! 1. Check every edge, and resolve its valid time. A refusal writes
+//! 1. Take the write gate of every collection it writes.
+//! 2. Check every edge, and resolve its valid time. A refusal writes
 //!    nothing.
-//! 2. Read the collection's bitemporal flag and encode every history row.
-//! 3. Apply the CSR pass, then the CRDT unit. Both live in memory, and
-//!    each step reverts the steps before it when it fails.
-//! 4. Write every history row in one atomic storage batch. A failed
-//!    batch reverts the CRDT unit and the CSR pass.
-//!
-//! Every step holds the collection's edge write gate, so no other edge
-//! unit on the collection runs between a step and its revert.
+//! 3. Read each collection's bitemporal flag and encode every history row.
+//! 4. Apply each collection's CSR pass, then its CRDT unit. Both live in
+//!    memory, and a failed step reverts the steps before it.
+//! 5. Write every history row in one atomic storage batch. A failed batch
+//!    reverts every CRDT unit and CSR pass.
 //!
 //! The only durable write comes last and is atomic. So a failure at any
 //! step leaves no edge written, and its undo never needs a second durable
 //! write.
 
 use nodedb_types::document::Document;
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+use nodedb_types::error::NodeDbResult;
 use nodedb_types::id::{EdgeId, NodeId};
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
-use crate::engine::graph::edge::{
-    edge_crdt_collection, edge_crdt_fields, edge_history_value, edge_id_for,
-};
+use crate::engine::graph::edge::{edge_crdt_collection, edge_crdt_fields, edge_history_value};
 use crate::engine::graph::history::{self, EdgeValidTime};
 use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
@@ -36,7 +32,8 @@ use crate::nodedb::{LockExt, NodeDbLite};
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
-use super::check::check_edge;
+use super::check::checked_edge_id;
+use super::handles::EdgeUnitHandles;
 use super::revert::MemorySteps;
 
 /// One edge of an insert unit.
@@ -54,99 +51,126 @@ pub(crate) struct EdgeInsert<'a> {
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Insert `edges` into `collection` as one unit. Returns each edge's id,
     /// in input order.
-    ///
-    /// A named valid time needs a bitemporal collection: Lite keeps valid
-    /// time only in edge history, which a plain collection does not write.
     pub(crate) async fn insert_edge_unit(
         &self,
         statement: &str,
         collection: &str,
         edges: &[EdgeInsert<'_>],
     ) -> NodeDbResult<Vec<EdgeId>> {
-        if edges.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::storage(LiteError::Backpressure {
-                detail: format!("{statement} rejected: memory governor is at Emergency pressure"),
-            }));
-        }
+        let edge_ids =
+            insert_edges(self.edge_unit_handles(), statement, &[(collection, edges)]).await?;
+        self.update_memory_stats();
+        Ok(edge_ids)
+    }
+}
 
-        // Held to the unit's commit or revert, and dropped after `steps`.
-        // The ordinal comes after it, so units on one collection take
-        // their ordinals in commit order.
-        let _gate = self.edge_write_gates.lock(collection).await;
-        let system_from = next_system_ordinal();
-        let mut edge_ids: Vec<EdgeId> = Vec::with_capacity(edges.len());
-        let mut valid_times: Vec<EdgeValidTime> = Vec::with_capacity(edges.len());
-        for edge in edges {
-            check_edge(statement, edge.from, edge.to, edge.label)?;
-            edge_ids.push(edge_id_for(edge.from, edge.to, edge.label)?);
-            valid_times.push(EdgeValidTime::resolve(
-                edge.valid_from_ms,
-                edge.valid_until_ms,
-                system_from,
-            )?);
-        }
+/// Insert every `(collection, edges)` group as one unit. Returns each
+/// edge's id, in group order, then input order.
+///
+/// A named valid time needs a bitemporal collection: Lite keeps valid time
+/// only in edge history, which a plain collection does not write.
+pub(crate) async fn insert_edges<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
+    statement: &str,
+    groups: &[(&str, &[EdgeInsert<'_>])],
+) -> Result<Vec<EdgeId>, LiteError> {
+    let edge_count: usize = groups.iter().map(|(_, edges)| edges.len()).sum();
+    if edge_count == 0 {
+        return Ok(Vec::new());
+    }
+    if handles.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
+        return Err(LiteError::Backpressure {
+            detail: format!("{statement} rejected: memory governor is at Emergency pressure"),
+        });
+    }
 
-        let bitemporal = history::is_bitemporal(self.storage.as_ref(), collection).await?;
-        let edge_keys: Vec<String> = edge_ids.iter().map(|id| format!("{id}")).collect();
-        let history_ops = if bitemporal {
-            edges
-                .iter()
-                .zip(&edge_keys)
-                .zip(&valid_times)
-                .map(|((edge, key), valid)| {
-                    let props =
-                        edge_history_value(edge.from, edge.to, edge.label, &edge.properties);
-                    history::edge_insert_op(collection, key, &props, system_from, *valid)
-                })
-                .collect::<Result<Vec<_>, LiteError>>()?
+    // Held to the unit's commit or revert, and dropped after `steps`. The
+    // ordinal comes after them, so units on one collection take their
+    // ordinals in commit order.
+    let collections: Vec<&str> = groups.iter().map(|&(collection, _)| collection).collect();
+    let _gates = handles.gates.lock_all(&collections).await;
+    let system_from = next_system_ordinal();
+    let mut edge_ids: Vec<EdgeId> = Vec::with_capacity(edge_count);
+    let mut valid_times: Vec<EdgeValidTime> = Vec::with_capacity(edge_count);
+    for edge in groups.iter().flat_map(|(_, edges)| edges.iter()) {
+        edge_ids.push(checked_edge_id(statement, edge.from, edge.to, edge.label)?);
+        valid_times.push(EdgeValidTime::resolve(
+            edge.valid_from_ms,
+            edge.valid_until_ms,
+            system_from,
+        )?);
+    }
+    let edge_keys: Vec<String> = edge_ids.iter().map(EdgeId::to_string).collect();
+
+    let mut history_ops = Vec::new();
+    let mut at = 0;
+    for &(collection, edges) in groups {
+        let keys = &edge_keys[at..at + edges.len()];
+        let valids = &valid_times[at..at + edges.len()];
+        at += edges.len();
+        if history::is_bitemporal(handles.storage, collection).await? {
+            for ((edge, key), valid) in edges.iter().zip(keys).zip(valids) {
+                let props = edge_history_value(edge.from, edge.to, edge.label, &edge.properties);
+                history_ops.push(history::edge_insert_op(
+                    collection,
+                    key,
+                    &props,
+                    system_from,
+                    *valid,
+                )?);
+            }
         } else {
             refuse_valid_time_without_history(statement, collection, edges)?;
-            Vec::new()
-        };
+        }
+    }
+
+    let memory = handles.graph_memory();
+    let mut steps = MemorySteps::new(handles.crdt, handles.csr, collections);
+    let mut at = 0;
+    for &(collection, edges) in groups {
+        let keys = &edge_keys[at..at + edges.len()];
+        at += edges.len();
 
         let csr_edges: Vec<(&str, &str, &str)> = edges
             .iter()
             .map(|e| (e.from.as_str(), e.label, e.to.as_str()))
             .collect();
         let csr_changes = {
-            let memory = self.memory_for(nodedb_mem::EngineId::Graph);
-            let mut csr_map = self.csr.lock_or_recover();
+            let mut csr_map = handles.csr.lock_or_recover();
             let csr = csr_map
                 .entry(collection.to_string())
-                .or_insert_with(|| CsrIndex::new(memory));
-            apply_csr_pass(csr, &csr_edges, CsrPass::Add)?
+                .or_insert_with(|| CsrIndex::new(memory.clone()));
+            apply_csr_pass(csr, &csr_edges, CsrPass::Add)
         };
-        let mut steps = MemorySteps::new(self, collection, csr_changes);
+        match csr_changes {
+            Ok(changes) => steps.push_csr(collection, changes),
+            Err(error) => return Err(steps.revert(error)),
+        }
 
         let edge_coll = edge_crdt_collection(collection);
         let field_lists: Vec<Vec<(&str, loro::LoroValue)>> = edges
             .iter()
             .map(|e| edge_crdt_fields(e.from, e.to, e.label, &e.properties))
             .collect();
-        let rows: Vec<(&str, CrdtUnitWrite<'_>)> = edge_keys
+        let rows: Vec<(&str, CrdtUnitWrite<'_>)> = keys
             .iter()
             .zip(&field_lists)
             .map(|(key, fields)| (key.as_str(), CrdtUnitWrite::Upsert(fields.as_slice())))
             .collect();
-        let applied = self.crdt.lock_or_recover().apply_unit(&edge_coll, &rows);
+        let applied = handles.crdt.lock_or_recover().apply_unit(&edge_coll, &rows);
         match applied {
-            Ok(unit) => steps.set_unit(unit),
-            Err(error) => return Err(steps.revert(error).into()),
+            Ok(unit) => steps.push_unit(unit),
+            Err(error) => return Err(steps.revert(error)),
         }
-
-        if !history_ops.is_empty()
-            && let Err(error) = self.storage.batch_write(&history_ops).await
-        {
-            return Err(steps.revert(error).into());
-        }
-        steps.commit();
-
-        self.update_memory_stats();
-        Ok(edge_ids)
     }
+
+    if !history_ops.is_empty()
+        && let Err(error) = handles.storage.batch_write(&history_ops).await
+    {
+        return Err(steps.revert(error));
+    }
+    steps.commit();
+    Ok(edge_ids)
 }
 
 /// Refuse a named valid time on a collection that keeps no edge history.

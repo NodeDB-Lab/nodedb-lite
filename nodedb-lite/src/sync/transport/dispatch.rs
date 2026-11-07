@@ -9,7 +9,8 @@
 //!
 //! Engine-level ack dispatch (with AckStatus handling) lives in
 //! `dispatch_acks`. Array reject and push-window pong handling lives in
-//! `dispatch_array`.
+//! `dispatch_array`. Collection schema answers, stale-incarnation rejects,
+//! and the token refresh hint live in `dispatch_schema`.
 
 use std::sync::Arc;
 
@@ -180,6 +181,17 @@ pub(super) async fn dispatch_frame(
         }
         SyncMessageType::DeltaReject => {
             if let Some(reject) = frame.decode_body::<nodedb_types::sync::wire::DeltaRejectMsg>() {
+                // A stale incarnation is no fault of the row. Policy
+                // resolution would delete it, so it never runs here.
+                if reject
+                    .compensation
+                    .as_ref()
+                    .is_some_and(crate::sync::client::is_incarnation_mismatch)
+                {
+                    super::dispatch_schema::handle_incarnation_reject(client, delegate, &reject)
+                        .await;
+                    return;
+                }
                 // Detect auth-related rejection → pause push, trigger token refresh.
                 if matches!(
                     &reject.compensation,
@@ -231,7 +243,9 @@ pub(super) async fn dispatch_frame(
                             .and_then(|sub| sub.definition.collection().map(str::to_string))
                     };
                     match collection {
-                        Some(collection) => delegate.import_remote(&collection, &snapshot.data),
+                        Some(collection) => {
+                            delegate.import_remote(&collection, &snapshot.data).await
+                        }
                         None => tracing::error!(
                             shape_id = %snapshot.shape_id,
                             "ShapeSnapshot has no resolvable collection — discarding payload \
@@ -255,7 +269,9 @@ pub(super) async fn dispatch_frame(
                     client.set_pending_resync(resync).await;
                 }
                 if !delta.delta.is_empty() {
-                    delegate.import_remote(&delta.collection, &delta.delta);
+                    delegate
+                        .import_remote(&delta.collection, &delta.delta)
+                        .await;
                 }
                 client.handle_shape_delta(&delta).await;
             }
@@ -273,13 +289,13 @@ pub(super) async fn dispatch_frame(
             }
         }
         SyncMessageType::CollectionSchema => {
-            if let Some(msg) =
-                frame.decode_body::<nodedb_types::sync::wire::CollectionSchemaSyncMsg>()
-            {
-                delegate.import_collection_schema(&msg).await;
-            } else {
-                tracing::warn!("CollectionSchema: failed to decode frame body");
-            }
+            super::dispatch_schema::handle_collection_schema(client, delegate, frame).await;
+        }
+        SyncMessageType::CollectionSchemaReject => {
+            super::dispatch_schema::handle_collection_schema_reject(client, frame).await;
+        }
+        SyncMessageType::TokenRefreshRequired => {
+            super::dispatch_schema::handle_token_refresh_required(client, frame).await;
         }
         SyncMessageType::ArrayDelta => {
             if let Some(msg) = frame.decode_body::<nodedb_types::sync::wire::ArrayDeltaMsg>() {

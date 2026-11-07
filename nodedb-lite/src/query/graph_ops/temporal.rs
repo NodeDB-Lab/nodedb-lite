@@ -4,9 +4,8 @@
 //! handlers.
 //!
 //! A read at a cut walks a CSR built from the edge history written by
-//! `engine::graph::history`. The history key layout is:
-//!
-//!   `{collection}:{edge_key}:{system_from_8be}`
+//! `engine::graph::history`, which owns the history key layout. Each row
+//! names its edge by the `EdgeId` display form.
 //!
 //! The value is `{props_msgpack}{valid_from_ms_8be}{valid_until_ms_8be}
 //! {system_to_8be}`. `system_from` and `system_to` are system-time
@@ -17,7 +16,6 @@ use std::sync::{Arc, Mutex};
 
 use nodedb_graph::params::{AlgoParams, GraphAlgorithm};
 use nodedb_mem::ScopedMemory;
-use nodedb_types::Namespace;
 use nodedb_types::id::EdgeId;
 use nodedb_types::result::QueryResult;
 
@@ -95,34 +93,25 @@ fn decode_system_to(value: &[u8]) -> Option<i64> {
     Some(u64::from_be_bytes(bytes) as i64)
 }
 
-/// Parse an edge key of the form `{src}->{dst}:{label}` into components.
-fn parse_edge_key(edge_key: &str) -> Option<(&str, &str, &str)> {
-    // Format: "{src}->{dst}:{label}"
-    let arrow_pos = edge_key.find("->")?;
-    let src = &edge_key[..arrow_pos];
-    let rest = &edge_key[arrow_pos + 2..];
-    let colon_pos = rest.rfind(':')?;
-    let dst = &rest[..colon_pos];
-    let label = &rest[colon_pos + 1..];
-    Some((src, dst, label))
-}
-
-/// Parse a history edge key into owned `(src, dst, label)`.
-///
-/// History rows carry one of two edge-key forms. The `NodeDb` trait and
-/// batch paths write the `EdgeId` display form. The SQL path writes
-/// `{src}->{dst}:{label}`. The `EdgeId` form is length-prefixed, so it is
-/// tried first.
-fn parse_history_edge_key(edge_key: &str) -> Option<(String, String, String)> {
-    if let Ok(id) = edge_key.parse::<EdgeId>() {
-        return Some((
-            id.src.as_str().to_owned(),
-            id.dst.as_str().to_owned(),
-            id.label,
-        ));
-    }
-    parse_edge_key(edge_key)
-        .map(|(src, dst, label)| (src.to_owned(), dst.to_owned(), label.to_owned()))
+/// The `(src, dst, label)` of a history row's edge key. A key that is not
+/// an `EdgeId` display form is a corrupted row.
+fn parse_history_edge_key(
+    collection: &str,
+    edge_key: &str,
+) -> Result<(String, String, String), LiteError> {
+    let id = edge_key
+        .parse::<EdgeId>()
+        .map_err(|e| LiteError::Corrupted {
+            detail: format!(
+                "graph history of '{collection}': edge key '{}' is not an edge id: {e}",
+                edge_key.escape_debug()
+            ),
+        })?;
+    Ok((
+        id.src.as_str().to_owned(),
+        id.dst.as_str().to_owned(),
+        id.label,
+    ))
 }
 
 /// Add to `snapshot` the edges of `collection` its history holds at `cut`.
@@ -142,21 +131,7 @@ async fn add_edges_at<S: StorageEngine>(
         system_as_of,
         valid_at_ms,
     } = cut;
-    let prefix = {
-        let mut p = collection.as_bytes().to_vec();
-        p.push(b':');
-        p
-    };
-
-    let entries = storage
-        .scan_prefix(Namespace::GraphHistory, &prefix)
-        .await?;
-
-    // Group by edge key (strip the collection prefix, the `:` separator, and
-    // the trailing 8-byte timestamp).
-    // Key layout: `{collection}:{edge_key}:{system_from_8be}`.
-    // We need to find the most recent version of each edge that is visible at as_of.
-
+    // The most recent version of each edge that is visible at the cut.
     struct EdgeVersion {
         system_from: i64,
         valid: Option<EdgeValidTime>,
@@ -167,25 +142,9 @@ async fn add_edges_at<S: StorageEngine>(
 
     let mut edge_map: HashMap<String, EdgeVersion> = HashMap::new();
 
-    for (raw_key, raw_val) in &entries {
-        // Raw key is bytes. Skip the collection prefix (len + 1 for ':').
-        // The rest is `{edge_key}:{system_from_8be}`: a non-empty edge key,
-        // one `:` separator, then the 8-byte timestamp.
-        let key_after_prefix = &raw_key[collection.len() + 1..];
-        if key_after_prefix.len() < TRAILER_LEN + 2 {
-            continue;
-        }
-        let separator_at = key_after_prefix.len() - TRAILER_LEN - 1;
-        if key_after_prefix[separator_at] != b':' {
-            continue;
-        }
-        let edge_key_bytes = &key_after_prefix[..separator_at];
-        let from_bytes: [u8; 8] = key_after_prefix[key_after_prefix.len() - TRAILER_LEN..]
-            .try_into()
-            .unwrap_or([0; 8]);
-        let system_from = u64::from_be_bytes(from_bytes) as i64;
-
-        let system_to = decode_system_to(raw_val).unwrap_or(i64::MAX);
+    for row in history::collection_rows(storage.as_ref(), collection).await? {
+        let system_from = row.system_from;
+        let system_to = decode_system_to(&row.value).unwrap_or(i64::MAX);
         let visible = match system_as_of {
             // The window is closed-open: system_from <= as_of < system_to.
             Some(as_of) => system_from <= as_of && as_of < system_to,
@@ -195,22 +154,19 @@ async fn add_edges_at<S: StorageEngine>(
             continue;
         }
 
-        let edge_key_str = String::from_utf8_lossy(edge_key_bytes).into_owned();
-
-        // Keep only the most recent version visible at as_of.
         let keep = edge_map
-            .get(&edge_key_str)
+            .get(&row.edge_key)
             .is_none_or(|ev| system_from > ev.system_from);
-
-        if keep && let Some((src, dst, label)) = parse_history_edge_key(&edge_key_str) {
+        if keep {
+            let (src, dst, label) = parse_history_edge_key(collection, &row.edge_key)?;
             let ev = EdgeVersion {
                 system_from,
-                valid: decode_valid_time(raw_val),
+                valid: decode_valid_time(&row.value),
                 src,
                 dst,
                 label,
             };
-            edge_map.insert(edge_key_str, ev);
+            edge_map.insert(row.edge_key, ev);
         }
     }
 
@@ -313,39 +269,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_edge_key_roundtrip() {
-        let (src, dst, label) = parse_edge_key("alice->bob:KNOWS").unwrap();
-        assert_eq!(src, "alice");
-        assert_eq!(dst, "bob");
-        assert_eq!(label, "KNOWS");
-    }
-
-    #[test]
-    fn parse_edge_key_no_arrow() {
-        assert!(parse_edge_key("alice_bob_KNOWS").is_none());
-    }
-
-    #[test]
-    fn parse_history_edge_key_reads_both_forms() {
-        let arrow = parse_history_edge_key("alice->bob:KNOWS").unwrap();
-        assert_eq!(arrow, ("alice".into(), "bob".into(), "KNOWS".into()));
-
-        let id = EdgeId::try_first(
-            nodedb_types::id::NodeId::from_validated("carol".to_string()),
-            nodedb_types::id::NodeId::from_validated("dave".to_string()),
-            "LIKES",
+    /// The `EdgeId` display form of the edge `(src)-[label]->(dst)`.
+    fn key(src: &str, dst: &str, label: &str) -> String {
+        EdgeId::try_first(
+            nodedb_types::id::NodeId::from_validated(src.to_string()),
+            nodedb_types::id::NodeId::from_validated(dst.to_string()),
+            label,
         )
-        .unwrap();
-        let display = parse_history_edge_key(&id.to_string()).unwrap();
-        assert_eq!(display, ("carol".into(), "dave".into(), "LIKES".into()));
+        .unwrap()
+        .to_string()
     }
 
-    /// History keys end in `:{system_from_8be}`. The snapshot must strip the
-    /// separator with the timestamp, or every label reads as empty and every
-    /// destination keeps a `:label` suffix.
+    #[test]
+    fn a_history_edge_key_parses_as_an_edge_id() {
+        let parsed = parse_history_edge_key("social", &key("carol", "dave", "LIKES")).unwrap();
+        assert_eq!(parsed, ("carol".into(), "dave".into(), "LIKES".into()));
+        assert!(matches!(
+            parse_history_edge_key("social", "alice->bob:KNOWS"),
+            Err(LiteError::Corrupted { .. })
+        ));
+    }
+
+    /// A label or a node holding `:` reads back whole.
     #[tokio::test]
-    async fn snapshot_strips_separator_and_reads_both_key_forms() {
+    async fn snapshot_reads_names_that_hold_separators() {
         use crate::config::LiteConfig;
         use crate::storage::pagedb_storage::PagedbStorageMem;
 
@@ -360,17 +307,24 @@ mod tests {
             nodedb_mem::EngineId::Graph,
         );
 
-        let id = EdgeId::try_first(
-            nodedb_types::id::NodeId::from_validated("carol".to_string()),
-            nodedb_types::id::NodeId::from_validated("dave".to_string()),
-            "LIKES",
-        )
-        .unwrap();
         let open = EdgeValidTime::resolve(None, None, 1_000).unwrap();
         let ops = [
-            history::edge_insert_op("social", "alice->bob:KNOWS", &Value::Null, 1_000, open)
-                .unwrap(),
-            history::edge_insert_op("social", &id.to_string(), &Value::Null, 1_000, open).unwrap(),
+            history::edge_insert_op(
+                "social",
+                &key("alice", "b:o:b", "KNOWS:x"),
+                &Value::Null,
+                1_000,
+                open,
+            )
+            .unwrap(),
+            history::edge_insert_op(
+                "social",
+                &key("carol", "dave", "LIKES"),
+                &Value::Null,
+                1_000,
+                open,
+            )
+            .unwrap(),
         ];
         storage.batch_write(&ops).await.unwrap();
 
@@ -378,7 +332,7 @@ mod tests {
 
         assert_eq!(
             snapshot.neighbors("alice", &[], nodedb_graph::Direction::Out),
-            vec![("KNOWS".to_string(), "bob".to_string())]
+            vec![("KNOWS:x".to_string(), "b:o:b".to_string())]
         );
         assert_eq!(
             snapshot.neighbors("carol", &[], nodedb_graph::Direction::Out),
@@ -395,7 +349,8 @@ mod tests {
         let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
         let memory = crate::query::graph_ops::test_memory();
         let valid = EdgeValidTime::resolve(Some(100), Some(200), 1_000).unwrap();
-        let op = history::edge_insert_op("social", "a->b:E", &Value::Null, 1_000, valid).unwrap();
+        let op = history::edge_insert_op("social", &key("a", "b", "E"), &Value::Null, 1_000, valid)
+            .unwrap();
         storage.batch_write(&[op]).await.unwrap();
 
         for (instant, expected) in [(99, 0), (100, 1), (199, 1), (200, 0)] {
@@ -423,12 +378,13 @@ mod tests {
             .await
             .unwrap();
         let open = |from| EdgeValidTime::resolve(None, None, from).unwrap();
+        let (ab, ac) = (key("a", "b", "E"), key("a", "c", "E"));
         let ops = [
-            history::edge_insert_op("social", "a->b:E", &Value::Null, 1_000, open(1_000)).unwrap(),
-            history::edge_insert_op("social", "a->c:E", &Value::Null, 3_000, open(3_000)).unwrap(),
+            history::edge_insert_op("social", &ab, &Value::Null, 1_000, open(1_000)).unwrap(),
+            history::edge_insert_op("social", &ac, &Value::Null, 3_000, open(3_000)).unwrap(),
         ];
         storage.batch_write(&ops).await.unwrap();
-        let ended = history::edge_delete_ops(storage.as_ref(), "social", "a->b:E", 5_000)
+        let ended = history::edge_delete_ops(storage.as_ref(), "social", &ab, 5_000)
             .await
             .unwrap();
         storage.batch_write(&ended).await.unwrap();

@@ -12,6 +12,7 @@ pub mod kv;
 pub mod parser;
 pub(crate) mod search_index;
 pub(crate) mod sorted_index;
+mod spatial_ref_sys;
 pub mod strict;
 #[cfg(test)]
 mod tests;

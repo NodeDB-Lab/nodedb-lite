@@ -74,7 +74,7 @@ pub trait SyncDelegate: Send + Sync + 'static {
     ///
     /// The collection travels with the update because each collection has its
     /// own Loro document; the update bytes alone do not identify the target.
-    fn import_remote(&self, collection: &str, data: &[u8]);
+    async fn import_remote(&self, collection: &str, data: &[u8]);
 
     /// Apply a server-originated row post-image (opcode `0x15`).
     ///
@@ -438,12 +438,43 @@ pub trait SyncDelegate: Send + Sync + 'static {
     /// outbound `CollectionSchema` (opcode `0x13`) announce sent before a
     /// collection's first CRDT delta in a sync session.
     ///
-    /// Returns `None` if the collection has no explicitly persisted metadata
-    /// (e.g. an implicit CRDT-only collection created without DDL) — the
-    /// caller skips announcing it and lets Origin infer a schemaless
-    /// collection from the first delta, matching pre-announce behavior.
+    /// Returns `None` when the collection has neither persisted metadata nor
+    /// a local CRDT document. The caller skips the announce. Its CRDT deltas
+    /// then wait: Origin refuses a delta that states no incarnation.
     async fn get_collection_meta(
         &self,
         name: &str,
     ) -> Option<crate::nodedb::collection::CollectionMeta>;
+
+    // ── Collection incarnation ──────────────────────────────────────────────
+
+    /// Every collection incarnation Origin reported, as last persisted, by
+    /// collection name. Read on each connect. Empty on a first run.
+    async fn load_collection_incarnations(
+        &self,
+    ) -> std::collections::HashMap<String, nodedb_types::hlc::Hlc>;
+
+    /// Collections whose stale incarnation requires another schema announcement after restart.
+    async fn pending_collection_reannouncements(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Persist the incarnation Origin reported for `collection`. `None`
+    /// removes the held value and persists another schema announcement.
+    async fn persist_collection_incarnation(
+        &self,
+        collection: &str,
+        incarnation: Option<nodedb_types::hlc::Hlc>,
+    ) -> Result<(), nodedb_types::error::NodeDbError>;
+
+    /// Drop `collection`'s local CRDT state and its pending CRDT deltas,
+    /// durably, and without queueing a delta.
+    ///
+    /// Origin asks for this when it dropped the collection and created it
+    /// again: the local rows and the queued deltas belong to the replaced
+    /// incarnation. Returns the number of pending deltas dropped.
+    async fn drop_collection_sync_state(
+        &self,
+        collection: &str,
+    ) -> Result<usize, nodedb_types::error::NodeDbError>;
 }

@@ -37,6 +37,23 @@ impl StorageEngine for YieldingStorage {
     async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError> {
         self.inner.scan_prefix(ns, prefix).await
     }
+    async fn scan_range(
+        &self,
+        ns: Namespace,
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        self.inner.scan_range(ns, start, limit).await
+    }
+    async fn scan_range_bounded(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        self.inner.scan_range_bounded(ns, start, end, limit).await
+    }
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
         let strict_rows = ops.iter().any(|op| match op {
             WriteOp::Put { ns, .. } | WriteOp::Delete { ns, .. } => *ns == Namespace::Strict,

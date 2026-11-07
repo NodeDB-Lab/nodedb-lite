@@ -9,10 +9,10 @@
 //! bitemporal one keeps its whole history: Lite has no audit window on a
 //! columnar collection, and Origin keeps all history without one.
 //!
-//! Each HNSW index and each R-tree keeps the entries its writes ended. The
-//! purge drops them below the same horizon: the current ordinal for a
-//! collection that is not bitemporal, and none for a bitemporal one, which
-//! keeps its whole history as its columnar rows do.
+//! Each HNSW index, each R-tree, and each text index keeps the entries its
+//! writes ended. The purge drops them below the same horizon: the current
+//! ordinal for a collection that is not bitemporal, and none for a
+//! bitemporal one, which keeps its whole history as its columnar rows do.
 
 use std::collections::HashMap;
 
@@ -26,16 +26,18 @@ use crate::storage::engine::StorageEngine;
 use super::super::types::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Purge the ended vector nodes and R-tree entries of every collection
-    /// that is not bitemporal at the current ordinal.
+    /// Purge the ended vector nodes, R-tree entries, and text versions of
+    /// every collection that is not bitemporal at the current ordinal.
     pub(super) async fn purge_index_versions(&self) -> NodeDbResult<()> {
         let vector_keys = self.vector_state.node_spans.lock_or_recover().index_keys();
         let tree_keys = self.spatial.lock_or_recover().tree_keys();
+        let text_collections = self.fts_state.manager.lock_or_recover().text_collections();
         let mut collections: HashMap<String, bool> = HashMap::new();
         let names = vector_keys
             .iter()
             .map(|key| vector_collection(key.as_str()))
-            .chain(tree_keys.iter().map(|(collection, _)| collection.as_str()));
+            .chain(tree_keys.iter().map(|(collection, _)| collection.as_str()))
+            .chain(text_collections.iter().map(String::as_str));
         for name in names {
             if !collections.contains_key(name) {
                 let keeps = collection_is_bitemporal(
@@ -65,8 +67,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 tree_purged += spatial.purge_versions_below(collection, field, horizon);
             }
         }
-        if vector_purged > 0 || tree_purged > 0 {
-            tracing::debug!(vector_purged, tree_purged, "index version purge");
+        let text_purged = self
+            .fts_state
+            .manager
+            .lock_or_recover()
+            .purge_versions_below(&|collection| purges(collection).then_some(horizon))
+            .map_err(NodeDbError::from)?;
+        if vector_purged > 0 || tree_purged > 0 || text_purged > 0 {
+            tracing::debug!(
+                vector_purged,
+                tree_purged,
+                text_purged,
+                "index version purge"
+            );
         }
         Ok(())
     }

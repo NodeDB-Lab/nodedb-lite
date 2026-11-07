@@ -15,8 +15,9 @@ pub mod common;
 use std::time::Duration;
 
 use futures::StreamExt;
-use nodedb_types::sync::wire::{HandshakeAckMsg, HandshakeMsg, SyncFrame, SyncMessageType};
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
+use nodedb_types::sync::wire::{
+    HandshakeAckMsg, HandshakeMsg, SYNC_WIRE_VERSION, SyncFrame, SyncMessageType,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 use common::origin::{OriginServer, connect_and_handshake};
@@ -82,7 +83,7 @@ async fn handshake_trust_mode_succeeds() {
         client_version: "interop-handshake-test".into(),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
     };
 
     send_handshake(&mut ws, &hs).await;
@@ -119,18 +120,18 @@ async fn handshake_ack_contains_server_wire_version() {
         client_version: "version-probe".into(),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
     };
 
     send_handshake(&mut ws, &hs).await;
     let ack = recv_handshake_ack(&mut ws).await;
 
     assert!(ack.success, "handshake should succeed");
-    assert!(
-        ack.server_wire_version >= 1,
-        "server_wire_version must be >= 1, got {}",
-        ack.server_wire_version
+    assert_eq!(
+        ack.server_wire_version, SYNC_WIRE_VERSION,
+        "Origin accepts only its own sync wire version"
     );
+    assert_eq!(ack.wire_version_mismatch(), None);
 }
 
 /// §7.2c — Stale wire version (0) is rejected with a clear error.
@@ -196,7 +197,7 @@ async fn multiple_sequential_handshakes_all_succeed() {
             client_version: format!("seq-client-{i}"),
             lite_id: String::new(),
             epoch: 0,
-            wire_version: WIRE_FORMAT_VERSION,
+            wire_version: SYNC_WIRE_VERSION,
         };
         send_handshake(&mut ws, &hs).await;
         let ack = recv_handshake_ack(&mut ws).await;

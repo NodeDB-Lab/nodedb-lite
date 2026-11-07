@@ -88,7 +88,8 @@ pub(crate) async fn insert_strict_admitted<S: StorageEngine>(
     // writes nothing.
     let mut planned: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     for row_pairs in rows {
-        let values = build_row(row_pairs, &schema.columns)?;
+        let mut values = build_row(row_pairs, &schema.columns)?;
+        super::document_ops::default_temporal_slots(&schema, &mut values);
         if let Some(idx) = pk_idx {
             let pk_val = &values[idx];
             // ON CONFLICT DO NOTHING skips a key stored or already inserted.

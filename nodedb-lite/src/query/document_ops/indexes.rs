@@ -6,6 +6,7 @@ use std::sync::Arc;
 use nodedb_types::Namespace;
 use nodedb_types::result::QueryResult;
 
+use crate::crs::NamedSrids;
 use crate::error::LiteError;
 use crate::index::rebuild::build_index;
 use crate::index::{
@@ -137,6 +138,7 @@ pub(crate) async fn declare_index<S: StorageEngine>(
     req: CreateIndexRequest<'_>,
     index_engine: IndexEngine,
 ) -> Result<QueryResult, LiteError> {
+    let _crs = engine.crs.begin_write().await;
     let (path, is_array) = canonical_field(req.field);
     let name = req
         .name
@@ -173,7 +175,8 @@ pub(crate) async fn declare_index<S: StorageEngine>(
         predicate: req.predicate.map(IndexPredicate::parse).transpose()?,
         engine: index_engine,
     });
-    Ok(affected(rebuild_index(engine, def).await?))
+    check_predicate_crs(engine, &def)?;
+    Ok(affected(build_index_unlocked(engine, def).await?))
 }
 
 /// `DROP INDEX`: remove the index and its entries. A missing index is an
@@ -183,6 +186,7 @@ pub async fn drop_index<S: StorageEngine>(
     name: &str,
     if_exists: bool,
 ) -> Result<QueryResult, LiteError> {
+    let _crs = engine.crs.begin_write().await;
     match engine.indexes.drop_index(&*engine.storage, name).await? {
         Some(_) => Ok(affected(0)),
         None if if_exists => Ok(affected(0)),
@@ -211,6 +215,36 @@ pub async fn drop_field_index<S: StorageEngine>(
 
 /// Rebuild the entries of one index from its collection's rows.
 pub async fn rebuild_index<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    def: Arc<IndexDef>,
+) -> Result<u64, LiteError> {
+    let _crs = engine.crs.begin_write().await;
+    check_predicate_crs(engine, &def)?;
+    build_index_unlocked(engine, def).await
+}
+
+fn check_predicate_crs<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    def: &IndexDef,
+) -> Result<(), LiteError> {
+    let Some(predicate) = &def.predicate else {
+        return Ok(());
+    };
+    let mut named = NamedSrids::new();
+    named.expr(&predicate.expr);
+    let current = engine.crs.snapshot();
+    for &code in named.codes() {
+        if let Ok(code) = u32::try_from(code)
+            && let Ok(srid) = nodedb_crs::Srid::new(code)
+            && matches!(current.get(srid), Some(nodedb_crs::CustomCrsState::Dropped))
+        {
+            return Err(nodedb_crs::UnknownSrid::Dropped { code }.into());
+        }
+    }
+    Ok(())
+}
+
+async fn build_index_unlocked<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     def: Arc<IndexDef>,
 ) -> Result<u64, LiteError> {

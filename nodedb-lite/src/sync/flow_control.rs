@@ -285,6 +285,11 @@ impl FlowController {
     }
 
     /// Current in-flight count.
+    /// Whether `mutation_id` was pushed and awaits its ack.
+    pub fn is_in_flight(&self, mutation_id: u64) -> bool {
+        self.in_flight.contains_key(&mutation_id)
+    }
+
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
     }

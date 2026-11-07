@@ -9,7 +9,7 @@ pub mod search;
 pub mod state;
 
 pub use manager::FtsCollectionManager;
-pub(crate) use search::{TextSearchRequest, run_text_search};
+pub(crate) use search::{TextSearchRequest, run_text_search, run_text_search_at};
 pub use state::{FtsState, LiteFtsIndex};
 
 // Re-export types callers need.

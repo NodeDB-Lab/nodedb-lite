@@ -10,8 +10,7 @@
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use nodedb_types::sync::wire::{HandshakeAckMsg, SyncFrame, SyncMessageType};
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
+use nodedb_types::sync::wire::{HandshakeAckMsg, SYNC_WIRE_VERSION, SyncFrame, SyncMessageType};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -54,6 +53,12 @@ impl MockOrigin {
     /// The returned socket is positioned at the first post-handshake frame,
     /// so a test can immediately push inbound frames or read outbound ones.
     pub async fn accept_handshaked(&self) -> OriginSocket {
+        self.accept_with_wire_version(SYNC_WIRE_VERSION).await
+    }
+
+    /// Accept one client and answer its handshake as an Origin speaking
+    /// `server_wire_version`. Origin accepts only its own version.
+    pub async fn accept_with_wire_version(&self, server_wire_version: u16) -> OriginSocket {
         let (stream, _) = tokio::time::timeout(WAIT_TIMEOUT, self.listener.accept())
             .await
             .expect("timed out waiting for the client to connect")
@@ -71,13 +76,14 @@ impl MockOrigin {
             "first client frame must be the handshake"
         );
 
+        let accepted = server_wire_version == SYNC_WIRE_VERSION;
         let ack = HandshakeAckMsg {
-            success: true,
+            success: accepted,
             session_id: "mock-session".to_string(),
             server_clock: std::collections::HashMap::new(),
-            error: None,
+            error: (!accepted).then(|| "sync wire version mismatch".to_string()),
             fork_detected: false,
-            server_wire_version: WIRE_FORMAT_VERSION,
+            server_wire_version,
             producer_id: 1,
             accepted_epoch: 1,
             delta_signing_key: [0u8; 32],
@@ -115,6 +121,17 @@ pub async fn next_frame(ws: &mut OriginSocket) -> Option<SyncFrame> {
             }
             Message::Close(_) => return None,
             _ => continue,
+        }
+    }
+}
+
+/// Read the next frame that is not a keepalive `PingPong`, or `None` if the
+/// client closed.
+pub async fn next_data_frame(ws: &mut OriginSocket) -> Option<SyncFrame> {
+    loop {
+        let frame = next_frame(ws).await?;
+        if frame.msg_type != SyncMessageType::PingPong {
+            return Some(frame);
         }
     }
 }

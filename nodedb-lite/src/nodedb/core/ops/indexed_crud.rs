@@ -55,13 +55,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(NodeDbError::storage)?;
             pending.keep();
 
-            crate::engine::index_integration::index_row_text(
-                collection,
-                &row_id,
-                &schema.columns,
-                values,
-                &self.fts_state.manager,
-            )?;
+            if !schema.bitemporal {
+                crate::engine::index_integration::index_row_text(
+                    collection,
+                    &row_id,
+                    &schema.columns,
+                    values,
+                    &self.fts_state.manager,
+                )?;
+            }
             crate::engine::index_integration::index_row_vectors(
                 &self.vector_state,
                 collection,
@@ -97,11 +99,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let row_id = crate::engine::index_integration::pk_row_id(pk);
 
             // Remove text and vector index entries before deleting the row.
-            crate::engine::index_integration::deindex_row_text(
-                collection,
-                &row_id,
-                &self.fts_state.manager,
-            )?;
+            if !schema.bitemporal {
+                crate::engine::index_integration::deindex_row_text(
+                    collection,
+                    &row_id,
+                    &self.fts_state.manager,
+                )?;
+            }
             crate::engine::index_integration::deindex_row_vectors(
                 &self.vector_state,
                 collection,
@@ -240,24 +244,103 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .extract_all(&patched)
                 .map_err(|e| NodeDbError::storage(e.to_string()))?;
 
+            // A changed geometry is indexed under the guard of its SRID check
+            // before the row is stored, as a strict insert indexes its own.
+            let row_id = crate::engine::index_integration::row_id(&schema.columns, &new_values);
+            let pending = crate::engine::spatial::row_patch::PendingGeometryPatch::index(
+                collection,
+                &row_id,
+                &schema.columns,
+                &existing,
+                &new_values,
+                &self.spatial,
+                self.query_engine.crs_context(),
+            )?;
+
             // Write back via the standard update path.
             self.strict
                 .update_by_values(collection, pk, &new_values)
                 .await
                 .map_err(NodeDbError::storage)?;
+            pending.keep();
 
             // Re-index the patched row's text so no pre-patch term keeps matching.
-            crate::engine::index_integration::index_row_text(
-                collection,
-                &crate::engine::index_integration::row_id(&schema.columns, &new_values),
-                &schema.columns,
-                &new_values,
-                &self.fts_state.manager,
-            )?;
+            if !schema.bitemporal {
+                crate::engine::index_integration::index_row_text(
+                    collection,
+                    &row_id,
+                    &schema.columns,
+                    &new_values,
+                    &self.fts_state.manager,
+                )?;
+            }
 
             Ok(())
         }
         .await;
         guard.finish(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use nodedb_types::BoundingBox;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+    use nodedb_types::geometry::{Geometry, SridGeometry};
+    use nodedb_types::value::Value;
+
+    use crate::{NodeDbLite, PagedbStorageMem};
+
+    fn point(x: f64, y: f64) -> Value {
+        Value::Geometry(SridGeometry::wgs84(Geometry::point(x, y)))
+    }
+
+    fn hits(db: &NodeDbLite<PagedbStorageMem>, x: f64, y: f64) -> Vec<String> {
+        let spatial = db.spatial.lock().expect("spatial lock");
+        let bbox = BoundingBox::new(x - 1.0, y - 1.0, x + 1.0, y + 1.0);
+        spatial
+            .search("places", "loc", &bbox)
+            .into_iter()
+            .filter_map(|e| spatial.doc_id_for_entry(e.id).map(str::to_string))
+            .collect()
+    }
+
+    /// A CRDT patch that moves a row's geometry moves its R-tree entry, and
+    /// one that clears the geometry removes the entry.
+    #[tokio::test]
+    async fn a_patch_that_moves_a_geometry_reindexes_it() {
+        let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
+        let db = NodeDbLite::open(storage).await.expect("open");
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("loc", ColumnType::Geometry),
+        ])
+        .expect("schema");
+        db.strict
+            .create_collection("places", schema)
+            .await
+            .expect("create");
+        db.strict_insert("places", &[Value::Integer(1), point(10.0, 20.0)])
+            .await
+            .expect("insert");
+        assert_eq!(hits(&db, 10.0, 20.0), vec!["1"]);
+
+        let moved = HashMap::from([("loc".to_string(), point(50.0, 60.0))]);
+        db.strict_crdt_patch("places", &Value::Integer(1), &moved)
+            .await
+            .expect("patch");
+        assert!(hits(&db, 10.0, 20.0).is_empty(), "the old entry is gone");
+        assert_eq!(hits(&db, 50.0, 60.0), vec!["1"]);
+
+        let cleared = HashMap::from([("loc".to_string(), Value::Null)]);
+        db.strict_crdt_patch("places", &Value::Integer(1), &cleared)
+            .await
+            .expect("clear");
+        assert!(
+            hits(&db, 50.0, 60.0).is_empty(),
+            "a cleared geometry has no entry"
+        );
     }
 }
