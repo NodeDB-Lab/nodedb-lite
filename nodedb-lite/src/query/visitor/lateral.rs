@@ -40,19 +40,11 @@ fn sort_key_to_spec(k: &SortKey) -> SortKeySpec {
 
 // ── LateralTopK ───────────────────────────────────────────────────────────────
 
-/// Lower `SqlPlan::LateralTopK` to `QueryOp::LateralTopK`.
-///
-/// The outer plan is itself a `SqlPlan`. On Lite, we lower it to a
-/// `PhysicalPlan` by re-visiting it through the `LiteDataPlaneVisitor`
-/// and embed the result in `QueryOp::LateralTopK::outer_plan`.
-///
-/// The `execute_lateral_top_k` helper in `query_ops/lateral_top_k.rs`
-/// materialises the outer rows by calling `engine.execute_physical_plan(outer_plan)`,
-/// which dispatches to `LiteDataPlaneVisitor`. To close the loop, we produce
-/// the physical outer plan by visiting the SQL outer plan here.
+/// Execute `SqlPlan::LateralTopK` with the statement's lexical row bindings.
+/// The SQL outer plan retains its scope through `execute_lateral_top_k_sql`.
 pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: LateralTopKVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let LateralTopKVisitArgs {
@@ -96,7 +88,7 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
         use crate::query::query_ops::lateral_top_k::{LateralTopKSpec, execute_lateral_top_k_sql};
         execute_lateral_top_k_sql(
             engine,
-            permit,
+            context,
             &outer_sql,
             LateralTopKSpec {
                 outer_alias: &outer_alias_str,
@@ -117,10 +109,10 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
 
 // ── LateralLoop ───────────────────────────────────────────────────────────────
 
-/// Lower `SqlPlan::LateralLoop` to `QueryOp::LateralLoop`.
+/// Execute `SqlPlan::LateralLoop` with the statement's lexical row bindings.
 pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: LateralLoopVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let LateralLoopVisitArgs {
@@ -146,7 +138,7 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
         use crate::query::query_ops::lateral_loop::{LateralLoopSqlSpec, execute_lateral_loop_sql};
         execute_lateral_loop_sql(
             engine,
-            permit,
+            context,
             &outer_sql,
             LateralLoopSqlSpec {
                 outer_alias: &outer_alias_str,
@@ -251,7 +243,7 @@ mod tests {
         let outer = scan_plan("users");
         let result = super::lower_lateral_top_k(
             &engine,
-            None,
+            crate::query::statement_rows::ExecutionContext::default(),
             LateralTopKVisitArgs {
                 outer: &outer,
                 outer_alias: Some("u"),
@@ -276,7 +268,7 @@ mod tests {
         let inner = scan_plan("employees");
         let result = super::lower_lateral_loop(
             &engine,
-            None,
+            crate::query::statement_rows::ExecutionContext::default(),
             LateralLoopVisitArgs {
                 outer: &outer,
                 outer_alias: Some("d"),

@@ -15,7 +15,7 @@ use crate::index::IndexEngine;
 use crate::query::document_ops::index_reads::index_range_fetch;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::visitor::index_range::index_range;
-use crate::query::visitor::scan_post::{ScanPostArgs, apply_scan_post_processing};
+use crate::query::visitor::scan_post::{ScanPostArgs, apply_scan_post_processing_shaped};
 use crate::storage::engine::StorageEngine;
 
 use super::visitor::LiteFut;
@@ -75,7 +75,7 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
             }
         };
         let crs = engine.crs_context();
-        apply_scan_post_processing(
+        apply_scan_post_processing_shaped(
             raw,
             ScanPostArgs {
                 filters: &filters,
@@ -88,6 +88,7 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
                 distinct,
                 crs: &crs,
             },
+            crate::query::statement_rows::RowShape::from_engine(engine_type),
         )
     }))
 }

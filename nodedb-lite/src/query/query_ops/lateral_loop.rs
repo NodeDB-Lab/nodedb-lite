@@ -53,11 +53,11 @@ pub struct LateralLoopSpec<'a> {
 
 /// SQL-plan-aware entry for `LiteVisitor::lateral_loop`.
 ///
-/// Executes `outer_sql` via `engine.execute_plan`, then for each outer row
-/// re-executes `inner_sql` with correlated equality filters injected.
+/// Execute both SQL plans with the statement's lexical row bindings.
+/// Each outer row applies correlated equality filters to the inner result.
 pub(crate) async fn execute_lateral_loop_sql<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'_>,
     outer_sql: &SqlPlan,
     spec: LateralLoopSqlSpec<'_>,
 ) -> Result<QueryResult, LiteError> {
@@ -72,7 +72,10 @@ pub(crate) async fn execute_lateral_loop_sql<S: StorageEngine>(
     } = spec;
     use crate::query::query_ops::joins::common::rows_to_maps;
 
-    let outer_result = engine.execute_plan_admitted(outer_sql, permit).await?;
+    let outer_result = engine
+        .execute_rows(outer_sql, context.clone())
+        .await?
+        .relational()?;
     let outer_rows = rows_to_maps(outer_result);
 
     if outer_row_cap > 0 && outer_rows.len() > outer_row_cap {
@@ -89,7 +92,10 @@ pub(crate) async fn execute_lateral_loop_sql<S: StorageEngine>(
     for outer_row in &outer_rows {
         let outer_prefixed = prefix_row(outer_row, outer_alias);
 
-        let inner_result = engine.execute_plan_admitted(inner_sql, permit).await?;
+        let inner_result = engine
+            .execute_rows(inner_sql, context.clone())
+            .await?
+            .relational()?;
         let inner_all = rows_to_maps(inner_result);
 
         let mut corr_filters: Vec<ScanFilter> = Vec::new();

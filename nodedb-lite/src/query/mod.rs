@@ -15,6 +15,7 @@ pub mod document_ops;
 pub(crate) mod document_rows;
 pub mod engine;
 pub(crate) mod engine_dml;
+mod engine_execute;
 pub(crate) mod engine_read;
 pub(crate) mod expr_convert;
 pub(crate) mod filter_convert;
@@ -30,6 +31,10 @@ pub(crate) mod returning;
 pub(crate) mod scan_filter_convert;
 pub(crate) mod search_cut;
 pub mod spatial_ops;
+mod statement_rows;
+#[cfg(test)]
+mod statement_rows_tests;
+mod statement_scan;
 pub mod strict_dml;
 pub(crate) mod system_cut;
 pub(crate) mod text_index;

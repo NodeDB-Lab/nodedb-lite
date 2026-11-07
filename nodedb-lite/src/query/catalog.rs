@@ -238,6 +238,10 @@ impl<S: StorageEngine> LiteCatalog<S> {
 }
 
 impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
+    fn supports_materialized_relation_column_aliases(&self) -> bool {
+        false
+    }
+
     fn array_exists(&self, name: &str) -> bool {
         self.arrays.contains_key(name)
     }

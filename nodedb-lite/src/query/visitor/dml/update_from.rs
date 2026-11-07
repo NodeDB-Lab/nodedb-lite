@@ -25,8 +25,6 @@ use crate::storage::engine::StorageEngine;
 use crate::query::visitor::adapter::LiteFut;
 use crate::query::visitor::scan_post::filter_mask;
 
-use super::rows::result_to_maps;
-
 // ── UpdateFrom ───────────────────────────────────────────────────────────────
 
 /// `UPDATE target SET ... FROM source WHERE target.col = source.col`.
@@ -37,9 +35,12 @@ use super::rows::result_to_maps;
 /// unchanged.
 pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: UpdateFromVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let permit = context.permit.ok_or_else(|| LiteError::Unsupported {
+        detail: "source mutation requires SQL admission".into(),
+    })?;
     let UpdateFromVisitArgs {
         collection,
         engine: _,
@@ -61,8 +62,8 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
     let target_filters = target_filters.to_vec();
 
     Ok(Box::pin(async move {
-        let source_result = engine.execute_plan_admitted(&source, Some(permit)).await?;
-        let source_maps = result_to_maps(source_result);
+        let source_result = engine.execute_rows(&source, context).await?.relational()?;
+        let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
 
         let mut source_index: HashMap<String, HashMap<String, Value>> = HashMap::new();
         for row in source_maps {

@@ -189,6 +189,8 @@ nodedb-lite = { version = "0.1", default-features = false }
 
 NodeDB Lite parses SQL via `nodedb-sql` and executes supported plans against local engines. SQL coverage includes document mutations, joins, aggregates, CTEs, and search index declarations. Unsupported plans return `LiteError::Unsupported`. The regression gates include `tests/sql_matrix.rs` and `tests/sql_parity.rs`.
 
+Nonrecursive CTEs and non-`LATERAL` derived tables reject positional column alias lists. Name output columns in their `SELECT` bodies.
+
 See [docs/lite-support-matrix.md](docs/lite-support-matrix.md) for the full engine, SQL, and sync support matrix.
 
 ## Performance

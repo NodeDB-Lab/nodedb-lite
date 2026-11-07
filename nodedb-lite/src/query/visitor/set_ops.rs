@@ -25,7 +25,7 @@ fn row_key(row: &[Value]) -> String {
 
 pub(super) fn lower_union<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     inputs: &[SqlPlan],
     distinct: bool,
 ) -> Result<LiteFut<'a>, LiteError> {
@@ -37,9 +37,12 @@ pub(super) fn lower_union<'a, S: StorageEngine + 'a>(
         let mut seen: HashSet<String> = HashSet::new();
 
         for plan in &inputs {
-            let result = engine.execute_plan_admitted(plan, permit).await?;
+            let result = engine
+                .execute_rows(plan, context.clone())
+                .await?
+                .relational()?;
             if columns.is_empty() {
-                columns = result.columns.clone();
+                columns = result.columns;
             }
             for row in result.rows {
                 if distinct {
@@ -66,7 +69,7 @@ pub(super) fn lower_union<'a, S: StorageEngine + 'a>(
 
 pub(super) fn lower_intersect<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     left: &SqlPlan,
     right: &SqlPlan,
     all: bool,
@@ -75,10 +78,13 @@ pub(super) fn lower_intersect<'a, S: StorageEngine + 'a>(
     let right = right.clone();
 
     Ok(Box::pin(async move {
-        let left_result = engine.execute_plan_admitted(&left, permit).await?;
-        let right_result = engine.execute_plan_admitted(&right, permit).await?;
+        let left_result = engine
+            .execute_rows(&left, context.clone())
+            .await?
+            .relational()?;
+        let right_result = engine.execute_rows(&right, context).await?.relational()?;
 
-        let columns = left_result.columns.clone();
+        let columns = left_result.columns;
 
         if all {
             // INTERSECT ALL: for each left row, count how many times
@@ -129,7 +135,7 @@ pub(super) fn lower_intersect<'a, S: StorageEngine + 'a>(
 
 pub(super) fn lower_except<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     left: &SqlPlan,
     right: &SqlPlan,
     all: bool,
@@ -138,10 +144,13 @@ pub(super) fn lower_except<'a, S: StorageEngine + 'a>(
     let right = right.clone();
 
     Ok(Box::pin(async move {
-        let left_result = engine.execute_plan_admitted(&left, permit).await?;
-        let right_result = engine.execute_plan_admitted(&right, permit).await?;
+        let left_result = engine
+            .execute_rows(&left, context.clone())
+            .await?
+            .relational()?;
+        let right_result = engine.execute_rows(&right, context).await?.relational()?;
 
-        let columns = left_result.columns.clone();
+        let columns = left_result.columns;
 
         if all {
             // EXCEPT ALL: subtract right counts from left counts.

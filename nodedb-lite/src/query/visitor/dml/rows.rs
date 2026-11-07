@@ -5,13 +5,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::value_utils::value_to_string;
-use crate::query::visitor::scan_post::row_to_typed_value;
 use crate::storage::engine::StorageEngine;
 
 /// Encode the typed document object that `point_insert` decodes.
@@ -36,21 +34,6 @@ pub(super) fn extract_id(row: &HashMap<String, Value>) -> String {
         let seq = GEN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         format!("gen-{ms:x}-{seq:x}")
     })
-}
-
-/// Convert `QueryResult` rows to field maps. A schemaless document row
-/// (`id` plus one `document` JSON column) contributes its document's fields,
-/// so a source column reads the same whichever engine holds the source.
-pub(super) fn result_to_maps(result: QueryResult) -> Vec<HashMap<String, Value>> {
-    let cols = result.columns;
-    result
-        .rows
-        .into_iter()
-        .map(|row| match row_to_typed_value(&cols, &row) {
-            Value::Object(map) => map,
-            _ => HashMap::new(),
-        })
-        .collect()
 }
 
 // ── InsertSelect ─────────────────────────────────────────────────────────────

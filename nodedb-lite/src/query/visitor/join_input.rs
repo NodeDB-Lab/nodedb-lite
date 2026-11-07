@@ -2,13 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nodedb_sql::types::{EngineType, SqlPlan};
+use crate::query::statement_rows::RowShape;
+use nodedb_sql::types::SqlPlan;
 use nodedb_types::Value;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
-
-use super::scan_post::row_to_typed_value;
 
 pub(super) struct JoinInput {
     rows: Vec<HashMap<String, Value>>,
@@ -17,31 +16,31 @@ pub(super) struct JoinInput {
 }
 
 impl JoinInput {
-    pub(super) fn new(plan: &SqlPlan, result: QueryResult) -> Result<Self, LiteError> {
-        let qualifier = match plan {
-            SqlPlan::Scan {
-                collection, alias, ..
+    pub(super) fn new(
+        plan: &SqlPlan,
+        result: QueryResult,
+        shape: RowShape,
+    ) -> Result<Self, LiteError> {
+        fn qualifier(plan: &SqlPlan) -> Option<String> {
+            match plan {
+                SqlPlan::Scan {
+                    collection, alias, ..
+                }
+                | SqlPlan::PointGet {
+                    collection, alias, ..
+                } => Some(alias.as_deref().unwrap_or(collection).to_string()),
+                SqlPlan::Cte(plan) => qualifier(&plan.outer),
+                SqlPlan::Subquery { input, .. } => qualifier(input),
+                _ => None,
             }
-            | SqlPlan::PointGet {
-                collection, alias, ..
-            } => Some(alias.as_deref().unwrap_or(collection).to_string()),
-            _ => None,
-        };
-        let document_envelope = matches!(
-            plan,
-            SqlPlan::Scan {
-                engine: EngineType::DocumentSchemaless,
-                ..
-            } | SqlPlan::PointGet {
-                engine: EngineType::DocumentSchemaless,
-                ..
-            }
-        );
+        }
+        let qualifier = qualifier(plan);
+        let document_envelope = shape != RowShape::Relational;
         let mut rows = Vec::with_capacity(result.rows.len());
         let mut fields = HashSet::new();
         for row in result.rows {
             let values = if document_envelope {
-                let Value::Object(values) = row_to_typed_value(&result.columns, &row) else {
+                let Value::Object(values) = shape.row_value(&result.columns, &row)? else {
                     return Err(LiteError::Serialization {
                         detail: "JOIN input does not contain a row object".into(),
                     });
@@ -116,6 +115,7 @@ impl JoinInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nodedb_sql::types::EngineType;
 
     fn input(fields: &[&str]) -> JoinInput {
         JoinInput {
@@ -194,6 +194,7 @@ mod tests {
                     rows_affected: 0,
                     command: None,
                 },
+                RowShape::Relational,
             )
             .expect("typed input");
             assert_eq!(input.rows[0].len(), 3);

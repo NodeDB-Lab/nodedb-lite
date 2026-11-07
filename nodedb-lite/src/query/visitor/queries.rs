@@ -2,22 +2,17 @@
 //! SQL-visitor lowering for query-shaped SqlPlan variants:
 //! Aggregate, Join, DocumentIndexLookup, RangeScan, Cte, Subquery.
 
-use std::collections::HashMap;
-
 use nodedb_physical::PhysicalTaskVisitor;
 use nodedb_physical::physical_plan::document::DocumentOp;
 use nodedb_physical::physical_plan::query::AggregateSpec;
 use nodedb_physical::physical_plan::{PARAMETERIZED_AGGREGATE_FUNCTIONS, SortKeySpec};
 use nodedb_query::expr::GroupKeySpec;
-use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::filter::Filter;
-use nodedb_sql::types::query::{AggregateExpr, Projection, SortKey, WindowSpec};
+use nodedb_sql::types::query::{AggregateExpr, SortKey};
 use nodedb_sql::types_expr::{SqlExpr, SqlValue};
 use nodedb_sql::{
     AggregateVisitArgs, DocumentIndexLookupVisitArgs, JoinVisitArgs, SubqueryVisitArgs,
 };
-use nodedb_types::result::QueryResult;
-use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -27,6 +22,7 @@ use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::query::query_ops::aggregate::{
     AggregatePlan, apply_group_key_aliases, execute_aggregate,
 };
+use crate::query::query_ops::joins::common::rows_to_maps;
 use crate::query::query_ops::joins::inline_hash::execute_inline_hash_join;
 use crate::query::query_ops::joins::spec::JoinSpec;
 use crate::storage::engine::StorageEngine;
@@ -34,10 +30,7 @@ use crate::storage::engine::StorageEngine;
 use super::adapter::LiteFut;
 use super::having_eval::{apply_having_result, make_agg_alias_map};
 use super::projection::join_projections;
-use super::scan_post::{
-    ScanPostArgs, apply_scan_post_processing, distinct_rows, filter_rows, project_rows, sort_rows,
-};
-use super::window_post::apply_window_functions;
+use super::scan_post::{ScanPostArgs, apply_scan_post_processing_shaped};
 
 /// Convert a `nodedb_sql` `AggregateExpr` to a physical `AggregateSpec`.
 ///
@@ -112,21 +105,11 @@ fn encode_filters(filters: &[Filter]) -> Result<Vec<u8>, LiteError> {
     }
 }
 
-/// Convert `QueryResult` rows to `Vec<HashMap<String, Value>>`.
-fn result_to_maps(result: QueryResult) -> Vec<HashMap<String, Value>> {
-    let cols = result.columns;
-    result
-        .rows
-        .into_iter()
-        .map(|row| cols.iter().cloned().zip(row).collect())
-        .collect()
-}
-
 // ── Aggregate ────────────────────────────────────────────────────────────────
 
 pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: AggregateVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let AggregateVisitArgs {
@@ -179,8 +162,8 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
         .collect();
 
     Ok(Box::pin(async move {
-        let source_result = engine.execute_plan_admitted(&input, permit).await?;
-        let rows = result_to_maps(source_result);
+        let source_result = engine.execute_rows(&input, context).await?.relational()?;
+        let rows = rows_to_maps(source_result);
         let result = execute_aggregate(
             rows,
             AggregatePlan {
@@ -205,7 +188,7 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
 
 pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: JoinVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let JoinVisitArgs {
@@ -228,11 +211,22 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
     let post_filters_bytes = encode_filters(filters)?;
 
     Ok(Box::pin(async move {
-        let left_result = engine.execute_plan_admitted(&left, permit).await?;
-        let right_result = engine.execute_plan_admitted(&right, permit).await?;
+        let left_result = engine
+            .execute_rows(&left, context.clone())
+            .await?
+            .relational()?;
+        let right_result = engine.execute_rows(&right, context).await?.relational()?;
 
-        let left_input = super::join_input::JoinInput::new(&left, left_result)?;
-        let right_input = super::join_input::JoinInput::new(&right, right_result)?;
+        let left_input = super::join_input::JoinInput::new(
+            &left,
+            left_result,
+            crate::query::statement_rows::RowShape::Relational,
+        )?;
+        let right_input = super::join_input::JoinInput::new(
+            &right,
+            right_result,
+            crate::query::statement_rows::RowShape::Relational,
+        )?;
         let on = on
             .iter()
             .map(|(left, right)| {
@@ -269,6 +263,7 @@ pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
 ) -> Result<LiteFut<'a>, LiteError> {
     let DocumentIndexLookupVisitArgs {
         collection,
+        engine: producer_engine,
         field,
         value,
         filters,
@@ -302,7 +297,7 @@ pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
         )
         .await?;
         let crs = engine.crs_context();
-        apply_scan_post_processing(
+        apply_scan_post_processing_shaped(
             raw,
             ScanPostArgs {
                 filters: &filters,
@@ -315,6 +310,7 @@ pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
                 distinct,
                 crs: &crs,
             },
+            crate::query::statement_rows::RowShape::from_engine(producer_engine),
         )
     }))
 }
@@ -360,31 +356,6 @@ pub(super) fn lower_range_scan<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(fut))
 }
 
-// ── Cte ──────────────────────────────────────────────────────────────────────
-
-/// Execute a self-contained CTE plan with no named definitions.
-///
-/// Named definitions need a statement-local row provider. Lite refuses them
-/// before execution instead of reading a stored collection with the same name.
-pub(super) fn lower_cte<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
-    definitions: &[(String, SqlPlan)],
-    outer: &SqlPlan,
-) -> Result<LiteFut<'a>, LiteError> {
-    if let Some((name, _)) = definitions.first() {
-        return Err(LiteError::Unsupported {
-            detail: format!(
-                "named CTE '{name}' requires statement-local row materialization. Read the stored collection directly"
-            ),
-        });
-    }
-    let outer = outer.clone();
-    Ok(Box::pin(async move {
-        engine.execute_plan_admitted(&outer, permit).await
-    }))
-}
-
 // ── Subquery ─────────────────────────────────────────────────────────────────
 
 /// Relational post-processing over a subquery / derived-table body, for Lite
@@ -392,13 +363,13 @@ pub(super) fn lower_cte<'a, S: StorageEngine + 'a>(
 ///
 /// The body is materialized by executing `input`, then the outer constraints
 /// the body's leaf could not absorb are applied in the same order the
-/// distributed engine's `ProviderScan` tail uses — filter → window functions
-/// → offset → sort → distinct → project → limit — so both engines answer an
+/// shared scan tail uses: filter, window functions, sort, project, distinct,
+/// offset, then limit. Both engines answer an
 /// `ORDER BY` / `OFFSET` / `DISTINCT` over a subquery identically. Lite has no shards, so
 /// there is no gather step: the body already produces the full row stream.
 pub(super) fn lower_subquery<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: SubqueryVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let SubqueryVisitArgs {
@@ -413,71 +384,26 @@ pub(super) fn lower_subquery<'a, S: StorageEngine + 'a>(
     } = args;
     let input = input.clone();
     let filters = filters.to_vec();
-    let projection = subquery_projection_columns(projection, window_functions)?;
+    let projection = projection.to_vec();
     let window_functions = window_functions.to_vec();
     let sort_keys = sort_keys.to_vec();
 
     Ok(Box::pin(async move {
-        let mut result = engine.execute_plan_admitted(&input, permit).await?;
-
-        let crs = engine.crs_context();
-        filter_rows(&mut result, &filters, &crs)?;
-
-        apply_window_functions(&mut result, &window_functions, &crs)?;
-
-        sort_rows(&mut result, &sort_keys, &crs)?;
-
-        if distinct {
-            distinct_rows(&mut result, &projection);
-        }
-
-        project_rows(&mut result, &projection);
-
-        // OFFSET skips rows of the sorted result, never of the input.
-        if offset > 0 {
-            result.rows = result.rows.into_iter().skip(offset).collect();
-        }
-
-        if let Some(n) = limit {
-            result.rows.truncate(n);
-        }
-
-        Ok(result)
+        let result = engine.execute_rows(&input, context).await?.relational()?;
+        apply_scan_post_processing_shaped(
+            result,
+            ScanPostArgs {
+                filters: &filters,
+                sort_keys: &sort_keys,
+                window_specs: &window_functions,
+                projection: &projection,
+                sequences: engine.sequences(),
+                limit,
+                offset,
+                distinct,
+                crs: &engine.crs_context(),
+            },
+            crate::query::statement_rows::RowShape::Relational,
+        )
     }))
-}
-
-/// Lower an outer target list to bare column names. `Star` (and a qualified
-/// star) means "inherit the body's columns" and yields an empty list.
-///
-/// A window call is the column the window pass appended, named by its alias.
-/// Any other computed projection is rejected rather than silently dropped:
-/// the tail reshapes materialized rows and has no expression evaluator, so
-/// the expression must be projected inside the subquery instead.
-fn subquery_projection_columns(
-    projection: &[Projection],
-    window_functions: &[WindowSpec],
-) -> Result<Vec<String>, LiteError> {
-    let mut names = Vec::with_capacity(projection.len());
-    for p in projection {
-        match p {
-            Projection::Computed { alias, .. }
-                if window_functions.iter().any(|spec| spec.alias == *alias) =>
-            {
-                names.push(alias.clone());
-            }
-            Projection::Column(qname) => {
-                names.push(qname.rsplit('.').next().unwrap_or(qname).to_string());
-            }
-            Projection::Star | Projection::QualifiedStar(_) => return Ok(Vec::new()),
-            Projection::Computed { .. } | Projection::CpComputed { .. } => {
-                return Err(LiteError::BadRequest {
-                    detail: "a computed projection over an ORDER BY / OFFSET / DISTINCT subquery \
-                             is not supported; select the base columns in the subquery and \
-                             compute them in an outer SELECT"
-                        .into(),
-                });
-            }
-        }
-    }
-    Ok(names)
 }

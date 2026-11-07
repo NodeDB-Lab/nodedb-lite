@@ -6,8 +6,10 @@
 //! SELECT list: named columns are picked, `Computed` expressions are
 //! evaluated per row, and `CpComputed` expressions first resolve their
 //! sequence accessors (`nextval` / `currval` / `setval`) against the engine's
-//! registry. Rows run in slice order and items in SELECT order, so a later
-//! item reads an earlier alias exactly as SQL left-to-right evaluation does.
+//! registry. Later expressions read prior output aliases that do not shadow source columns.
+//! Source column references retain their original row values.
+
+use std::collections::HashSet;
 
 use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::JoinProjection;
@@ -18,7 +20,7 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::query::expr_convert::convert_sql_expr;
-use crate::query::visitor::scan_post::row_to_typed_value;
+use crate::query::statement_rows::{RowShape, StatementResult};
 use crate::sequence::LiteSequenceRegistry;
 
 /// The output names of a target list for a path whose executor reshapes
@@ -54,13 +56,38 @@ pub(super) fn join_projections(
     projection: &[Projection],
     context: &str,
 ) -> Result<Vec<JoinProjection>, LiteError> {
-    Ok(projection_names(projection, context)?
-        .into_iter()
-        .map(|name| JoinProjection {
-            source: name.clone(),
-            output: name,
+    projection
+        .iter()
+        .filter(|item| !matches!(item, Projection::Star | Projection::QualifiedStar(_)))
+        .map(|item| match item {
+            Projection::Column(name) => Ok(JoinProjection {
+                source: name.clone(),
+                output: name.clone(),
+            }),
+            Projection::Computed {
+                expr: nodedb_sql::types::SqlExpr::Column { table, name },
+                alias,
+            } => Ok(JoinProjection {
+                source: table
+                    .as_ref()
+                    .map_or_else(|| name.clone(), |table| format!("{table}.{name}")),
+                output: alias.clone(),
+            }),
+            _ => {
+                let names = projection_names(std::slice::from_ref(item), context)?;
+                let name = names
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| LiteError::BadRequest {
+                        detail: format!("{context} projection has no output name"),
+                    })?;
+                Ok(JoinProjection {
+                    source: name.clone(),
+                    output: name,
+                })
+            }
         })
-        .collect())
+        .collect()
 }
 
 /// One SELECT-list item after conversion to the query-side expression form.
@@ -81,6 +108,7 @@ enum Item {
 /// A `Computed` item whose alias names a window spec is the column the
 /// window pass already appended, read by name, never a call to evaluate.
 /// This is Origin's rule: a window alias is served by its window spec.
+#[cfg(test)]
 pub(crate) fn project_scan_result(
     result: &mut QueryResult,
     projection: &[Projection],
@@ -88,12 +116,42 @@ pub(crate) fn project_scan_result(
     sequences: &LiteSequenceRegistry,
     crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
+    project_scan_result_shaped(
+        result,
+        projection,
+        window_specs,
+        sequences,
+        crs,
+        RowShape::DocumentEnvelope,
+    )
+}
+
+pub(crate) fn project_scan_result_shaped(
+    result: &mut QueryResult,
+    projection: &[Projection],
+    window_specs: &[WindowSpec],
+    sequences: &LiteSequenceRegistry,
+    crs: &CrsContext<'_>,
+    mut shape: RowShape,
+) -> Result<(), LiteError> {
     if projection.is_empty()
         || projection
             .iter()
             .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
     {
         return Ok(());
+    }
+    if shape != RowShape::Relational
+        && projection
+            .iter()
+            .any(|item| matches!(item, Projection::Star | Projection::QualifiedStar(_)))
+    {
+        *result = StatementResult {
+            result: std::mem::replace(result, QueryResult::empty()),
+            shape,
+        }
+        .relational()?;
+        shape = RowShape::Relational;
     }
     let items = convert_items(projection, window_specs)?;
     let scan_columns = std::mem::take(&mut result.columns);
@@ -111,7 +169,18 @@ pub(crate) fn project_scan_result(
 
     let mut out_rows = Vec::with_capacity(result.rows.len());
     for row in std::mem::take(&mut result.rows) {
-        let mut doc = row_to_typed_value(&scan_columns, &row);
+        let mut doc = shape.row_value(&scan_columns, &row)?;
+        let source_aliases: HashSet<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Expr { alias, .. } | Item::SequenceExpr { alias, .. }
+                    if doc.get(alias).is_some() =>
+                {
+                    Some(alias.as_str())
+                }
+                _ => None,
+            })
+            .collect();
         let mut out = Vec::with_capacity(out_columns.len());
         for item in &items {
             match item {
@@ -121,13 +190,17 @@ pub(crate) fn project_scan_result(
                 Item::Star => out.extend(row.iter().cloned()),
                 Item::Expr { expr, alias } => {
                     let value = expr.eval(&doc, crs)?;
-                    stamp_alias(&mut doc, alias, &value);
+                    if !source_aliases.contains(alias.as_str()) {
+                        stamp_alias(&mut doc, alias, &value);
+                    }
                     out.push(value);
                 }
                 Item::SequenceExpr { expr, alias } => {
                     let resolved = resolve_accessors(expr, &doc, sequences, crs)?;
                     let value = resolved.eval(&doc, crs)?;
-                    stamp_alias(&mut doc, alias, &value);
+                    if !source_aliases.contains(alias.as_str()) {
+                        stamp_alias(&mut doc, alias, &value);
+                    }
                     out.push(value);
                 }
             }
@@ -364,185 +437,5 @@ fn setval_args(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sequence::LiteSequenceDef;
-    use nodedb_sql::types_expr::SqlExpr as SExpr;
-    use nodedb_sql::types_expr::{BinaryOp, SqlValue};
-
-    fn registry_with(name: &str) -> LiteSequenceRegistry {
-        let reg = LiteSequenceRegistry::new();
-        reg.register(LiteSequenceDef {
-            name: name.to_string(),
-            start_value: 1,
-            increment: 1,
-            min_value: 1,
-            max_value: i64::MAX,
-            cycle: false,
-        });
-        reg
-    }
-
-    fn strict_result() -> QueryResult {
-        QueryResult {
-            columns: vec!["id".into(), "price".into(), "qty".into()],
-            rows: vec![
-                vec![Value::Integer(1), Value::Integer(10), Value::Integer(2)],
-                vec![Value::Integer(2), Value::Integer(5), Value::Integer(3)],
-            ],
-            rows_affected: 0,
-            command: None,
-        }
-    }
-
-    fn col(name: &str) -> SExpr {
-        SExpr::Column {
-            table: None,
-            name: name.to_string(),
-        }
-    }
-
-    fn accessor(name: &str, sequence: &str) -> SExpr {
-        SExpr::Function {
-            name: name.to_string(),
-            args: vec![SExpr::Literal(SqlValue::String(sequence.to_string()))],
-            distinct: false,
-        }
-    }
-
-    #[test]
-    fn computed_projection_is_evaluated_per_row() {
-        let mut result = strict_result();
-        let projection = vec![
-            Projection::Column("id".into()),
-            Projection::Computed {
-                expr: SExpr::BinaryOp {
-                    left: Box::new(col("price")),
-                    op: BinaryOp::Mul,
-                    right: Box::new(col("qty")),
-                },
-                alias: "total".into(),
-            },
-        ];
-        project_scan_result(
-            &mut result,
-            &projection,
-            &[],
-            &LiteSequenceRegistry::new(),
-            &CrsContext::builtin_only(),
-        )
-        .expect("project");
-        assert_eq!(result.columns, vec!["id".to_string(), "total".to_string()]);
-        assert_eq!(result.rows[0], vec![Value::Integer(1), Value::Integer(20)]);
-        assert_eq!(result.rows[1], vec![Value::Integer(2), Value::Integer(15)]);
-    }
-
-    #[test]
-    fn schemaless_document_fields_project_by_name() {
-        let mut result = QueryResult {
-            columns: vec!["id".into(), "document".into()],
-            rows: vec![vec![
-                Value::String("d1".into()),
-                Value::String(r#"{"name":"Ann","age":30}"#.into()),
-            ]],
-            rows_affected: 0,
-            command: None,
-        };
-        let projection = vec![
-            Projection::Column("t.name".into()),
-            Projection::Column("id".into()),
-        ];
-        project_scan_result(
-            &mut result,
-            &projection,
-            &[],
-            &LiteSequenceRegistry::new(),
-            &CrsContext::builtin_only(),
-        )
-        .expect("project");
-        assert_eq!(result.columns, vec!["name".to_string(), "id".to_string()]);
-        assert_eq!(
-            result.rows[0],
-            vec![Value::String("Ann".into()), Value::String("d1".into())]
-        );
-    }
-
-    #[test]
-    fn nextval_advances_once_per_row_in_order() {
-        let mut result = strict_result();
-        let projection = vec![
-            Projection::CpComputed {
-                expr: accessor("nextval", "s"),
-                alias: "n".into(),
-            },
-            Projection::Column("id".into()),
-        ];
-        project_scan_result(
-            &mut result,
-            &projection,
-            &[],
-            &registry_with("s"),
-            &CrsContext::builtin_only(),
-        )
-        .expect("project");
-        assert_eq!(result.columns, vec!["n".to_string(), "id".to_string()]);
-        assert_eq!(result.rows[0], vec![Value::Integer(1), Value::Integer(1)]);
-        assert_eq!(result.rows[1], vec![Value::Integer(2), Value::Integer(2)]);
-    }
-
-    #[test]
-    fn currval_reads_the_same_rows_nextval() {
-        let mut result = strict_result();
-        let projection = vec![
-            Projection::CpComputed {
-                expr: accessor("nextval", "s"),
-                alias: "n".into(),
-            },
-            Projection::CpComputed {
-                expr: accessor("currval", "s"),
-                alias: "c".into(),
-            },
-        ];
-        project_scan_result(
-            &mut result,
-            &projection,
-            &[],
-            &registry_with("s"),
-            &CrsContext::builtin_only(),
-        )
-        .expect("project");
-        assert_eq!(result.rows[1], vec![Value::Integer(2), Value::Integer(2)]);
-    }
-
-    #[test]
-    fn unknown_sequence_is_an_error() {
-        let mut result = strict_result();
-        let projection = vec![Projection::CpComputed {
-            expr: accessor("nextval", "missing"),
-            alias: "n".into(),
-        }];
-        let err = project_scan_result(
-            &mut result,
-            &projection,
-            &[],
-            &LiteSequenceRegistry::new(),
-            &CrsContext::builtin_only(),
-        )
-        .expect_err("unknown sequence");
-        assert!(err.to_string().contains("does not exist"), "{err}");
-    }
-
-    #[test]
-    fn star_alone_keeps_scan_shape() {
-        let mut result = strict_result();
-        project_scan_result(
-            &mut result,
-            &[Projection::Star],
-            &[],
-            &LiteSequenceRegistry::new(),
-            &CrsContext::builtin_only(),
-        )
-        .expect("project");
-        assert_eq!(result.columns.len(), 3);
-    }
-}
+#[path = "projection_tests.rs"]
+mod tests;

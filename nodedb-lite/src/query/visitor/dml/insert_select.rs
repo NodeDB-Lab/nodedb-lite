@@ -30,12 +30,15 @@ use super::rows::{declared_primary_key, extract_id, row_to_msgpack, value_to_sql
 /// Routing (strict vs schemaless CRDT) is detected via `is_strict`.
 pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     target: &str,
     source: &SqlPlan,
     column_map: &[(String, SqlExpr)],
     source_columns: &[(String, String)],
 ) -> Result<LiteFut<'a>, LiteError> {
+    let permit = context.permit.ok_or_else(|| LiteError::Unsupported {
+        detail: "source mutation requires SQL admission".into(),
+    })?;
     let target = target.to_string();
     let source = source.clone();
 
@@ -55,7 +58,7 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
     let source_columns = source_columns.to_vec();
 
     Ok(Box::pin(async move {
-        let source_result = engine.execute_plan_admitted(&source, Some(permit)).await?;
+        let source_result = engine.execute_rows(&source, context).await?.relational()?;
         let cols = source_result.columns;
         // The output position each target column reads.
         let positions: Vec<(String, usize)> = source_columns
@@ -234,7 +237,10 @@ mod tests {
         ];
         let r = lower_insert_select(
             &engine,
-            guard.permit(),
+            crate::query::statement_rows::ExecutionContext {
+                permit: Some(guard.permit()),
+                ..Default::default()
+            },
             "renamed",
             &scan("src"),
             &column_map,
@@ -264,7 +270,10 @@ mod tests {
         ];
         let r = lower_insert_select(
             &engine,
-            guard.permit(),
+            crate::query::statement_rows::ExecutionContext {
+                permit: Some(guard.permit()),
+                ..Default::default()
+            },
             "dst",
             &scan("src"),
             &[],
@@ -293,7 +302,10 @@ mod tests {
         ];
         let err = match lower_insert_select(
             &engine,
-            guard.permit(),
+            crate::query::statement_rows::ExecutionContext {
+                permit: Some(guard.permit()),
+                ..Default::default()
+            },
             "dst",
             &scan("src"),
             &column_map,
@@ -313,9 +325,19 @@ mod tests {
         let engine = test_engine().await;
         seed(&engine).await;
         let guard = engine.fts_state.admit_mutation().await;
-        let r = lower_insert_select(&engine, guard.permit(), "dst", &scan("src"), &[], &[])
-            .expect("lower")
-            .await;
+        let r = lower_insert_select(
+            &engine,
+            crate::query::statement_rows::ExecutionContext {
+                permit: Some(guard.permit()),
+                ..Default::default()
+            },
+            "dst",
+            &scan("src"),
+            &[],
+            &[],
+        )
+        .expect("lower")
+        .await;
         let r = guard.finish(r).expect("run");
         assert_eq!(r.rows_affected, 1);
         let row = engine

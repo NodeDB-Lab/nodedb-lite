@@ -161,7 +161,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     ) -> Result<LiteFut<'a>, LiteError> {
         dml::insert_select(
             self.engine,
-            self.mutation_permit()?,
+            self.context.clone(),
             target,
             source,
             column_map,
@@ -170,15 +170,15 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     }
 
     fn update_from(&mut self, args: UpdateFromVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        dml::update_from(self.engine, self.mutation_permit()?, args)
+        dml::update_from(self.engine, self.context.clone(), args)
     }
 
     fn join(&mut self, args: JoinVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::join(self.engine, self.permit, args)
+        reads_combine::join(self.engine, self.context.clone(), args)
     }
 
     fn aggregate(&mut self, args: AggregateVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::aggregate(self.engine, self.permit, args)
+        reads_combine::aggregate(self.engine, self.context.clone(), args)
     }
 
     fn union(
@@ -186,7 +186,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         inputs: &[nodedb_sql::types::SqlPlan],
         distinct: bool,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::union(self.engine, self.permit, inputs, distinct)
+        reads_combine::union(self.engine, self.context.clone(), inputs, distinct)
     }
 
     fn intersect(
@@ -195,7 +195,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         right: &nodedb_sql::types::SqlPlan,
         all: bool,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::intersect(self.engine, self.permit, left, right, all)
+        reads_combine::intersect(self.engine, self.context.clone(), left, right, all)
     }
 
     fn except(
@@ -204,7 +204,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         right: &nodedb_sql::types::SqlPlan,
         all: bool,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::except(self.engine, self.permit, left, right, all)
+        reads_combine::except(self.engine, self.context.clone(), left, right, all)
     }
 
     fn cte(
@@ -212,15 +212,15 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         definitions: &[(String, nodedb_sql::types::SqlPlan)],
         outer: &nodedb_sql::types::SqlPlan,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::cte(self.engine, self.permit, definitions, outer)
+        reads_combine::cte(self.engine, self.context.clone(), definitions, outer)
     }
 
     fn subquery(&mut self, args: SubqueryVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::subquery(self.engine, self.permit, args)
+        reads_combine::subquery(self.engine, self.context.clone(), args)
     }
 
     fn merge(&mut self, args: MergeVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        dml::merge(self.engine, self.mutation_permit()?, args)
+        dml::merge(self.engine, self.context.clone(), args)
     }
 
     fn multi_vector_search(
@@ -344,11 +344,11 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     }
 
     fn lateral_top_k(&mut self, args: LateralTopKVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::lateral_top_k(self.engine, self.permit, args)
+        reads_scan::lateral_top_k(self.engine, self.context.clone(), args)
     }
 
     fn lateral_loop(&mut self, args: LateralLoopVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::lateral_loop(self.engine, self.permit, args)
+        reads_scan::lateral_loop(self.engine, self.context.clone(), args)
     }
 
     fn kv_insert(

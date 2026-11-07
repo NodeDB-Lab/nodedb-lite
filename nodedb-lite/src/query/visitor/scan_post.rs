@@ -3,7 +3,6 @@
 //! Post-processing for scan results: WHERE, ORDER BY, window functions,
 //! projection, DISTINCT, OFFSET, LIMIT.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use nodedb_crs::CrsContext;
@@ -15,10 +14,13 @@ use nodedb_sql::types::query::{Projection, SortKey, WindowSpec};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+pub(in crate::query) use super::scan_rows::row_to_typed_value;
+use super::scan_rows::{row_to_json, value_to_json};
+
 use crate::error::LiteError;
 use crate::query::expr_convert::convert_sql_expr;
 use crate::query::filter_convert::{LiteFilter, sql_filters_to_metadata};
-use crate::query::visitor::projection::project_scan_result;
+use crate::query::statement_rows::RowShape;
 use crate::query::visitor::window_post::apply_window_functions;
 use crate::sequence::LiteSequenceRegistry;
 
@@ -40,9 +42,10 @@ use crate::sequence::LiteSequenceRegistry;
 /// so an ORDER BY key outside the SELECT list still resolves against the
 /// scan columns. Projection reads each window output as a column and never
 /// calls the window function.
-pub(crate) fn apply_scan_post_processing(
+pub(crate) fn apply_scan_post_processing_shaped(
     mut result: QueryResult,
     args: ScanPostArgs<'_>,
+    shape: RowShape,
 ) -> Result<QueryResult, LiteError> {
     let ScanPostArgs {
         filters,
@@ -57,20 +60,27 @@ pub(crate) fn apply_scan_post_processing(
     } = args;
 
     // 1. WHERE — apply both primitive MetadataFilter and complex QExpr predicates.
-    filter_rows(&mut result, filters, crs)?;
+    filter_rows_shaped(&mut result, filters, crs, shape)?;
 
     // 2. Window functions
     apply_window_functions(&mut result, window_specs, crs)?;
 
     // 3. ORDER BY
-    sort_rows(&mut result, sort_keys, crs)?;
+    sort_rows_shaped(&mut result, sort_keys, crs, shape)?;
 
     // 4. Projection
-    project_scan_result(&mut result, projection, window_specs, sequences, crs)?;
+    super::projection::project_scan_result_shaped(
+        &mut result,
+        projection,
+        window_specs,
+        sequences,
+        crs,
+        shape,
+    )?;
 
     // 5. DISTINCT — over the projected row.
     if distinct {
-        distinct_rows(&mut result, &[]);
+        distinct_rows_shaped(&mut result, &[], shape);
     }
 
     // 6. OFFSET
@@ -86,7 +96,7 @@ pub(crate) fn apply_scan_post_processing(
     Ok(result)
 }
 
-/// Inputs of [`apply_scan_post_processing`].
+/// Inputs of [`apply_scan_post_processing_shaped`].
 pub(crate) struct ScanPostArgs<'a> {
     pub filters: &'a [Filter],
     pub sort_keys: &'a [SortKey],
@@ -103,15 +113,16 @@ pub(crate) struct ScanPostArgs<'a> {
 /// Retain only the rows satisfying `filters`, applying both the primitive
 /// `MetadataFilter` form and the complex `QExpr` predicates. A no-op when
 /// `filters` is empty or lowers to nothing.
-pub(crate) fn filter_rows(
+pub(crate) fn filter_rows_shaped(
     result: &mut QueryResult,
     filters: &[Filter],
     crs: &CrsContext<'_>,
+    shape: RowShape,
 ) -> Result<(), LiteError> {
     // Evaluation is fallible (a divide-by-zero predicate must fail the
     // statement, not drop the row), so the keep-decision is computed up front
     // rather than inside a `retain` closure that cannot propagate.
-    let keep = filter_mask(result, filters, crs)?;
+    let keep = filter_mask_shaped(result, filters, crs, shape)?;
     let mut iter = keep.into_iter();
     result.rows.retain(|_| iter.next().unwrap_or(true));
     Ok(())
@@ -124,6 +135,15 @@ pub(crate) fn filter_mask(
     filters: &[Filter],
     crs: &CrsContext<'_>,
 ) -> Result<Vec<bool>, LiteError> {
+    filter_mask_shaped(result, filters, crs, RowShape::DocumentEnvelope)
+}
+
+fn filter_mask_shaped(
+    result: &QueryResult,
+    filters: &[Filter],
+    crs: &CrsContext<'_>,
+    shape: RowShape,
+) -> Result<Vec<bool>, LiteError> {
     if filters.is_empty() {
         return Ok(vec![true; result.rows.len()]);
     }
@@ -134,7 +154,17 @@ pub(crate) fn filter_mask(
     let columns = &result.columns;
     let mut keep = Vec::with_capacity(result.rows.len());
     for row in &result.rows {
-        let json_doc = row_to_json(columns, row);
+        let json_doc = match shape {
+            RowShape::DocumentEnvelope => row_to_json(columns, row),
+            RowShape::NativeDocumentEnvelope => value_to_json(&shape.row_value(columns, row)?),
+            RowShape::Relational => serde_json::Value::Object(
+                columns
+                    .iter()
+                    .zip(row)
+                    .map(|(name, value)| (name.clone(), value_to_json(value)))
+                    .collect(),
+            ),
+        };
         let meta_pass = lf
             .meta
             .as_ref()
@@ -147,7 +177,7 @@ pub(crate) fn filter_mask(
         if lf.exprs.is_empty() {
             keep.push(true);
         } else {
-            let typed_doc = row_to_typed_value(columns, row);
+            let typed_doc = shape.row_value(columns, row)?;
             keep.push(lf.eval_exprs(&typed_doc, crs)?);
         }
     }
@@ -158,7 +188,35 @@ pub(crate) fn filter_mask(
 /// semantics hold: two rows agreeing on every projected column are equal even
 /// when their non-projected columns differ. An empty `projection` dedupes on
 /// the whole row.
-pub(crate) fn distinct_rows(result: &mut QueryResult, projection: &[String]) {
+pub(crate) fn distinct_rows_shaped(
+    result: &mut QueryResult,
+    projection: &[String],
+    shape: RowShape,
+) {
+    if shape == RowShape::Relational {
+        let indices: Vec<_> = projection
+            .iter()
+            .map(|name| result.columns.iter().position(|column| column == name))
+            .collect();
+        let mut seen = HashSet::new();
+        result.rows.retain(|row| {
+            let values = if projection.is_empty() {
+                row.iter().map(value_to_json).collect()
+            } else {
+                indices
+                    .iter()
+                    .map(|index| {
+                        index
+                            .and_then(|index| row.get(index))
+                            .map(value_to_json)
+                            .unwrap_or(serde_json::Value::Null)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            seen.insert(serde_json::Value::Array(values).to_string())
+        });
+        return;
+    }
     let columns = result.columns.clone();
     let mut seen: HashSet<String> = HashSet::new();
     result.rows.retain(|row| {
@@ -177,6 +235,15 @@ pub(crate) fn sort_rows(
     sort_keys: &[SortKey],
     crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
+    sort_rows_shaped(result, sort_keys, crs, RowShape::DocumentEnvelope)
+}
+
+pub(crate) fn sort_rows_shaped(
+    result: &mut QueryResult,
+    sort_keys: &[SortKey],
+    crs: &CrsContext<'_>,
+    shape: RowShape,
+) -> Result<(), LiteError> {
     if sort_keys.is_empty() {
         return Ok(());
     }
@@ -188,33 +255,13 @@ pub(crate) fn sort_rows(
     for row in std::mem::take(&mut result.rows) {
         let keys = resolved
             .iter()
-            .map(|sk| extract_key_value(&row, &result.columns, &sk.key, crs))
+            .map(|sk| extract_key_value(&row, &result.columns, &sk.key, crs, shape))
             .collect::<Result<Vec<_>, LiteError>>()?;
         decorated.push((keys, row));
     }
     decorated.sort_by(|a, b| compare_keys(&a.0, &b.0, &resolved));
     result.rows = decorated.into_iter().map(|(_, row)| row).collect();
     Ok(())
-}
-
-/// Reshape every row down to `projection`, in the order named. Columns absent
-/// from a row become `Value::Null` (the row shape stays rectangular). An empty
-/// `projection` means `SELECT *` and leaves the result untouched.
-pub(crate) fn project_rows(result: &mut QueryResult, projection: &[String]) {
-    if projection.is_empty() {
-        return;
-    }
-    let indices: Vec<Option<usize>> = projection
-        .iter()
-        .map(|name| result.columns.iter().position(|c| c == name))
-        .collect();
-    for row in &mut result.rows {
-        *row = indices
-            .iter()
-            .map(|idx| idx.and_then(|i| row.get(i).cloned()).unwrap_or(Value::Null))
-            .collect();
-    }
-    result.columns = projection.to_vec();
 }
 
 /// A row reduced to the named columns, as JSON — the DISTINCT key for a
@@ -296,11 +343,12 @@ fn extract_key_value(
     columns: &[String],
     key: &ResolvedKey,
     crs: &CrsContext<'_>,
+    shape: RowShape,
 ) -> Result<Value, LiteError> {
     match key {
         ResolvedKey::ColIndex(idx) => Ok(row.get(*idx).cloned().unwrap_or(Value::Null)),
         ResolvedKey::Expr(expr) => {
-            let doc = row_to_typed_value(columns, row);
+            let doc = shape.row_value(columns, row)?;
             Ok(expr.eval(&doc, crs)?)
         }
     }
@@ -324,129 +372,5 @@ fn cmp_with_nulls(a: &Value, b: &Value, nulls_first: bool) -> std::cmp::Ordering
             }
         }
         (va, vb) => compare_values(va, vb),
-    }
-}
-
-fn row_to_json(columns: &[String], row: &[Value]) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for (col, val) in columns.iter().zip(row.iter()) {
-        // For schemaless document rows the physical scan serialises the whole
-        // document payload into a single "document" JSON-string column.  Inline
-        // its fields into the filter context so that WHERE predicates on
-        // user-defined fields (e.g. `tier = 'gold'`) can match them directly.
-        if col == "document"
-            && let Value::String(json_str) = val
-            && let Ok(serde_json::Value::Object(inner)) =
-                serde_json::from_str::<serde_json::Value>(json_str)
-        {
-            for (k, v) in inner {
-                map.entry(k).or_insert(v);
-            }
-            continue;
-        }
-        // An indexed fetch returns the payload as one "data" MessagePack
-        // column; inline it the same way.
-        if let Some(fields) = msgpack_payload_fields(col, val) {
-            for (k, v) in fields {
-                map.entry(k).or_insert_with(|| value_to_json(&v));
-            }
-            continue;
-        }
-        map.insert(col.clone(), value_to_json(val));
-    }
-    serde_json::Value::Object(map)
-}
-
-fn value_to_json(v: &Value) -> serde_json::Value {
-    match v {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Integer(i) => serde_json::Value::Number((*i).into()),
-        Value::Float(f) => serde_json::json!(f),
-        Value::String(s) => serde_json::Value::String(s.clone()),
-        Value::Bytes(b) => {
-            serde_json::Value::String(b.iter().map(|x| format!("{x:02x}")).collect())
-        }
-        Value::Array(arr) => serde_json::Value::Array(arr.iter().map(value_to_json).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, val) in map {
-                out.insert(k.clone(), value_to_json(val));
-            }
-            serde_json::Value::Object(out)
-        }
-        Value::NaiveDateTime(dt) => serde_json::Value::String(dt.to_string()),
-        Value::DateTime(dt) => serde_json::Value::String(dt.to_string()),
-        Value::Vector(f) => {
-            serde_json::Value::Array(f.iter().map(|x| serde_json::json!(x)).collect())
-        }
-        _ => serde_json::Value::Null,
-    }
-}
-
-pub(super) fn row_to_typed_value(columns: &[String], row: &[Value]) -> Value {
-    let mut map = std::collections::HashMap::new();
-    for (col, val) in columns.iter().zip(row.iter()) {
-        // For schemaless document rows the physical scan serialises the whole
-        // document payload into a single "document" JSON-string column.  Inline
-        // its fields so that QExpr predicates on user-defined fields work.
-        if col == "document"
-            && let Value::String(json_str) = val
-            && let Ok(serde_json::Value::Object(inner)) =
-                serde_json::from_str::<serde_json::Value>(json_str)
-        {
-            for (k, v) in inner {
-                map.entry(k).or_insert_with(|| json_value_to_value(&v));
-            }
-            continue;
-        }
-        if let Some(fields) = msgpack_payload_fields(col, val) {
-            for (k, v) in fields {
-                map.entry(k).or_insert(v);
-            }
-            continue;
-        }
-        map.insert(col.clone(), val.clone());
-    }
-    Value::Object(map)
-}
-
-/// The fields of a `data` column holding a MessagePack-encoded document,
-/// or `None` for any other column.
-fn msgpack_payload_fields(col: &str, val: &Value) -> Option<HashMap<String, Value>> {
-    if col != "data" {
-        return None;
-    }
-    let Value::Bytes(bytes) = val else {
-        return None;
-    };
-    match nodedb_types::json_msgpack::value_from_msgpack(bytes) {
-        Ok(Value::Object(fields)) => Some(fields),
-        _ => None,
-    }
-}
-
-fn json_value_to_value(v: &serde_json::Value) -> Value {
-    match v {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Integer(i)
-            } else {
-                Value::Float(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        serde_json::Value::String(s) => Value::String(s.clone()),
-        serde_json::Value::Array(arr) => {
-            Value::Array(arr.iter().map(json_value_to_value).collect())
-        }
-        serde_json::Value::Object(obj) => {
-            let mut m = std::collections::HashMap::new();
-            for (k, val) in obj {
-                m.insert(k.clone(), json_value_to_value(val));
-            }
-            Value::Object(m)
-        }
     }
 }

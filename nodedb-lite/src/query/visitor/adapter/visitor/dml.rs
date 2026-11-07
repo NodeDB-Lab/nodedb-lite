@@ -124,31 +124,31 @@ pub(super) fn delete<'a, S: StorageEngine + 'a>(
 
 pub(super) fn insert_select<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     target: &str,
     source: &nodedb_sql::types::SqlPlan,
     column_map: &[(String, SqlExpr)],
     source_columns: &[(String, String)],
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_insert_select(engine, permit, target, source, column_map, source_columns)
+    lower_insert_select(engine, context, target, source, column_map, source_columns)
 }
 
 pub(super) fn update_from<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: UpdateFromVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     refuse_returning("UPDATE ... FROM", args.returning)?;
-    lower_update_from(engine, permit, args)
+    lower_update_from(engine, context, args)
 }
 
 pub(super) fn merge<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: MergeVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     refuse_returning("MERGE", args.returning)?;
-    lower_merge(engine, permit, args)
+    lower_merge(engine, context, args)
 }
 
 pub(super) fn timeseries_ingest<'a, S: StorageEngine + 'a>(

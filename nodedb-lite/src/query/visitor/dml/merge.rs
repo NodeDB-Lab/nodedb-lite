@@ -24,7 +24,7 @@ use crate::storage::engine::StorageEngine;
 
 use crate::query::visitor::adapter::LiteFut;
 
-use super::rows::{extract_id, result_to_maps};
+use super::rows::extract_id;
 
 // ── Merge ────────────────────────────────────────────────────────────────────
 
@@ -36,9 +36,12 @@ use super::rows::{extract_id, result_to_maps};
 /// leaves every row unchanged.
 pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: MergeVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let permit = context.permit.ok_or_else(|| LiteError::Unsupported {
+        detail: "source mutation requires SQL admission".into(),
+    })?;
     let MergeVisitArgs {
         target,
         source,
@@ -56,8 +59,8 @@ pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
     let phys_clauses = convert_merge_clauses(clauses, std::slice::from_ref(&alias))?;
 
     Ok(Box::pin(async move {
-        let source_result = engine.execute_plan_admitted(&source, Some(permit)).await?;
-        let source_maps = result_to_maps(source_result);
+        let source_result = engine.execute_rows(&source, context).await?.relational()?;
+        let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
 
         let mut source_index: HashMap<String, HashMap<String, Value>> = HashMap::new();
         for row in source_maps {

@@ -91,12 +91,11 @@ async fn timeseries_user_identity_fields_preserve_repeated_values_and_name_colli
         .execute_sql("INSERT INTO source (id, value) VALUES ('stored', 99)")
         .await
         .expect("stored source row");
-    // Named CTEs need a statement-local provider. A stored namesake must never substitute for one.
-    let error = engine
-        .execute_sql("WITH source AS (SELECT * FROM samples) SELECT * FROM source")
-        .await
-        .expect_err("named CTE cannot read its stored namesake");
-    assert!(matches!(error, crate::error::LiteError::Unsupported { .. }));
+    let cte = engine
+        .execute_sql("WITH source AS (SELECT * FROM samples) SELECT * FROM source WHERE id = 'same' ORDER BY value")
+        .await.expect("CTE public rows shadow stored source");
+    assert_eq!(cte.columns, result.columns);
+    assert_eq!(cte.rows, result.rows);
     let joined = engine
         .execute_sql("SELECT * FROM samples s JOIN samples t ON s.value = t.value")
         .await

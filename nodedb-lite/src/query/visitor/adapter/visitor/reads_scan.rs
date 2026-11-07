@@ -98,16 +98,16 @@ pub(super) fn recursive_value<'a, S: StorageEngine + 'a>(
 
 pub(super) fn lateral_top_k<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: LateralTopKVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_lateral_top_k(engine, permit, args)
+    lower_lateral_top_k(engine, context, args)
 }
 
 pub(super) fn lateral_loop<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: LateralLoopVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_lateral_loop(engine, permit, args)
+    lower_lateral_loop(engine, context, args)
 }

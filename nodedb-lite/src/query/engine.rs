@@ -255,44 +255,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         Ok(result)
     }
 
-    pub(in crate::query) async fn execute_plan(
-        &self,
-        plan: &SqlPlan,
-    ) -> Result<QueryResult, LiteError> {
-        if plan_mutates_source(plan) {
-            let guard = self.fts_state.admit_mutation().await;
-            let result = self.execute_plan_admitted(plan, Some(guard.permit())).await;
-            guard.finish(result)
-        } else {
-            self.execute_plan_admitted(plan, None).await
-        }
-    }
-
-    pub(in crate::query) async fn execute_plan_admitted(
-        &self,
-        plan: &SqlPlan,
-        permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
-    ) -> Result<QueryResult, LiteError> {
-        let mut visitor = super::visitor::LiteVisitor {
-            engine: self,
-            permit,
-        };
-        let mut result = nodedb_sql::dispatch(&mut visitor, plan)?.await?;
-        // The shared plan dispatcher hands the visitor a point get without its
-        // SELECT list, so the list is applied here, as the scan path applies
-        // it to a scan.
-        if let SqlPlan::PointGet { projection, .. } = plan {
-            super::visitor::project_scan_result(
-                &mut result,
-                projection,
-                &[],
-                &self.sequences,
-                &self.crs_context(),
-            )?;
-        }
-        Ok(result)
-    }
-
     pub(super) async fn execute_constant_result(
         &self,
         columns: &[String],
@@ -434,7 +396,7 @@ pub(crate) fn test_kv_local() -> Arc<KvLocalState> {
     ))
 }
 
-fn plan_mutates_source(plan: &SqlPlan) -> bool {
+pub(super) fn plan_mutates_source(plan: &SqlPlan) -> bool {
     match plan {
         SqlPlan::Insert(_)
         | SqlPlan::KvInsert(_)

@@ -45,12 +45,12 @@ pub struct LateralTopKSpec<'a> {
 
 /// SQL-plan-aware entry for `LiteVisitor::lateral_top_k`.
 ///
-/// Runs `outer_sql` via `engine.execute_plan`, then ranks each outer row's
-/// matches among the inner rows visible at `inner_system_time`. The outer
-/// plan carries its own scope.
+/// Execute `outer_sql` with the statement's lexical row bindings.
+/// Rank each outer row's matches among inner rows visible at `inner_system_time`.
+/// The outer plan carries its own time scope.
 pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
+    context: crate::query::statement_rows::ExecutionContext<'_>,
     outer_sql: &SqlPlan,
     spec: LateralTopKSpec<'_>,
     inner_system_time: SystemTimeScope,
@@ -66,7 +66,10 @@ pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
         projection,
         left_join,
     } = spec;
-    let outer_result = engine.execute_plan_admitted(outer_sql, permit).await?;
+    let outer_result = engine
+        .execute_rows(outer_sql, context.clone())
+        .await?
+        .relational()?;
     let outer_rows = rows_to_maps(outer_result);
     let base_inner_filters = decode_filters(inner_filters)?;
     let effective_limit = if inner_limit == 0 {
@@ -74,7 +77,18 @@ pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
     } else {
         inner_limit
     };
-    let inner_rows = inner_rows_at(engine, inner_collection, inner_system_time).await?;
+    let inner_rows = if let Some(rows) = context.rows.get(inner_collection) {
+        if !inner_system_time.is_current() {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "materialized LATERAL relation '{inner_collection}' has no stored time scope"
+                ),
+            });
+        }
+        rows_to_maps((*rows).clone())
+    } else {
+        inner_rows_at(engine, inner_collection, inner_system_time).await?
+    };
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
