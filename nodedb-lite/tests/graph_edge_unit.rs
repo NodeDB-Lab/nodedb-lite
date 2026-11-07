@@ -21,9 +21,14 @@ use nodedb_types::value::Value;
 
 /// In-memory storage that refuses every batch write touching edge history
 /// while `fail_history` is set.
+///
+/// A history batch also yields once before it completes, so another task
+/// runs while a unit waits on its history write. The first history batch
+/// to arrive after `fail_next_history` is set fails after its yield.
 struct HistoryFaultStorage {
     inner: PagedbStorageMem,
     fail_history: Arc<AtomicBool>,
+    fail_next_history: AtomicBool,
 }
 
 #[async_trait]
@@ -44,10 +49,14 @@ impl StorageEngine for HistoryFaultStorage {
         let touches_history = ops.iter().any(|op| match op {
             WriteOp::Put { ns, .. } | WriteOp::Delete { ns, .. } => *ns == Namespace::GraphHistory,
         });
-        if touches_history && self.fail_history.load(Ordering::SeqCst) {
-            return Err(LiteError::Storage {
-                detail: "injected edge history write error".into(),
-            });
+        if touches_history {
+            let fail_this = self.fail_next_history.swap(false, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            if fail_this || self.fail_history.load(Ordering::SeqCst) {
+                return Err(LiteError::Storage {
+                    detail: "injected edge history write error".into(),
+                });
+            }
         }
         self.inner.batch_write(ops).await
     }
@@ -80,6 +89,7 @@ async fn open_faulty(collection: &str) -> (Arc<NodeDbLite<HistoryFaultStorage>>,
     let storage = HistoryFaultStorage {
         inner: PagedbStorageMem::open_in_memory().await.unwrap(),
         fail_history: Arc::clone(&fail_history),
+        fail_next_history: AtomicBool::new(false),
     };
     history::set_bitemporal(&storage, collection, true)
         .await
@@ -248,6 +258,30 @@ async fn a_failed_history_write_leaves_no_edge_written_or_removed() {
         1
     );
     assert_eq!(edge_count(&db, "h").await, 0);
+}
+
+/// Two units write one edge. The first fails at its history write, after
+/// the second unit runs. Its revert must not undo the second unit's edge.
+///
+/// The storage yields inside each history batch, so on one current-thread
+/// runtime the second unit runs while the first awaits its history write.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_unit_does_not_revert_a_concurrent_write_to_the_same_edge() {
+    let (db, _) = open_faulty("h").await;
+    db.storage().fail_next_history.store(true, Ordering::SeqCst);
+
+    let (first, second) = tokio::join!(
+        db.graph_insert_edges("h", &[edge("a", "b", "E")]),
+        db.graph_insert_edges("h", &[edge("a", "b", "E")]),
+    );
+    assert_eq!(
+        u8::from(first.is_ok()) + u8::from(second.is_ok()),
+        1,
+        "one unit fails and one commits: {first:?} {second:?}"
+    );
+    assert_eq!(edge_count(&db, "h").await, 1, "the committed edge stays");
+    assert_eq!(out_degree(&db, "h", "a").await, 1);
+    assert_eq!(history_rows(&db, "h").await, 1);
 }
 
 #[tokio::test]

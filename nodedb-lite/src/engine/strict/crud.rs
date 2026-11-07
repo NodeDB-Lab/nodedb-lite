@@ -32,6 +32,9 @@ impl<S: StorageEngine> StrictEngine<S> {
     /// Insert rows as [`Self::insert`] does, all or none: a primary key that
     /// exists or repeats within `rows`, or a unique index the rows would
     /// break, refuses every row.
+    ///
+    /// On a bitemporal collection each row's birth history entry commits
+    /// in the same storage batch as the row.
     pub async fn insert_rows(
         &self,
         collection: &str,
@@ -51,7 +54,12 @@ impl<S: StorageEngine> StrictEngine<S> {
         } else {
             rows
         };
-        let mut ops = Vec::with_capacity(rows.len());
+        let bitemporal = state.schema.bitemporal;
+        let mut ops = Vec::with_capacity(if bitemporal {
+            rows.len() * 2
+        } else {
+            rows.len()
+        });
         let mut keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for values in rows {
             let tuple = state.encoder.encode(values).map_err(strict_err_to_lite)?;
@@ -59,8 +67,19 @@ impl<S: StorageEngine> StrictEngine<S> {
             if !keys.insert(key.clone())
                 || self.storage.get(Namespace::Strict, &key).await?.is_some()
             {
-                return Err(LiteError::BadRequest {
-                    detail: format!("duplicate primary key in collection '{collection}'"),
+                return Err(duplicate_primary_key(collection));
+            }
+            if bitemporal {
+                // Slot 0 holds the row's system-time ordinal. A birth entry
+                // ends at i64::MAX while the row is current.
+                ops.push(WriteOp::Put {
+                    ns: Namespace::StrictHistory,
+                    key: history_key(
+                        collection,
+                        extract_system_from_values(values),
+                        &key[collection.len() + 1..],
+                    ),
+                    value: history_value(&tuple, i64::MAX),
                 });
             }
             ops.push(WriteOp::Put {
@@ -69,60 +88,32 @@ impl<S: StorageEngine> StrictEngine<S> {
                 value: tuple,
             });
         }
-        let history_ops = state.schema.bitemporal.then(|| ops.clone());
-        self.commit(collection, ops).await?;
-
-        // For bitemporal collections, write each row's birth history entry.
-        // Slot 0 of the tuple holds the row's system-time ordinal.
-        if let Some(history_ops) = history_ops {
-            for (values, op) in rows.iter().zip(&history_ops) {
-                let WriteOp::Put { key, value, .. } = op else {
-                    continue;
-                };
-                let system_from = extract_system_from_values(values);
-                // i64::MAX encodes "no system_to yet" (row is still current).
-                let hist_key = history_key(collection, system_from, &key[collection.len() + 1..]);
-                let hist_value = history_value(value, i64::MAX);
-                self.storage
-                    .put(Namespace::StrictHistory, &hist_key, &hist_value)
-                    .await?;
-            }
-        }
-        Ok(())
+        self.commit(collection, ops).await
     }
 
-    /// Insert multiple rows atomically.
+    /// Refuse `values` as an insert would when its primary key is stored.
+    /// The refusal is the one [`Self::insert`] returns.
+    pub(crate) async fn refuse_stored_key(
+        &self,
+        collection: &str,
+        values: &[Value],
+    ) -> Result<(), LiteError> {
+        let state = self.get_state(collection)?;
+        let key = state.storage_key(collection, values);
+        match self.storage.get(Namespace::Strict, &key).await? {
+            Some(_) => Err(duplicate_primary_key(collection)),
+            None => Ok(()),
+        }
+    }
+
+    /// Insert multiple rows atomically, as [`Self::insert_rows`] does. The
+    /// batch writes the rows and history entries of one insert per row.
     pub async fn insert_batch(
         &self,
         collection: &str,
         rows: &[Vec<Value>],
     ) -> Result<(), LiteError> {
-        let state = self.get_state(collection)?;
-
-        let first = state
-            .schema
-            .bitemporal
-            .then(|| reserve_system_ordinals(rows.len()));
-        let mut ops = Vec::with_capacity(rows.len());
-        for (i, values) in rows.iter().enumerate() {
-            let stamped;
-            let values = match first {
-                Some(first) => {
-                    stamped = stamp_system_from(values, first.saturating_add(i as i64));
-                    &stamped
-                }
-                None => values,
-            };
-            let tuple = state.encoder.encode(values).map_err(strict_err_to_lite)?;
-            let key = state.storage_key(collection, values);
-            ops.push(WriteOp::Put {
-                ns: Namespace::Strict,
-                key,
-                value: tuple,
-            });
-        }
-
-        self.commit(collection, ops).await
+        self.insert_rows(collection, rows).await
     }
 
     /// Update a row by PK. Reads the existing tuple, patches the specified
@@ -153,10 +144,6 @@ impl<S: StorageEngine> StrictEngine<S> {
     ) -> Result<u64, LiteError> {
         let state = self.get_state(collection)?;
         let mut ops = Vec::new();
-        // (key suffix, old tuple) of each superseded version, and
-        // (final key, new tuple) of each new one, for bitemporal history.
-        let mut superseded: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut born: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut updated = 0u64;
         // One ordinal for the statement: it ends each old version and starts
         // each new one.
@@ -196,9 +183,20 @@ impl<S: StorageEngine> StrictEngine<S> {
             let new_tuple = state.encoder.encode(&values).map_err(strict_err_to_lite)?;
             // An update that changes the PK moves the row to its new key.
             let new_key = state.storage_key(collection, &values);
-            if state.schema.bitemporal {
-                superseded.push((key[collection.len() + 1..].to_vec(), existing));
-                born.push((new_key.clone(), new_tuple.clone()));
+            // A bitemporal update ends the old version and starts the new
+            // one at the statement's ordinal, in the row's batch.
+            if let Some(stamp) = stamp {
+                ops.push(self.history_supersession_op(
+                    collection,
+                    &key[collection.len() + 1..],
+                    &existing,
+                    stamp,
+                )?);
+                ops.push(WriteOp::Put {
+                    ns: Namespace::StrictHistory,
+                    key: history_key(collection, stamp, &new_key[collection.len() + 1..]),
+                    value: history_value(&new_tuple, i64::MAX),
+                });
             }
             if new_key != key {
                 ops.push(WriteOp::Delete {
@@ -214,29 +212,7 @@ impl<S: StorageEngine> StrictEngine<S> {
             updated += 1;
         }
 
-        // For bitemporal collections, record each old version's supersession
-        // before overwriting. The old version ends at the statement's ordinal.
-        if let Some(stamp) = stamp {
-            for (suffix, old_tuple) in &superseded {
-                self.record_history_supersession(collection, suffix, old_tuple, stamp)
-                    .await?;
-            }
-        }
-
         self.commit(collection, ops).await?;
-
-        // For bitemporal collections, write each new version's birth entry.
-        for (final_key, new_tuple) in &born {
-            let Some(stamp) = stamp else {
-                break;
-            };
-            let hist_key = history_key(collection, stamp, &final_key[collection.len() + 1..]);
-            let hist_value = history_value(new_tuple, i64::MAX);
-            self.storage
-                .put(Namespace::StrictHistory, &hist_key, &hist_value)
-                .await?;
-        }
-
         Ok(updated)
     }
 
@@ -273,7 +249,7 @@ impl<S: StorageEngine> StrictEngine<S> {
     /// Delete a row by PK. Returns true if the row existed.
     ///
     /// For bitemporal collections, the old row's history entry ends at a
-    /// fresh system-time ordinal before the current row is removed.
+    /// fresh system-time ordinal, in the batch that removes the current row.
     /// History rows are retained for audit until an explicit `TemporalPurge`.
     pub async fn delete(&self, collection: &str, pk: &Value) -> Result<bool, LiteError> {
         let state = self.get_state(collection)?;
@@ -283,23 +259,20 @@ impl<S: StorageEngine> StrictEngine<S> {
         match existing {
             None => return Ok(false),
             Some(old_tuple) => {
+                let mut ops = Vec::with_capacity(2);
                 if state.schema.bitemporal {
-                    self.record_history_supersession(
+                    ops.push(self.history_supersession_op(
                         collection,
                         &key[collection.len() + 1..],
                         &old_tuple,
                         next_system_ordinal(),
-                    )
-                    .await?;
+                    )?);
                 }
-                self.commit(
-                    collection,
-                    vec![WriteOp::Delete {
-                        ns: Namespace::Strict,
-                        key,
-                    }],
-                )
-                .await?;
+                ops.push(WriteOp::Delete {
+                    ns: Namespace::Strict,
+                    key,
+                });
+                self.commit(collection, ops).await?;
             }
         }
         Ok(true)
@@ -415,6 +388,13 @@ impl<S: StorageEngine> StrictEngine<S> {
             .scan_prefix(Namespace::Strict, prefix.as_bytes())
             .await?;
         Ok(entries.len())
+    }
+}
+
+/// The refusal of an insert whose primary key is stored or repeats.
+fn duplicate_primary_key(collection: &str) -> LiteError {
+    LiteError::BadRequest {
+        detail: format!("duplicate primary key in collection '{collection}'"),
     }
 }
 

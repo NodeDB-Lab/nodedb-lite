@@ -82,6 +82,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             segments: Vec::new(),
             next_blob_id: 1,
             dirty: false,
+            memtable_epoch: 0,
         };
 
         let mut guard = self
@@ -202,7 +203,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             let (widened, _, _) =
                 MutationEngine::from_snapshot(snapshot).map_err(columnar_err_to_lite)?;
             s.mutation = widened;
-            s.dirty = true;
+            s.memtable_changed();
             (schema, s.profile.clone(), s.bitemporal)
         };
 

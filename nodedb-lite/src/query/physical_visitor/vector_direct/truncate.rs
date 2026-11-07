@@ -139,6 +139,10 @@ async fn reset_index<S: StorageEngine>(
         .vector_id_map
         .lock_or_recover()
         .remove_index(index_key);
+    vector_state
+        .node_spans
+        .lock_or_recover()
+        .forget_index(index_key);
     vector_state.unloadable.lock_or_recover().remove(index_key);
     crate::engine::vector::sidecar::remove_sidecar(vector_state, index_key).await?;
     // The checkpoint describes the old graph; the next flush writes the

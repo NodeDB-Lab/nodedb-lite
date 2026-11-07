@@ -2,7 +2,9 @@
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::physical_visitor::adapter::LitePhysicalFut;
-use crate::query::physical_visitor::vector_sparse::{sparse_delete, sparse_insert, sparse_search};
+use crate::query::physical_visitor::vector_sparse::{
+    SparseSearchParams, sparse_delete, sparse_insert, sparse_search,
+};
 use crate::storage::engine::StorageEngine;
 use nodedb_physical::physical_plan::VectorOp;
 
@@ -29,12 +31,18 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             field_name,
             query_entries,
             top_k,
+            filters,
+            system_time,
         } => sparse_search(
             engine,
-            collection.as_str().to_string(),
-            field_name.clone(),
-            query_entries.clone(),
-            *top_k,
+            SparseSearchParams {
+                collection: collection.as_str().to_string(),
+                field_name: field_name.clone(),
+                query_entries: query_entries.clone(),
+                top_k: *top_k,
+                filters: filters.clone(),
+                system_time: *system_time,
+            },
         ),
 
         VectorOp::SparseDelete {
@@ -103,6 +111,8 @@ mod tests {
                 field_name: "sparse".to_string(),
                 query_entries: vec![(1, 1.0)],
                 top_k: 10,
+                filters: Vec::new(),
+                system_time: nodedb_types::SystemTimeScope::Current,
             },
         )
         .await;
@@ -111,6 +121,59 @@ mod tests {
         assert_eq!(result.rows.len(), 2, "disjoint document must be excluded");
         assert_eq!(result.rows[0][0], Value::String("high".to_string()));
         assert_eq!(result.rows[1][0], Value::String("low".to_string()));
+    }
+
+    /// A residual filter drops the rows it fails before the `top_k` cut, so
+    /// a lower-scoring row that passes still fills the window.
+    #[tokio::test]
+    async fn vector_op_sparse_search_applies_the_residual_filter_before_top_k() {
+        use nodedb_query::scan_filter::{FilterOp, ScanFilter};
+        let engine = make_engine().await;
+        for (doc, weight, tag) in [("a", 9.0, "skip"), ("b", 5.0, "keep"), ("c", 1.0, "keep")] {
+            run_op(&engine, sparse_insert(doc, vec![(1, weight)])).await;
+            engine
+                .crdt
+                .lock()
+                .expect("crdt")
+                .upsert("col", doc, &[("tag", loro::LoroValue::from(tag))])
+                .expect("row");
+        }
+        let filters = zerompk::to_msgpack_vec(&vec![ScanFilter {
+            field: "tag".into(),
+            op: FilterOp::Eq,
+            value: Value::String("keep".into()),
+            clauses: Vec::new(),
+            expr: None,
+        }])
+        .expect("encode");
+        let search = |filters: Vec<u8>, system_time| VectorOp::SparseSearch {
+            collection: qc("col"),
+            field_name: "sparse".to_string(),
+            query_entries: vec![(1, 1.0)],
+            top_k: 1,
+            filters,
+            system_time,
+        };
+        let result = run_op(
+            &engine,
+            search(filters.clone(), nodedb_types::SystemTimeScope::Current),
+        )
+        .await;
+        assert_eq!(
+            result.rows,
+            vec![vec![Value::String("b".into()), Value::Float(5.0)]]
+        );
+
+        let at_cut = execute_vector_op(
+            &engine,
+            &search(filters, nodedb_types::SystemTimeScope::AsOf(1)),
+        )
+        .expect("plans")
+        .await;
+        assert!(
+            matches!(at_cut, Err(LiteError::Unsupported { .. })),
+            "a plain collection keeps no history: {at_cut:?}"
+        );
     }
 
     #[tokio::test]
@@ -137,6 +200,8 @@ mod tests {
                 field_name: "sparse".to_string(),
                 query_entries: vec![(1, 1.0)],
                 top_k: 10,
+                filters: Vec::new(),
+                system_time: nodedb_types::SystemTimeScope::Current,
             },
         )
         .await;
@@ -153,6 +218,8 @@ mod tests {
                 field_name: "sparse".to_string(),
                 query_entries: vec![(1, 1.0)],
                 top_k: 10,
+                filters: Vec::new(),
+                system_time: nodedb_types::SystemTimeScope::Current,
             },
         )
         .await;

@@ -9,13 +9,14 @@ use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::ComputedColumn;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::columnar::schema::TS_SYSTEM;
-use nodedb_types::{SurrogateBitmap, SystemTimeScope};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
+use nodedb_types::{SurrogateBitmap, SystemTimeScope};
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::msgpack_helpers::{write_array_header, write_bin};
+use crate::query::system_cut::read_cut;
 use crate::storage::engine::StorageEngine;
 
 /// Parameters for a columnar scan operation.
@@ -37,44 +38,27 @@ pub struct ScanParams {
     pub computed_columns: Vec<u8>,
 }
 
-/// The version cut a read of `collection` at `scope` selects.
-///
-/// `Current` reads the newest version of each key. On a bitemporal
-/// collection, `AsOf(ms)` reads at the last ordinal of `ms`, and
-/// `AllVersions` reads every retained version. A temporal scope on a
-/// collection that is not bitemporal, and a `Pinned` or `TxnSnapshot`
-/// scope, answer `LiteError::Unsupported`.
+/// The version cut a read of `collection` at `scope` selects, per
+/// [`read_cut`]. A history read of an unknown collection answers
+/// `CollectionNotFound`.
 pub fn scan_cut<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     scope: SystemTimeScope,
 ) -> Result<VersionCut, LiteError> {
-    match scope {
-        SystemTimeScope::Current => Ok(VersionCut::Current),
-        SystemTimeScope::Pinned { .. } | SystemTimeScope::TxnSnapshot { .. } => {
-            Err(LiteError::Unsupported {
-                detail: format!(
-                    "columnar read of '{collection}' at {scope:?}: Lite pins no statement \
-                     cut and keeps no transaction snapshot"
-                ),
-            })
-        }
-        SystemTimeScope::AsOf(_) | SystemTimeScope::AllVersions => {
-            if engine.columnar.schema(collection).is_none() {
-                return Err(LiteError::collection_not_found("columnar", collection));
-            }
-            if !engine.columnar.is_bitemporal(collection) {
-                return Err(LiteError::Unsupported {
-                    detail: format!(
-                        "AS OF SYSTEM TIME on columnar collection '{collection}': the \
-                         collection is not bitemporal; create it WITH (bitemporal=true) to \
-                         keep its history"
-                    ),
-                });
-            }
-            Ok(VersionCut::of_scope(scope))
-        }
+    let history_read = matches!(
+        scope,
+        SystemTimeScope::AsOf(_) | SystemTimeScope::AllVersions
+    );
+    if history_read && engine.columnar.schema(collection).is_none() {
+        return Err(LiteError::collection_not_found("columnar", collection));
     }
+    read_cut(
+        "columnar",
+        collection,
+        scope,
+        engine.columnar.is_bitemporal(collection),
+    )
 }
 
 /// Columnar Scan: filters, projection, sort, limit — with bitemporal and
@@ -475,9 +459,15 @@ mod tests {
         let before = read(SystemTimeScope::AsOf(999)).await;
         assert!(before.rows.is_empty(), "nothing existed before the insert");
         let first = read(SystemTimeScope::AsOf(1_000)).await;
-        assert_eq!(first.rows, vec![vec![Value::Integer(1), Value::Integer(10)]]);
+        assert_eq!(
+            first.rows,
+            vec![vec![Value::Integer(1), Value::Integer(10)]]
+        );
         let current = read(SystemTimeScope::Current).await;
-        assert_eq!(current.rows, vec![vec![Value::Integer(1), Value::Integer(20)]]);
+        assert_eq!(
+            current.rows,
+            vec![vec![Value::Integer(1), Value::Integer(20)]]
+        );
 
         let all = read(SystemTimeScope::AllVersions).await;
         assert_eq!(all.columns, vec!["id", "v", TS_SYSTEM]);

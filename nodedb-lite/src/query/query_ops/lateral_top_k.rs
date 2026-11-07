@@ -10,10 +10,12 @@ use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_physical::physical_plan::query::JoinProjection;
 use nodedb_query::scan_filter::FilterOp;
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
+use crate::query::document_ops::is_strict;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::query::query_ops::joins::common::{
@@ -43,15 +45,15 @@ pub struct LateralTopKSpec<'a> {
 
 /// SQL-plan-aware entry for `LiteVisitor::lateral_top_k`.
 ///
-/// Runs `outer_sql` via `engine.execute_plan`, then delegates to
-/// `execute_lateral_top_k` with the materialised rows embedded in an
-/// in-memory sentinel plan.  This avoids requiring a second visitor pass
-/// to produce a `PhysicalPlan` from the SQL outer plan.
+/// Runs `outer_sql` via `engine.execute_plan`, then ranks each outer row's
+/// matches among the inner rows visible at `inner_system_time`. The outer
+/// plan carries its own scope.
 pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
     outer_sql: &SqlPlan,
     spec: LateralTopKSpec<'_>,
+    inner_system_time: SystemTimeScope,
 ) -> Result<QueryResult, LiteError> {
     let LateralTopKSpec {
         outer_alias,
@@ -72,6 +74,7 @@ pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
     } else {
         inner_limit
     };
+    let inner_rows = inner_rows_at(engine, inner_collection, inner_system_time).await?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
@@ -88,8 +91,7 @@ pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
                 expr: None,
             });
         }
-        let inner_rows = scan_collection(engine, inner_collection).await?;
-        let mut matched = apply_filters(inner_rows, &corr_filters, &engine.crs_context())?;
+        let mut matched = apply_filters(inner_rows.clone(), &corr_filters, &engine.crs_context())?;
         sort_rows(&mut matched, inner_order_by);
         matched.truncate(effective_limit);
         if matched.is_empty() && left_join {
@@ -108,17 +110,50 @@ pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
     Ok(maps_to_result(output))
 }
 
+/// The rows of `collection` visible at `scope`, each a column map. A
+/// schemaless document's `data` body becomes its fields beside `id`, so
+/// the correlation and the inner filters read the document's fields.
+///
+/// A cut on a collection that keeps no history answers
+/// `LiteError::Unsupported`, as [`scan_collection`] decides.
+pub(crate) async fn inner_rows_at<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    scope: SystemTimeScope,
+) -> Result<Vec<HashMap<String, Value>>, LiteError> {
+    let mut rows = scan_collection(engine, collection, scope).await?;
+    if is_strict(engine, collection) {
+        return Ok(rows);
+    }
+    for row in &mut rows {
+        let Some(Value::Bytes(body)) = row.remove("data") else {
+            continue;
+        };
+        let fields: Value = zerompk::from_msgpack(&body).map_err(|e| LiteError::Serialization {
+            detail: format!("decode LATERAL row of '{collection}': {e}"),
+        })?;
+        if let Value::Object(fields) = fields {
+            for (name, value) in fields {
+                row.entry(name).or_insert(value);
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// LATERAL equi-correlated top-K scan.
 ///
 /// For each row produced by `outer_plan`, injects `correlation_keys` values as
 /// equality filters on `inner_collection`, applies any non-correlated
 /// `inner_filters`, sorts by `inner_order_by`, takes the top `inner_limit`
 /// rows, and merges them with the outer row.  Supports LEFT join semantics
-/// (preserve outer rows with no inner match).
+/// (preserve outer rows with no inner match). Every inner scan reads
+/// `inner_collection` at `inner_scope`.
 pub async fn execute_lateral_top_k<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     outer_plan: &PhysicalPlan,
     spec: LateralTopKSpec<'_>,
+    inner_scope: SystemTimeScope,
 ) -> Result<QueryResult, LiteError> {
     let LateralTopKSpec {
         outer_alias,
@@ -138,6 +173,7 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
     } else {
         inner_limit
     };
+    let inner_all = inner_rows_at(engine, inner_collection, inner_scope).await?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
@@ -155,9 +191,8 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
             });
         }
 
-        // Scan inner collection and apply all filters.
-        let inner_all = scan_collection(engine, inner_collection).await?;
-        let mut inner_rows = apply_filters(inner_all, &filters, &engine.crs_context())?;
+        // Apply all filters to the inner rows scanned once above.
+        let mut inner_rows = apply_filters(inner_all.clone(), &filters, &engine.crs_context())?;
 
         // Sort inner rows.
         if !inner_order_by.is_empty() {

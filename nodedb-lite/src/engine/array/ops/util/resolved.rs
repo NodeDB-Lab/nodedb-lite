@@ -11,7 +11,10 @@ use crate::engine::array::read::ResolvedCell;
 use crate::error::LiteError;
 
 /// `cells` with every cell `filter` excludes removed. `None` keeps all.
-pub fn filter_cells(cells: Vec<ResolvedCell>, filter: Option<&SurrogateBitmap>) -> Vec<ResolvedCell> {
+pub fn filter_cells(
+    cells: Vec<ResolvedCell>,
+    filter: Option<&SurrogateBitmap>,
+) -> Vec<ResolvedCell> {
     match filter {
         None => cells,
         Some(f) => cells
@@ -25,7 +28,10 @@ pub fn filter_cells(cells: Vec<ResolvedCell>, filter: Option<&SurrogateBitmap>) 
 ///
 /// The cells hold one version per coordinate, so the tile is the array's
 /// state at the point the cells were resolved at.
-pub fn resolved_tile(schema: &ArraySchema, cells: &[ResolvedCell]) -> Result<SparseTile, LiteError> {
+pub fn resolved_tile(
+    schema: &ArraySchema,
+    cells: &[ResolvedCell],
+) -> Result<SparseTile, LiteError> {
     let mut builder = SparseTileBuilder::new(schema);
     for cell in cells {
         builder

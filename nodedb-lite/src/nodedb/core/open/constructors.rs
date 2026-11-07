@@ -115,8 +115,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         );
         let csr = Self::restore_csr_indices(&storage, &graph_memory).await?;
 
-        // ── Restore HNSW indices and id_map ──
-        let (hnsw_map, hnsw_id_map) = Self::restore_hnsw_indices(&storage).await?;
+        // ── Restore HNSW indices, id_map, and node spans ──
+        let (hnsw_map, hnsw_id_map, hnsw_spans) = Self::restore_hnsw_indices(&storage).await?;
 
         // ── Restore spatial indices ──
         let spatial_memory = nodedb_mem::ScopedMemory::new(
@@ -186,6 +186,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             search_ef: 128,
             indices: hnsw_map,
             id_map: hnsw_id_map,
+            spans: hnsw_spans,
             memory: vector_memory,
         }));
         let fts_state = Arc::new(FtsState::from_restored(fts_manager));
@@ -194,6 +195,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await
             .map_err(NodeDbError::storage)?;
         let array_state = Arc::new(tokio::sync::Mutex::new(array_engine));
+
+        // ── Array CRDT sync state (send path, receive path, stream sequence
+        // frontier) — non-wasm only ──
+        #[cfg(not(target_arch = "wasm32"))]
+        let array_sync = Self::build_array_sync_state(&storage, &array_state).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let array_schemas = array_sync.array_schemas;
+        #[cfg(not(target_arch = "wasm32"))]
+        let array_outbound = array_sync.array_outbound;
+        #[cfg(not(target_arch = "wasm32"))]
+        let array_inbound = array_sync.array_inbound;
+        #[cfg(not(target_arch = "wasm32"))]
+        let stream_seq = array_sync.stream_seq;
 
         let csr_arc = Arc::new(Mutex::new(csr));
         let query_engine =
@@ -214,8 +228,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 kv_local: Arc::clone(&kv_local),
             });
 
-        // Wire FTS and spatial outbound queues into the query engine so that
-        // SQL-path writes (SpatialOp::Insert, FtsIndexOp) also enqueue for sync.
+        // Wire the outbound queues into the query engine so that SQL-path
+        // writes (SpatialOp::Insert, FtsIndexOp, KV, array) also enqueue for sync.
         // The queues exist only on native targets, so only native rebinds the
         // engine as mutable.
         #[cfg(not(target_arch = "wasm32"))]
@@ -230,26 +244,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
             if let Some(ref q) = kv_outbound {
                 query_engine.set_kv_outbound(Arc::clone(q));
             }
+            // SQL array writes record through the same emitter as the
+            // `NodeDbLite` array API.
+            query_engine.set_array_outbound(Arc::clone(&array_outbound));
             query_engine
         };
-
-        // ── Array CRDT sync state (send path, receive path, stream sequence
-        // frontier) — non-wasm only ──
-        #[cfg(not(target_arch = "wasm32"))]
-        let array_sync = Self::build_array_sync_state(&storage, &array_state).await?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let array_schemas = array_sync.array_schemas;
-        #[cfg(not(target_arch = "wasm32"))]
-        let array_outbound = array_sync.array_outbound;
-        #[cfg(not(target_arch = "wasm32"))]
-        let array_inbound = array_sync.array_inbound;
-        #[cfg(not(target_arch = "wasm32"))]
-        let stream_seq = array_sync.stream_seq;
 
         let db = Self {
             storage,
             vector_state,
             csr: csr_arc,
+            edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates::default(),
             crdt,
             governor,
             vector_mem_token: Mutex::new(None),

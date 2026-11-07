@@ -128,6 +128,23 @@ pub async fn set_bitemporal<S: StorageEngine>(
         .await
 }
 
+/// Every graph collection with bitemporal tracking enabled.
+pub async fn bitemporal_collections<S: StorageEngine>(
+    storage: &S,
+) -> Result<Vec<String>, LiteError> {
+    let prefix = META_GRAPH_BITEMPORAL_PREFIX.as_bytes();
+    let entries = storage.scan_prefix(Namespace::Meta, prefix).await?;
+    Ok(entries
+        .into_iter()
+        .filter(|(_, value)| value.first().copied() == Some(1))
+        .filter_map(|(key, _)| {
+            key.strip_prefix(prefix)
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .map(str::to_owned)
+        })
+        .collect())
+}
+
 /// The history write that records an edge's insertion.
 ///
 /// `edge_key` is the string form of the edge's id. `props_value` holds the

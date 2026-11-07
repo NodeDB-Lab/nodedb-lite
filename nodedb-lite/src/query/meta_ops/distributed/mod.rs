@@ -5,8 +5,6 @@ pub mod txn;
 pub mod wal;
 
 pub use cancel::{CancellationRegistry, handle_cancel};
-pub use tenant::{
-    handle_create_tenant_snapshot, handle_purge_tenant, handle_restore_tenant_snapshot,
-};
+pub use tenant::{handle_create_tenant_snapshot, handle_restore_tenant_snapshot};
 pub use txn::handle_txn_batch;
 pub use wal::handle_wal_append;

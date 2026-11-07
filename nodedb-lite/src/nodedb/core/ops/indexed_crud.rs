@@ -12,10 +12,13 @@ use crate::storage::engine::StorageEngine;
 impl<S: StorageEngine> NodeDbLite<S> {
     // -- Indexed CRUD for strict/columnar collections --
 
-    /// Insert a row into a strict collection and update secondary indexes.
+    /// Insert a row into a strict collection and update secondary indexes:
+    /// geometry, vector, and text columns.
     ///
-    /// Combines `StrictEngine.insert()` with `index_row()` for geometry,
-    /// vector, and text columns.
+    /// The row's geometries are indexed under the guard of their SRID
+    /// check, before the row is stored. A concurrent writer in another SRID
+    /// is then refused, never this stored row. A failed store removes the
+    /// entries again.
     pub async fn strict_insert(
         &self,
         collection: &str,
@@ -27,35 +30,37 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 NodeDbError::storage(format!("strict collection '{collection}' not found"))
             })?;
             let crs = self.query_engine.crs_context();
+            let row_id = crate::engine::index_integration::row_id(&schema.columns, values);
+            let geometries =
+                crate::engine::index_integration::row_geometries(&schema.columns, values, &crs)?;
 
-            // A geometry the spatial index refuses fails the insert before
-            // the row is stored.
-            crate::engine::index_integration::check_row_geometry(
+            // An entry indexed for a stored key would replace that row's
+            // entry, so the duplicate refusal comes first.
+            if !geometries.is_empty() {
+                self.strict
+                    .refuse_stored_key(collection, values)
+                    .await
+                    .map_err(NodeDbError::storage)?;
+            }
+            let pending = crate::engine::index_integration::PendingGeometries::index(
                 collection,
-                &schema.columns,
-                values,
+                &row_id,
+                &geometries,
                 &self.spatial,
                 &crs,
             )?;
-
-            // Insert into storage. `StrictEngine` is interior-mutable; await directly.
             self.strict
                 .insert(collection, values)
                 .await
                 .map_err(NodeDbError::storage)?;
+            pending.keep();
 
-            // Build a row_id string from the PK value for index keying.
-            let row_id = crate::engine::index_integration::row_id(&schema.columns, values);
-
-            // Update secondary indexes.
-            crate::engine::index_integration::index_row(
+            crate::engine::index_integration::index_row_text(
                 collection,
                 &row_id,
                 &schema.columns,
                 values,
-                &self.spatial,
                 &self.fts_state.manager,
-                &crs,
             )?;
             crate::engine::index_integration::index_row_vectors(
                 &self.vector_state,
@@ -108,10 +113,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Replicate delete to materialized columnar views (HTAP CDC).
             self.htap.replicate_delete(collection, pk, &self.columnar);
 
-            self.strict
+            let deleted = self
+                .strict
                 .delete(collection, pk)
                 .await
-                .map_err(NodeDbError::storage)
+                .map_err(NodeDbError::storage)?;
+            // The R-tree entries leave once the row is gone, so no entry
+            // outlives its row.
+            if deleted {
+                crate::engine::index_integration::deindex_row_geometries(
+                    collection,
+                    &row_id,
+                    &schema.columns,
+                    &self.spatial,
+                );
+            }
+            Ok(deleted)
         }
         .await;
         guard.finish(result)
@@ -129,31 +146,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 NodeDbError::storage(format!("columnar collection '{collection}' not found"))
             })?;
             let crs = self.query_engine.crs_context();
+            let row_id = crate::engine::index_integration::row_id(&schema.columns, values);
+            let geometries =
+                crate::engine::index_integration::row_geometries(&schema.columns, values, &crs)?;
 
-            // A geometry the spatial index refuses fails the insert before
-            // the row is stored.
-            crate::engine::index_integration::check_row_geometry(
+            // The columnar write is synchronous, so the SRID check, the
+            // write and the spatial entries share one spatial guard.
+            crate::engine::index_integration::store_with_geometries(
                 collection,
-                &schema.columns,
-                values,
+                &row_id,
+                &geometries,
                 &self.spatial,
                 &crs,
+                || {
+                    self.columnar
+                        .insert(collection, values, crate::runtime::next_system_ordinal())
+                },
             )?;
-
-            self.columnar
-                .insert(collection, values, crate::runtime::next_system_ordinal())
-                .map_err(NodeDbError::storage)?;
-
-            let row_id = crate::engine::index_integration::row_id(&schema.columns, values);
-
-            crate::engine::index_integration::index_row(
+            crate::engine::index_integration::index_row_text(
                 collection,
                 &row_id,
                 &schema.columns,
                 values,
-                &self.spatial,
                 &self.fts_state.manager,
-                &crs,
             )?;
             crate::engine::index_integration::index_row_vectors(
                 &self.vector_state,

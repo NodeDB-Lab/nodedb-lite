@@ -61,7 +61,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             let truncated = s.mutation.live_row_count();
             // Lite runs no transaction undo log, so the pre-image is dropped.
             drop(s.mutation.truncate());
-            s.dirty = true;
+            s.memtable_changed();
             (std::mem::take(&mut s.segments), truncated)
         };
 
@@ -153,7 +153,10 @@ mod tests {
             engine.insert("t", &row(i), 10).expect("insert");
         }
         assert_eq!(
-            engine.truncate("t", mode(20, false)).await.expect("truncate"),
+            engine
+                .truncate("t", mode(20, false))
+                .await
+                .expect("truncate"),
             3
         );
         assert_eq!(engine.row_count("t"), 0);
@@ -174,7 +177,10 @@ mod tests {
         engine.flush_collection("t").await.expect("flush");
         engine.insert("t", &row(4), 20).expect("insert");
         assert_eq!(
-            engine.truncate("t", mode(30, false)).await.expect("truncate"),
+            engine
+                .truncate("t", mode(30, false))
+                .await
+                .expect("truncate"),
             4
         );
         assert!(
@@ -197,7 +203,10 @@ mod tests {
         engine.insert("t", &row(1), 10).expect("insert");
         engine.insert("t", &row(2), 11).expect("insert");
         assert_eq!(
-            engine.truncate("t", mode(20, false)).await.expect("truncate"),
+            engine
+                .truncate("t", mode(20, false))
+                .await
+                .expect("truncate"),
             2
         );
         assert!(engine.list_rows("t").await.expect("rows").is_empty());

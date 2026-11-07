@@ -89,6 +89,8 @@ impl TimeseriesEngine {
             last_flushed_wal_lsn: 0,
             column_stats: std::collections::HashMap::new(),
             max_system_ts: 0,
+            // A flush writes current rows. Only a `TRUNCATE` ends a partition.
+            ended_at: None,
         };
 
         let partition = FlushedPartition {

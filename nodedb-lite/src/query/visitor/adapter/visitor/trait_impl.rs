@@ -229,8 +229,16 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         query_vector: &[f32],
         top_k: usize,
         ef_search: usize,
+        temporal: &TemporalScope,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_search::multi_vector_search(self.engine, collection, query_vector, top_k, ef_search)
+        reads_search::multi_vector_search(
+            self.engine,
+            collection,
+            query_vector,
+            top_k,
+            ef_search,
+            temporal,
+        )
     }
 
     fn sparse_search(
@@ -239,8 +247,20 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         field: &str,
         query_entries: &[(u32, f32)],
         top_k: usize,
+        filters: &[Filter],
+        temporal: &TemporalScope,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_search::sparse_search(self.engine, collection, field, query_entries, top_k)
+        reads_search::sparse_search(
+            self.engine,
+            reads_search::SparseSearch {
+                collection,
+                field,
+                query_entries,
+                top_k,
+                filters,
+                temporal,
+            },
+        )
     }
 
     fn hybrid_search(&mut self, args: HybridSearchVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {

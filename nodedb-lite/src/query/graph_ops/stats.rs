@@ -66,57 +66,21 @@ async fn single_collection_stats<S: StorageEngine>(
     collection: &str,
     as_of: Option<i64>,
 ) -> Result<Vec<Value>, LiteError> {
-    if let Some(cutoff) = as_of {
-        // Build temporal snapshot and compute stats on it.
-        use nodedb_graph::params::{AlgoParams, GraphAlgorithm};
-        let params = AlgoParams {
-            collection: collection.to_string(),
-            ..Default::default()
-        };
-        let degree_result = temporal::temporal_algorithm(
-            storage,
-            csr_map,
-            memory,
-            GraphAlgorithm::Degree,
-            &params,
-            // `as_of` is milliseconds. The cut reads its last ordinal.
-            Some(nodedb_types::ms_to_ordinal_upper(cutoff)),
-        )
-        .await?;
-        let node_count = degree_result.rows.len() as i64;
-        // Degree centrality values are normalized; un-normalizing exactly requires
-        // knowing n. Report approximate edge count as node_count * avg_degree / 2.
-        let avg_deg: f64 = if node_count > 0 {
-            degree_result
-                .rows
-                .iter()
-                .filter_map(|r| {
-                    if let Value::Float(f) = r[1] {
-                        Some(f)
-                    } else {
-                        None
-                    }
-                })
-                .sum::<f64>()
-                / node_count as f64
-                * (node_count - 1).max(0) as f64 // un-normalize
-        } else {
-            0.0
-        };
-        let edge_count = (node_count as f64 * avg_deg / 2.0) as i64;
-        let density = if node_count > 1 {
-            edge_count as f64 / (node_count * (node_count - 1)) as f64
-        } else {
-            0.0
-        };
-        return compute_stats_row_from_values(
-            collection, node_count, edge_count, avg_deg, 0, density,
-        );
-    }
+    // A historical read counts the graph at the cut, built from the edge
+    // history. `as_of` is milliseconds, and the cut reads its last ordinal.
+    let (view, key) = match as_of {
+        Some(ms) => {
+            let cut = temporal::HistoricalCut {
+                system_as_of: Some(nodedb_types::ms_to_ordinal_upper(ms)),
+                valid_at_ms: None,
+            };
+            temporal::historical_view(storage, csr_map, memory, Some(collection), cut).await?
+        }
+        None => (Arc::clone(csr_map), collection.to_owned()),
+    };
 
-    // Current-state path.
-    let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-    if let Some(csr) = map.get(collection) {
+    let map = view.lock().map_err(|_| LiteError::LockPoisoned)?;
+    if let Some(csr) = map.get(&key) {
         let stats = csr.compute_statistics().map_err(|e| LiteError::Storage {
             detail: e.to_string(),
         })?;

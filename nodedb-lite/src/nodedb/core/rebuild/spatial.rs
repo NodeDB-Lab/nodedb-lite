@@ -42,7 +42,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     let indexed = SridGeometry::from_value(value, &crs)
                         .map_err(LiteError::from)
                         .and_then(|geom| match geom {
-                            Some(g) => spatial.index_document(collection, field, id, &g, &crs),
+                            Some(g) => {
+                                spatial.index_document_unversioned(collection, field, id, &g, &crs)
+                            }
                             None => Ok(()),
                         });
                     if let Err(e) = indexed {

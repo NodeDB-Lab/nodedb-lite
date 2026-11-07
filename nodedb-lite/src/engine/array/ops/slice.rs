@@ -60,7 +60,10 @@ pub async fn slice<S: StorageEngine>(
             .ok_or_else(|| LiteError::BadRequest {
                 detail: format!("array '{name}' not found"),
             })?;
-        let cells = state.resolve_cells(storage, &name, &region, at).await?;
+        let cells = state
+            .resolve_cells(storage, &name, &region, at)
+            .await?
+            .cells;
         (schema, cells)
     };
 
@@ -93,7 +96,12 @@ pub async fn slice<S: StorageEngine>(
             cell.payload.attrs
         };
         for &i in &projection {
-            row.push(attrs.get(i).cloned().map_or(Value::Null, cell_value_to_value));
+            row.push(
+                attrs
+                    .get(i)
+                    .cloned()
+                    .map_or(Value::Null, cell_value_to_value),
+            );
         }
         rows.push(row);
         if cap > 0 && rows.len() >= cap {
@@ -107,4 +115,51 @@ pub async fn slice<S: StorageEngine>(
         rows_affected: 0,
         command: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_array::query::slice::{DimRange, Slice};
+    use nodedb_array::types::domain::DomainBound;
+
+    use super::*;
+    use crate::engine::array::ops::util::fixture::{at, delete, open, put};
+
+    fn slice_x(lo: i64, hi: i64) -> SliceRequest {
+        let range = DimRange::new(DomainBound::Int64(lo), DomainBound::Int64(hi));
+        SliceRequest {
+            name: "a".into(),
+            region: ArrayRegion::new(Slice::new(vec![Some(range)]), None),
+            attr_projection: Vec::new(),
+            limit: 0,
+            cell_filter: None,
+            at: at(None),
+            physical: false,
+        }
+    }
+
+    /// The tombstone sits in a segment of its own, whose MBR bounds no live
+    /// row and misses the region. The prefix is still read whole, so the
+    /// tombstone hides the older live version.
+    #[tokio::test]
+    async fn a_delete_on_a_pruned_tile_stays_deleted() {
+        let (state, storage) = open(&["a"]).await;
+        put(&state, &storage, "a", 1, 7, 100).await;
+        put(&state, &storage, "a", 9, 8, 100).await;
+        delete(&state, &storage, "a", 1, 200).await;
+
+        let near = slice(&state, &storage, slice_x(1, 3)).await.unwrap();
+        assert!(
+            near.rows.is_empty(),
+            "the deleted cell stays deleted: {near:?}"
+        );
+
+        let far = slice(&state, &storage, slice_x(8, 11)).await.unwrap();
+        assert_eq!(far.rows, vec![vec![Value::Integer(9), Value::Integer(8)]]);
+
+        let mut before = slice_x(1, 3);
+        before.at = at(Some(150));
+        let past = slice(&state, &storage, before).await.unwrap();
+        assert_eq!(past.rows, vec![vec![Value::Integer(1), Value::Integer(7)]]);
+    }
 }

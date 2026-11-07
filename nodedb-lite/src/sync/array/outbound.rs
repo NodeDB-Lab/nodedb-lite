@@ -1,7 +1,7 @@
 //! High-level emitter for array CRDT ops on the send path.
 //!
-//! [`ArrayOutbound`] is called by the array engine hooks after each local
-//! mutation succeeds. It:
+//! The local array writer (`engine::array::local_write`) calls
+//! [`ArrayOutbound`] after each local mutation succeeds. It:
 //!
 //! 1. Looks up the current `schema_hlc` from the [`SchemaRegistry`].
 //! 2. Mints a fresh HLC via [`ReplicaState::next_hlc`].
@@ -17,9 +17,9 @@
 
 use std::sync::Arc;
 
+use nodedb_array::schema::array_schema::ArraySchema;
 use nodedb_array::sync::hlc::Hlc;
 use nodedb_array::sync::op::{ArrayOp, ArrayOpHeader, ArrayOpKind};
-use nodedb_array::sync::op_log::OpLog;
 use nodedb_array::types::cell_value::value::CellValue;
 use nodedb_array::types::coord::value::CoordValue;
 
@@ -100,11 +100,22 @@ impl<S: StorageEngine> ArrayOutbound<S> {
         Ok(hlc)
     }
 
+    /// Register `schema` as the current schema of `array`.
+    ///
+    /// Each later op on `array` carries the HLC this mints. Origin learns the
+    /// schema from the announce sent ahead of those ops.
+    pub async fn register_schema(
+        &self,
+        array: &str,
+        schema: &ArraySchema,
+    ) -> Result<Hlc, LiteError> {
+        self.schemas.put_schema(array, schema).await
+    }
+
     /// Emit a `Delete` (soft tombstone) op.
     ///
-    /// `valid_from_ms` / `valid_until_ms` default to `0` / `i64::MAX` at the
-    /// call sites because the current [`NodeDbLite::array_delete_cell`] API
-    /// does not yet carry valid-time arguments. Phase F will widen the API.
+    /// A local delete carries no valid time, so the callers pass `0` and
+    /// `OPEN_UPPER`.
     pub async fn emit_delete(
         &self,
         array: &str,
@@ -178,9 +189,7 @@ impl<S: StorageEngine> ArrayOutbound<S> {
 
     /// Append to op-log then enqueue for transport.
     async fn record(&self, op: &ArrayOp) -> Result<(), LiteError> {
-        self.op_log.append(op).map_err(|e| LiteError::Storage {
-            detail: format!("array sync op_log: {e}"),
-        })?;
+        self.op_log.append_async(op).await?;
         self.pending.enqueue(op).await?;
         Ok(())
     }

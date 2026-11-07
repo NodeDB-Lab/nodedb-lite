@@ -5,7 +5,9 @@
 //! Resolves each array's live cells at the read point into one tile, then
 //! applies the op to the named attr of every aligned cell pair. A cell
 //! present on one side only pairs with NULL. Each row holds the cell's
-//! coordinates by dim name, then the op result under the attr's name.
+//! coordinates by dim name, then the op result under the attr's name. A
+//! temporal read ends with one `truncated_before_horizon` summary row. The
+//! flag is set when either array's cutoff predates its tile versions.
 
 use std::sync::Arc;
 
@@ -20,6 +22,7 @@ use nodedb_types::value::Value;
 use crate::engine::array::engine::ArrayEngineState;
 use crate::engine::array::errors::array_error;
 use crate::engine::array::ops::util::cell::{cell_value_to_value, coord_value_to_value};
+use crate::engine::array::ops::util::horizon::push_horizon_summary;
 use crate::engine::array::ops::util::resolved::{filter_cells, resolved_tile};
 use crate::engine::array::read::ReadAt;
 use crate::error::LiteError;
@@ -59,15 +62,12 @@ pub async fn elementwise_op<S: StorageEngine>(
         at,
     } = req;
     let whole = ArrayRegion::default();
-    let (schema, left_cells, right_cells) = {
+    let (schema, left_read, right_read) = {
         let state = array_state.lock().await;
         let side = |name: &str| {
-            state
-                .arrays
-                .get(name)
-                .ok_or_else(|| LiteError::BadRequest {
-                    detail: format!("array '{name}' not found"),
-                })
+            state.arrays.get(name).ok_or_else(|| LiteError::BadRequest {
+                detail: format!("array '{name}' not found"),
+            })
         };
         let (lstate, rstate) = (side(&left)?, side(&right)?);
         if lstate.schema_hash != rstate.schema_hash {
@@ -79,10 +79,13 @@ pub async fn elementwise_op<S: StorageEngine>(
             });
         }
         let schema = lstate.schema.clone();
-        let left_cells = state.resolve_cells(storage, &left, &whole, at).await?;
-        let right_cells = state.resolve_cells(storage, &right, &whole, at).await?;
-        (schema, left_cells, right_cells)
+        let left_read = state.resolve_cells(storage, &left, &whole, at).await?;
+        let right_read = state.resolve_cells(storage, &right, &whole, at).await?;
+        (schema, left_read, right_read)
     };
+    let truncated_before_horizon =
+        left_read.truncated_before_horizon || right_read.truncated_before_horizon;
+    let (left_cells, right_cells) = (left_read.cells, right_read.cells);
     let attr = attr_idx as usize;
     let attr_name = schema
         .attrs
@@ -104,7 +107,10 @@ pub async fn elementwise_op<S: StorageEngine>(
 
     let mut columns: Vec<String> = schema.dims.iter().map(|d| d.name.clone()).collect();
     columns.push(attr_name);
-    let rows = result_rows(&left, &out, attr)?;
+    let mut rows = result_rows(&left, &out, attr)?;
+    if at.temporal {
+        push_horizon_summary(&mut columns, &mut rows, truncated_before_horizon);
+    }
     Ok(QueryResult {
         columns,
         rows,
@@ -148,4 +154,56 @@ fn result_rows(array: &str, out: &SparseTile, attr: usize) -> Result<Vec<Vec<Val
         live += 1;
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::array::ops::util::fixture::{at, open, put};
+    use crate::engine::array::ops::util::horizon::HORIZON_COLUMN;
+
+    fn add(at: ReadAt) -> ElementwiseRequest {
+        ElementwiseRequest {
+            left: "l".into(),
+            right: "r".into(),
+            op: ArrayBinaryOp::Add,
+            attr_idx: 0,
+            cell_filter: None,
+            at,
+        }
+    }
+
+    /// A temporal read ends with the horizon row, set only below the
+    /// oldest version. A live read carries no horizon column.
+    #[tokio::test]
+    async fn a_temporal_elementwise_reports_the_horizon() {
+        let (state, storage) = open(&["l", "r"]).await;
+        put(&state, &storage, "l", 1, 1, 1_000).await;
+        put(&state, &storage, "r", 1, 10, 1_000).await;
+
+        let below = elementwise_op(&state, &storage, add(at(Some(500))))
+            .await
+            .unwrap();
+        assert_eq!(below.columns, vec!["x", "v", HORIZON_COLUMN]);
+        assert_eq!(
+            below.rows,
+            vec![vec![Value::Null, Value::Null, Value::Bool(true)]]
+        );
+
+        let above = elementwise_op(&state, &storage, add(at(Some(2_000))))
+            .await
+            .unwrap();
+        assert_eq!(above.rows.len(), 2);
+        assert_eq!(above.rows[0][2], Value::Null);
+        assert_eq!(
+            above.rows[1],
+            vec![Value::Null, Value::Null, Value::Bool(false)]
+        );
+
+        let live = elementwise_op(&state, &storage, add(at(None)))
+            .await
+            .unwrap();
+        assert_eq!(live.columns, vec!["x", "v"]);
+        assert_eq!(live.rows.len(), 1);
+    }
 }

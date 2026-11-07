@@ -6,25 +6,28 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::JoinProjection;
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::document_ops::reads::scan;
+use crate::query::document_ops::history_reads::{ScanRead, scan_at};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
 // ─── Collection scan ─────────────────────────────────────────────────────────
 
-/// Scan all rows from a collection and return them as `HashMap<String, Value>`.
+/// Scan every row of a document collection at `scope`, each as a
+/// column-keyed map.
 ///
-/// Uses document_ops::reads::scan (schemaless/strict), then converts each row
-/// to a column-keyed map using the result's column names.
+/// A bitemporal collection reads its history at the cut `scope` names. A
+/// scope `read_cut` refuses answers that error.
 pub async fn scan_collection<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
+    scope: SystemTimeScope,
 ) -> Result<Vec<HashMap<String, Value>>, LiteError> {
-    let result = scan(engine, collection, usize::MAX, 0).await?;
+    let result = scan_at(engine, collection, ScanRead::whole(scope)).await?;
     Ok(rows_to_maps(result))
 }
 

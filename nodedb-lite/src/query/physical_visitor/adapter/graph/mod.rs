@@ -5,6 +5,7 @@ mod analytics;
 mod dispatch;
 mod edges;
 mod fusion_match;
+mod scope;
 mod traversal;
 mod unsupported;
 

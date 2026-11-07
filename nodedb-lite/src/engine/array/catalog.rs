@@ -268,6 +268,9 @@ mod tests {
 
         let mut narrowed = plain.clone();
         narrowed.attrs[0].dtype = AttrType::Int32;
-        assert_ne!(hash_schema(&plain).unwrap(), hash_schema(&narrowed).unwrap());
+        assert_ne!(
+            hash_schema(&plain).unwrap(),
+            hash_schema(&narrowed).unwrap()
+        );
     }
 }

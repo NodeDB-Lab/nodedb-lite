@@ -9,10 +9,14 @@
 //! (HNSW indices, spatial manager, text indices) — the same indexes used
 //! by schemaless document collections.
 //!
-//! Callers: `NodeDbLite` calls `index_row` and `index_row_vectors` after
-//! `StrictEngine.insert()` or `ColumnarEngine.insert()` to maintain secondary
-//! indexes, and `deindex_row_text` and `deindex_row_vectors` before
-//! `delete()` to remove a row's entries. Vector columns reach their HNSW
+//! Callers: `NodeDbLite` indexes a row's geometries in the same spatial
+//! guard as their SRID check, so the stored row and the R-tree never
+//! disagree. A strict row's entries go in before its async write, through
+//! `PendingGeometries`. A columnar row's synchronous write runs inside the
+//! guard, through `store_with_geometries`. Text and vector columns follow
+//! the write, through `index_row_text` and `index_row_vectors`.
+//! `deindex_row_text` and `deindex_row_vectors` run before `delete()` to
+//! remove a row's entries. Vector columns reach their HNSW
 //! index through `engine::vector::resident`, which loads an evicted index
 //! back first.
 
@@ -42,8 +46,9 @@ use crate::storage::engine::StorageEngine;
 /// `columns` are the column definitions from the schema.
 /// `values` are the row's values in schema order.
 ///
-/// Fails with `MixedSrid` or `DataException` as [`check_row_geometry`]
-/// does. Every geometry column is checked before any index changes.
+/// Fails with `MixedSrid` or `DataException` as `row_geometries` and
+/// `index_geometries` do. Every geometry column is checked before any
+/// index changes.
 pub fn index_row(
     collection: &str,
     row_id: &str,
@@ -55,43 +60,130 @@ pub fn index_row(
 ) -> Result<(), LiteError> {
     let geometries = row_geometries(columns, values, crs)?;
     if !geometries.is_empty() {
-        let mut spatial = spatial.lock_or_recover();
-        for (field, geom) in geometries.iter().filter(|(_, g)| !g.is_empty()) {
-            spatial.check_srid(collection, field, geom.srid)?;
-        }
-        for (field, geom) in &geometries {
-            spatial.index_document(collection, field, row_id, geom, crs)?;
-        }
+        index_geometries(
+            collection,
+            row_id,
+            &geometries,
+            &mut spatial.lock_or_recover(),
+            crs,
+        )?;
     }
     index_row_text(collection, row_id, columns, values, fts)
 }
 
-/// Check a row's GEOMETRY columns before the row is written.
+/// Index `geometries` of the row `row_id` under one held spatial guard.
 ///
-/// Fails with `DataException` for an SRID `crs` does not define, and with
-/// `MixedSrid` for a geometry in another SRID than its field's index.
-pub fn check_row_geometry(
+/// Fails with `MixedSrid` for a geometry in another SRID than its field's
+/// index. Every geometry is checked before any index changes, so a refusal
+/// changes no index.
+pub(crate) fn index_geometries(
     collection: &str,
-    columns: &[nodedb_types::columnar::ColumnDef],
-    values: &[Value],
-    spatial: &Mutex<SpatialIndexManager>,
+    row_id: &str,
+    geometries: &[(&str, SridGeometry)],
+    spatial: &mut SpatialIndexManager,
     crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
-    let geometries = row_geometries(columns, values, crs)?;
-    if geometries.is_empty() {
-        return Ok(());
-    }
-    let spatial = spatial.lock_or_recover();
     for (field, geom) in geometries.iter().filter(|(_, g)| !g.is_empty()) {
         spatial.check_srid(collection, field, geom.srid)?;
     }
+    for (field, geom) in geometries {
+        spatial.index_document(collection, field, row_id, geom, crs)?;
+    }
     Ok(())
+}
+
+/// Run `store`, the write of a row, with the row's SRID check and its
+/// spatial index entries under one spatial guard.
+///
+/// No other writer changes a tree between the check and the entries, so a
+/// stored row is always indexed. A refused geometry runs no `store`. A
+/// failed `store` changes no index. `store` must not block on the spatial
+/// lock. A row with no geometry runs `store` without the lock.
+pub(crate) fn store_with_geometries<T>(
+    collection: &str,
+    row_id: &str,
+    geometries: &[(&str, SridGeometry)],
+    spatial: &Mutex<SpatialIndexManager>,
+    crs: &CrsContext<'_>,
+    store: impl FnOnce() -> Result<T, LiteError>,
+) -> Result<T, LiteError> {
+    if geometries.is_empty() {
+        return store();
+    }
+    let mut spatial = spatial.lock_or_recover();
+    for (field, geom) in geometries.iter().filter(|(_, g)| !g.is_empty()) {
+        spatial.check_srid(collection, field, geom.srid)?;
+    }
+    let stored = store()?;
+    index_geometries(collection, row_id, geometries, &mut spatial, crs)?;
+    Ok(stored)
+}
+
+/// The spatial entries of a row indexed before its row is stored. Dropped
+/// before [`Self::keep`], it removes them, so a row write that fails or is
+/// cancelled leaves no entry behind.
+pub(crate) struct PendingGeometries<'a> {
+    spatial: &'a Mutex<SpatialIndexManager>,
+    collection: &'a str,
+    row_id: &'a str,
+    fields: Vec<&'a str>,
+}
+
+impl<'a> PendingGeometries<'a> {
+    /// Index `geometries` of the row `row_id` ahead of its write, as
+    /// [`index_geometries`] does. The SRID check and the entries take one
+    /// guard, so every later writer sees the entries.
+    ///
+    /// The caller must hold the row's primary key absent, so no stored row
+    /// owns an entry the index replaces.
+    pub(crate) fn index(
+        collection: &'a str,
+        row_id: &'a str,
+        geometries: &[(&'a str, SridGeometry)],
+        spatial: &'a Mutex<SpatialIndexManager>,
+        crs: &CrsContext<'_>,
+    ) -> Result<Self, LiteError> {
+        if !geometries.is_empty() {
+            index_geometries(
+                collection,
+                row_id,
+                geometries,
+                &mut spatial.lock_or_recover(),
+                crs,
+            )?;
+        }
+        Ok(Self {
+            spatial,
+            collection,
+            row_id,
+            fields: geometries.iter().map(|(field, _)| *field).collect(),
+        })
+    }
+
+    /// Keep the entries: the row is stored.
+    pub(crate) fn keep(mut self) {
+        self.fields.clear();
+    }
+}
+
+impl Drop for PendingGeometries<'_> {
+    fn drop(&mut self) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let mut spatial = self.spatial.lock_or_recover();
+        for field in &self.fields {
+            spatial.remove_document(self.collection, field, self.row_id);
+        }
+    }
 }
 
 /// The geometries of a row's GEOMETRY columns, with their column names,
 /// each in an SRID `crs` defines. A value that holds no geometry is
 /// skipped.
-fn row_geometries<'c>(
+///
+/// Fails with `DataException` for an SRID `crs` does not define.
+pub(crate) fn row_geometries<'c>(
     columns: &'c [nodedb_types::columnar::ColumnDef],
     values: &[Value],
     crs: &CrsContext<'_>,
@@ -156,8 +248,7 @@ pub fn index_geohash(
     else {
         return Ok(());
     };
-    let Some(hash) = crate::engine::columnar::spatial_profile::compute_geohash(&geom, crs)?
-    else {
+    let Some(hash) = crate::engine::columnar::spatial_profile::compute_geohash(&geom, crs)? else {
         return Ok(());
     };
     fts.lock_or_recover()
@@ -177,6 +268,26 @@ pub fn deindex_row_text(
 ) -> Result<(), LiteError> {
     fts.lock_or_recover()
         .remove_document_fields(collection, row_id)
+}
+
+/// Remove the R-tree entry of every GEOMETRY column of the row `row_id`.
+pub(crate) fn deindex_row_geometries(
+    collection: &str,
+    row_id: &str,
+    columns: &[nodedb_types::columnar::ColumnDef],
+    spatial: &Mutex<SpatialIndexManager>,
+) {
+    let mut fields = columns
+        .iter()
+        .filter(|col| matches!(col.column_type, ColumnType::Geometry))
+        .peekable();
+    if fields.peek().is_none() {
+        return;
+    }
+    let mut spatial = spatial.lock_or_recover();
+    for col in fields {
+        spatial.remove_document(collection, &col.name, row_id);
+    }
 }
 
 /// The text-index id of a strict or columnar row: its primary-key values,
@@ -394,9 +505,15 @@ mod tests {
         let text = Mutex::new(FtsCollectionManager::new(test_governor()));
         index_row("test", "1", &columns, &wgs, &spatial, &text, &crs()).expect("first row");
 
-        let err = check_row_geometry("test", &columns, &utm, &spatial, &crs())
-            .expect_err("the pre-write check refuses the second SRID");
+        let geometries = row_geometries(&columns, &utm, &crs()).expect("geometries");
+        let mut stored = false;
+        let err = store_with_geometries("test", "2", &geometries, &spatial, &crs(), || {
+            stored = true;
+            Ok(())
+        })
+        .expect_err("the check refuses the second SRID");
         assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
+        assert!(!stored, "a refused row is never stored");
         let err = index_row("test", "2", &columns, &utm, &spatial, &text, &crs())
             .expect_err("indexing refuses the second SRID");
         assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");

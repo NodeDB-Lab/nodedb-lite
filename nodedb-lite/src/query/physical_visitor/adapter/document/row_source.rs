@@ -46,7 +46,7 @@ fn plain_page<'s>(op: &str, source: &'s RowSource) -> Result<&'s DocumentPageSou
     let DocumentPageSource {
         collection: _,
         filters,
-        system_as_of_ms,
+        system_time,
         offset,
         limit: _,
         column_map,
@@ -54,7 +54,7 @@ fn plain_page<'s>(op: &str, source: &'s RowSource) -> Result<&'s DocumentPageSou
     if !filters.is_empty() {
         return Err(refuse(op, "a source filter"));
     }
-    if system_as_of_ms.is_some() {
+    if !system_time.is_current() {
         return Err(refuse(op, "an AS OF SYSTEM TIME source"));
     }
     if *offset != 0 {
@@ -75,16 +75,21 @@ fn refuse(op: &str, what: &str) -> LiteError {
 #[cfg(test)]
 mod tests {
     use nodedb_physical::physical_plan::{DocumentPageSource, RowSource};
-    use nodedb_types::QualifiedCollection;
+    use nodedb_types::{DatabaseId, QualifiedCollection, SystemTimeScope};
 
     use super::{copy_source, join_source};
     use crate::error::LiteError;
 
     fn page(limit: Option<usize>, filters: Vec<u8>) -> RowSource {
+        page_at(limit, filters, SystemTimeScope::Current)
+    }
+
+    fn page_at(limit: Option<usize>, filters: Vec<u8>, system_time: SystemTimeScope) -> RowSource {
         RowSource::DocumentPages(DocumentPageSource {
-            collection: QualifiedCollection::from_stored("src".to_string()),
+            collection: QualifiedCollection::from_stored(DatabaseId::DEFAULT, "src".to_string())
+                .expect("a bare name is stored form for the default database"),
             filters,
-            system_as_of_ms: None,
+            system_time,
             offset: 0,
             limit,
             column_map: Vec::new(),
@@ -103,6 +108,13 @@ mod tests {
     fn a_filtered_source_is_refused() {
         let source = page(None, vec![0x90]);
         let err = copy_source("InsertSelect", &source).expect_err("filter refused");
+        assert!(matches!(err, LiteError::Unsupported { .. }), "{err}");
+    }
+
+    #[test]
+    fn an_as_of_source_is_refused() {
+        let source = page_at(None, Vec::new(), SystemTimeScope::AsOf(1_000));
+        let err = copy_source("InsertSelect", &source).expect_err("AS OF refused");
         assert!(matches!(err, LiteError::Unsupported { .. }), "{err}");
     }
 

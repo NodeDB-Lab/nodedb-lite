@@ -6,9 +6,8 @@ use nodedb_physical::PhysicalTaskVisitor;
 use nodedb_physical::physical_plan::VectorOp;
 use nodedb_physical::physical_plan::spatial::SpatialPredicate as PhysSpatialPredicate;
 use nodedb_physical::physical_plan::{SpatialOp, TextOp};
-use nodedb_sql::temporal::{TemporalScope, ValidTime};
+use nodedb_sql::temporal::TemporalScope;
 use nodedb_sql::types::filter::Filter;
-use nodedb_types::SystemTimeScope;
 use nodedb_sql::types::query::SpatialPredicate as SqlSpatialPredicate;
 use nodedb_sql::{HybridSearchTripleVisitArgs, HybridSearchVisitArgs, SpatialScanVisitArgs};
 
@@ -17,6 +16,7 @@ use crate::query::engine::LiteQueryEngine;
 use crate::query::filter_convert::sql_filters_to_metadata;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::query::scan_filter_convert::encode_scan_filters;
+use crate::query::search_cut::search_system_time;
 use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
@@ -57,7 +57,9 @@ pub(super) fn lower_multi_vector_search<'a, S: StorageEngine + 'a>(
     query_vector: &[f32],
     top_k: usize,
     ef_search: usize,
+    temporal: &TemporalScope,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let system_time = search_system_time(temporal, collection, "multi-vector search")?;
     let op = VectorOp::MultiSearch {
         // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
         collection: nodedb_types::QualifiedCollection::new(
@@ -69,6 +71,7 @@ pub(super) fn lower_multi_vector_search<'a, S: StorageEngine + 'a>(
         ef_search,
         filter_bitmap: None,
         rls_filters: Vec::new(),
+        system_time,
     };
     let mut phys = LiteDataPlaneVisitor::new(engine);
     let fut = phys.vector(&op)?;
@@ -77,17 +80,34 @@ pub(super) fn lower_multi_vector_search<'a, S: StorageEngine + 'a>(
 
 // ── SparseSearch ─────────────────────────────────────────────────────────────
 
+/// The inputs of a `SqlPlan::SparseSearch` lowering.
+pub(super) struct SparseSearch<'a> {
+    pub collection: &'a str,
+    pub field: &'a str,
+    pub query_entries: &'a [(u32, f32)],
+    pub top_k: usize,
+    /// The statement's residual `WHERE`, applied before the `top_k` cut.
+    pub filters: &'a [Filter],
+    pub temporal: &'a TemporalScope,
+}
+
 /// Lower `SqlPlan::SparseSearch` to `VectorOp::SparseSearch`.
 ///
 /// Scoring is a dot product over the sparse inverted index; results come back
 /// as `["id", "score"]` ordered by score descending.
 pub(super) fn lower_sparse_search<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    collection: &str,
-    field: &str,
-    query_entries: &[(u32, f32)],
-    top_k: usize,
+    args: SparseSearch<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let SparseSearch {
+        collection,
+        field,
+        query_entries,
+        top_k,
+        filters,
+        temporal,
+    } = args;
+    let system_time = search_system_time(temporal, collection, "sparse search")?;
     let op = VectorOp::SparseSearch {
         // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
         collection: nodedb_types::QualifiedCollection::new(
@@ -97,6 +117,8 @@ pub(super) fn lower_sparse_search<'a, S: StorageEngine + 'a>(
         field_name: field.to_string(),
         query_entries: query_entries.to_vec(),
         top_k,
+        filters: encode_scan_filters(filters)?,
+        system_time,
     };
     let mut phys = LiteDataPlaneVisitor::new(engine);
     let fut = phys.vector(&op)?;
@@ -123,7 +145,10 @@ pub(super) fn lower_hybrid_search<'a, S: StorageEngine + 'a>(
         mode,
         fuzzy,
         score_alias,
+        temporal,
     } = args;
+    // One scope reads both legs.
+    let system_time = search_system_time(temporal, collection, "hybrid search")?;
     let op = TextOp::HybridSearch {
         // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
         collection: nodedb_types::QualifiedCollection::new(
@@ -143,6 +168,7 @@ pub(super) fn lower_hybrid_search<'a, S: StorageEngine + 'a>(
         filter_bitmap: None,
         rls_filters: Vec::new(),
         score_alias: score_alias.map(str::to_string),
+        system_time,
     };
     let mut phys = LiteDataPlaneVisitor::new(engine);
     let fut = phys.text(&op)?;
@@ -172,7 +198,10 @@ pub(super) fn lower_hybrid_search_triple<'a, S: StorageEngine + 'a>(
         fuzzy,
         rrf_k,
         score_alias,
+        temporal,
     } = args;
+    // One scope reads every leg.
+    let system_time = search_system_time(temporal, collection, "hybrid search")?;
     let op = TextOp::HybridSearchTriple {
         // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
         collection: nodedb_types::QualifiedCollection::new(
@@ -195,6 +224,7 @@ pub(super) fn lower_hybrid_search_triple<'a, S: StorageEngine + 'a>(
         filter_bitmap: None,
         rls_filters: Vec::new(),
         score_alias: score_alias.map(str::to_string),
+        system_time,
     };
     let mut phys = LiteDataPlaneVisitor::new(engine);
     let fut = phys.text(&op)?;
@@ -219,7 +249,7 @@ pub(super) fn lower_spatial_scan<'a, S: StorageEngine + 'a>(
         projection,
         temporal,
     } = args;
-    let system_time = spatial_system_time(temporal, collection)?;
+    let system_time = search_system_time(temporal, collection, "spatial scan")?;
     let attr_bytes = encode_attribute_filters(attribute_filters)?;
     let proj_cols = projection_names(projection, "spatial scan")?;
 
@@ -243,28 +273,6 @@ pub(super) fn lower_spatial_scan<'a, S: StorageEngine + 'a>(
     let mut phys = LiteDataPlaneVisitor::new(engine);
     let fut = phys.spatial(&op)?;
     Ok(Box::pin(fut))
-}
-
-/// The system time a spatial scan of `collection` reads at, as Origin
-/// plans it. A valid-time qualifier and `AS OF SYSTEM TIME NULL` fail the
-/// plan: the index holds no valid time, and a search reads one state.
-fn spatial_system_time(
-    temporal: &TemporalScope,
-    collection: &str,
-) -> Result<SystemTimeScope, LiteError> {
-    if !matches!(temporal.valid_time, ValidTime::Any) {
-        return Err(LiteError::Query(format!(
-            "spatial scan on '{collection}' cannot read AS OF VALID TIME: the index holds no \
-             valid time; filter the valid-time columns in WHERE"
-        )));
-    }
-    match temporal.system_time {
-        SystemTimeScope::AllVersions => Err(LiteError::Query(format!(
-            "spatial scan on '{collection}' cannot read AS OF SYSTEM TIME NULL: a search reads \
-             one state of the collection; name a system time"
-        ))),
-        scope => Ok(scope),
-    }
 }
 
 #[cfg(test)]
@@ -352,6 +360,7 @@ mod tests {
                 mode: nodedb_types::text_search::QueryMode::Or,
                 fuzzy: false,
                 score_alias: None,
+                temporal: &TemporalScope::default(),
             },
         );
         // Collection doesn't exist; expect a result (possibly empty or error from engine).
@@ -380,10 +389,11 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// A spatial scan at a past system time is refused with a typed
-    /// `Unsupported`. A valid-time qualifier fails the plan, as on Origin.
+    /// A spatial scan at a past system time plans, and the scan decides it
+    /// against the collection. A plain collection answers `Unsupported`. A
+    /// valid-time qualifier fails the plan, as on Origin.
     #[tokio::test]
-    async fn test_spatial_scan_refuses_a_temporal_scope() {
+    async fn test_spatial_scan_plans_a_system_time_and_refuses_valid_time() {
         let engine = make_engine().await;
         let point = SridGeometry::wgs84(Geometry::point(0.0, 0.0));
         let args = |temporal| nodedb_sql::SpatialScanVisitArgs {
@@ -401,10 +411,11 @@ mod tests {
             system_time: nodedb_types::SystemTimeScope::AsOf(1_000),
             valid_time: ValidTime::Any,
         };
-        match super::lower_spatial_scan(&engine, args(&as_of)) {
+        let planned = super::lower_spatial_scan(&engine, args(&as_of)).expect("plans");
+        match planned.await {
             Err(crate::error::LiteError::Unsupported { .. }) => {}
             Err(other) => panic!("expected Unsupported, got {other:?}"),
-            Ok(_) => panic!("expected Unsupported, got a plan"),
+            Ok(_) => panic!("expected Unsupported, got rows"),
         }
         let valid = TemporalScope {
             system_time: nodedb_types::SystemTimeScope::Current,
@@ -438,6 +449,7 @@ mod tests {
                 fuzzy: false,
                 rrf_k: (60.0, 60.0, 60.0),
                 score_alias: Some("score"),
+                temporal: &TemporalScope::default(),
             },
         );
         assert!(result.is_ok());

@@ -32,31 +32,29 @@ use super::engine::StrictEngine;
 const HISTORY_TRAILER_LEN: usize = 8;
 
 impl<S: StorageEngine> StrictEngine<S> {
-    /// Record the supersession of an old row version in the history table.
+    /// The history write that ends an old row version at `system_to`.
     ///
-    /// Called by write operations (update, delete) **before** the current row
-    /// is overwritten or deleted. Reads the existing tuple bytes and writes
-    /// them into `Namespace::StrictHistory` keyed by their system-time
-    /// ordinal, appending the `system_to` ordinal trailer.
-    pub(super) async fn record_history_supersession(
+    /// Write operations (update, delete) commit it in the same storage
+    /// batch that overwrites or deletes the current row. The entry holds the
+    /// old tuple bytes, keyed by their system-time ordinal, with the
+    /// `system_to` ordinal trailer.
+    pub(super) fn history_supersession_op(
         &self,
         collection: &str,
         pk_bytes: &[u8],
         old_tuple: &[u8],
         system_to: i64,
-    ) -> Result<(), LiteError> {
+    ) -> Result<WriteOp, LiteError> {
         // Slot 0 of the old tuple holds the ordinal the old version started
         // at. The history key stores it big-endian so keys sort by time.
         let state = self.get_state(collection)?;
         let old_values = super::crud::decode_tuple(&state, old_tuple)?;
         let system_from = super::crud::extract_system_from_values(&old_values);
-
-        let hist_key = history_key(collection, system_from, pk_bytes);
-        let hist_value = history_value(old_tuple, system_to);
-
-        self.storage
-            .put(Namespace::StrictHistory, &hist_key, &hist_value)
-            .await
+        Ok(WriteOp::Put {
+            ns: Namespace::StrictHistory,
+            key: history_key(collection, system_from, pk_bytes),
+            value: history_value(old_tuple, system_to),
+        })
     }
 
     /// Purge history rows for `collection` whose `system_to` ordinal is below

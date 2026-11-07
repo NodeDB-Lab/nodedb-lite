@@ -72,6 +72,10 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     /// Durable outbound queue for KV write sync — `None` when sync is disabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) kv_outbound: Option<Arc<crate::sync::KvOutbound<S>>>,
+    /// The array sync emitter the owning `NodeDbLite` writes through. `None`
+    /// in an engine built without a `NodeDbLite`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) array_outbound: Option<Arc<crate::sync::array::ArrayOutbound<S>>>,
 }
 
 /// Construction fields for [`LiteQueryEngine::new`].
@@ -127,6 +131,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             spatial_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
             kv_outbound: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            array_outbound: None,
         }
     }
 
@@ -146,6 +152,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_kv_outbound(&mut self, q: Arc<crate::sync::KvOutbound<S>>) {
         self.kv_outbound = Some(q);
+    }
+
+    /// Wire the array sync emitter so SQL-path array writes are sync-tracked.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_array_outbound(&mut self, q: Arc<crate::sync::array::ArrayOutbound<S>>) {
+        self.array_outbound = Some(q);
     }
 
     /// The user-defined CRS catalog.

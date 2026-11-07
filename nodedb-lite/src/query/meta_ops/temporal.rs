@@ -146,18 +146,21 @@ pub async fn handle_temporal_purge_array<S: StorageEngine>(
 }
 
 /// `EnforceTimeseriesRetention` — drop the partitions of `collection` older
-/// than `max_age_ms`.
+/// than `decided_ms - max_age_ms`.
+///
+/// `decided_ms` is the one clock read the sender took, so a repeat of the
+/// same request drops at the same cutoff.
 pub async fn handle_enforce_timeseries_retention<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     max_age_ms: i64,
+    decided_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let now_ms = crate::runtime::now_millis_i64();
     let mut ts = engine
         .timeseries
         .lock()
         .map_err(|_| LiteError::LockPoisoned)?;
-    let cutoff_ms = now_ms - max_age_ms;
+    let cutoff_ms = decided_ms.saturating_sub(max_age_ms);
     let dropped = ts.purge_before_ms(collection, cutoff_ms);
     Ok(QueryResult {
         columns: vec!["dropped_partitions".into()],

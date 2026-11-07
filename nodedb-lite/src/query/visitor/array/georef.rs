@@ -135,8 +135,8 @@ mod tests {
     #[test]
     fn georef_set_then_drop_keeps_content() {
         let crs = CrsContext::builtin_only();
-        let set = regeoref_schema("ALTER", schema(), &ArrayGeorefAlter::Set(georef()), &crs)
-            .unwrap();
+        let set =
+            regeoref_schema("ALTER", schema(), &ArrayGeorefAlter::Set(georef()), &crs).unwrap();
         let g = set.georef.as_ref().unwrap();
         assert_eq!((g.x_dim, g.y_dim), (1, 0));
         assert_eq!(
@@ -153,7 +153,10 @@ mod tests {
         let mut bad = georef();
         bad.srid = 999_999;
         let err = regeoref_schema("ALTER", schema(), &ArrayGeorefAlter::Set(bad), &crs);
-        assert!(matches!(err, Err(LiteError::DataException { .. })), "{err:?}");
+        assert!(
+            matches!(err, Err(LiteError::DataException { .. })),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -187,6 +190,9 @@ mod tests {
             }),
         };
         let err = remeta_schema("ALTER", schema(), &set);
-        assert!(matches!(err, Err(LiteError::DataException { .. })), "{err:?}");
+        assert!(
+            matches!(err, Err(LiteError::DataException { .. })),
+            "{err:?}"
+        );
     }
 }

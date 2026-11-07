@@ -13,12 +13,15 @@ use nodedb_sql::types_array::ArrayCoordLiteral;
 use nodedb_types::result::QueryResult;
 
 use crate::engine::vector::search::{
-    AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search,
+    AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search, run_vector_search_at,
 };
 use crate::error::LiteError;
+use crate::nodedb::lock_ext::LockExt;
+use crate::query::document_ops::index_reads::index_lookup;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::filter_convert::sql_filters_to_metadata;
+use crate::query::filter_convert::{sql_filters_to_metadata, sql_value_to_value};
 use crate::query::physical_visitor::execute_surrogate_scan;
+use crate::query::search_cut::{search_cut, search_system_time};
 use crate::storage::engine::StorageEngine;
 
 use super::visitor::LiteFut;
@@ -101,6 +104,31 @@ async fn build_prefilter_bitmap<S: StorageEngine>(
     Ok(Some(bitmap))
 }
 
+/// The nodes of `index_key` whose documents the secondary index on `field`
+/// matches to `probe`. The index holds the current state only, and the
+/// planner sets no index prefilter on a bitemporal collection.
+async fn index_prefilter_nodes<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    index_key: &str,
+    field: &str,
+    probe: &nodedb_types::value::Value,
+) -> Result<roaring::RoaringBitmap, LiteError> {
+    let matched = index_lookup(engine, collection, field, probe).await?;
+    let ids = engine.vector_state.vector_id_map.lock_or_recover();
+    let mut nodes = roaring::RoaringBitmap::new();
+    if let Some(index_ids) = ids.index(index_key) {
+        for row in &matched.rows {
+            if let Some(nodedb_types::value::Value::String(doc_id)) = row.first()
+                && let Some(node) = index_ids.node(doc_id)
+            {
+                nodes.insert(node);
+            }
+        }
+    }
+    Ok(nodes)
+}
+
 pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     args: VectorSearchVisitArgs<'_>,
@@ -118,7 +146,10 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
         skip_payload_fetch,
         payload_filters,
         pk_prefilter,
+        index_prefilter,
+        temporal,
     } = args;
+    let system_time = search_system_time(temporal, collection, "vector search")?;
     if pk_prefilter.is_some() {
         return Err(LiteError::Unsupported {
             detail: format!(
@@ -128,6 +159,9 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
         });
     }
     let prefilter = array_prefilter.cloned();
+    let index_probe = index_prefilter
+        .map(|p| Ok::<_, LiteError>((p.field.clone(), sql_value_to_value(&p.value)?)))
+        .transpose()?;
     // Complex QExpr predicates from FilterExpr::Expr are not serializable to the
     // vector search pre-filter; only the primitive MetadataFilter is pushed down.
     // Complex predicates are applied post-search by apply_scan_post_processing.
@@ -142,11 +176,22 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
     let query_vector = query_vector.to_vec();
     let ann_options = ann_options.to_runtime();
     Ok(Box::pin(async move {
-        let prefilter_bitmap = build_prefilter_bitmap(engine, prefilter.as_ref()).await?;
+        let cut = search_cut(engine, "vector search", &collection, system_time).await?;
         let index_key = if field.is_empty() {
             collection.clone()
         } else {
             format!("{collection}:{field}")
+        };
+        let array_bitmap = build_prefilter_bitmap(engine, prefilter.as_ref()).await?;
+        let index_bitmap = match &index_probe {
+            Some((field, probe)) => {
+                Some(index_prefilter_nodes(engine, &collection, &index_key, field, probe).await?)
+            }
+            None => None,
+        };
+        let prefilter_bitmap = match (array_bitmap, index_bitmap) {
+            (Some(a), Some(b)) => Some(a & b),
+            (a, b) => a.or(b),
         };
         let metadata_filter: Option<nodedb_types::filter::MetadataFilter> =
             if rls_filters.is_empty() {
@@ -158,29 +203,29 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
                     })?,
                 )
             };
-        let results = run_vector_search(
-            &engine.vector_state,
-            &engine.crdt,
-            VectorSearchRequest {
-                index_key: &index_key,
-                collection: &collection,
-                query: &query_vector,
-                k: top_k,
-                filter: SearchFilter {
-                    metadata: metadata_filter.as_ref(),
-                    exclude_fields: &[],
-                    prefilter_bitmap: prefilter_bitmap.as_ref(),
-                },
-                tuning: AnnTuning {
-                    options: Some(&ann_options),
-                    metric: Some(metric),
-                    ef_search: Some(ef_search),
-                },
-                skip_payload_fetch,
+        let request = VectorSearchRequest {
+            index_key: &index_key,
+            collection: &collection,
+            query: &query_vector,
+            k: top_k,
+            filter: SearchFilter {
+                metadata: metadata_filter.as_ref(),
+                exclude_fields: &[],
+                prefilter_bitmap: prefilter_bitmap.as_ref(),
             },
-        )
-        .await
-        .map_err(|e| LiteError::Query(e.to_string()))?;
+            tuning: AnnTuning {
+                options: Some(&ann_options),
+                metric: Some(metric),
+                ef_search: Some(ef_search),
+            },
+            skip_payload_fetch,
+        };
+        let results = match cut {
+            Some(at) => run_vector_search_at(&engine.vector_state, request, at).await?,
+            None => run_vector_search(&engine.vector_state, &engine.crdt, request)
+                .await
+                .map_err(|e| LiteError::Query(e.to_string()))?,
+        };
 
         let columns = vec!["id".to_string(), "distance".to_string()];
         let rows: Vec<Vec<nodedb_types::value::Value>> = results

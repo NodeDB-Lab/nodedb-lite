@@ -89,6 +89,9 @@ impl TimeseriesEngine {
             last_flushed_wal_lsn: 0,
             column_stats: HashMap::new(),
             max_system_ts: 0,
+            // Lite's `TRUNCATE` removes every partition and ends none, so
+            // every merged partition holds current rows.
+            ended_at: None,
         };
 
         let merged_partition = FlushedPartition {
@@ -216,6 +219,34 @@ mod tests {
         assert_eq!(result.total_rows, 10);
         // After compaction: 1 merged partition.
         assert_eq!(engine.partition_count("m"), 1);
+    }
+
+    /// A flushed partition and a merged one hold current rows: neither is
+    /// ended, so a read at any cut sees their rows, as Origin's meta reads.
+    #[test]
+    fn flushed_and_merged_partitions_are_not_ended() {
+        let mut engine = engine_with_threshold(2);
+        for i in 0..3 {
+            engine.ingest_metric(
+                "m",
+                "cpu",
+                vec![],
+                MetricSample {
+                    timestamp_ms: i * 10000,
+                    value: 1.0,
+                },
+            );
+            let flushed = engine.flush("m").expect("flush");
+            assert_eq!(flushed.meta.ended_at, None);
+        }
+        engine.compact_partitions("m").expect("should compact");
+        let coll = engine.collections.get("m").expect("collection");
+        assert!(!coll.partitions.is_empty());
+        for partition in &coll.partitions {
+            assert_eq!(partition.meta.ended_at, None);
+            assert!(partition.meta.open_at(None));
+            assert!(partition.meta.open_at(Some(1)));
+        }
     }
 
     #[test]

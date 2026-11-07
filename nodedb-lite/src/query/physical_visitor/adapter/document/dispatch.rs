@@ -2,10 +2,11 @@
 //! DocumentOp dispatch for the Lite physical visitor.
 
 use nodedb_physical::physical_plan::DocumentOp;
-use nodedb_types::RlsWriteCheck;
+use nodedb_types::{RlsWriteCheck, SystemTimeScope};
 
 use crate::error::LiteError;
 use crate::query::document_ops;
+use crate::query::document_ops::history_reads;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
@@ -22,8 +23,11 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
         DocumentOp::PointGet {
             collection,
             document_id,
+            surrogate: _,
+            pk_bytes: _,
             rls_filters,
-            ..
+            system_time,
+            valid_at_ms,
         } => {
             // PointGet carries no write-check slot: it never writes.
             deny_policy(
@@ -34,8 +38,10 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             )?;
             let col = collection.clone();
             let doc_id = document_id.clone();
+            let scope = *system_time;
+            let valid_at_ms = *valid_at_ms;
             Ok(Box::pin(async move {
-                document_ops::reads::point_get(engine, col.as_str(), &doc_id).await
+                history_reads::point_get_at(engine, col.as_str(), &doc_id, scope, valid_at_ms).await
             }))
         }
 
@@ -43,13 +49,53 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             collection,
             limit,
             offset,
-            ..
+            sort_keys,
+            filters,
+            distinct,
+            projection,
+            computed_columns,
+            window_functions,
+            system_time,
+            valid_at_ms,
+            prefilter,
         } => {
+            // Lite's document scan filters, offsets and limits. Every other
+            // stage changes the result, so a plan that carries one is refused.
+            let unsupported = [
+                (!sort_keys.is_empty(), "sort keys"),
+                (*distinct, "DISTINCT"),
+                (!projection.is_empty(), "a projection"),
+                (!computed_columns.is_empty(), "computed columns"),
+                (!window_functions.is_empty(), "window functions"),
+                (prefilter.is_some(), "a surrogate prefilter"),
+            ];
+            if let Some((_, what)) = unsupported.iter().find(|(present, _)| *present) {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "DocumentOp::Scan of '{}' with {what} is not supported in Lite",
+                        collection.as_str()
+                    ),
+                });
+            }
             let col = collection.clone();
+            let filters = filters.clone();
+            let scope = *system_time;
+            let valid_at_ms = *valid_at_ms;
             let limit = *limit;
             let offset = *offset;
             Ok(Box::pin(async move {
-                document_ops::reads::scan(engine, col.as_str(), limit, offset).await
+                history_reads::scan_at(
+                    engine,
+                    col.as_str(),
+                    history_reads::ScanRead {
+                        scope,
+                        valid_at_ms,
+                        filters: &filters,
+                        limit,
+                        offset,
+                    },
+                )
+                .await
             }))
         }
 
@@ -90,8 +136,10 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             value,
             limit,
             offset,
+            system_time,
             ..
         } => {
+            current_only("DocumentOp::IndexedFetch", collection.as_str(), system_time)?;
             document_index::indexed_fetch(engine, collection.as_str(), path, value, *limit, *offset)
         }
 
@@ -99,7 +147,11 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             collection,
             path,
             value,
-        } => document_index::index_lookup(engine, collection.as_str(), path, value),
+            system_time,
+        } => {
+            current_only("DocumentOp::IndexLookup", collection.as_str(), system_time)?;
+            document_index::index_lookup(engine, collection.as_str(), path, value)
+        }
 
         DocumentOp::EstimateCount { collection, .. } => {
             let col = collection.clone();
@@ -160,8 +212,14 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             collection,
             cursor,
             count,
+            system_time,
             ..
         } => {
+            current_only(
+                "DocumentOp::MaterializeScan",
+                collection.as_str(),
+                system_time,
+            )?;
             let col = collection.clone();
             let cursor = cursor.clone();
             let count = *count;
@@ -202,5 +260,91 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
                      single-node Lite engine"
                 .into(),
         }),
+    }
+}
+
+/// Refuse a read of `op` at any scope but `Current`.
+///
+/// The document index and the materialize scan hold current entries only.
+/// Lite keeps no versioned index and no clone copy cut.
+fn current_only(op: &str, collection: &str, scope: &SystemTimeScope) -> Result<(), LiteError> {
+    if scope.is_current() {
+        return Ok(());
+    }
+    Err(LiteError::Unsupported {
+        detail: format!(
+            "{op} of '{collection}' at {scope:?}: Lite reads this op at the current \
+             state only"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use nodedb_physical::physical_plan::{DocumentOp, SortKeySpec};
+    use nodedb_types::value::Value;
+    use nodedb_types::{DatabaseId, NANOS_PER_MS, QualifiedCollection, SystemTimeScope};
+
+    use super::dispatch;
+    use crate::engine::document::history::ops::{set_bitemporal, versioned_put};
+    use crate::error::LiteError;
+    use crate::query::engine::test_engine;
+
+    fn scan_at(system_time: SystemTimeScope, sort_keys: Vec<SortKeySpec>) -> DocumentOp {
+        DocumentOp::Scan {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+            limit: usize::MAX,
+            offset: 0,
+            sort_keys,
+            filters: Vec::new(),
+            distinct: false,
+            projection: Vec::new(),
+            computed_columns: Vec::new(),
+            window_functions: Vec::new(),
+            system_time,
+            valid_at_ms: None,
+            prefilter: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_document_scan_as_of_reads_the_history() {
+        let engine = test_engine().await;
+        let storage = &*engine.storage;
+        set_bitemporal(storage, "docs", true).await.expect("flag");
+        let body = nodedb_types::json_msgpack::value_to_msgpack(&Value::Object(HashMap::from([(
+            "n".to_string(),
+            Value::Integer(1),
+        )])))
+        .expect("body");
+        versioned_put(storage, "docs", "d1", &body, 100 * NANOS_PER_MS, None, None)
+            .await
+            .expect("put");
+        let op = scan_at(SystemTimeScope::AsOf(150), Vec::new());
+        let at_cut = dispatch(&engine, None, &op)
+            .expect("dispatches")
+            .await
+            .expect("scan");
+        assert_eq!(at_cut.rows.len(), 1);
+        assert_eq!(at_cut.rows[0][0], Value::String("d1".into()));
+        let op = scan_at(SystemTimeScope::AsOf(50), Vec::new());
+        let before = dispatch(&engine, None, &op)
+            .expect("dispatches")
+            .await
+            .expect("scan");
+        assert!(before.rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_document_scan_with_an_unapplied_stage_is_refused() {
+        let engine = test_engine().await;
+        let op = scan_at(
+            SystemTimeScope::Current,
+            vec![SortKeySpec::column("n".to_string(), true)],
+        );
+        let err = dispatch(&engine, None, &op).err().expect("refused");
+        assert!(matches!(err, LiteError::Unsupported { .. }), "{err}");
     }
 }

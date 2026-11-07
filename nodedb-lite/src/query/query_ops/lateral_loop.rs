@@ -11,6 +11,7 @@ use nodedb_physical::physical_plan::PhysicalPlan;
 use nodedb_physical::physical_plan::query::JoinProjection;
 use nodedb_query::scan_filter::FilterOp;
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -129,11 +130,13 @@ pub(crate) async fn execute_lateral_loop_sql<S: StorageEngine>(
 /// `outer_row_cap` (0 = uncapped), then for each outer row builds equality
 /// filters from `correlation_predicates` and scans `inner_collection`.
 /// Emits every matching inner row merged with the outer row.  Supports LEFT
-/// join semantics.
+/// join semantics. Every inner scan reads `inner_collection` at
+/// `inner_scope`.
 pub async fn execute_lateral_loop<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     outer_plan: &PhysicalPlan,
     spec: LateralLoopSpec<'_>,
+    inner_scope: SystemTimeScope,
 ) -> Result<QueryResult, LiteError> {
     let LateralLoopSpec {
         outer_alias,
@@ -174,7 +177,7 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
             });
         }
 
-        let inner_all = scan_collection(engine, inner_collection).await?;
+        let inner_all = scan_collection(engine, inner_collection, inner_scope).await?;
         let inner_rows = apply_filters(inner_all, &filters, &engine.crs_context())?;
 
         if inner_rows.is_empty() {

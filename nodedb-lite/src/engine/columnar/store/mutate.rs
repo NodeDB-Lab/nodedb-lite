@@ -25,7 +25,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         s.mutation
             .insert(values, stamp)
             .map_err(columnar_err_to_lite)?;
-        s.dirty = true;
+        s.memtable_changed();
         Ok(())
     }
 
@@ -168,7 +168,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         // Lite keeps no per-row surrogate sidecar for flushed segments.
         match s.mutation.update(old_pk, new_values, None, stamp) {
             Ok(_) => {
-                s.dirty = true;
+                s.memtable_changed();
                 Ok(true)
             }
             Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => Ok(false),

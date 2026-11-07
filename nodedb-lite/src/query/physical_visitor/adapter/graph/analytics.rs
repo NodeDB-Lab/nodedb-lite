@@ -4,25 +4,34 @@
 use std::sync::Arc;
 
 use nodedb_graph::{AlgoParams, Direction, GraphAlgorithm};
-use nodedb_mem::{EngineId, ScopedMemory};
-use nodedb_types::{DatabaseId, SystemTimeScope, TenantId};
+use nodedb_physical::physical_plan::{GraphReadScope, GraphSystemCut};
+use nodedb_types::RlsWriteCheck;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::graph_ops::{algorithms, labels, stats, temporal};
+use crate::query::graph_ops::{labels, stats, temporal};
 use crate::storage::engine::StorageEngine;
 
 use super::super::graph_resolve::resolve_collection_for_nodes;
+use super::super::policy::deny_policy;
 use super::dispatch::GraphFut;
+use super::scope::{graph_memory, read_cut};
 
+/// Run `algorithm` over `params.collection` at `scope`.
 pub(super) fn algo<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     algorithm: GraphAlgorithm,
     params: &AlgoParams,
-) -> GraphFut<'a> {
-    let csr_map = engine.csr.clone();
+    scope: &GraphReadScope,
+) -> Result<GraphFut<'a>, LiteError> {
+    let cut = read_cut("GraphOp::Algo", scope)?;
+    let storage = Arc::clone(&engine.storage);
+    let csr_map = Arc::clone(&engine.csr);
+    let memory = graph_memory(engine);
     let params = params.clone();
-    Box::pin(async move { algorithms::run_algo(&csr_map, algorithm, &params) })
+    Ok(Box::pin(async move {
+        temporal::algorithm_at(&storage, &csr_map, &memory, algorithm, &params, cut).await
+    }))
 }
 
 pub(super) fn set_node_labels<'a, S: StorageEngine + 'a>(
@@ -31,12 +40,7 @@ pub(super) fn set_node_labels<'a, S: StorageEngine + 'a>(
     labels: &[String],
 ) -> GraphFut<'a> {
     let csr_map = engine.csr.clone();
-    let memory = ScopedMemory::new(
-        Arc::clone(&engine.governor),
-        DatabaseId::DEFAULT,
-        TenantId::new(0),
-        EngineId::Graph,
-    );
+    let memory = graph_memory(engine);
     let node_id = node_id.to_owned();
     let labels = labels.to_vec();
     Box::pin(async move {
@@ -66,8 +70,8 @@ pub(super) struct TemporalNeighborsArgs<'a> {
     pub node_id: &'a str,
     pub edge_label: Option<&'a str>,
     pub direction: Direction,
-    pub system_time: &'a SystemTimeScope,
-    pub valid_at_ms: Option<i64>,
+    pub scope: &'a GraphReadScope,
+    pub rls_filters: &'a [u8],
 }
 
 pub(super) fn temporal_neighbors<'a, S: StorageEngine + 'a>(
@@ -75,33 +79,28 @@ pub(super) fn temporal_neighbors<'a, S: StorageEngine + 'a>(
     collection: &str,
     args: TemporalNeighborsArgs<'_>,
 ) -> Result<GraphFut<'a>, LiteError> {
-    // Mirror Origin: AllVersions is not supported on the graph engine.
-    if args.system_time.is_all_versions() {
+    deny_policy(
+        "GraphOp::TemporalNeighbors",
+        None,
+        &[args.rls_filters],
+        &RlsWriteCheck::NoPolicyApplies,
+    )?;
+    // The answer holds one row per base edge, so every system-time version
+    // of an edge has no row to land in. Origin answers it `Unsupported`.
+    if matches!(args.scope.system, GraphSystemCut::AllVersions) {
         return Err(LiteError::Unsupported {
-            detail: "AS OF SYSTEM TIME NULL (all-versions) is not supported on \
-                     the graph engine in Lite"
+            detail: "AS OF SYSTEM TIME NULL (all-versions) is not supported on graph neighbors"
                 .into(),
         });
     }
-    let storage = engine.storage.clone();
-    let csr_map = engine.csr.clone();
-    let memory = ScopedMemory::new(
-        Arc::clone(&engine.governor),
-        DatabaseId::DEFAULT,
-        TenantId::new(0),
-        EngineId::Graph,
-    );
+    let cut = read_cut("GraphOp::TemporalNeighbors", args.scope)?;
+    let storage = Arc::clone(&engine.storage);
+    let csr_map = Arc::clone(&engine.csr);
+    let memory = graph_memory(engine);
     let collection = collection.to_owned();
     let node_id = args.node_id.to_owned();
     let edge_label = args.edge_label.map(str::to_owned);
     let direction = args.direction;
-    // Only an explicit `AS OF SYSTEM TIME <ts>` narrows the read, at the
-    // last ordinal of `<ts>`. Every other scope reads the latest version.
-    let system_as_of: Option<i64> = match args.system_time {
-        SystemTimeScope::AsOf(_) => args.system_time.as_of_ordinal(),
-        _ => None,
-    };
-    let valid_at_ms = args.valid_at_ms;
     Ok(Box::pin(async move {
         temporal::temporal_neighbors(
             &storage,
@@ -112,51 +111,8 @@ pub(super) fn temporal_neighbors<'a, S: StorageEngine + 'a>(
                 node_id: &node_id,
                 edge_label: edge_label.as_deref(),
                 direction,
-                system_as_of,
-                valid_at_ms,
+                cut,
             },
-        )
-        .await
-    }))
-}
-
-pub(super) fn temporal_algorithm<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
-    algorithm: GraphAlgorithm,
-    params: &AlgoParams,
-    system_time: &SystemTimeScope,
-) -> Result<GraphFut<'a>, LiteError> {
-    // Mirror Origin: AllVersions is not supported on the graph engine.
-    if system_time.is_all_versions() {
-        return Err(LiteError::Unsupported {
-            detail: "AS OF SYSTEM TIME NULL (all-versions) is not supported on \
-                     the graph engine in Lite"
-                .into(),
-        });
-    }
-    let storage = engine.storage.clone();
-    let csr_map = engine.csr.clone();
-    let memory = ScopedMemory::new(
-        Arc::clone(&engine.governor),
-        DatabaseId::DEFAULT,
-        TenantId::new(0),
-        EngineId::Graph,
-    );
-    let params = params.clone();
-    // Only an explicit `AS OF SYSTEM TIME <ts>` narrows the read, at the
-    // last ordinal of `<ts>`. Every other scope reads the latest version.
-    let system_as_of: Option<i64> = match system_time {
-        SystemTimeScope::AsOf(_) => system_time.as_of_ordinal(),
-        _ => None,
-    };
-    Ok(Box::pin(async move {
-        temporal::temporal_algorithm(
-            &storage,
-            &csr_map,
-            &memory,
-            algorithm,
-            &params,
-            system_as_of,
         )
         .await
     }))
@@ -169,12 +125,7 @@ pub(super) fn graph_stats<'a, S: StorageEngine + 'a>(
 ) -> GraphFut<'a> {
     let storage = engine.storage.clone();
     let csr_map = engine.csr.clone();
-    let memory = ScopedMemory::new(
-        Arc::clone(&engine.governor),
-        DatabaseId::DEFAULT,
-        TenantId::new(0),
-        EngineId::Graph,
-    );
+    let memory = graph_memory(engine);
     let collection = collection.map(str::to_owned);
     Box::pin(async move {
         stats::graph_stats(&storage, &csr_map, &memory, collection.as_deref(), as_of).await

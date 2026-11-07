@@ -13,21 +13,25 @@ use crate::engine::vector::IndexIdMap;
 use crate::engine::vector::VectorIdMap;
 use crate::engine::vector::graph::HnswIndex;
 use crate::engine::vector::id_map::PersistedIdEntry;
+use crate::engine::vector::spans::{PersistedSpans, VectorSpans};
 use crate::storage::engine::StorageEngine;
 
-use crate::nodedb::core::types::{META_HNSW_COLLECTIONS, NodeDbLite};
+use crate::nodedb::core::types::{META_HNSW_COLLECTIONS, NodeDbLite, VECTOR_SPANS_KEY};
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Restore HNSW indices and the vector id_map from storage.
+    /// Restore HNSW indices, the vector id_map, and the node spans from
+    /// storage.
     ///
-    /// Returns `(indices, id_map)`. The id_map binds each index's nodes to
-    /// document ids and is loaded from the blob written by `flush`.
+    /// Returns `(indices, id_map, spans)`. The id_map binds each index's nodes
+    /// to document ids and is loaded from the blob written by `flush`. The
+    /// spans of an index rebuilt from durable vectors, or not restored, are
+    /// dropped: their node ids name no node of the restored index.
     /// When no id_map blob exists (first open or an earlier-layout database), the returned
     /// map is empty and vector search will fall back to HNSW integer IDs until the
     /// next flush.
     pub(in crate::nodedb::core::open) async fn restore_hnsw_indices(
         storage: &Arc<S>,
-    ) -> NodeDbResult<(HashMap<String, HnswIndex>, VectorIdMap)> {
+    ) -> NodeDbResult<(HashMap<String, HnswIndex>, VectorIdMap, VectorSpans)> {
         let mut hnsw_indices = HashMap::new();
         // Collections whose index was rebuilt from durable vectors: their
         // internal ids are freshly assigned, so the persisted `hnsw_id_map`
@@ -75,7 +79,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
         if names.is_empty() {
-            return Ok((hnsw_indices, VectorIdMap::new()));
+            return Ok((hnsw_indices, VectorIdMap::new(), VectorSpans::default()));
         }
 
         // On native targets, check if vector segment operations are available.
@@ -234,6 +238,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         let id_map = persisted_ids;
 
+        // Spans name node ids. Only an index restored from its own checkpoint
+        // keeps the node ids its spans were recorded against.
+        let mut spans = load_persisted_spans(storage.as_ref()).await;
+        for key in spans.index_keys() {
+            if !hnsw_indices.contains_key(&key) {
+                spans.forget_index(&key);
+            }
+        }
+
         // Replace stale id-map entries for any rebuilt collection. Its internal
         // ids were reassigned during the rebuild, so keeping the persisted ones
         // would map search hits to the wrong documents.
@@ -241,12 +254,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let id_map = {
             let mut id_map = id_map;
             for (name, rebuilt) in rebuilt_id_maps {
+                spans.forget_index(&name);
                 id_map.replace_index(&name, rebuilt);
             }
             id_map
         };
 
-        Ok((hnsw_indices, id_map))
+        Ok((hnsw_indices, id_map, spans))
     }
 }
 
@@ -286,6 +300,30 @@ async fn rebuild_into<S: StorageEngine>(
                 "rebuilding HNSW from durable vectors FAILED; dense retrieval is \
                  unavailable for this collection until the next write"
             );
+        }
+    }
+}
+
+/// The node spans written by `flush`. Empty when the blob is absent or
+/// unreadable. A cut then reads each live node at every cut and revives no
+/// ended node.
+async fn load_persisted_spans<S: StorageEngine>(storage: &S) -> VectorSpans {
+    let Some(envelope) = storage
+        .get(Namespace::Vector, VECTOR_SPANS_KEY)
+        .await
+        .unwrap_or(None)
+    else {
+        return VectorSpans::default();
+    };
+    let Some(bytes) = crate::storage::checksum::unwrap(&envelope) else {
+        tracing::error!("vector node spans CRC32C mismatch: discarding the vector history");
+        return VectorSpans::default();
+    };
+    match zerompk::from_msgpack::<PersistedSpans>(&bytes) {
+        Ok(entries) => VectorSpans::from_entries(entries),
+        Err(e) => {
+            tracing::error!(error = %e, "vector node spans unreadable: discarding the vector history");
+            VectorSpans::default()
         }
     }
 }

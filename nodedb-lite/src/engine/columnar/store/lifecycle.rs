@@ -113,6 +113,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                     segments: list.segments,
                     next_blob_id: list.next_blob_id,
                     dirty: false,
+                    memtable_epoch: 0,
                 })),
             );
         }

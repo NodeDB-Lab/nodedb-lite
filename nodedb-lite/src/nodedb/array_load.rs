@@ -26,6 +26,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::protocol::ArrayCellWrite;
 use nodedb_types::value::Value;
 
+use crate::engine::array::engine::CellWrite;
 use crate::error::LiteError;
 use crate::runtime::now_millis_i64;
 use crate::storage::engine::StorageEngine;
@@ -60,13 +61,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map(|(index, cell)| decode_cell(&schema, index, cell))
             .collect::<Result<Vec<_>, LiteError>>()
             .map_err(NodeDbError::from)?;
-        let count = decoded.len() as u64;
         let now = now_millis_i64();
-        for (coord, attrs) in decoded {
-            self.array_put_cell(array, coord, attrs, now, now, OPEN_UPPER)
-                .await?;
-        }
-        Ok(count)
+        let writes = decoded
+            .into_iter()
+            .map(|(coord, attrs)| CellWrite {
+                coord,
+                attrs,
+                system_from_ms: now,
+                valid_from_ms: now,
+                valid_until_ms: OPEN_UPPER,
+            })
+            .collect();
+        self.array_writer()
+            .put_cells(array, writes)
+            .await
+            .map_err(NodeDbError::from)
     }
 }
 
@@ -203,19 +212,32 @@ mod tests {
 
     #[test]
     fn values_narrow_to_their_attr_types() {
-        let (coord, attrs) =
-            decode_cell(&schema(), 0, &cell(3, Value::Integer(65535), Value::Float(0.5))).unwrap();
+        let (coord, attrs) = decode_cell(
+            &schema(),
+            0,
+            &cell(3, Value::Integer(65535), Value::Float(0.5)),
+        )
+        .unwrap();
         assert_eq!(coord, vec![CoordValue::Int64(3)]);
-        assert_eq!(attrs, vec![CellValue::UInt16(65535), CellValue::Float32(0.5)]);
+        assert_eq!(
+            attrs,
+            vec![CellValue::UInt16(65535), CellValue::Float32(0.5)]
+        );
     }
 
     #[test]
     fn each_refusal_keeps_its_class() {
         let s = schema();
         let past_width = decode_cell(&s, 0, &cell(0, Value::Integer(65536), Value::Null));
-        assert!(matches!(past_width, Err(LiteError::NumericValueOutOfRange { .. })));
+        assert!(matches!(
+            past_width,
+            Err(LiteError::NumericValueOutOfRange { .. })
+        ));
         let outside = decode_cell(&s, 0, &cell(16, Value::Null, Value::Null));
-        assert!(matches!(outside, Err(LiteError::NumericValueOutOfRange { .. })));
+        assert!(matches!(
+            outside,
+            Err(LiteError::NumericValueOutOfRange { .. })
+        ));
         let float_in_int = decode_cell(&s, 0, &cell(0, Value::Float(1.5), Value::Null));
         assert!(matches!(float_in_int, Err(LiteError::BadRequest { .. })));
         let ragged = ArrayCellWrite {
@@ -264,7 +286,10 @@ mod tests {
             .await;
         assert!(refused.is_err(), "a value past UINT16 refuses the load");
 
-        let cells = db.array_slice("scene", vec![None], None).await.expect("slice");
+        let cells = db
+            .array_slice("scene", vec![None], None)
+            .await
+            .expect("slice");
         let mut b1: Vec<CellValue> = cells.into_iter().map(|c| c.attrs[0].clone()).collect();
         b1.sort_by(|a, b| a.as_i64().cmp(&b.as_i64()));
         assert_eq!(
@@ -272,7 +297,9 @@ mod tests {
             vec![CellValue::UInt16(10), CellValue::UInt16(20)],
             "the refused load wrote none of its cells"
         );
-        let missing = db.array_put_cells("absent", vec![cell(0, Value::Null, Value::Null)]).await;
+        let missing = db
+            .array_put_cells("absent", vec![cell(0, Value::Null, Value::Null)])
+            .await;
         assert!(missing.is_err());
     }
 }

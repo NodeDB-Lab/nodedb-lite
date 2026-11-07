@@ -123,11 +123,7 @@ where
 /// Returns an empty state if no checkpoint is found.
 pub(crate) async fn restore_spatial<S>(
     storage: &S,
-) -> NodeDbResult<(
-    Vec<(String, String, Vec<u8>)>,
-    HashMap<DocKey, u64>,
-    u64,
-)>
+) -> NodeDbResult<(Vec<(String, String, Vec<u8>)>, HashMap<DocKey, u64>, u64)>
 where
     S: StorageEngine,
 {

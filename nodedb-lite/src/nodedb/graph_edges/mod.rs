@@ -4,8 +4,10 @@
 
 mod check;
 mod delete;
+mod gate;
 mod insert;
 mod revert;
 
 pub(crate) use check::check_edge_count;
+pub(crate) use gate::EdgeWriteGates;
 pub(crate) use insert::EdgeInsert;

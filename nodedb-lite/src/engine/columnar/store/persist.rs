@@ -98,7 +98,10 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
     /// Persist the state of `collection` now, changed or not. Callers that
     /// rewrite segment bytes call it, so the stamps follow the bytes.
-    pub(in crate::engine::columnar) async fn persist_state_now(&self, collection: &str) -> Result<(), LiteError> {
+    pub(in crate::engine::columnar) async fn persist_state_now(
+        &self,
+        collection: &str,
+    ) -> Result<(), LiteError> {
         let state_arc = self.lookup(collection)?;
         Self::lock_state(&state_arc)?.dirty = true;
         self.persist_state(collection).await.map(|_| ())

@@ -13,11 +13,16 @@ use crate::engine::vector::resident::lock_resident_or_create;
 use crate::engine::vector::{HnswIndex, VectorState};
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 /// Insert `embedding` into `index` as the node of `doc_id` in `index_key`,
 /// under the caller's lock on the index map. The node `doc_id` held before
 /// is tombstoned and its codec sidecar code dropped. Returns the new node id.
+///
+/// The write stamps one system-time ordinal: the new node is live from it,
+/// and the displaced node ends at it. A search at an earlier cut still reads
+/// the displaced node.
 ///
 /// Fails when the index refuses the vector; the old node then stays live.
 pub(crate) fn bind_node<S: StorageEngine>(
@@ -29,10 +34,19 @@ pub(crate) fn bind_node<S: StorageEngine>(
 ) -> Result<u32, LiteError> {
     let node = index.len() as u32;
     index.insert(embedding)?;
+    let ordinal = next_system_ordinal();
     let displaced = state
         .vector_id_map
         .lock_or_recover()
         .bind(index_key, doc_id, node);
+    {
+        let mut spans = state.node_spans.lock_or_recover();
+        let spans = spans.index_mut(index_key);
+        spans.record_live(node, doc_id, ordinal);
+        if let Some(old) = displaced {
+            spans.end(old, doc_id, ordinal);
+        }
+    }
     if let Some(old) = displaced {
         index.delete(old);
         drop_sidecar_code(state, index_key, old);
@@ -40,9 +54,10 @@ pub(crate) fn bind_node<S: StorageEngine>(
     Ok(node)
 }
 
-/// Release the node of `doc_id` in `index_key`: unbind it, tombstone it in
-/// `index` when the index is resident, and drop its codec sidecar code.
-/// Returns the released node, or `None` when `doc_id` held none.
+/// Release the node of `doc_id` in `index_key`: unbind it, end it at this
+/// write's system-time ordinal, tombstone it in `index` when the index is
+/// resident, and drop its codec sidecar code. Returns the released node, or
+/// `None` when `doc_id` held none.
 pub(crate) fn unbind_node<S: StorageEngine>(
     state: &VectorState<S>,
     index: Option<&mut HnswIndex>,
@@ -53,6 +68,11 @@ pub(crate) fn unbind_node<S: StorageEngine>(
         .vector_id_map
         .lock_or_recover()
         .unbind_doc(index_key, doc_id)?;
+    state.node_spans.lock_or_recover().index_mut(index_key).end(
+        node,
+        doc_id,
+        next_system_ordinal(),
+    );
     if let Some(index) = index {
         index.delete(node);
     }

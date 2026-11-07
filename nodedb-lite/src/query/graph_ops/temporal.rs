@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! TemporalNeighbors and TemporalAlgorithm handlers.
+//! Graph reads at a bitemporal cut, and the TemporalNeighbors and Algo
+//! handlers.
 //!
-//! Both variants operate on bitemporal edge history written by
+//! A read at a cut walks a CSR built from the edge history written by
 //! `engine::graph::history`. The history key layout is:
 //!
 //!   `{collection}:{edge_key}:{system_from_8be}`
@@ -11,7 +12,7 @@
 //! {system_to_8be}`. `system_from` and `system_to` are system-time
 //! ordinals. `system_to == i64::MAX` means "still current".
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use nodedb_graph::params::{AlgoParams, GraphAlgorithm};
@@ -19,7 +20,6 @@ use nodedb_mem::ScopedMemory;
 use nodedb_types::Namespace;
 use nodedb_types::id::EdgeId;
 use nodedb_types::result::QueryResult;
-use nodedb_types::value::Value;
 
 use crate::engine::graph::history::{self, EdgeValidTime, SYSTEM_TO_CURRENT, decode_valid_time};
 use crate::engine::graph::index::CsrIndex;
@@ -29,6 +29,62 @@ use crate::storage::engine::StorageEngine;
 use super::algorithms;
 
 const TRAILER_LEN: usize = 8;
+
+/// The CSR map of every graph collection, keyed by collection name.
+pub type CsrMap = Arc<Mutex<HashMap<String, CsrIndex>>>;
+
+/// A historical cut of the graph on both temporal axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoricalCut {
+    /// The system-time ordinal of the cut. `None` reads each edge's current
+    /// version.
+    pub system_as_of: Option<i64>,
+    /// Keep an edge only while its valid time holds this instant. `None`
+    /// keeps every valid time.
+    pub valid_at_ms: Option<i64>,
+}
+
+/// The CSR map a read at `cut` walks, and the key its graph sits under.
+///
+/// `collection: Some` builds that collection's graph. `None` builds one graph
+/// of every graph collection, as Origin does. Every collection read must be
+/// bitemporal: Lite keeps edge history only for a bitemporal collection.
+pub async fn historical_view<S: StorageEngine>(
+    storage: &Arc<S>,
+    live: &CsrMap,
+    memory: &ScopedMemory,
+    collection: Option<&str>,
+    cut: HistoricalCut,
+) -> Result<(CsrMap, String), LiteError> {
+    let names: BTreeSet<String> = match collection {
+        Some(name) => BTreeSet::from([name.to_owned()]),
+        None => {
+            let mut names: BTreeSet<String> = history::bitemporal_collections(storage.as_ref())
+                .await?
+                .into_iter()
+                .collect();
+            let map = live.lock().map_err(|_| LiteError::LockPoisoned)?;
+            names.extend(map.keys().cloned());
+            names
+        }
+    };
+    let mut snapshot = CsrIndex::new(memory.clone());
+    for name in &names {
+        if !history::is_bitemporal(storage.as_ref(), name).await? {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "a graph read at a bitemporal cut over collection '{name}': the \
+                     collection is not bitemporal, and Lite keeps edge history only for a \
+                     bitemporal collection"
+                ),
+            });
+        }
+        add_edges_at(storage, name, cut, &mut snapshot).await?;
+    }
+    let key = collection.unwrap_or_default().to_owned();
+    let view = HashMap::from([(key.clone(), snapshot)]);
+    Ok((Arc::new(Mutex::new(view)), key))
+}
 
 /// Decode the `system_to` ordinal trailer from a raw history value.
 fn decode_system_to(value: &[u8]) -> Option<i64> {
@@ -69,20 +125,23 @@ fn parse_history_edge_key(edge_key: &str) -> Option<(String, String, String)> {
         .map(|(src, dst, label)| (src.to_owned(), dst.to_owned(), label.to_owned()))
 }
 
-/// Build a snapshot CSR from history at a system-time and valid-time cut.
+/// Add to `snapshot` the edges of `collection` its history holds at `cut`.
 ///
-/// Reads all edge history for `collection` and keeps each edge's latest
-/// version visible at the system cut: `system_from <= as_of < system_to`.
-/// `system_as_of` is a system-time ordinal. `None` keeps each edge's
-/// current version. The edge enters the snapshot when that version's valid
-/// time holds `valid_at_ms`. `valid_at_ms: None` applies no valid-time filter.
-async fn build_temporal_snapshot<S: StorageEngine>(
+/// Each edge contributes its latest version visible at the system cut:
+/// `system_from <= as_of < system_to`. `cut.system_as_of: None` keeps each
+/// edge's current version. The edge enters the snapshot when that version's
+/// valid time holds `cut.valid_at_ms`. `valid_at_ms: None` applies no
+/// valid-time filter.
+async fn add_edges_at<S: StorageEngine>(
     storage: &Arc<S>,
     collection: &str,
-    system_as_of: Option<i64>,
-    valid_at_ms: Option<i64>,
-    memory: &ScopedMemory,
-) -> Result<CsrIndex, LiteError> {
+    cut: HistoricalCut,
+    snapshot: &mut CsrIndex,
+) -> Result<(), LiteError> {
+    let HistoricalCut {
+        system_as_of,
+        valid_at_ms,
+    } = cut;
     let prefix = {
         let mut p = collection.as_bytes().to_vec();
         p.push(b':');
@@ -92,8 +151,6 @@ async fn build_temporal_snapshot<S: StorageEngine>(
     let entries = storage
         .scan_prefix(Namespace::GraphHistory, &prefix)
         .await?;
-
-    let mut snapshot = CsrIndex::new(memory.clone());
 
     // Group by edge key (strip the collection prefix, the `:` separator, and
     // the trailing 8-byte timestamp).
@@ -173,7 +230,7 @@ async fn build_temporal_snapshot<S: StorageEngine>(
             })?;
     }
 
-    Ok(snapshot)
+    Ok(())
 }
 
 /// Grouped tail fields for `temporal_neighbors`, kept out of the argument
@@ -183,15 +240,14 @@ pub struct TemporalNeighborsParams<'a> {
     pub node_id: &'a str,
     pub edge_label: Option<&'a str>,
     pub direction: nodedb_graph::Direction,
-    /// The system-time ordinal of the cut. `None` reads the current edges.
-    pub system_as_of: Option<i64>,
-    pub valid_at_ms: Option<i64>,
+    /// The cut the read sees. `None` reads the live CSR.
+    pub cut: Option<HistoricalCut>,
 }
 
 /// Handle `GraphOp::TemporalNeighbors`.
 pub async fn temporal_neighbors<S: StorageEngine>(
     storage: &Arc<S>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     memory: &ScopedMemory,
     params: TemporalNeighborsParams<'_>,
 ) -> Result<QueryResult, LiteError> {
@@ -200,77 +256,62 @@ pub async fn temporal_neighbors<S: StorageEngine>(
         node_id,
         edge_label,
         direction,
-        system_as_of,
-        valid_at_ms,
+        cut,
     } = params;
-
-    // With no cut, the read is the current-state neighbors.
-    if system_as_of.is_none() && valid_at_ms.is_none() {
-        return super::traversal::neighbors(
-            csr_map,
-            collection,
-            node_id,
-            edge_label.as_slice(),
-            direction,
-        );
+    let labels = edge_label.as_slice();
+    match cut {
+        None => super::traversal::neighbors(csr_map, collection, node_id, labels, direction),
+        Some(cut) => {
+            let (view, key) =
+                historical_view(storage, csr_map, memory, Some(collection), cut).await?;
+            super::traversal::neighbors(&view, &key, node_id, labels, direction)
+        }
     }
-    // Lite keeps edge valid time only in the history of a bitemporal
-    // collection. A plain collection holds no valid time to read.
-    if valid_at_ms.is_some() && !history::is_bitemporal(storage.as_ref(), collection).await? {
-        return Err(LiteError::Unsupported {
-            detail: format!(
-                "AS OF VALID TIME on graph collection '{collection}': the collection is not \
-                 bitemporal, and Lite keeps edge valid time only in the history of a \
-                 bitemporal collection"
-            ),
-        });
-    }
-
-    let snapshot =
-        build_temporal_snapshot(storage, collection, system_as_of, valid_at_ms, memory).await?;
-
-    let nbrs = snapshot.neighbors(node_id, edge_label.as_slice(), direction);
-    let columns = vec!["label".to_string(), "neighbor".to_string()];
-    let rows = nbrs
-        .into_iter()
-        .map(|(lbl, nb)| vec![Value::String(lbl), Value::String(nb)])
-        .collect();
-
-    Ok(QueryResult {
-        columns,
-        rows,
-        rows_affected: 0,
-        command: None,
-    })
 }
 
-/// Handle `GraphOp::TemporalAlgorithm`.
-pub async fn temporal_algorithm<S: StorageEngine>(
+/// Handle `GraphOp::Algo`: run `algorithm` over `params.collection` at `cut`.
+pub async fn algorithm_at<S: StorageEngine>(
     storage: &Arc<S>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     memory: &ScopedMemory,
     algorithm: GraphAlgorithm,
     params: &AlgoParams,
-    system_as_of: Option<i64>,
+    cut: Option<HistoricalCut>,
 ) -> Result<QueryResult, LiteError> {
-    // When no as_of ordinal is provided, run against current-state CSR.
-    let Some(as_of) = system_as_of else {
+    let Some(cut) = cut else {
         return algorithms::run_algo(csr_map, algorithm, params);
     };
-
-    let snapshot =
-        build_temporal_snapshot(storage, &params.collection, Some(as_of), None, memory).await?;
-
-    // Wrap snapshot in a temporary map so run_algo can borrow it.
-    let mut tmp_map = HashMap::new();
-    tmp_map.insert(params.collection.clone(), snapshot);
-    let tmp_arc = Arc::new(Mutex::new(tmp_map));
-    algorithms::run_algo(&tmp_arc, algorithm, params)
+    let (view, _) =
+        historical_view(storage, csr_map, memory, Some(&params.collection), cut).await?;
+    algorithms::run_algo(&view, algorithm, params)
 }
 
 #[cfg(test)]
 mod tests {
+    use nodedb_types::value::Value;
+
     use super::*;
+
+    /// The graph of `collection` at `cut`.
+    async fn snapshot_at<S: StorageEngine>(
+        storage: &Arc<S>,
+        collection: &str,
+        cut: HistoricalCut,
+        memory: &ScopedMemory,
+    ) -> CsrIndex {
+        let mut snapshot = CsrIndex::new(memory.clone());
+        add_edges_at(storage, collection, cut, &mut snapshot)
+            .await
+            .unwrap();
+        snapshot
+    }
+
+    fn at(system_as_of: Option<i64>, valid_at_ms: Option<i64>) -> HistoricalCut {
+        HistoricalCut {
+            system_as_of,
+            valid_at_ms,
+        }
+    }
 
     #[test]
     fn parse_edge_key_roundtrip() {
@@ -333,9 +374,7 @@ mod tests {
         ];
         storage.batch_write(&ops).await.unwrap();
 
-        let snapshot = build_temporal_snapshot(&storage, "social", Some(2_000), None, &memory)
-            .await
-            .unwrap();
+        let snapshot = snapshot_at(&storage, "social", at(Some(2_000), None), &memory).await;
 
         assert_eq!(
             snapshot.neighbors("alice", &[], nodedb_graph::Direction::Out),
@@ -359,18 +398,116 @@ mod tests {
         let op = history::edge_insert_op("social", "a->b:E", &Value::Null, 1_000, valid).unwrap();
         storage.batch_write(&[op]).await.unwrap();
 
-        for (at, expected) in [(99, 0), (100, 1), (199, 1), (200, 0)] {
-            let snapshot = build_temporal_snapshot(&storage, "social", None, Some(at), &memory)
-                .await
-                .unwrap();
+        for (instant, expected) in [(99, 0), (100, 1), (199, 1), (200, 0)] {
+            let snapshot = snapshot_at(&storage, "social", at(None, Some(instant)), &memory).await;
             assert_eq!(
                 snapshot
                     .neighbors("a", &[], nodedb_graph::Direction::Out)
                     .len(),
                 expected,
-                "valid at {at}"
+                "valid at {instant}"
             );
         }
+    }
+
+    /// A shared harness: one bitemporal collection whose edge `a->b` lives
+    /// in `[1_000, 5_000)` and edge `a->c` from 3_000 on.
+    async fn history_fixture() -> (
+        Arc<crate::storage::pagedb_storage::PagedbStorageMem>,
+        CsrMap,
+    ) {
+        use crate::storage::pagedb_storage::PagedbStorageMem;
+
+        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
+        history::set_bitemporal(storage.as_ref(), "social", true)
+            .await
+            .unwrap();
+        let open = |from| EdgeValidTime::resolve(None, None, from).unwrap();
+        let ops = [
+            history::edge_insert_op("social", "a->b:E", &Value::Null, 1_000, open(1_000)).unwrap(),
+            history::edge_insert_op("social", "a->c:E", &Value::Null, 3_000, open(3_000)).unwrap(),
+        ];
+        storage.batch_write(&ops).await.unwrap();
+        let ended = history::edge_delete_ops(storage.as_ref(), "social", "a->b:E", 5_000)
+            .await
+            .unwrap();
+        storage.batch_write(&ended).await.unwrap();
+        (storage, Arc::new(Mutex::new(HashMap::new())))
+    }
+
+    #[tokio::test]
+    async fn temporal_neighbors_read_the_edges_at_the_cut() {
+        let (storage, live) = history_fixture().await;
+        let memory = crate::query::graph_ops::test_memory();
+        let read = |system_as_of| TemporalNeighborsParams {
+            collection: "social",
+            node_id: "a",
+            edge_label: None,
+            direction: nodedb_graph::Direction::Out,
+            cut: Some(at(Some(system_as_of), None)),
+        };
+        let neighbors_at = |ordinal| {
+            let (storage, live, memory) = (&storage, &live, &memory);
+            async move {
+                let result = temporal_neighbors(storage, live, memory, read(ordinal))
+                    .await
+                    .unwrap();
+                let mut nodes: Vec<Value> = result.rows.into_iter().map(|r| r[1].clone()).collect();
+                nodes.sort_by_key(|v| format!("{v:?}"));
+                nodes
+            }
+        };
+        assert!(neighbors_at(500).await.is_empty());
+        assert_eq!(neighbors_at(2_000).await, vec![Value::String("b".into())]);
+        assert_eq!(
+            neighbors_at(4_000).await,
+            vec![Value::String("b".into()), Value::String("c".into())]
+        );
+        assert_eq!(neighbors_at(5_000).await, vec![Value::String("c".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_cut_on_a_plain_collection_is_refused() {
+        use crate::storage::pagedb_storage::PagedbStorageMem;
+
+        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
+        let live: CsrMap = Arc::new(Mutex::new(HashMap::new()));
+        let memory = crate::query::graph_ops::test_memory();
+        let result =
+            historical_view(&storage, &live, &memory, Some("plain"), at(Some(1), None)).await;
+        assert!(matches!(result, Err(LiteError::Unsupported { .. })));
+    }
+
+    #[tokio::test]
+    async fn an_algorithm_runs_over_the_graph_at_the_cut() {
+        let (storage, live) = history_fixture().await;
+        let memory = crate::query::graph_ops::test_memory();
+        let params = AlgoParams {
+            collection: "social".into(),
+            ..AlgoParams::default()
+        };
+        let degree_rows = |ordinal| {
+            let (storage, live, memory, params) = (&storage, &live, &memory, &params);
+            async move {
+                algorithm_at(
+                    storage,
+                    live,
+                    memory,
+                    GraphAlgorithm::Degree,
+                    params,
+                    Some(at(Some(ordinal), None)),
+                )
+                .await
+                .unwrap()
+                .rows
+                .len()
+            }
+        };
+        // Before any edge the graph holds no node; at 4_000 it holds a, b, c.
+        assert_eq!(degree_rows(500).await, 0);
+        assert_eq!(degree_rows(4_000).await, 3);
+        // At 5_000 the edge a->b has ended, so only a and c remain.
+        assert_eq!(degree_rows(5_000).await, 2);
     }
 
     #[test]

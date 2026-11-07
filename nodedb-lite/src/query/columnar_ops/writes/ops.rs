@@ -268,7 +268,9 @@ pub async fn update<S: StorageEngine>(
     let stamp = system_from.unwrap_or_else(next_system_ordinal);
     let mut affected: u64 = 0;
     for (pk, new_values) in pending {
-        engine.columnar.update(collection, &pk, &new_values, stamp)?;
+        engine
+            .columnar
+            .update(collection, &pk, &new_values, stamp)?;
         index_columnar_rows(engine, collection, [new_values.as_slice()])?;
         affected += 1;
     }
@@ -490,9 +492,18 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        assert_eq!(qty_at(VersionCut::At(150)).await, vec![(100, Value::Integer(1))]);
-        assert_eq!(qty_at(VersionCut::At(250)).await, vec![(200, Value::Integer(2))]);
-        assert!(qty_at(VersionCut::At(300)).await.is_empty(), "deleted at 300");
+        assert_eq!(
+            qty_at(VersionCut::At(150)).await,
+            vec![(100, Value::Integer(1))]
+        );
+        assert_eq!(
+            qty_at(VersionCut::At(250)).await,
+            vec![(200, Value::Integer(2))]
+        );
+        assert!(
+            qty_at(VersionCut::At(300)).await.is_empty(),
+            "deleted at 300"
+        );
         assert!(qty_at(VersionCut::Current).await.is_empty());
         let mut all = qty_at(VersionCut::All).await;
         all.sort_by_key(|(from, _)| *from);

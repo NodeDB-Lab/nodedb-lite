@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -26,9 +27,10 @@ pub async fn execute_facet_counts<S: StorageEngine>(
     filters: &[u8],
     fields: &[String],
     limit_per_facet: usize,
+    scope: SystemTimeScope,
 ) -> Result<QueryResult, LiteError> {
     let parsed_filters = decode_filters(filters)?;
-    let all_rows = scan_collection(engine, collection).await?;
+    let all_rows = scan_collection(engine, collection, scope).await?;
     let rows = apply_filters(all_rows, &parsed_filters, &engine.crs_context())?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();

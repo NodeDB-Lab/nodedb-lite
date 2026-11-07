@@ -258,11 +258,7 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
 /// An UPDATE or DELETE matches the newest version of each key. Lite runs no
 /// transaction block, so a `TxnSnapshot` match, or any other scope, answers
 /// `Unsupported`.
-fn dml_match_current(
-    op: &str,
-    collection: &str,
-    scope: &SystemTimeScope,
-) -> Result<(), LiteError> {
+fn dml_match_current(op: &str, collection: &str, scope: &SystemTimeScope) -> Result<(), LiteError> {
     if scope.is_current() {
         return Ok(());
     }

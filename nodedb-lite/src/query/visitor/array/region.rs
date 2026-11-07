@@ -128,7 +128,12 @@ struct ZoneAxis {
     float: bool,
 }
 
-fn zone_axis(func: &str, name: &str, dim: &str, schema: &ArraySchema) -> Result<ZoneAxis, LiteError> {
+fn zone_axis(
+    func: &str,
+    name: &str,
+    dim: &str,
+    schema: &ArraySchema,
+) -> Result<ZoneAxis, LiteError> {
     let idx = schema
         .dims
         .iter()
@@ -299,7 +304,10 @@ mod tests {
             &schema(),
             &CrsContext::builtin_only(),
         );
-        assert!(matches!(err, Err(LiteError::ObjectNotReady { .. })), "{err:?}");
+        assert!(
+            matches!(err, Err(LiteError::ObjectNotReady { .. })),
+            "{err:?}"
+        );
     }
 
     #[test]

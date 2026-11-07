@@ -3,9 +3,12 @@
 //! Search family: vector_search/text_search/multi_vector_search/
 //! sparse_search/hybrid_search/hybrid_search_triple.
 
+use nodedb_sql::temporal::TemporalScope;
 use nodedb_sql::{
     HybridSearchTripleVisitArgs, HybridSearchVisitArgs, TextSearchVisitArgs, VectorSearchVisitArgs,
 };
+
+pub(super) use crate::query::visitor::search::SparseSearch;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -38,18 +41,16 @@ pub(super) fn multi_vector_search<'a, S: StorageEngine + 'a>(
     query_vector: &[f32],
     top_k: usize,
     ef_search: usize,
+    temporal: &TemporalScope,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_multi_vector_search(engine, collection, query_vector, top_k, ef_search)
+    lower_multi_vector_search(engine, collection, query_vector, top_k, ef_search, temporal)
 }
 
 pub(super) fn sparse_search<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    collection: &str,
-    field: &str,
-    query_entries: &[(u32, f32)],
-    top_k: usize,
+    args: SparseSearch<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_sparse_search(engine, collection, field, query_entries, top_k)
+    lower_sparse_search(engine, args)
 }
 
 pub(super) fn hybrid_search<'a, S: StorageEngine + 'a>(

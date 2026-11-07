@@ -164,6 +164,11 @@ pub(crate) async fn ensure_index_loaded<S: StorageEngine>(
                         .vector_id_map
                         .lock_or_recover()
                         .replace_index(index_key, id_map);
+                    // The rebuild renumbers the nodes and keeps no ended one.
+                    vector_state
+                        .node_spans
+                        .lock_or_recover()
+                        .forget_index(index_key);
                     index = rebuilt;
                 }
                 Err(e) => return Err(e),

@@ -191,12 +191,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 }
 
 /// The refusal for a table-shaped `what` on an array. Arrays are read with
-/// the `NDARRAY_*` table functions.
+/// the `ARRAY_*` table functions.
 fn array_refusal(what: &str) -> LiteError {
     LiteError::Unsupported {
         detail: format!(
-            "{what} is not supported on an array; read it with NDARRAY_SLICE or \
-             NDARRAY_PROJECT"
+            "{what} is not supported on an array; read it with ARRAY_SLICE, \
+             ARRAY_PROJECT, ARRAY_AGG or ARRAY_ELEMENTWISE"
         ),
     }
 }

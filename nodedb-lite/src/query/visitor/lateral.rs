@@ -3,32 +3,18 @@
 //! LateralTopK, LateralLoop.
 
 use nodedb_physical::physical_plan::SortKeySpec;
-use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::query::SortKey;
 use nodedb_sql::types_expr::SqlExpr;
 use nodedb_sql::{LateralLoopVisitArgs, LateralTopKVisitArgs};
+use nodedb_types::SystemTimeScope;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::filter_convert::sql_filters_to_metadata;
+use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
 use super::projection::join_projections;
-
-fn encode_filters(filters: &[Filter]) -> Result<Vec<u8>, LiteError> {
-    if filters.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Complex QExpr predicates are evaluated post-scan; only primitive conditions
-    // are pushed to the physical visitor via serialized MetadataFilter.
-    match sql_filters_to_metadata(filters, &[])?.meta {
-        None => Ok(Vec::new()),
-        Some(mf) => zerompk::to_msgpack_vec(&mf).map_err(|e| LiteError::Serialization {
-            detail: format!("encode lateral filters: {e}"),
-        }),
-    }
-}
 
 /// Convert a SQL `SortKey` into the physical-plan [`SortKeySpec`].
 ///
@@ -80,11 +66,25 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
         lateral_alias,
         projection,
         left_join,
+        temporal,
     } = args;
+    // The inner scan reads the statement's system time. A cut on a
+    // collection that keeps no history is refused by the scan.
+    let inner_system_time = match temporal.system_time {
+        SystemTimeScope::AllVersions => {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "LATERAL scan of '{inner_collection}' cannot read AS OF SYSTEM TIME NULL: \
+                     a top-k reads one state of the collection; name a system time"
+                ),
+            });
+        }
+        scope => scope,
+    };
     let outer_sql = outer.clone();
     let outer_alias_str = outer_alias.unwrap_or("outer").to_string();
     let inner_col = inner_collection.to_string();
-    let inner_filt_bytes = encode_filters(inner_filters)?;
+    let inner_filt_bytes = encode_scan_filters(inner_filters)?;
     let inner_ob: Vec<SortKeySpec> = inner_order_by.iter().map(sort_key_to_spec).collect();
     let inner_lim = inner_limit;
     let corr_keys = correlation_keys.to_vec();
@@ -109,6 +109,7 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
                 projection: &proj,
                 left_join: lj,
             },
+            inner_system_time,
         )
         .await
     }))
@@ -262,6 +263,7 @@ mod tests {
                 lateral_alias: "o",
                 projection: &[],
                 left_join: false,
+                temporal: nodedb_sql::temporal::TemporalScope::default(),
             },
         );
         assert!(result.is_ok());

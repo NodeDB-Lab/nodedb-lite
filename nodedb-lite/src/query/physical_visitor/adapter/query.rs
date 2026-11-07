@@ -14,12 +14,12 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::scan_collection;
 use crate::query::query_ops::{
-    aggregate::{execute_aggregate, execute_partial_aggregate},
+    aggregate::{apply_group_key_aliases, execute_aggregate, execute_partial_aggregate},
     facets::execute_facet_counts,
     joins::{
         hash::execute_hash_join,
         nested_loop::execute_nested_loop_join,
-        sort_merge::execute_sort_merge_join,
+        sort_merge::{SortMergeSpec, execute_sort_merge_join},
         spec::{CollectionSide, JoinSpec},
     },
     lateral_loop::{LateralLoopSpec, execute_lateral_loop},
@@ -31,6 +31,7 @@ use crate::storage::engine::StorageEngine;
 
 use super::LitePhysicalFut;
 use super::policy::deny_policy;
+use super::query_unsupported as unsupported;
 
 pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
@@ -49,6 +50,8 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             sub_aggregates,
             grouping_sets,
             sort_keys,
+            system_time,
+            group_key_aliases,
         } => {
             // Lite aggregates the rows of the named collection. An
             // input-sourced aggregate or a nested sub-aggregation would read
@@ -73,8 +76,10 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let limit = *limit;
             let sort_keys = sort_keys.clone();
             let grouping_sets = grouping_sets.clone();
+            let scope = *system_time;
+            let aliases = group_key_aliases.clone();
             Ok(Box::pin(async move {
-                let rows = scan_collection(engine, collection.as_str()).await?;
+                let rows = scan_collection(engine, collection.as_str(), scope).await?;
                 let mut result = execute_aggregate(
                     rows,
                     &group_by,
@@ -86,6 +91,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     &engine.crs_context(),
                 )?;
                 result.rows.truncate(limit);
+                apply_group_key_aliases(&mut result, &aliases);
                 Ok(result)
             }))
         }
@@ -95,13 +101,15 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             group_by,
             aggregates,
             filters,
+            system_time,
         } => {
             let collection = collection.clone();
             let group_by = group_by.clone();
             let aggregates = aggregates.clone();
             let filters = filters.clone();
+            let scope = *system_time;
             Ok(Box::pin(async move {
-                let rows = scan_collection(engine, collection.as_str()).await?;
+                let rows = scan_collection(engine, collection.as_str(), scope).await?;
                 execute_partial_aggregate(
                     rows,
                     &group_by,
@@ -112,9 +120,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             }))
         }
 
-        QueryOp::PartialAggregateState { .. } => Err(LiteError::Unsupported {
-            detail: "PartialAggregateState is a distributed shuffle-map op; unsupported on the single-node Lite engine".into(),
-        }),
+        QueryOp::PartialAggregateState { .. } => Err(unsupported::partial_aggregate_state()),
 
         QueryOp::HashJoin {
             left_collection,
@@ -152,8 +158,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let unsupported = [
                 (!computed_projection.is_empty(), "a computed projection"),
                 (!join_filters.is_empty(), "residual ON predicates"),
-                (left_input.is_some() || right_input.is_some(), "a resolved side input"),
-                (left_bitmap.is_some() || right_bitmap.is_some(), "a bitmap pushdown"),
+                (
+                    left_input.is_some() || right_input.is_some(),
+                    "a resolved side input",
+                ),
+                (
+                    left_bitmap.is_some() || right_bitmap.is_some(),
+                    "a bitmap pushdown",
+                ),
                 (
                     !left_scan_filters.is_empty() || !right_scan_filters.is_empty(),
                     "per-side scan filters",
@@ -196,38 +208,12 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             }))
         }
 
-        QueryOp::Exchange(_) => Err(LiteError::Unsupported {
-            detail: "Exchange is a coordinator-resolved data-movement wrapper; unsupported on the single-node Lite engine".into(),
-        }),
-
-        QueryOp::ProviderScan { .. } => Err(LiteError::Unsupported {
-            detail: "ProviderScan is coordinator-materialized catalog scan; unsupported on the single-node Lite engine".into(),
-        }),
-
-        // PostProcess is the gather-then-relational-tail wrapper the coordinator
-        // resolves onto a ProviderScan. Lite never builds one: it lowers
-        // `SqlPlan::Subquery` directly in the SQL visitor, where the same
-        // filter → offset → sort → distinct → project → limit tail runs against
-        // the materialized body.
-        QueryOp::PostProcess { .. } => Err(LiteError::Unsupported {
-            detail: "PostProcess is a coordinator-resolved subquery tail; unsupported on the single-node Lite engine".into(),
-        }),
-
-        // Origin lowers a derived-table set operation to this op so the
-        // coordinator can gather sharded children. Lite executes
-        // `SqlPlan::{Union, Intersect, Except}` in the SQL visitor
-        // (`visitor/set_ops.rs`) and never builds one.
-        QueryOp::SetOp { .. } => Err(LiteError::Unsupported {
-            detail: "SetOp is a coordinator-resolved derived-table set operation; unsupported on the single-node Lite engine".into(),
-        }),
-
-        QueryOp::ShuffleJoinConsume { .. } => Err(LiteError::Unsupported {
-            detail: "ShuffleJoinConsume is a cross-node shuffle-join consumer; unsupported on the single-node Lite engine".into(),
-        }),
-
-        QueryOp::ShuffleAggregateConsume { .. } => Err(LiteError::Unsupported {
-            detail: "ShuffleAggregateConsume is a cross-node shuffle-aggregate consumer; unsupported on the single-node Lite engine".into(),
-        }),
+        QueryOp::Exchange(_) => Err(unsupported::exchange()),
+        QueryOp::ProviderScan { .. } => Err(unsupported::provider_scan()),
+        QueryOp::PostProcess { .. } => Err(unsupported::post_process()),
+        QueryOp::SetOp { .. } => Err(unsupported::set_op()),
+        QueryOp::ShuffleJoinConsume { .. } => Err(unsupported::shuffle_join_consume()),
+        QueryOp::ShuffleAggregateConsume { .. } => Err(unsupported::shuffle_aggregate_consume()),
 
         QueryOp::NestedLoopJoin {
             left_collection,
@@ -239,6 +225,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             right_rls_filters,
             left_input,
             right_input,
+            system_time,
         } => {
             // Lite's join executors fetch each side by collection name and have
             // no per-side filter stage, so row-level-security filters cannot be
@@ -247,9 +234,10 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             // filters pass through unchanged.
             if !left_rls_filters.is_empty() || !right_rls_filters.is_empty() {
                 return Err(LiteError::Unsupported {
-                    detail: "row-level security filters on NestedLoopJoin are not supported on the \
+                    detail:
+                        "row-level security filters on NestedLoopJoin are not supported on the \
                              Lite engine"
-                        .into(),
+                            .into(),
                 });
             }
             // A resolved side carries rows the coordinator read, such as a
@@ -266,8 +254,11 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let cond = condition.clone();
             let jt = join_type.clone();
             let lim = *limit;
+            // Lite reads both by-name sides itself, at the join's one scope.
+            let scope = *system_time;
             Ok(Box::pin(async move {
-                execute_nested_loop_join(engine, lc.as_str(), rc.as_str(), &cond, &jt, lim).await
+                execute_nested_loop_join(engine, lc.as_str(), rc.as_str(), &cond, &jt, lim, scope)
+                    .await
             }))
         }
 
@@ -282,6 +273,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             right_rls_filters,
             left_input,
             right_input,
+            system_time,
         } => {
             // See `NestedLoopJoin` above: refuse rather than silently bypass an
             // RLS filter Lite cannot apply.
@@ -305,8 +297,21 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let jt = join_type.clone();
             let lim = *limit;
             let ps = *pre_sorted;
+            let scope = *system_time;
             Ok(Box::pin(async move {
-                execute_sort_merge_join(engine, lc.as_str(), rc.as_str(), &on, &jt, lim, ps).await
+                execute_sort_merge_join(
+                    engine,
+                    SortMergeSpec {
+                        left_collection: lc.as_str(),
+                        right_collection: rc.as_str(),
+                        on: &on,
+                        join_type: &jt,
+                        limit: lim,
+                        pre_sorted: ps,
+                        scope,
+                    },
+                )
+                .await
             }))
         }
 
@@ -315,13 +320,15 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             filters,
             fields,
             limit_per_facet,
+            system_time,
         } => {
             let col = collection.clone();
             let filt = filters.clone();
             let fields = fields.clone();
             let lpf = *limit_per_facet;
+            let scope = *system_time;
             Ok(Box::pin(async move {
-                execute_facet_counts(engine, col.as_str(), &filt, &fields, lpf).await
+                execute_facet_counts(engine, col.as_str(), &filt, &fields, lpf, scope).await
             }))
         }
 
@@ -333,6 +340,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             max_iterations,
             distinct,
             limit,
+            system_time,
         } => {
             let col = collection.clone();
             let bf = base_filters.clone();
@@ -341,6 +349,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let mi = *max_iterations;
             let dist = *distinct;
             let lim = *limit;
+            let scope = *system_time;
             Ok(Box::pin(async move {
                 execute_recursive_scan(
                     engine,
@@ -352,6 +361,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         max_iterations: mi,
                         distinct: dist,
                         limit: lim,
+                        scope,
                     },
                 )
                 .await
@@ -399,12 +409,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             lateral_alias,
             projection,
             left_join,
+            inner_system_time,
         } => {
             let op_clone = outer_plan.as_ref().clone();
             let oa = outer_alias.clone();
             let ic = inner_collection.clone();
             let inf = inner_filters.clone();
             let iob = inner_order_by.clone();
+            let inner_scope = *inner_system_time;
             let il = *inner_limit;
             let ck = correlation_keys.clone();
             let la = lateral_alias.clone();
@@ -425,6 +437,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         projection: &proj,
                         left_join: lj,
                     },
+                    inner_scope,
                 )
                 .await
             }))
@@ -440,7 +453,9 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             projection,
             left_join,
             outer_row_cap,
+            inner_system_time,
         } => {
+            let inner_scope = *inner_system_time;
             let op_clone = outer_plan.as_ref().clone();
             let oa = outer_alias.clone();
             let ic = inner_collection.clone();
@@ -464,6 +479,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         left_join: lj,
                         outer_row_cap: orc,
                     },
+                    inner_scope,
                 )
                 .await
             }))

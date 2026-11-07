@@ -15,8 +15,10 @@ pub mod resident;
 pub mod row;
 pub mod search;
 pub mod sidecar;
+pub mod spans;
 pub mod state;
 pub use id_map::{AttachedVectors, IndexIdMap, VectorIdMap};
+pub use spans::{IndexSpans, VectorSpans};
 pub use state::{RestoredVectorState, VectorState};
 
 #[cfg(not(target_arch = "wasm32"))]

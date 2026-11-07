@@ -115,13 +115,16 @@ pub async fn handle_list_continuous_aggregates<S: StorageEngine>(
 }
 
 /// `ApplyContinuousAggRetention` — drop materialized buckets older than each
-/// aggregate's configured retention period.
+/// aggregate's configured retention period at `decided_ms`.
+///
+/// `decided_ms` is the one clock read the sender took, so a repeat of the
+/// same request drops at the same cutoff.
 pub async fn handle_apply_continuous_agg_retention<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    decided_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let now_ms = crate::runtime::now_millis_i64();
     let mut ts = lock_ts(engine)?;
-    let dropped = ts.continuous_agg_mgr.apply_retention(now_ms);
+    let dropped = ts.continuous_agg_mgr.apply_retention(decided_ms);
     Ok(QueryResult {
         columns: vec!["dropped_buckets".into()],
         rows: vec![vec![Value::Integer(dropped as i64)]],

@@ -19,6 +19,8 @@ use crate::storage::engine::StorageEngine;
 
 /// Storage key constants.
 pub(crate) const META_HNSW_COLLECTIONS: &[u8] = b"meta:hnsw_collections";
+/// The system-time spans of every HNSW index's nodes, in `Namespace::Vector`.
+pub(crate) const VECTOR_SPANS_KEY: &[u8] = b"hnsw_spans";
 /// Legacy single-CSR checkpoint key (pre-0.1.0). Ignored on open; deleted if present.
 pub(crate) const META_CSR_LEGACY: &[u8] = b"meta:csr_checkpoint";
 /// List of collection names that have a CSR checkpoint (MessagePack Vec<String>).
@@ -37,6 +39,9 @@ pub struct NodeDbLite<S: StorageEngine> {
     pub(crate) vector_state: Arc<VectorState<S>>,
     /// Per-collection CSR graph indices, keyed by collection name.
     pub(crate) csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    /// Serializes the edge write units of each graph collection, so a
+    /// unit's revert never overwrites a concurrent unit's write.
+    pub(crate) edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates,
     /// CRDT engine for delta generation and sync.
     /// Arc-wrapped for sharing with the query engine's TableProvider.
     pub(crate) crdt: Arc<Mutex<CrdtEngine>>,

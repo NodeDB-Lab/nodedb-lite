@@ -475,6 +475,73 @@ async fn batch_insert() {
     assert_eq!(engine.count("customers").await.expect("count"), 10);
 }
 
+/// The history entries of `collection`: each key's primary-key suffix and
+/// whether the entry is a birth entry of a current row.
+async fn history_entries(storage: &MemStorage, collection: &str) -> Vec<(Vec<u8>, bool)> {
+    let prefix = format!("{collection}:");
+    let mut entries: Vec<(Vec<u8>, bool)> = storage
+        .scan_prefix(Namespace::StrictHistory, prefix.as_bytes())
+        .await
+        .expect("scan history")
+        .into_iter()
+        .map(|(key, value)| {
+            // Key: `{collection}:{system_from_8be}:{pk}`. Value ends in an
+            // 8-byte `system_to`.
+            let pk = key[prefix.len() + 9..].to_vec();
+            let trailer: [u8; 8] = value[value.len() - 8..].try_into().expect("trailer");
+            (pk, u64::from_be_bytes(trailer) == i64::MAX as u64)
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// A batch insert into a bitemporal collection writes the birth entry of
+/// each row, as one insert per row does.
+#[tokio::test]
+async fn batch_insert_writes_birth_history_on_a_bitemporal_collection() {
+    let schema = || {
+        nodedb_types::columnar::StrictSchema::new_bitemporal(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("name", ColumnType::String),
+        ])
+        .expect("valid schema")
+    };
+    let row = |id: i64| {
+        vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(i64::MAX),
+            Value::Integer(id),
+            Value::String(format!("n{id}")),
+        ]
+    };
+    let rows: Vec<Vec<Value>> = (1..=3).map(row).collect();
+
+    let single = Arc::new(MemStorage::new());
+    let engine = StrictEngine::new(Arc::clone(&single));
+    engine
+        .create_collection("h", schema())
+        .await
+        .expect("create");
+    for values in &rows {
+        engine.insert("h", values).await.expect("insert");
+    }
+
+    let batched = Arc::new(MemStorage::new());
+    let engine = StrictEngine::new(Arc::clone(&batched));
+    engine
+        .create_collection("h", schema())
+        .await
+        .expect("create");
+    engine.insert_batch("h", &rows).await.expect("batch insert");
+
+    let expected = history_entries(&single, "h").await;
+    assert_eq!(expected.len(), 3);
+    assert!(expected.iter().all(|(_, birth)| *birth));
+    assert_eq!(history_entries(&batched, "h").await, expected);
+}
+
 #[tokio::test]
 async fn drop_collection() {
     let storage = Arc::new(MemStorage::new());

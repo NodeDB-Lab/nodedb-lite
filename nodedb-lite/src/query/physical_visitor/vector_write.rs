@@ -351,6 +351,10 @@ where
             .lock_or_recover()
             .remove_index(&index_key);
         vector_state
+            .node_spans
+            .lock_or_recover()
+            .forget_index(&index_key);
+        vector_state
             .per_index_config
             .lock_or_recover()
             .remove(&index_key);

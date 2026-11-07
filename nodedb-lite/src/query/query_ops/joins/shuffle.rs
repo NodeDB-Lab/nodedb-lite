@@ -7,6 +7,7 @@
 //! The variant is fully implemented (not `unreachable!`) because valid SQL can
 //! produce a ShuffleJoin plan and must return correct rows.
 
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
@@ -25,8 +26,9 @@ pub async fn execute_shuffle_join<S: StorageEngine>(
     // target_core is ignored on Lite: all data is local, no cross-core dispatch needed.
     _target_core: usize,
 ) -> Result<QueryResult, LiteError> {
-    let left_rows = scan_collection(engine, left_collection).await?;
-    let right_rows = scan_collection(engine, right_collection).await?;
+    // A shuffle join carries no system-time scope: it reads current rows.
+    let left_rows = scan_collection(engine, left_collection, SystemTimeScope::Current).await?;
+    let right_rows = scan_collection(engine, right_collection, SystemTimeScope::Current).await?;
 
     let left_keys: Vec<String> = on.iter().map(|(l, _)| l.clone()).collect();
     let right_keys: Vec<String> = on.iter().map(|(_, r)| r.clone()).collect();

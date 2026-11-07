@@ -449,6 +449,18 @@ pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+/// Rename each group key column to its SELECT-list alias.
+///
+/// `aliases` runs parallel to the group keys, which lead the result columns.
+/// A `None` entry, or a missing one, keeps the key's own name.
+pub(crate) fn apply_group_key_aliases(result: &mut QueryResult, aliases: &[Option<String>]) {
+    for (column, alias) in result.columns.iter_mut().zip(aliases) {
+        if let Some(alias) = alias {
+            column.clone_from(alias);
+        }
+    }
+}
+
 pub(crate) fn make_columns(group_by: &[GroupKeySpec], aggregates: &[AggregateSpec]) -> Vec<String> {
     let mut cols: Vec<String> = group_by.iter().map(|s| s.output_name.clone()).collect();
     for spec in aggregates {
@@ -637,5 +649,17 @@ mod tests {
             .collect();
         got.sort_unstable();
         assert_eq!(got, vec![(2, 2), (6, 1)]);
+    }
+
+    #[test]
+    fn group_key_aliases_rename_only_the_aliased_keys() {
+        let mut result = QueryResult {
+            columns: vec!["group_key_0".into(), "region".into(), "count".into()],
+            rows: Vec::new(),
+            rows_affected: 0,
+            command: None,
+        };
+        apply_group_key_aliases(&mut result, &[Some("day".into()), None]);
+        assert_eq!(result.columns, vec!["day", "region", "count"]);
     }
 }

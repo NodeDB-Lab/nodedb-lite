@@ -2,10 +2,12 @@
 //! MetaOp dispatch for the Lite physical visitor.
 
 use nodedb_physical::physical_plan::MetaOp;
+use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::meta_ops;
+use crate::query::timeseries_ops::scope as timeseries_scope;
 use crate::storage::engine::StorageEngine;
 
 use super::LitePhysicalFut;
@@ -53,13 +55,18 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             }))
         }
         // Lite's convert probes its own per-engine stores (CRDT, strict) and
-        // decodes each with that store's schema, so the plan-level source
-        // mode carries nothing Lite acts on.
+        // decodes each with that store's schema, so the plan-level storage
+        // modes carry nothing Lite acts on. Lite runs a convert once, from its
+        // DDL, and never replays one from a log, so the generation and the
+        // incarnation, which guard a log replay, carry nothing either.
         MetaOp::ConvertCollection {
             collection,
             target_type,
             schema_json,
-            source_storage_mode: _source_storage_mode,
+            source_storage_mode: _,
+            target_storage_mode: _,
+            generation: _,
+            incarnation: _,
         } => {
             let col = collection.clone();
             let tt = target_type.clone();
@@ -105,16 +112,36 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                  (refresh {refresh_id}): refresh cuts are not supported in Lite"
             ),
         }),
-        MetaOp::ApplyContinuousAggRetention => Ok(Box::pin(async move {
-            meta_ops::handle_apply_continuous_agg_retention(engine).await
-        })),
+        MetaOp::ApplyContinuousAggRetention { decided_ms } => {
+            let decided = *decided_ms;
+            Ok(Box::pin(async move {
+                meta_ops::handle_apply_continuous_agg_retention(engine, decided).await
+            }))
+        }
+        // Lite keeps materialized buckets in memory and folds each flush as
+        // it runs. The image is the encoding of Origin's aggregate state for
+        // a mirror's bootstrap, which Lite neither holds nor decodes.
+        MetaOp::InstallAggregateImage { root, .. } => Err(LiteError::Unsupported {
+            detail: format!(
+                "MetaOp::InstallAggregateImage of '{root}' installs Origin's aggregate state \
+                 for a mirror bootstrap; unsupported on the single-node Lite engine"
+            ),
+        }),
         MetaOp::QueryAggregateWatermark { aggregate_name } => {
             let n = aggregate_name.clone();
             Ok(Box::pin(async move {
                 meta_ops::handle_query_aggregate_watermark(engine, &n).await
             }))
         }
-        MetaOp::QueryLastValues { collection } => {
+        MetaOp::QueryLastValues {
+            collection,
+            system_time,
+        } => {
+            timeseries_scope::require_current(
+                "MetaOp::QueryLastValues",
+                collection.as_str(),
+                *system_time,
+            )?;
             let col = collection.clone();
             Ok(Box::pin(async move {
                 meta_ops::handle_query_aggregate_last_values(engine, col.as_str()).await
@@ -123,7 +150,13 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         MetaOp::QueryLastValue {
             collection,
             series_id,
+            system_time,
         } => {
+            timeseries_scope::require_current(
+                "MetaOp::QueryLastValue",
+                collection.as_str(),
+                *system_time,
+            )?;
             let col = collection.clone();
             let sid = *series_id;
             Ok(Box::pin(async move {
@@ -155,10 +188,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     .await
             }))
         }
+        // Origin reads `decided_ms` only to turn the cutoff into a timeseries
+        // retention age, `decided_ms - cutoff_system_ms`, and back. Lite purges
+        // at the cutoff directly, so the cut is the same.
         MetaOp::TemporalPurgeColumnar {
             tenant_id,
             collection,
             cutoff_system_ms,
+            decided_ms: _,
             aggregates,
         } => {
             let tid = *tenant_id;
@@ -197,10 +234,12 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         MetaOp::EnforceTimeseriesRetention {
             collection,
             max_age_ms,
+            decided_ms,
             aggregates,
         } => {
             let col = collection.clone();
             let age = *max_age_ms;
+            let decided = *decided_ms;
             let aggs = aggregates.clone();
             Ok(Box::pin(async move {
                 meta_ops::require_registered_aggregates(
@@ -208,7 +247,8 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     "EnforceTimeseriesRetention",
                     &aggs,
                 )?;
-                meta_ops::handle_enforce_timeseries_retention(engine, col.as_str(), age).await
+                meta_ops::handle_enforce_timeseries_retention(engine, col.as_str(), age, decided)
+                    .await
             }))
         }
         MetaOp::AlterArray {
@@ -243,6 +283,12 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             Ok(Box::pin(async move {
                 meta_ops::handle_delete_synonym_group(engine, tid, &n).await
             }))
+        }
+        // The set is whole: every statement that starts after the replace
+        // resolves against it, as on an Origin core.
+        MetaOp::SetCustomCrsSet { set } => {
+            engine.crs.replace(set.clone());
+            Ok(Box::pin(async move { Ok(QueryResult::empty()) }))
         }
         MetaOp::RebuildIndex {
             collection,
@@ -335,13 +381,35 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 meta_ops::handle_restore_tenant_snapshot(&*storage, tid, &snap).await
             }))
         }
-        MetaOp::PurgeTenant { tenant_id } => {
-            let tid = *tenant_id;
-            let storage = engine.storage.clone();
-            Ok(Box::pin(async move {
-                meta_ops::handle_purge_tenant(&*storage, tid).await
-            }))
-        }
+        // A tenant purge runs on each data group's log, scoped to the group's
+        // vShards, and reads `ListTenantCollections` from every core first.
+        // Lite has no data group to scope it to.
+        MetaOp::PurgeTenant { tenant_id, .. } => Err(cluster_only(
+            "PurgeTenant",
+            &format!("purges tenant {tenant_id} on one data group's vShards"),
+        )),
+        MetaOp::ListTenantCollections { tenant_id } => Err(cluster_only(
+            "ListTenantCollections",
+            &format!("lists tenant {tenant_id}'s stored collections for a data-group purge"),
+        )),
+        MetaOp::PurgeDepartedVShards { .. } => Err(cluster_only(
+            "PurgeDepartedVShards",
+            "removes the rows of vShards another node now serves",
+        )),
+        // Lite hides an expired KV row on read and compacts it locally. It has
+        // no expiry wheel and no leader that proposes a reap.
+        MetaOp::KvDueExpiries { .. } => Err(cluster_only(
+            "KvDueExpiries",
+            "hands a data-group leader the KV expiries it proposes to reap",
+        )),
+        MetaOp::RefreshGraphCount { .. } => Err(cluster_only(
+            "RefreshGraphCount",
+            "counts this core's share of the graph gauges over the hosted vShards",
+        )),
+        MetaOp::QueryStorageBytes { .. } => Err(cluster_only(
+            "QueryStorageBytes",
+            "sums stored bytes per led vShard for the storage sampler",
+        )),
 
         // Per-core transaction staging overlay. These address the Origin Data
         // Plane's `CoreLoop`-owned `TxnOverlay`, which buffers not-yet-durable
@@ -349,61 +417,47 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         // its single local store (see `nodedb/collection/transaction.rs`) and
         // has no per-core overlay to stage into, mark, or roll back, so its
         // planner never emits these.
-        MetaOp::StageWrite { .. } => Err(LiteError::Unsupported {
-            detail: "StageWrite targets the Data Plane per-core transaction overlay; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
-        MetaOp::DropTxnOverlay { .. } => Err(LiteError::Unsupported {
-            detail: "DropTxnOverlay releases a Data Plane per-core transaction overlay; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
-        MetaOp::MarkSavepoint { .. } => Err(LiteError::Unsupported {
-            detail: "MarkSavepoint marks the Data Plane per-core overlay undo journals; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
-        MetaOp::RollbackToSavepoint { .. } => Err(LiteError::Unsupported {
-            detail: "RollbackToSavepoint replays Data Plane per-core overlay undo journals; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
-        MetaOp::ResolveTxn { .. } => Err(LiteError::Unsupported {
-            detail: "ResolveTxn folds staged Data Plane write plans into one redo record; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
-        MetaOp::ApplyTransactionRedo { .. } => Err(LiteError::Unsupported {
-            detail: "ApplyTransactionRedo installs a committed redo record from a vShard's \
-                     data-group log; unsupported on the single-node Lite engine"
-                .into(),
-        }),
+        MetaOp::StageWrite { .. } => Err(cluster_only(
+            "StageWrite",
+            "targets the Data Plane per-core transaction overlay",
+        )),
+        MetaOp::DropTxnOverlay { .. } => Err(cluster_only(
+            "DropTxnOverlay",
+            "releases a Data Plane per-core transaction overlay",
+        )),
+        MetaOp::MarkSavepoint { .. } => Err(cluster_only(
+            "MarkSavepoint",
+            "marks the Data Plane per-core overlay undo journals",
+        )),
+        MetaOp::RollbackToSavepoint { .. } => Err(cluster_only(
+            "RollbackToSavepoint",
+            "replays Data Plane per-core overlay undo journals",
+        )),
+        MetaOp::ResolveTxn { .. } => Err(cluster_only(
+            "ResolveTxn",
+            "folds staged Data Plane write plans into one redo record",
+        )),
+        MetaOp::ApplyTransactionRedo { .. } => Err(cluster_only(
+            "ApplyTransactionRedo",
+            "installs a committed redo record from a vShard's data-group log",
+        )),
 
         // Calvin deterministic-scheduling ops. Calvin sequences transactions
         // across a replicated log; Lite has no sequencer, Raft group, or
         // cross-core write-version registry, so these are unreachable here.
-        MetaOp::CalvinResolve { .. } => Err(LiteError::Unsupported {
-            detail: "CalvinResolve is a deterministic-scheduler op; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
-        MetaOp::CalvinDrop { .. } => Err(LiteError::Unsupported {
-            detail: "CalvinDrop is a deterministic-scheduler op; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
+        MetaOp::CalvinResolve { .. } => Err(cluster_only(
+            "CalvinResolve",
+            "is a deterministic-scheduler op",
+        )),
+        MetaOp::CalvinDrop { .. } => Err(cluster_only(
+            "CalvinDrop",
+            "is a deterministic-scheduler op",
+        )),
 
-        MetaOp::VerifyHashChain { .. } => Err(LiteError::Unsupported {
-            detail: "VerifyHashChain checks a Data Plane audit hash chain; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
-        MetaOp::HomeVersions { .. } => Err(LiteError::Unsupported {
-            detail: "HomeVersions reads the cluster write-version registry; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
+        MetaOp::VerifyHashChain { .. } => Err(cluster_only(
+            "VerifyHashChain",
+            "checks a Data Plane audit hash chain",
+        )),
         // Origin's version cleanup pass sends this to every Data Plane core.
         // Lite runs its own version purge from `NodeDbLite::flush`, at each
         // collection's horizon.
@@ -413,10 +467,209 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                  version cleanup; Lite purges versions from its own flush pass"
             ),
         }),
-        MetaOp::RestoreRedo(_) => Err(LiteError::Unsupported {
-            detail: "RestoreRedo reinstalls a cluster transaction redo record; \
-                     unsupported on the single-node Lite engine"
-                .into(),
-        }),
+        MetaOp::RestoreRedo(_) => Err(cluster_only(
+            "RestoreRedo",
+            "reinstalls a cluster transaction redo record",
+        )),
+    }
+}
+
+/// The refusal of a cluster-only `MetaOp` that `what` describes.
+fn cluster_only(op: &str, what: &str) -> LiteError {
+    LiteError::Unsupported {
+        detail: format!("MetaOp::{op} {what}; unsupported on the single-node Lite engine"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nodedb_types::timeseries::{
+        AggFunction, AggregateExpr, ContinuousAggregateDef, MetricSample, RefreshPolicy,
+    };
+    use nodedb_types::value::Value;
+    use nodedb_types::{DatabaseId, QualifiedCollection, SystemTimeScope};
+
+    use super::*;
+    use crate::query::engine::test_engine;
+
+    async fn run<S: StorageEngine>(
+        engine: &LiteQueryEngine<S>,
+        op: MetaOp,
+    ) -> Result<QueryResult, LiteError> {
+        dispatch(engine, None, &op)?.await
+    }
+
+    fn collection(name: &str) -> QualifiedCollection {
+        QualifiedCollection::new(DatabaseId::DEFAULT, name)
+    }
+
+    /// One sample every second for five minutes, from `base`.
+    fn ingest_five_minutes<S: StorageEngine>(engine: &LiteQueryEngine<S>, base: i64) {
+        let mut ts = engine.timeseries.lock().expect("timeseries lock");
+        for i in 0..300 {
+            ts.ingest_metric(
+                "cpu",
+                "cpu",
+                vec![],
+                MetricSample {
+                    timestamp_ms: base + i * 1_000,
+                    value: 1.0,
+                },
+            );
+        }
+        ts.flush("cpu").expect("flush");
+    }
+
+    fn one_minute_aggregate() -> ContinuousAggregateDef {
+        ContinuousAggregateDef {
+            database_id: DatabaseId::DEFAULT.as_u64(),
+            name: "cpu_1m".into(),
+            source: "cpu".into(),
+            bucket_interval: "60000ms".into(),
+            bucket_interval_ms: 60_000,
+            group_by: vec![],
+            aggregates: vec![AggregateExpr {
+                function: AggFunction::Count,
+                source_column: "*".into(),
+                output_column: "row_count".into(),
+            }],
+            refresh_policy: RefreshPolicy::OnFlush,
+            retention_period_ms: 120_000,
+            stale: false,
+            incarnation: nodedb_types::Hlc::ZERO,
+        }
+    }
+
+    /// Retention drops at the cutoff `decided_ms` names, never at the clock.
+    #[tokio::test]
+    async fn aggregate_retention_cuts_at_decided_ms() {
+        let engine = test_engine().await;
+        let base = 1_700_000_040_000;
+        run(
+            &engine,
+            MetaOp::RegisterContinuousAggregate {
+                def: one_minute_aggregate(),
+            },
+        )
+        .await
+        .expect("register");
+        ingest_five_minutes(&engine, base);
+
+        // At `base` every bucket is inside the 2-minute retention.
+        let kept = run(
+            &engine,
+            MetaOp::ApplyContinuousAggRetention { decided_ms: base },
+        )
+        .await
+        .expect("retention at base");
+        assert_eq!(kept.rows_affected, 0);
+
+        let dropped = run(
+            &engine,
+            MetaOp::ApplyContinuousAggRetention {
+                decided_ms: base + 5 * 60_000,
+            },
+        )
+        .await
+        .expect("retention five minutes on");
+        assert!(dropped.rows_affected > 0);
+    }
+
+    /// Timeseries retention drops at `decided_ms - max_age_ms`.
+    #[tokio::test]
+    async fn timeseries_retention_cuts_at_decided_ms() {
+        let engine = test_engine().await;
+        let base = 1_700_000_000_000;
+        ingest_five_minutes(&engine, base);
+        let retention = |decided_ms| MetaOp::EnforceTimeseriesRetention {
+            collection: collection("cpu"),
+            max_age_ms: 60_000,
+            decided_ms,
+            aggregates: Vec::new(),
+        };
+        let kept = run(&engine, retention(base))
+            .await
+            .expect("retention at base");
+        assert_eq!(kept.rows[0][0], Value::Integer(0));
+        let dropped = run(&engine, retention(base + 10 * 60_000))
+            .await
+            .expect("retention ten minutes on");
+        assert_eq!(dropped.rows[0][0], Value::Integer(1));
+    }
+
+    /// The last-value reads answer only the current scope.
+    #[tokio::test]
+    async fn last_value_at_a_cut_is_refused() {
+        let engine = test_engine().await;
+        let at_cut = MetaOp::QueryLastValue {
+            collection: collection("cpu"),
+            series_id: 0,
+            system_time: SystemTimeScope::AsOf(1_000),
+        };
+        assert!(matches!(
+            run(&engine, at_cut).await,
+            Err(LiteError::Unsupported { .. })
+        ));
+        let all_at_cut = MetaOp::QueryLastValues {
+            collection: collection("cpu"),
+            system_time: SystemTimeScope::AllVersions,
+        };
+        assert!(matches!(
+            run(&engine, all_at_cut).await,
+            Err(LiteError::Unsupported { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_custom_crs_set_replaces_the_set() {
+        let engine = test_engine().await;
+        let before = engine.crs.snapshot();
+        run(
+            &engine,
+            MetaOp::SetCustomCrsSet {
+                set: nodedb_crs::CustomCrsSet::default(),
+            },
+        )
+        .await
+        .expect("set");
+        assert!(!Arc::ptr_eq(&before, &engine.crs.snapshot()));
+    }
+
+    #[tokio::test]
+    async fn cluster_only_ops_are_refused() {
+        let engine = test_engine().await;
+        let ops = [
+            MetaOp::KvDueExpiries {
+                limit: 10,
+                skip_databases: Vec::new(),
+            },
+            MetaOp::PurgeTenant {
+                tenant_id: 0,
+                collections: vec!["cpu".into()],
+                vshards: vec![0],
+            },
+            MetaOp::ListTenantCollections { tenant_id: 0 },
+            MetaOp::InstallAggregateImage {
+                root: "cpu".into(),
+                image: Vec::new(),
+            },
+            MetaOp::RefreshGraphCount {
+                hosted_vshards: Vec::new(),
+            },
+            MetaOp::QueryStorageBytes {
+                led_vshards: Vec::new(),
+            },
+        ];
+        for op in ops {
+            assert!(
+                matches!(
+                    run(&engine, op.clone()).await,
+                    Err(LiteError::Unsupported { .. })
+                ),
+                "{op:?}"
+            );
+        }
     }
 }

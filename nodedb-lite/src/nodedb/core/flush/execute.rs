@@ -53,6 +53,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // persist KV `put`s, contradicting "persist all in-memory state".
         self.kv_flush_inner().await?;
 
+        // ── Vector and R-tree version purge ──────────────────────────────────
+        // Runs before the index checkpoints below, so they persist the purged
+        // history.
+        self.purge_index_versions().await?;
+
         let mut ops = Vec::new();
 
         // Delta entries already on disk. Restore prefers these over the bulk

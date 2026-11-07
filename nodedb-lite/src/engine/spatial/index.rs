@@ -10,11 +10,12 @@ use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
 use nodedb_mem::ScopedMemory;
-use nodedb_spatial::rtree::{RTree, RTreeEntry, TreeSrid};
+use nodedb_spatial::rtree::{RTree, RTreeEntry, TreeSrid, UNVERSIONED};
 use nodedb_types::geometry::{Srid, SridGeometry};
 use nodedb_types::{BoundingBox, geometry_bbox_in};
 
 use crate::error::LiteError;
+use crate::runtime::next_system_ordinal;
 
 /// `(collection, field, doc_id)` of one indexed geometry.
 pub type DocKey = (String, String, String);
@@ -27,11 +28,11 @@ type CheckpointData = (Vec<(String, String, Vec<u8>)>, HashMap<DocKey, u64>, u64
 /// one tree is in one SRID: the first entry fixes it.
 pub struct SpatialIndexManager {
     /// (collection_name, field_name) → R-tree.
-    indices: HashMap<(String, String), RTree>,
+    pub(super) indices: HashMap<(String, String), RTree>,
     /// `(collection, field, doc_id)` → entry ID in that field's R-tree.
     doc_to_entry: HashMap<DocKey, u64>,
     /// Inverse map: entry_id → (collection, doc_id) for scan result resolution.
-    entry_to_doc: HashMap<u64, (String, String)>,
+    pub(super) entry_to_doc: HashMap<u64, (String, String)>,
     /// Next entry ID (monotonically increasing).
     next_id: u64,
     /// Governor handle bound to the spatial engine budget. Cloned into every
@@ -61,6 +62,10 @@ impl SpatialIndexManager {
     /// document held there. An EMPTY geometry removes the entry and indexes
     /// nothing.
     ///
+    /// The write stamps one system-time ordinal: the new entry is live from
+    /// it, and the replaced entry ends at it. A read at an earlier cut still
+    /// finds the replaced entry.
+    ///
     /// Fails with `DataException` when `crs` does not define the SRID. Fails
     /// with `MixedSrid` when the field's tree holds another SRID. A refused
     /// call changes no index.
@@ -72,10 +77,36 @@ impl SpatialIndexManager {
         geometry: &SridGeometry,
         crs: &CrsContext<'_>,
     ) -> Result<(), LiteError> {
+        let ordinal = next_system_ordinal();
+        self.index_at(collection, field, doc_id, geometry, crs, ordinal)
+    }
+
+    /// [`Self::index_document`] for a rebuild from stored rows: the entry is
+    /// visible at every cut, and the replaced entry keeps no history.
+    pub fn index_document_unversioned(
+        &mut self,
+        collection: &str,
+        field: &str,
+        doc_id: &str,
+        geometry: &SridGeometry,
+        crs: &CrsContext<'_>,
+    ) -> Result<(), LiteError> {
+        self.index_at(collection, field, doc_id, geometry, crs, UNVERSIONED)
+    }
+
+    fn index_at(
+        &mut self,
+        collection: &str,
+        field: &str,
+        doc_id: &str,
+        geometry: &SridGeometry,
+        crs: &CrsContext<'_>,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
         let tree_srid = TreeSrid::resolve(geometry.srid, crs)?;
         let key = (collection.to_string(), field.to_string());
         if geometry.is_empty() {
-            self.remove_document(collection, field, doc_id);
+            self.end_document(collection, field, doc_id, ordinal);
             return Ok(());
         }
         if let Some(tree) = self.indices.get(&key)
@@ -83,7 +114,7 @@ impl SpatialIndexManager {
         {
             return Err(mixed_srid(collection, field, tree.srid(), geometry.srid));
         }
-        self.remove_document(collection, field, doc_id);
+        self.end_document(collection, field, doc_id, ordinal);
 
         let bbox = geometry_bbox_in(geometry.geometry(), tree_srid.space);
         let memory = self.memory.clone();
@@ -97,9 +128,13 @@ impl SpatialIndexManager {
             .map_err(|m| mixed_srid(collection, field, m.index, m.entry))?;
         let entry_id = self.next_id;
         self.next_id += 1;
-        tree.insert(RTreeEntry { id: entry_id, bbox });
+        tree.insert_at(RTreeEntry { id: entry_id, bbox }, ordinal);
         self.doc_to_entry.insert(
-            (collection.to_string(), field.to_string(), doc_id.to_string()),
+            (
+                collection.to_string(),
+                field.to_string(),
+                doc_id.to_string(),
+            ),
             entry_id,
         );
         self.entry_to_doc
@@ -107,14 +142,25 @@ impl SpatialIndexManager {
         Ok(())
     }
 
-    /// Remove a document's geometry from the index.
+    /// Remove a document's geometry from the index. The entry ends at this
+    /// write's system-time ordinal, so a read at an earlier cut still finds
+    /// it.
     pub fn remove_document(&mut self, collection: &str, field: &str, doc_id: &str) {
-        let doc_key = (collection.to_string(), field.to_string(), doc_id.to_string());
+        self.end_document(collection, field, doc_id, next_system_ordinal());
+    }
+
+    /// End the entry `doc_id` holds in `field` at ordinal `sys_to`.
+    fn end_document(&mut self, collection: &str, field: &str, doc_id: &str, sys_to: i64) {
+        let doc_key = (
+            collection.to_string(),
+            field.to_string(),
+            doc_id.to_string(),
+        );
         if let Some(entry_id) = self.doc_to_entry.remove(&doc_key) {
             self.entry_to_doc.remove(&entry_id);
             let key = (doc_key.0, doc_key.1);
             if let Some(tree) = self.indices.get_mut(&key) {
-                tree.delete(entry_id);
+                tree.end_at(entry_id, doc_id, sys_to);
             }
         }
     }
@@ -122,12 +168,7 @@ impl SpatialIndexManager {
     /// Refuse a geometry, written or queried, in an SRID other than the SRID
     /// of the tree of `collection.field`. No implicit transform runs. A
     /// field with no tree, or an empty tree, accepts any SRID.
-    pub fn check_srid(
-        &self,
-        collection: &str,
-        field: &str,
-        srid: Srid,
-    ) -> Result<(), LiteError> {
+    pub fn check_srid(&self, collection: &str, field: &str, srid: Srid) -> Result<(), LiteError> {
         let key = (collection.to_string(), field.to_string());
         match self.indices.get(&key) {
             Some(tree) if !tree.accepts_srid(srid) => {
@@ -326,7 +367,10 @@ impl SpatialIndexManager {
                 Some(_) => {}
                 None => tree_srid = Some(resolved),
             }
-            boxes.push((doc_id.as_str(), geometry_bbox_in(geom.geometry(), resolved.space)));
+            boxes.push((
+                doc_id.as_str(),
+                geometry_bbox_in(geom.geometry(), resolved.space),
+            ));
         }
 
         self.doc_to_entry.retain(|(coll, fld, _), entry_id| {
@@ -341,7 +385,11 @@ impl SpatialIndexManager {
             let id = self.next_id;
             self.next_id += 1;
             self.doc_to_entry.insert(
-                (collection.to_string(), field.to_string(), doc_id.to_string()),
+                (
+                    collection.to_string(),
+                    field.to_string(),
+                    doc_id.to_string(),
+                ),
                 id,
             );
             self.entry_to_doc
@@ -511,8 +559,14 @@ mod tests {
     fn a_projected_srid_indexes_in_its_grid() {
         let crs = CrsContext::builtin_only();
         let mut mgr = SpatialIndexManager::new(test_memory());
-        mgr.index_document("sites", "loc", "a", &in_srid(32650, 500_000.0, 4_000_000.0), &crs)
-            .expect("UTM 50N indexes");
+        mgr.index_document(
+            "sites",
+            "loc",
+            "a",
+            &in_srid(32650, 500_000.0, 4_000_000.0),
+            &crs,
+        )
+        .expect("UTM 50N indexes");
         let hits = mgr.search(
             "sites",
             "loc",

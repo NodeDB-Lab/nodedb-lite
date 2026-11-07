@@ -59,9 +59,27 @@ pub(in crate::engine::columnar) struct CollectionState {
     pub(in crate::engine::columnar) next_blob_id: u32,
     /// Whether `mutation` changed since its state was last persisted.
     pub(in crate::engine::columnar) dirty: bool,
+    /// Counts every change to the memtable's rows or columns. A flush
+    /// installs its segment only while the count still matches its plan.
+    pub(in crate::engine::columnar) memtable_epoch: u64,
 }
 
 impl CollectionState {
+    /// Record a change to the memtable's rows or columns. The state is
+    /// dirty after it.
+    pub(in crate::engine::columnar) fn memtable_changed(&mut self) {
+        self.memtable_epoch = self.memtable_epoch.wrapping_add(1);
+        self.dirty = true;
+    }
+
+    /// Give back `blob_id` when it is the last blob id taken. A blob id a
+    /// later take holds stays used, so blob ids never repeat.
+    pub(in crate::engine::columnar) fn return_blob_id(&mut self, blob_id: u32) {
+        if blob_id.checked_add(1) == Some(self.next_blob_id) {
+            self.next_blob_id = blob_id;
+        }
+    }
+
     /// Take the next unused blob id.
     pub(in crate::engine::columnar) fn take_blob_id(
         &mut self,

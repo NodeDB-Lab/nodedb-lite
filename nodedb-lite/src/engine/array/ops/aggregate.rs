@@ -10,13 +10,14 @@
 //! - A scalar reducer: `result`, after `group` when grouped.
 //! - A histogram: one row per bin with `bin_lo`, `bin_hi` and `count`,
 //!   zero-count bins included, after `group` when grouped.
+//! - A temporal read: one trailing `truncated_before_horizon` summary row.
 
 use std::sync::Arc;
 
+use nodedb_array::query::agg_number::AggScalar;
 use nodedb_array::query::aggregate::{
     AggOutput, AggRead, AggregateResult, Reducer, aggregate_attr, group_by_dim,
 };
-use nodedb_array::query::agg_number::AggScalar;
 use nodedb_array::query::region::ArrayRegion;
 use nodedb_physical::physical_plan::ArrayReducer;
 use nodedb_types::SurrogateBitmap;
@@ -26,8 +27,9 @@ use nodedb_types::value::Value;
 use crate::engine::array::engine::ArrayEngineState;
 use crate::engine::array::errors::array_error;
 use crate::engine::array::ops::util::cell::coord_value_to_value;
+use crate::engine::array::ops::util::horizon::push_horizon_summary;
 use crate::engine::array::ops::util::resolved::{filter_cells, resolved_tile};
-use crate::engine::array::read::ReadAt;
+use crate::engine::array::read::{ReadAt, ResolvedRead};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -67,7 +69,7 @@ pub async fn aggregate<S: StorageEngine>(
     })?;
     let region = region.unwrap_or_default();
 
-    let (schema, cells) = {
+    let (schema, read) = {
         let state = array_state.lock().await;
         let schema = state
             .arrays
@@ -76,17 +78,24 @@ pub async fn aggregate<S: StorageEngine>(
             .ok_or_else(|| LiteError::BadRequest {
                 detail: format!("array '{name}' not found"),
             })?;
-        let cells = state.resolve_cells(storage, &name, &region, at).await?;
-        (schema, cells)
+        let read = state.resolve_cells(storage, &name, &region, at).await?;
+        (schema, read)
     };
+    let ResolvedRead {
+        cells,
+        truncated_before_horizon,
+    } = read;
 
     let attr = attr_idx as usize;
-    let spec = schema.attrs.get(attr).ok_or_else(|| LiteError::BadRequest {
-        detail: format!(
-            "ARRAY_AGG: attr index {attr_idx} is out of range for the {} attrs of '{name}'",
-            schema.attrs.len()
-        ),
-    })?;
+    let spec = schema
+        .attrs
+        .get(attr)
+        .ok_or_else(|| LiteError::BadRequest {
+            detail: format!(
+                "ARRAY_AGG: attr index {attr_idx} is out of range for the {} attrs of '{name}'",
+                schema.attrs.len()
+            ),
+        })?;
     let group_dim = usize::try_from(group_by_dim_idx).ok();
     if let Some(d) = group_dim
         && d >= schema.dims.len()
@@ -107,7 +116,7 @@ pub async fn aggregate<S: StorageEngine>(
     let histogram = matches!(reducer, Reducer::Histogram(_));
 
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    let columns = match group_dim {
+    let mut columns = match group_dim {
         None => {
             push_result_rows(&name, None, aggregate_attr(&tile, attr, &read), &mut rows)?;
             result_columns(false, histogram)
@@ -120,6 +129,9 @@ pub async fn aggregate<S: StorageEngine>(
             result_columns(true, histogram)
         }
     };
+    if at.temporal {
+        push_horizon_summary(&mut columns, &mut rows, truncated_before_horizon);
+    }
     Ok(QueryResult {
         columns,
         rows,
@@ -182,4 +194,56 @@ fn push_result_rows(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::array::ops::util::fixture::{at, open, put};
+    use crate::engine::array::ops::util::horizon::HORIZON_COLUMN;
+
+    fn count(at: ReadAt) -> AggregateRequest {
+        AggregateRequest {
+            name: "a".into(),
+            attr_idx: 0,
+            reducer: ArrayReducer::Count,
+            group_by_dim: -1,
+            region: None,
+            cell_filter: None,
+            at,
+            physical: false,
+        }
+    }
+
+    /// A temporal read ends with the horizon row, set only below the
+    /// oldest version. A live read carries no horizon column.
+    #[tokio::test]
+    async fn a_temporal_aggregate_reports_the_horizon() {
+        let (state, storage) = open(&["a"]).await;
+        put(&state, &storage, "a", 1, 10, 1_000).await;
+
+        let below = aggregate(&state, &storage, count(at(Some(500))))
+            .await
+            .unwrap();
+        assert_eq!(below.columns, vec!["result", HORIZON_COLUMN]);
+        assert_eq!(
+            below.rows.last(),
+            Some(&vec![Value::Null, Value::Bool(true)])
+        );
+        assert_eq!(below.rows.len(), 2, "one result row, then the summary row");
+        assert_eq!(below.rows[0][1], Value::Null);
+
+        let above = aggregate(&state, &storage, count(at(Some(2_000))))
+            .await
+            .unwrap();
+        assert_eq!(
+            above.rows.last(),
+            Some(&vec![Value::Null, Value::Bool(false)])
+        );
+        assert_eq!(above.rows[0], vec![Value::Integer(1), Value::Null]);
+
+        let live = aggregate(&state, &storage, count(at(None))).await.unwrap();
+        assert_eq!(live.columns, vec!["result"]);
+        assert_eq!(live.rows, vec![vec![Value::Integer(1)]]);
+    }
 }

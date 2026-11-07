@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `GraphOp` dispatch entry point for the Lite physical visitor.
 //!
-//! Exhaustively matches all 22 `GraphOp` variants. `RagFusion` and `Match`
-//! are wired to their writer-2 placeholder stubs. `MatchContinuation`,
-//! `MatchVarLenResume`, `BspSuperstep`, and `WccSuperstep` are cross-shard
-//! distributed primitives with no single-node equivalent and return
-//! `LiteError::Unsupported`.
+//! Exhaustively matches every `GraphOp` variant. Each read binds its
+//! `GraphReadScope`: a walk at a cut reads the edge history of a bitemporal
+//! collection. `RagFusion` and `Match` read only the live graph.
+//! `MatchContinuation`, `MatchVarLenResume`, `BspSuperstep`, and
+//! `WccSuperstep` are cross-shard primitives with no single-node equivalent
+//! and return `LiteError::Unsupported`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -17,6 +18,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use super::scope::{ReadTarget, require_live};
 use super::{analytics, edges, fusion_match, traversal, unsupported};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,6 +78,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
         }
 
         GraphOp::Hop {
+            collection,
             start_nodes,
             edge_labels,
             direction,
@@ -83,9 +86,9 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             options,
             frontier_bitmap,
             rls_filters,
-            ..
+            scope,
         } => traversal::hop(
-            engine,
+            ReadTarget::new(engine, "GraphOp::Hop", collection.as_ref(), scope)?,
             start_nodes,
             traversal::HopArgs {
                 edge_labels,
@@ -98,14 +101,22 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
         )?,
 
         GraphOp::Neighbors {
+            collection,
             node_id,
             edge_labels,
             direction,
             rls_filters,
-            ..
-        } => traversal::neighbors(engine, node_id, edge_labels, *direction, rls_filters)?,
+            scope,
+        } => traversal::neighbors(
+            ReadTarget::new(engine, "GraphOp::Neighbors", collection.as_ref(), scope)?,
+            node_id,
+            edge_labels,
+            *direction,
+            rls_filters,
+        )?,
 
         GraphOp::NeighborsMulti {
+            collection,
             node_ids,
             edge_labels,
             direction,
@@ -113,20 +124,28 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             rls_filters,
             edge_predicate,
             with_properties,
-            ..
+            scope,
         } => {
             traversal::check_neighbors_multi_supported(edge_predicate, *with_properties)?;
             traversal::neighbors_multi(
-                engine,
+                ReadTarget::new(
+                    engine,
+                    "GraphOp::NeighborsMulti",
+                    collection.as_ref(),
+                    scope,
+                )?,
                 node_ids,
-                edge_labels,
-                *direction,
-                *max_results,
-                rls_filters,
+                traversal::NeighborsMultiArgs {
+                    edge_labels,
+                    direction: *direction,
+                    max_results: *max_results,
+                    rls_filters,
+                },
             )?
         }
 
         GraphOp::Path {
+            collection,
             src,
             dst,
             edge_labels,
@@ -134,9 +153,9 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             options,
             frontier_bitmap,
             rls_filters,
-            ..
+            scope,
         } => traversal::path(
-            engine,
+            ReadTarget::new(engine, "GraphOp::Path", collection.as_ref(), scope)?,
             src,
             dst,
             traversal::PathArgs {
@@ -149,26 +168,32 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
         )?,
 
         GraphOp::Subgraph {
+            collection,
             start_nodes,
             edge_labels,
             depth,
             options,
             rls_filters,
-            ..
+            scope,
         } => traversal::subgraph(
-            engine,
+            ReadTarget::new(engine, "GraphOp::Subgraph", collection.as_ref(), scope)?,
             start_nodes,
-            edge_labels,
-            *depth,
-            options,
-            rls_filters,
+            traversal::SubgraphArgs {
+                edge_labels,
+                depth: *depth,
+                options,
+                rls_filters,
+            },
         )?,
 
         // Lite holds its whole graph in one engine, so every stage runs over
         // it. The export and gathered stages are Origin's cross-core plans.
         GraphOp::Algo {
-            algorithm, params, ..
-        } => analytics::algo(engine, *algorithm, params),
+            algorithm,
+            params,
+            stage: _,
+            scope,
+        } => analytics::algo(engine, *algorithm, params, scope)?,
 
         GraphOp::SetNodeLabels { node_id, labels } => {
             analytics::set_node_labels(engine, node_id, labels)
@@ -183,9 +208,8 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             node_id,
             edge_label,
             direction,
-            system_time,
-            valid_at_ms,
-            ..
+            scope,
+            rls_filters,
         } => analytics::temporal_neighbors(
             engine,
             collection.as_str(),
@@ -193,16 +217,10 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
                 node_id,
                 edge_label: edge_label.as_deref(),
                 direction: *direction,
-                system_time,
-                valid_at_ms: *valid_at_ms,
+                scope,
+                rls_filters,
             },
         )?,
-
-        GraphOp::TemporalAlgorithm {
-            algorithm,
-            params,
-            system_time,
-        } => analytics::temporal_algorithm(engine, *algorithm, params, system_time)?,
 
         GraphOp::Stats { collection, as_of } => {
             analytics::graph_stats(engine, collection.as_ref().map(|c| c.as_str()), *as_of)
@@ -223,7 +241,13 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             bm25_query,
             bm25_field,
             stage,
+            scope,
         } => {
+            require_live(
+                "GraphOp::RagFusion",
+                scope,
+                "its vector and text legs read current state",
+            )?;
             if !matches!(stage, RagStage::Local) {
                 return Err(LiteError::BadRequest {
                     detail: format!(
@@ -284,12 +308,140 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         GraphOp::WccSuperstep(_) => Box::pin(async move { Err(unsupported::wcc_superstep()) }),
 
+        // `cluster_mode` emits cross-shard frontier candidates. Lite holds
+        // every node, so its MATCH output is the non-cluster output.
         GraphOp::Match {
             query,
             frontier_bitmap,
-            ..
-        } => fusion_match::graph_match(engine, query, frontier_bitmap.as_ref()),
+            cluster_mode: _,
+            scope,
+        } => {
+            require_live(
+                "GraphOp::Match",
+                scope,
+                "a WHERE predicate on a node field reads the current document",
+            )?;
+            fusion_match::graph_match(engine, query, frontier_bitmap.as_ref())
+        }
     };
 
     Ok(fut)
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_graph::{AlgoParams, Direction, GraphAlgorithm};
+    use nodedb_physical::physical_plan::{AlgoStage, GraphReadScope, GraphSystemCut};
+    use nodedb_types::value::Value;
+    use nodedb_types::{DatabaseId, QualifiedCollection};
+
+    use super::*;
+    use crate::engine::graph::history::{self, EdgeValidTime};
+    use crate::query::engine::test_engine;
+    use crate::storage::engine::StorageEngine;
+
+    fn at(ordinal: i64) -> GraphReadScope {
+        GraphReadScope::at_installed_cut(ordinal, None)
+    }
+
+    /// Edge `a->b` lives in `[1_000, 5_000)` of bitemporal `social`.
+    async fn seed<S: StorageEngine>(engine: &LiteQueryEngine<S>) {
+        let storage = engine.storage.as_ref();
+        history::set_bitemporal(storage, "social", true)
+            .await
+            .unwrap();
+        let open = EdgeValidTime::resolve(None, None, 1_000).unwrap();
+        let insert =
+            history::edge_insert_op("social", "a->b:E", &Value::Null, 1_000, open).unwrap();
+        storage.batch_write(&[insert]).await.unwrap();
+        let ended = history::edge_delete_ops(storage, "social", "a->b:E", 5_000)
+            .await
+            .unwrap();
+        storage.batch_write(&ended).await.unwrap();
+    }
+
+    async fn neighbor_count<S: StorageEngine>(engine: &LiteQueryEngine<S>, op: GraphOp) -> usize {
+        dispatch(engine, &op).unwrap().await.unwrap().rows.len()
+    }
+
+    #[tokio::test]
+    async fn neighbors_read_the_edges_at_the_cut() {
+        let engine = test_engine().await;
+        seed(&engine).await;
+        let temporal = |scope| GraphOp::TemporalNeighbors {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "social"),
+            node_id: "a".into(),
+            edge_label: None,
+            direction: Direction::Out,
+            scope,
+            rls_filters: Vec::new(),
+        };
+        assert_eq!(neighbor_count(&engine, temporal(at(2_000))).await, 1);
+        assert_eq!(neighbor_count(&engine, temporal(at(6_000))).await, 0);
+
+        let plain = |scope| GraphOp::Neighbors {
+            collection: Some(QualifiedCollection::new(DatabaseId::DEFAULT, "social")),
+            node_id: "a".into(),
+            edge_labels: Vec::new(),
+            direction: Direction::Out,
+            rls_filters: Vec::new(),
+            scope,
+        };
+        assert_eq!(neighbor_count(&engine, plain(at(2_000))).await, 1);
+        assert_eq!(neighbor_count(&engine, plain(at(500))).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_algorithm_runs_at_the_cut() {
+        let engine = test_engine().await;
+        seed(&engine).await;
+        let degree = |scope| GraphOp::Algo {
+            algorithm: GraphAlgorithm::Degree,
+            params: AlgoParams {
+                collection: "social".into(),
+                ..AlgoParams::default()
+            },
+            stage: AlgoStage::Local,
+            scope,
+        };
+        assert_eq!(neighbor_count(&engine, degree(at(2_000))).await, 2);
+        assert_eq!(neighbor_count(&engine, degree(at(6_000))).await, 0);
+    }
+
+    #[tokio::test]
+    async fn refused_cuts() {
+        let engine = test_engine().await;
+        seed(&engine).await;
+        let neighbors = |system| GraphOp::TemporalNeighbors {
+            collection: QualifiedCollection::new(DatabaseId::DEFAULT, "social"),
+            node_id: "a".into(),
+            edge_label: None,
+            direction: Direction::Out,
+            scope: GraphReadScope {
+                system,
+                valid_at_ms: None,
+                cut_marker: 0,
+            },
+            rls_filters: Vec::new(),
+        };
+        for system in [
+            GraphSystemCut::TxnSnapshot(2_000),
+            GraphSystemCut::AllVersions,
+        ] {
+            assert!(matches!(
+                dispatch(&engine, &neighbors(system)),
+                Err(LiteError::Unsupported { .. })
+            ));
+        }
+        let unmarked_plain = GraphOp::Neighbors {
+            collection: Some(QualifiedCollection::new(DatabaseId::DEFAULT, "plain")),
+            node_id: "a".into(),
+            edge_labels: Vec::new(),
+            direction: Direction::Out,
+            rls_filters: Vec::new(),
+            scope: at(2_000),
+        };
+        let result = dispatch(&engine, &unmarked_plain).unwrap().await;
+        assert!(matches!(result, Err(LiteError::Unsupported { .. })));
+    }
 }

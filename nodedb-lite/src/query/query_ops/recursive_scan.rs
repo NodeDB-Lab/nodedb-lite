@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -30,6 +31,8 @@ pub struct RecursiveScanSpec<'a> {
     pub max_iterations: usize,
     pub distinct: bool,
     pub limit: usize,
+    /// The system-time scope the collection is read at, once for every step.
+    pub scope: SystemTimeScope,
 }
 
 /// Iterative fixed-point CTE scan over a collection.
@@ -49,12 +52,13 @@ pub async fn execute_recursive_scan<S: StorageEngine>(
         max_iterations,
         distinct,
         limit,
+        scope,
     } = spec;
     let base_parsed = decode_filters(base_filters)?;
     let rec_parsed = decode_filters(recursive_filters)?;
 
     // All rows in the collection (scanned once; re-filtered each iteration).
-    let full_collection = scan_collection(engine, collection).await?;
+    let full_collection = scan_collection(engine, collection, scope).await?;
 
     // Anchor: base case rows.
     let anchor = apply_filters(full_collection.clone(), &base_parsed, &engine.crs_context())?;

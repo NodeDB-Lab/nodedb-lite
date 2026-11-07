@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -23,9 +24,10 @@ pub async fn execute_nested_loop_join<S: StorageEngine>(
     condition: &[u8],
     join_type: &str,
     limit: usize,
+    scope: SystemTimeScope,
 ) -> Result<QueryResult, LiteError> {
-    let left_rows = scan_collection(engine, left_collection).await?;
-    let right_rows = scan_collection(engine, right_collection).await?;
+    let left_rows = scan_collection(engine, left_collection, scope).await?;
+    let right_rows = scan_collection(engine, right_collection, scope).await?;
 
     let filters: Vec<ScanFilter> = if condition.is_empty() {
         Vec::new()

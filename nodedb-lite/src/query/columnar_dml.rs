@@ -186,7 +186,10 @@ pub async fn update_columnar<S: StorageEngine>(
     let stamp = crate::runtime::next_system_ordinal();
     let mut written: Vec<Vec<Value>> = Vec::with_capacity(planned.len());
     for (pk, new_values) in planned {
-        if engine.columnar.update(collection, &pk, &new_values, stamp)? {
+        if engine
+            .columnar
+            .update(collection, &pk, &new_values, stamp)?
+        {
             written.push(new_values);
         }
     }

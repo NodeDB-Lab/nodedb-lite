@@ -200,8 +200,8 @@ mod tests {
     async fn test_create_array() {
         let engine = make_engine().await;
         let (dims, attrs) = (dim1_ast(), attr1_ast());
-        let fut = lower_create_array(&engine, create_args("arr1", &dims, &attrs, &[4]))
-            .expect("lower");
+        let fut =
+            lower_create_array(&engine, create_args("arr1", &dims, &attrs, &[4])).expect("lower");
         let r = fut.await.expect("execute");
         assert_eq!(r.rows_affected, 1);
     }

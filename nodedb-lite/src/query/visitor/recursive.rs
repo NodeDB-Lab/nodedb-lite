@@ -61,6 +61,9 @@ pub(super) fn lower_recursive_scan<'a, S: StorageEngine + 'a>(
         max_iterations,
         distinct,
         limit,
+        // `SqlPlan::RecursiveScan` names no system time: a recursive CTE
+        // reads current rows.
+        system_time: nodedb_types::SystemTimeScope::Current,
     };
 
     let mut phys = LiteDataPlaneVisitor::new(engine);

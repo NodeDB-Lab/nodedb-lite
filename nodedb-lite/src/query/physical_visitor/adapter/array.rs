@@ -91,22 +91,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let schema_bytes = schema_msgpack.clone();
             let audit_retain_ms = *audit_retain_ms;
             let minimum_audit_retain_ms = *minimum_audit_retain_ms;
-            let array_state = Arc::clone(&engine.array_state);
-            let storage = Arc::clone(&engine.storage);
             Ok(Box::pin(async move {
                 let schema =
                     zerompk::from_msgpack(&schema_bytes).map_err(|e| LiteError::Serialization {
                         detail: format!("decode ArraySchema: {e}"),
                     })?;
-                let mut state = array_state.lock().await;
-                state
-                    .create_array(
-                        &storage,
-                        &name,
-                        schema,
-                        audit_retain_ms,
-                        minimum_audit_retain_ms,
-                    )
+                engine
+                    .array_writer()
+                    .create_array(&name, schema, audit_retain_ms, minimum_audit_retain_ms)
                     .await?;
                 Ok(QueryResult {
                     columns: vec![],
@@ -124,31 +116,22 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         } => {
             let name = array_id.name.clone();
             let cells_bytes = cells_msgpack.clone();
-            let array_state = Arc::clone(&engine.array_state);
-            let storage = Arc::clone(&engine.storage);
             Ok(Box::pin(async move {
                 let cells: Vec<PutCellWire> =
                     zerompk::from_msgpack(&cells_bytes).map_err(|e| LiteError::Serialization {
                         detail: format!("decode Put cells: {e}"),
                     })?;
-                let mut state = array_state.lock().await;
-                let mut rows_affected: u64 = 0;
-                for cell in cells {
-                    state
-                        .put_cell(
-                            &storage,
-                            &name,
-                            CellWrite {
-                                coord: cell.coord,
-                                attrs: cell.attrs,
-                                system_from_ms: cell.system_from_ms,
-                                valid_from_ms: cell.valid_from_ms,
-                                valid_until_ms: cell.valid_until_ms,
-                            },
-                        )
-                        .await?;
-                    rows_affected += 1;
-                }
+                let writes = cells
+                    .into_iter()
+                    .map(|cell| CellWrite {
+                        coord: cell.coord,
+                        attrs: cell.attrs,
+                        system_from_ms: cell.system_from_ms,
+                        valid_from_ms: cell.valid_from_ms,
+                        valid_until_ms: cell.valid_until_ms,
+                    })
+                    .collect();
+                let rows_affected = engine.array_writer().put_cells(&name, writes).await?;
                 Ok(QueryResult {
                     columns: vec![],
                     rows: vec![],
@@ -165,19 +148,15 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         } => {
             let name = array_id.name.clone();
             let coords_bytes = coords_msgpack.clone();
-            let array_state = Arc::clone(&engine.array_state);
             Ok(Box::pin(async move {
                 let coords: Vec<Vec<CoordValue>> =
                     zerompk::from_msgpack(&coords_bytes).map_err(|e| LiteError::Serialization {
                         detail: format!("decode Delete coords: {e}"),
                     })?;
-                let now = now_millis_i64();
-                let mut state = array_state.lock().await;
-                let mut rows_affected: u64 = 0;
-                for coord in coords {
-                    state.delete_cell(&name, coord, now)?;
-                    rows_affected += 1;
-                }
+                let rows_affected = engine
+                    .array_writer()
+                    .delete_cells(&name, coords, now_millis_i64())
+                    .await?;
                 Ok(QueryResult {
                     columns: vec![],
                     rows: vec![],
@@ -237,11 +216,8 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
 
         ArrayOp::DropArray { array_id } => {
             let name = array_id.name.clone();
-            let array_state = Arc::clone(&engine.array_state);
-            let storage = Arc::clone(&engine.storage);
             Ok(Box::pin(async move {
-                let mut state = array_state.lock().await;
-                state.delete_array(&storage, &name).await?;
+                engine.array_writer().drop_array(&name).await?;
                 Ok(QueryResult {
                     columns: vec![],
                     rows: vec![],
@@ -364,8 +340,8 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         } => {
             let name = array_id.name.clone();
             let slice_bytes = slice_msgpack.clone();
-            let system_as_of = ReadAt::from_scope("array surrogate scan", system_time, None)?
-                .system_as_of;
+            let system_as_of =
+                ReadAt::from_scope("array surrogate scan", system_time, None)?.system_as_of;
             let array_state = Arc::clone(&engine.array_state);
             let storage = Arc::clone(&engine.storage);
             Ok(Box::pin(async move {

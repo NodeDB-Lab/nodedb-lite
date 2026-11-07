@@ -16,6 +16,7 @@ use nodedb_vector::rerank::CodecSidecar;
 
 use crate::engine::vector::HnswIndex;
 use crate::engine::vector::id_map::VectorIdMap;
+use crate::engine::vector::spans::VectorSpans;
 use crate::storage::engine::StorageEngine;
 
 pub struct VectorState<S: StorageEngine> {
@@ -23,6 +24,9 @@ pub struct VectorState<S: StorageEngine> {
     /// Per-index node ↔ document id bindings. Lock order: `hnsw_indices`
     /// first, then this.
     pub(crate) vector_id_map: Mutex<VectorIdMap>,
+    /// Per-index system-time spans of the nodes. Lock order: `hnsw_indices`,
+    /// then `vector_id_map`, then this.
+    pub(crate) node_spans: Mutex<VectorSpans>,
     pub(crate) search_ef: usize,
     pub(crate) storage: Arc<S>,
     /// index_key → trained codec sidecar (populated by S2.a.11).
@@ -67,6 +71,7 @@ pub struct RestoredVectorState<S: StorageEngine> {
     pub search_ef: usize,
     pub indices: HashMap<String, HnswIndex>,
     pub id_map: VectorIdMap,
+    pub spans: VectorSpans,
     pub memory: ScopedMemory,
 }
 
@@ -75,6 +80,7 @@ impl<S: StorageEngine> VectorState<S> {
         Self {
             hnsw_indices: Mutex::new(HashMap::new()),
             vector_id_map: Mutex::new(VectorIdMap::new()),
+            node_spans: Mutex::new(VectorSpans::default()),
             search_ef,
             storage,
             codec_sidecars: Arc::new(Mutex::new(HashMap::new())),
@@ -89,6 +95,7 @@ impl<S: StorageEngine> VectorState<S> {
         Self {
             hnsw_indices: Mutex::new(restored.indices),
             vector_id_map: Mutex::new(restored.id_map),
+            node_spans: Mutex::new(restored.spans),
             search_ef: restored.search_ef,
             storage: restored.storage,
             codec_sidecars: Arc::new(Mutex::new(HashMap::new())),

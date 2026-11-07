@@ -291,6 +291,9 @@ pub async fn kv_scan<S: StorageEngine>(
 ///   `[ next_cursor: bytes, entries: [[key: bytes, value: bytes], ...] ]`
 /// `next_cursor` is empty when the scan is complete.
 ///
+/// `only_key` reads that one key in place of a page after `cursor`, as a
+/// clone copy-up does. It answers at most one entry and an empty cursor.
+///
 /// `surrogate_ceiling` is accepted for plan-shape compatibility with Origin
 /// but unused — see [`kv_get`] for the rationale.
 pub async fn kv_materialize_scan<S: StorageEngine>(
@@ -298,8 +301,31 @@ pub async fn kv_materialize_scan<S: StorageEngine>(
     collection: &str,
     cursor: &[u8],
     count: usize,
+    only_key: Option<&[u8]>,
     _surrogate_ceiling: Option<u32>,
 ) -> Result<QueryResult, LiteError> {
+    if let Some(key) = only_key {
+        let stored = engine
+            .storage
+            .get(Namespace::Kv, &kv_key(collection, key))
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
+            })?;
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = stored
+            .as_deref()
+            .and_then(decode_value)
+            .filter(|(deadline, _)| !is_expired(*deadline))
+            .map(|(_, user_bytes)| (key.to_vec(), user_bytes.to_vec()))
+            .into_iter()
+            .collect();
+        return Ok(QueryResult {
+            columns: vec!["payload".into()],
+            rows: vec![vec![Value::Bytes(encode_materialize_payload(&[], &pairs))]],
+            rows_affected: 0,
+            command: None,
+        });
+    }
     let start = kv_key(collection, cursor);
     let raw_entries = engine
         .storage
@@ -388,4 +414,36 @@ fn glob_matches(pattern: &str, input: &str) -> bool {
         pi += 1;
     }
     pi == pat.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::engine::test_engine;
+
+    #[tokio::test]
+    async fn a_materialize_scan_with_only_key_reads_that_key_alone() {
+        let engine = test_engine().await;
+        for (key, value) in [("a", "1"), ("b", "2"), ("c", "3")] {
+            let stored = encode_value(0, value.as_bytes());
+            engine
+                .storage
+                .put(Namespace::Kv, &kv_key("kv", key.as_bytes()), &stored)
+                .await
+                .expect("put");
+        }
+        let payload = |result: QueryResult| match result.rows.first().and_then(|r| r.first()) {
+            Some(Value::Bytes(bytes)) => bytes.clone(),
+            other => panic!("no payload: {other:?}"),
+        };
+        let one = kv_materialize_scan(&engine, "kv", b"", 10, Some(&b"b"[..]), None)
+            .await
+            .expect("only key");
+        let expected = encode_materialize_payload(&[], &[(b"b".to_vec(), b"2".to_vec())]);
+        assert_eq!(payload(one), expected);
+        let absent = kv_materialize_scan(&engine, "kv", b"", 10, Some(&b"z"[..]), None)
+            .await
+            .expect("absent key");
+        assert_eq!(payload(absent), encode_materialize_payload(&[], &[]));
+    }
 }

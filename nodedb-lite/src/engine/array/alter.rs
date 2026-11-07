@@ -124,7 +124,9 @@ fn check_retention_floor(
 mod tests {
     use super::*;
     use crate::storage::pagedb_storage::PagedbStorageMem;
-    use nodedb_array::schema::{ArraySchemaBuilder, AttrMeta, AttrSpec, AttrType, DimSpec, DimType};
+    use nodedb_array::schema::{
+        ArraySchemaBuilder, AttrMeta, AttrSpec, AttrType, DimSpec, DimType,
+    };
     use nodedb_array::types::domain::{Domain, DomainBound};
 
     fn schema() -> ArraySchema {

@@ -513,7 +513,10 @@ mod tests {
         assert_eq!(ndb.code(), nodedb_types::error::ErrorCode::DATA_EXCEPTION);
 
         let unknown = LiteError::from(nodedb_crs::UnknownSrid::Undefined { code: 999 });
-        assert!(matches!(unknown, LiteError::DataException { .. }), "{unknown:?}");
+        assert!(
+            matches!(unknown, LiteError::DataException { .. }),
+            "{unknown:?}"
+        );
     }
 
     #[test]

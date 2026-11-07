@@ -14,11 +14,12 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::engine::vector::search::{
-    AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search,
+    AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search, run_vector_search_at,
 };
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::payload_filter::{and_metadata, payload_atoms_to_metadata};
+use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use crate::query::physical_visitor::adapter::LitePhysicalFut;
@@ -57,8 +58,10 @@ where
             metric,
             skip_payload_fetch,
             payload_filters,
+            system_time,
             ..
         } => {
+            let system_time = *system_time;
             let index_key = if field_name.is_empty() {
                 collection.as_str().to_string()
             } else {
@@ -87,28 +90,30 @@ where
             let vector_state = Arc::clone(&engine.vector_state);
             let crdt = Arc::clone(&engine.crdt);
             Ok(Box::pin(async move {
-                let results = run_vector_search(
-                    &vector_state,
-                    &crdt,
-                    VectorSearchRequest {
-                        index_key: &index_key,
-                        collection: collection.as_str(),
-                        query: &query,
-                        k,
-                        filter: SearchFilter {
-                            metadata: metadata_filter.as_ref(),
-                            ..SearchFilter::default()
-                        },
-                        tuning: AnnTuning {
-                            metric: Some(metric),
-                            ef_search: Some(ef),
-                            ..AnnTuning::default()
-                        },
-                        skip_payload_fetch,
+                let cut =
+                    search_cut(engine, "vector search", collection.as_str(), system_time).await?;
+                let request = VectorSearchRequest {
+                    index_key: &index_key,
+                    collection: collection.as_str(),
+                    query: &query,
+                    k,
+                    filter: SearchFilter {
+                        metadata: metadata_filter.as_ref(),
+                        ..SearchFilter::default()
                     },
-                )
-                .await
-                .map_err(|e| LiteError::Query(e.to_string()))?;
+                    tuning: AnnTuning {
+                        metric: Some(metric),
+                        ef_search: Some(ef),
+                        ..AnnTuning::default()
+                    },
+                    skip_payload_fetch,
+                };
+                let results = match cut {
+                    Some(at) => run_vector_search_at(&vector_state, request, at).await?,
+                    None => run_vector_search(&vector_state, &crdt, request)
+                        .await
+                        .map_err(|e| LiteError::Query(e.to_string()))?,
+                };
 
                 let columns = vec!["id".to_string(), "distance".to_string()];
                 let rows: Vec<Vec<Value>> = results
@@ -427,6 +432,7 @@ pub(super) mod tests {
             top_k: 5,
             ef_search: 0,
             mode: "max_sim".to_string(),
+            system_time: nodedb_types::SystemTimeScope::Current,
         };
         match super::execute_vector_op(&engine, &op) {
             Err(LiteError::BadRequest { detail }) => {

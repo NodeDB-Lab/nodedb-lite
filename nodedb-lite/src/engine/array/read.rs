@@ -2,14 +2,14 @@
 //! surrogate bitmap scan. Each read merges memtable and segment versions and
 //! resolves them through the bitemporal ceiling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nodedb_array::query::ceiling::{CeilingParams, CeilingResult, ceiling_resolve_cell};
 use nodedb_array::query::region::ArrayRegion;
 use nodedb_array::query::slice::{DimRange, Slice};
 use nodedb_array::schema::ArraySchema;
-use nodedb_array::segment::extract_cell_bytes;
+use nodedb_array::segment::{SegmentReader, extract_cell_bytes};
 use nodedb_array::tile::cell_payload::CellPayload;
 use nodedb_array::tile::sparse_tile::SparseTile;
 use nodedb_array::types::TileId;
@@ -30,6 +30,8 @@ pub struct ReadAt {
     pub system_as_of: i64,
     /// `Some(t)` keeps only a version whose valid interval holds `t`.
     pub valid_at_ms: Option<i64>,
+    /// `true` when the read names a system time or a valid time.
+    pub temporal: bool,
 }
 
 impl ReadAt {
@@ -43,9 +45,9 @@ impl ReadAt {
         system_time: &SystemTimeScope,
         valid_at_ms: Option<i64>,
     ) -> Result<Self, LiteError> {
-        let system_as_of = match system_time {
-            SystemTimeScope::Current => i64::MAX,
-            SystemTimeScope::AsOf(ms) => *ms,
+        let (system_as_of, named_system_time) = match system_time {
+            SystemTimeScope::Current => (i64::MAX, false),
+            SystemTimeScope::AsOf(ms) => (*ms, true),
             SystemTimeScope::AllVersions => {
                 return Err(LiteError::Unsupported {
                     detail: format!(
@@ -66,6 +68,7 @@ impl ReadAt {
         Ok(Self {
             system_as_of,
             valid_at_ms,
+            temporal: named_system_time || valid_at_ms.is_some(),
         })
     }
 }
@@ -75,6 +78,16 @@ impl ReadAt {
 pub struct ResolvedCell {
     pub coord: Vec<CoordValue>,
     pub payload: CellPayload,
+}
+
+/// The live cells of one read, and whether its cutoff predates the array.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedRead {
+    /// The live cells, in ascending coordinate order.
+    pub cells: Vec<ResolvedCell>,
+    /// `true` when the array holds a tile version and every version is newer
+    /// than the system-time cutoff. Origin reports the same flag.
+    pub truncated_before_horizon: bool,
 }
 
 impl ArrayEngineState {
@@ -151,60 +164,77 @@ impl ArrayEngineState {
         let at = ReadAt {
             system_as_of,
             valid_at_ms: None,
+            temporal: false,
         };
-        let cells = self.resolve_cells(storage, name, &region, at).await?;
-        Ok(cells.into_iter().map(|c| c.payload).collect())
+        let read = self.resolve_cells(storage, name, &region, at).await?;
+        Ok(read.cells.into_iter().map(|c| c.payload).collect())
     }
 
     /// Every live cell of `name` inside `region`, resolved at `at`.
     ///
     /// Each coordinate yields its one version visible at `at`. Cells come in
     /// ascending coordinate order.
+    ///
+    /// Every version of a cell sits under the cell's tile prefix. A prefix
+    /// is read whole or skipped whole, never one version alone: a tombstone
+    /// in one version hides a live row of an older one. A footer MBR bounds
+    /// only live rows, so a segment prefix is skipped when no version at the
+    /// cutoff holds an MBR the region can meet. The memtable keeps no MBR, so
+    /// each memtable prefix is read.
     pub async fn resolve_cells<S: StorageEngine>(
         &self,
         storage: &Arc<S>,
         name: &str,
         region: &ArrayRegion,
         at: ReadAt,
-    ) -> Result<Vec<ResolvedCell>, LiteError> {
+    ) -> Result<ResolvedRead, LiteError> {
         let ReadAt {
             system_as_of,
             valid_at_ms,
+            ..
         } = at;
         let state = self.arrays.get(name).ok_or_else(|| LiteError::BadRequest {
             detail: format!("array '{name}' not found"),
         })?;
 
         let schema = &state.schema;
-        let seg_ids: Vec<u64> = state.manifest.segments.iter().map(|s| s.id).collect();
+        let mut segment_bytes = Vec::with_capacity(state.manifest.segments.len());
+        for seg in &state.manifest.segments {
+            segment_bytes
+                .push(crate::engine::array::segments::load_segment(storage, name, seg.id).await?);
+        }
+        let readers = segment_bytes
+            .iter()
+            .map(|bytes| crate::engine::array::segments::open_reader(bytes.as_slice()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mem_ids: Vec<TileId> = state.memtable.tiles_iter().collect();
+        let truncated_before_horizon = cutoff_predates_versions(&readers, &mem_ids, system_as_of);
+        let prefixes = prefixes_to_read(&readers, &mem_ids, system_as_of, region);
 
-        // coord_key → Vec<(TileId, cell_bytes)>.
+        // coord_key → Vec<(TileId, cell_bytes)>. The memtable goes first, so
+        // at one system time its newer write sorts ahead of a segment's.
         let mut coord_versions: HashMap<Vec<u8>, Vec<(TileId, Vec<u8>)>> = HashMap::new();
-
-        // Segments (oldest-first iteration, index from end to get newest-first).
-        for &seg_id in &seg_ids {
-            let bytes = crate::engine::array::segments::load_segment(storage, name, seg_id).await?;
-            let reader = crate::engine::array::segments::open_reader(&bytes)?;
-            for idx in (0..reader.tile_count()).rev() {
-                let entry_tile_id = reader.tiles()[idx].tile_id;
-                if entry_tile_id.system_from_ms > system_as_of {
+        let mem_tiles = state
+            .memtable
+            .drain_all_tiles_read_only(system_as_of, schema)?;
+        for (tile_id, tile) in &mem_tiles {
+            collect_tile_into_map(tile, *tile_id, &mut coord_versions)?;
+        }
+        for reader in &readers {
+            for (idx, entry) in reader.tiles().iter().enumerate() {
+                let tile_id = entry.tile_id;
+                if tile_id.system_from_ms > system_as_of
+                    || !prefixes.contains(&tile_id.hilbert_prefix)
+                {
                     continue;
                 }
                 let payload = reader.read_tile(idx).map_err(|e| LiteError::Storage {
                     detail: format!("read_tile: {e}"),
                 })?;
                 if let TilePayload::Sparse(tile) = &payload {
-                    collect_tile_into_map(tile, entry_tile_id, &mut coord_versions)?;
+                    collect_tile_into_map(tile, tile_id, &mut coord_versions)?;
                 }
             }
-        }
-
-        // Memtable.
-        let mem_tiles = state
-            .memtable
-            .drain_all_tiles_read_only(system_as_of, schema)?;
-        for (tile_id, tile) in &mem_tiles {
-            collect_tile_into_map(tile, *tile_id, &mut coord_versions)?;
         }
 
         // Ceiling + region filter. The prepared region holds a CRS
@@ -245,7 +275,10 @@ impl ArrayEngineState {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        Ok(results)
+        Ok(ResolvedRead {
+            cells: results,
+            truncated_before_horizon,
+        })
     }
 
     /// Return the set of surrogates for all live cells whose coordinates
@@ -269,6 +302,46 @@ impl ArrayEngineState {
         }
         Ok(bitmap)
     }
+}
+
+/// The tile prefixes a read of `region` at `system_as_of` must resolve.
+///
+/// A segment prefix joins when one of its versions at the cutoff has an MBR
+/// the region can meet. Each memtable prefix at the cutoff joins.
+fn prefixes_to_read(
+    readers: &[SegmentReader<'_>],
+    mem_ids: &[TileId],
+    system_as_of: i64,
+    region: &ArrayRegion,
+) -> HashSet<u64> {
+    let mut prefixes: HashSet<u64> = mem_ids
+        .iter()
+        .filter(|id| id.system_from_ms <= system_as_of)
+        .map(|id| id.hilbert_prefix)
+        .collect();
+    for reader in readers {
+        for entry in reader.tiles() {
+            if entry.tile_id.system_from_ms <= system_as_of && region.tile_may_contain(&entry.mbr) {
+                prefixes.insert(entry.tile_id.hilbert_prefix);
+            }
+        }
+    }
+    prefixes
+}
+
+/// `true` when the array holds a tile version and none is at or before
+/// `system_as_of`.
+fn cutoff_predates_versions(
+    readers: &[SegmentReader<'_>],
+    mem_ids: &[TileId],
+    system_as_of: i64,
+) -> bool {
+    let mut stamps = readers
+        .iter()
+        .flat_map(|reader| reader.tiles().iter().map(|e| e.tile_id.system_from_ms))
+        .chain(mem_ids.iter().map(|id| id.system_from_ms))
+        .peekable();
+    stamps.peek().is_some() && stamps.all(|stamp| stamp > system_as_of)
 }
 
 async fn cell_versions_from_segments<S: StorageEngine>(

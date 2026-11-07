@@ -13,6 +13,9 @@
 //! 4. Write every history row in one atomic storage batch. A failed
 //!    batch reverts the CRDT unit and the CSR pass.
 //!
+//! Every step holds the collection's edge write gate, so no other edge
+//! unit on the collection runs between a step and its revert.
+//!
 //! The only durable write comes last and is atomic. So a failure at any
 //! step leaves no edge written, and its undo never needs a second durable
 //! write.
@@ -34,7 +37,7 @@ use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 use super::check::check_edge;
-use super::revert::revert_memory_steps;
+use super::revert::MemorySteps;
 
 /// One edge of an insert unit.
 pub(crate) struct EdgeInsert<'a> {
@@ -69,6 +72,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }));
         }
 
+        // Held to the unit's commit or revert, and dropped after `steps`.
+        // The ordinal comes after it, so units on one collection take
+        // their ordinals in commit order.
+        let _gate = self.edge_write_gates.lock(collection).await;
         let system_from = next_system_ordinal();
         let mut edge_ids: Vec<EdgeId> = Vec::with_capacity(edges.len());
         let mut valid_times: Vec<EdgeValidTime> = Vec::with_capacity(edges.len());
@@ -112,6 +119,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .or_insert_with(|| CsrIndex::new(memory));
             apply_csr_pass(csr, &csr_edges, CsrPass::Add)?
         };
+        let mut steps = MemorySteps::new(self, collection, csr_changes);
 
         let edge_coll = edge_crdt_collection(collection);
         let field_lists: Vec<Vec<(&str, loro::LoroValue)>> = edges
@@ -124,20 +132,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map(|(key, fields)| (key.as_str(), CrdtUnitWrite::Upsert(fields.as_slice())))
             .collect();
         let applied = self.crdt.lock_or_recover().apply_unit(&edge_coll, &rows);
-        let unit = match applied {
-            Ok(unit) => unit,
-            Err(error) => {
-                return Err(revert_memory_steps(self, collection, None, csr_changes, error).into());
-            }
-        };
+        match applied {
+            Ok(unit) => steps.set_unit(unit),
+            Err(error) => return Err(steps.revert(error).into()),
+        }
 
         if !history_ops.is_empty()
             && let Err(error) = self.storage.batch_write(&history_ops).await
         {
-            return Err(
-                revert_memory_steps(self, collection, Some(unit), csr_changes, error).into(),
-            );
+            return Err(steps.revert(error).into());
         }
+        steps.commit();
 
         self.update_memory_stats();
         Ok(edge_ids)

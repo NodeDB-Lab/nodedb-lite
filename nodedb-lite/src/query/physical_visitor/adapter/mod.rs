@@ -13,6 +13,7 @@ mod kv;
 mod meta;
 pub(super) mod policy;
 mod query;
+mod query_unsupported;
 mod spatial;
 mod timeseries;
 

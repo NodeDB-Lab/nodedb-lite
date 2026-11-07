@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -23,10 +24,11 @@ pub async fn execute_broadcast_join<S: StorageEngine>(
     broadcast_data: &[u8],
     spec: &JoinSpec<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let large_rows = scan_collection(engine, large.collection).await?;
+    // A broadcast join carries no system-time scope: it reads current rows.
+    let large_rows = scan_collection(engine, large.collection, SystemTimeScope::Current).await?;
 
     let small_rows: Vec<HashMap<String, Value>> = if broadcast_data.is_empty() {
-        scan_collection(engine, small.collection).await?
+        scan_collection(engine, small.collection, SystemTimeScope::Current).await?
     } else {
         zerompk::from_msgpack(broadcast_data).map_err(|e| LiteError::Serialization {
             detail: format!("decode broadcast data: {e}"),

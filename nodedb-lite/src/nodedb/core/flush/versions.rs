@@ -9,16 +9,68 @@
 //! bitemporal one keeps its whole history: Lite has no audit window on a
 //! columnar collection, and Origin keeps all history without one.
 //!
-//! Lite's vector indexes and R-trees keep no row versions, so they have no
-//! history to purge.
+//! Each HNSW index and each R-tree keeps the entries its writes ended. The
+//! purge drops them below the same horizon: the current ordinal for a
+//! collection that is not bitemporal, and none for a bitemporal one, which
+//! keeps its whole history as its columnar rows do.
+
+use std::collections::HashMap;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::nodedb::lock_ext::LockExt;
+use crate::query::search_cut::collection_is_bitemporal;
+use crate::runtime::system_ordinal_now;
 use crate::storage::engine::StorageEngine;
 
 use super::super::types::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
+    /// Purge the ended vector nodes and R-tree entries of every collection
+    /// that is not bitemporal at the current ordinal.
+    pub(super) async fn purge_index_versions(&self) -> NodeDbResult<()> {
+        let vector_keys = self.vector_state.node_spans.lock_or_recover().index_keys();
+        let tree_keys = self.spatial.lock_or_recover().tree_keys();
+        let mut collections: HashMap<String, bool> = HashMap::new();
+        let names = vector_keys
+            .iter()
+            .map(|key| vector_collection(key.as_str()))
+            .chain(tree_keys.iter().map(|(collection, _)| collection.as_str()));
+        for name in names {
+            if !collections.contains_key(name) {
+                let keeps = collection_is_bitemporal(
+                    self.storage.as_ref(),
+                    &self.strict,
+                    &self.columnar,
+                    name,
+                )
+                .await
+                .map_err(NodeDbError::from)?;
+                collections.insert(name.to_owned(), keeps);
+            }
+        }
+        let horizon = system_ordinal_now();
+        let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
+        let mut vector_purged = 0;
+        {
+            let mut spans = self.vector_state.node_spans.lock_or_recover();
+            for key in vector_keys.iter().filter(|k| purges(vector_collection(k))) {
+                vector_purged += spans.purge_below(key, horizon);
+            }
+        }
+        let mut tree_purged = 0;
+        {
+            let mut spatial = self.spatial.lock_or_recover();
+            for (collection, field) in tree_keys.iter().filter(|(c, _)| purges(c)) {
+                tree_purged += spatial.purge_versions_below(collection, field, horizon);
+            }
+        }
+        if vector_purged > 0 || tree_purged > 0 {
+            tracing::debug!(vector_purged, tree_purged, "index version purge");
+        }
+        Ok(())
+    }
+
     /// Run one maintenance pass over every columnar collection.
     pub(super) async fn maintain_columnar(&self) -> NodeDbResult<()> {
         for name in self.columnar.collection_names() {
@@ -39,6 +91,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         Ok(())
     }
+}
+
+/// The collection of an HNSW index key: `"{collection}"` for the base
+/// vector, `"{collection}:{field}"` for a named one.
+fn vector_collection(index_key: &str) -> &str {
+    index_key.split_once(':').map_or(index_key, |(c, _)| c)
 }
 
 #[cfg(test)]
@@ -88,5 +146,60 @@ mod tests {
         }
         let rows = columnar.list_rows("gauges").await.expect("rows");
         assert_eq!(rows, vec![vec![Value::Integer(1), Value::Integer(199)]]);
+    }
+
+    /// Overwrites of one vector and one geometry end the old entries. The
+    /// flush purges them on a plain collection and keeps them on a
+    /// bitemporal one.
+    #[tokio::test]
+    async fn flush_bounds_vector_and_rtree_versions() {
+        use crate::nodedb::lock_ext::LockExt;
+        use nodedb_types::geometry::{Geometry, SridGeometry};
+
+        let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
+        let db = NodeDbLite::open_with_config(
+            storage,
+            LiteConfig {
+                auto_flush_ms: 0,
+                sync_enabled: false,
+                ..LiteConfig::default()
+            },
+        )
+        .await
+        .expect("open");
+        db.execute_sql("CREATE COLLECTION kept WITH (bitemporal=true)", &[])
+            .await
+            .expect("create");
+        for collection in ["plain", "kept"] {
+            for round in 0..5 {
+                let v = round as f32;
+                db.vector_insert(collection, "a", &[v, 1.0], None)
+                    .await
+                    .expect("vector");
+                let point = SridGeometry::wgs84(Geometry::point(f64::from(v), 1.0));
+                db.spatial_insert(collection, "loc", "a", &point)
+                    .expect("geometry");
+            }
+        }
+        let spans = |c: &str| {
+            db.vector_state
+                .node_spans
+                .lock_or_recover()
+                .index(c)
+                .map_or(0, |s| s.len())
+        };
+        let ended = |c: &str| db.spatial.lock_or_recover().ended_len(c, "loc");
+        assert_eq!(spans("plain"), 5);
+        assert_eq!(ended("plain"), 4);
+
+        db.flush().await.expect("flush");
+        assert_eq!(spans("plain"), 0, "the purge drops every plain version");
+        assert_eq!(ended("plain"), 0);
+        assert_eq!(
+            spans("kept"),
+            5,
+            "a bitemporal collection keeps its history"
+        );
+        assert_eq!(ended("kept"), 4);
     }
 }

@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read-only traversal `GraphOp` arms: hop, neighbors, path, subgraph.
+//!
+//! Each arm walks the graph its `ReadTarget` names: the live CSR, or the
+//! CSR at the op's bitemporal cut.
 
 use nodedb_graph::{Direction, GraphTraversalOptions};
 use nodedb_types::filter::MetadataFilter;
 use nodedb_types::{RlsWriteCheck, SurrogateBitmap};
 
 use crate::error::LiteError;
-use crate::query::engine::LiteQueryEngine;
 use crate::query::graph_ops::traversal;
 use crate::storage::engine::StorageEngine;
 
-use super::super::graph_resolve::resolve_collection_for_nodes;
 use super::super::policy::deny_policy;
 use super::dispatch::GraphFut;
+use super::scope::ReadTarget;
 
 /// Grouped tail fields of `GraphOp::Hop`, kept out of the function
 /// signature so it stays under clippy's argument-count lint.
@@ -53,30 +55,16 @@ pub(super) fn check_neighbors_multi_supported(
 }
 
 pub(super) fn hop<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
+    target: ReadTarget<S>,
     start_nodes: &[String],
     args: HopArgs<'_>,
 ) -> Result<GraphFut<'a>, LiteError> {
-    // Lite resolves the collection by node presence (see below); the
-    // node-visibility filter still cannot be dropped.
     deny_policy(
         "GraphOp::Hop",
         None,
         &[args.rls_filters],
         &RlsWriteCheck::NoPolicyApplies,
     )?;
-    let csr_map = engine.csr.clone();
-    // Hop is scoped to a single collection; collection is implicit in Lite
-    // as all edges share the same CSR map keyed by collection. The caller
-    // must pass start_nodes that are collection-scoped. We use a default
-    // sentinel to indicate "traverse the first collection" — but in practice
-    // the collection is embedded in the node keys when the caller is the
-    // Origin SQL planner. For Lite, use a special lookup in the first key
-    // found in start_nodes against the CSR map.
-    //
-    // Because `GraphOp::Hop` carries no explicit collection field, Lite
-    // resolves the collection by iterating csr_map entries for the first
-    // collection that contains any of the start nodes.
     let start_nodes = start_nodes.to_vec();
     let direction = args.direction;
     let depth = args.depth;
@@ -84,8 +72,7 @@ pub(super) fn hop<'a, S: StorageEngine + 'a>(
     let options = args.options.clone();
     let frontier_bitmap = args.frontier_bitmap.cloned();
     Ok(Box::pin(async move {
-        // Resolve collection from csr_map.
-        let collection = resolve_collection_for_nodes(&csr_map, &start_nodes);
+        let (csr_map, collection) = target.view(&start_nodes).await?;
         let labels = label_refs(&edge_labels);
         traversal::hop(
             &csr_map,
@@ -103,7 +90,7 @@ pub(super) fn hop<'a, S: StorageEngine + 'a>(
 }
 
 pub(super) fn neighbors<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
+    target: ReadTarget<S>,
     node_id: &str,
     edge_labels: &[String],
     direction: Direction,
@@ -115,35 +102,45 @@ pub(super) fn neighbors<'a, S: StorageEngine + 'a>(
         &[rls_filters],
         &RlsWriteCheck::NoPolicyApplies,
     )?;
-    let csr_map = engine.csr.clone();
     let node_id = node_id.to_owned();
     let edge_labels = edge_labels.to_vec();
     Ok(Box::pin(async move {
-        let collection = resolve_collection_for_nodes(&csr_map, std::slice::from_ref(&node_id));
+        let (csr_map, collection) = target.view(std::slice::from_ref(&node_id)).await?;
         let labels = label_refs(&edge_labels);
         traversal::neighbors(&csr_map, &collection, &node_id, &labels, direction)
     }))
 }
 
+/// Grouped tail fields of `GraphOp::NeighborsMulti`, kept out of the
+/// function signature so it stays under clippy's argument-count lint.
+pub(super) struct NeighborsMultiArgs<'a> {
+    pub edge_labels: &'a [String],
+    pub direction: Direction,
+    pub max_results: u32,
+    pub rls_filters: &'a [u8],
+}
+
 pub(super) fn neighbors_multi<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
+    target: ReadTarget<S>,
     node_ids: &[String],
-    edge_labels: &[String],
-    direction: Direction,
-    max_results: u32,
-    rls_filters: &[u8],
+    args: NeighborsMultiArgs<'_>,
 ) -> Result<GraphFut<'a>, LiteError> {
+    let NeighborsMultiArgs {
+        edge_labels,
+        direction,
+        max_results,
+        rls_filters,
+    } = args;
     deny_policy(
         "GraphOp::NeighborsMulti",
         None,
         &[rls_filters],
         &RlsWriteCheck::NoPolicyApplies,
     )?;
-    let csr_map = engine.csr.clone();
     let node_ids = node_ids.to_vec();
     let edge_labels = edge_labels.to_vec();
     Ok(Box::pin(async move {
-        let collection = resolve_collection_for_nodes(&csr_map, &node_ids);
+        let (csr_map, collection) = target.view(&node_ids).await?;
         let labels = label_refs(&edge_labels);
         traversal::neighbors_multi(
             &csr_map,
@@ -167,7 +164,7 @@ pub(super) struct PathArgs<'a> {
 }
 
 pub(super) fn path<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
+    target: ReadTarget<S>,
     src: &str,
     dst: &str,
     args: PathArgs<'_>,
@@ -178,7 +175,6 @@ pub(super) fn path<'a, S: StorageEngine + 'a>(
         &[args.rls_filters],
         &RlsWriteCheck::NoPolicyApplies,
     )?;
-    let csr_map = engine.csr.clone();
     let src = src.to_owned();
     let dst = dst.to_owned();
     let edge_labels = args.edge_labels.to_vec();
@@ -186,7 +182,7 @@ pub(super) fn path<'a, S: StorageEngine + 'a>(
     let options = args.options.clone();
     let frontier_bitmap = args.frontier_bitmap.cloned();
     Ok(Box::pin(async move {
-        let collection = resolve_collection_for_nodes(&csr_map, &[src.clone(), dst.clone()]);
+        let (csr_map, collection) = target.view(&[src.clone(), dst.clone()]).await?;
         let labels = label_refs(&edge_labels);
         traversal::path(
             &csr_map,
@@ -203,26 +199,37 @@ pub(super) fn path<'a, S: StorageEngine + 'a>(
     }))
 }
 
+/// Grouped tail fields of `GraphOp::Subgraph`, kept out of the function
+/// signature so it stays under clippy's argument-count lint.
+pub(super) struct SubgraphArgs<'a> {
+    pub edge_labels: &'a [String],
+    pub depth: usize,
+    pub options: &'a GraphTraversalOptions,
+    pub rls_filters: &'a [u8],
+}
+
 pub(super) fn subgraph<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
+    target: ReadTarget<S>,
     start_nodes: &[String],
-    edge_labels: &[String],
-    depth: usize,
-    options: &GraphTraversalOptions,
-    rls_filters: &[u8],
+    args: SubgraphArgs<'_>,
 ) -> Result<GraphFut<'a>, LiteError> {
+    let SubgraphArgs {
+        edge_labels,
+        depth,
+        options,
+        rls_filters,
+    } = args;
     deny_policy(
         "GraphOp::Subgraph",
         None,
         &[rls_filters],
         &RlsWriteCheck::NoPolicyApplies,
     )?;
-    let csr_map = engine.csr.clone();
     let start_nodes = start_nodes.to_vec();
     let edge_labels = edge_labels.to_vec();
     let options = options.clone();
     Ok(Box::pin(async move {
-        let collection = resolve_collection_for_nodes(&csr_map, &start_nodes);
+        let (csr_map, collection) = target.view(&start_nodes).await?;
         let labels = label_refs(&edge_labels);
         traversal::subgraph(
             &csr_map,

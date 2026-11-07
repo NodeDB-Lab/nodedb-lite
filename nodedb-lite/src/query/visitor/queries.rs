@@ -24,7 +24,7 @@ use crate::query::engine::LiteQueryEngine;
 use crate::query::expr_convert::convert_sql_expr;
 use crate::query::filter_convert::{sql_filters_to_metadata, sql_value_to_value};
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
-use crate::query::query_ops::aggregate::execute_aggregate;
+use crate::query::query_ops::aggregate::{apply_group_key_aliases, execute_aggregate};
 use crate::query::query_ops::joins::inline_hash::execute_inline_hash_join;
 use crate::query::query_ops::joins::spec::JoinSpec;
 use crate::storage::engine::StorageEngine;
@@ -154,8 +154,10 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
         limit,
         grouping_sets,
         sort_keys,
+        group_by_aliases,
     } = args;
     let input = input.clone();
+    let group_by_aliases = group_by_aliases.to_vec();
     // A bare column groups by field extraction; anything else is a computed key
     // (e.g. `GROUP BY date_trunc('day', ts)`) that must be evaluated per row.
     // Its output name is the SQL text the planner assigned, so HAVING/ORDER BY
@@ -167,9 +169,8 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
             SqlExpr::Column { name, .. } => Ok(GroupKeySpec::column(name.clone())),
             other => {
                 let expr = convert_sql_expr(other)?;
-                // `SqlPlan::Aggregate` carries `group_by_aliases`, but the
-                // upstream dispatcher discards them before the visitor sees
-                // them, so the positional label is the stable name available.
+                // HAVING and ORDER BY read the positional label. The
+                // SELECT-list alias renames the key after them.
                 Ok(GroupKeySpec {
                     output_name: format!("group_key_{i}"),
                     field: None,
@@ -210,6 +211,7 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
         // LIMIT counts the groups HAVING keeps, in the sorted order.
         let mut result = apply_having_result(result, &having_post, &agg_alias_map);
         result.rows.truncate(limit);
+        apply_group_key_aliases(&mut result, &group_by_aliases);
         Ok(result)
     }))
 }

@@ -39,7 +39,8 @@ impl TimeseriesEngine {
             std::collections::BTreeMap::new();
 
         for (ts, val, _) in &rows {
-            let bucket = (*ts / bucket_ms) * bucket_ms;
+            // The boundary at or before `ts`, as Origin aligns a bucket.
+            let bucket = *ts - ts.rem_euclid(bucket_ms);
             let entry = buckets
                 .entry(bucket)
                 .or_insert((0, 0.0, f64::INFINITY, f64::NEG_INFINITY));

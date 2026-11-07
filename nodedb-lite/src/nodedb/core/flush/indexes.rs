@@ -2,7 +2,7 @@
 
 //! Serialize graph and vector index persistence jobs.
 
-use super::super::types::{META_CSR_COLLECTIONS, META_HNSW_COLLECTIONS};
+use super::super::types::{META_CSR_COLLECTIONS, META_HNSW_COLLECTIONS, VECTOR_SPANS_KEY};
 use crate::{
     nodedb::{LockExt, NodeDbLite},
     storage::engine::{StorageEngine, WriteOp},
@@ -117,6 +117,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 ns: Namespace::Meta,
                 key: META_HNSW_COLLECTIONS.to_vec(),
                 value: names_bytes,
+            });
+
+            // The spans name node ids of the checkpoints written below. Read
+            // under the index lock, they describe the same nodes.
+            let spans = self.vector_state.node_spans.lock_or_recover().to_entries();
+            let spans_bytes = zerompk::to_msgpack_vec(&spans)
+                .map_err(|e| NodeDbError::serialization("vector-node-spans", e))?;
+            ops.push(WriteOp::Put {
+                ns: Namespace::Vector,
+                key: VECTOR_SPANS_KEY.to_vec(),
+                value: crate::storage::checksum::wrap(&spans_bytes),
             });
 
             for (name, index) in indices.iter() {

@@ -21,7 +21,9 @@ use nodedb_types::VectorQuantization;
 use nodedb_vector::rerank::codec::RerankCodec;
 use nodedb_vector::rerank::codecs::bbq::DEFAULT_OVERSAMPLE;
 use nodedb_vector::rerank::codecs::rabitq::DEFAULT_ROTATION_SEED;
-use nodedb_vector::rerank::codecs::{BbqRerank, BinaryRerank, PqRerank, RaBitQRerank, Sq8Rerank};
+use nodedb_vector::rerank::codecs::{
+    BbqRerank, BinaryRerank, OpqRerank, PqRerank, RaBitQRerank, Sq8Rerank, TernaryRerank,
+};
 use nodedb_vector::rerank::{CodecName, CodecSidecar};
 
 use crate::engine::vector::VectorState;
@@ -36,8 +38,7 @@ const MAX_TRAINING_SAMPLES: usize = 10_000;
 
 /// Map a [`VectorQuantization`] to its corresponding [`CodecName`].
 ///
-/// Returns `None` when `quantization == None` (no sidecar needed) or for
-/// variants that have no HNSW-integrated codec path yet (`Ternary`, `Opq`).
+/// Returns `None` when `quantization == None`: no sidecar is needed.
 fn quant_to_codec_name(quantization: VectorQuantization) -> Option<CodecName> {
     match quantization {
         VectorQuantization::None => None,
@@ -46,13 +47,13 @@ fn quant_to_codec_name(quantization: VectorQuantization) -> Option<CodecName> {
         VectorQuantization::Binary => Some(CodecName::Binary),
         VectorQuantization::RaBitQ => Some(CodecName::RaBitQ),
         VectorQuantization::Bbq => Some(CodecName::Bbq),
-        // Ternary and Opq have no HNSW-integrated sidecar path yet.
-        VectorQuantization::Ternary | VectorQuantization::Opq => None,
-        // Any new variant without an explicit arm is treated as no-sidecar so
-        // the compiler forces us to revisit this match when new variants land.
-        _ => None,
+        VectorQuantization::Ternary => Some(CodecName::Ternary),
+        VectorQuantization::Opq => Some(CodecName::Opq),
     }
 }
+
+/// Subspaces of a PQ or OPQ sidecar: one code byte per 8-wide slice.
+const PQ_SUBSPACES: usize = 8;
 
 /// Ensure a codec sidecar exists for `index_key` based on the collection's
 /// registered [`VectorPrimaryConfig`] in `per_index_config`.
@@ -84,21 +85,8 @@ pub(crate) fn ensure_sidecar<S: StorageEngine>(
     };
 
     // 2. Map quantization → codec name.  None means no sidecar is needed.
-    let codec_name = match quant_to_codec_name(quantization) {
-        None => {
-            if quantization == VectorQuantization::Ternary
-                || quantization == VectorQuantization::Opq
-            {
-                return Err(LiteError::BadRequest {
-                    detail: format!(
-                        "sidecar install for '{index_key}': quantization {quantization:?} \
-                         has no HNSW-integrated codec path on Lite"
-                    ),
-                });
-            }
-            return Ok(false);
-        }
-        Some(name) => name,
+    let Some(codec_name) = quant_to_codec_name(quantization) else {
+        return Ok(false);
     };
 
     // 3. Check if sidecar already exists — idempotency fast path.
@@ -158,6 +146,8 @@ pub(crate) fn install_sidecar_for_index<S: StorageEngine>(
         Pq(PqRerank),
         RaBitQ(RaBitQRerank),
         Bbq(BbqRerank),
+        Ternary(TernaryRerank),
+        Opq(OpqRerank),
     }
 
     impl AnyCodec {
@@ -171,6 +161,8 @@ pub(crate) fn install_sidecar_for_index<S: StorageEngine>(
                 AnyCodec::Pq(c) => c.train(samples),
                 AnyCodec::RaBitQ(c) => c.train(samples),
                 AnyCodec::Bbq(c) => c.train(samples),
+                AnyCodec::Ternary(c) => c.train(samples),
+                AnyCodec::Opq(c) => c.train(samples),
             }
         }
 
@@ -181,25 +173,42 @@ pub(crate) fn install_sidecar_for_index<S: StorageEngine>(
                 AnyCodec::Pq(c) => Arc::new(c),
                 AnyCodec::RaBitQ(c) => Arc::new(c),
                 AnyCodec::Bbq(c) => Arc::new(c),
+                AnyCodec::Ternary(c) => Arc::new(c),
+                AnyCodec::Opq(c) => Arc::new(c),
             }
         }
     }
 
+    let subspaced = |name: &str| {
+        if dim % PQ_SUBSPACES != 0 {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "install sidecar: {name} requires dim divisible by {PQ_SUBSPACES}, \
+                     got dim={dim}"
+                ),
+            });
+        }
+        Ok(())
+    };
     let mut codec = match codec_name {
         CodecName::Sq8 => AnyCodec::Sq8(Sq8Rerank::new(dim)),
         CodecName::Binary => AnyCodec::Binary(BinaryRerank::new(dim)),
         CodecName::Pq => {
-            if dim % 8 != 0 {
-                return Err(LiteError::BadRequest {
-                    detail: format!(
-                        "install sidecar: PQ requires dim divisible by 8, got dim={dim}"
-                    ),
-                });
-            }
-            AnyCodec::Pq(PqRerank::new(dim, 8, 256, vector_state.memory.clone()))
+            subspaced("PQ")?;
+            AnyCodec::Pq(PqRerank::new(
+                dim,
+                PQ_SUBSPACES,
+                256,
+                vector_state.memory.clone(),
+            ))
         }
         CodecName::RaBitQ => AnyCodec::RaBitQ(RaBitQRerank::new(dim, DEFAULT_ROTATION_SEED)),
         CodecName::Bbq => AnyCodec::Bbq(BbqRerank::new(dim, DEFAULT_OVERSAMPLE)),
+        CodecName::Ternary => AnyCodec::Ternary(TernaryRerank::new(dim)),
+        CodecName::Opq => {
+            subspaced("OPQ")?;
+            AnyCodec::Opq(OpqRerank::new(dim, PQ_SUBSPACES))
+        }
     };
 
     // ── Steps 4 & 5: gather samples, train, encode all live vectors ───────────
@@ -485,21 +494,37 @@ mod tests {
         );
     }
 
+    /// Ternary and OPQ train through the shared crate's rerank codecs, as
+    /// Origin's do.
     #[test]
-    fn ensure_sidecar_ternary_returns_bad_request() {
-        let state = make_state();
-        let key = "col_ternary";
-        populate_index(&state, key, 16, 4);
-        register_config(&state, key, VectorQuantization::Ternary);
+    fn ensure_sidecar_trains_ternary_and_opq() {
+        for (key, quantization, name) in [
+            (
+                "col_ternary",
+                VectorQuantization::Ternary,
+                CodecName::Ternary,
+            ),
+            ("col_opq", VectorQuantization::Opq, CodecName::Opq),
+        ] {
+            let state = make_state();
+            populate_index(&state, key, 16, 40);
+            register_config(&state, key, quantization);
+            assert!(ensure_sidecar(&state, key).expect("sidecar installs"));
+            let sidecars = state.codec_sidecars.lock_or_recover();
+            let sidecar = sidecars.get(key).expect("sidecar present");
+            assert_eq!(sidecar.codec_name(), name);
+            assert_eq!(sidecar.len(), 40, "every live vector is encoded");
+        }
+    }
 
-        let err = ensure_sidecar(&state, key).expect_err("Ternary should return Err");
-        assert!(
-            matches!(err, LiteError::BadRequest { .. }),
-            "expected BadRequest, got {err:?}"
-        );
-        assert!(
-            err.to_string().to_lowercase().contains("ternary"),
-            "error message should mention 'ternary', got: {err}"
-        );
+    #[test]
+    fn install_opq_indivisible_dim_returns_bad_request() {
+        let state = make_state();
+        let key = "col_opq_bad_dim";
+        populate_index(&state, key, 12, 40);
+        let err = install_sidecar_for_index(&state, key, CodecName::Opq)
+            .expect_err("OPQ with dim=12 fails");
+        assert!(matches!(err, LiteError::BadRequest { .. }), "{err:?}");
+        assert!(err.to_string().contains("OPQ requires dim divisible by 8"));
     }
 }

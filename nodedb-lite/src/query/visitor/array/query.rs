@@ -217,7 +217,11 @@ mod tests {
     use super::*;
     use crate::PagedbStorageMem;
 
-    async fn create(engine: &LiteQueryEngine<PagedbStorageMem>, name: &str, attrs: &[ArrayAttrAst]) {
+    async fn create(
+        engine: &LiteQueryEngine<PagedbStorageMem>,
+        name: &str,
+        attrs: &[ArrayAttrAst],
+    ) {
         let dims = dim1_ast();
         lower_create_array(engine, create_args(name, &dims, attrs, &[4]))
             .expect("lower create")
@@ -225,7 +229,12 @@ mod tests {
             .expect("create");
     }
 
-    async fn put(engine: &LiteQueryEngine<PagedbStorageMem>, name: &str, x: i64, v: ArrayAttrLiteral) {
+    async fn put(
+        engine: &LiteQueryEngine<PagedbStorageMem>,
+        name: &str,
+        x: i64,
+        v: ArrayAttrLiteral,
+    ) {
         let rows = vec![ArrayInsertRow {
             coords: vec![ArrayCoordLiteral::Int64(x)],
             attrs: vec![v],
@@ -300,10 +309,13 @@ mod tests {
             }],
         };
         let temporal = TemporalScope::default();
-        let r = lower_array_slice(&engine, slice_args("arr_ins", &slice_ast, &[], None, &temporal))
-            .expect("lower")
-            .await
-            .expect("execute");
+        let r = lower_array_slice(
+            &engine,
+            slice_args("arr_ins", &slice_ast, &[], None, &temporal),
+        )
+        .expect("lower")
+        .await
+        .expect("execute");
         assert_eq!(r.columns, vec!["x".to_string(), "v".to_string()]);
         assert_eq!(r.rows, vec![vec![Value::Integer(3), Value::Integer(99)]]);
     }
@@ -370,20 +382,33 @@ mod tests {
                 .unwrap();
         }
         let zone = ArrayZoneAst {
-            polygons: vec![vec![vec![[2.5, 2.5], [6.5, 2.5], [6.5, 6.5], [2.5, 6.5], [2.5, 2.5]]]],
+            polygons: vec![vec![vec![
+                [2.5, 2.5],
+                [6.5, 2.5],
+                [6.5, 6.5],
+                [2.5, 6.5],
+                [2.5, 2.5],
+            ]]],
             x_dim: "col".into(),
             y_dim: "row".into(),
             srid: None,
         };
         let whole = ArraySliceAst::default();
         let temporal = TemporalScope::default();
-        let r = lower_array_slice(&engine, slice_args("img", &whole, &[], Some(&zone), &temporal))
-            .unwrap()
-            .await
-            .unwrap();
+        let r = lower_array_slice(
+            &engine,
+            slice_args("img", &whole, &[], Some(&zone), &temporal),
+        )
+        .unwrap()
+        .await
+        .unwrap();
         assert_eq!(
             r.rows,
-            vec![vec![Value::Integer(4), Value::Integer(4), Value::Integer(44)]]
+            vec![vec![
+                Value::Integer(4),
+                Value::Integer(4),
+                Value::Integer(44)
+            ]]
         );
     }
 
@@ -394,14 +419,21 @@ mod tests {
         for i in [1i64, 2, 3] {
             put(&engine, "arr_agg", i, ArrayAttrLiteral::Int64(i * 10)).await;
         }
-        lower_array_flush(&engine, "arr_agg").unwrap().await.unwrap();
+        lower_array_flush(&engine, "arr_agg")
+            .unwrap()
+            .await
+            .unwrap();
         // The overwrite takes a later system time than the first write.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         put(&engine, "arr_agg", 3, ArrayAttrLiteral::Int64(100)).await;
 
         let whole = ArraySliceAst::default();
         let temporal = TemporalScope::default();
-        let r = agg(&engine, agg_args("arr_agg", ArrayReducerAst::Sum, &whole, &temporal)).await;
+        let r = agg(
+            &engine,
+            agg_args("arr_agg", ArrayReducerAst::Sum, &whole, &temporal),
+        )
+        .await;
         assert_eq!(r.columns, vec!["result".to_string()]);
         assert_eq!(r.rows, vec![vec![Value::Integer(130)]]);
     }
@@ -415,7 +447,11 @@ mod tests {
         }
         let whole = ArraySliceAst::default();
         let temporal = TemporalScope::default();
-        let r = agg(&engine, agg_args("med", ArrayReducerAst::Median, &whole, &temporal)).await;
+        let r = agg(
+            &engine,
+            agg_args("med", ArrayReducerAst::Median, &whole, &temporal),
+        )
+        .await;
         assert_eq!(r.rows, vec![vec![Value::Float(25.0)]]);
 
         let box_ast = ArraySliceAst {
@@ -425,8 +461,16 @@ mod tests {
                 hi: ArrayCoordLiteral::Int64(3),
             }],
         };
-        let r = agg(&engine, agg_args("med", ArrayReducerAst::Median, &box_ast, &temporal)).await;
-        assert_eq!(r.rows, vec![vec![Value::Float(20.0)]], "the box limits the cells");
+        let r = agg(
+            &engine,
+            agg_args("med", ArrayReducerAst::Median, &box_ast, &temporal),
+        )
+        .await;
+        assert_eq!(
+            r.rows,
+            vec![vec![Value::Float(20.0)]],
+            "the box limits the cells"
+        );
     }
 
     #[tokio::test]
@@ -446,7 +490,11 @@ mod tests {
         let r = agg(&engine, agg_args("hist", reducer, &whole, &temporal)).await;
         assert_eq!(
             r.columns,
-            vec!["bin_lo".to_string(), "bin_hi".to_string(), "count".to_string()]
+            vec![
+                "bin_lo".to_string(),
+                "bin_hi".to_string(),
+                "count".to_string()
+            ]
         );
         let counts: Vec<Value> = r.rows.iter().map(|row| row[2].clone()).collect();
         assert_eq!(
@@ -496,8 +544,16 @@ mod tests {
         }
         let whole = ArraySliceAst::default();
         let temporal = TemporalScope::default();
-        let raw = agg(&engine, agg_args("phys", ArrayReducerAst::Count, &whole, &temporal)).await;
-        assert_eq!(raw.rows, vec![vec![Value::Integer(2)]], "nodata is not data");
+        let raw = agg(
+            &engine,
+            agg_args("phys", ArrayReducerAst::Count, &whole, &temporal),
+        )
+        .await;
+        assert_eq!(
+            raw.rows,
+            vec![vec![Value::Integer(2)]],
+            "nodata is not data"
+        );
         let mut args = agg_args("phys", ArrayReducerAst::Sum, &whole, &temporal);
         args.physical = true;
         let r = agg(&engine, args).await;

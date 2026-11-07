@@ -4,6 +4,7 @@
 //! Supports Inner/Left/Right/Full/Semi/Anti join types. Post-join filters
 //! and projection are applied after the join.
 
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
@@ -21,8 +22,9 @@ pub async fn execute_hash_join<S: StorageEngine>(
     right: CollectionSide<'_>,
     spec: &JoinSpec<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let left_rows = scan_collection(engine, left.collection).await?;
-    let right_rows = scan_collection(engine, right.collection).await?;
+    // A hash join carries no system-time scope: it reads current rows.
+    let left_rows = scan_collection(engine, left.collection, SystemTimeScope::Current).await?;
+    let right_rows = scan_collection(engine, right.collection, SystemTimeScope::Current).await?;
 
     let (left_keys, right_keys) = spec.split_keys();
 

@@ -452,7 +452,10 @@ mod tests {
 
         let storage_b = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
         let reg_b = make_registry(storage_b).await;
-        reg_b.import_snapshot("scene", &snapshot, hlc).await.unwrap();
+        reg_b
+            .import_snapshot("scene", &snapshot, hlc)
+            .await
+            .unwrap();
         let back = reg_b.schema("scene").unwrap().expect("imported");
         assert_eq!(back, schema);
         assert_eq!(

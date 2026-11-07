@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -16,17 +17,33 @@ use crate::storage::engine::StorageEngine;
 use super::common::{maps_to_result, merge_rows, scan_collection};
 use crate::query::query_ops::aggregate::value_cmp;
 
+/// Inputs of a sort-merge join of two collections.
+pub struct SortMergeSpec<'a> {
+    pub left_collection: &'a str,
+    pub right_collection: &'a str,
+    pub on: &'a [(String, String)],
+    pub join_type: &'a str,
+    pub limit: usize,
+    pub pre_sorted: bool,
+    /// The system-time scope both sides are read at.
+    pub scope: SystemTimeScope,
+}
+
 pub async fn execute_sort_merge_join<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    left_collection: &str,
-    right_collection: &str,
-    on: &[(String, String)],
-    join_type: &str,
-    limit: usize,
-    pre_sorted: bool,
+    spec: SortMergeSpec<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let mut left_rows = scan_collection(engine, left_collection).await?;
-    let mut right_rows = scan_collection(engine, right_collection).await?;
+    let SortMergeSpec {
+        left_collection,
+        right_collection,
+        on,
+        join_type,
+        limit,
+        pre_sorted,
+        scope,
+    } = spec;
+    let mut left_rows = scan_collection(engine, left_collection, scope).await?;
+    let mut right_rows = scan_collection(engine, right_collection, scope).await?;
 
     let left_keys: Vec<String> = on.iter().map(|(l, _)| l.clone()).collect();
     let right_keys: Vec<String> = on.iter().map(|(_, r)| r.clone()).collect();

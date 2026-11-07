@@ -153,10 +153,7 @@ impl<S: StorageEngine> ApplyEngine for &LiteApplyEngine<S> {
 
     /// The schema the engine stores `array`'s cells by. A put whose attrs
     /// do not match it is rejected before it reaches the engine.
-    fn array_schema(
-        &self,
-        array: &str,
-    ) -> nodedb_array::error::ArrayResult<Option<ArraySchema>> {
+    fn array_schema(&self, array: &str) -> nodedb_array::error::ArrayResult<Option<ArraySchema>> {
         let array_state = Arc::clone(&self.array_state);
         let array = array.to_owned();
         Ok(block(async move {
