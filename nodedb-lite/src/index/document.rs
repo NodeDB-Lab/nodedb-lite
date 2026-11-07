@@ -2,6 +2,7 @@
 
 //! Document glue: what an index holds for one document row.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use loro::LoroValue;
@@ -33,8 +34,12 @@ pub(crate) fn field_at<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
 
 /// Lowercase a string value for a case-insensitive index.
 pub(crate) fn fold_case(def: &IndexDef, value: Value) -> Value {
+    fold_case_value(def.case_insensitive, value)
+}
+
+fn fold_case_value(case_insensitive: bool, value: Value) -> Value {
     match value {
-        Value::String(s) if def.case_insensitive => Value::String(s.to_lowercase()),
+        Value::String(value) if case_insensitive => Value::String(value.to_lowercase()),
         other => other,
     }
 }
@@ -85,12 +90,33 @@ pub(crate) fn entry_keys(
 /// coerced SQL equality on the field's own value, case-folded for a
 /// case-insensitive index.
 pub(crate) fn matches_probe(def: &IndexDef, row: &Value, probe: &Value) -> bool {
-    let Some(field) = field_at(row, &def.path) else {
+    matches_field_probe(&def.path, def.case_insensitive, row, probe)
+}
+
+/// Apply indexed equality without requiring a current index declaration.
+pub(crate) fn matches_field_probe(
+    path: &str,
+    case_insensitive: bool,
+    row: &Value,
+    probe: &Value,
+) -> bool {
+    let Some(field) = field_at(row, path) else {
         return false;
     };
-    let field = fold_case(def, field.clone());
-    let probe = fold_case(def, probe.clone());
-    field.eq_coerced(&probe)
+    if case_insensitive {
+        let field = folded_probe_value(field);
+        let probe = folded_probe_value(probe);
+        field.eq_coerced(&probe)
+    } else {
+        field.eq_coerced(probe)
+    }
+}
+
+fn folded_probe_value(value: &Value) -> Cow<'_, Value> {
+    match value {
+        Value::String(value) => Cow::Owned(Value::String(value.to_lowercase())),
+        _ => Cow::Borrowed(value),
+    }
 }
 
 /// A CRDT row as a document value.

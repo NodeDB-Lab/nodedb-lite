@@ -191,6 +191,8 @@ NodeDB Lite parses SQL via `nodedb-sql` and executes supported plans against loc
 
 Nonrecursive CTEs and non-`LATERAL` derived tables reject positional column alias lists. Name output columns in their `SELECT` bodies.
 
+SQL temporal qualifiers apply across a statement. Independent cutoffs inside CTEs or subqueries are unsupported.
+
 See [docs/lite-support-matrix.md](docs/lite-support-matrix.md) for the full engine, SQL, and sync support matrix.
 
 ## Performance

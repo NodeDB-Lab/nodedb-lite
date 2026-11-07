@@ -247,15 +247,17 @@ pub(crate) fn sort_rows_shaped(
     if sort_keys.is_empty() {
         return Ok(());
     }
-    let resolved = resolve_sort_keys(sort_keys, &result.columns)?;
+    // Envelope headers describe storage slots. Sort expressions read public payload fields.
+    let resolved = resolve_sort_keys(sort_keys, &result.columns, shape)?;
     // Decorate-sort-undecorate: an expression sort key is fallible, and a
     // comparator cannot propagate, so every key is materialized once before
     // the sort — which also avoids re-evaluating it on each comparison.
     let mut decorated: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(result.rows.len());
     for row in std::mem::take(&mut result.rows) {
+        let mut document = None;
         let keys = resolved
             .iter()
-            .map(|sk| extract_key_value(&row, &result.columns, &sk.key, crs, shape))
+            .map(|sk| extract_key_value(&row, &result.columns, &sk.key, crs, shape, &mut document))
             .collect::<Result<Vec<_>, LiteError>>()?;
         decorated.push((keys, row));
     }
@@ -294,12 +296,15 @@ struct SortKeyResolved {
 fn resolve_sort_keys(
     sort_keys: &[SortKey],
     columns: &[String],
+    shape: RowShape,
 ) -> Result<Vec<SortKeyResolved>, LiteError> {
     sort_keys
         .iter()
         .map(|sk| {
             let key = match &sk.expr {
-                nodedb_sql::types_expr::SqlExpr::Column { name, .. } => {
+                nodedb_sql::types_expr::SqlExpr::Column { name, .. }
+                    if shape == RowShape::Relational =>
+                {
                     // Output columns are bare names, so a qualified reference
                     // (`t.col`) only matches once the qualifier is stripped.
                     let bare = name.rsplit('.').next().unwrap_or(name);
@@ -344,12 +349,16 @@ fn extract_key_value(
     key: &ResolvedKey,
     crs: &CrsContext<'_>,
     shape: RowShape,
+    document: &mut Option<Value>,
 ) -> Result<Value, LiteError> {
     match key {
         ResolvedKey::ColIndex(idx) => Ok(row.get(*idx).cloned().unwrap_or(Value::Null)),
         ResolvedKey::Expr(expr) => {
-            let doc = shape.row_value(columns, row)?;
-            Ok(expr.eval(&doc, crs)?)
+            let doc = match document {
+                Some(doc) => doc,
+                None => document.insert(shape.row_value(columns, row)?),
+            };
+            Ok(expr.eval(doc, crs)?)
         }
     }
 }
@@ -372,5 +381,91 @@ fn cmp_with_nulls(a: &Value, b: &Value, nulls_first: bool) -> std::cmp::Ordering
             }
         }
         (va, vb) => compare_values(va, vb),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_sql::types_expr::SqlExpr;
+
+    fn ascending(field: &str) -> SortKey {
+        SortKey {
+            expr: SqlExpr::Column {
+                table: None,
+                name: field.into(),
+            },
+            ascending: true,
+            nulls_first: false,
+        }
+    }
+
+    #[test]
+    fn envelope_sort_reads_public_fields_and_preserves_storage_rows() {
+        for shape in [RowShape::DocumentEnvelope, RowShape::NativeDocumentEnvelope] {
+            let payload = |rank: i64| {
+                let value = Value::Object(std::collections::HashMap::from([
+                    ("rank".into(), Value::Integer(rank)),
+                    ("document".into(), Value::String(format!("literal {rank}"))),
+                ]));
+                if shape == RowShape::DocumentEnvelope {
+                    Value::String(format!(r#"{{"rank":{rank},"document":"literal {rank}"}}"#))
+                } else {
+                    Value::Bytes(zerompk::to_msgpack_vec(&value).expect("native payload"))
+                }
+            };
+            let original = vec![
+                vec![Value::String("a".into()), payload(2)],
+                vec![Value::String("b".into()), payload(1)],
+            ];
+            let mut result = QueryResult {
+                columns: vec!["id".into(), "document".into()],
+                rows: original.clone(),
+                rows_affected: 0,
+                command: None,
+            };
+            for field in ["rank", "document"] {
+                result.rows = original.clone();
+                sort_rows_shaped(
+                    &mut result,
+                    &[ascending(field)],
+                    &CrsContext::builtin_only(),
+                    shape,
+                )
+                .expect("public payload sort");
+                assert_eq!(result.columns, ["id", "document"]);
+                assert_eq!(result.rows, [original[1].clone(), original[0].clone()]);
+            }
+        }
+    }
+
+    #[test]
+    fn relational_sort_keeps_document_and_data_values_literal() {
+        let original = vec![
+            vec![
+                Value::String(r#"{"hidden":2}"#.into()),
+                Value::Bytes(vec![2, 2]),
+            ],
+            vec![
+                Value::String(r#"{"hidden":1}"#.into()),
+                Value::Bytes(vec![1]),
+            ],
+        ];
+        for field in ["document", "data"] {
+            let mut result = QueryResult {
+                columns: vec!["document".into(), "data".into()],
+                rows: original.clone(),
+                rows_affected: 0,
+                command: None,
+            };
+            sort_rows_shaped(
+                &mut result,
+                &[ascending(field)],
+                &CrsContext::builtin_only(),
+                RowShape::Relational,
+            )
+            .expect("literal column sort");
+            assert_eq!(result.rows, [original[1].clone(), original[0].clone()]);
+        }
     }
 }

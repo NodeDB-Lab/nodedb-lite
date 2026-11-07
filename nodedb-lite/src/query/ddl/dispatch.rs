@@ -44,7 +44,7 @@ fn requested_engine(engine: Option<&str>, options: &[(String, String)]) -> Optio
 }
 
 /// Whether the statement carries `bitemporal=true`, as a flag or an option.
-fn wants_bitemporal(options: &[(String, String)], flags: &[String]) -> bool {
+pub(super) fn wants_bitemporal(options: &[(String, String)], flags: &[String]) -> bool {
     if flags.iter().any(|f| f.eq_ignore_ascii_case("BITEMPORAL")) {
         return true;
     }
@@ -106,7 +106,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
 
         if upper.starts_with("CREATE TIMESERIES ") {
-            return Some(self.handle_create_timeseries(sql).await);
+            return Some(self.handle_create_timeseries_shortcut(sql).await);
         }
 
         if upper.starts_with("CONVERT COLLECTION ") || upper.starts_with("CONVERT ") {
@@ -281,7 +281,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 "strict" | "document_strict" => self.handle_create_strict(sql).await,
                 "columnar" => self.handle_create_columnar(sql).await,
                 "kv" => self.handle_create_kv(sql).await,
-                "timeseries" => self.handle_create_timeseries(sql).await,
+                "timeseries" => {
+                    self.handle_create_timeseries(sql, wants_bitemporal(options, flags))
+                        .await
+                }
                 "document" | "document_schemaless" => {
                     if wants_bitemporal(options, flags) {
                         self.handle_create_bitemporal_document(&name).await

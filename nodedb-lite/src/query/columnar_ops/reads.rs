@@ -8,6 +8,7 @@ use nodedb_columnar::VersionCut;
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::ComputedColumn;
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::columnar::ColumnType;
 use nodedb_types::columnar::schema::TS_SYSTEM;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -86,6 +87,38 @@ pub async fn scan<S: StorageEngine>(
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
+    if valid_at_ms.is_some() {
+        if !engine.columnar.is_bitemporal(collection) {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "valid-time reads require bitemporal columnar collection '{collection}'"
+                ),
+            });
+        }
+        if !["_ts_valid_from", "_ts_valid_until"]
+            .iter()
+            .all(|name| schema.columns.iter().any(|column| column.name == *name))
+        {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "valid-time reads on columnar collection '{collection}' require _ts_valid_from and _ts_valid_until columns"
+                ),
+            });
+        }
+        for column in &schema.columns {
+            if matches!(column.name.as_str(), "_ts_valid_from" | "_ts_valid_until")
+                && column.column_type != ColumnType::Int64
+            {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "valid-time reads on columnar collection '{collection}' require INT64 millisecond bounds; column '{}' has type {}",
+                        column.name, column.column_type
+                    ),
+                });
+            }
+        }
+    }
+
     let all_versions = matches!(cut, VersionCut::All);
     let mut col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
     if all_versions && !col_names.iter().any(|n| n == TS_SYSTEM) {
@@ -158,15 +191,10 @@ pub async fn scan<S: StorageEngine>(
         if let Some(vat) = valid_at_ms
             && let (Some(vf_idx), Some(vu_idx)) = (valid_from_idx, valid_until_idx)
         {
-            let from_ok = match row.get(vf_idx) {
-                Some(Value::Integer(t)) => vat >= *t,
-                _ => true,
-            };
-            let until_ok = match row.get(vu_idx) {
-                Some(Value::Integer(t)) => vat < *t,
-                Some(Value::Null) => true,
-                _ => true,
-            };
+            let from = validity_bound_ms(collection, "_ts_valid_from", row.get(vf_idx))?;
+            let until = validity_bound_ms(collection, "_ts_valid_until", row.get(vu_idx))?;
+            let from_ok = from.is_none_or(|bound| vat >= bound);
+            let until_ok = until.is_none_or(|bound| vat < bound);
             if !from_ok || !until_ok {
                 continue 'row;
             }
@@ -352,6 +380,22 @@ pub async fn materialize_scan<S: StorageEngine>(
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+fn validity_bound_ms(
+    collection: &str,
+    column: &str,
+    value: Option<&Value>,
+) -> Result<Option<i64>, LiteError> {
+    match value {
+        Some(Value::Integer(bound)) => Ok(Some(*bound)),
+        Some(Value::Null) => Ok(None),
+        _ => Err(LiteError::Unsupported {
+            detail: format!(
+                "valid-time reads on columnar collection '{collection}' require integer milliseconds or NULL in '{column}'; received {value:?}"
+            ),
+        }),
+    }
+}
+
 pub(super) fn row_to_object(col_names: &[String], row: &[Value]) -> Value {
     let mut map: HashMap<String, Value> = HashMap::with_capacity(col_names.len());
     for (i, name) in col_names.iter().enumerate() {
@@ -422,7 +466,7 @@ mod tests {
         assert_eq!(&payload[9..], b"hello");
     }
 
-    fn params(cut: VersionCut) -> ScanParams {
+    pub(super) fn params(cut: VersionCut) -> ScanParams {
         ScanParams {
             projection: Vec::new(),
             limit: 0,
@@ -552,3 +596,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "valid_time_tests.rs"]
+mod valid_time_tests;

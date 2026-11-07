@@ -12,6 +12,31 @@ use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
+    pub(in crate::query) async fn handle_create_timeseries_shortcut(
+        &self,
+        sql: &str,
+    ) -> Result<QueryResult, LiteError> {
+        use nodedb_sql::ddl_ast::statement::{CollectionStmt, NodedbStatement};
+
+        let normalized = normalized_timeseries_sql(sql);
+        let statement = nodedb_sql::ddl_ast::parse(&normalized)
+            .ok_or_else(|| LiteError::Query("expected CREATE TIMESERIES statement".into()))?
+            .map_err(|error| LiteError::Query(error.to_string()))?;
+        let NodedbStatement::Collection(CollectionStmt::CreateCollection {
+            options, flags, ..
+        }) = statement
+        else {
+            return Err(LiteError::Query(
+                "expected CREATE TIMESERIES statement".into(),
+            ));
+        };
+        self.handle_create_timeseries(
+            &normalized,
+            super::dispatch::wants_bitemporal(&options, &flags),
+        )
+        .await
+    }
+
     /// Handle: CREATE TIMESERIES COLLECTION <name> (<col_defs>) [PARTITION BY TIME(<interval>)]
     ///
     /// Creates a columnar collection with the Timeseries profile.
@@ -19,6 +44,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     pub(in crate::query) async fn handle_create_timeseries(
         &self,
         sql: &str,
+        bitemporal: bool,
     ) -> Result<QueryResult, LiteError> {
         let (name, schema, interval, declared_primary_key) = parse_timeseries_create(sql)?;
 
@@ -57,7 +83,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         };
 
         self.columnar
-            .create_collection(&name, schema, profile, false)
+            .create_collection(&name, schema, profile, bitemporal)
             .await?;
 
         self.register_columnar_collection(&name);
@@ -68,7 +94,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             &name,
             collection_type,
             fields,
-            false,
+            bitemporal,
             declared_primary_key,
         )
         .await?;
@@ -91,20 +117,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 fn parse_timeseries_create(
     sql: &str,
 ) -> Result<(String, ColumnarSchema, String, Option<String>), LiteError> {
+    let normalized = normalized_timeseries_sql(sql);
+    let sql = normalized.as_str();
     let upper = sql.to_uppercase();
-
-    // Extract collection name: word after "TIMESERIES COLLECTION" (or just "TIMESERIES").
-    let ts_pos = upper
-        .find("TIMESERIES")
-        .ok_or(LiteError::Query("expected TIMESERIES keyword".into()))?;
-
-    let after_ts = sql[ts_pos + 10..].trim();
-    // Skip optional "COLLECTION" keyword.
-    let after_keyword = if after_ts.to_uppercase().starts_with("COLLECTION") {
-        after_ts[10..].trim()
+    let keyword = if upper.starts_with("CREATE TABLE ") {
+        "CREATE TABLE"
     } else {
-        after_ts
+        "CREATE COLLECTION"
     };
+    let after_keyword = sql
+        .get(keyword.len()..)
+        .ok_or_else(|| LiteError::Query("expected CREATE TIMESERIES statement".into()))?
+        .trim();
 
     let name_end = after_keyword
         .find(|c: char| c == '(' || c.is_whitespace())
@@ -116,15 +140,8 @@ fn parse_timeseries_create(
     }
 
     // Parse column definitions if present.
-    let columns = if let Some(paren_start) = sql.find('(') {
-        // Check if this paren is for column defs or PARTITION BY TIME(...).
-        let before_paren = sql[..paren_start].to_uppercase();
-        if before_paren.contains("TIME") && before_paren.ends_with("TIME") {
-            // This is PARTITION BY TIME(...), not column defs.
-            default_timeseries_columns()
-        } else {
-            parse_ts_columns(sql)?
-        }
+    let columns = if after_keyword[name_end..].trim_start().starts_with('(') {
+        parse_ts_columns(sql)?
     } else {
         default_timeseries_columns()
     };
@@ -139,6 +156,21 @@ fn parse_timeseries_create(
     let schema = ColumnarSchema::new(columns)?;
 
     Ok((name, schema, interval, declared_primary_key))
+}
+
+/// Normalize the leading timeseries shorthand for the shared collection parser.
+fn normalized_timeseries_sql(sql: &str) -> String {
+    let sql = sql.trim();
+    if sql.to_uppercase().starts_with("CREATE TIMESERIES ") {
+        let rest = sql["CREATE TIMESERIES".len()..].trim_start();
+        if rest.to_uppercase().starts_with("COLLECTION ") {
+            format!("CREATE {rest}")
+        } else {
+            format!("CREATE COLLECTION {rest}")
+        }
+    } else {
+        sql.to_string()
+    }
 }
 
 /// Default timeseries columns: (time TIMESTAMP NOT NULL, value FLOAT64).
@@ -286,3 +318,7 @@ mod tests {
         assert!(parse_timeseries_create(sql).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "timeseries_temporal_tests.rs"]
+mod timeseries_temporal_tests;

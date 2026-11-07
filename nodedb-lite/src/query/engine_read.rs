@@ -24,13 +24,9 @@ use crate::storage::engine::StorageEngine;
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// The rows of a scan of `collection` at `temporal`.
     ///
-    /// A document collection at a system-time cut or a valid time reads its
-    /// history through [`history_reads`]. A schemaless row is the `id` /
-    /// `document` pair, with `_ts_system`, `_ts_valid_from` and
-    /// `_ts_valid_until` in the document on an all-versions read. A strict
-    /// row is its schema columns. A scope with no history read answers
-    /// [`Self::execute_scan`]. A valid-time range answers
-    /// `LiteError::Unsupported`.
+    /// Document and columnar collections read retained versions through their
+    /// canonical history readers. KV refuses temporal scopes before flushing.
+    /// Valid-time ranges and unsupported system scopes return typed refusals.
     pub(in crate::query) async fn execute_scan_at(
         &self,
         collection: &str,
@@ -41,7 +37,61 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             engine,
             EngineType::DocumentSchemaless | EngineType::DocumentStrict
         );
-        if !document || !temporal.is_temporal() {
+        if !document {
+            return match engine {
+                EngineType::Columnar | EngineType::Timeseries | EngineType::Spatial => {
+                    let valid_at_ms = match temporal.valid_time {
+                        ValidTime::Any => None,
+                        ValidTime::At(ms) => Some(ms),
+                        ValidTime::Range(lo, hi) => {
+                            return Err(LiteError::Unsupported {
+                                detail: format!(
+                                    "FOR VALID_TIME FROM {lo} TO {hi} on columnar collection '{collection}' is unsupported"
+                                ),
+                            });
+                        }
+                    };
+                    let cut = super::columnar_ops::reads::scan_cut(
+                        self,
+                        collection,
+                        temporal.system_time,
+                    )?;
+                    super::columnar_ops::reads::scan(
+                        self,
+                        collection,
+                        super::columnar_ops::reads::ScanParams {
+                            projection: Vec::new(),
+                            limit: 0,
+                            filters_bytes: Vec::new(),
+                            sort_keys: Vec::new(),
+                            cut,
+                            valid_at_ms,
+                            prefilter: None,
+                            computed_columns: Vec::new(),
+                        },
+                    )
+                    .await
+                }
+                EngineType::KeyValue => {
+                    super::system_cut::kv_read_cut(collection, temporal.system_time)?;
+                    if temporal.valid_time != ValidTime::Any {
+                        return Err(LiteError::Unsupported {
+                            detail: format!(
+                                "valid-time reads on KV collection '{collection}' are unsupported"
+                            ),
+                        });
+                    }
+                    self.execute_scan(collection, engine).await
+                }
+                _ if temporal.is_temporal() => Err(LiteError::Unsupported {
+                    detail: format!(
+                        "temporal scan on {engine:?} collection '{collection}' is unsupported"
+                    ),
+                }),
+                _ => self.execute_scan(collection, engine).await,
+            };
+        }
+        if !temporal.is_temporal() {
             return self.execute_scan(collection, engine).await;
         }
         let valid_at_ms = match temporal.valid_time {
@@ -518,3 +568,7 @@ mod tests {
         assert_eq!(r.rows, vec![vec![text("delta")]]);
     }
 }
+
+#[cfg(test)]
+#[path = "temporal_scan_tests.rs"]
+mod temporal_scan_tests;
