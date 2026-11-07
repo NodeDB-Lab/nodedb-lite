@@ -27,7 +27,9 @@ mod read;
 mod rollback;
 mod rotate;
 pub mod types;
+mod unit;
 
 pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind};
 pub use lifecycle::TrackedImport;
 pub use types::{CrdtBatchOp, CrdtEngine, CrdtField, CrdtRowOp, CrdtRowWrite, PendingDelta};
+pub use unit::{CrdtUnit, CrdtUnitWrite};

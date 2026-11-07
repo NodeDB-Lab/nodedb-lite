@@ -3,11 +3,9 @@
 //! Shared edge-preparation helpers: `EdgeId` allocation, CRDT field lists,
 //! and bitemporal history values.
 //!
-//! Used by both the single-edge insert path
-//! (`nodedb::trait_impl::graph::graph_insert_edge_impl`) and the batch path
-//! (`nodedb::batch::batch_graph_insert_edges`) so the two write the same
-//! `EdgeId`, the same CRDT fields, and the same history payload for the
-//! same input.
+//! Used by the edge insert and delete units in `nodedb::graph_edges`, which
+//! every single-edge and batch write goes through. One edge input therefore
+//! always yields the same `EdgeId`, CRDT fields and history payload.
 
 use std::collections::HashMap;
 

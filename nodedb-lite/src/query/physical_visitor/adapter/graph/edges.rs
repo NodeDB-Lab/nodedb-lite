@@ -15,14 +15,29 @@ use crate::storage::engine::StorageEngine;
 use super::super::policy::deny_policy;
 use super::dispatch::GraphFut;
 
+/// The fields of a `GraphOp::EdgePut` past its collection.
+pub(super) struct EdgePutFields<'p> {
+    pub src_id: &'p str,
+    pub label: &'p str,
+    pub dst_id: &'p str,
+    pub properties: &'p [u8],
+    pub valid_from_ms: Option<i64>,
+    pub valid_until_ms: Option<i64>,
+}
+
 pub(super) fn edge_put<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     collection: &QualifiedCollection,
-    src_id: &str,
-    label: &str,
-    dst_id: &str,
-    properties: &[u8],
+    fields: EdgePutFields<'_>,
 ) -> GraphFut<'a> {
+    let EdgePutFields {
+        src_id,
+        label,
+        dst_id,
+        properties,
+        valid_from_ms,
+        valid_until_ms,
+    } = fields;
     let storage = engine.storage.clone();
     let csr_map = engine.csr.clone();
     let memory = ScopedMemory::new(
@@ -47,6 +62,8 @@ pub(super) fn edge_put<'a, S: StorageEngine + 'a>(
                 label: &label,
                 dst_id: &dst_id,
                 properties: &properties,
+                valid_from_ms,
+                valid_until_ms,
             },
         )
         .await

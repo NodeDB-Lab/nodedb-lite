@@ -13,13 +13,11 @@ use nodedb_types::error::NodeDbResult;
 use nodedb_types::filter::EdgeFilter;
 use nodedb_types::graph::{Direction, GraphStats};
 use nodedb_types::id::{EdgeId, NodeId};
-use nodedb_types::protocol::{EdgeWrite, edge_batch_over_cap};
+use nodedb_types::protocol::EdgeWrite;
 use nodedb_types::result::SubGraph;
 
-use crate::engine::graph::edge::edge_crdt_collection;
-use crate::error::LiteError;
-use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
+use crate::nodedb::graph_edges::{EdgeInsert, check_edge_count};
 use crate::storage::engine::StorageEngine;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -84,59 +82,41 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
             .await
     }
 
-    /// Writes every edge through the batched CSR-lock-once, single-CRDT-write
-    /// path. A call over the edge cap, or an edge with a valid time, is refused
-    /// before any edge lands.
+    /// Writes every edge, with its properties and valid time, through the
+    /// edge insert unit. A call over the edge cap is refused before any edge
+    /// is read or written.
     async fn graph_insert_edges(&self, collection: &str, edges: &[EdgeWrite]) -> NodeDbResult<u64> {
-        if let Some(detail) = edge_batch_over_cap("graph_insert_edges", edges.len()) {
-            return Err(LiteError::BadRequest { detail }.into());
-        }
-        if edges
+        check_edge_count("graph_insert_edges", edges.len())?;
+        let inserts: Vec<EdgeInsert<'_>> = edges
             .iter()
-            .any(|e| e.valid_from_ms.is_some() || e.valid_until_ms.is_some())
-        {
-            return Err(LiteError::Unsupported {
-                detail: "graph_insert_edges: edge valid time is not supported on Lite".into(),
-            }
-            .into());
-        }
-        let owned: Vec<(NodeId, NodeId, &str, Option<Document>)> = edges
-            .iter()
-            .map(|e| {
-                let properties = (!e.properties.is_empty()).then(|| {
+            .map(|e| EdgeInsert {
+                from: &e.src,
+                to: &e.dst,
+                label: e.label.as_str(),
+                properties: (!e.properties.is_empty()).then(|| {
                     let mut doc = Document::new("");
                     for (key, value) in &e.properties {
                         doc.set(key.clone(), value.clone());
                     }
                     doc
-                });
-                (e.src.clone(), e.dst.clone(), e.label.as_str(), properties)
+                }),
+                valid_from_ms: e.valid_from_ms,
+                valid_until_ms: e.valid_until_ms,
             })
             .collect();
-        let written = self.batch_graph_insert_edges(collection, &owned).await?;
+        let written = self
+            .insert_edge_unit("graph_insert_edges", collection, &inserts)
+            .await?;
         Ok(written.len() as u64)
     }
 
-    /// Deletes each edge through the single-edge path and counts the edges
+    /// Deletes every edge through the edge delete unit and counts the edges
     /// that were live. A call over the edge cap is refused before any edge is
-    /// deleted.
+    /// read or deleted.
     async fn graph_delete_edges(&self, collection: &str, edges: &[EdgeId]) -> NodeDbResult<u64> {
-        if let Some(detail) = edge_batch_over_cap("graph_delete_edges", edges.len()) {
-            return Err(LiteError::BadRequest { detail }.into());
-        }
-        let edge_coll = edge_crdt_collection(collection);
-        let mut deleted = 0u64;
-        for edge_id in edges {
-            let live = {
-                let crdt = self.crdt.lock_or_recover();
-                crdt.exists(&edge_coll, &format!("{edge_id}"))
-            };
-            self.graph_delete_edge_impl(collection, edge_id).await?;
-            if live {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
+        check_edge_count("graph_delete_edges", edges.len())?;
+        self.delete_edge_unit("graph_delete_edges", collection, edges)
+            .await
     }
 
     /// Overrides the trait's default (which chunks through `graph_insert_edges`)

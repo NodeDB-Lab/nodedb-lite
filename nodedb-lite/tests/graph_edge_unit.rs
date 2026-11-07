@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `graph_insert_edges` and `graph_delete_edges` write each call as one
+//! unit: every edge lands, or none does. A bitemporal collection keeps each
+//! edge's valid time in its history.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use nodedb_client::NodeDbGraph;
+use nodedb_lite::engine::graph::history::{self, EdgeValidTime};
+use nodedb_lite::storage::engine::KvPair;
+use nodedb_lite::{LiteError, NodeDbLite, PagedbStorageMem, StorageEngine, WriteOp};
+use nodedb_types::Namespace;
+use nodedb_types::error::{ErrorCode, NodeDbError};
+use nodedb_types::graph::Direction;
+use nodedb_types::id::{EdgeId, NodeId};
+use nodedb_types::protocol::{EdgeWrite, MAX_EDGES_PER_STATEMENT};
+use nodedb_types::value::Value;
+
+/// In-memory storage that refuses every batch write touching edge history
+/// while `fail_history` is set.
+struct HistoryFaultStorage {
+    inner: PagedbStorageMem,
+    fail_history: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl StorageEngine for HistoryFaultStorage {
+    async fn get(&self, ns: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, LiteError> {
+        self.inner.get(ns, key).await
+    }
+    async fn put(&self, ns: Namespace, key: &[u8], value: &[u8]) -> Result<(), LiteError> {
+        self.inner.put(ns, key, value).await
+    }
+    async fn delete(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
+        self.inner.delete(ns, key).await
+    }
+    async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError> {
+        self.inner.scan_prefix(ns, prefix).await
+    }
+    async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
+        let touches_history = ops.iter().any(|op| match op {
+            WriteOp::Put { ns, .. } | WriteOp::Delete { ns, .. } => *ns == Namespace::GraphHistory,
+        });
+        if touches_history && self.fail_history.load(Ordering::SeqCst) {
+            return Err(LiteError::Storage {
+                detail: "injected edge history write error".into(),
+            });
+        }
+        self.inner.batch_write(ops).await
+    }
+    async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {
+        self.inner.count(ns).await
+    }
+}
+
+fn node(id: &str) -> NodeId {
+    NodeId::from_validated(id.to_string())
+}
+
+fn edge(src: &str, dst: &str, label: &str) -> EdgeWrite {
+    EdgeWrite::new(node(src), node(dst), label)
+}
+
+fn edge_id(src: &str, dst: &str, label: &str) -> EdgeId {
+    EdgeId::try_first(node(src), node(dst), label).unwrap()
+}
+
+async fn open() -> Arc<NodeDbLite<PagedbStorageMem>> {
+    let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+    NodeDbLite::open(storage).await.unwrap()
+}
+
+/// Open a database whose `collection` is bitemporal, over storage that
+/// refuses history writes while the returned flag is set.
+async fn open_faulty(collection: &str) -> (Arc<NodeDbLite<HistoryFaultStorage>>, Arc<AtomicBool>) {
+    let fail_history = Arc::new(AtomicBool::new(false));
+    let storage = HistoryFaultStorage {
+        inner: PagedbStorageMem::open_in_memory().await.unwrap(),
+        fail_history: Arc::clone(&fail_history),
+    };
+    history::set_bitemporal(&storage, collection, true)
+        .await
+        .unwrap();
+    (NodeDbLite::open(storage).await.unwrap(), fail_history)
+}
+
+async fn edge_count<S: StorageEngine>(db: &NodeDbLite<S>, collection: &str) -> u64 {
+    db.graph_stats(Some(collection), None)
+        .await
+        .unwrap()
+        .first()
+        .map_or(0, |s| s.edge_count)
+}
+
+async fn out_degree<S: StorageEngine>(db: &NodeDbLite<S>, collection: &str, from: &str) -> usize {
+    db.graph_traverse(collection, &node(from), 1, Direction::Out, None)
+        .await
+        .unwrap()
+        .edges
+        .len()
+}
+
+async fn history_rows<S: StorageEngine>(db: &NodeDbLite<S>, collection: &str) -> usize {
+    let mut prefix = collection.as_bytes().to_vec();
+    prefix.push(b':');
+    db.storage()
+        .scan_prefix(Namespace::GraphHistory, &prefix)
+        .await
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn batch_insert_then_delete_counts_live_edges() {
+    let db = open().await;
+    let mut weighted = edge("a", "b", "E");
+    weighted
+        .properties
+        .insert("weight".into(), Value::Integer(3));
+    let written = db
+        .graph_insert_edges("g", &[weighted, edge("a", "c", "E"), edge("b", "c", "E")])
+        .await
+        .unwrap();
+    assert_eq!(written, 3);
+    assert_eq!(edge_count(&db, "g").await, 3);
+    assert_eq!(out_degree(&db, "g", "a").await, 2);
+
+    let deleted = db
+        .graph_delete_edges(
+            "g",
+            &[
+                edge_id("a", "b", "E"),
+                edge_id("a", "c", "E"),
+                edge_id("a", "b", "E"),
+                edge_id("x", "y", "E"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        deleted, 2,
+        "a repeated edge and an absent edge count nothing"
+    );
+    assert_eq!(edge_count(&db, "g").await, 1);
+    assert_eq!(out_degree(&db, "g", "a").await, 0);
+    assert_eq!(out_degree(&db, "g", "b").await, 1);
+}
+
+#[tokio::test]
+async fn an_over_cap_call_is_refused_whole_and_writes_nothing() {
+    let db = open().await;
+    let edges: Vec<EdgeWrite> = (0..=MAX_EDGES_PER_STATEMENT)
+        .map(|i| edge("a", &format!("n{i}"), "E"))
+        .collect();
+    let err: NodeDbError = db.graph_insert_edges("g", &edges).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PROGRAM_LIMIT_EXCEEDED, "{err}");
+    assert_eq!(edge_count(&db, "g").await, 0);
+    assert_eq!(out_degree(&db, "g", "a").await, 0);
+
+    db.graph_insert_edges("g", &[edge("a", "n0", "E")])
+        .await
+        .unwrap();
+    let ids: Vec<EdgeId> = (0..=MAX_EDGES_PER_STATEMENT)
+        .map(|i| edge_id("a", &format!("n{i}"), "E"))
+        .collect();
+    let err = db.graph_delete_edges("g", &ids).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PROGRAM_LIMIT_EXCEEDED, "{err}");
+    assert_eq!(
+        edge_count(&db, "g").await,
+        1,
+        "a refused delete removes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_edge_mid_batch_writes_nothing() {
+    let db = open().await;
+    let err = db
+        .graph_insert_edges(
+            "g",
+            &[
+                edge("a", "b", "E"),
+                edge("a", "c", "E\n"),
+                edge("a", "d", "E"),
+            ],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::BAD_REQUEST, "{err}");
+
+    let mut empty_interval = edge("a", "c", "E");
+    empty_interval.valid_from_ms = Some(10);
+    empty_interval.valid_until_ms = Some(10);
+    let err = db
+        .graph_insert_edges("g", &[edge("a", "b", "E"), empty_interval])
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::BAD_REQUEST, "{err}");
+
+    assert_eq!(edge_count(&db, "g").await, 0);
+    assert_eq!(out_degree(&db, "g", "a").await, 0);
+}
+
+/// The history batch is the unit's last step. When it fails, the CRDT rows
+/// and the CSR edges the unit wrote before it are reverted.
+#[tokio::test]
+async fn a_failed_history_write_leaves_no_edge_written_or_removed() {
+    let (db, fail_history) = open_faulty("h").await;
+    db.graph_insert_edges("h", &[edge("a", "b", "E")])
+        .await
+        .unwrap();
+
+    fail_history.store(true, Ordering::SeqCst);
+    let err = db
+        .graph_insert_edges("h", &[edge("a", "c", "E"), edge("a", "d", "E")])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("injected"), "{err}");
+    assert_eq!(edge_count(&db, "h").await, 1);
+    assert_eq!(out_degree(&db, "h", "a").await, 1);
+    assert_eq!(history_rows(&db, "h").await, 1);
+
+    let err = db
+        .graph_delete_edges("h", &[edge_id("a", "b", "E")])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("injected"), "{err}");
+    assert_eq!(
+        edge_count(&db, "h").await,
+        1,
+        "a failed delete keeps the edge"
+    );
+    assert_eq!(out_degree(&db, "h", "a").await, 1);
+    let versions = history::edge_versions(db.storage(), "h", &edge_id("a", "b", "E").to_string())
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].system_to_ms, None, "the version stays current");
+
+    fail_history.store(false, Ordering::SeqCst);
+    assert_eq!(
+        db.graph_delete_edges("h", &[edge_id("a", "b", "E")])
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(edge_count(&db, "h").await, 0);
+}
+
+#[tokio::test]
+async fn valid_time_and_properties_are_stored_in_history() {
+    let (db, _) = open_faulty("h").await;
+    let mut bounded = edge("a", "b", "E");
+    bounded.valid_from_ms = Some(1_000);
+    bounded.valid_until_ms = Some(2_000);
+    bounded
+        .properties
+        .insert("weight".into(), Value::Integer(7));
+    let mut open_ended = edge("a", "c", "E");
+    open_ended.valid_from_ms = Some(-50);
+    let defaulted = edge("a", "d", "E");
+    db.graph_insert_edges("h", &[bounded, open_ended, defaulted])
+        .await
+        .unwrap();
+
+    let read = |src: &str, dst: &str| {
+        let key = edge_id(src, dst, "E").to_string();
+        let db = Arc::clone(&db);
+        async move {
+            let mut versions = history::edge_versions(db.storage(), "h", &key)
+                .await
+                .unwrap();
+            assert_eq!(versions.len(), 1, "{key}");
+            versions.remove(0)
+        }
+    };
+
+    let b = read("a", "b").await;
+    assert_eq!(
+        b.valid,
+        EdgeValidTime {
+            from_ms: 1_000,
+            until_ms: 2_000
+        }
+    );
+    let Value::Object(fields) = &b.properties else {
+        panic!("history properties must be an object: {:?}", b.properties);
+    };
+    assert_eq!(fields.get("weight"), Some(&Value::Integer(7)));
+
+    let c = read("a", "c").await;
+    assert_eq!(
+        c.valid,
+        EdgeValidTime {
+            from_ms: -50,
+            until_ms: i64::MAX
+        }
+    );
+
+    let d = read("a", "d").await;
+    assert_eq!(
+        d.valid,
+        EdgeValidTime {
+            from_ms: d.system_from_ms,
+            until_ms: i64::MAX
+        },
+        "an unnamed valid time starts at the write and stays open"
+    );
+
+    db.graph_delete_edge("h", &edge_id("a", "b", "E"))
+        .await
+        .unwrap();
+    let b = read("a", "b").await;
+    assert!(
+        b.system_to_ms.is_some(),
+        "a delete ends the current version"
+    );
+    assert_eq!(b.valid.from_ms, 1_000, "a delete keeps the valid time");
+}
+
+#[tokio::test]
+async fn valid_until_without_valid_from_is_refused() {
+    let (db, _) = open_faulty("h").await;
+    let mut until_only = edge("a", "b", "E");
+    until_only.valid_until_ms = Some(5);
+    let err = db.graph_insert_edges("h", &[until_only]).await.unwrap_err();
+    assert_eq!(err.code(), ErrorCode::BAD_REQUEST, "{err}");
+    assert_eq!(edge_count(&db, "h").await, 0);
+}
+
+/// A plain collection writes no edge history, so it has nowhere to keep a
+/// valid time. The edge is refused, never stored without it.
+#[tokio::test]
+async fn valid_time_on_a_plain_collection_is_refused() {
+    let db = open().await;
+    let mut timed = edge("a", "b", "E");
+    timed.valid_from_ms = Some(1_000);
+    let err = db
+        .graph_insert_edges("g", &[edge("a", "c", "E"), timed])
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::SQL_NOT_ENABLED, "{err}");
+    assert_eq!(edge_count(&db, "g").await, 0);
+}

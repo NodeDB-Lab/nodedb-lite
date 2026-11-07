@@ -284,6 +284,8 @@ mod tests {
                     label: "LINK",
                     dst_id: dst,
                     properties: &properties,
+                    valid_from_ms: None,
+                    valid_until_ms: None,
                 },
             )
             .await?;

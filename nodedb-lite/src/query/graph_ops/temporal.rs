@@ -7,9 +7,8 @@
 //!
 //!   `{collection}:{edge_key}:{system_from_ms_8be}`
 //!
-//! The value is `{props_msgpack}{system_to_ms_8be}` where
-//! `system_to_ms == i64::MAX` (stored as u64::MAX big-endian) means
-//! "still current".
+//! The value is `{props_msgpack}{valid_from_ms_8be}{valid_until_ms_8be}
+//! {system_to_ms_8be}`. `system_to_ms == i64::MAX` means "still current".
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,6 +20,7 @@ use nodedb_types::id::EdgeId;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::graph::history::{self, EdgeValidTime, SYSTEM_TO_CURRENT, decode_valid_time};
 use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -68,14 +68,18 @@ fn parse_history_edge_key(edge_key: &str) -> Option<(String, String, String)> {
         .map(|(src, dst, label)| (src.to_owned(), dst.to_owned(), label.to_owned()))
 }
 
-/// Build a snapshot CSR from history at `system_as_of_ms`.
+/// Build a snapshot CSR from history at a system-time and valid-time cut.
 ///
-/// Reads all edge history for `collection` and materialises the set of
-/// edges whose `system_from <= as_of < system_to`.
+/// Reads all edge history for `collection` and keeps each edge's latest
+/// version visible at the system cut: `system_from <= as_of < system_to`.
+/// `system_as_of_ms: None` keeps each edge's current version. The edge
+/// enters the snapshot when that version's valid time holds `valid_at_ms`.
+/// `valid_at_ms: None` applies no valid-time filter.
 async fn build_temporal_snapshot<S: StorageEngine>(
     storage: &Arc<S>,
     collection: &str,
-    system_as_of_ms: i64,
+    system_as_of_ms: Option<i64>,
+    valid_at_ms: Option<i64>,
     memory: &ScopedMemory,
 ) -> Result<CsrIndex, LiteError> {
     let prefix = {
@@ -97,6 +101,7 @@ async fn build_temporal_snapshot<S: StorageEngine>(
 
     struct EdgeVersion {
         system_from: i64,
+        valid: Option<EdgeValidTime>,
         src: String,
         dst: String,
         label: String,
@@ -122,14 +127,13 @@ async fn build_temporal_snapshot<S: StorageEngine>(
             .unwrap_or([0; 8]);
         let system_from = u64::from_be_bytes(from_bytes) as i64;
 
-        if system_from > system_as_of_ms {
-            continue; // This version was written after as_of.
-        }
-
         let system_to = decode_system_to(raw_val).unwrap_or(i64::MAX);
-
-        // Check visibility window: system_from <= as_of AND as_of < system_to.
-        if system_as_of_ms >= system_to {
+        let visible = match system_as_of_ms {
+            // The window is closed-open: system_from <= as_of < system_to.
+            Some(as_of) => system_from <= as_of && as_of < system_to,
+            None => system_to == SYSTEM_TO_CURRENT as i64,
+        };
+        if !visible {
             continue;
         }
 
@@ -143,6 +147,7 @@ async fn build_temporal_snapshot<S: StorageEngine>(
         if keep && let Some((src, dst, label)) = parse_history_edge_key(&edge_key_str) {
             let ev = EdgeVersion {
                 system_from,
+                valid: decode_valid_time(raw_val),
                 src,
                 dst,
                 label,
@@ -152,7 +157,19 @@ async fn build_temporal_snapshot<S: StorageEngine>(
     }
 
     for ev in edge_map.values() {
-        let _ = snapshot.add_edge(&ev.src, &ev.label, &ev.dst);
+        // A row too short to hold a valid time holds no instant.
+        let valid_holds = valid_at_ms.is_none_or(|at| ev.valid.is_some_and(|v| v.contains(at)));
+        if !valid_holds {
+            continue;
+        }
+        snapshot
+            .add_edge(&ev.src, &ev.label, &ev.dst)
+            .map_err(|e| LiteError::Storage {
+                detail: format!(
+                    "graph temporal snapshot of '{collection}' refused edge ({})-[{}]->({}): {e}",
+                    ev.src, ev.label, ev.dst
+                ),
+            })?;
     }
 
     Ok(snapshot)
@@ -185,8 +202,8 @@ pub async fn temporal_neighbors<S: StorageEngine>(
         valid_at_ms,
     } = params;
 
-    // When no as_of is provided, fall back to current-state neighbors.
-    let Some(as_of) = system_as_of_ms else {
+    // With no cut, the read is the current-state neighbors.
+    if system_as_of_ms.is_none() && valid_at_ms.is_none() {
         return super::traversal::neighbors(
             csr_map,
             collection,
@@ -194,9 +211,21 @@ pub async fn temporal_neighbors<S: StorageEngine>(
             edge_label.as_slice(),
             direction,
         );
-    };
+    }
+    // Lite keeps edge valid time only in the history of a bitemporal
+    // collection. A plain collection holds no valid time to read.
+    if valid_at_ms.is_some() && !history::is_bitemporal(storage.as_ref(), collection).await? {
+        return Err(LiteError::Unsupported {
+            detail: format!(
+                "AS OF VALID TIME on graph collection '{collection}': the collection is not \
+                 bitemporal, and Lite keeps edge valid time only in the history of a \
+                 bitemporal collection"
+            ),
+        });
+    }
 
-    let snapshot = build_temporal_snapshot(storage, collection, as_of, memory).await?;
+    let snapshot =
+        build_temporal_snapshot(storage, collection, system_as_of_ms, valid_at_ms, memory).await?;
 
     let nbrs = snapshot.neighbors(node_id, edge_label.as_slice(), direction);
     let columns = vec!["label".to_string(), "neighbor".to_string()];
@@ -204,10 +233,6 @@ pub async fn temporal_neighbors<S: StorageEngine>(
         .into_iter()
         .map(|(lbl, nb)| vec![Value::String(lbl), Value::String(nb)])
         .collect();
-
-    let _ = valid_at_ms; // valid-time filtering requires valid_from/valid_to columns in props;
-    // properties are stored as raw msgpack in this Lite implementation.
-    // When valid-time columns are added to props, filter here.
 
     Ok(QueryResult {
         columns,
@@ -231,7 +256,8 @@ pub async fn temporal_algorithm<S: StorageEngine>(
         return algorithms::run_algo(csr_map, algorithm, params);
     };
 
-    let snapshot = build_temporal_snapshot(storage, &params.collection, as_of, memory).await?;
+    let snapshot =
+        build_temporal_snapshot(storage, &params.collection, Some(as_of), None, memory).await?;
 
     // Wrap snapshot in a temporary map so run_algo can borrow it.
     let mut tmp_map = HashMap::new();
@@ -278,7 +304,6 @@ mod tests {
     #[tokio::test]
     async fn snapshot_strips_separator_and_reads_both_key_forms() {
         use crate::config::LiteConfig;
-        use crate::engine::graph::history;
         use crate::storage::pagedb_storage::PagedbStorageMem;
 
         let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
@@ -292,20 +317,21 @@ mod tests {
             nodedb_mem::EngineId::Graph,
         );
 
-        history::record_edge_insert(&*storage, "social", "alice->bob:KNOWS", &Value::Null, 1_000)
-            .await
-            .unwrap();
         let id = EdgeId::try_first(
             nodedb_types::id::NodeId::from_validated("carol".to_string()),
             nodedb_types::id::NodeId::from_validated("dave".to_string()),
             "LIKES",
         )
         .unwrap();
-        history::record_edge_insert(&*storage, "social", &id.to_string(), &Value::Null, 1_000)
-            .await
-            .unwrap();
+        let open = EdgeValidTime::resolve(None, None, 1_000).unwrap();
+        let ops = [
+            history::edge_insert_op("social", "alice->bob:KNOWS", &Value::Null, 1_000, open)
+                .unwrap(),
+            history::edge_insert_op("social", &id.to_string(), &Value::Null, 1_000, open).unwrap(),
+        ];
+        storage.batch_write(&ops).await.unwrap();
 
-        let snapshot = build_temporal_snapshot(&storage, "social", 2_000, &memory)
+        let snapshot = build_temporal_snapshot(&storage, "social", Some(2_000), None, &memory)
             .await
             .unwrap();
 
@@ -317,6 +343,32 @@ mod tests {
             snapshot.neighbors("carol", &[], nodedb_graph::Direction::Out),
             vec![("LIKES".to_string(), "dave".to_string())]
         );
+    }
+
+    /// The valid-time cut keeps an edge only while its valid time holds the
+    /// instant. No system cut reads each edge's current version.
+    #[tokio::test]
+    async fn snapshot_filters_on_valid_time() {
+        use crate::storage::pagedb_storage::PagedbStorageMem;
+
+        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
+        let memory = crate::query::graph_ops::test_memory();
+        let valid = EdgeValidTime::resolve(Some(100), Some(200), 1_000).unwrap();
+        let op = history::edge_insert_op("social", "a->b:E", &Value::Null, 1_000, valid).unwrap();
+        storage.batch_write(&[op]).await.unwrap();
+
+        for (at, expected) in [(99, 0), (100, 1), (199, 1), (200, 0)] {
+            let snapshot = build_temporal_snapshot(&storage, "social", None, Some(at), &memory)
+                .await
+                .unwrap();
+            assert_eq!(
+                snapshot
+                    .neighbors("a", &[], nodedb_graph::Direction::Out)
+                    .len(),
+                expected,
+                "valid at {at}"
+            );
+        }
     }
 
     #[test]

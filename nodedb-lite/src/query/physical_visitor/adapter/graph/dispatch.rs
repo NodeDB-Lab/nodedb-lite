@@ -33,14 +33,30 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
     op: &GraphOp,
 ) -> Result<GraphFut<'a>, LiteError> {
     let fut: GraphFut<'a> = match op {
+        // The surrogates bind Origin's cross-engine identity. Lite's edge
+        // store keys edges by their endpoint names, so it reads neither.
         GraphOp::EdgePut {
             collection,
             src_id,
             label,
             dst_id,
             properties,
-            ..
-        } => edges::edge_put(engine, collection, src_id, label, dst_id, properties),
+            src_surrogate: _,
+            dst_surrogate: _,
+            valid_from_ms,
+            valid_until_ms,
+        } => edges::edge_put(
+            engine,
+            collection,
+            edges::EdgePutFields {
+                src_id,
+                label,
+                dst_id,
+                properties,
+                valid_from_ms: *valid_from_ms,
+                valid_until_ms: *valid_until_ms,
+            },
+        ),
 
         GraphOp::EdgePutBatch { edges: batch_edges } => edges::edge_put_batch(engine, batch_edges),
 
