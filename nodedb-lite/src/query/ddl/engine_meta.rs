@@ -20,8 +20,9 @@ use nodedb_types::id::DatabaseId;
 use nodedb_types::sync::wire::CollectionDescriptor;
 
 use crate::error::LiteError;
+use crate::nodedb::collection::identity::{DECLARATION_RECORDED, declaration_marker_key};
 use crate::query::engine::LiteQueryEngine;
-use crate::storage::engine::StorageEngine;
+use crate::storage::engine::{StorageEngine, WriteOp};
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Persist a `CollectionMeta` (with a lossless `descriptor_json`) for a
@@ -36,6 +37,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         collection_type: CollectionType,
         fields: Vec<(String, String)>,
         bitemporal: bool,
+        declared_primary_key: Option<String>,
     ) -> Result<(), LiteError> {
         let partition_strategy = PartitionStrategy::default_for_collection_type(&collection_type);
 
@@ -57,7 +59,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             primary: PrimaryEngine::Document,
             vector_primary: None,
             partition_strategy,
-            declared_primary_key: None,
+            declared_primary_key,
             descriptor_version: 1,
         };
 
@@ -79,7 +81,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let bytes =
             sonic_rs::to_vec(&meta).map_err(|e| LiteError::Query(format!("serialize: {e}")))?;
         self.storage
-            .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
+            .batch_write(&[
+                WriteOp::Put {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: key.into_bytes(),
+                    value: bytes,
+                },
+                WriteOp::Put {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: declaration_marker_key(name),
+                    value: DECLARATION_RECORDED.to_vec(),
+                },
+            ])
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
 
@@ -94,7 +107,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ) -> Result<(), LiteError> {
         let key = format!("collection:{name}");
         self.storage
-            .delete(nodedb_types::Namespace::Meta, key.as_bytes())
+            .batch_write(&[
+                WriteOp::Delete {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: key.into_bytes(),
+                },
+                WriteOp::Delete {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: declaration_marker_key(name),
+                },
+            ])
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
         Ok(())

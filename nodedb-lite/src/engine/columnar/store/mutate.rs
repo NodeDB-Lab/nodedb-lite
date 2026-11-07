@@ -52,8 +52,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         // Read the profile and schema metadata under the lock, then drop it
         // before any await point to satisfy the no-lock-across-await rule.
         enum OutboundRoute {
-            Timeseries { column_names: Vec<String> },
-            Columnar { schema_bytes: Vec<u8> },
+            Timeseries {
+                schema: nodedb_types::columnar::ColumnarSchema,
+            },
+            Columnar {
+                schema_bytes: Vec<u8>,
+            },
             None,
         }
 
@@ -62,14 +66,9 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             let s = Self::lock_state(&state_arc)?;
             if matches!(s.profile, ColumnarProfile::Timeseries { .. }) {
                 if self.timeseries_outbound.is_some() {
-                    let column_names: Vec<String> = s
-                        .mutation
-                        .schema()
-                        .columns
-                        .iter()
-                        .map(|c| c.name.clone())
-                        .collect();
-                    OutboundRoute::Timeseries { column_names }
+                    OutboundRoute::Timeseries {
+                        schema: s.mutation.schema().clone(),
+                    }
                 } else {
                     OutboundRoute::None
                 }
@@ -83,15 +82,36 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         };
 
         match route {
-            OutboundRoute::Timeseries { column_names } => {
+            OutboundRoute::Timeseries { schema } => {
+                let descriptor = crate::nodedb::collection::identity::load_descriptor(
+                    self.storage.as_ref(),
+                    collection,
+                )
+                .await?;
+                let private_index = descriptor.as_ref().and_then(|descriptor| {
+                    crate::nodedb::collection::identity::private_storage_index(descriptor, &schema)
+                });
+                let column_names = schema
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| Some(*index) != private_index)
+                    .map(|(_, column)| column.name.clone())
+                    .collect::<Vec<_>>();
                 let queue = match &self.timeseries_outbound {
                     Some(q) => Arc::clone(q),
                     None => return Ok(()),
                 };
                 for row in rows {
+                    let public_row = row
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| Some(*index) != private_index)
+                        .map(|(_, value)| value.clone())
+                        .collect();
                     crate::sync::reconcile_outbound_enqueue(
                         queue
-                            .enqueue_row(collection, column_names.clone(), row.clone())
+                            .enqueue_row(collection, column_names.clone(), public_row)
                             .await,
                         "timeseries insert",
                         collection,

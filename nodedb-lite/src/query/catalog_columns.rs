@@ -15,7 +15,7 @@ use nodedb_types::columnar::{ColumnarSchema, FloatWidth, IntWidth, StrictSchema}
 /// The declared numeric width comes from the typed `ColumnDef`, so the write
 /// path (range validation) and the read path (OID and binary payload width)
 /// read the same width the engine enforces.
-fn columns_from_column_defs(
+pub(super) fn columns_from_column_defs(
     columns: &[nodedb_types::columnar::ColumnDef],
 ) -> (Vec<ColumnInfo>, Option<String>) {
     let cols = columns

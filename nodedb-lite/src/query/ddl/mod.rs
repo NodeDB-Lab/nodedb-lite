@@ -8,6 +8,9 @@ pub mod dispatch;
 pub mod document;
 pub mod engine_meta;
 pub mod htap;
+mod identity;
+#[cfg(test)]
+mod identity_tests;
 pub mod kv;
 pub mod parser;
 pub(crate) mod search_index;
@@ -17,6 +20,8 @@ pub mod strict;
 #[cfg(test)]
 mod tests;
 pub mod timeseries;
+#[cfg(test)]
+mod timeseries_identity_tests;
 mod tokens;
 
 pub(in crate::query) use convert::default_convert_schema;

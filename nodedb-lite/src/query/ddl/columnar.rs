@@ -7,7 +7,8 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::parser::parse_strict_create_sql;
+use super::identity::with_columnar_identity;
+use super::parser::parse_create_columns;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Handle: CREATE COLLECTION <name> (<col_defs>) WITH storage = 'columnar'
@@ -16,11 +17,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
         // Reuse the same parser as strict — column defs are the same syntax.
-        let (name, strict_schema) = parse_strict_create_sql(sql)?;
+        let (name, columns) = parse_create_columns(sql)?;
 
-        // Convert StrictSchema → ColumnarSchema (same column defs, different wrapper).
+        let declared_primary_key = columns
+            .iter()
+            .find(|column| column.primary_key)
+            .map(|column| column.name.clone());
+
+        // Preserve declarations while resolving the collection identity.
         let mut columnar_schema =
-            nodedb_types::columnar::ColumnarSchema::new(strict_schema.columns)
+            nodedb_types::columnar::ColumnarSchema::new(with_columnar_identity(columns))
                 .map_err(|e| LiteError::Query(e.to_string()))?;
 
         // Determine profile from SQL (plain by default).
@@ -55,11 +61,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         };
 
         // Check for WITH (bitemporal=true) in the DDL.
-        let bitemporal = {
-            let u = sql.to_uppercase();
-            u.contains("BITEMPORAL")
-                && (u.contains("TRUE") || u.contains("=TRUE") || u.contains("= TRUE"))
-        };
+        let bitemporal = upper.contains("BITEMPORAL")
+            && (upper.contains("TRUE") || upper.contains("=TRUE") || upper.contains("= TRUE"));
 
         // Derive the exact engine type for the sync descriptor: the spatial
         // profile registers on Origin as a spatial collection (R-tree), the
@@ -86,8 +89,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // Persist a CollectionMeta so the sync layer can announce this
         // lite-only collection to Origin (columnar/spatial creates otherwise
         // leave no metadata for `get_collection_meta` to read).
-        self.persist_engine_collection_meta(&name, collection_type, fields, bitemporal)
-            .await?;
+        self.persist_engine_collection_meta(
+            &name,
+            collection_type,
+            fields,
+            bitemporal,
+            declared_primary_key,
+        )
+        .await?;
 
         Ok(QueryResult {
             columns: vec!["result".into()],

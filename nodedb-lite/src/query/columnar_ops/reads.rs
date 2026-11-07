@@ -116,6 +116,14 @@ pub async fn scan<S: StorageEngine>(
     let stamp_column = all_versions && schema.columns.len() < col_names.len();
     let raw_rows: Vec<Vec<Value>> = versions
         .into_iter()
+        .filter(|row| {
+            if let Some(bitmap) = &prefilter
+                && let Some(Value::Integer(pk)) = row.values.first()
+            {
+                return bitmap.0.contains(*pk as u32);
+            }
+            true
+        })
         .map(|row| {
             let mut values = row.values;
             if stamp_column {
@@ -124,6 +132,20 @@ pub async fn scan<S: StorageEngine>(
             values
         })
         .collect();
+    let public = super::super::columnar_projection::public_storage_rows(
+        engine.storage.as_ref(),
+        collection,
+        &schema,
+        QueryResult {
+            columns: col_names,
+            rows: raw_rows,
+            rows_affected: 0,
+            command: None,
+        },
+    )
+    .await?;
+    let col_names = public.columns;
+    let raw_rows = public.rows;
     let crs = engine.crs_context();
 
     // valid_at_ms filtering: look for _ts_valid_from / _ts_valid_until columns.
@@ -132,20 +154,6 @@ pub async fn scan<S: StorageEngine>(
 
     let mut rows: Vec<Vec<Value>> = Vec::new();
     'row: for row in raw_rows {
-        // Surrogate prefilter: col 0 is the PK; surrogates are not stored
-        // inside columnar rows directly (they're a separate cross-engine
-        // concept). Prefilter on Lite is best-effort — when the bitmap is
-        // present and non-empty we check if the first Int column matches.
-        // When surrogate tracking isn't available we let the row through.
-        if let Some(ref bitmap) = prefilter
-            && let Some(Value::Integer(pk_i64)) = row.first()
-        {
-            let surrogate = *pk_i64 as u32;
-            if !bitmap.0.contains(surrogate) {
-                continue 'row;
-            }
-        }
-
         // valid_at_ms filtering.
         if let Some(vat) = valid_at_ms
             && let (Some(vf_idx), Some(vu_idx)) = (valid_from_idx, valid_until_idx)
@@ -281,6 +289,21 @@ pub async fn materialize_scan<S: StorageEngine>(
         .into_iter()
         .map(|row| row.values)
         .collect();
+
+    let public = super::super::columnar_projection::public_storage_rows(
+        engine.storage.as_ref(),
+        collection,
+        &schema,
+        QueryResult {
+            columns: col_names,
+            rows: all_rows,
+            rows_affected: 0,
+            command: None,
+        },
+    )
+    .await?;
+    let col_names = public.columns;
+    let all_rows = public.rows;
 
     // Cursor is a msgpack-encoded row index (u64).
     let cursor_offset: u64 = if cursor.is_empty() {

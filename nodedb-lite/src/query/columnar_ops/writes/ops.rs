@@ -91,8 +91,39 @@ pub async fn insert<S: StorageEngine>(
         .position(|c| c.primary_key)
         .unwrap_or(0);
 
-    let rows = decode_payload(payload, format, &col_names)?;
+    let defaults =
+        crate::query::columnar_defaults::ColumnarDefaults::new(engine, &effective_schema.columns)?;
+    let identity = crate::query::columnar_identity::IdentityPolicy::load(
+        engine.storage.as_ref(),
+        collection,
+        &effective_schema,
+    )
+    .await?;
+    let mut rows = decode_payload(payload, format, &col_names, &|name| defaults.value(name))?;
+    for row in &mut rows {
+        identity.materialize(row);
+    }
     let first_stamp = system_from.unwrap_or_else(|| reserve_system_ordinals(rows.len()));
+
+    if matches!(
+        intent,
+        ColumnarInsertIntent::InsertUnique | ColumnarInsertIntent::InsertIfAbsent
+    ) {
+        let inserted_rows = engine.columnar.insert_checked_batch(
+            collection,
+            rows,
+            true,
+            matches!(intent, ColumnarInsertIntent::InsertIfAbsent),
+            Some(first_stamp),
+        )?;
+        index_columnar_rows(engine, collection, inserted_rows.iter().map(Vec::as_slice))?;
+        let result = QueryResult {
+            rows_affected: inserted_rows.len() as u64,
+            command: Some("INSERT".into()),
+            ..QueryResult::empty()
+        };
+        return Ok((result, inserted_rows));
+    }
 
     let mut affected: u64 = 0;
     let mut inserted_rows: Vec<Vec<Value>> = Vec::new();
@@ -105,35 +136,9 @@ pub async fn insert<S: StorageEngine>(
         let stamp = first_stamp.saturating_add(row_idx as i64);
 
         match intent {
-            ColumnarInsertIntent::Insert => {
-                engine.columnar.insert(collection, &row_values, stamp)?;
-                inserted_rows.push(row_values);
-                affected += 1;
-            }
-            ColumnarInsertIntent::InsertIfAbsent => {
-                if let Some(pk) = row_values.get(pk_idx)
-                    && find_row(engine, collection, pk).await?.is_some()
-                {
-                    continue;
-                }
-                engine.columnar.insert(collection, &row_values, stamp)?;
-                inserted_rows.push(row_values);
-                affected += 1;
-            }
-            ColumnarInsertIntent::InsertUnique => {
-                // A declared natural-key PRIMARY KEY: a duplicate refuses the
-                // row instead of tombstoning the prior one.
-                if let Some(pk) = row_values.get(pk_idx)
-                    && find_row(engine, collection, pk).await?.is_some()
-                {
-                    return Err(LiteError::UniqueViolation {
-                        collection: collection.to_string(),
-                        detail: format!(
-                            "{} = {pk:?}",
-                            col_names.get(pk_idx).map(String::as_str).unwrap_or("pk")
-                        ),
-                    });
-                }
+            ColumnarInsertIntent::Insert
+            | ColumnarInsertIntent::InsertUnique
+            | ColumnarInsertIntent::InsertIfAbsent => {
                 engine.columnar.insert(collection, &row_values, stamp)?;
                 inserted_rows.push(row_values);
                 affected += 1;

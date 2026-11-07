@@ -1,7 +1,9 @@
 //! Inbound collection-schema registration.
 //!
 //! Materializes a collection locally from a [`CollectionDescriptor`] announced
-//! by a sync peer (opcode `0x13`, `SyncMessageType::CollectionSchema`). This is
+//! by the current Origin sync endpoint (opcode `0x13`, `SyncMessageType::CollectionSchema`).
+//! Its declared-primary-key field is authoritative. Legacy peer descriptors are unsupported.
+//! This is
 //! the receive side of collection-schema sync: it create-if-absent registers
 //! the collection with the correct engine and persists an authoritative
 //! [`CollectionMeta`] so the SQL catalog surfaces the real engine, bitemporal
@@ -13,11 +15,12 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::sync::wire::CollectionDescriptor;
 
 use crate::nodedb::collection::CollectionMeta;
+use crate::nodedb::collection::identity::{DECLARATION_RECORDED, declaration_marker_key};
 use crate::nodedb::core::NodeDbLite;
-use crate::storage::engine::StorageEngine;
+use crate::storage::engine::{StorageEngine, WriteOp};
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Create-if-absent a local collection from an inbound sync descriptor.
+    /// Create a local collection from an authoritative current-Origin descriptor, if absent.
     ///
     /// Idempotent: if a collection with this name already has persisted
     /// metadata, this is a no-op (create-only — never clobber existing local
@@ -92,9 +95,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 crdt: descriptor.crdt,
             };
             let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
-            self.storage
-                .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
-                .await?;
+            let mut writes = vec![WriteOp::Put {
+                ns: nodedb_types::Namespace::Meta,
+                key: key.into_bytes(),
+                value: bytes,
+            }];
+            if matches!(descriptor.collection_type, CollectionType::Columnar(_)) {
+                writes.push(WriteOp::Put {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: declaration_marker_key(name),
+                    value: DECLARATION_RECORDED.to_vec(),
+                });
+            }
+            self.storage.batch_write(&writes).await?;
             Ok(())
         }
         .await;
@@ -213,6 +226,49 @@ mod tests {
         let meta = meta_of(&db, "c").await;
         assert_eq!(meta.collection_type, "columnar");
         assert!(meta.bitemporal);
+    }
+
+    #[tokio::test]
+    async fn fresh_columnar_descriptor_accepts_local_implicit_identity_inserts() {
+        use nodedb_types::Value;
+        use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
+
+        let db = make_db().await;
+        let mut descriptor = base_descriptor("metrics", CollectionType::columnar(), false);
+        descriptor.fields = vec![
+            ("id".into(), "TEXT".into()),
+            ("value".into(), "BIGINT".into()),
+        ];
+        db.register_collection_from_descriptor(&descriptor)
+            .await
+            .expect("descriptor");
+        // Columnar sync registers metadata before its first row materializes the schema.
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::String)
+                .with_primary_key()
+                .with_default("UUID_V7"),
+            ColumnDef::nullable("value", ColumnType::Int64),
+        ])
+        .expect("schema");
+        db.columnar
+            .create_collection("metrics", schema, ColumnarProfile::Plain, false)
+            .await
+            .expect("materialize");
+        db.query_engine
+            .execute_sql("INSERT INTO metrics (value) VALUES (1)")
+            .await
+            .expect("omitted identity");
+        db.query_engine
+            .execute_sql("INSERT INTO metrics (id, value) VALUES (NULL, 2)")
+            .await
+            .expect("NULL identity");
+        let rows = db.columnar.list_rows("metrics").await.expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0][0], rows[1][0]);
+        assert!(
+            rows.iter()
+                .all(|row| matches!(&row[0], Value::String(id) if !id.is_empty()))
+        );
     }
 
     #[tokio::test]

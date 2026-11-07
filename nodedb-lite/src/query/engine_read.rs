@@ -162,12 +162,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
                 let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
                 let rows = self.columnar.list_rows(collection).await?;
-                Ok(QueryResult {
-                    columns,
-                    rows,
-                    rows_affected: 0,
-                    command: None,
-                })
+                super::columnar_projection::public_storage_rows(
+                    self.storage.as_ref(),
+                    collection,
+                    &schema,
+                    QueryResult {
+                        columns,
+                        rows,
+                        rows_affected: 0,
+                        command: None,
+                    },
+                )
+                .await
             }
             EngineType::KeyValue => kv_select_all(self, collection).await,
             EngineType::Array => Err(array_refusal("scan")),

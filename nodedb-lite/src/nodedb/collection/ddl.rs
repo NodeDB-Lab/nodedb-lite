@@ -3,7 +3,8 @@
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::{LockExt, NodeDbLite};
-use crate::storage::engine::StorageEngine;
+use super::identity::declaration_marker_key;
+use crate::storage::engine::{StorageEngine, WriteOp};
 
 /// Collection metadata stored in the KV store.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -16,12 +17,10 @@ pub struct CollectionMeta {
     /// `StrictSchema` for strict collections). Empty for schemaless document collections.
     #[serde(default)]
     pub config_json: Option<String>,
-    /// Optional JSON-serialized full `CollectionDescriptor` (from
-    /// `nodedb_types::sync::wire::CollectionDescriptor`). Set for collections
-    /// materialized from an inbound sync schema announcement so the SQL catalog
-    /// can surface the real engine, bitemporal flag, and column schema, and so a
-    /// future emit path can reconstruct the descriptor losslessly. `None` for
-    /// locally-created collections.
+    /// Optional JSON-serialized `nodedb_types::sync::wire::CollectionDescriptor`.
+    /// Inbound schema announcements and local columnar-family DDL persist this descriptor.
+    /// The SQL catalog and outbound sync use its engine, bitemporal flag, and schema.
+    /// Local document and KV collection creation leaves this field `None`.
     #[serde(default)]
     pub descriptor_json: Option<String>,
     /// Whether the collection tracks system-time + valid-time versions.
@@ -73,7 +72,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let key = format!("collection:{name}");
         let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
         self.storage
-            .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
+            .batch_write(&[
+                WriteOp::Put {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: key.into_bytes(),
+                    value: bytes,
+                },
+                WriteOp::Delete {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: declaration_marker_key(name),
+                },
+            ])
             .await?;
         Ok(())
     }
@@ -123,7 +132,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let key = format!("collection:{name}");
         let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
         self.storage
-            .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
+            .batch_write(&[
+                WriteOp::Put {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: key.into_bytes(),
+                    value: bytes,
+                },
+                WriteOp::Delete {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: declaration_marker_key(name),
+                },
+            ])
             .await?;
         Ok(())
     }
@@ -191,7 +210,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Delete collection metadata from the KV store.
             let key = format!("collection:{name}");
             self.storage
-                .delete(nodedb_types::Namespace::Meta, key.as_bytes())
+                .batch_write(&[
+                    WriteOp::Delete {
+                        ns: nodedb_types::Namespace::Meta,
+                        key: key.into_bytes(),
+                    },
+                    WriteOp::Delete {
+                        ns: nodedb_types::Namespace::Meta,
+                        key: declaration_marker_key(name),
+                    },
+                ])
                 .await?;
             Ok(())
         }

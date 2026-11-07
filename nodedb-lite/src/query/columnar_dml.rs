@@ -6,7 +6,6 @@
 //! row it matches, and keep the text index in step.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::{SqlExpr, SqlValue};
@@ -14,7 +13,6 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
-use crate::engine::columnar::ColumnarEngine;
 use crate::error::LiteError;
 use crate::query::assignments::{
     coerce_to_columns, convert_typed_assignments, has_expr, resolve_updates, row_object,
@@ -30,32 +28,41 @@ use super::visitor::scan_post::filter_mask;
 ///
 /// Each `row` is a list of `(column_name, SqlValue)` pairs. Values are
 /// coerced to match the schema column type and ordered by schema position.
-/// Returns the query result plus the column-ordered rows actually written, so
-/// the async caller can durably enqueue them for outbound sync (the durable
-/// enqueue can't run inside this sync path).
-pub fn insert_columnar<S: StorageEngine>(
-    columnar: &Arc<ColumnarEngine<S>>,
+/// Returns the result and stored rows for durable outbound enqueue.
+/// Declared duplicate keys are checked across the batch before writing.
+pub async fn insert_columnar<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
     collection: &str,
     rows: &[Vec<(String, SqlValue)>],
+    if_absent: bool,
 ) -> Result<(QueryResult, Vec<Vec<nodedb_types::Value>>), LiteError> {
+    let columnar = &engine.columnar;
     let schema = columnar
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
-    // Row `i` of the statement stamps `first + i`.
-    let first = crate::runtime::reserve_system_ordinals(rows.len());
-    let mut affected: u64 = 0;
-    let mut written: Vec<Vec<nodedb_types::Value>> = Vec::with_capacity(rows.len());
-    for (i, row_pairs) in rows.iter().enumerate() {
-        let values = build_row(row_pairs, &schema.columns)?;
-        columnar
-            .insert(collection, &values, first.saturating_add(i as i64))
-            .map_err(|e| LiteError::BadRequest {
-                detail: format!("columnar insert: {e}"),
-            })?;
-        written.push(values);
-        affected += 1;
-    }
+    let identity = super::columnar_identity::IdentityPolicy::load(
+        engine.storage.as_ref(),
+        collection,
+        &schema,
+    )
+    .await?;
+    let values = rows
+        .iter()
+        .map(|pairs| {
+            let mut values = build_row(pairs, &schema.columns)?;
+            identity.materialize(&mut values);
+            Ok(values)
+        })
+        .collect::<Result<Vec<_>, LiteError>>()?;
+    let written = columnar.insert_checked_batch(
+        collection,
+        values,
+        identity.declared || if_absent,
+        if_absent,
+        None,
+    )?;
+    let affected = written.len() as u64;
 
     Ok((
         QueryResult {

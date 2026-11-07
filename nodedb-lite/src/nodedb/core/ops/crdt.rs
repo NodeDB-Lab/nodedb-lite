@@ -84,6 +84,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Import remote deltas after asynchronous mutation admission.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn import_remote_deltas_async(
         &self,
         collection: &str,

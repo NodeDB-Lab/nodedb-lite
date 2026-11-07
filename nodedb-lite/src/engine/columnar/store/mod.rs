@@ -18,6 +18,7 @@
 //! `RwLock`; each collection's mutable state lives behind an inner
 //! `std::sync::Mutex` that is only ever held briefly and never across `.await`.
 
+mod checked_insert;
 mod compact;
 mod decode;
 mod flush;

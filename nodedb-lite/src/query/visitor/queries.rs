@@ -122,25 +122,6 @@ fn result_to_maps(result: QueryResult) -> Vec<HashMap<String, Value>> {
         .collect()
 }
 
-/// Encode a `QueryResult` as msgpack bytes for inline hash join.
-fn encode_result_msgpack(result: &QueryResult) -> Result<Vec<u8>, LiteError> {
-    let maps: Vec<HashMap<String, Value>> = result
-        .rows
-        .iter()
-        .map(|row| {
-            result
-                .columns
-                .iter()
-                .cloned()
-                .zip(row.iter().cloned())
-                .collect()
-        })
-        .collect();
-    zerompk::to_msgpack_vec(&maps).map_err(|e| LiteError::Serialization {
-        detail: format!("encode join side msgpack: {e}"),
-    })
-}
-
 // ── Aggregate ────────────────────────────────────────────────────────────────
 
 pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
@@ -250,8 +231,19 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
         let left_result = engine.execute_plan_admitted(&left, permit).await?;
         let right_result = engine.execute_plan_admitted(&right, permit).await?;
 
-        let left_bytes = encode_result_msgpack(&left_result)?;
-        let right_bytes = encode_result_msgpack(&right_result)?;
+        let left_input = super::join_input::JoinInput::new(&left, left_result)?;
+        let right_input = super::join_input::JoinInput::new(&right, right_result)?;
+        let on = on
+            .iter()
+            .map(|(left, right)| {
+                Ok((
+                    left_input.resolve_key(left, "left")?,
+                    right_input.resolve_key(right, "right")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, LiteError>>()?;
+        let left_bytes = left_input.encode()?;
+        let right_bytes = right_input.encode()?;
 
         execute_inline_hash_join(
             &left_bytes,
@@ -370,27 +362,25 @@ pub(super) fn lower_range_scan<'a, S: StorageEngine + 'a>(
 
 // ── Cte ──────────────────────────────────────────────────────────────────────
 
-/// Non-recursive CTE lowering for Lite single-node.
+/// Execute a self-contained CTE plan with no named definitions.
 ///
-/// Each CTE definition is executed in order (surfacing any errors it would
-/// produce), then the outer query — which the planner has already resolved
-/// against the CTE bodies — is executed. On Lite, the SQL planner inlines
-/// non-recursive CTEs into the outer plan, so the outer query is always
-/// self-contained; the definition executions here serve as an eager
-/// validation pass.
+/// Named definitions need a statement-local row provider. Lite refuses them
+/// before execution instead of reading a stored collection with the same name.
 pub(super) fn lower_cte<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     definitions: &[(String, SqlPlan)],
     outer: &SqlPlan,
 ) -> Result<LiteFut<'a>, LiteError> {
-    let definitions = definitions.to_vec();
+    if let Some((name, _)) = definitions.first() {
+        return Err(LiteError::Unsupported {
+            detail: format!(
+                "named CTE '{name}' requires statement-local row materialization. Read the stored collection directly"
+            ),
+        });
+    }
     let outer = outer.clone();
-
     Ok(Box::pin(async move {
-        for (_name, def_plan) in &definitions {
-            let _ = engine.execute_plan_admitted(def_plan, permit).await?;
-        }
         engine.execute_plan_admitted(&outer, permit).await
     }))
 }

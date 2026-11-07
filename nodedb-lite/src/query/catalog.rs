@@ -108,10 +108,18 @@ impl<S: StorageEngine> LiteCatalog<S> {
         &self,
         name: &str,
         fields: &[(String, String)],
-    ) -> Vec<ColumnInfo> {
+        descriptor: Option<&CollectionDescriptor>,
+    ) -> (Vec<ColumnInfo>, Option<String>) {
         match self.columnar.schema(name) {
-            Some(schema) => columns_from_columnar_schema(&schema).0,
-            None => columns_from_fields(fields),
+            Some(mut schema) => {
+                if let Some(index) = descriptor.and_then(|descriptor| {
+                    crate::nodedb::collection::identity::private_storage_index(descriptor, &schema)
+                }) {
+                    schema.columns.remove(index);
+                }
+                columns_from_columnar_schema(&schema)
+            }
+            None => (columns_from_fields(fields), None),
         }
     }
 
@@ -143,8 +151,9 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 | ColumnarProfile::Timeseries { .. }
                 | ColumnarProfile::Spatial { .. },
             ) => {
-                let cols = self.columnar_columns_or_fields(name, &desc.fields);
-                (EngineType::Columnar, cols, None)
+                let (columns, primary_key) =
+                    self.columnar_columns_or_fields(name, &desc.fields, Some(desc));
+                (EngineType::Columnar, columns, primary_key)
             }
             CollectionType::KeyValue(cfg) => {
                 let (cols, pk) = columns_from_strict_schema(&cfg.schema);
@@ -188,11 +197,11 @@ impl<S: StorageEngine> LiteCatalog<S> {
             }
             // All columnar-family profiles surface to the SQL planner as
             // `Columnar` (profile applied engine-side; see `info_from_descriptor`).
-            "columnar" | "timeseries" | "spatial" => (
-                EngineType::Columnar,
-                self.columnar_columns_or_fields(name, &meta.fields),
-                None,
-            ),
+            "columnar" | "timeseries" | "spatial" => {
+                let (columns, primary_key) =
+                    self.columnar_columns_or_fields(name, &meta.fields, None);
+                (EngineType::Columnar, columns, primary_key)
+            }
             "kv" => match parse_kv_config(meta.config_json.as_deref()) {
                 Some(cfg) => {
                     let (cols, pk) = columns_from_strict_schema(&cfg.schema);

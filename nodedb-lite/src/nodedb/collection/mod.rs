@@ -1,5 +1,8 @@
 pub mod bulk;
 pub mod ddl;
+#[cfg(test)]
+mod ddl_lifecycle_tests;
+pub(crate) mod identity;
 pub mod import;
 pub mod kv;
 pub mod kv_remote;

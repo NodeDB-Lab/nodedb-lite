@@ -14,6 +14,20 @@ pub(crate) fn parse_strict_create_sql(
 ) -> Result<(String, nodedb_types::columnar::StrictSchema), LiteError> {
     use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
 
+    let (name, mut columns) = parse_create_columns(sql)?;
+    if !columns.iter().any(|c| c.primary_key) {
+        columns.insert(
+            0,
+            ColumnDef::required("_rowid", ColumnType::Int64).with_primary_key(),
+        );
+    }
+    let schema = StrictSchema::new(columns).map_err(|e| LiteError::Query(e.to_string()))?;
+    Ok((name, schema))
+}
+
+pub(super) fn parse_create_columns(
+    sql: &str,
+) -> Result<(String, Vec<nodedb_types::columnar::ColumnDef>), LiteError> {
     // Extract collection name: word after "CREATE COLLECTION".
     let upper = sql.to_uppercase();
     let after_create = sql
@@ -74,16 +88,7 @@ pub(crate) fn parse_strict_create_sql(
         return Err(LiteError::Query("at least one column required".into()));
     }
 
-    // Auto-generate _rowid PK if no PK column specified.
-    if !columns.iter().any(|c| c.primary_key) {
-        columns.insert(
-            0,
-            ColumnDef::required("_rowid", ColumnType::Int64).with_primary_key(),
-        );
-    }
-
-    let schema = StrictSchema::new(columns).map_err(|e| LiteError::Query(e.to_string()))?;
-    Ok((name, schema))
+    Ok((name, columns))
 }
 
 /// Split a string by commas at the top level (not inside parentheses).

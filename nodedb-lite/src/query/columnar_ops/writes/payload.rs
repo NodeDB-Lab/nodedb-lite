@@ -5,11 +5,13 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
-/// Decode the insert payload per format into a list of column-ordered rows.
+type DefaultValue<'a> = dyn Fn(&str) -> Result<Option<Value>, LiteError> + 'a;
+
 pub(super) fn decode_payload(
     payload: &[u8],
     format: &str,
     col_names: &[String],
+    default: &DefaultValue<'_>,
 ) -> Result<Vec<Vec<Value>>, LiteError> {
     match format {
         "json" => {
@@ -20,9 +22,11 @@ pub(super) fn decode_payload(
             match arr {
                 serde_json::Value::Array(objects) => objects
                     .into_iter()
-                    .map(|obj| json_object_to_row(obj, col_names))
+                    .map(|obj| json_object_to_row(obj, col_names, default))
                     .collect(),
-                serde_json::Value::Object(_) => Ok(vec![json_object_to_row(arr, col_names)?]),
+                serde_json::Value::Object(_) => {
+                    Ok(vec![json_object_to_row(arr, col_names, default)?])
+                }
                 _ => Err(LiteError::Serialization {
                     detail: "json payload must be an object or array of objects".into(),
                 }),
@@ -37,15 +41,15 @@ pub(super) fn decode_payload(
             match top {
                 Value::Array(items) => items
                     .into_iter()
-                    .map(|v| value_object_to_row(v, col_names))
+                    .map(|v| value_object_to_row(v, col_names, default))
                     .collect(),
-                obj @ Value::Object(_) => Ok(vec![value_object_to_row(obj, col_names)?]),
+                obj @ Value::Object(_) => Ok(vec![value_object_to_row(obj, col_names, default)?]),
                 _ => Err(LiteError::Serialization {
                     detail: "msgpack payload must be an object or array of objects".into(),
                 }),
             }
         }
-        "ilp" => parse_ilp(payload, col_names),
+        "ilp" => parse_ilp_defaulted(payload, col_names, default),
         other => Err(LiteError::BadRequest {
             detail: format!("unknown columnar insert format '{other}'; expected json/msgpack/ilp"),
         }),
@@ -57,7 +61,16 @@ pub(super) fn decode_payload(
 /// Grammar: `measurement[,tag=val]* field=val[,field=val]* [timestamp]`
 /// Produces one row per non-empty, non-comment line. Column names that are
 /// not in `col_names` are silently skipped; absent columns default to Null.
+#[cfg(test)]
 fn parse_ilp(payload: &[u8], col_names: &[String]) -> Result<Vec<Vec<Value>>, LiteError> {
+    parse_ilp_defaulted(payload, col_names, &|_| Ok(None))
+}
+
+fn parse_ilp_defaulted(
+    payload: &[u8],
+    col_names: &[String],
+    default: &DefaultValue<'_>,
+) -> Result<Vec<Vec<Value>>, LiteError> {
     let text = std::str::from_utf8(payload).map_err(|e| LiteError::Serialization {
         detail: format!("ILP payload is not valid UTF-8: {e}"),
     })?;
@@ -105,8 +118,11 @@ fn parse_ilp(payload: &[u8], col_names: &[String]) -> Result<Vec<Vec<Value>>, Li
         // Build column-ordered row.
         let row: Vec<Value> = col_names
             .iter()
-            .map(|name| pairs.get(name).cloned().unwrap_or(Value::Null))
-            .collect();
+            .map(|name| match pairs.get(name) {
+                Some(value) => Ok(value.clone()),
+                None => Ok(default(name)?.unwrap_or(Value::Null)),
+            })
+            .collect::<Result<_, LiteError>>()?;
         rows.push(row);
     }
 
@@ -160,13 +176,17 @@ fn parse_ilp_field_value(v: &str) -> Value {
 fn json_object_to_row(
     obj: serde_json::Value,
     col_names: &[String],
+    default: &DefaultValue<'_>,
 ) -> Result<Vec<Value>, LiteError> {
     match obj {
         serde_json::Value::Object(map) => {
             let row: Vec<Value> = col_names
                 .iter()
-                .map(|name| map.get(name).map(json_value_to_ndb).unwrap_or(Value::Null))
-                .collect();
+                .map(|name| match map.get(name) {
+                    Some(value) => Ok(json_value_to_ndb(value)),
+                    None => Ok(default(name)?.unwrap_or(Value::Null)),
+                })
+                .collect::<Result<_, LiteError>>()?;
             Ok(row)
         }
         _ => Err(LiteError::Serialization {
@@ -201,13 +221,20 @@ fn json_value_to_ndb(v: &serde_json::Value) -> Value {
 }
 
 /// Convert a Value::Object to a column-ordered row.
-fn value_object_to_row(obj: Value, col_names: &[String]) -> Result<Vec<Value>, LiteError> {
+fn value_object_to_row(
+    obj: Value,
+    col_names: &[String],
+    default: &DefaultValue<'_>,
+) -> Result<Vec<Value>, LiteError> {
     match obj {
         Value::Object(map) => {
             let row: Vec<Value> = col_names
                 .iter()
-                .map(|name| map.get(name).cloned().unwrap_or(Value::Null))
-                .collect();
+                .map(|name| match map.get(name) {
+                    Some(value) => Ok(value.clone()),
+                    None => Ok(default(name)?.unwrap_or(Value::Null)),
+                })
+                .collect::<Result<_, LiteError>>()?;
             Ok(row)
         }
         _ => Err(LiteError::Serialization {
@@ -219,6 +246,48 @@ fn value_object_to_row(obj: Value, col_names: &[String]) -> Result<Vec<Value>, L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn omitted_identity_defaults_preserve_supplied_and_null_values() {
+        use crate::query::columnar_defaults::ColumnarDefaults;
+        use crate::query::engine::test_engine;
+        use nodedb_types::columnar::{ColumnDef, ColumnType};
+
+        let engine = test_engine().await;
+        let columns = vec![
+            ColumnDef::required("id", ColumnType::String)
+                .with_primary_key()
+                .with_default("UUID_V7"),
+            ColumnDef::nullable("message", ColumnType::String),
+        ];
+        let defaults = ColumnarDefaults::new(&engine, &columns).expect("defaults");
+        let names = columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let objects = serde_json::json!([
+            {"message": "first"}, {"message": "second"},
+            {"id": "supplied", "message": "third"}, {"id": null}
+        ]);
+        let payload = sonic_rs::to_vec(&objects).expect("json");
+        let rows =
+            decode_payload(&payload, "json", &names, &|name| defaults.value(name)).expect("rows");
+        assert_ne!(rows[0][0], rows[1][0]);
+        assert!(matches!(&rows[0][0], Value::String(id) if !id.is_empty()));
+        assert_eq!(rows[0][1], Value::String("first".into()));
+        assert_eq!(rows[2][0], Value::String("supplied".into()));
+        assert_eq!(rows[3][0], Value::Null);
+
+        let object = Value::Object(std::collections::HashMap::from([(
+            "message".into(),
+            Value::String("stored".into()),
+        )]));
+        let payload = zerompk::to_msgpack_vec(&object).expect("msgpack");
+        let rows = decode_payload(&payload, "msgpack", &names, &|name| defaults.value(name))
+            .expect("rows");
+        assert!(matches!(&rows[0][0], Value::String(id) if !id.is_empty()));
+        assert_eq!(rows[0][1], Value::String("stored".into()));
+    }
 
     #[test]
     fn parse_ilp_basic() {
@@ -261,7 +330,7 @@ mod tests {
     fn json_object_to_row_basic() {
         let obj = serde_json::json!({"a": 1, "b": "hello"});
         let cols = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let row = json_object_to_row(obj, &cols).unwrap();
+        let row = json_object_to_row(obj, &cols, &|_| Ok(None)).unwrap();
         assert_eq!(row[0], Value::Integer(1));
         assert_eq!(row[1], Value::String("hello".into()));
         assert_eq!(row[2], Value::Null);

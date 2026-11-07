@@ -39,7 +39,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         match route {
             WriteRoute::ColumnarFamily => {
                 let (result, written) =
-                    super::columnar_dml::insert_columnar(&self.columnar, collection, rows)?;
+                    super::columnar_dml::insert_columnar(self, collection, rows, if_absent).await?;
                 super::text_index::index_columnar_rows(
                     self,
                     collection,
