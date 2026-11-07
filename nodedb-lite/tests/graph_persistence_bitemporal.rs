@@ -6,7 +6,7 @@
 //! index from `Namespace::GraphHistory` after reopen when no CRDT snapshot was
 //! flushed before the previous process exited.
 
-use nodedb_client::NodeDb;
+use nodedb_client::NodeDbGraph;
 use nodedb_lite::{Encryption, NodeDbLite, PagedbStorageDefault};
 use nodedb_types::id::NodeId;
 

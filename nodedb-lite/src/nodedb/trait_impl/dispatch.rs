@@ -15,10 +15,8 @@ use nodedb_client::NodeDb;
 use nodedb_types::document::Document;
 use nodedb_types::dropped_collection::DroppedCollection;
 use nodedb_types::error::NodeDbResult;
-use nodedb_types::filter::{EdgeFilter, MetadataFilter};
-use nodedb_types::graph::{Direction, GraphStats};
-use nodedb_types::id::{EdgeId, NodeId};
-use nodedb_types::result::{QueryResult, SearchResult, SubGraph};
+use nodedb_types::filter::MetadataFilter;
+use nodedb_types::result::{QueryResult, SearchResult};
 use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
@@ -102,92 +100,6 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
             allowed_ids: None,
         })
         .await
-    }
-
-    // ─── Graph Operations ────────────────────────────────────────────
-
-    async fn graph_traverse(
-        &self,
-        collection: &str,
-        start: &NodeId,
-        depth: u8,
-        direction: Direction,
-        edge_filter: Option<&EdgeFilter>,
-    ) -> NodeDbResult<SubGraph> {
-        self.graph_traverse_impl(collection, start, depth, direction, edge_filter)
-            .await
-    }
-
-    async fn graph_insert_edge(
-        &self,
-        collection: &str,
-        from: &NodeId,
-        to: &NodeId,
-        edge_type: &str,
-        properties: Option<Document>,
-    ) -> NodeDbResult<EdgeId> {
-        self.graph_insert_edge_impl(collection, from, to, edge_type, properties)
-            .await
-    }
-
-    async fn graph_delete_edge(&self, collection: &str, edge_id: &EdgeId) -> NodeDbResult<()> {
-        self.graph_delete_edge_impl(collection, edge_id).await
-    }
-
-    async fn graph_stats(
-        &self,
-        collection: Option<&str>,
-        as_of: Option<i64>,
-    ) -> NodeDbResult<Vec<GraphStats>> {
-        self.graph_stats_impl(collection, as_of).await
-    }
-
-    async fn graph_pagerank(
-        &self,
-        collection: &str,
-        personalization: Option<std::collections::HashMap<String, f64>>,
-        damping: Option<f64>,
-        max_iterations: Option<u32>,
-    ) -> NodeDbResult<Vec<(String, f64)>> {
-        self.graph_pagerank_impl(collection, personalization, damping, max_iterations)
-            .await
-    }
-
-    async fn graph_shortest_path(
-        &self,
-        collection: &str,
-        from: &NodeId,
-        to: &NodeId,
-        max_depth: u8,
-        edge_filter: Option<&EdgeFilter>,
-    ) -> NodeDbResult<Option<Vec<NodeId>>> {
-        self.graph_shortest_path_impl(collection, from, to, max_depth, edge_filter)
-            .await
-    }
-
-    /// Overrides the trait's default (which loops `graph_insert_edge`) with
-    /// the batched CSR-lock-once, single-CRDT-write path. `edge_type` and
-    /// `properties` are not part of this trait signature, so every edge is
-    /// inserted with no properties, matching what looping `graph_insert_edge`
-    /// with `properties: None` would have written.
-    async fn batch_graph_insert_edges(
-        &self,
-        collection: &str,
-        edges: &[(&str, &str, &str)],
-    ) -> NodeDbResult<()> {
-        let owned: Vec<(NodeId, NodeId, &str, Option<Document>)> = edges
-            .iter()
-            .map(|&(src, dst, label)| {
-                (
-                    NodeId::from_validated(src.to_string()),
-                    NodeId::from_validated(dst.to_string()),
-                    label,
-                    None,
-                )
-            })
-            .collect();
-        self.batch_graph_insert_edges(collection, &owned).await?;
-        Ok(())
     }
 
     // ─── CRDT List Operations (Movable List) ───────────────────────────

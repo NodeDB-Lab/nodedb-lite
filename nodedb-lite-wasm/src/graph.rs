@@ -4,7 +4,7 @@
 
 use wasm_bindgen::prelude::*;
 
-use nodedb_client::NodeDb;
+use nodedb_client::NodeDbGraph;
 use nodedb_types::id::NodeId;
 
 use crate::dispatch;

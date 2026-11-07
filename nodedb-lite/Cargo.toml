@@ -26,6 +26,8 @@ nodedb-client = { workspace = true }
 nodedb-crdt = { workspace = true }
 nodedb-query = { workspace = true }
 nodedb-spatial = { workspace = true }
+nodedb-crs = { workspace = true }
+nodedb-srid = { workspace = true }
 nodedb-graph = { workspace = true }
 nodedb-vector = { workspace = true }
 nodedb-fts = { workspace = true }

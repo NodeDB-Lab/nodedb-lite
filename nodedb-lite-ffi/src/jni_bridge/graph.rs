@@ -56,7 +56,7 @@ pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeGraphInsertEdge(
             }
         };
 
-        use nodedb_client::NodeDb;
+        use nodedb_client::NodeDbGraph;
         let from_id = match nodedb_types::id::NodeId::try_new(from) {
             Ok(id) => id,
             Err(e) => {
@@ -125,7 +125,7 @@ pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeGraphDeleteEdge(
             }
         };
 
-        use nodedb_client::NodeDb;
+        use nodedb_client::NodeDbGraph;
         let eid: nodedb_types::id::EdgeId = match edge_id.parse() {
             Ok(id) => id,
             Err(e) => {
@@ -172,7 +172,7 @@ pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeGraphTraverse(
             }
         };
 
-        use nodedb_client::NodeDb;
+        use nodedb_client::NodeDbGraph;
         let start_id = match nodedb_types::id::NodeId::try_new(start) {
             Ok(id) => id,
             Err(e) => {

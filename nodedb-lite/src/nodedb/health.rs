@@ -238,7 +238,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_with_data() {
-        use nodedb_client::NodeDb;
+        use nodedb_client::{NodeDb, NodeDbGraph};
 
         let db = make_db().await;
         db.vector_insert("vecs", "v1", &[1.0, 0.0, 0.0], None)

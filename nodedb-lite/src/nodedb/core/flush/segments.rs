@@ -48,7 +48,7 @@ mod tests {
         },
     };
     use async_trait::async_trait;
-    use nodedb_client::NodeDb;
+    use nodedb_client::{NodeDb, NodeDbGraph};
     use nodedb_types::{Namespace, id::NodeId};
     use std::sync::{
         Arc,

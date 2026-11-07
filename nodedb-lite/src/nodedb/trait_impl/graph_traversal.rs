@@ -227,7 +227,7 @@ fn has_properties(filter: Option<&EdgeFilter>) -> bool {
 mod tests {
     use super::*;
     use crate::PagedbStorageMem;
-    use nodedb_client::NodeDb;
+    use nodedb_client::NodeDbGraph;
     use nodedb_types::{Document, Value, filter::MetadataFilter};
     use std::sync::Arc;
 
