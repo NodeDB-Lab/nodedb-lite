@@ -215,12 +215,16 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             array_id,
             audit_retain_ms,
             minimum_audit_retain_ms,
+            schema_msgpack,
         } => {
             let aid = array_id.clone();
-            let arm = *audit_retain_ms;
-            let marm = *minimum_audit_retain_ms;
+            let alter = crate::engine::array::alter::ArrayAlter {
+                audit_retain_ms: *audit_retain_ms,
+                minimum_audit_retain_ms: *minimum_audit_retain_ms,
+                schema: meta_ops::decode_altered_schema(&aid, schema_msgpack.as_deref())?,
+            };
             Ok(Box::pin(async move {
-                meta_ops::handle_alter_array(engine, &aid, arm, marm).await
+                meta_ops::handle_alter_array(engine, &aid, alter).await
             }))
         }
         MetaOp::PutSynonymGroup {
@@ -399,6 +403,15 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             detail: "HomeVersions reads the cluster write-version registry; \
                      unsupported on the single-node Lite engine"
                 .into(),
+        }),
+        // Origin's version cleanup pass sends this to every Data Plane core.
+        // Lite runs its own version purge from `NodeDbLite::flush`, at each
+        // collection's horizon.
+        MetaOp::PurgeVersionsBelow { horizon, .. } => Err(LiteError::Unsupported {
+            detail: format!(
+                "PurgeVersionsBelow at ordinal {horizon} is one round of Origin's cluster \
+                 version cleanup; Lite purges versions from its own flush pass"
+            ),
         }),
         MetaOp::RestoreRedo(_) => Err(LiteError::Unsupported {
             detail: "RestoreRedo reinstalls a cluster transaction redo record; \

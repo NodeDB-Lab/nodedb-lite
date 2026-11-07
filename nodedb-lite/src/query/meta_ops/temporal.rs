@@ -12,9 +12,9 @@ use crate::storage::engine::StorageEngine;
 /// `TemporalPurgeEdgeStore` — purge superseded edge versions older than cutoff.
 ///
 /// For graph collections declared with `bitemporal=true`, edges are tracked in
-/// `Namespace::GraphHistory`. This handler deletes history entries whose
-/// `system_to_ms < cutoff_system_ms`. Collections that are not bitemporal have
-/// no history table; they return `rows_affected: 0` (correct — nothing to purge).
+/// `Namespace::GraphHistory`. This handler deletes history entries that
+/// ended before millisecond `cutoff_system_ms`. Collections that are not
+/// bitemporal have no history table and return `rows_affected: 0`.
 pub async fn handle_temporal_purge_edge_store<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     _tenant_id: u64,
@@ -24,7 +24,7 @@ pub async fn handle_temporal_purge_edge_store<S: StorageEngine>(
     let rows_affected = graph_history::purge_edge_history_before(
         engine.storage.as_ref(),
         collection,
-        cutoff_system_ms,
+        ms_to_ordinal_floor(cutoff_system_ms),
     )
     .await?;
 
@@ -41,8 +41,9 @@ pub async fn handle_temporal_purge_edge_store<S: StorageEngine>(
 ///
 /// For strict collections with `bitemporal=true`, each update and delete writes
 /// the old row version to `Namespace::StrictHistory`. This handler deletes
-/// history entries whose `system_to_ms < cutoff_system_ms`. Non-bitemporal
-/// collections have no history table and return `rows_affected: 0`.
+/// history entries that ended before millisecond `cutoff_system_ms`.
+/// Non-bitemporal collections have no history table and return
+/// `rows_affected: 0`.
 pub async fn handle_temporal_purge_document_strict<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     _tenant_id: u64,
@@ -51,7 +52,7 @@ pub async fn handle_temporal_purge_document_strict<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let rows_affected = engine
         .strict
-        .purge_history_before(collection, cutoff_system_ms)
+        .purge_history_before(collection, ms_to_ordinal_floor(cutoff_system_ms))
         .await?;
 
     Ok(QueryResult {
@@ -62,14 +63,14 @@ pub async fn handle_temporal_purge_document_strict<S: StorageEngine>(
     })
 }
 
-/// `TemporalPurgeColumnar` — purge superseded columnar segment tombstones older
-/// than `cutoff_system_ms`.
+/// `TemporalPurgeColumnar` — the audit retention of a bitemporal columnar
+/// collection.
 ///
-/// For columnar collections with `bitemporal=true`, fully-compacted (all-rows-
-/// deleted) segments are retained as tombstones with a `fully_deleted_at_ms`
-/// timestamp rather than being immediately purged. This handler removes those
-/// tombstones where `fully_deleted_at_ms < cutoff_system_ms`. Non-bitemporal
-/// collections have no tombstones and return `rows_affected: 0`.
+/// Purges every row version that ended at or below the last ordinal of
+/// millisecond `cutoff_system_ms`, as Origin does. The version each key
+/// shows at the cutoff stays. Segments whose rows the purge removed are
+/// rewritten. A collection that is not bitemporal has no audit retention
+/// and returns `rows_affected: 0`.
 pub async fn handle_temporal_purge_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     _tenant_id: u64,
@@ -78,7 +79,10 @@ pub async fn handle_temporal_purge_columnar<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let rows_affected = engine
         .columnar
-        .purge_bitemporal_before(collection, cutoff_system_ms)
+        .purge_bitemporal_before(
+            collection,
+            nodedb_types::ms_to_ordinal_upper(cutoff_system_ms),
+        )
         .await?;
 
     Ok(QueryResult {
@@ -87,6 +91,12 @@ pub async fn handle_temporal_purge_columnar<S: StorageEngine>(
         rows_affected,
         command: None,
     })
+}
+
+/// The first system-time ordinal of millisecond `ms`. A version that ended
+/// below it ended before `ms`.
+fn ms_to_ordinal_floor(ms: i64) -> i64 {
+    ms.saturating_mul(nodedb_types::NANOS_PER_MS)
 }
 
 /// `TemporalPurgeCrdt` — compact Loro oplog history up to the given cutoff.
@@ -245,7 +255,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Insert a row. For bitemporal schemas, slot 0 = __system_from_ms.
+        // Insert a row. The engine stamps slot 0 with a system-time ordinal.
         let now = crate::runtime::now_millis_i64();
         let row = vec![
             Value::Integer(now),           // __system_from_ms
@@ -369,33 +379,34 @@ mod tests {
         // Insert and flush a row so a segment exists.
         engine
             .columnar
-            .insert("events", &[Value::Integer(1), Value::Integer(100)])
+            .insert("events", &[Value::Integer(1), Value::Integer(100)], 1_000)
             .unwrap();
         engine.columnar.flush_collection("events").await.unwrap();
 
-        // Delete the row so the segment becomes fully-deleted.
+        // Delete the row: its version ends and stays as history.
         engine
             .columnar
-            .delete("events", &Value::Integer(1))
+            .delete("events", &Value::Integer(1), 2_000)
             .unwrap();
 
-        // Compact — for bitemporal collections this sets fully_deleted_at_ms.
-        engine
-            .columnar
-            .try_compact_collection("events")
-            .await
-            .unwrap();
+        // A bitemporal collection keeps its history through compaction.
+        assert!(
+            !engine
+                .columnar
+                .try_compact_collection("events")
+                .await
+                .unwrap()
+        );
+        assert_eq!(engine.columnar.row_count("events"), 1);
 
-        // Purge with far-future cutoff — should remove the tombstoned segment.
+        // The audit purge at a far-future cutoff removes the ended version
+        // and the segment it emptied.
         let result = handle_temporal_purge_columnar(&engine, 0, "events", 9_999_999_999_999)
             .await
             .unwrap();
 
-        assert!(
-            result.rows_affected >= 1,
-            "expected tombstone purge, got {}",
-            result.rows_affected
-        );
+        assert_eq!(result.rows_affected, 1, "the ended version is purged");
+        assert_eq!(engine.columnar.row_count("events"), 0);
     }
 
     #[tokio::test]

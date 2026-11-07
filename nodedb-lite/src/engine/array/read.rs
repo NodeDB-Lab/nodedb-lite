@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nodedb_array::query::ceiling::{CeilingParams, CeilingResult, ceiling_resolve_cell};
+use nodedb_array::query::region::ArrayRegion;
 use nodedb_array::query::slice::{DimRange, Slice};
 use nodedb_array::schema::ArraySchema;
 use nodedb_array::segment::extract_cell_bytes;
@@ -14,11 +15,67 @@ use nodedb_array::tile::sparse_tile::SparseTile;
 use nodedb_array::types::TileId;
 use nodedb_array::types::coord::value::CoordValue;
 use nodedb_array::{TilePayload, tile_id_for_cell};
+use nodedb_types::SystemTimeScope;
 
 use crate::engine::array::engine::ArrayEngineState;
 use crate::engine::array::memtable::ArrayMemtable;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
+
+/// The bitemporal point a read resolves each cell at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadAt {
+    /// The newest system time a version may carry. `i64::MAX` reads the
+    /// live state.
+    pub system_as_of: i64,
+    /// `Some(t)` keeps only a version whose valid interval holds `t`.
+    pub valid_at_ms: Option<i64>,
+}
+
+impl ReadAt {
+    /// The point a `system_time` scope names.
+    ///
+    /// Lite keeps every tile version by system time, so `Current` and
+    /// `AsOf` read. Lite keeps no audit-log scan and no transaction
+    /// ordinals, so `AllVersions`, `Pinned` and `TxnSnapshot` are refused.
+    pub fn from_scope(
+        op: &str,
+        system_time: &SystemTimeScope,
+        valid_at_ms: Option<i64>,
+    ) -> Result<Self, LiteError> {
+        let system_as_of = match system_time {
+            SystemTimeScope::Current => i64::MAX,
+            SystemTimeScope::AsOf(ms) => *ms,
+            SystemTimeScope::AllVersions => {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "{op}: AS OF SYSTEM TIME NULL (all versions) is not supported on \
+                         an array in NodeDB-Lite; read AS OF SYSTEM TIME <ms>"
+                    ),
+                });
+            }
+            SystemTimeScope::Pinned { .. } | SystemTimeScope::TxnSnapshot { .. } => {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "{op}: a pinned or transaction-snapshot system time is not supported \
+                         on an array in NodeDB-Lite; read AS OF SYSTEM TIME <ms>"
+                    ),
+                });
+            }
+        };
+        Ok(Self {
+            system_as_of,
+            valid_at_ms,
+        })
+    }
+}
+
+/// One live cell and its coordinate, resolved at a [`ReadAt`].
+#[derive(Debug, Clone)]
+pub struct ResolvedCell {
+    pub coord: Vec<CoordValue>,
+    pub payload: CellPayload,
+}
 
 impl ArrayEngineState {
     /// Read the most recent live payload for `coord` at or before `system_as_of`.
@@ -90,16 +147,36 @@ impl ArrayEngineState {
         ranges: Vec<Option<DimRange>>,
         system_as_of: i64,
     ) -> Result<Vec<CellPayload>, LiteError> {
-        let state = self
-            .arrays
-            .get_mut(name)
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!("array '{name}' not found"),
-            })?;
+        let region = ArrayRegion::new(Slice::new(ranges), None);
+        let at = ReadAt {
+            system_as_of,
+            valid_at_ms: None,
+        };
+        let cells = self.resolve_cells(storage, name, &region, at).await?;
+        Ok(cells.into_iter().map(|c| c.payload).collect())
+    }
 
-        let schema = state.schema.clone();
+    /// Every live cell of `name` inside `region`, resolved at `at`.
+    ///
+    /// Each coordinate yields its one version visible at `at`. Cells come in
+    /// ascending coordinate order.
+    pub async fn resolve_cells<S: StorageEngine>(
+        &self,
+        storage: &Arc<S>,
+        name: &str,
+        region: &ArrayRegion,
+        at: ReadAt,
+    ) -> Result<Vec<ResolvedCell>, LiteError> {
+        let ReadAt {
+            system_as_of,
+            valid_at_ms,
+        } = at;
+        let state = self.arrays.get(name).ok_or_else(|| LiteError::BadRequest {
+            detail: format!("array '{name}' not found"),
+        })?;
+
+        let schema = &state.schema;
         let seg_ids: Vec<u64> = state.manifest.segments.iter().map(|s| s.id).collect();
-        let slice_pred = Slice::new(ranges);
 
         // coord_key → Vec<(TileId, cell_bytes)>.
         let mut coord_versions: HashMap<Vec<u8>, Vec<(TileId, Vec<u8>)>> = HashMap::new();
@@ -125,12 +202,14 @@ impl ArrayEngineState {
         // Memtable.
         let mem_tiles = state
             .memtable
-            .drain_all_tiles_read_only(system_as_of, &schema)?;
+            .drain_all_tiles_read_only(system_as_of, schema)?;
         for (tile_id, tile) in &mem_tiles {
             collect_tile_into_map(tile, *tile_id, &mut coord_versions)?;
         }
 
-        // Ceiling + slice filter.
+        // Ceiling + region filter. The prepared region holds a CRS
+        // transformer, so it is built after the last await.
+        let region = region.prepare();
         let mut results = Vec::new();
         for (coord_key, mut versions) in coord_versions {
             versions.sort_by_key(|v| std::cmp::Reverse(v.0.system_from_ms));
@@ -139,10 +218,13 @@ impl ArrayEngineState {
                 zerompk::from_msgpack(&coord_key).map_err(|e| LiteError::Serialization {
                     detail: format!("decode coord: {e}"),
                 })?;
+            if !region.contains(&coord) {
+                continue;
+            }
 
             let params = CeilingParams {
                 system_as_of,
-                valid_at_ms: None,
+                valid_at_ms,
             };
             let result = ceiling_resolve_cell(
                 versions.iter().map(|(id, b)| (*id, b.as_slice())),
@@ -153,12 +235,15 @@ impl ArrayEngineState {
                 detail: format!("ceiling_resolve_cell: {e}"),
             })?;
 
-            if let CeilingResult::Live(payload) = result
-                && cell_in_slice(&coord, &slice_pred)
-            {
-                results.push(payload);
+            if let CeilingResult::Live(payload) = result {
+                results.push(ResolvedCell { coord, payload });
             }
         }
+        results.sort_by(|a, b| {
+            a.coord
+                .partial_cmp(&b.coord)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         Ok(results)
     }
@@ -253,25 +338,6 @@ fn tile_row_coord(tile: &SparseTile, row: usize) -> Result<Vec<CoordValue>, Lite
         coord.push(val.clone());
     }
     Ok(coord)
-}
-
-fn cell_in_slice(coord: &[CoordValue], slice: &Slice) -> bool {
-    use CoordValue::*;
-    use nodedb_array::types::domain::DomainBound;
-    for (i, range) in slice.dim_ranges.iter().enumerate() {
-        let Some(r) = range else { continue };
-        let Some(c) = coord.get(i) else { return false };
-        let in_range = match (&r.lo, c, &r.hi) {
-            (DomainBound::Int64(l), Int64(v), DomainBound::Int64(h)) => l <= v && v <= h,
-            (DomainBound::Float64(l), Float64(v), DomainBound::Float64(h)) => l <= v && v <= h,
-            (DomainBound::String(l), String(v), DomainBound::String(h)) => l <= v && v <= h,
-            _ => false,
-        };
-        if !in_range {
-            return false;
-        }
-    }
-    true
 }
 
 impl ArrayMemtable {

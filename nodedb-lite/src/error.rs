@@ -130,10 +130,29 @@ pub enum LiteError {
     #[error("{detail}")]
     DataException { detail: String },
 
+    /// A geometry in an SRID other than the SRID of the spatial index it
+    /// writes to or queries. The first entry fixes the index SRID. No
+    /// implicit transform runs. SQLSTATE `22000`, as on Origin.
+    #[error(
+        "spatial index on {collection}.{field} is SRID {index_srid}; geometry is SRID {row_srid}"
+    )]
+    MixedSrid {
+        collection: String,
+        field: String,
+        index_srid: u32,
+        row_srid: u32,
+    },
+
     /// A value past the range of its numeric type: an integer wider than
     /// its column, a constant that overflows. SQLSTATE `22003`.
     #[error("{detail}")]
     NumericValueOutOfRange { detail: String },
+
+    /// A request needs more than a fixed engine budget allows, such as an
+    /// exact median over more distinct values than its budget holds.
+    /// SQLSTATE `54000`.
+    #[error("{detail}")]
+    ProgramLimitExceeded { detail: String },
 
     /// A statement or CRDT operation named an object that does not exist,
     /// such as a document absent at the requested version. SQLSTATE `42704`.
@@ -278,6 +297,16 @@ impl From<nodedb_types::NotScalar> for LiteError {
     }
 }
 
+/// A geometry names an SRID no CRS defines, or one a user dropped.
+/// SQLSTATE `22000`, as on Origin.
+impl From<nodedb_crs::UnknownSrid> for LiteError {
+    fn from(e: nodedb_crs::UnknownSrid) -> Self {
+        Self::DataException {
+            detail: e.to_string(),
+        }
+    }
+}
+
 impl From<nodedb_types::columnar::SchemaError> for LiteError {
     fn from(e: nodedb_types::columnar::SchemaError) -> Self {
         Self::BadRequest {
@@ -301,8 +330,12 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
                 NodeDbError::type_mismatch(collection, detail)
             }
             LiteError::DataException { detail } => NodeDbError::data_exception(detail),
+            e @ LiteError::MixedSrid { .. } => NodeDbError::data_exception(e.to_string()),
             LiteError::NumericValueOutOfRange { detail } => {
                 NodeDbError::numeric_value_out_of_range(detail)
+            }
+            LiteError::ProgramLimitExceeded { detail } => {
+                NodeDbError::program_limit_exceeded(detail)
             }
             LiteError::UndefinedObject { object } => NodeDbError::undefined_object(object),
             LiteError::ObjectNotReady { object, detail } => {
@@ -462,6 +495,25 @@ mod tests {
                 other => panic!("expected DataException, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_mixed_srid_or_unknown_srid_is_a_data_exception() {
+        let mixed = LiteError::MixedSrid {
+            collection: "places".into(),
+            field: "loc".into(),
+            index_srid: 4326,
+            row_srid: 32648,
+        };
+        assert_eq!(
+            mixed.to_string(),
+            "spatial index on places.loc is SRID 4326; geometry is SRID 32648"
+        );
+        let ndb: nodedb_types::error::NodeDbError = mixed.into();
+        assert_eq!(ndb.code(), nodedb_types::error::ErrorCode::DATA_EXCEPTION);
+
+        let unknown = LiteError::from(nodedb_crs::UnknownSrid::Undefined { code: 999 });
+        assert!(matches!(unknown, LiteError::DataException { .. }), "{unknown:?}");
     }
 
     #[test]

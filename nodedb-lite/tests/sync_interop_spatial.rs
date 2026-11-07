@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use nodedb_lite::sync::{SyncClient, SyncConfig, run_sync_loop};
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
-use nodedb_types::geometry::Geometry;
+use nodedb_types::geometry::{Geometry, SridGeometry};
 
 use common::origin::OriginServer;
 use common::sql::OriginPgwire;
@@ -121,8 +121,9 @@ async fn spatial_inserts_replicate_to_origin() {
     ];
 
     for (id, lng, lat) in points {
-        let geom = Geometry::point(*lng, *lat);
-        lite.spatial_insert(COLLECTION, FIELD, id, &geom);
+        let geom = SridGeometry::wgs84(Geometry::point(*lng, *lat));
+        lite.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .expect("spatial_insert");
     }
 
     // Wait up to 5 s for all 3 points to appear on Origin via st_dwithin.
@@ -170,11 +171,13 @@ async fn spatial_delete_replicates_to_origin() {
     // Insert 2 background points and 1 target point near London.
     let bg_points: &[(&str, f64, f64)] = &[("bg_a", -0.20, 51.55), ("bg_b", -0.05, 51.45)];
     for (id, lng, lat) in bg_points {
-        let geom = Geometry::point(*lng, *lat);
-        lite.spatial_insert(COLLECTION, FIELD, id, &geom);
+        let geom = SridGeometry::wgs84(Geometry::point(*lng, *lat));
+        lite.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .expect("spatial_insert");
     }
-    let target_geom = Geometry::point(-0.13, 51.51);
-    lite.spatial_insert(COLLECTION, FIELD, "target_pt", &target_geom);
+    let target_geom = SridGeometry::wgs84(Geometry::point(-0.13, 51.51));
+    lite.spatial_insert(COLLECTION, FIELD, "target_pt", &target_geom)
+        .expect("spatial_insert");
 
     // Wait for all 3 points to appear on Origin.
     let deadline = tokio::time::sleep(Duration::from_secs(5));
@@ -252,8 +255,9 @@ async fn spatial_pre_connection_inserts_sync_after_connect() {
         ("pre_b", 2.35, 48.87),
     ];
     for (id, lng, lat) in pre_points {
-        let geom = Geometry::point(*lng, *lat);
-        lite.spatial_insert(COLLECTION, FIELD, id, &geom);
+        let geom = SridGeometry::wgs84(Geometry::point(*lng, *lat));
+        lite.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .expect("spatial_insert");
     }
 
     // Now start sync transport.
@@ -315,8 +319,9 @@ async fn spatial_collection_registers_on_origin_via_announce() {
         ("reg_c", -0.08, 51.48),
     ];
     for (id, lng, lat) in points {
-        let geom = Geometry::point(*lng, *lat);
-        lite.spatial_insert(COLLECTION, FIELD, id, &geom);
+        let geom = SridGeometry::wgs84(Geometry::point(*lng, *lat));
+        lite.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .expect("spatial_insert");
     }
 
     // PROOF 1 — registration via the spatial-push announce (no Origin pre-create).

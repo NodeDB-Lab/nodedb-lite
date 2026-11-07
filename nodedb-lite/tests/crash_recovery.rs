@@ -184,7 +184,13 @@ async fn columnar_delete_bitmap_persists() {
     // Delete a row — marks in delete bitmap.
     {
         let columnar = db.columnar_engine();
-        let deleted = columnar.delete("items", &Value::Integer(2)).unwrap();
+        let deleted = columnar
+            .delete(
+                "items",
+                &Value::Integer(2),
+                nodedb_lite::runtime::next_system_ordinal(),
+            )
+            .unwrap();
         assert!(deleted);
     }
 
@@ -231,7 +237,13 @@ async fn compaction_produces_valid_segment() {
     {
         let columnar = db.columnar_engine();
         for i in 0..10 {
-            columnar.delete("orders", &Value::Integer(i)).unwrap();
+            columnar
+                .delete(
+                    "orders",
+                    &Value::Integer(i),
+                    nodedb_lite::runtime::next_system_ordinal(),
+                )
+                .unwrap();
         }
     }
 

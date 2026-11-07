@@ -38,14 +38,14 @@ pub async fn versioned_get_current<S: StorageEngine>(
         std::str::from_utf8(&pointer_bytes).map_err(|_| LiteError::Serialization {
             detail: "LatestVersion pointer is not valid UTF-8".into(),
         })?;
-    let sys_from_ms: i64 = sys_from_str
+    let sys_from: i64 = sys_from_str
         .trim()
         .parse()
         .map_err(|_| LiteError::Serialization {
             detail: format!("LatestVersion pointer is not a valid i64 decimal: {sys_from_str:?}"),
         })?;
 
-    let history_key = versioned_doc_key(collection, doc_id, sys_from_ms)?;
+    let history_key = versioned_doc_key(collection, doc_id, sys_from)?;
     let Some(history_bytes) = storage
         .get(Namespace::DocumentHistory, &history_key)
         .await?
@@ -54,7 +54,7 @@ pub async fn versioned_get_current<S: StorageEngine>(
         return Err(LiteError::Serialization {
             detail: format!(
                 "LatestVersion pointer for {collection}/{doc_id} points to \
-                 system_from_ms={sys_from_ms} but no DocumentHistory row exists"
+                 system_from={sys_from} but no DocumentHistory row exists"
             ),
         });
     };
@@ -68,20 +68,21 @@ pub async fn versioned_get_current<S: StorageEngine>(
     }
 }
 
-/// Read the version that was current at `system_as_of_ms`.
+/// Read the version that was current at the system-time ordinal `system_as_of`.
 ///
 /// Scans all history rows for the document in ascending key order and finds
-/// the last version where `system_from_ms <= system_as_of_ms`. If that version
-/// is not `Live`, returns `None`.
+/// the last version where `system_from <= system_as_of`. If that version
+/// is not `Live`, returns `None`. A cut `AS OF SYSTEM TIME <ms>` passes
+/// `SystemTimeScope::as_of_ordinal`, the last ordinal of `ms`.
 ///
 /// When `valid_time_ms` is `Some(vt)`, the returned version must additionally
 /// satisfy `valid_from_ms <= vt < valid_until_ms`. Returns `None` if the
-/// version visible at `system_as_of_ms` does not cover `valid_time_ms`.
+/// version visible at `system_as_of` does not cover `valid_time_ms`.
 pub async fn versioned_get_as_of<S: StorageEngine>(
     storage: &S,
     collection: &str,
     doc_id: &str,
-    system_as_of_ms: i64,
+    system_as_of: i64,
     valid_time_ms: Option<i64>,
 ) -> Result<Option<DecodedVersion>, LiteError> {
     let prefix = doc_prefix(collection, doc_id);
@@ -90,20 +91,19 @@ pub async fn versioned_get_as_of<S: StorageEngine>(
         .await?;
 
     // Walk entries in reverse (most-recent first). The first entry where
-    // system_from_ms <= system_as_of_ms is the version visible at that point
-    // in system time.
+    // system_from <= system_as_of is the version visible at the cut.
     for (_key, value) in entries.iter().rev() {
         let decoded = decode_value(value)?;
         let sys_from = parse_sys_from(_key).ok_or_else(|| LiteError::Serialization {
             detail: "document history key missing NUL separator".into(),
         })?;
 
-        if sys_from > system_as_of_ms {
+        if sys_from > system_as_of {
             // This version was written after the requested point — skip.
             continue;
         }
 
-        // This is the version visible at system_as_of_ms.
+        // This is the version visible at system_as_of.
         if decoded.tag != VersionTag::Live {
             return Ok(None);
         }

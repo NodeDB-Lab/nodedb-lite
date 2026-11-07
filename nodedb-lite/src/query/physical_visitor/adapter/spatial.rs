@@ -2,7 +2,7 @@
 //! SpatialOp dispatch for the Lite physical visitor.
 
 use nodedb_physical::physical_plan::SpatialOp;
-use nodedb_types::RlsWriteCheck;
+use nodedb_types::{RlsWriteCheck, SystemTimeScope};
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -58,7 +58,19 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             projection,
             rls_filters,
             prefilter,
+            system_time,
         } => {
+            // Lite's R-tree keeps no ended entries, so it reads the current
+            // state only.
+            if *system_time != SystemTimeScope::Current {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "spatial scan of '{}' at system time {system_time:?}: Lite reads \
+                         the current state only",
+                        collection.as_str()
+                    ),
+                });
+            }
             // Scan carries no rls_write_check slot: it never writes.
             deny_policy(
                 "SpatialOp::Scan",

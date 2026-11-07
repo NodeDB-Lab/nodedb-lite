@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Decoded column values and primary-key reconstruction.
+//! Decoded column values.
 
-use nodedb_columnar::mutation::MutationEngine;
 use nodedb_types::value::Value;
 
 /// Extract a single `Value` from a `DecodedColumn` at the given row index.
@@ -74,53 +73,5 @@ pub(super) fn decoded_column_value(
                 Value::Null
             }
         }
-    }
-}
-
-/// Rebuild PK index entries from a decoded PK column.
-pub(super) fn rebuild_pk_from_column(
-    mutation: &mut MutationEngine,
-    pk_col: &nodedb_columnar::reader::DecodedColumn,
-    segment_id: u32,
-) {
-    use nodedb_columnar::pk_index::{RowLocation, encode_pk};
-    use nodedb_columnar::reader::DecodedColumn;
-
-    match pk_col {
-        DecodedColumn::Int64 { values, valid } => {
-            for (row_idx, (val, &is_valid)) in values.iter().zip(valid.iter()).enumerate() {
-                if is_valid {
-                    let pk_bytes = encode_pk(&Value::Integer(*val));
-                    mutation.pk_index_mut().upsert(
-                        pk_bytes,
-                        RowLocation {
-                            segment_id: segment_id as u64,
-                            row_index: row_idx as u32,
-                        },
-                    );
-                }
-            }
-        }
-        DecodedColumn::Binary {
-            data,
-            offsets,
-            valid,
-        } => {
-            for (row_idx, &is_valid) in valid.iter().enumerate() {
-                if is_valid {
-                    let start = offsets[row_idx] as usize;
-                    let end = offsets[row_idx + 1] as usize;
-                    let pk_bytes = data[start..end].to_vec();
-                    mutation.pk_index_mut().upsert(
-                        pk_bytes,
-                        RowLocation {
-                            segment_id: segment_id as u64,
-                            row_index: row_idx as u32,
-                        },
-                    );
-                }
-            }
-        }
-        _ => {}
     }
 }

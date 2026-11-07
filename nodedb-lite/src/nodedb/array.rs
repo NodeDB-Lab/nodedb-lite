@@ -80,7 +80,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 },
             )
             .await
-            .map_err(NodeDbError::storage)?;
+            .map_err(NodeDbError::from)?;
 
         // Emit op after engine succeeds (non-wasm only — sync not available on wasm).
         #[cfg(not(target_arch = "wasm32"))]

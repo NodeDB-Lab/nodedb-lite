@@ -116,8 +116,9 @@ impl HtapBridge {
         let Some(views) = g.get_mut(source) else {
             return;
         };
+        let stamp = crate::runtime::next_system_ordinal();
         for view in views.iter_mut() {
-            if columnar.insert(&view.target, values).is_ok() {
+            if columnar.insert(&view.target, values, stamp).is_ok() {
                 view.rows_replicated += 1;
                 view.last_replicated_ms = crate::runtime::now_millis();
             }
@@ -136,8 +137,9 @@ impl HtapBridge {
         let Some(views) = g.get_mut(source) else {
             return;
         };
+        let stamp = crate::runtime::next_system_ordinal();
         for view in views.iter_mut() {
-            if columnar.delete(&view.target, pk).unwrap_or(false) {
+            if columnar.delete(&view.target, pk, stamp).unwrap_or(false) {
                 view.last_replicated_ms = crate::runtime::now_millis();
             }
         }

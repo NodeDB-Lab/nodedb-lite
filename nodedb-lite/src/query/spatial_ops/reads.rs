@@ -3,11 +3,12 @@
 
 use nodedb_physical::physical_plan::SpatialPredicate;
 use nodedb_query::scan_filter::ScanFilter;
-use nodedb_spatial::predicates::{st_contains, st_dwithin, st_intersects, st_within};
-use nodedb_types::geometry::Geometry;
+use nodedb_spatial::Metric;
+use nodedb_spatial::predicates::{st_contains, st_intersects, st_within};
+use nodedb_types::geometry::SridGeometry;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
-use nodedb_types::{BoundingBox, Surrogate, SurrogateBitmap, geometry_bbox};
+use nodedb_types::{BoundingBox, Surrogate, SurrogateBitmap};
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -18,7 +19,7 @@ pub struct ScanParams {
     pub collection: String,
     pub field: String,
     pub predicate: SpatialPredicate,
-    pub query_geometry: Geometry,
+    pub query_geometry: SridGeometry,
     pub distance_meters: f64,
     pub attribute_filters: Vec<u8>,
     pub limit: usize,
@@ -27,8 +28,61 @@ pub struct ScanParams {
     pub prefilter: Option<SurrogateBitmap>,
 }
 
+/// The R-tree search box of `predicate`: the query box, widened to cover
+/// every point within `distance_meters` for the distance predicates.
+fn search_bbox(
+    predicate: SpatialPredicate,
+    query_bbox: BoundingBox,
+    distance_meters: f64,
+    metric: &Metric,
+) -> BoundingBox {
+    match predicate {
+        SpatialPredicate::DWithin => metric.widen(&query_bbox, distance_meters),
+        SpatialPredicate::DWithin3D => metric.widen(&query_bbox, metric.reach_3d(distance_meters)),
+        SpatialPredicate::Contains | SpatialPredicate::Intersects | SpatialPredicate::Within => {
+            query_bbox
+        }
+    }
+}
+
+/// Apply `predicate` to a stored geometry, as Origin applies it.
+///
+/// The stored and query geometries must share an SRID, else `MixedSrid`.
+/// `metric` is that SRID's metric: `ST_DWithin` measures geodesic metres
+/// in a geographic CRS and grid metres in a projected one. `ST_3DDWithin`
+/// adds Z in metres. `Contains` and `Within` take the stored geometry in
+/// the position SQL names first. An EMPTY operand matches nothing.
+fn apply_predicate(
+    predicate: SpatialPredicate,
+    query: &SridGeometry,
+    doc: &SridGeometry,
+    distance_meters: f64,
+    metric: &Metric,
+    index: (&str, &str),
+) -> Result<bool, LiteError> {
+    if query.srid != doc.srid {
+        return Err(LiteError::MixedSrid {
+            collection: index.0.to_string(),
+            field: index.1.to_string(),
+            index_srid: doc.srid.code(),
+            row_srid: query.srid.code(),
+        });
+    }
+    let (q, d) = (query.geometry(), doc.geometry());
+    Ok(match predicate {
+        SpatialPredicate::DWithin => metric.dwithin(q, d, distance_meters),
+        SpatialPredicate::DWithin3D => metric.dwithin_3d(query, doc, distance_meters),
+        SpatialPredicate::Contains => st_contains(d, q),
+        SpatialPredicate::Intersects => st_intersects(q, d),
+        SpatialPredicate::Within => st_within(d, q),
+    })
+}
+
 /// Execute a spatial scan: R-tree candidate generation → prefilter → OGC
 /// refinement → attribute filters → RLS → projection + limit.
+///
+/// Fails with `MixedSrid` when the query SRID differs from the index SRID
+/// or a stored geometry's SRID. No implicit transform runs.
 pub fn spatial_scan<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     params: ScanParams,
@@ -46,13 +100,16 @@ pub fn spatial_scan<S: StorageEngine>(
         prefilter,
     } = params;
 
-    // Expand bbox for DWithin; use exact bbox for all other predicates.
-    let bbox: BoundingBox = match predicate {
-        SpatialPredicate::DWithin => geometry_bbox(&query_geometry).expand_meters(distance_meters),
-        SpatialPredicate::Contains | SpatialPredicate::Intersects | SpatialPredicate::Within => {
-            geometry_bbox(&query_geometry)
-        }
-    };
+    // The search box is in the query SRID's space, widened by the distance
+    // predicates' reach.
+    let crs = engine.crs_context();
+    let metric = Metric::resolve(&crs, query_geometry.srid)?;
+    let bbox = search_bbox(
+        predicate,
+        query_geometry.bbox(&crs)?,
+        distance_meters,
+        &metric,
+    );
 
     // Decode attribute filters (empty bytes → no filters).
     let attr_filters: Vec<ScanFilter> = if attribute_filters.is_empty() {
@@ -72,8 +129,10 @@ pub fn spatial_scan<S: StorageEngine>(
         })?
     };
 
-    // Candidate entry IDs from R-tree range search.
+    // Candidate entry IDs from R-tree range search. A query in an SRID
+    // other than the index's is refused before the scan.
     let spatial_guard = engine.spatial.lock().map_err(|_| LiteError::LockPoisoned)?;
+    spatial_guard.check_srid(&collection, &field, query_geometry.srid)?;
     let candidate_entries: Vec<u64> = spatial_guard
         .search(&collection, &field, &bbox)
         .into_iter()
@@ -92,7 +151,6 @@ pub fn spatial_scan<S: StorageEngine>(
     drop(spatial_guard);
 
     let crdt_guard = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let crs = engine.crs_context();
 
     let mut rows: Vec<Vec<Value>> = Vec::new();
 
@@ -118,25 +176,25 @@ pub fn spatial_scan<S: StorageEngine>(
         };
         let doc = crate::nodedb::convert::loro_value_to_document(&doc_id, &loro_val);
 
-        // OGC predicate refinement: extract candidate geometry from the document.
-        let candidate_geom: Geometry = match doc.fields.get(&field) {
-            Some(Value::String(s)) => match sonic_rs::from_str::<Geometry>(s) {
-                Ok(g) => g,
-                Err(_) => continue,
-            },
-            Some(Value::Geometry(g)) => g.clone(),
-            _ => continue,
+        // OGC predicate refinement against the stored geometry, in any
+        // stored form. A field with no geometry matches nothing.
+        let Some(candidate_geom) = doc
+            .fields
+            .get(&field)
+            .map(|v| SridGeometry::from_value(v, &crs))
+            .transpose()?
+            .flatten()
+        else {
+            continue;
         };
-
-        let passes = match predicate {
-            SpatialPredicate::DWithin => {
-                st_dwithin(&candidate_geom, &query_geometry, distance_meters)
-            }
-            SpatialPredicate::Contains => st_contains(&query_geometry, &candidate_geom),
-            SpatialPredicate::Intersects => st_intersects(&candidate_geom, &query_geometry),
-            SpatialPredicate::Within => st_within(&candidate_geom, &query_geometry),
-        };
-        if !passes {
+        if !apply_predicate(
+            predicate,
+            &query_geometry,
+            &candidate_geom,
+            distance_meters,
+            &metric,
+            (collection.as_str(), field.as_str()),
+        )? {
             continue;
         }
 
@@ -197,41 +255,135 @@ pub fn spatial_scan<S: StorageEngine>(
 
 #[cfg(test)]
 mod tests {
+    use nodedb_crs::CrsContext;
     use nodedb_types::BoundingBox;
-    use nodedb_types::geometry::Geometry;
+    use nodedb_types::geometry::{Geometry, Ordinates, Srid};
 
+    use super::*;
     use crate::engine::spatial::SpatialIndexManager;
+
+    fn manager() -> SpatialIndexManager {
+        let governor = crate::query::engine::test_governor();
+        SpatialIndexManager::new(crate::query::engine::test_scoped_memory(
+            &governor,
+            nodedb_mem::EngineId::Spatial,
+        ))
+    }
+
+    fn put(mgr: &mut SpatialIndexManager, id: &str, x: f64, y: f64) {
+        let g = SridGeometry::wgs84(Geometry::point(x, y));
+        mgr.index_document("col", "geom", id, &g, &CrsContext::builtin_only())
+            .expect("a WGS 84 point indexes");
+    }
+
+    fn metric(code: u32) -> Metric {
+        let srid = Srid::new(code).expect("valid code");
+        Metric::resolve(&CrsContext::builtin_only(), srid).expect("builtin CRS")
+    }
 
     #[test]
     fn dwithin_bbox_expansion() {
-        // Verify that DWithin expands the bbox correctly via expand_meters.
-        let governor = crate::query::engine::test_governor();
-        let mut mgr = SpatialIndexManager::new(crate::query::engine::test_scoped_memory(
-            &governor,
-            nodedb_mem::EngineId::Spatial,
-        ));
-        // Point at (10.0, 20.0).
-        mgr.index_document("col", "geom", "1", &Geometry::point(10.0, 20.0));
-        // Point far away at (50.0, 50.0).
-        mgr.index_document("col", "geom", "2", &Geometry::point(50.0, 50.0));
+        // DWithin widens the search box by the geodesic reach.
+        let mut mgr = manager();
+        put(&mut mgr, "1", 10.0, 20.0);
+        put(&mut mgr, "2", 50.0, 50.0);
 
-        // Query geometry at (10.0, 20.0), large distance should include nearby point.
-        let query_geom = Geometry::point(10.0, 20.0);
-        let bbox = nodedb_types::geometry_bbox(&query_geom).expand_meters(100_000.0);
+        let query_bbox = BoundingBox::from_point(10.5, 20.5);
+        let bbox = search_bbox(
+            SpatialPredicate::DWithin,
+            query_bbox,
+            100_000.0,
+            &metric(4326),
+        );
         let hits = mgr.search("col", "geom", &bbox);
-        // Only the nearby point should be within 100 km.
-        assert!(!hits.is_empty());
+        assert_eq!(hits.len(), 1, "only the point within 100 km is a candidate");
+    }
+
+    /// `ST_3DDWithin` counts the Z gap: 30 m apart in plan and 40 m in Z is
+    /// 50 m. `ST_DWithin` sees the 30 m plan gap only.
+    #[test]
+    fn dwithin_3d_counts_z() {
+        let srid = Srid::new(32618).expect("valid code");
+        let at = |x: f64, z: f64| {
+            SridGeometry::with_ordinates(
+                srid,
+                Geometry::point(x, 0.0),
+                Ordinates::new(Some(vec![z]), None),
+            )
+            .expect("one Z per coordinate")
+        };
+        let (a, b) = (at(0.0, 0.0), at(30.0, 40.0));
+        let m = metric(32618);
+        let within = |predicate, d: f64| {
+            apply_predicate(predicate, &a, &b, d, &m, ("col", "geom")).expect("one SRID")
+        };
+        assert!(within(SpatialPredicate::DWithin3D, 50.0));
+        assert!(!within(SpatialPredicate::DWithin3D, 49.9));
+        assert!(within(SpatialPredicate::DWithin, 30.0));
+
+        let reach = search_bbox(
+            SpatialPredicate::DWithin3D,
+            BoundingBox::from_point(0.0, 0.0),
+            50.0,
+            &m,
+        );
+        assert!(reach.max_lng >= 50.0, "{reach:?}");
+    }
+
+    /// A stored geometry in another SRID than the query's is refused, not
+    /// skipped. No implicit transform runs.
+    #[test]
+    fn a_mixed_srid_pair_is_refused() {
+        let q = SridGeometry::wgs84(Geometry::point(0.0, 0.0));
+        let d = SridGeometry::new(Srid::new(32650).expect("valid"), Geometry::point(0.0, 0.0));
+        let err = apply_predicate(
+            SpatialPredicate::Intersects,
+            &q,
+            &d,
+            0.0,
+            &metric(4326),
+            ("col", "geom"),
+        )
+        .expect_err("two SRIDs are refused");
+        assert!(
+            matches!(
+                err,
+                LiteError::MixedSrid {
+                    index_srid: 32650,
+                    row_srid: 4326,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// `ST_Contains(loc, q)` asks whether the stored geometry contains the
+    /// query, as on Origin.
+    #[test]
+    fn contains_tests_the_stored_geometry() {
+        let zone = SridGeometry::wgs84(Geometry::polygon(vec![vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            [0.0, 0.0],
+        ]]));
+        let point = SridGeometry::wgs84(Geometry::point(5.0, 5.0));
+        let m = metric(4326);
+        let apply = |p, q: &SridGeometry, d: &SridGeometry| {
+            apply_predicate(p, q, d, 0.0, &m, ("col", "geom")).expect("one SRID")
+        };
+        assert!(apply(SpatialPredicate::Contains, &point, &zone));
+        assert!(!apply(SpatialPredicate::Contains, &zone, &point));
+        assert!(apply(SpatialPredicate::Within, &zone, &point));
     }
 
     #[test]
     fn intersects_bbox() {
-        let governor = crate::query::engine::test_governor();
-        let mut mgr = SpatialIndexManager::new(crate::query::engine::test_scoped_memory(
-            &governor,
-            nodedb_mem::EngineId::Spatial,
-        ));
-        mgr.index_document("col", "geom", "3", &Geometry::point(5.0, 5.0));
-        mgr.index_document("col", "geom", "4", &Geometry::point(90.0, 80.0));
+        let mut mgr = manager();
+        put(&mut mgr, "3", 5.0, 5.0);
+        put(&mut mgr, "4", 90.0, 80.0);
 
         // Query bbox covers only the first point.
         let bbox = BoundingBox::new(0.0, 0.0, 10.0, 10.0);

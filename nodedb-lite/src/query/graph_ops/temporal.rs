@@ -5,10 +5,11 @@
 //! Both variants operate on bitemporal edge history written by
 //! `engine::graph::history`. The history key layout is:
 //!
-//!   `{collection}:{edge_key}:{system_from_ms_8be}`
+//!   `{collection}:{edge_key}:{system_from_8be}`
 //!
 //! The value is `{props_msgpack}{valid_from_ms_8be}{valid_until_ms_8be}
-//! {system_to_ms_8be}`. `system_to_ms == i64::MAX` means "still current".
+//! {system_to_8be}`. `system_from` and `system_to` are system-time
+//! ordinals. `system_to == i64::MAX` means "still current".
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,7 @@ use super::algorithms;
 
 const TRAILER_LEN: usize = 8;
 
-/// Decode the `system_to_ms` trailer from a raw history value.
+/// Decode the `system_to` ordinal trailer from a raw history value.
 fn decode_system_to(value: &[u8]) -> Option<i64> {
     if value.len() < TRAILER_LEN {
         return None;
@@ -72,13 +73,13 @@ fn parse_history_edge_key(edge_key: &str) -> Option<(String, String, String)> {
 ///
 /// Reads all edge history for `collection` and keeps each edge's latest
 /// version visible at the system cut: `system_from <= as_of < system_to`.
-/// `system_as_of_ms: None` keeps each edge's current version. The edge
-/// enters the snapshot when that version's valid time holds `valid_at_ms`.
-/// `valid_at_ms: None` applies no valid-time filter.
+/// `system_as_of` is a system-time ordinal. `None` keeps each edge's
+/// current version. The edge enters the snapshot when that version's valid
+/// time holds `valid_at_ms`. `valid_at_ms: None` applies no valid-time filter.
 async fn build_temporal_snapshot<S: StorageEngine>(
     storage: &Arc<S>,
     collection: &str,
-    system_as_of_ms: Option<i64>,
+    system_as_of: Option<i64>,
     valid_at_ms: Option<i64>,
     memory: &ScopedMemory,
 ) -> Result<CsrIndex, LiteError> {
@@ -128,7 +129,7 @@ async fn build_temporal_snapshot<S: StorageEngine>(
         let system_from = u64::from_be_bytes(from_bytes) as i64;
 
         let system_to = decode_system_to(raw_val).unwrap_or(i64::MAX);
-        let visible = match system_as_of_ms {
+        let visible = match system_as_of {
             // The window is closed-open: system_from <= as_of < system_to.
             Some(as_of) => system_from <= as_of && as_of < system_to,
             None => system_to == SYSTEM_TO_CURRENT as i64,
@@ -182,7 +183,8 @@ pub struct TemporalNeighborsParams<'a> {
     pub node_id: &'a str,
     pub edge_label: Option<&'a str>,
     pub direction: nodedb_graph::Direction,
-    pub system_as_of_ms: Option<i64>,
+    /// The system-time ordinal of the cut. `None` reads the current edges.
+    pub system_as_of: Option<i64>,
     pub valid_at_ms: Option<i64>,
 }
 
@@ -198,12 +200,12 @@ pub async fn temporal_neighbors<S: StorageEngine>(
         node_id,
         edge_label,
         direction,
-        system_as_of_ms,
+        system_as_of,
         valid_at_ms,
     } = params;
 
     // With no cut, the read is the current-state neighbors.
-    if system_as_of_ms.is_none() && valid_at_ms.is_none() {
+    if system_as_of.is_none() && valid_at_ms.is_none() {
         return super::traversal::neighbors(
             csr_map,
             collection,
@@ -225,7 +227,7 @@ pub async fn temporal_neighbors<S: StorageEngine>(
     }
 
     let snapshot =
-        build_temporal_snapshot(storage, collection, system_as_of_ms, valid_at_ms, memory).await?;
+        build_temporal_snapshot(storage, collection, system_as_of, valid_at_ms, memory).await?;
 
     let nbrs = snapshot.neighbors(node_id, edge_label.as_slice(), direction);
     let columns = vec!["label".to_string(), "neighbor".to_string()];
@@ -249,10 +251,10 @@ pub async fn temporal_algorithm<S: StorageEngine>(
     memory: &ScopedMemory,
     algorithm: GraphAlgorithm,
     params: &AlgoParams,
-    system_as_of_ms: Option<i64>,
+    system_as_of: Option<i64>,
 ) -> Result<QueryResult, LiteError> {
-    // When no as_of is provided, run against current-state CSR.
-    let Some(as_of) = system_as_of_ms else {
+    // When no as_of ordinal is provided, run against current-state CSR.
+    let Some(as_of) = system_as_of else {
         return algorithms::run_algo(csr_map, algorithm, params);
     };
 

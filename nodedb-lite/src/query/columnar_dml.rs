@@ -42,12 +42,14 @@ pub fn insert_columnar<S: StorageEngine>(
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
+    // Row `i` of the statement stamps `first + i`.
+    let first = crate::runtime::reserve_system_ordinals(rows.len());
     let mut affected: u64 = 0;
     let mut written: Vec<Vec<nodedb_types::Value>> = Vec::with_capacity(rows.len());
-    for row_pairs in rows {
+    for (i, row_pairs) in rows.iter().enumerate() {
         let values = build_row(row_pairs, &schema.columns)?;
         columnar
-            .insert(collection, &values)
+            .insert(collection, &values, first.saturating_add(i as i64))
             .map_err(|e| LiteError::BadRequest {
                 detail: format!("columnar insert: {e}"),
             })?;
@@ -180,9 +182,11 @@ pub async fn update_columnar<S: StorageEngine>(
         planned.push((pk, new_values));
     }
 
+    // One ordinal for the statement: each old version ends there.
+    let stamp = crate::runtime::next_system_ordinal();
     let mut written: Vec<Vec<Value>> = Vec::with_capacity(planned.len());
     for (pk, new_values) in planned {
-        if engine.columnar.update(collection, &pk, &new_values)? {
+        if engine.columnar.update(collection, &pk, &new_values, stamp)? {
             written.push(new_values);
         }
     }
@@ -203,12 +207,14 @@ pub async fn delete_columnar<S: StorageEngine>(
     target_keys: &[SqlValue],
 ) -> Result<QueryResult, LiteError> {
     let (schema, pk_idx) = columnar_schema(engine, collection)?;
+    // One ordinal for the statement: each removed row ends there.
+    let stamp = crate::runtime::next_system_ordinal();
     let mut removed: Vec<Value> = Vec::new();
     for row in target_rows(engine, collection, &schema, pk_idx, filters, target_keys).await? {
         let Some(pk) = row.get(pk_idx) else {
             continue;
         };
-        if engine.columnar.delete(collection, pk)? {
+        if engine.columnar.delete(collection, pk, stamp)? {
             removed.push(pk.clone());
         }
     }

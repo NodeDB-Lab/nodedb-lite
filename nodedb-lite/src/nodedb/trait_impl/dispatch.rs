@@ -215,4 +215,14 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         // Lite's executor does not implement.
         Ok(Vec::new())
     }
+
+    // ─── Array Bulk Load ──────────────────────────────────────────────
+
+    async fn array_put_cells(
+        &self,
+        array: &str,
+        cells: Vec<nodedb_types::protocol::ArrayCellWrite>,
+    ) -> NodeDbResult<u64> {
+        self.array_put_cells_impl(array, cells).await
+    }
 }

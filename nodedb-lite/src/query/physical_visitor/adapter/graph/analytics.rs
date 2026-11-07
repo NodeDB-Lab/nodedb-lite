@@ -95,11 +95,10 @@ pub(super) fn temporal_neighbors<'a, S: StorageEngine + 'a>(
     let node_id = args.node_id.to_owned();
     let edge_label = args.edge_label.map(str::to_owned);
     let direction = args.direction;
-    // Only an explicit `AS OF SYSTEM TIME <ts>` narrows the read; every
-    // other scope (`Current`, and the all-versions case already rejected
-    // above) means "no system-time filter" → read the latest version.
-    let system_as_of_ms: Option<i64> = match args.system_time {
-        SystemTimeScope::AsOf(ms) => Some(*ms),
+    // Only an explicit `AS OF SYSTEM TIME <ts>` narrows the read, at the
+    // last ordinal of `<ts>`. Every other scope reads the latest version.
+    let system_as_of: Option<i64> = match args.system_time {
+        SystemTimeScope::AsOf(_) => args.system_time.as_of_ordinal(),
         _ => None,
     };
     let valid_at_ms = args.valid_at_ms;
@@ -113,7 +112,7 @@ pub(super) fn temporal_neighbors<'a, S: StorageEngine + 'a>(
                 node_id: &node_id,
                 edge_label: edge_label.as_deref(),
                 direction,
-                system_as_of_ms,
+                system_as_of,
                 valid_at_ms,
             },
         )
@@ -144,11 +143,10 @@ pub(super) fn temporal_algorithm<'a, S: StorageEngine + 'a>(
         EngineId::Graph,
     );
     let params = params.clone();
-    // Only an explicit `AS OF SYSTEM TIME <ts>` narrows the read; every
-    // other scope (`Current`, and the all-versions case already rejected
-    // above) means "no system-time filter" → read the latest version.
-    let system_as_of_ms: Option<i64> = match system_time {
-        SystemTimeScope::AsOf(ms) => Some(*ms),
+    // Only an explicit `AS OF SYSTEM TIME <ts>` narrows the read, at the
+    // last ordinal of `<ts>`. Every other scope reads the latest version.
+    let system_as_of: Option<i64> = match system_time {
+        SystemTimeScope::AsOf(_) => system_time.as_of_ordinal(),
         _ => None,
     };
     Ok(Box::pin(async move {
@@ -158,7 +156,7 @@ pub(super) fn temporal_algorithm<'a, S: StorageEngine + 'a>(
             &memory,
             algorithm,
             &params,
-            system_as_of_ms,
+            system_as_of,
         )
         .await
     }))

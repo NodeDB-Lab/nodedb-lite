@@ -30,7 +30,7 @@ use crate::engine::graph::history::{self, EdgeValidTime};
 use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
 use crate::nodedb::{LockExt, NodeDbLite};
-use crate::runtime::now_millis_i64;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 use super::check::check_edge;
@@ -69,7 +69,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }));
         }
 
-        let system_from_ms = now_millis_i64();
+        let system_from = next_system_ordinal();
         let mut edge_ids: Vec<EdgeId> = Vec::with_capacity(edges.len());
         let mut valid_times: Vec<EdgeValidTime> = Vec::with_capacity(edges.len());
         for edge in edges {
@@ -78,7 +78,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             valid_times.push(EdgeValidTime::resolve(
                 edge.valid_from_ms,
                 edge.valid_until_ms,
-                system_from_ms,
+                system_from,
             )?);
         }
 
@@ -92,7 +92,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map(|((edge, key), valid)| {
                     let props =
                         edge_history_value(edge.from, edge.to, edge.label, &edge.properties);
-                    history::edge_insert_op(collection, key, &props, system_from_ms, *valid)
+                    history::edge_insert_op(collection, key, &props, system_from, *valid)
                 })
                 .collect::<Result<Vec<_>, LiteError>>()?
         } else {

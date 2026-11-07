@@ -13,7 +13,7 @@ use nodedb_lite::sequence::LiteSequenceDef;
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::BoundingBox;
 use nodedb_types::document::Document;
-use nodedb_types::geometry::Geometry;
+use nodedb_types::geometry::{Geometry, SridGeometry};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -235,11 +235,12 @@ const LOCATION: &str = "location";
 const NEAR_LONDON: &str = "{\"type\":\"Point\",\"coordinates\":[-0.1,51.5]}";
 
 async fn put_place(db: &NodeDbLite<PagedbStorageMem>, id: &str, lng: f64, lat: f64) {
-    let geom = Geometry::point(lng, lat);
+    let geom = SridGeometry::wgs84(Geometry::point(lng, lat));
     let mut doc = Document::new(id);
     doc.set(LOCATION, Value::Geometry(geom.clone()));
     db.document_put(PLACES, doc).await.expect("document_put");
-    db.spatial_insert(PLACES, LOCATION, id, &geom);
+    db.spatial_insert(PLACES, LOCATION, id, &geom)
+        .expect("spatial_insert");
 }
 
 fn dwithin_sql() -> String {

@@ -238,7 +238,7 @@ async fn a_failed_history_write_leaves_no_edge_written_or_removed() {
         .await
         .unwrap();
     assert_eq!(versions.len(), 1);
-    assert_eq!(versions[0].system_to_ms, None, "the version stays current");
+    assert_eq!(versions[0].system_to, None, "the version stays current");
 
     fail_history.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -304,19 +304,32 @@ async fn valid_time_and_properties_are_stored_in_history() {
     assert_eq!(
         d.valid,
         EdgeValidTime {
-            from_ms: d.system_from_ms,
+            from_ms: nodedb_types::ordinal_to_ms(d.system_from),
             until_ms: i64::MAX
         },
         "an unnamed valid time starts at the write and stays open"
+    );
+    // The history row carries a nanosecond ordinal, not a millisecond.
+    let now_ms = nodedb_types::checked_wall_now_ms().expect("clock past the epoch");
+    let written_ms = nodedb_types::ordinal_to_ms(d.system_from);
+    assert!(
+        (now_ms - written_ms).abs() < 60_000,
+        "system_from {} is a nanosecond ordinal of the write",
+        d.system_from
     );
 
     db.graph_delete_edge("h", &edge_id("a", "b", "E"))
         .await
         .unwrap();
     let b = read("a", "b").await;
+    let ended = b.system_to.expect("a delete ends the current version");
     assert!(
-        b.system_to_ms.is_some(),
-        "a delete ends the current version"
+        ended > b.system_from,
+        "the delete's ordinal follows the insert's"
+    );
+    assert!(
+        (now_ms - nodedb_types::ordinal_to_ms(ended)).abs() < 60_000,
+        "system_to {ended} is a nanosecond ordinal"
     );
     assert_eq!(b.valid.from_ms, 1_000, "a delete keeps the valid time");
 }

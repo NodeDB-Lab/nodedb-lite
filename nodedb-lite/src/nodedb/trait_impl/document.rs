@@ -23,7 +23,7 @@ use crate::engine::document::history::value::DecodedVersion;
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::{document_to_msgpack, loro_value_to_document, value_to_loro};
-use crate::runtime::{monotonic_millis_i64, now_millis_i64};
+use crate::runtime::{next_system_ordinal, now_millis_i64};
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -108,17 +108,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // For bitemporal collections, also record the versioned history entry.
             if bitemporal {
-                let now_ms = monotonic_millis_i64();
+                let system_from = next_system_ordinal();
                 let body = document_to_msgpack(&doc);
                 versioned_put(
                     &*self.storage,
                     collection,
                     &doc_id,
                     &body,
-                    now_ms,
-                    // system-time (`now_ms`) is monotonic for a unique history key;
-                    // valid_from must stay true wall-clock so "valid as-of now"
-                    // queries see the row immediately (no monotonic future-skew).
+                    system_from,
+                    // Valid time is wall-clock milliseconds, apart from the
+                    // system-time ordinal that keys the version.
                     Some(now_millis_i64()),
                     None,
                 )
@@ -155,14 +154,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(NodeDbError::storage)?
             {
                 let _index_build = self.hold_bitemporal_build(true).await;
-                let now_ms = monotonic_millis_i64();
-                // Monotonic system-time key; wall-clock valid_from so the deletion is
-                // visible to "valid as-of now" queries immediately (see versioned_put).
+                let system_from = next_system_ordinal();
+                // Wall-clock valid_from, so a "valid as-of now" query sees
+                // the deletion at once.
                 versioned_tombstone(
                     &*self.storage,
                     collection,
                     id,
-                    now_ms,
+                    system_from,
                     Some(now_millis_i64()),
                 )
                 .await
@@ -213,11 +212,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             ));
         }
 
-        // When as_of_ms is None, use i64::MAX as the system time so we
-        // always see the most-recent version — but still apply the
-        // valid_time_ms filter via versioned_get_as_of.  Using
-        // versioned_get_current would skip the valid_time filter.
-        let sys_as_of = as_of_ms.unwrap_or(i64::MAX);
+        // A millisecond cut reads at the last ordinal of that millisecond.
+        // No cut reads at i64::MAX, the most-recent version, and still
+        // applies the valid_time_ms filter that versioned_get_current skips.
+        let sys_as_of = as_of_ms.map_or(i64::MAX, nodedb_types::ms_to_ordinal_upper);
         let version = versioned_get_as_of(&*self.storage, collection, id, sys_as_of, valid_time_ms)
             .await
             .map_err(NodeDbError::storage)?;
@@ -267,18 +265,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(NodeDbError::from)?;
         }
 
-        let now_ms = monotonic_millis_i64();
+        let system_from = next_system_ordinal();
         let body = document_to_msgpack(&doc);
         versioned_put(
             &*self.storage,
             collection,
             &doc_id,
             &body,
-            now_ms,
-            // Monotonic system-time key; an unspecified valid_from means "valid
-            // from now", which must be true wall-clock (not the monotonic
-            // system time) so it never lands ahead of a concurrent
-            // valid_until = now (which would invert the window).
+            system_from,
+            // An unspecified valid_from means "valid from now" in wall-clock
+            // milliseconds.
             valid_from_ms.or_else(|| Some(now_millis_i64())),
             valid_until_ms,
         )

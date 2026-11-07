@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use super::index::DocKey;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 /// Flush the full spatial state to storage.
@@ -31,7 +32,7 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 pub(crate) async fn flush_spatial<S>(
     storage: &S,
     checkpoints: &[(String, String, Vec<u8>)],
-    doc_to_entry: &HashMap<(String, String), u64>,
+    doc_to_entry: &HashMap<DocKey, u64>,
     next_id: u64,
 ) -> NodeDbResult<()>
 where
@@ -66,8 +67,8 @@ where
         let docmap_key = format!("spatial:{collection}:{field}:docmap");
         let pairs: Vec<(String, u64)> = doc_to_entry
             .iter()
-            .filter(|((coll, _doc_id), _)| coll == collection)
-            .map(|((_coll, doc_id), &entry_id)| (doc_id.clone(), entry_id))
+            .filter(|((coll, fld, _doc_id), _)| coll == collection && fld == field)
+            .map(|((_coll, _fld, doc_id), &entry_id)| (doc_id.clone(), entry_id))
             .collect();
         let docmap_bytes = zerompk::to_msgpack_vec(&pairs)
             .map_err(|e| NodeDbError::serialization("msgpack", e))?;
@@ -124,7 +125,7 @@ pub(crate) async fn restore_spatial<S>(
     storage: &S,
 ) -> NodeDbResult<(
     Vec<(String, String, Vec<u8>)>,
-    HashMap<(String, String), u64>,
+    HashMap<DocKey, u64>,
     u64,
 )>
 where
@@ -156,7 +157,7 @@ where
 
     // ── Per-index R-tree bytes and doc-map ────────────────────────────────────
     let mut checkpoints: Vec<(String, String, Vec<u8>)> = Vec::new();
-    let mut doc_to_entry: HashMap<(String, String), u64> = HashMap::new();
+    let mut doc_to_entry: HashMap<DocKey, u64> = HashMap::new();
 
     for (collection, field) in &index_keys {
         // Try pagedb segment first (non-WASM), then fall back to KV blob.
@@ -228,7 +229,7 @@ where
             && let Ok(pairs) = zerompk::from_msgpack::<Vec<(String, u64)>>(&docmap_bytes)
         {
             for (doc_id, entry_id) in pairs {
-                doc_to_entry.insert((collection.clone(), doc_id), entry_id);
+                doc_to_entry.insert((collection.clone(), field.clone(), doc_id), entry_id);
             }
         }
     }

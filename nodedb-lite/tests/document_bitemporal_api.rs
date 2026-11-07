@@ -92,17 +92,21 @@ async fn put_v1_then_v2_then_get_as_of_returns_correct_version() {
         .await
         .unwrap();
 
-    // Write v1 at system_from = 100 directly via the storage layer.
+    // System time is a nanosecond ordinal: millisecond `ms` starts at
+    // `ms * NANOS_PER_MS`.
+    let ms = |ms: i64| ms * nodedb_types::NANOS_PER_MS;
+
+    // Write v1 in millisecond 100 directly via the storage layer.
     let body_v1 =
         nodedb_types::json_msgpack::json_to_msgpack_or_empty(&serde_json::json!({"version": "v1"}));
-    versioned_put(&storage, "bt_asof", "doc1", &body_v1, 100, None, None)
+    versioned_put(&storage, "bt_asof", "doc1", &body_v1, ms(100), None, None)
         .await
         .unwrap();
 
-    // Write v2 at system_from = 200 directly via the storage layer.
+    // Write v2 in millisecond 200 directly via the storage layer.
     let body_v2 =
         nodedb_types::json_msgpack::json_to_msgpack_or_empty(&serde_json::json!({"version": "v2"}));
-    versioned_put(&storage, "bt_asof", "doc1", &body_v2, 200, None, None)
+    versioned_put(&storage, "bt_asof", "doc1", &body_v2, ms(200), None, None)
         .await
         .unwrap();
 
@@ -143,12 +147,13 @@ async fn delete_on_bitemporal_appends_tombstone_not_hard_delete() {
     // Write a live version at t=100 directly via storage.
     let body =
         nodedb_types::json_msgpack::json_to_msgpack_or_empty(&serde_json::json!({"name": "alive"}));
-    versioned_put(&storage, "bt_delete", "doc1", &body, 100, None, None)
+    let ms = |ms: i64| ms * nodedb_types::NANOS_PER_MS;
+    versioned_put(&storage, "bt_delete", "doc1", &body, ms(100), None, None)
         .await
         .unwrap();
 
     // Append a tombstone at t=200 via storage to simulate a timed delete.
-    versioned_tombstone(&storage, "bt_delete", "doc1", 200, None)
+    versioned_tombstone(&storage, "bt_delete", "doc1", ms(200), None)
         .await
         .unwrap();
 

@@ -21,7 +21,7 @@ use crate::engine::graph::edge_storage::{edge_store_key, edge_to_value};
 use crate::engine::graph::history::{self, EdgeValidTime};
 use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
-use crate::runtime::now_millis_i64;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 type CsrMap = Arc<Mutex<HashMap<String, CsrIndex>>>;
@@ -127,7 +127,7 @@ async fn put_edges<S: StorageEngine>(
     memory: &ScopedMemory,
     edges: &[EdgePutArgs<'_>],
 ) -> Result<u64, LiteError> {
-    let ts = now_millis_i64();
+    let ts = next_system_ordinal();
     let bitemporal = bitemporal_collections(storage, edges.iter().map(|e| e.collection)).await?;
     let mut write_ops: Vec<WriteOp> = Vec::with_capacity(edges.len() * 2);
     for e in edges {
@@ -177,7 +177,7 @@ async fn delete_edges<S: StorageEngine>(
 ) -> Result<u64, LiteError> {
     let mut seen: HashSet<EdgeTarget<'_>> = HashSet::with_capacity(edges.len());
     let targets: Vec<EdgeTarget<'_>> = edges.iter().copied().filter(|e| seen.insert(*e)).collect();
-    let ts = now_millis_i64();
+    let ts = next_system_ordinal();
     let bitemporal = bitemporal_collections(storage, targets.iter().map(|e| e.0)).await?;
 
     let mut live = 0u64;

@@ -18,7 +18,7 @@ use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
 use crate::engine::graph::edge::{edge_crdt_collection, edge_id_for};
 use crate::engine::graph::history;
 use crate::nodedb::{LockExt, NodeDbLite};
-use crate::runtime::now_millis_i64;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 use super::check::check_edge;
@@ -52,10 +52,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let bitemporal = history::is_bitemporal(self.storage.as_ref(), collection).await?;
         let mut history_ops = Vec::new();
         if bitemporal {
-            let system_to_ms = now_millis_i64();
+            let system_to = next_system_ordinal();
             for (_, key) in &targets {
                 history_ops.extend(
-                    history::edge_delete_ops(self.storage.as_ref(), collection, key, system_to_ms)
+                    history::edge_delete_ops(self.storage.as_ref(), collection, key, system_to)
                         .await?,
                 );
             }

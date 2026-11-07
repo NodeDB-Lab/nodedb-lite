@@ -54,7 +54,8 @@ pub struct PendingSpatialInsert {
     pub field: String,
     /// Document ID.
     pub doc_id: String,
-    /// MessagePack-serialised `nodedb_types::geometry::Geometry`.
+    /// MessagePack-serialised `nodedb_types::geometry::SridGeometry`:
+    /// `[srid, geometry, z | nil, m | nil]`, the form Origin decodes.
     pub geometry_bytes: Vec<u8>,
     /// Stable idempotent-producer seq for this entry. 0 = not yet assigned;
     /// assigned at first drain and persisted so re-sends after reconnect reuse
@@ -152,7 +153,7 @@ impl<S: StorageEngine> SpatialOutbound<S> {
         collection: &str,
         field: &str,
         doc_id: &str,
-        geometry: &nodedb_types::geometry::Geometry,
+        geometry: &nodedb_types::geometry::SridGeometry,
     ) {
         if self.staging_inserts.len() >= STAGING_CAP {
             tracing::warn!(
@@ -420,8 +421,10 @@ mod tests {
     use super::*;
     use crate::storage::pagedb_storage::PagedbStorageMem;
 
-    fn point_geometry() -> nodedb_types::geometry::Geometry {
-        nodedb_types::geometry::Geometry::point(1.0, 2.0)
+    fn point_geometry() -> nodedb_types::geometry::SridGeometry {
+        nodedb_types::geometry::SridGeometry::wgs84(nodedb_types::geometry::Geometry::point(
+            1.0, 2.0,
+        ))
     }
 
     async fn make_queue() -> SpatialOutbound<PagedbStorageMem> {
@@ -495,10 +498,48 @@ mod tests {
         q.flush_staging().await.unwrap();
         let pairs = q.drain_inserts(usize::MAX).await.unwrap();
         assert!(!pairs[0].1.geometry_bytes.is_empty());
-        let restored: nodedb_types::geometry::Geometry =
+        let restored: nodedb_types::geometry::SridGeometry =
             zerompk::from_msgpack(&pairs[0].1.geometry_bytes)
                 .expect("geometry round-trip deserialise");
         assert_eq!(geom, restored);
+    }
+
+    /// A projected geometry with Z and M crosses the queue as
+    /// `[srid, geometry, z, m]` and decodes to the same SRID and ordinates.
+    #[tokio::test]
+    async fn srid_and_ordinates_survive_the_queue() {
+        use nodedb_types::geometry::{Geometry, Ordinates, Srid, SridGeometry};
+        let geom = SridGeometry::with_ordinates(
+            Srid::new(32650).unwrap(),
+            Geometry::line_string(vec![[500_000.0, 4_000_000.0], [500_010.0, 4_000_020.0]]),
+            Ordinates::new(Some(vec![12.5, 13.0]), Some(vec![1.0, 2.0])),
+        )
+        .unwrap();
+        let q = make_queue().await;
+        q.stage_insert("sites", "path", "doc1", &geom);
+        q.flush_staging().await.unwrap();
+        let pairs = q.drain_inserts(usize::MAX).await.unwrap();
+        let bytes = &pairs[0].1.geometry_bytes;
+
+        let msg = nodedb_types::sync::wire::SpatialInsertMsg {
+            lite_id: "lite-1".into(),
+            collection: "sites".into(),
+            field: "path".into(),
+            doc_id: "doc1".into(),
+            geometry_bytes: bytes.clone(),
+            batch_id: pairs[0].1.batch_id,
+            producer_id: 1,
+            epoch: 1,
+            seq: 1,
+        };
+        let wire = zerompk::to_msgpack_vec(&msg).unwrap();
+        let back: nodedb_types::sync::wire::SpatialInsertMsg =
+            zerompk::from_msgpack(&wire).unwrap();
+        let restored: SridGeometry = zerompk::from_msgpack(&back.geometry_bytes).unwrap();
+        assert_eq!(restored, geom);
+        assert_eq!(restored.srid.code(), 32650);
+        assert_eq!(restored.ordinates().z(), Some(&[12.5, 13.0][..]));
+        assert_eq!(restored.ordinates().m(), Some(&[1.0, 2.0][..]));
     }
 
     #[tokio::test]

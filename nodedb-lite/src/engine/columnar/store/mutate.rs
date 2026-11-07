@@ -12,15 +12,20 @@ use nodedb_types::value::Value;
 use std::sync::Arc;
 
 impl<S: StorageEngine> ColumnarEngine<S> {
-    /// Insert a row into a columnar collection's memtable.
+    /// Insert a row into a columnar collection's memtable at system-time
+    /// ordinal `stamp`.
     ///
-    /// This is a pure in-memory operation. Call [`enqueue_outbound`] from
-    /// an async context after inserting to durably enqueue the row for
-    /// replication to Origin.
-    pub fn insert(&self, collection: &str, values: &[Value]) -> Result<(), LiteError> {
+    /// A row already bound to the key ends at the new row's `sys_from` and
+    /// stays as history. This is a pure in-memory operation. Call
+    /// [`enqueue_outbound`] from an async context after inserting to durably
+    /// enqueue the row for replication to Origin.
+    pub fn insert(&self, collection: &str, values: &[Value], stamp: i64) -> Result<(), LiteError> {
         let state_arc = self.lookup(collection)?;
         let mut s = Self::lock_state(&state_arc)?;
-        s.mutation.insert(values).map_err(columnar_err_to_lite)?;
+        s.mutation
+            .insert(values, stamp)
+            .map_err(columnar_err_to_lite)?;
+        s.dirty = true;
         Ok(())
     }
 
@@ -116,8 +121,9 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         Ok(())
     }
 
-    /// Delete a row by PK.
-    pub fn delete(&self, collection: &str, pk: &Value) -> Result<bool, LiteError> {
+    /// Delete a row by PK at system-time ordinal `stamp`. The row ends at
+    /// `stamp` and stays as history until a version purge removes it.
+    pub fn delete(&self, collection: &str, pk: &Value, stamp: i64) -> Result<bool, LiteError> {
         let state_arc = self.lookup(collection)?;
         let mut s = Self::lock_state(&state_arc)?;
 
@@ -129,19 +135,24 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             });
         }
 
-        match s.mutation.delete(pk) {
-            Ok(_) => Ok(true),
+        match s.mutation.delete(pk, stamp) {
+            Ok(_) => {
+                s.dirty = true;
+                Ok(true)
+            }
             Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => Ok(false),
             Err(e) => Err(columnar_err_to_lite(e)),
         }
     }
 
-    /// Update a row: DELETE old + INSERT new.
+    /// Update a row at system-time ordinal `stamp`: the old row ends at the
+    /// new row's `sys_from` and stays as history.
     pub fn update(
         &self,
         collection: &str,
         old_pk: &Value,
         new_values: &[Value],
+        stamp: i64,
     ) -> Result<bool, LiteError> {
         let state_arc = self.lookup(collection)?;
         let mut s = Self::lock_state(&state_arc)?;
@@ -155,8 +166,11 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         }
 
         // Lite keeps no per-row surrogate sidecar for flushed segments.
-        match s.mutation.update(old_pk, new_values, None) {
-            Ok(_) => Ok(true),
+        match s.mutation.update(old_pk, new_values, None, stamp) {
+            Ok(_) => {
+                s.dirty = true;
+                Ok(true)
+            }
             Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => Ok(false),
             Err(e) => Err(columnar_err_to_lite(e)),
         }

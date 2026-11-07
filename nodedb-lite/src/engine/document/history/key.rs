@@ -2,7 +2,9 @@
 
 //! Key layout for versioned document history.
 //!
-//! Key format: `{collection}:{doc_id}\x00{system_from_ms:020}`
+//! Key format: `{collection}:{doc_id}\x00{system_from:020}`
+//!
+//! `system_from` is the system-time ordinal of the version, in nanoseconds.
 //!
 //! The 20-digit zero-padded decimal gives lexicographic ordering that matches
 //! temporal ordering. The most-recent version of a document is the last key
@@ -14,12 +16,12 @@
 
 use crate::error::LiteError;
 
-/// Format `system_from_ms` as a 20-digit zero-padded decimal string.
+/// Format the ordinal `system_from` as a 20-digit zero-padded decimal string.
 ///
 /// This gives lexicographic ordering equal to numeric ordering for i64 values
 /// that fit in 20 decimal digits (all i64 values do).
-pub fn format_sys_from(system_from_ms: i64) -> String {
-    format!("{system_from_ms:020}")
+pub fn format_sys_from(system_from: i64) -> String {
+    format!("{system_from:020}")
 }
 
 /// Build a versioned document key.
@@ -29,17 +31,14 @@ pub fn format_sys_from(system_from_ms: i64) -> String {
 pub fn versioned_doc_key(
     collection: &str,
     doc_id: &str,
-    system_from_ms: i64,
+    system_from: i64,
 ) -> Result<Vec<u8>, LiteError> {
     if doc_id.as_bytes().contains(&0) {
         return Err(LiteError::BadRequest {
             detail: "document id may not contain NUL byte".into(),
         });
     }
-    let s = format!(
-        "{collection}:{doc_id}\x00{}",
-        format_sys_from(system_from_ms)
-    );
+    let s = format!("{collection}:{doc_id}\x00{}", format_sys_from(system_from));
     Ok(s.into_bytes())
 }
 
@@ -76,13 +75,13 @@ pub fn coll_prefix_end(collection: &str) -> Vec<u8> {
 /// Build the key for the `LatestVersion` pointer for `(collection, doc_id)`.
 ///
 /// Layout: `{collection}:{doc_id}` — no NUL separator, no timestamp suffix.
-/// The value stored under this key is the `system_from_ms` decimal string of
+/// The value stored under this key is the `system_from` decimal string of
 /// the currently-live `DocumentHistory` row.
 pub fn latest_version_key(collection: &str, doc_id: &str) -> Vec<u8> {
     format!("{collection}:{doc_id}").into_bytes()
 }
 
-/// Extract `system_from_ms` from a versioned key byte slice.
+/// Extract the ordinal `system_from` from a versioned key byte slice.
 ///
 /// Returns `None` if the key has no NUL separator or if the timestamp
 /// suffix cannot be parsed. Defensive — well-formed keys produced by

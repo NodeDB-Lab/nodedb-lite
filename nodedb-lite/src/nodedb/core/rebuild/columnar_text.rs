@@ -6,6 +6,7 @@ use crate::{error::LiteError, nodedb::core::types::NodeDbLite, storage::engine::
 
 impl<S: StorageEngine> NodeDbLite<S> {
     pub(super) async fn rebuild_columnar_text(&self) -> Result<(), LiteError> {
+        let crs = self.query_engine.crs_context();
         for collection in self.columnar.collection_names() {
             let Some(schema) = self.columnar.schema(&collection) else {
                 continue;
@@ -27,6 +28,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     profile.as_ref(),
                     &values,
                     &self.fts_state.manager,
+                    &crs,
                 )?;
             }
         }

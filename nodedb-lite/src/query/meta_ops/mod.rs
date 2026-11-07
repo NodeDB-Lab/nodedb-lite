@@ -8,7 +8,7 @@ pub mod lifecycle;
 pub mod synonyms;
 pub mod temporal;
 
-pub use array::handle_alter_array;
+pub use array::{decode_altered_schema, handle_alter_array};
 pub(crate) use continuous_agg::require_registered_aggregates;
 pub use continuous_agg::{
     handle_apply_continuous_agg_retention, handle_continuous_aggregates_registered,

@@ -79,7 +79,8 @@ async fn single_collection_stats<S: StorageEngine>(
             memory,
             GraphAlgorithm::Degree,
             &params,
-            Some(cutoff),
+            // `as_of` is milliseconds. The cut reads its last ordinal.
+            Some(nodedb_types::ms_to_ordinal_upper(cutoff)),
         )
         .await?;
         let node_count = degree_result.rows.len() as i64;

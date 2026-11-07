@@ -214,42 +214,37 @@ pub fn now_millis() -> u64 {
 
 /// Get the current timestamp in milliseconds since Unix epoch, as `i64`.
 ///
-/// Same clock as [`now_millis`] but signed, for the system/valid-time fields
-/// used by the bitemporal engines. Platform-independent — works on native and
-/// WASM.
+/// Same clock as [`now_millis`] but signed, for valid-time fields, which stay
+/// in milliseconds. System time is an ordinal: see [`next_system_ordinal`].
+/// Platform-independent — works on native and WASM.
 pub fn now_millis_i64() -> i64 {
     now_millis() as i64
 }
 
-/// Last system-time millisecond handed out by [`monotonic_millis_i64`].
-static LAST_SYS_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// The process-wide system-time clock. Every Lite engine stamps from it.
+static SYSTEM_CLOCK: std::sync::LazyLock<nodedb_types::OrdinalClock> =
+    std::sync::LazyLock::new(nodedb_types::OrdinalClock::new);
 
-/// Get a strictly-monotonic system timestamp in milliseconds since Unix epoch.
+/// The next system-time ordinal: wall-clock nanoseconds since the Unix epoch.
 ///
-/// Like [`now_millis_i64`] but guarantees the returned value is strictly greater
-/// than any value previously returned **within this process**. When the
-/// wall-clock has not advanced since the last call (or moves backwards), the
-/// previous value `+ 1` is returned instead.
-///
-/// The bitemporal document history keys each version by `system_from_ms`
-/// (`{collection}:{doc_id}\0{system_from_ms:020}`). Two writes landing in the
-/// same wall-clock millisecond — e.g. a `put` immediately followed by a
-/// valid-time close — would otherwise derive the identical version key and the
-/// second write would silently overwrite the first (the storage layer is plain
-/// last-write-wins KV). This clock gives every version a distinct, ordered key.
-/// The sub-millisecond forward skew under burst is bounded by the write rate and
-/// self-corrects once wall-clock time catches up.
-pub fn monotonic_millis_i64() -> i64 {
-    use std::sync::atomic::Ordering;
-    let now = now_millis_i64();
-    loop {
-        let last = LAST_SYS_MS.load(Ordering::Relaxed);
-        let next = if now > last { now } else { last + 1 };
-        match LAST_SYS_MS.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return next,
-            Err(_) => continue,
-        }
-    }
+/// Each value is strictly greater than every value returned before in this
+/// process. Two writes in one nanosecond still get distinct version keys.
+/// A cut `AS OF SYSTEM TIME <ms>` reads at `ms * 1e6 + 999_999`, the last
+/// ordinal of that millisecond, as in Origin.
+pub fn next_system_ordinal() -> i64 {
+    SYSTEM_CLOCK.next_ordinal()
+}
+
+/// Reserve `count` consecutive system-time ordinals and return the first.
+/// One statement stamps its rows from one run.
+pub fn reserve_system_ordinals(count: usize) -> i64 {
+    SYSTEM_CLOCK.reserve(count)
+}
+
+/// The system-time ordinal of the current instant, without advancing the
+/// clock. A purge horizon of "now" reads it.
+pub fn system_ordinal_now() -> i64 {
+    nodedb_types::wall_now_ns_i64().max(SYSTEM_CLOCK.peek())
 }
 
 /// Get the current timestamp in seconds since Unix epoch.
@@ -283,6 +278,20 @@ mod tests {
     fn now_millis_nonzero() {
         let ts = now_millis();
         assert!(ts > 0, "timestamp should be nonzero on native");
+    }
+
+    /// System time is a strictly increasing nanosecond ordinal of the wall
+    /// clock, as Origin issues it.
+    #[test]
+    fn system_ordinals_are_monotonic_nanoseconds() {
+        let first = next_system_ordinal();
+        let run = reserve_system_ordinals(3);
+        let after = next_system_ordinal();
+        assert!(run > first && after > run + 2, "{first} < {run}..{after}");
+        let ms = nodedb_types::ordinal_to_ms(after);
+        let wall_ms = now_millis_i64();
+        assert!((wall_ms - ms).abs() < 60_000, "ordinal {after} is in ns");
+        assert!(system_ordinal_now() >= after);
     }
 
     #[test]

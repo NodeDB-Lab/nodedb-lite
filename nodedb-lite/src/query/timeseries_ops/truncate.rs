@@ -18,7 +18,10 @@ pub async fn truncate<S: StorageEngine>(
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
     if engine.columnar.schema(collection).is_some() {
-        engine.columnar.truncate(collection).await?;
+        engine
+            .columnar
+            .truncate(collection, crate::engine::columnar::TruncateMode::at_now())
+            .await?;
     }
     columnar_ops::writes::clear_overlays(engine, collection)?;
     Ok(truncated())

@@ -26,6 +26,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let schema = self.strict.schema(collection).ok_or_else(|| {
                 NodeDbError::storage(format!("strict collection '{collection}' not found"))
             })?;
+            let crs = self.query_engine.crs_context();
+
+            // A geometry the spatial index refuses fails the insert before
+            // the row is stored.
+            crate::engine::index_integration::check_row_geometry(
+                collection,
+                &schema.columns,
+                values,
+                &self.spatial,
+                &crs,
+            )?;
 
             // Insert into storage. `StrictEngine` is interior-mutable; await directly.
             self.strict
@@ -44,6 +55,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 values,
                 &self.spatial,
                 &self.fts_state.manager,
+                &crs,
             )?;
             crate::engine::index_integration::index_row_vectors(
                 &self.vector_state,
@@ -116,9 +128,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let schema = self.columnar.schema(collection).ok_or_else(|| {
                 NodeDbError::storage(format!("columnar collection '{collection}' not found"))
             })?;
+            let crs = self.query_engine.crs_context();
+
+            // A geometry the spatial index refuses fails the insert before
+            // the row is stored.
+            crate::engine::index_integration::check_row_geometry(
+                collection,
+                &schema.columns,
+                values,
+                &self.spatial,
+                &crs,
+            )?;
 
             self.columnar
-                .insert(collection, values)
+                .insert(collection, values, crate::runtime::next_system_ordinal())
                 .map_err(NodeDbError::storage)?;
 
             let row_id = crate::engine::index_integration::row_id(&schema.columns, values);
@@ -130,6 +153,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 values,
                 &self.spatial,
                 &self.fts_state.manager,
+                &crs,
             )?;
             crate::engine::index_integration::index_row_vectors(
                 &self.vector_state,
@@ -149,6 +173,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 self.columnar.profile(collection).as_ref(),
                 values,
                 &self.fts_state.manager,
+                &crs,
             )?;
             Ok(())
         }

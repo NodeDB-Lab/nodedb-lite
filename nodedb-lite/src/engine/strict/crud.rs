@@ -8,7 +8,7 @@ use nodedb_types::columnar::SchemaOps;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::runtime::now_millis_i64;
+use crate::runtime::{next_system_ordinal, reserve_system_ordinals};
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 use super::engine::{CollectionState, StrictEngine, strict_err_to_lite};
@@ -38,6 +38,19 @@ impl<S: StorageEngine> StrictEngine<S> {
         rows: &[Vec<Value>],
     ) -> Result<(), LiteError> {
         let state = self.get_state(collection)?;
+        // A bitemporal row's slot 0 takes a system-time ordinal of one run.
+        let stamped: Vec<Vec<Value>>;
+        let rows: &[Vec<Value>] = if state.schema.bitemporal {
+            let first = reserve_system_ordinals(rows.len());
+            stamped = rows
+                .iter()
+                .enumerate()
+                .map(|(i, values)| stamp_system_from(values, first.saturating_add(i as i64)))
+                .collect();
+            &stamped
+        } else {
+            rows
+        };
         let mut ops = Vec::with_capacity(rows.len());
         let mut keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for values in rows {
@@ -60,17 +73,15 @@ impl<S: StorageEngine> StrictEngine<S> {
         self.commit(collection, ops).await?;
 
         // For bitemporal collections, write each row's birth history entry.
-        // The current row's system_from_ms is stored at slot 0 of the tuple;
-        // we read it back from `values[0]` (the `__system_from_ms` column).
+        // Slot 0 of the tuple holds the row's system-time ordinal.
         if let Some(history_ops) = history_ops {
             for (values, op) in rows.iter().zip(&history_ops) {
                 let WriteOp::Put { key, value, .. } = op else {
                     continue;
                 };
-                let system_from_ms = extract_system_from_values(values);
-                // u64::MAX encodes "no system_to yet" (row is still current).
-                let hist_key =
-                    history_key(collection, system_from_ms, &key[collection.len() + 1..]);
+                let system_from = extract_system_from_values(values);
+                // i64::MAX encodes "no system_to yet" (row is still current).
+                let hist_key = history_key(collection, system_from, &key[collection.len() + 1..]);
                 let hist_value = history_value(value, i64::MAX);
                 self.storage
                     .put(Namespace::StrictHistory, &hist_key, &hist_value)
@@ -88,8 +99,20 @@ impl<S: StorageEngine> StrictEngine<S> {
     ) -> Result<(), LiteError> {
         let state = self.get_state(collection)?;
 
+        let first = state
+            .schema
+            .bitemporal
+            .then(|| reserve_system_ordinals(rows.len()));
         let mut ops = Vec::with_capacity(rows.len());
-        for values in rows {
+        for (i, values) in rows.iter().enumerate() {
+            let stamped;
+            let values = match first {
+                Some(first) => {
+                    stamped = stamp_system_from(values, first.saturating_add(i as i64));
+                    &stamped
+                }
+                None => values,
+            };
             let tuple = state.encoder.encode(values).map_err(strict_err_to_lite)?;
             let key = state.storage_key(collection, values);
             ops.push(WriteOp::Put {
@@ -135,6 +158,9 @@ impl<S: StorageEngine> StrictEngine<S> {
         let mut superseded: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut born: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut updated = 0u64;
+        // One ordinal for the statement: it ends each old version and starts
+        // each new one.
+        let stamp = state.schema.bitemporal.then(next_system_ordinal);
         for (pk, updates) in changes {
             let key = state.storage_key_from_pk(collection, pk);
             let Some(existing) = self.storage.get(Namespace::Strict, &key).await? else {
@@ -164,6 +190,9 @@ impl<S: StorageEngine> StrictEngine<S> {
                 }
                 values[col_idx] = new_value.clone();
             }
+            if let Some(stamp) = stamp {
+                values = stamp_system_from(&values, stamp);
+            }
             let new_tuple = state.encoder.encode(&values).map_err(strict_err_to_lite)?;
             // An update that changes the PK moves the row to its new key.
             let new_key = state.storage_key(collection, &values);
@@ -186,23 +215,22 @@ impl<S: StorageEngine> StrictEngine<S> {
         }
 
         // For bitemporal collections, record each old version's supersession
-        // before overwriting. The system_to of the old version is now().
-        for (suffix, old_tuple) in &superseded {
-            let system_to_ms = now_millis_i64();
-            self.record_history_supersession(collection, suffix, old_tuple, system_to_ms)
-                .await?;
+        // before overwriting. The old version ends at the statement's ordinal.
+        if let Some(stamp) = stamp {
+            for (suffix, old_tuple) in &superseded {
+                self.record_history_supersession(collection, suffix, old_tuple, stamp)
+                    .await?;
+            }
         }
 
         self.commit(collection, ops).await?;
 
         // For bitemporal collections, write each new version's birth entry.
         for (final_key, new_tuple) in &born {
-            let new_system_from_ms = now_millis_i64();
-            let hist_key = history_key(
-                collection,
-                new_system_from_ms,
-                &final_key[collection.len() + 1..],
-            );
+            let Some(stamp) = stamp else {
+                break;
+            };
+            let hist_key = history_key(collection, stamp, &final_key[collection.len() + 1..]);
             let hist_value = history_value(new_tuple, i64::MAX);
             self.storage
                 .put(Namespace::StrictHistory, &hist_key, &hist_value)
@@ -244,8 +272,8 @@ impl<S: StorageEngine> StrictEngine<S> {
 
     /// Delete a row by PK. Returns true if the row existed.
     ///
-    /// For bitemporal collections, the old row's history entry is finalized
-    /// with `system_to_ms = now()` before the current row is removed.
+    /// For bitemporal collections, the old row's history entry ends at a
+    /// fresh system-time ordinal before the current row is removed.
     /// History rows are retained for audit until an explicit `TemporalPurge`.
     pub async fn delete(&self, collection: &str, pk: &Value) -> Result<bool, LiteError> {
         let state = self.get_state(collection)?;
@@ -256,12 +284,11 @@ impl<S: StorageEngine> StrictEngine<S> {
             None => return Ok(false),
             Some(old_tuple) => {
                 if state.schema.bitemporal {
-                    let system_to_ms = now_millis_i64();
                     self.record_history_supersession(
                         collection,
                         &key[collection.len() + 1..],
                         &old_tuple,
-                        system_to_ms,
+                        next_system_ordinal(),
                     )
                     .await?;
                 }
@@ -391,16 +418,26 @@ impl<S: StorageEngine> StrictEngine<S> {
     }
 }
 
-/// Extract the `__system_from_ms` value from the leading values of a bitemporal row.
+/// Extract the system-time ordinal from slot 0 of a bitemporal row.
 ///
 /// In a bitemporal strict schema, `__system_from_ms` is always at user-visible
-/// index 0 of the `values` slice passed to `insert` / `update`. Returns 0 if the
-/// value is not an integer (should not happen for correctly-constructed rows).
-fn extract_system_from_values(values: &[Value]) -> i64 {
+/// index 0 of the `values` slice. The slot holds an ordinal in nanoseconds,
+/// as in Origin. Returns 0 if the value is not an integer.
+pub(super) fn extract_system_from_values(values: &[Value]) -> i64 {
     match values.first() {
-        Some(Value::Integer(ms)) => *ms,
+        Some(Value::Integer(ordinal)) => *ordinal,
         _ => 0,
     }
+}
+
+/// `values` with slot 0, the system-time column, set to `ordinal`. The
+/// engine stamps it: a client never chooses its own system time.
+fn stamp_system_from(values: &[Value], ordinal: i64) -> Vec<Value> {
+    let mut stamped = values.to_vec();
+    if let Some(slot) = stamped.first_mut() {
+        *slot = Value::Integer(ordinal);
+    }
+    stamped
 }
 
 /// Decode a stored tuple to values in current schema order. A tuple written

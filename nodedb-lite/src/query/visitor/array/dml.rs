@@ -129,6 +129,7 @@ mod tests {
                 tile_extents: &[4],
                 cell_order: Cell::Hilbert,
                 tile_order: Tile::Hilbert,
+                georef: None,
                 prefix_bits: 0,
                 audit_retain_ms: None,
                 minimum_audit_retain_ms: None,

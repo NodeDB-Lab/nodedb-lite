@@ -202,9 +202,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .create_collection(source_name, columnar_schema, ColumnarProfile::Plain, false)
             .await?;
 
-        // Insert rows.
+        // Insert rows. Row `n` stamps `first + n`.
+        let first = crate::runtime::reserve_system_ordinals(rows.len());
         for (n, row) in rows.iter().enumerate() {
-            if let Err(e) = self.columnar.insert(source_name, row) {
+            if let Err(e) = self
+                .columnar
+                .insert(source_name, row, first.saturating_add(n as i64))
+            {
                 self.columnar.drop_collection(source_name).await?;
                 return Err(conversion_refused(
                     source_name,

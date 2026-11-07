@@ -19,5 +19,5 @@ mod timeseries;
 mod surrogates;
 mod visitor;
 
-pub(crate) use surrogates::execute_surrogate_scan;
+pub(crate) use surrogates::{execute_surrogate_scan, execute_surrogate_scan_at};
 pub(crate) use visitor::{LiteDataPlaneVisitor, LitePhysicalFut};

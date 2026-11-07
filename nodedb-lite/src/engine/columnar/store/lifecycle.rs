@@ -2,18 +2,15 @@
 
 //! Collection restoration and engine lock access.
 
-use super::decode::rebuild_pk_from_column;
-use super::segments::load_segment_bytes;
-use super::state::{CollectionMap, CollectionState, ColumnarEngine, SegmentMeta};
+use super::persist;
+use super::state::{CollectionMap, CollectionState, ColumnarEngine, SegmentList};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::outbound::columnar::ColumnarOutbound;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::outbound::timeseries::TimeseriesOutbound;
-use nodedb_columnar::delete_bitmap::DeleteBitmap;
 use nodedb_columnar::mutation::MutationEngine;
-use nodedb_columnar::reader::SegmentReader;
 use nodedb_mem::ScopedMemory;
 use nodedb_types::Namespace;
 use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
@@ -79,56 +76,45 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 #[serde(default)]
                 bitemporal: bool,
             }
-            if let Some(schema_bytes) = storage.get(Namespace::Meta, meta_key.as_bytes()).await?
-                && let Ok(stored) = zerompk::from_msgpack::<StoredSchema>(&schema_bytes)
-            {
-                let seg_meta_key = format!("{name}:meta");
-                let segments: Vec<SegmentMeta> = storage
-                    .get(Namespace::Columnar, seg_meta_key.as_bytes())
-                    .await?
-                    .and_then(|b| zerompk::from_msgpack(&b).ok())
-                    .unwrap_or_default();
-
-                let next_id = segments.iter().map(|s| s.segment_id + 1).max().unwrap_or(1);
-
-                let mut mutation = MutationEngine::new(name.clone(), stored.schema.clone());
-
-                for seg_meta in &segments {
-                    // Skip fully-deleted segments — they have no physical segment file.
-                    if seg_meta.fully_deleted_at_ms.is_some() {
-                        continue;
-                    }
-
-                    if let Some(seg_bytes) =
-                        load_segment_bytes(&*storage, &name, seg_meta.segment_id).await?
-                        && let Ok(reader) = SegmentReader::open(&seg_bytes)
-                        && let Ok(pk_col) = reader.read_column(0)
-                    {
-                        rebuild_pk_from_column(&mut mutation, &pk_col, seg_meta.segment_id);
-                    }
-
-                    let del_key = format!("{name}:del:{}", seg_meta.segment_id);
-                    if let Some(del_bytes) =
-                        storage.get(Namespace::Columnar, del_key.as_bytes()).await?
-                        && let Ok(bitmap) = DeleteBitmap::from_bytes(&del_bytes)
-                    {
-                        for row_idx in bitmap.iter() {
-                            let _ = row_idx;
-                        }
-                    }
+            let Some(schema_bytes) = storage.get(Namespace::Meta, meta_key.as_bytes()).await?
+            else {
+                continue;
+            };
+            let stored = zerompk::from_msgpack::<StoredSchema>(&schema_bytes).map_err(|e| {
+                LiteError::Storage {
+                    detail: format!("columnar schema of '{name}' does not decode: {e}"),
                 }
+            })?;
+            let list: SegmentList = match storage
+                .get(Namespace::Columnar, persist::meta_key(&name).as_bytes())
+                .await?
+            {
+                Some(bytes) => zerompk::from_msgpack(&bytes).map_err(|e| LiteError::Storage {
+                    detail: format!("segment list of '{name}' does not decode: {e}"),
+                })?,
+                None => SegmentList::default(),
+            };
+            // The engine snapshot holds every row version. A collection that
+            // never persisted one holds no rows.
+            let mutation = match storage
+                .get(Namespace::Columnar, persist::state_key(&name).as_bytes())
+                .await?
+            {
+                Some(bytes) => persist::decode_state(&name, &bytes)?,
+                None => MutationEngine::new(name.clone(), stored.schema.clone()),
+            };
 
-                loaded.insert(
-                    name,
-                    Arc::new(Mutex::new(CollectionState {
-                        mutation,
-                        profile: stored.profile,
-                        bitemporal: stored.bitemporal,
-                        segments,
-                        next_segment_id: next_id,
-                    })),
-                );
-            }
+            loaded.insert(
+                name,
+                Arc::new(Mutex::new(CollectionState {
+                    mutation,
+                    profile: stored.profile,
+                    bitemporal: stored.bitemporal,
+                    segments: list.segments,
+                    next_blob_id: list.next_blob_id,
+                    dirty: false,
+                })),
+            );
         }
 
         *engine

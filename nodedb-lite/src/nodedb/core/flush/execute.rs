@@ -248,6 +248,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         .await
         .map_err(|e| NodeDbError::storage(format!("sparse flush: {e}")))?;
 
+        // ── Columnar: flush due memtables, purge versions, persist state ─────
+        // Every columnar write keeps the version it ends as history. This
+        // pass purges history below each collection's horizon and compacts
+        // the segments it thinned, so segments do not grow without bound.
+        self.maintain_columnar().await?;
+
         // ── Spill FTS + spatial staging buffers to durable queues ────────────
         // These queues accumulate sync entries written synchronously by
         // `index_document_text`, `remove_document_text`, `spatial_insert`, and

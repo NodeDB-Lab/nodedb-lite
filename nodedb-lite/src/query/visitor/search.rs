@@ -6,7 +6,9 @@ use nodedb_physical::PhysicalTaskVisitor;
 use nodedb_physical::physical_plan::VectorOp;
 use nodedb_physical::physical_plan::spatial::SpatialPredicate as PhysSpatialPredicate;
 use nodedb_physical::physical_plan::{SpatialOp, TextOp};
+use nodedb_sql::temporal::{TemporalScope, ValidTime};
 use nodedb_sql::types::filter::Filter;
+use nodedb_types::SystemTimeScope;
 use nodedb_sql::types::query::SpatialPredicate as SqlSpatialPredicate;
 use nodedb_sql::{HybridSearchTripleVisitArgs, HybridSearchVisitArgs, SpatialScanVisitArgs};
 
@@ -37,6 +39,7 @@ fn encode_attribute_filters(filters: &[Filter]) -> Result<Vec<u8>, LiteError> {
 fn map_spatial_predicate(p: &SqlSpatialPredicate) -> PhysSpatialPredicate {
     match p {
         SqlSpatialPredicate::DWithin => PhysSpatialPredicate::DWithin,
+        SqlSpatialPredicate::DWithin3D => PhysSpatialPredicate::DWithin3D,
         SqlSpatialPredicate::Contains => PhysSpatialPredicate::Contains,
         SqlSpatialPredicate::Intersects => PhysSpatialPredicate::Intersects,
         SqlSpatialPredicate::Within => PhysSpatialPredicate::Within,
@@ -214,7 +217,9 @@ pub(super) fn lower_spatial_scan<'a, S: StorageEngine + 'a>(
         attribute_filters,
         limit,
         projection,
+        temporal,
     } = args;
+    let system_time = spatial_system_time(temporal, collection)?;
     let attr_bytes = encode_attribute_filters(attribute_filters)?;
     let proj_cols = projection_names(projection, "spatial scan")?;
 
@@ -233,18 +238,42 @@ pub(super) fn lower_spatial_scan<'a, S: StorageEngine + 'a>(
         projection: proj_cols,
         rls_filters: Vec::new(),
         prefilter: None,
+        system_time,
     };
     let mut phys = LiteDataPlaneVisitor::new(engine);
     let fut = phys.spatial(&op)?;
     Ok(Box::pin(fut))
 }
 
+/// The system time a spatial scan of `collection` reads at, as Origin
+/// plans it. A valid-time qualifier and `AS OF SYSTEM TIME NULL` fail the
+/// plan: the index holds no valid time, and a search reads one state.
+fn spatial_system_time(
+    temporal: &TemporalScope,
+    collection: &str,
+) -> Result<SystemTimeScope, LiteError> {
+    if !matches!(temporal.valid_time, ValidTime::Any) {
+        return Err(LiteError::Query(format!(
+            "spatial scan on '{collection}' cannot read AS OF VALID TIME: the index holds no \
+             valid time; filter the valid-time columns in WHERE"
+        )));
+    }
+    match temporal.system_time {
+        SystemTimeScope::AllVersions => Err(LiteError::Query(format!(
+            "spatial scan on '{collection}' cannot read AS OF SYSTEM TIME NULL: a search reads \
+             one state of the collection; name a system time"
+        ))),
+        scope => Ok(scope),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use nodedb_sql::temporal::{TemporalScope, ValidTime};
     use nodedb_sql::types::query::SpatialPredicate as SqlSpatialPredicate;
-    use nodedb_types::geometry::Geometry;
+    use nodedb_types::geometry::{Geometry, SridGeometry};
 
     use crate::PagedbStorageMem;
     use crate::query::engine::{LiteQueryEngine, LiteQueryEngineParams};
@@ -333,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn test_spatial_scan_returns_result() {
         let engine = make_engine().await;
-        let point = Geometry::point(0.0, 0.0);
+        let point = SridGeometry::wgs84(Geometry::point(0.0, 0.0));
         let result = super::lower_spatial_scan(
             &engine,
             nodedb_sql::SpatialScanVisitArgs {
@@ -345,9 +374,47 @@ mod tests {
                 attribute_filters: &[],
                 limit: 10,
                 projection: &[],
+                temporal: &TemporalScope::default(),
             },
         );
         assert!(result.is_ok());
+    }
+
+    /// A spatial scan at a past system time is refused with a typed
+    /// `Unsupported`. A valid-time qualifier fails the plan, as on Origin.
+    #[tokio::test]
+    async fn test_spatial_scan_refuses_a_temporal_scope() {
+        let engine = make_engine().await;
+        let point = SridGeometry::wgs84(Geometry::point(0.0, 0.0));
+        let args = |temporal| nodedb_sql::SpatialScanVisitArgs {
+            collection: "geo_col",
+            field: "location",
+            predicate: &SqlSpatialPredicate::DWithin3D,
+            query_geometry: &point,
+            distance_meters: 1000.0,
+            attribute_filters: &[],
+            limit: 10,
+            projection: &[],
+            temporal,
+        };
+        let as_of = TemporalScope {
+            system_time: nodedb_types::SystemTimeScope::AsOf(1_000),
+            valid_time: ValidTime::Any,
+        };
+        match super::lower_spatial_scan(&engine, args(&as_of)) {
+            Err(crate::error::LiteError::Unsupported { .. }) => {}
+            Err(other) => panic!("expected Unsupported, got {other:?}"),
+            Ok(_) => panic!("expected Unsupported, got a plan"),
+        }
+        let valid = TemporalScope {
+            system_time: nodedb_types::SystemTimeScope::Current,
+            valid_time: ValidTime::At(1_000),
+        };
+        match super::lower_spatial_scan(&engine, args(&valid)) {
+            Err(crate::error::LiteError::Query(_)) => {}
+            Err(other) => panic!("expected Query, got {other:?}"),
+            Ok(_) => panic!("expected Query, got a plan"),
+        }
     }
 
     #[tokio::test]

@@ -219,6 +219,12 @@ impl ArrayEngineState {
             .ok_or_else(|| LiteError::BadRequest {
                 detail: format!("array '{name}' not found"),
             })?;
+        // Each attr value has its attr's declared type, so a stored column
+        // holds one type plus NULL.
+        state
+            .schema
+            .check_cell(&attrs)
+            .map_err(|e| crate::engine::array::errors::array_error("array put", e))?;
 
         let key = encode_coord(&coord)?;
         let fresh = state.bindings.get(&key).is_none();

@@ -359,11 +359,9 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
 
     fn alter_array(
         &mut self,
-        name: &str,
-        audit_retain_ms: Option<Option<i64>>,
-        minimum_audit_retain_ms: Option<u64>,
+        args: nodedb_sql::AlterArrayVisitArgs<'_>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        ddl::alter_array(self.engine, name, audit_retain_ms, minimum_audit_retain_ms)
+        ddl::alter_array(self.engine, args)
     }
 
     fn insert_array(
@@ -384,32 +382,16 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
 
     fn array_slice(
         &mut self,
-        name: &str,
-        slice: &nodedb_sql::types_array::ArraySliceAst,
-        attr_projection: &[String],
-        limit: u32,
-        temporal: &TemporalScope,
+        args: nodedb_sql::ArraySliceVisitArgs<'_>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        array::array_slice(self.engine, name, slice, attr_projection, limit, temporal)
-    }
-
-    fn array_project(
-        &mut self,
-        name: &str,
-        attr_projection: &[String],
-    ) -> Result<LiteFut<'a>, LiteError> {
-        array::array_project(self.engine, name, attr_projection)
+        array::array_slice(self.engine, args)
     }
 
     fn array_agg(
         &mut self,
-        name: &str,
-        attr: &str,
-        reducer: &nodedb_sql::types_array::ArrayReducerAst,
-        group_by_dim: Option<&str>,
-        temporal: &TemporalScope,
+        args: nodedb_sql::ArrayAggVisitArgs<'_>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        array::array_agg(self.engine, name, attr, reducer, group_by_dim, temporal)
+        array::array_agg(self.engine, args)
     }
 
     fn array_elementwise(
@@ -418,8 +400,9 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         right: &str,
         op: nodedb_sql::types_array::ArrayBinaryOpAst,
         attr: &str,
+        temporal: &TemporalScope,
     ) -> Result<LiteFut<'a>, LiteError> {
-        array::array_elementwise(self.engine, left, right, op, attr)
+        array::array_elementwise(self.engine, left, right, op, attr, temporal)
     }
 
     fn array_flush(&mut self, name: &str) -> Result<LiteFut<'a>, LiteError> {

@@ -9,7 +9,7 @@ use crate::engine::document::history::ops::{is_bitemporal, versioned_put};
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::{document_to_msgpack, value_to_loro};
-use crate::runtime::{monotonic_millis_i64, now_millis_i64};
+use crate::runtime::{next_system_ordinal, now_millis_i64};
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -95,15 +95,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // For bitemporal collections, record versioned history (outside the CRDT lock).
             if bitemporal {
-                let now_ms = monotonic_millis_i64();
+                let system_from = next_system_ordinal();
                 let body = document_to_msgpack(&doc);
                 versioned_put(
                     &*self.storage,
                     doc_collection,
                     &doc_id,
                     &body,
-                    now_ms,
-                    // See note above: monotonic system-time key, wall-clock valid_from.
+                    system_from,
+                    // An ordinal keys the version. Valid time is wall-clock ms.
                     Some(now_millis_i64()),
                     None,
                 )

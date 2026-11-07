@@ -5,10 +5,14 @@
 //!
 //! Segments are stored in the `Columnar` namespace as:
 //! - `{collection}:seg:{segment_id}` — segment bytes
-//! - `{collection}:del:{segment_id}` — delete bitmap bytes
+//! - `{collection}:state` — the mutation engine snapshot: memtable, indexes,
+//!   delete bitmaps, row version stamps, and version chains
 //! - `{collection}:meta` — segment metadata (list of segment IDs + row counts)
 //!
 //! Schemas are stored in the `Meta` namespace as `columnar_schema:{collection}`.
+//!
+//! Every write stamps a system-time ordinal. A row a write ends stays as
+//! history until a version purge removes it.
 //!
 //! All public methods take `&self`. The collection map lives behind an
 //! `RwLock`; each collection's mutable state lives behind an inner
@@ -19,11 +23,14 @@ mod decode;
 mod flush;
 mod lifecycle;
 mod mutate;
+mod persist;
 mod read;
 mod schema;
 mod segments;
 mod state;
 
+pub use compact::MaintenanceOutcome;
+pub use read::VersionedRow;
 pub(super) use segments::remove_segment_bytes;
 pub use state::ColumnarEngine;
 pub(super) use state::SegmentMeta;

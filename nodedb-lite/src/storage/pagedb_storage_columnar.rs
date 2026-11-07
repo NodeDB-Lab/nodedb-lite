@@ -11,7 +11,7 @@
 //! | Data | Storage |
 //! |------|---------|
 //! | `{collection}:seg:{id}` bytes | pagedb segment (`col/seg/{collection}/{id}`) |
-//! | `{collection}:del:{id}` delete bitmap | B+ tree (`Namespace::Columnar`) |
+//! | `{collection}:state` engine state, delete bitmaps, version stamps | B+ tree (`Namespace::Columnar`) |
 //! | `{collection}:meta` segment list | B+ tree (`Namespace::Columnar`) |
 //! | Schema in `Namespace::Meta` | B+ tree |
 //!

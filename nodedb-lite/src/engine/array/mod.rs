@@ -1,9 +1,11 @@
+pub mod alter;
 pub mod catalog;
 pub mod engine;
+pub(crate) mod errors;
 pub mod manifest;
 pub mod memtable;
 pub mod ops;
-pub(crate) mod read;
+pub mod read;
 pub mod retention;
 pub mod segments;
 pub(crate) mod surrogates;

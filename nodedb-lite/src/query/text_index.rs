@@ -82,6 +82,7 @@ pub(crate) fn index_columnar_rows<'a, S: StorageEngine>(
         return Ok(());
     };
     let profile = engine.columnar.profile(collection);
+    let crs = engine.crs_context();
     for values in rows {
         let id = row_id(&schema.columns, values);
         index_row_text(
@@ -98,6 +99,7 @@ pub(crate) fn index_columnar_rows<'a, S: StorageEngine>(
             profile.as_ref(),
             values,
             &engine.fts_state.manager,
+            &crs,
         )?;
     }
     Ok(())

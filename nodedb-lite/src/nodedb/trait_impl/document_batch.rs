@@ -34,7 +34,7 @@ use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::{document_to_msgpack, value_to_loro};
-use crate::runtime::now_millis_i64;
+use crate::runtime::{next_system_ordinal, now_millis_i64};
 use crate::storage::engine::StorageEngine;
 
 /// One item in a batch ingest call.
@@ -185,13 +185,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .map_err(NodeDbError::storage)?
                 {
                     let body = document_to_msgpack(&item.doc);
+                    // Each item takes its own ordinal: two items of one
+                    // document keep two distinct versions.
                     versioned_put(
                         &*self.storage,
                         item.doc_collection,
                         doc_id,
                         &body,
-                        now_ms,
-                        None,
+                        next_system_ordinal(),
+                        Some(now_ms),
                         None,
                     )
                     .await

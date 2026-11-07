@@ -1,4 +1,5 @@
 mod array;
+mod array_load;
 mod batch;
 pub mod collection;
 pub(crate) mod convert;

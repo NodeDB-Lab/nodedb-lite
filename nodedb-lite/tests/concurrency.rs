@@ -58,7 +58,11 @@ async fn concurrent_columnar_scan_and_delete() {
     let delete_task = tokio::spawn(async move {
         for i in 0..10 {
             let columnar = db_del.columnar_engine();
-            let _ = columnar.delete("products", &Value::Integer(i));
+            let _ = columnar.delete(
+                "products",
+                &Value::Integer(i),
+                nodedb_lite::runtime::next_system_ordinal(),
+            );
             tokio::task::yield_now().await;
         }
     });
@@ -109,7 +113,13 @@ async fn concurrent_scan_and_compaction() {
     {
         let columnar = db.columnar_engine();
         for i in 0..10 {
-            columnar.delete("logs", &Value::Integer(i)).unwrap();
+            columnar
+                .delete(
+                    "logs",
+                    &Value::Integer(i),
+                    nodedb_lite::runtime::next_system_ordinal(),
+                )
+                .unwrap();
         }
     }
 

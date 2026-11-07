@@ -17,11 +17,21 @@ pub(crate) async fn execute_surrogate_scan<S: StorageEngine>(
     name: &str,
     slice_bytes: &[u8],
 ) -> Result<roaring::RoaringBitmap, LiteError> {
+    execute_surrogate_scan_at(array_state, storage, name, slice_bytes, now_millis_i64()).await
+}
+
+/// [`execute_surrogate_scan`] over the cells visible at `system_as_of`.
+pub(crate) async fn execute_surrogate_scan_at<S: StorageEngine>(
+    array_state: &Arc<tokio::sync::Mutex<crate::engine::array::engine::ArrayEngineState>>,
+    storage: &Arc<S>,
+    name: &str,
+    slice_bytes: &[u8],
+    system_as_of: i64,
+) -> Result<roaring::RoaringBitmap, LiteError> {
     let slice: Slice =
         zerompk::from_msgpack(slice_bytes).map_err(|e| LiteError::Serialization {
             detail: format!("decode Slice predicate: {e}"),
         })?;
-    let system_as_of = now_millis_i64();
     let mut state = array_state.lock().await;
     state
         .surrogate_bitmap_scan(storage, name, slice.dim_ranges, system_as_of)

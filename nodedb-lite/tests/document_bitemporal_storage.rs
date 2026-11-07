@@ -58,7 +58,9 @@ async fn is_bitemporal_default_false() {
 async fn put_then_get_current_round_trips_body() {
     let s = open_storage().await;
     let body = b"msgpack_encoded_document";
-    versioned_put(&s, "articles", "doc-1", body, 1_000, None, None)
+    // System time is a nanosecond ordinal in millisecond 1_000.
+    let system_from = 1_000 * nodedb_types::NANOS_PER_MS + 42;
+    versioned_put(&s, "articles", "doc-1", body, system_from, None, None)
         .await
         .unwrap();
 
@@ -69,7 +71,7 @@ async fn put_then_get_current_round_trips_body() {
 
     assert_eq!(version.body, body);
     assert!(version.is_live());
-    // valid_from defaults to system_from when not specified.
+    // valid_from defaults to the millisecond of system_from.
     assert_eq!(version.valid_from_ms, 1_000);
     assert_eq!(version.valid_until_ms, i64::MAX);
 }

@@ -3,7 +3,8 @@
 //! Collection schema creation, alteration, and removal.
 
 use super::lifecycle::{META_COLUMNAR_COLLECTIONS, META_COLUMNAR_SCHEMA_PREFIX};
-use super::segments::remove_segment_bytes;
+use super::persist;
+use super::segments::{columnar_err_to_lite, remove_segment_bytes};
 use super::state::{CollectionState, ColumnarEngine, SegmentMeta};
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -79,7 +80,8 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             profile,
             bitemporal,
             segments: Vec::new(),
-            next_segment_id: 1,
+            next_blob_id: 1,
+            dirty: false,
         };
 
         let mut guard = self
@@ -119,23 +121,20 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
         // Delete large segment bytes via the segment ext (or KV fallback).
         for seg in &segments {
-            if seg.fully_deleted_at_ms.is_none() {
-                remove_segment_bytes(&*self.storage, name, seg.segment_id).await?;
-            }
+            remove_segment_bytes(&*self.storage, name, seg.blob_id).await?;
         }
 
-        // Remove small B+ tree entries (delete bitmaps, metadata, schema).
-        let mut ops = Vec::new();
-        for seg in &segments {
-            ops.push(WriteOp::Delete {
+        // Remove small B+ tree entries (engine state, metadata, schema).
+        let mut ops = vec![
+            WriteOp::Delete {
                 ns: Namespace::Columnar,
-                key: format!("{name}:del:{}", seg.segment_id).into_bytes(),
-            });
-        }
-        ops.push(WriteOp::Delete {
-            ns: Namespace::Columnar,
-            key: format!("{name}:meta").into_bytes(),
-        });
+                key: persist::state_key(name).into_bytes(),
+            },
+            WriteOp::Delete {
+                ns: Namespace::Columnar,
+                key: persist::meta_key(name).into_bytes(),
+            },
+        ];
         ops.push(WriteOp::Delete {
             ns: Namespace::Meta,
             key: format!("{META_COLUMNAR_SCHEMA_PREFIX}{name}").into_bytes(),
@@ -172,9 +171,10 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
         let state_arc = self.lookup(name)?;
 
-        // Snapshot current schema + profile under inner lock.
-        let (mut schema, profile) = {
-            let s = Self::lock_state(&state_arc)?;
+        // Widen the engine under the inner lock. The memtable backfills the
+        // new column with nulls, and every row keeps its versions.
+        let (schema, profile, bitemporal) = {
+            let mut s = Self::lock_state(&state_arc)?;
             if s.mutation
                 .schema()
                 .columns
@@ -185,22 +185,39 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                     detail: format!("column '{}' already exists in '{name}'", column.name),
                 });
             }
-            (s.mutation.schema().clone(), s.profile.clone())
-        };
+            let mut schema = s.mutation.schema().clone();
+            schema.columns.push(column.clone());
+            schema.version = schema.version.saturating_add(1);
 
-        schema.columns.push(column);
-        schema.version = schema.version.saturating_add(1);
+            s.mutation.memtable_mut().add_column(
+                column.name.clone(),
+                column.column_type.clone(),
+                column.nullable,
+            );
+            let mut snapshot = s
+                .mutation
+                .export_snapshot(&[], &[])
+                .map_err(columnar_err_to_lite)?;
+            snapshot.schema = schema.clone();
+            let (widened, _, _) =
+                MutationEngine::from_snapshot(snapshot).map_err(columnar_err_to_lite)?;
+            s.mutation = widened;
+            s.dirty = true;
+            (schema, s.profile.clone(), s.bitemporal)
+        };
 
         // Persist updated schema (lock dropped).
         #[derive(serde::Serialize, zerompk::ToMessagePack)]
         struct StoredSchema<'a> {
             schema: &'a ColumnarSchema,
             profile: &'a ColumnarProfile,
+            bitemporal: bool,
         }
         let meta_key = format!("{META_COLUMNAR_SCHEMA_PREFIX}{name}");
         let schema_bytes = zerompk::to_msgpack_vec(&StoredSchema {
             schema: &schema,
             profile: &profile,
+            bitemporal,
         })
         .map_err(|e| LiteError::Serialization {
             detail: e.to_string(),
@@ -209,10 +226,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         self.storage
             .put(Namespace::Meta, meta_key.as_bytes(), &schema_bytes)
             .await?;
-
-        // Swap in the new MutationEngine.
-        let mut s = Self::lock_state(&state_arc)?;
-        s.mutation = MutationEngine::new(name.to_string(), schema);
+        self.persist_state(name).await?;
 
         Ok(())
     }

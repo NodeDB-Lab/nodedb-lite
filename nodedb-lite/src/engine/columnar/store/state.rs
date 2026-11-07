@@ -23,32 +23,90 @@ use std::sync::{Arc, Mutex, RwLock};
     zerompk::FromMessagePack,
 )]
 pub(in crate::engine::columnar) struct SegmentMeta {
+    /// The segment id the mutation engine names the segment's rows by.
     pub(in crate::engine::columnar) segment_id: u32,
+    /// The storage id of the segment bytes. A compaction writes its output
+    /// under a fresh blob id, so one batch switches the segment list and the
+    /// engine state to the new bytes together.
+    pub(in crate::engine::columnar) blob_id: u32,
+    /// Rows the segment holds: open rows and ended rows kept as history.
     pub(in crate::engine::columnar) row_count: u64,
-    /// Milliseconds since Unix epoch when this segment was first written.
-    /// Used by bitemporal purge to determine which superseded segments are
-    /// eligible for deletion.
-    #[serde(default)]
-    pub(super) system_time_from_ms: i64,
-    /// For bitemporal collections: the millisecond timestamp when the last
-    /// live row in this segment was deleted (compacted away). `None` means
-    /// the segment still has live rows. Segments with `Some(t)` where
-    /// `t < cutoff_ms` are eligible for physical deletion by `purge_bitemporal_before`.
-    #[serde(default)]
-    pub(in crate::engine::columnar) fully_deleted_at_ms: Option<i64>,
+}
+
+/// The persisted segment list of a collection.
+#[derive(Debug, Clone, Default, zerompk::ToMessagePack, zerompk::FromMessagePack)]
+pub(in crate::engine::columnar) struct SegmentList {
+    pub(in crate::engine::columnar) segments: Vec<SegmentMeta>,
+    /// The next unused blob id.
+    pub(in crate::engine::columnar) next_blob_id: u32,
 }
 
 /// Per-collection state. Wrapped in `Mutex` inside `ColumnarEngine`.
+///
+/// `mutation` holds every row version: each row's `sys_from` ordinal, the
+/// `sys_to` of each ended row, and each key's chain of ended versions. A
+/// version purge removes ended rows below its horizon.
 pub(in crate::engine::columnar) struct CollectionState {
     pub(in crate::engine::columnar) mutation: MutationEngine,
     pub(super) profile: ColumnarProfile,
-    /// Whether this collection has bitemporal system-time tracking.
+    /// Whether this collection has bitemporal system-time tracking. A
+    /// bitemporal collection keeps history for its audit window. Any other
+    /// collection purges history at the current ordinal.
     pub(super) bitemporal: bool,
-    /// Ordered list of flushed segments (including fully-deleted tombstones for
-    /// bitemporal collections — they persist until `purge_bitemporal_before` clears them).
+    /// Ordered list of flushed segments.
     pub(in crate::engine::columnar) segments: Vec<SegmentMeta>,
-    /// Next segment ID to assign.
-    pub(super) next_segment_id: u32,
+    /// The next unused blob id. Blob ids never repeat within a collection.
+    pub(in crate::engine::columnar) next_blob_id: u32,
+    /// Whether `mutation` changed since its state was last persisted.
+    pub(in crate::engine::columnar) dirty: bool,
+}
+
+impl CollectionState {
+    /// Take the next unused blob id.
+    pub(in crate::engine::columnar) fn take_blob_id(
+        &mut self,
+        collection: &str,
+    ) -> Result<u32, crate::error::LiteError> {
+        let id = self.next_blob_id;
+        self.next_blob_id = id
+            .checked_add(1)
+            .ok_or_else(|| crate::error::LiteError::Storage {
+                detail: format!("columnar collection '{collection}' ran out of blob ids"),
+            })?;
+        Ok(id)
+    }
+
+    /// The segment-format profile tag of the collection's profile.
+    pub(in crate::engine::columnar) fn profile_tag(&self) -> u8 {
+        match &self.profile {
+            ColumnarProfile::Plain => 0,
+            ColumnarProfile::Timeseries { .. } => 1,
+            ColumnarProfile::Spatial { .. } => 2,
+        }
+    }
+
+    /// Whether the collection keeps bitemporal system-time history.
+    pub(in crate::engine::columnar) fn is_bitemporal(&self) -> bool {
+        self.bitemporal
+    }
+
+    /// The ordinal below which maintenance purges the collection's history.
+    ///
+    /// A collection that is not bitemporal keeps no history: it purges at
+    /// the current ordinal. A bitemporal collection keeps its whole history,
+    /// as Origin keeps it for a collection with no audit window. Lite has no
+    /// audit window on a columnar collection, so `None`.
+    pub(in crate::engine::columnar) fn purge_horizon(&self) -> Option<i64> {
+        (!self.bitemporal).then(crate::runtime::system_ordinal_now)
+    }
+
+    /// The live segment list, for persistence.
+    pub(in crate::engine::columnar) fn segment_list(&self) -> SegmentList {
+        SegmentList {
+            segments: self.segments.clone(),
+            next_blob_id: self.next_blob_id,
+        }
+    }
 }
 
 pub(super) type CollectionMap = HashMap<String, Arc<Mutex<CollectionState>>>;

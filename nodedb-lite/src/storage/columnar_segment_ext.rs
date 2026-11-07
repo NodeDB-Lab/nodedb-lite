@@ -14,8 +14,8 @@
 //!   `nodedb_columnar::SegmentWriter`.  These are potentially large and
 //!   immutable once written.
 //! - **B+ tree** (`Namespace::Columnar`): segment metadata list
-//!   (`{collection}:meta`), delete bitmaps (`{collection}:del:{id}`), and
-//!   schema entries.  All small and point-lookup hot.
+//!   (`{collection}:meta`), the engine state with delete bitmaps and row
+//!   version stamps (`{collection}:state`), and schema entries.
 //!
 //! Segment metadata already carries the full list of segment IDs, so no
 //! auxiliary sentinel index is needed (unlike the FTS path which lacks an

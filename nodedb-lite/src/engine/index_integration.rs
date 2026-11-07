@@ -19,8 +19,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use nodedb_crs::CrsContext;
 use nodedb_types::columnar::ColumnType;
-use nodedb_types::geometry::Geometry;
+use nodedb_types::geometry::SridGeometry;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::FtsCollectionManager;
@@ -40,6 +41,9 @@ use crate::storage::engine::StorageEngine;
 /// `row_id` is the row's text-index id ([`row_id`]).
 /// `columns` are the column definitions from the schema.
 /// `values` are the row's values in schema order.
+///
+/// Fails with `MixedSrid` or `DataException` as [`check_row_geometry`]
+/// does. Every geometry column is checked before any index changes.
 pub fn index_row(
     collection: &str,
     row_id: &str,
@@ -47,13 +51,62 @@ pub fn index_row(
     values: &[Value],
     spatial: &Mutex<SpatialIndexManager>,
     fts: &Mutex<FtsCollectionManager>,
+    crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
-    for (col, val) in columns.iter().zip(values) {
-        if matches!(col.column_type, ColumnType::Geometry) {
-            index_geometry(collection, &col.name, row_id, val, spatial);
+    let geometries = row_geometries(columns, values, crs)?;
+    if !geometries.is_empty() {
+        let mut spatial = spatial.lock_or_recover();
+        for (field, geom) in geometries.iter().filter(|(_, g)| !g.is_empty()) {
+            spatial.check_srid(collection, field, geom.srid)?;
+        }
+        for (field, geom) in &geometries {
+            spatial.index_document(collection, field, row_id, geom, crs)?;
         }
     }
     index_row_text(collection, row_id, columns, values, fts)
+}
+
+/// Check a row's GEOMETRY columns before the row is written.
+///
+/// Fails with `DataException` for an SRID `crs` does not define, and with
+/// `MixedSrid` for a geometry in another SRID than its field's index.
+pub fn check_row_geometry(
+    collection: &str,
+    columns: &[nodedb_types::columnar::ColumnDef],
+    values: &[Value],
+    spatial: &Mutex<SpatialIndexManager>,
+    crs: &CrsContext<'_>,
+) -> Result<(), LiteError> {
+    let geometries = row_geometries(columns, values, crs)?;
+    if geometries.is_empty() {
+        return Ok(());
+    }
+    let spatial = spatial.lock_or_recover();
+    for (field, geom) in geometries.iter().filter(|(_, g)| !g.is_empty()) {
+        spatial.check_srid(collection, field, geom.srid)?;
+    }
+    Ok(())
+}
+
+/// The geometries of a row's GEOMETRY columns, with their column names,
+/// each in an SRID `crs` defines. A value that holds no geometry is
+/// skipped.
+fn row_geometries<'c>(
+    columns: &'c [nodedb_types::columnar::ColumnDef],
+    values: &[Value],
+    crs: &CrsContext<'_>,
+) -> Result<Vec<(&'c str, SridGeometry)>, LiteError> {
+    let mut out = Vec::new();
+    for (col, val) in columns.iter().zip(values) {
+        if !matches!(col.column_type, ColumnType::Geometry) {
+            continue;
+        }
+        if let Some(geom) = SridGeometry::from_value(val, crs)? {
+            nodedb_spatial::TreeSrid::resolve(geom.srid, crs)?;
+            out.push((col.name.as_str(), geom));
+        }
+    }
+    Ok(out)
 }
 
 /// Index a row's STRING columns: each under `"{collection}:{column}"`, and
@@ -82,8 +135,10 @@ pub fn index_row_text(
 
 /// Index a spatial-profile columnar row's Point geometry as a geohash in
 /// the `"{collection}:_geohash"` text index, for prefix proximity queries.
-/// A row with no Point geometry, or a collection with no spatial profile,
-/// indexes nothing.
+/// A row with no geographic Point geometry, or a collection with no spatial
+/// profile, indexes nothing.
+///
+/// Fails with `DataException` for an SRID `crs` does not define.
 pub fn index_geohash(
     collection: &str,
     row_id: &str,
@@ -91,16 +146,18 @@ pub fn index_geohash(
     profile: Option<&nodedb_types::columnar::ColumnarProfile>,
     values: &[Value],
     fts: &Mutex<FtsCollectionManager>,
+    crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
     let Some(profile) = profile else {
         return Ok(());
     };
     let Some((_, geom)) =
-        crate::engine::columnar::spatial_profile::extract_geometry(schema, profile, values)
+        crate::engine::columnar::spatial_profile::extract_geometry(schema, profile, values, crs)?
     else {
         return Ok(());
     };
-    let Some(hash) = crate::engine::columnar::spatial_profile::compute_geohash(&geom) else {
+    let Some(hash) = crate::engine::columnar::spatial_profile::compute_geohash(&geom, crs)?
+    else {
         return Ok(());
     };
     fts.lock_or_recover()
@@ -142,30 +199,6 @@ pub(crate) fn pk_row_id(pk: &Value) -> String {
         Value::Uuid(s) => s.clone(),
         other => format!("{other:?}"),
     }
-}
-
-/// Index a geometry value into the spatial R-tree.
-fn index_geometry(
-    collection: &str,
-    field: &str,
-    doc_id: &str,
-    value: &Value,
-    spatial: &Mutex<SpatialIndexManager>,
-) {
-    let geom = match value {
-        Value::Geometry(g) => g.clone(),
-        Value::String(s) => {
-            // Try parsing as GeoJSON.
-            match sonic_rs::from_str::<Geometry>(s) {
-                Ok(g) => g,
-                Err(_) => return,
-            }
-        }
-        _ => return,
-    };
-
-    let mut spatial = spatial.lock_or_recover();
-    spatial.index_document(collection, field, doc_id, &geom);
 }
 
 /// Index a row's VECTOR columns into their HNSW indexes, keyed
@@ -283,10 +316,15 @@ mod tests {
 
     use nodedb_mem::{EngineId, EngineLimits, GovernorConfig, MemoryGovernor};
     use nodedb_types::columnar::ColumnDef;
+    use nodedb_types::geometry::{Geometry, Srid};
     use nodedb_types::{DatabaseId, TenantId};
 
     use super::*;
     use crate::engine::fts::FtsCollectionManager;
+
+    fn crs() -> CrsContext<'static> {
+        CrsContext::builtin_only()
+    }
 
     /// Build a real, uncapped governor for these index-integration tests.
     fn test_governor() -> Arc<MemoryGovernor> {
@@ -318,19 +356,76 @@ mod tests {
         ];
         let values = vec![
             Value::Integer(1),
-            Value::Geometry(Geometry::Point {
+            Value::Geometry(SridGeometry::wgs84(Geometry::Point {
                 coordinates: [10.0, 20.0],
-            }),
+            })),
         ];
 
         let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
         let text = Mutex::new(FtsCollectionManager::new(test_governor()));
 
-        index_row("test", "1", &columns, &values, &spatial, &text)
+        index_row("test", "1", &columns, &values, &spatial, &text, &crs())
             .expect("index update must succeed");
 
         let spatial = spatial.lock().expect("lock");
         assert!(!spatial.is_empty());
+    }
+
+    /// A row whose geometry is in another SRID than the column's index is
+    /// refused before any index changes, as Origin refuses it.
+    #[test]
+    fn a_row_in_another_srid_is_refused() {
+        let columns = vec![
+            ColumnDef::required("id", ColumnType::Int64),
+            ColumnDef::nullable("geom", ColumnType::Geometry),
+        ];
+        let wgs = vec![
+            Value::Integer(1),
+            Value::Geometry(SridGeometry::wgs84(Geometry::point(10.0, 20.0))),
+        ];
+        let utm = vec![
+            Value::Integer(2),
+            Value::Geometry(SridGeometry::new(
+                Srid::new(32650).expect("valid code"),
+                Geometry::point(500_000.0, 4_000_000.0),
+            )),
+        ];
+        let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
+        let text = Mutex::new(FtsCollectionManager::new(test_governor()));
+        index_row("test", "1", &columns, &wgs, &spatial, &text, &crs()).expect("first row");
+
+        let err = check_row_geometry("test", &columns, &utm, &spatial, &crs())
+            .expect_err("the pre-write check refuses the second SRID");
+        assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
+        let err = index_row("test", "2", &columns, &utm, &spatial, &text, &crs())
+            .expect_err("indexing refuses the second SRID");
+        assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
+        assert_eq!(spatial.lock().expect("lock").total_entries(), 1);
+    }
+
+    /// A GeoJSON string with a `crs` member indexes in the SRID it names.
+    #[test]
+    fn a_geojson_string_keeps_its_srid() {
+        let columns = vec![
+            ColumnDef::required("id", ColumnType::Int64),
+            ColumnDef::nullable("geom", ColumnType::Geometry),
+        ];
+        let values = vec![
+            Value::Integer(1),
+            Value::String(
+                r#"{"type":"Point","coordinates":[500000.0,4000000.0],
+                    "crs":{"type":"name","properties":{"name":"EPSG:32650"}}}"#
+                    .into(),
+            ),
+        ];
+        let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
+        let text = Mutex::new(FtsCollectionManager::new(test_governor()));
+        index_row("test", "1", &columns, &values, &spatial, &text, &crs()).expect("indexes");
+        let guard = spatial.lock().expect("lock");
+        guard
+            .check_srid("test", "geom", Srid::new(32650).expect("valid code"))
+            .expect("the tree is in EPSG:32650");
+        assert!(guard.check_srid("test", "geom", Srid::WGS84).is_err());
     }
 
     async fn vector_state() -> Arc<VectorState<crate::storage::pagedb_storage::PagedbStorageMem>> {
@@ -416,7 +511,7 @@ mod tests {
         let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
         let text = Mutex::new(FtsCollectionManager::new(test_governor()));
 
-        index_row("test", "1", &columns, &values, &spatial, &text)
+        index_row("test", "1", &columns, &values, &spatial, &text, &crs())
             .expect("index update must succeed");
 
         let text = text.lock().expect("lock");
@@ -437,7 +532,7 @@ mod tests {
         let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
         let text = Mutex::new(FtsCollectionManager::new(test_governor()));
 
-        index_row("test", "1", &columns, &values, &spatial, &text)
+        index_row("test", "1", &columns, &values, &spatial, &text, &crs())
             .expect("index update must succeed");
 
         // No indexes should be populated for Int64 columns.

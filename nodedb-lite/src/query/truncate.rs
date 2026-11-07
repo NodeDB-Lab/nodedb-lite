@@ -84,7 +84,13 @@ pub(crate) async fn truncate_engine_coordinated<S: StorageEngine>(
         // Lite keeps spatial rows in the columnar engine under the spatial
         // profile; the columnar clear also empties the R-tree entries.
         EngineType::Columnar | EngineType::Spatial => {
-            columnar_ops::writes::truncate_coordinated(engine, permit, collection).await
+            columnar_ops::writes::truncate_coordinated(
+                engine,
+                permit,
+                collection,
+                crate::engine::columnar::TruncateMode::at_now(),
+            )
+            .await
         }
         EngineType::Timeseries => timeseries_ops::truncate::truncate(engine, collection).await,
         EngineType::Array => Err(LiteError::Unsupported {

@@ -1,67 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Array DDL meta-ops: AlterArray.
 
+use nodedb_array::schema::ArraySchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::array::alter::ArrayAlter;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-/// `AlterArray` — update the bitemporal retention policy for an array.
+/// `AlterArray`: change an array's retention policy, georef or attr
+/// metadata.
 ///
-/// The new `audit_retain_ms` is persisted to `Namespace::Meta` under the key
-/// `array_retain/<array_id>` so that subsequent compact calls can read it.
+/// The change lands in the array catalog and the live array state together,
+/// so the next flush, compact and read see it.
 pub async fn handle_alter_array<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    array_id: &str,
-    audit_retain_ms: Option<Option<i64>>,
-    minimum_audit_retain_ms: Option<Option<u64>>,
+    name: &str,
+    alter: ArrayAlter,
 ) -> Result<QueryResult, LiteError> {
-    use nodedb_types::Namespace;
-
-    // Persist the new audit_retain_ms if the field was set.
-    if let Some(new_retain) = audit_retain_ms {
-        let key = format!("array_retain/{array_id}");
-        match new_retain {
-            Some(ms) => {
-                engine
-                    .storage
-                    .put(Namespace::Meta, key.as_bytes(), &ms.to_le_bytes())
-                    .await?;
-            }
-            None => {
-                engine
-                    .storage
-                    .delete(Namespace::Meta, key.as_bytes())
-                    .await?;
-            }
-        }
-    }
-
-    // Persist the minimum_audit_retain_ms if the field was set.
-    if let Some(new_min) = minimum_audit_retain_ms {
-        let key = format!("array_min_retain/{array_id}");
-        match new_min {
-            Some(ms) => {
-                engine
-                    .storage
-                    .put(Namespace::Meta, key.as_bytes(), &ms.to_le_bytes())
-                    .await?;
-            }
-            None => {
-                engine
-                    .storage
-                    .delete(Namespace::Meta, key.as_bytes())
-                    .await?;
-            }
-        }
-    }
-
+    engine
+        .array_state
+        .lock()
+        .await
+        .alter_array(&engine.storage, name, alter)
+        .await?;
     Ok(QueryResult {
         columns: vec!["array_id".into()],
-        rows: vec![vec![Value::String(array_id.to_owned())]],
+        rows: vec![vec![Value::String(name.to_owned())]],
         rows_affected: 1,
         command: None,
     })
+}
+
+/// The schema `MetaOp::AlterArray.schema_msgpack` carries. `None` keeps the
+/// schema.
+pub fn decode_altered_schema(
+    name: &str,
+    schema_msgpack: Option<&[u8]>,
+) -> Result<Option<ArraySchema>, LiteError> {
+    schema_msgpack
+        .map(|bytes| {
+            zerompk::from_msgpack(bytes).map_err(|e| LiteError::Serialization {
+                detail: format!("ALTER ARRAY {name}: decode schema: {e}"),
+            })
+        })
+        .transpose()
 }

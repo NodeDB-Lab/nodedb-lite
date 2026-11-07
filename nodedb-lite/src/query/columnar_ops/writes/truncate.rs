@@ -8,31 +8,33 @@
 
 use nodedb_types::result::QueryResult;
 
+use crate::engine::columnar::TruncateMode;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::truncate::{clear_spatial, truncated};
 use crate::storage::engine::StorageEngine;
 
 /// Clear a columnar, timeseries, or spatial collection while keeping it
-/// registered with its schema. Errors when the columnar engine has no such
-/// collection.
+/// registered with its schema. A bitemporal collection keeps its history.
+/// Errors when the columnar engine has no such collection.
 pub async fn truncate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    truncate_coordinated(engine, None, collection).await
+    truncate_coordinated(engine, None, collection, TruncateMode::at_now()).await
 }
 
 pub(crate) async fn truncate_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
     collection: &str,
+    mode: TruncateMode,
 ) -> Result<QueryResult, LiteError> {
     if let Some(permit) = permit {
-        return truncate_admitted(engine, permit, collection).await;
+        return truncate_admitted(engine, permit, collection, mode).await;
     }
     let guard = engine.fts_state.admit_mutation().await;
-    let result = truncate_admitted(engine, guard.permit(), collection).await;
+    let result = truncate_admitted(engine, guard.permit(), collection, mode).await;
     guard.finish(result)
 }
 
@@ -40,10 +42,11 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &crate::engine::fts::coordinator::TextMutationPermit,
     collection: &str,
+    mode: TruncateMode,
 ) -> Result<QueryResult, LiteError> {
     let _permit = permit;
     crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*engine.storage).await?;
-    engine.columnar.truncate(collection).await?;
+    engine.columnar.truncate(collection, mode).await?;
     clear_overlays(engine, collection)?;
     Ok(truncated())
 }
@@ -76,7 +79,7 @@ pub(crate) fn clear_overlays<S: StorageEngine>(
 mod tests {
     use nodedb_types::BoundingBox;
     use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema};
-    use nodedb_types::geometry::Geometry;
+    use nodedb_types::geometry::{Geometry, SridGeometry};
     use nodedb_types::timeseries::{MetricSample, TimeRange};
     use nodedb_types::value::Value;
 
@@ -97,7 +100,7 @@ mod tests {
         for i in 1..=3 {
             engine
                 .columnar
-                .insert("fam", &[Value::Integer(i), Value::Integer(i * 10)])
+                .insert("fam", &[Value::Integer(i), Value::Integer(i * 10)], i)
                 .expect("insert");
         }
     }
@@ -106,12 +109,18 @@ mod tests {
     async fn truncate_clears_rows_rtree_and_samples() {
         let engine = test_engine().await;
         seed(&engine, ColumnarProfile::Plain).await;
-        engine.spatial.lock().expect("spatial").index_document(
-            "fam",
-            "loc",
-            "1",
-            &Geometry::point(1.0, 1.0),
-        );
+        engine
+            .spatial
+            .lock()
+            .expect("spatial")
+            .index_document(
+                "fam",
+                "loc",
+                "1",
+                &SridGeometry::wgs84(Geometry::point(1.0, 1.0)),
+                &engine.crs_context(),
+            )
+            .expect("index");
         engine.timeseries.lock().expect("ts").ingest_metric(
             "fam",
             "cpu",

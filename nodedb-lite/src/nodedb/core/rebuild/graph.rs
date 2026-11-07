@@ -32,7 +32,7 @@ use crate::nodedb::core::types::NodeDbLite;
 const META_GRAPH_BITEMPORAL_PREFIX: &str = "graph_bitemporal:";
 
 /// Trailer size of each `Namespace::GraphHistory` value:
-/// 8-byte big-endian `system_to_ms`.
+/// the 8-byte big-endian `system_to` ordinal.
 const GRAPH_HISTORY_TRAILER_LEN: usize = 8;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -171,8 +171,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             };
 
             // Collect the maximum `system_to` seen per edge_key.
-            // Key format: `{collection}:{edge_key}:{system_from_ms_8be}`.
-            // The `system_from_ms` is always 8 raw big-endian bytes appended to
+            // Key format: `{collection}:{edge_key}:{system_from_8be}`.
+            // The `system_from` ordinal is always 8 raw big-endian bytes appended to
             // the key. We strip `{prefix}` (collection + ':') plus the trailing
             // `:{8 bytes}` from the raw key to isolate `edge_key`.
             let mut edge_latest_system_to: HashMap<String, u64> = HashMap::new();

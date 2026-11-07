@@ -8,28 +8,28 @@
 
 use std::collections::HashMap;
 
-type CheckpointData = (
-    Vec<(String, String, Vec<u8>)>,
-    HashMap<(String, String), u64>,
-    u64,
-);
-
+use nodedb_crs::CrsContext;
 use nodedb_mem::ScopedMemory;
-use nodedb_spatial::rtree::{RTree, RTreeEntry};
-use nodedb_types::BoundingBox;
-use nodedb_types::geometry::Geometry;
+use nodedb_spatial::rtree::{RTree, RTreeEntry, TreeSrid};
+use nodedb_types::geometry::{Srid, SridGeometry};
+use nodedb_types::{BoundingBox, geometry_bbox_in};
+
+use crate::error::LiteError;
+
+/// `(collection, field, doc_id)` of one indexed geometry.
+pub type DocKey = (String, String, String);
+
+type CheckpointData = (Vec<(String, String, Vec<u8>)>, HashMap<DocKey, u64>, u64);
 
 /// Manages per-collection R-tree spatial indexes.
 ///
-/// Each collection that has geometry fields gets its own R-tree.
-/// The field name is stored alongside so we know which document field
-/// to extract geometry from.
+/// Each geometry field of a collection gets its own R-tree. Every entry of
+/// one tree is in one SRID: the first entry fixes it.
 pub struct SpatialIndexManager {
     /// (collection_name, field_name) → R-tree.
     indices: HashMap<(String, String), RTree>,
-    /// Document ID → entry ID mapping for deletion.
-    /// Key: (collection, doc_id), Value: entry_id in R-tree.
-    doc_to_entry: HashMap<(String, String), u64>,
+    /// `(collection, field, doc_id)` → entry ID in that field's R-tree.
+    doc_to_entry: HashMap<DocKey, u64>,
     /// Inverse map: entry_id → (collection, doc_id) for scan result resolution.
     entry_to_doc: HashMap<u64, (String, String)>,
     /// Next entry ID (monotonically increasing).
@@ -57,51 +57,83 @@ impl SpatialIndexManager {
             .map(|(_, doc_id)| doc_id.as_str())
     }
 
-    /// Index a geometry from a document. If the document already has an entry,
-    /// it is removed first (upsert semantics).
+    /// Index a document's geometry in `field`, replacing the entry the
+    /// document held there. An EMPTY geometry removes the entry and indexes
+    /// nothing.
+    ///
+    /// Fails with `DataException` when `crs` does not define the SRID. Fails
+    /// with `MixedSrid` when the field's tree holds another SRID. A refused
+    /// call changes no index.
     pub fn index_document(
         &mut self,
         collection: &str,
         field: &str,
         doc_id: &str,
-        geometry: &Geometry,
-    ) {
+        geometry: &SridGeometry,
+        crs: &CrsContext<'_>,
+    ) -> Result<(), LiteError> {
+        let tree_srid = TreeSrid::resolve(geometry.srid, crs)?;
         let key = (collection.to_string(), field.to_string());
-        let doc_key = (collection.to_string(), doc_id.to_string());
-
-        // Remove old entry if this document was previously indexed.
-        if let Some(old_id) = self.doc_to_entry.remove(&doc_key) {
-            self.entry_to_doc.remove(&old_id);
-            if let Some(tree) = self.indices.get_mut(&key) {
-                tree.delete(old_id);
-            }
+        if geometry.is_empty() {
+            self.remove_document(collection, field, doc_id);
+            return Ok(());
         }
+        if let Some(tree) = self.indices.get(&key)
+            && !tree.accepts_srid(geometry.srid)
+        {
+            return Err(mixed_srid(collection, field, tree.srid(), geometry.srid));
+        }
+        self.remove_document(collection, field, doc_id);
 
-        let bbox = nodedb_types::geometry_bbox(geometry);
-        let entry_id = self.next_id;
-        self.next_id += 1;
-
+        let bbox = geometry_bbox_in(geometry.geometry(), tree_srid.space);
         let memory = self.memory.clone();
         let tree = self
             .indices
             .entry(key)
-            .or_insert_with(|| RTree::new(memory));
+            .or_insert_with(|| RTree::new(memory, tree_srid));
+        // The check above admitted this SRID. The removal can only empty the
+        // tree, so binding cannot refuse here.
+        tree.bind_srid(tree_srid)
+            .map_err(|m| mixed_srid(collection, field, m.index, m.entry))?;
+        let entry_id = self.next_id;
+        self.next_id += 1;
         tree.insert(RTreeEntry { id: entry_id, bbox });
-        self.doc_to_entry.insert(doc_key, entry_id);
+        self.doc_to_entry.insert(
+            (collection.to_string(), field.to_string(), doc_id.to_string()),
+            entry_id,
+        );
         self.entry_to_doc
             .insert(entry_id, (collection.to_string(), doc_id.to_string()));
+        Ok(())
     }
 
     /// Remove a document's geometry from the index.
     pub fn remove_document(&mut self, collection: &str, field: &str, doc_id: &str) {
-        let key = (collection.to_string(), field.to_string());
-        let doc_key = (collection.to_string(), doc_id.to_string());
-
+        let doc_key = (collection.to_string(), field.to_string(), doc_id.to_string());
         if let Some(entry_id) = self.doc_to_entry.remove(&doc_key) {
             self.entry_to_doc.remove(&entry_id);
+            let key = (doc_key.0, doc_key.1);
             if let Some(tree) = self.indices.get_mut(&key) {
                 tree.delete(entry_id);
             }
+        }
+    }
+
+    /// Refuse a geometry, written or queried, in an SRID other than the SRID
+    /// of the tree of `collection.field`. No implicit transform runs. A
+    /// field with no tree, or an empty tree, accepts any SRID.
+    pub fn check_srid(
+        &self,
+        collection: &str,
+        field: &str,
+        srid: Srid,
+    ) -> Result<(), LiteError> {
+        let key = (collection.to_string(), field.to_string());
+        match self.indices.get(&key) {
+            Some(tree) if !tree.accepts_srid(srid) => {
+                Err(mixed_srid(collection, field, tree.srid(), srid))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -110,31 +142,19 @@ impl SpatialIndexManager {
     /// writes it out empty instead of leaving a stale blob behind. Returns
     /// the `(field, doc_id)` of every entry removed.
     pub fn truncate_collection(&mut self, collection: &str) -> Vec<(String, String)> {
-        let fields: Vec<String> = self
-            .indices
-            .keys()
-            .filter(|(coll, _)| coll == collection)
-            .map(|(_, field)| field.clone())
-            .collect();
-        let mut removed = Vec::new();
-        for field in fields {
-            let key = (collection.to_string(), field.clone());
-            let Some(tree) = self.indices.get_mut(&key) else {
-                continue;
-            };
-            for entry in tree.entries() {
-                if let Some((_, doc_id)) = self.entry_to_doc.get(&entry.id) {
-                    removed.push((field.clone(), doc_id.clone()));
-                }
+        for ((coll, _), tree) in self.indices.iter_mut() {
+            if coll == collection {
+                *tree = RTree::new(self.memory.clone(), tree.tree_srid());
             }
-            *tree = RTree::new(self.memory.clone());
         }
-        self.doc_to_entry.retain(|(coll, _), entry_id| {
-            let owned = coll == collection;
-            if owned {
-                self.entry_to_doc.remove(entry_id);
+        let mut removed = Vec::new();
+        self.doc_to_entry.retain(|(coll, field, doc_id), entry_id| {
+            if coll != collection {
+                return true;
             }
-            !owned
+            self.entry_to_doc.remove(entry_id);
+            removed.push((field.clone(), doc_id.clone()));
+            false
         });
         removed
     }
@@ -219,13 +239,13 @@ impl SpatialIndexManager {
     pub fn load_checkpoint(
         &mut self,
         checkpoints: &[(String, String, Vec<u8>)],
-        doc_to_entry: HashMap<(String, String), u64>,
+        doc_to_entry: HashMap<DocKey, u64>,
         next_id: u64,
     ) {
         // Rebuild inverse map from the restored forward map.
         self.entry_to_doc = doc_to_entry
             .iter()
-            .map(|((col, doc_id), &eid)| (eid, (col.clone(), doc_id.clone())))
+            .map(|((col, _field, doc_id), &eid)| (eid, (col.clone(), doc_id.clone())))
             .collect();
         self.doc_to_entry = doc_to_entry;
         self.next_id = next_id;
@@ -279,35 +299,71 @@ impl SpatialIndexManager {
         manager
     }
 
-    /// Rebuild spatial index from a collection of documents.
+    /// Replace the tree of `collection.field` with one bulk-loaded from
+    /// `documents`. EMPTY geometries index nothing.
     ///
-    /// Scans all documents, extracts geometry from the specified field,
-    /// and builds the R-tree.
+    /// Fails with `DataException` for an SRID `crs` does not define, and
+    /// with `MixedSrid` when two geometries differ in SRID. A refused call
+    /// changes no index.
     pub fn rebuild_from_documents(
         &mut self,
         collection: &str,
         field: &str,
-        documents: &[(String, Geometry)],
-    ) {
-        let entries: Vec<RTreeEntry> = documents
-            .iter()
-            .map(|(doc_id, geom)| {
-                let id = self.next_id;
-                self.next_id += 1;
-                let doc_key = (collection.to_string(), doc_id.clone());
-                self.doc_to_entry.insert(doc_key, id);
-                self.entry_to_doc
-                    .insert(id, (collection.to_string(), doc_id.clone()));
-                RTreeEntry {
-                    id,
-                    bbox: nodedb_types::geometry_bbox(geom),
+        documents: &[(String, SridGeometry)],
+        crs: &CrsContext<'_>,
+    ) -> Result<(), LiteError> {
+        let mut tree_srid: Option<TreeSrid> = None;
+        let mut boxes: Vec<(&str, BoundingBox)> = Vec::with_capacity(documents.len());
+        for (doc_id, geom) in documents {
+            let resolved = TreeSrid::resolve(geom.srid, crs)?;
+            if geom.is_empty() {
+                continue;
+            }
+            match tree_srid {
+                Some(fixed) if fixed.srid != resolved.srid => {
+                    return Err(mixed_srid(collection, field, fixed.srid, resolved.srid));
                 }
-            })
-            .collect();
+                Some(_) => {}
+                None => tree_srid = Some(resolved),
+            }
+            boxes.push((doc_id.as_str(), geometry_bbox_in(geom.geometry(), resolved.space)));
+        }
 
-        let tree = RTree::bulk_load(entries, self.memory.clone());
+        self.doc_to_entry.retain(|(coll, fld, _), entry_id| {
+            let replaced = coll == collection && fld == field;
+            if replaced {
+                self.entry_to_doc.remove(entry_id);
+            }
+            !replaced
+        });
+        let mut entries = Vec::with_capacity(boxes.len());
+        for (doc_id, bbox) in boxes {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.doc_to_entry.insert(
+                (collection.to_string(), field.to_string(), doc_id.to_string()),
+                id,
+            );
+            self.entry_to_doc
+                .insert(id, (collection.to_string(), doc_id.to_string()));
+            entries.push(RTreeEntry { id, bbox });
+        }
+
+        let tree = RTree::bulk_load(entries, self.memory.clone(), tree_srid.unwrap_or_default());
         self.indices
             .insert((collection.to_string(), field.to_string()), tree);
+        Ok(())
+    }
+}
+
+/// The `MixedSrid` refusal for a geometry in `entry` offered to the tree of
+/// `collection.field`, which holds `index`.
+fn mixed_srid(collection: &str, field: &str, index: Srid, entry: Srid) -> LiteError {
+    LiteError::MixedSrid {
+        collection: collection.to_string(),
+        field: field.to_string(),
+        index_srid: index.code(),
+        row_srid: entry.code(),
     }
 }
 
@@ -316,6 +372,7 @@ mod tests {
     use std::sync::Arc;
 
     use nodedb_mem::{EngineId, EngineLimits, GovernorConfig, MemoryGovernor};
+    use nodedb_types::geometry::Geometry;
     use nodedb_types::{DatabaseId, TenantId};
 
     use super::*;
@@ -338,12 +395,27 @@ mod tests {
         )
     }
 
+    /// Index a WGS 84 point.
+    fn put(mgr: &mut SpatialIndexManager, coll: &str, field: &str, id: &str, x: f64, y: f64) {
+        let crs = CrsContext::builtin_only();
+        mgr.index_document(coll, field, id, &wgs(x, y), &crs)
+            .expect("a WGS 84 point indexes");
+    }
+
+    fn wgs(x: f64, y: f64) -> SridGeometry {
+        SridGeometry::wgs84(Geometry::point(x, y))
+    }
+
+    fn in_srid(code: u32, x: f64, y: f64) -> SridGeometry {
+        SridGeometry::new(Srid::new(code).expect("valid code"), Geometry::point(x, y))
+    }
+
     #[test]
     fn index_and_search() {
         let mut mgr = SpatialIndexManager::new(test_memory());
-        mgr.index_document("places", "location", "doc1", &Geometry::point(10.0, 20.0));
-        mgr.index_document("places", "location", "doc2", &Geometry::point(11.0, 21.0));
-        mgr.index_document("places", "location", "doc3", &Geometry::point(50.0, 50.0));
+        put(&mut mgr, "places", "location", "doc1", 10.0, 20.0);
+        put(&mut mgr, "places", "location", "doc2", 11.0, 21.0);
+        put(&mut mgr, "places", "location", "doc3", 50.0, 50.0);
 
         let results = mgr.search(
             "places",
@@ -356,9 +428,9 @@ mod tests {
     #[test]
     fn truncate_collection_empties_only_that_collection() {
         let mut mgr = SpatialIndexManager::new(test_memory());
-        mgr.index_document("places", "loc", "doc1", &Geometry::point(10.0, 20.0));
-        mgr.index_document("places", "loc", "doc2", &Geometry::point(11.0, 21.0));
-        mgr.index_document("other", "loc", "doc9", &Geometry::point(10.0, 20.0));
+        put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
+        put(&mut mgr, "places", "loc", "doc2", 11.0, 21.0);
+        put(&mut mgr, "other", "loc", "doc9", 10.0, 20.0);
 
         let mut removed = mgr.truncate_collection("places");
         removed.sort();
@@ -379,15 +451,25 @@ mod tests {
         );
         assert!(mgr.doc_id_for_entry(1).is_none());
 
-        mgr.index_document("places", "loc", "doc3", &Geometry::point(10.5, 20.5));
+        put(&mut mgr, "places", "loc", "doc3", 10.5, 20.5);
         assert_eq!(mgr.search("places", "loc", &bbox).len(), 1);
+    }
+
+    #[test]
+    fn truncated_tree_accepts_a_new_srid() {
+        let crs = CrsContext::builtin_only();
+        let mut mgr = SpatialIndexManager::new(test_memory());
+        put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
+        mgr.truncate_collection("places");
+        mgr.index_document("places", "loc", "doc2", &in_srid(32650, 500.0, 600.0), &crs)
+            .expect("an emptied tree takes the SRID of its next entry");
     }
 
     #[test]
     fn upsert_replaces_old_entry() {
         let mut mgr = SpatialIndexManager::new(test_memory());
-        mgr.index_document("places", "loc", "doc1", &Geometry::point(10.0, 20.0));
-        mgr.index_document("places", "loc", "doc1", &Geometry::point(50.0, 50.0));
+        put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
+        put(&mut mgr, "places", "loc", "doc1", 50.0, 50.0);
 
         // Old location should not be found.
         let old = mgr.search("places", "loc", &BoundingBox::new(9.0, 19.0, 12.0, 22.0));
@@ -401,22 +483,115 @@ mod tests {
     #[test]
     fn remove_document() {
         let mut mgr = SpatialIndexManager::new(test_memory());
-        mgr.index_document("places", "loc", "doc1", &Geometry::point(10.0, 20.0));
+        put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
         mgr.remove_document("places", "loc", "doc1");
 
         let results = mgr.search("places", "loc", &BoundingBox::new(0.0, 0.0, 180.0, 90.0));
         assert!(results.is_empty());
     }
 
+    /// One document with a geometry in two fields keeps both entries:
+    /// indexing the second field leaves the first field's entry in place.
+    #[test]
+    fn two_fields_of_one_document_index_apart() {
+        let mut mgr = SpatialIndexManager::new(test_memory());
+        put(&mut mgr, "places", "home", "doc1", 10.0, 20.0);
+        put(&mut mgr, "places", "work", "doc1", 50.0, 50.0);
+        let everywhere = BoundingBox::new(-180.0, -90.0, 180.0, 90.0);
+        assert_eq!(mgr.search("places", "home", &everywhere).len(), 1);
+        assert_eq!(mgr.search("places", "work", &everywhere).len(), 1);
+
+        mgr.remove_document("places", "home", "doc1");
+        assert!(mgr.search("places", "home", &everywhere).is_empty());
+        assert_eq!(mgr.search("places", "work", &everywhere).len(), 1);
+    }
+
+    /// A projected geometry indexes its bbox in grid units, not degrees.
+    #[test]
+    fn a_projected_srid_indexes_in_its_grid() {
+        let crs = CrsContext::builtin_only();
+        let mut mgr = SpatialIndexManager::new(test_memory());
+        mgr.index_document("sites", "loc", "a", &in_srid(32650, 500_000.0, 4_000_000.0), &crs)
+            .expect("UTM 50N indexes");
+        let hits = mgr.search(
+            "sites",
+            "loc",
+            &BoundingBox::new(499_000.0, 3_999_000.0, 501_000.0, 4_001_000.0),
+        );
+        assert_eq!(hits.len(), 1);
+        mgr.check_srid("sites", "loc", Srid::new(32650).expect("valid"))
+            .expect("the index SRID is accepted");
+    }
+
+    /// A geometry in another SRID than the tree's is refused, and the
+    /// refusal changes no index. Origin refuses the same write.
+    #[test]
+    fn a_mixed_srid_write_is_refused() {
+        let crs = CrsContext::builtin_only();
+        let mut mgr = SpatialIndexManager::new(test_memory());
+        put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
+
+        let err = mgr
+            .index_document("places", "loc", "doc2", &in_srid(32650, 1.0, 2.0), &crs)
+            .expect_err("a UTM point in a WGS 84 tree is refused");
+        assert!(
+            matches!(
+                err,
+                LiteError::MixedSrid {
+                    index_srid: 4326,
+                    row_srid: 32650,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // Replacing the only entry with another SRID is refused too.
+        let err = mgr
+            .index_document("places", "loc", "doc1", &in_srid(32650, 1.0, 2.0), &crs)
+            .expect_err("the tree keeps its SRID while it holds an entry");
+        assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
+        let everywhere = BoundingBox::new(-180.0, -90.0, 180.0, 90.0);
+        assert_eq!(mgr.search("places", "loc", &everywhere).len(), 1);
+
+        let err = mgr
+            .check_srid("places", "loc", Srid::new(32650).expect("valid"))
+            .expect_err("a query in another SRID is refused");
+        assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_undefined_srid_is_a_data_exception() {
+        let crs = CrsContext::builtin_only();
+        let mut mgr = SpatialIndexManager::new(test_memory());
+        let err = mgr
+            .index_document("places", "loc", "doc1", &in_srid(999, 1.0, 2.0), &crs)
+            .expect_err("SRID 999 is not defined");
+        assert!(matches!(err, LiteError::DataException { .. }), "{err:?}");
+        assert!(mgr.is_empty());
+    }
+
+    #[test]
+    fn an_empty_geometry_removes_the_entry() {
+        let crs = CrsContext::builtin_only();
+        let mut mgr = SpatialIndexManager::new(test_memory());
+        put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
+        let empty = SridGeometry::wgs84(Geometry::empty_point());
+        mgr.index_document("places", "loc", "doc1", &empty, &crs)
+            .expect("an EMPTY geometry is accepted");
+        assert_eq!(mgr.total_entries(), 0);
+    }
+
     #[test]
     fn checkpoint_restore_roundtrip() {
         let mut mgr = SpatialIndexManager::new(test_memory());
         for i in 0..50 {
-            mgr.index_document(
+            put(
+                &mut mgr,
                 "buildings",
                 "geom",
                 &format!("b{i}"),
-                &Geometry::point(i as f64 * 0.5, i as f64 * 0.3),
+                i as f64 * 0.5,
+                i as f64 * 0.3,
             );
         }
 
@@ -437,9 +612,9 @@ mod tests {
     #[test]
     fn nearest_neighbor() {
         let mut mgr = SpatialIndexManager::new(test_memory());
-        mgr.index_document("pois", "loc", "a", &Geometry::point(0.0, 0.0));
-        mgr.index_document("pois", "loc", "b", &Geometry::point(10.0, 10.0));
-        mgr.index_document("pois", "loc", "c", &Geometry::point(1.0, 1.0));
+        put(&mut mgr, "pois", "loc", "a", 0.0, 0.0);
+        put(&mut mgr, "pois", "loc", "b", 10.0, 10.0);
+        put(&mut mgr, "pois", "loc", "c", 1.0, 1.0);
 
         let nn = mgr.nearest("pois", "loc", 0.5, 0.5, 2);
         assert_eq!(nn.len(), 2);
@@ -448,23 +623,40 @@ mod tests {
     #[test]
     fn rebuild_from_documents() {
         let mut mgr = SpatialIndexManager::new(test_memory());
-        let docs: Vec<(String, Geometry)> = (0..100)
-            .map(|i| {
-                (
-                    format!("d{i}"),
-                    Geometry::point(i as f64 * 0.1, i as f64 * 0.1),
-                )
-            })
+        let crs = CrsContext::builtin_only();
+        let docs: Vec<(String, SridGeometry)> = (0..100)
+            .map(|i| (format!("d{i}"), wgs(i as f64 * 0.1, i as f64 * 0.1)))
             .collect();
-        mgr.rebuild_from_documents("col", "geom", &docs);
+        mgr.rebuild_from_documents("col", "geom", &docs, &crs)
+            .expect("one SRID rebuilds");
         assert_eq!(mgr.total_entries(), 100);
+        let tree = mgr
+            .indices
+            .get(&("col".to_string(), "geom".to_string()))
+            .expect("tree");
+        assert_eq!(tree.srid(), Srid::WGS84);
+    }
+
+    #[test]
+    fn rebuild_refuses_mixed_srids() {
+        let crs = CrsContext::builtin_only();
+        let mut mgr = SpatialIndexManager::new(test_memory());
+        let docs = vec![
+            ("a".to_string(), wgs(1.0, 2.0)),
+            ("b".to_string(), in_srid(32650, 1.0, 2.0)),
+        ];
+        let err = mgr
+            .rebuild_from_documents("col", "geom", &docs, &crs)
+            .expect_err("two SRIDs in one tree are refused");
+        assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
+        assert!(mgr.is_empty());
     }
 
     #[test]
     fn multiple_collections() {
         let mut mgr = SpatialIndexManager::new(test_memory());
-        mgr.index_document("a", "loc", "d1", &Geometry::point(0.0, 0.0));
-        mgr.index_document("b", "loc", "d1", &Geometry::point(50.0, 50.0));
+        put(&mut mgr, "a", "loc", "d1", 0.0, 0.0);
+        put(&mut mgr, "b", "loc", "d1", 50.0, 50.0);
 
         assert_eq!(mgr.collection_count(), 2);
 

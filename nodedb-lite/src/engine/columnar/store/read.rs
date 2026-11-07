@@ -1,103 +1,191 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Columnar row scans, segment reads, and collection counts.
+//! Columnar row scans at a version cut, segment reads, and collection counts.
+//!
+//! Every scan selects rows through the shared visibility rules of
+//! `nodedb_columnar`: a read at a cut sees exactly the versions
+//! `MutationEngine::row_visible` admits.
 
 use super::decode::decoded_column_value;
 use super::segments::load_segment_bytes;
 use super::state::{ColumnarEngine, SegmentMeta};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
+use nodedb_columnar::VersionCut;
 use nodedb_columnar::delete_bitmap::DeleteBitmap;
+use nodedb_columnar::pk_index::RowLocation;
 use nodedb_types::value::Value;
 
+/// How many times a scan restarts when a compaction rewrites a segment it
+/// planned to read.
+const SCAN_ATTEMPTS: usize = 4;
+
+/// One stored row version a scan returns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VersionedRow {
+    /// The system-time ordinal the version starts at.
+    pub sys_from: i64,
+    /// The row's values in schema column order.
+    pub values: Vec<Value>,
+}
+
+/// The rows of one flushed segment a scan reads, planned under the lock.
+struct SegmentPlan {
+    meta: SegmentMeta,
+    /// `(row index, sys_from)` of every row the cut sees.
+    rows: Vec<(u32, i64)>,
+}
+
 impl<S: StorageEngine> ColumnarEngine<S> {
-    /// Scan all rows in a columnar collection, returning them in schema column order.
+    /// Scan the current rows of a columnar collection, in schema column order.
     ///
-    /// Reads memtable rows first, then flushed segments. Each row is a
-    /// `Vec<Value>` whose entries correspond 1-to-1 with `schema().columns`.
+    /// Reads memtable rows first, then flushed segments. A row a write
+    /// ended is not returned.
     pub async fn list_rows(&self, collection: &str) -> Result<Vec<Vec<Value>>, LiteError> {
+        Ok(self
+            .scan_versions(collection, VersionCut::Current)
+            .await?
+            .into_iter()
+            .map(|row| row.values)
+            .collect())
+    }
+
+    /// Scan the row versions of a collection a read at `cut` sees.
+    ///
+    /// `Current` returns the newest version of each key. `At(ordinal)`
+    /// returns the version of each key visible at that ordinal. `All`
+    /// returns every retained version. Rows come memtable first, then each
+    /// flushed segment in order.
+    pub async fn scan_versions(
+        &self,
+        collection: &str,
+        cut: VersionCut,
+    ) -> Result<Vec<VersionedRow>, LiteError> {
+        for _ in 0..SCAN_ATTEMPTS {
+            if let Some(rows) = self.scan_once(collection, cut).await? {
+                return Ok(rows);
+            }
+        }
+        Err(LiteError::Storage {
+            detail: format!(
+                "columnar scan of '{collection}': a compaction rewrote a planned segment \
+                 {SCAN_ATTEMPTS} times; retry the read"
+            ),
+        })
+    }
+
+    /// One scan attempt. `None` when a segment changed between the plan and
+    /// the read.
+    async fn scan_once(
+        &self,
+        collection: &str,
+        cut: VersionCut,
+    ) -> Result<Option<Vec<VersionedRow>>, LiteError> {
         let state_arc = self.lookup(collection)?;
 
-        // Collect memtable rows and segment metadata under the inner lock (briefly).
-        struct Snapshot {
-            memtable_rows: Vec<Vec<Value>>,
-            seg_metas: Vec<SegmentMeta>,
-            col_count: usize,
-        }
-        let snap = {
+        // Plan under the inner lock (briefly): visible memtable rows are
+        // decoded here, segment rows are only selected.
+        let (mut out, plans, col_count) = {
             let s = Self::lock_state(&state_arc)?;
-            // A memtable row with a corrupt cell refuses the scan.
-            let memtable_rows: Vec<Vec<Value>> = s
-                .mutation
-                .memtable()
-                .iter_rows()
-                .collect::<Result<_, _>>()
-                .map_err(|e| LiteError::Storage {
+            let engine = &s.mutation;
+            let memtable_segment = engine.memtable_segment_id();
+            let mut out: Vec<VersionedRow> = Vec::new();
+            for row in engine.scan_memtable_versions(cut) {
+                let (row_index, _, values) = row.map_err(|e| LiteError::Storage {
                     detail: format!("read memtable row of '{collection}': {e}"),
                 })?;
-            Snapshot {
-                memtable_rows,
-                seg_metas: s.segments.clone(),
-                col_count: s.mutation.schema().columns.len(),
+                let sys_from = engine
+                    .sys_from_at(RowLocation {
+                        segment_id: memtable_segment,
+                        row_index,
+                    })
+                    .unwrap_or(i64::MIN);
+                out.push(VersionedRow { sys_from, values });
             }
+
+            let mut plans: Vec<SegmentPlan> = Vec::new();
+            for meta in &s.segments {
+                let segment_id = u64::from(meta.segment_id);
+                if engine.segment_skippable(segment_id, cut) {
+                    continue;
+                }
+                let rows: Vec<(u32, i64)> = (0..meta.row_count)
+                    .filter_map(|row| u32::try_from(row).ok())
+                    .filter(|&row| engine.row_visible(segment_id, row, cut))
+                    .map(|row_index| {
+                        let sys_from = engine
+                            .sys_from_at(RowLocation {
+                                segment_id,
+                                row_index,
+                            })
+                            .unwrap_or(i64::MIN);
+                        (row_index, sys_from)
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    plans.push(SegmentPlan {
+                        meta: meta.clone(),
+                        rows,
+                    });
+                }
+            }
+            (out, plans, engine.schema().columns.len())
         };
 
-        let mut all_rows: Vec<Vec<Value>> = Vec::new();
-        all_rows.extend(snap.memtable_rows);
-
-        // Read each flushed segment from storage (lock dropped) and transpose
-        // the columnar layout back to row-major Values. Skip fully-deleted
-        // tombstones (their physical segment file has already been removed).
-        for seg_meta in &snap.seg_metas {
-            if seg_meta.fully_deleted_at_ms.is_some() {
-                continue;
-            }
-            let seg_bytes =
-                match load_segment_bytes(&*self.storage, collection, seg_meta.segment_id).await? {
-                    Some(b) => b,
-                    None => continue,
-                };
-
+        // Read each planned segment from storage (lock dropped).
+        for plan in plans {
+            let seg_id = plan.meta.segment_id;
+            let Some(seg_bytes) =
+                load_segment_bytes(&*self.storage, collection, plan.meta.blob_id).await?
+            else {
+                return Ok(None);
+            };
             let reader = nodedb_columnar::reader::SegmentReader::open(&seg_bytes).map_err(|e| {
                 LiteError::Storage {
-                    detail: format!("open segment {}: {e}", seg_meta.segment_id),
+                    detail: format!("open segment {seg_id} of '{collection}': {e}"),
                 }
             })?;
-
-            let row_count = reader.row_count() as usize;
-            if row_count == 0 {
-                continue;
+            // A compaction always drops rows, so a changed row count names
+            // a segment rewritten since the plan.
+            if reader.row_count() != plan.meta.row_count {
+                return Ok(None);
             }
 
-            // Decode all columns.
-            let mut decoded: Vec<nodedb_columnar::reader::DecodedColumn> =
-                Vec::with_capacity(snap.col_count);
-            for col_idx in 0..snap.col_count {
+            // A column added after the segment was written reads as NULL.
+            let mut decoded: Vec<Option<nodedb_columnar::reader::DecodedColumn>> =
+                Vec::with_capacity(col_count);
+            for col_idx in 0..col_count {
+                if col_idx >= reader.column_count() {
+                    decoded.push(None);
+                    continue;
+                }
                 let col = reader
                     .read_column(col_idx)
                     .map_err(|e| LiteError::Storage {
                         detail: format!(
-                            "read column {col_idx} of segment {}: {e}",
-                            seg_meta.segment_id
+                            "read column {col_idx} of segment {seg_id} of '{collection}': {e}"
                         ),
                     })?;
-                decoded.push(col);
+                decoded.push(Some(col));
             }
 
-            // Transpose: iterate row indices, extract one Value per column.
-            for row_idx in 0..row_count {
-                let row: Vec<Value> = decoded
+            for (row_index, sys_from) in plan.rows {
+                let row_idx = row_index as usize;
+                let values: Vec<Value> = decoded
                     .iter()
-                    .map(|col| decoded_column_value(col, row_idx))
+                    .map(|col| {
+                        col.as_ref()
+                            .map_or(Value::Null, |col| decoded_column_value(col, row_idx))
+                    })
                     .collect();
-                all_rows.push(row);
+                out.push(VersionedRow { sys_from, values });
             }
         }
 
-        Ok(all_rows)
+        Ok(Some(out))
     }
 
-    /// Read all segment bytes for a collection (for the table provider).
+    /// Read all segment bytes for a collection, as `(segment id, bytes)`.
     pub async fn read_segments(&self, collection: &str) -> Result<Vec<(u32, Vec<u8>)>, LiteError> {
         let state_arc = self.lookup(collection)?;
         let seg_metas: Vec<SegmentMeta> = {
@@ -107,11 +195,8 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
         let mut segments = Vec::with_capacity(seg_metas.len());
         for seg_meta in &seg_metas {
-            if seg_meta.fully_deleted_at_ms.is_some() {
-                continue;
-            }
             if let Some(bytes) =
-                load_segment_bytes(&*self.storage, collection, seg_meta.segment_id).await?
+                load_segment_bytes(&*self.storage, collection, seg_meta.blob_id).await?
             {
                 segments.push((seg_meta.segment_id, bytes));
             }
@@ -120,15 +205,17 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         Ok(segments)
     }
 
-    /// Get the delete bitmap for a segment (returns a clone).
+    /// Get the delete bitmap for a segment (returns a clone). A marked row
+    /// is ended: it is history, or a purge removed it.
     pub fn delete_bitmap(&self, collection: &str, segment_id: u32) -> Option<DeleteBitmap> {
         let guard = self.collections.read().ok()?;
         let state_arc = guard.get(collection)?;
         let s = state_arc.lock().ok()?;
-        s.mutation.delete_bitmap(segment_id as u64).cloned()
+        s.mutation.delete_bitmap(u64::from(segment_id)).cloned()
     }
 
-    /// Row count across all segments + memtable for a collection.
+    /// Stored rows across all segments + memtable for a collection: current
+    /// rows and ended rows kept as history.
     pub fn row_count(&self, collection: &str) -> usize {
         let Ok(guard) = self.collections.read() else {
             return 0;
@@ -139,13 +226,15 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         let Ok(s) = state_arc.lock() else {
             return 0;
         };
-        let seg_rows: u64 = s
-            .segments
-            .iter()
-            .filter(|m| m.fully_deleted_at_ms.is_none())
-            .map(|m| m.row_count)
-            .sum();
+        let seg_rows: u64 = s.segments.iter().map(|m| m.row_count).sum();
         seg_rows as usize + s.mutation.memtable().row_count()
+    }
+
+    /// Number of current rows: one per bound primary key.
+    pub fn live_row_count(&self, collection: &str) -> Result<usize, LiteError> {
+        let state_arc = self.lookup(collection)?;
+        let s = Self::lock_state(&state_arc)?;
+        Ok(s.mutation.live_row_count())
     }
 
     /// Whether a collection has bitemporal tracking enabled.

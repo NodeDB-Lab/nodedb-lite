@@ -5,15 +5,18 @@
 //! `Namespace::GraphHistory`.
 //!
 //! History key layout:
-//!   `{collection}:{edge_id_str}:{system_from_ms_8be}`
+//!   `{collection}:{edge_id_str}:{system_from_8be}`
 //!
 //! History value layout:
-//!   `{edge_props_msgpack}{valid_from_ms_8be}{valid_until_ms_8be}{system_to_ms_8be}`
+//!   `{edge_props_msgpack}{valid_from_ms_8be}{valid_until_ms_8be}{system_to_8be}`
 //!
-//! `system_to_ms = SYSTEM_TO_CURRENT` (= `i64::MAX as u64`) encodes
+//! `system_from` and `system_to` are system-time ordinals in nanoseconds,
+//! as Origin stamps them. Valid time stays in milliseconds.
+//!
+//! `system_to = SYSTEM_TO_CURRENT` (= `i64::MAX as u64`) encodes
 //! "still current": the row is not deleted. Using `i64::MAX as u64` (rather
-//! than `u64::MAX`) keeps every timestamp representable as an `i64` while
-//! remaining distinguishable from any real deletion timestamp.
+//! than `u64::MAX`) keeps every ordinal representable as an `i64` while
+//! remaining distinguishable from any real deletion ordinal.
 //!
 //! The valid time `[valid_from_ms, valid_until_ms)` is closed-open and holds
 //! two's-complement big-endian `i64`s. `valid_until_ms = i64::MAX` leaves it
@@ -31,15 +34,16 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 /// Meta key prefix for the graph bitemporal flag.
 const META_GRAPH_BITEMPORAL_PREFIX: &str = "graph_bitemporal:";
 
-/// Trailer size appended to every history value: 8-byte big-endian system_to_ms.
+/// Trailer size appended to every history value: the 8-byte big-endian
+/// `system_to` ordinal.
 const HISTORY_TRAILER_LEN: usize = 8;
 
-/// Size of the valid-time pair stored before the `system_to_ms` trailer.
+/// Size of the valid-time pair stored before the `system_to` trailer.
 const VALID_TIME_LEN: usize = 16;
 
-/// Sentinel value for `system_to_ms` that marks an edge as "still current"
-/// (not yet deleted).  Equal to `i64::MAX as u64` so it remains within the
-/// positive `i64` range while being larger than any realistic wall-clock ms.
+/// Sentinel value for `system_to` that marks an edge as "still current"
+/// (not yet deleted). Equal to `i64::MAX as u64` so it remains within the
+/// positive `i64` range while being larger than any real ordinal.
 pub(crate) const SYSTEM_TO_CURRENT: u64 = i64::MAX as u64;
 
 /// An edge version's valid time `[from_ms, until_ms)`, ms since epoch.
@@ -52,13 +56,13 @@ pub struct EdgeValidTime {
 impl EdgeValidTime {
     /// The valid time an edge write names, with the defaults Origin applies.
     ///
-    /// `from_ms: None` takes `system_from_ms`, the write's own time.
-    /// `until_ms: None` leaves the valid time open. `until_ms` without
-    /// `from_ms` is refused, and so is an empty interval.
+    /// `from_ms: None` takes the millisecond of `system_from`, the write's
+    /// own system-time ordinal. `until_ms: None` leaves the valid time open.
+    /// `until_ms` without `from_ms` is refused, and so is an empty interval.
     pub fn resolve(
         from_ms: Option<i64>,
         until_ms: Option<i64>,
-        system_from_ms: i64,
+        system_from: i64,
     ) -> Result<Self, LiteError> {
         if from_ms.is_none() && until_ms.is_some() {
             return Err(LiteError::BadRequest {
@@ -66,7 +70,7 @@ impl EdgeValidTime {
             });
         }
         let valid = Self {
-            from_ms: from_ms.unwrap_or(system_from_ms),
+            from_ms: from_ms.unwrap_or_else(|| nodedb_types::ordinal_to_ms(system_from)),
             until_ms: until_ms.unwrap_or(i64::MAX),
         };
         if valid.until_ms <= valid.from_ms {
@@ -90,9 +94,10 @@ impl EdgeValidTime {
 /// One stored version of an edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdgeVersion {
-    pub system_from_ms: i64,
-    /// `None` while the version is current.
-    pub system_to_ms: Option<i64>,
+    /// The system-time ordinal the version starts at, in nanoseconds.
+    pub system_from: i64,
+    /// The ordinal the version ends at. `None` while the version is current.
+    pub system_to: Option<i64>,
     pub valid: EdgeValidTime,
     /// The edge's `src`, `dst`, `label` and properties.
     pub properties: Value,
@@ -126,13 +131,13 @@ pub async fn set_bitemporal<S: StorageEngine>(
 /// The history write that records an edge's insertion.
 ///
 /// `edge_key` is the string form of the edge's id. `props_value` holds the
-/// edge's `src`, `dst`, `label` and properties. The version starts at
-/// `system_from_ms` and stays current.
+/// edge's `src`, `dst`, `label` and properties. The version starts at the
+/// ordinal `system_from` and stays current.
 pub fn edge_insert_op(
     collection: &str,
     edge_key: &str,
     props_value: &Value,
-    system_from_ms: i64,
+    system_from: i64,
     valid: EdgeValidTime,
 ) -> Result<WriteOp, LiteError> {
     let mut value = zerompk::to_msgpack_vec(props_value).map_err(|e| LiteError::Serialization {
@@ -143,13 +148,13 @@ pub fn edge_insert_op(
     value.extend_from_slice(&SYSTEM_TO_CURRENT.to_be_bytes());
     Ok(WriteOp::Put {
         ns: Namespace::GraphHistory,
-        key: history_key(collection, edge_key, system_from_ms),
+        key: history_key(collection, edge_key, system_from),
         value,
     })
 }
 
-/// The history writes that end an edge's current versions at
-/// `system_to_ms`.
+/// The history writes that end an edge's current versions at the ordinal
+/// `system_to`.
 ///
 /// Reads the edge's history rows and rewrites the trailer of each current
 /// one. An edge with no current version needs no write.
@@ -157,7 +162,7 @@ pub async fn edge_delete_ops<S: StorageEngine>(
     storage: &S,
     collection: &str,
     edge_key: &str,
-    system_to_ms: i64,
+    system_to: i64,
 ) -> Result<Vec<WriteOp>, LiteError> {
     let prefix = edge_history_prefix(collection, edge_key);
     let entries = storage
@@ -171,7 +176,7 @@ pub async fn edge_delete_ops<S: StorageEngine>(
         }
         let payload_end = value.len() - HISTORY_TRAILER_LEN;
         let mut new_value = value[..payload_end].to_vec();
-        new_value.extend_from_slice(&(system_to_ms as u64).to_be_bytes());
+        new_value.extend_from_slice(&(system_to as u64).to_be_bytes());
         ops.push(WriteOp::Put {
             ns: Namespace::GraphHistory,
             key,
@@ -219,7 +224,7 @@ pub(crate) fn decode_valid_time(value: &[u8]) -> Option<EdgeValidTime> {
     })
 }
 
-/// Decode one history row. `key_tail` is the 8-byte `system_from_ms` that
+/// Decode one history row. `key_tail` is the 8-byte `system_from` that
 /// follows the edge's key prefix.
 fn decode_version(key_tail: &[u8], value: &[u8]) -> Result<EdgeVersion, LiteError> {
     let corrupt = |what: &str| LiteError::Corrupted {
@@ -234,20 +239,21 @@ fn decode_version(key_tail: &[u8], value: &[u8]) -> Result<EdgeVersion, LiteErro
     let properties = zerompk::from_msgpack::<Value>(&value[..props_end])
         .map_err(|e| corrupt(&format!("properties do not decode: {e}")))?;
     Ok(EdgeVersion {
-        system_from_ms: u64::from_be_bytes(system_from) as i64,
-        system_to_ms: (system_to != SYSTEM_TO_CURRENT).then_some(system_to as i64),
+        system_from: u64::from_be_bytes(system_from) as i64,
+        system_to: (system_to != SYSTEM_TO_CURRENT).then_some(system_to as i64),
         valid,
         properties,
     })
 }
 
-/// Purge history rows for `collection` where `system_to_ms < cutoff_ms`.
+/// Purge history rows for `collection` whose `system_to` ordinal is below
+/// the ordinal `cutoff`.
 ///
 /// Returns the number of history entries deleted.
 pub async fn purge_edge_history_before<S: StorageEngine>(
     storage: &S,
     collection: &str,
-    cutoff_ms: i64,
+    cutoff: i64,
 ) -> Result<u64, LiteError> {
     let prefix = collection_history_prefix(collection);
     let entries = storage
@@ -258,7 +264,7 @@ pub async fn purge_edge_history_before<S: StorageEngine>(
     for (key, value) in &entries {
         if let Some(system_to) = extract_system_to(value)
             && system_to < SYSTEM_TO_CURRENT
-            && (system_to as i64) < cutoff_ms
+            && (system_to as i64) < cutoff
         {
             to_delete.push(key.clone());
         }
@@ -279,10 +285,10 @@ pub async fn purge_edge_history_before<S: StorageEngine>(
     Ok(count)
 }
 
-/// Compose history key: `{collection}:{edge_key}:{system_from_ms_8be}`.
-fn history_key(collection: &str, edge_key: &str, system_from_ms: i64) -> Vec<u8> {
+/// Compose history key: `{collection}:{edge_key}:{system_from_8be}`.
+fn history_key(collection: &str, edge_key: &str, system_from: i64) -> Vec<u8> {
     let mut key = edge_history_prefix(collection, edge_key);
-    key.extend_from_slice(&(system_from_ms as u64).to_be_bytes());
+    key.extend_from_slice(&(system_from as u64).to_be_bytes());
     key
 }
 
@@ -302,7 +308,7 @@ fn collection_history_prefix(collection: &str) -> Vec<u8> {
     prefix
 }
 
-/// Extract the `system_to_ms` trailer from a history value.
+/// Extract the `system_to` ordinal trailer from a history value.
 fn extract_system_to(value: &[u8]) -> Option<u64> {
     if value.len() < HISTORY_TRAILER_LEN {
         return None;
@@ -325,7 +331,7 @@ mod tests {
 
     #[test]
     fn history_key_ordering() {
-        // Earlier system_from_ms should sort before later one under the same edge_key.
+        // An earlier system_from sorts before a later one under one edge_key.
         let k1 = history_key("social", "a->b:follows", 1_000);
         let k2 = history_key("social", "a->b:follows", 2_000);
         assert!(k1 < k2);
@@ -342,8 +348,8 @@ mod tests {
         assert_eq!(extract_system_to(&value), Some(SYSTEM_TO_CURRENT));
         assert_eq!(decode_valid_time(&value), Some(valid));
         let version = decode_version(&100u64.to_be_bytes(), &value).unwrap();
-        assert_eq!(version.system_from_ms, 100);
-        assert_eq!(version.system_to_ms, None);
+        assert_eq!(version.system_from, 100);
+        assert_eq!(version.system_to, None);
         assert_eq!(version.properties, Value::Null);
     }
 
@@ -355,7 +361,8 @@ mod tests {
 
     #[test]
     fn valid_time_defaults_to_the_write_time_and_stays_open() {
-        let valid = EdgeValidTime::resolve(None, None, 42).unwrap();
+        // The write's ordinal 42_000_123 falls in millisecond 42.
+        let valid = EdgeValidTime::resolve(None, None, 42_000_123).unwrap();
         assert_eq!(
             valid,
             EdgeValidTime {

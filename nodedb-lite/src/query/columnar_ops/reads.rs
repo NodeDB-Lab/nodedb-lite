@@ -4,10 +4,12 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use nodedb_columnar::VersionCut;
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::ComputedColumn;
 use nodedb_query::scan_filter::ScanFilter;
-use nodedb_types::SurrogateBitmap;
+use nodedb_types::columnar::schema::TS_SYSTEM;
+use nodedb_types::{SurrogateBitmap, SystemTimeScope};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -28,14 +30,58 @@ pub struct ScanParams {
     /// column names, so a computed key (`SortKeySpec::as_column() == None`) has
     /// no name to match and is skipped, exactly as the Origin executor does.
     pub sort_keys: Vec<SortKeySpec>,
-    pub system_as_of_ms: Option<i64>,
+    /// The row versions the scan reads. [`scan_cut`] builds it.
+    pub cut: VersionCut,
     pub valid_at_ms: Option<i64>,
     pub prefilter: Option<SurrogateBitmap>,
     pub computed_columns: Vec<u8>,
 }
 
+/// The version cut a read of `collection` at `scope` selects.
+///
+/// `Current` reads the newest version of each key. On a bitemporal
+/// collection, `AsOf(ms)` reads at the last ordinal of `ms`, and
+/// `AllVersions` reads every retained version. A temporal scope on a
+/// collection that is not bitemporal, and a `Pinned` or `TxnSnapshot`
+/// scope, answer `LiteError::Unsupported`.
+pub fn scan_cut<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    scope: SystemTimeScope,
+) -> Result<VersionCut, LiteError> {
+    match scope {
+        SystemTimeScope::Current => Ok(VersionCut::Current),
+        SystemTimeScope::Pinned { .. } | SystemTimeScope::TxnSnapshot { .. } => {
+            Err(LiteError::Unsupported {
+                detail: format!(
+                    "columnar read of '{collection}' at {scope:?}: Lite pins no statement \
+                     cut and keeps no transaction snapshot"
+                ),
+            })
+        }
+        SystemTimeScope::AsOf(_) | SystemTimeScope::AllVersions => {
+            if engine.columnar.schema(collection).is_none() {
+                return Err(LiteError::collection_not_found("columnar", collection));
+            }
+            if !engine.columnar.is_bitemporal(collection) {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "AS OF SYSTEM TIME on columnar collection '{collection}': the \
+                         collection is not bitemporal; create it WITH (bitemporal=true) to \
+                         keep its history"
+                    ),
+                });
+            }
+            Ok(VersionCut::of_scope(scope))
+        }
+    }
+}
+
 /// Columnar Scan: filters, projection, sort, limit — with bitemporal and
 /// prefilter support.
+///
+/// An all-versions read appends the `_ts_system` column, each version's
+/// system-time ordinal, and orders the rows ascending by it.
 pub async fn scan<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -46,7 +92,7 @@ pub async fn scan<S: StorageEngine>(
         limit,
         filters_bytes,
         sort_keys,
-        system_as_of_ms: _system_as_of_ms,
+        cut,
         valid_at_ms,
         prefilter,
         computed_columns,
@@ -56,7 +102,11 @@ pub async fn scan<S: StorageEngine>(
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
-    let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+    let all_versions = matches!(cut, VersionCut::All);
+    let mut col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+    if all_versions && !col_names.iter().any(|n| n == TS_SYSTEM) {
+        col_names.push(TS_SYSTEM.to_string());
+    }
 
     let filters: Vec<ScanFilter> = if filters_bytes.is_empty() {
         Vec::new()
@@ -74,18 +124,22 @@ pub async fn scan<S: StorageEngine>(
         })?
     };
 
-    let _is_bitemporal = engine.columnar.is_bitemporal(collection);
-
-    // For bitemporal-aware scan we need segment metadata. We obtain rows with
-    // system_as_of filtering via list_rows_with_temporal when available. Since
-    // `list_rows` returns current-state rows (memtable + non-deleted segments),
-    // the bitemporal as-of filter is applied at segment level inside the engine.
-    // For Lite, list_rows already skips fully-deleted segments. We apply the
-    // system_as_of cutoff post-hoc on the segment system_time_from_ms metadata:
-    // rows from segments with system_time_from_ms > system_as_of_ms are excluded
-    // (segments flushed after the as-of point didn't exist yet). This is an
-    // approximation valid for Lite's granularity (segment-level system time).
-    let raw_rows = engine.columnar.list_rows(collection).await?;
+    // The engine selects each version through the shared visibility rules.
+    let mut versions = engine.columnar.scan_versions(collection, cut).await?;
+    if all_versions {
+        versions.sort_by_key(|row| row.sys_from);
+    }
+    let stamp_column = all_versions && schema.columns.len() < col_names.len();
+    let raw_rows: Vec<Vec<Value>> = versions
+        .into_iter()
+        .map(|row| {
+            let mut values = row.values;
+            if stamp_column {
+                values.push(Value::Integer(row.sys_from));
+            }
+            values
+        })
+        .collect();
     let crs = engine.crs_context();
 
     // valid_at_ms filtering: look for _ts_valid_from / _ts_valid_until columns.
@@ -227,7 +281,7 @@ pub async fn materialize_scan<S: StorageEngine>(
     collection: &str,
     cursor: &[u8],
     count: usize,
-    _system_as_of_ms: Option<i64>,
+    cut: VersionCut,
 ) -> Result<QueryResult, LiteError> {
     let schema = engine
         .columnar
@@ -235,9 +289,14 @@ pub async fn materialize_scan<S: StorageEngine>(
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-    let _is_bitemporal = engine.columnar.is_bitemporal(collection);
 
-    let all_rows = engine.columnar.list_rows(collection).await?;
+    let all_rows: Vec<Vec<Value>> = engine
+        .columnar
+        .scan_versions(collection, cut)
+        .await?
+        .into_iter()
+        .map(|row| row.values)
+        .collect();
 
     // Cursor is a msgpack-encoded row index (u64).
     let cursor_offset: u64 = if cursor.is_empty() {
@@ -257,13 +316,6 @@ pub async fn materialize_scan<S: StorageEngine>(
         if page.len() >= count {
             break;
         }
-
-        // bitemporal as-of filtering: rows from segments flushed after as-of
-        // are excluded. Since list_rows doesn't expose per-row system timestamps
-        // in Lite, we skip this sub-filter when as-of equals current state
-        // (which is the common case). Bitemporal collections that need strict
-        // as-of materialization flush first then scan.
-        let _ = _is_bitemporal;
 
         let obj = row_to_object(&col_names, &row);
         let bytes = zerompk::to_msgpack_vec(&obj).map_err(|e| LiteError::Serialization {
@@ -361,6 +413,114 @@ mod tests {
         assert_eq!(payload[7], 0xc4);
         assert_eq!(payload[8], 5);
         assert_eq!(&payload[9..], b"hello");
+    }
+
+    fn params(cut: VersionCut) -> ScanParams {
+        ScanParams {
+            projection: Vec::new(),
+            limit: 0,
+            filters_bytes: Vec::new(),
+            sort_keys: Vec::new(),
+            cut,
+            valid_at_ms: None,
+            prefilter: None,
+            computed_columns: Vec::new(),
+        }
+    }
+
+    async fn seeded(bitemporal: bool) -> LiteQueryEngine<crate::PagedbStorageMem> {
+        use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema};
+        let engine = crate::query::engine::test_engine().await;
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("v", ColumnType::Int64),
+        ])
+        .expect("schema");
+        engine
+            .columnar
+            .create_collection("c", schema, ColumnarProfile::Plain, bitemporal)
+            .await
+            .expect("create");
+        // Written in millisecond 1_000, updated in millisecond 2_000.
+        let at_ms = |ms: i64| ms * nodedb_types::NANOS_PER_MS + 7;
+        engine
+            .columnar
+            .insert("c", &[Value::Integer(1), Value::Integer(10)], at_ms(1_000))
+            .expect("insert");
+        engine
+            .columnar
+            .update(
+                "c",
+                &Value::Integer(1),
+                &[Value::Integer(1), Value::Integer(20)],
+                at_ms(2_000),
+            )
+            .expect("update");
+        engine
+    }
+
+    /// `AS OF SYSTEM TIME` on a bitemporal collection reads the version of
+    /// its millisecond. `AS OF SYSTEM TIME NULL` reads every version with
+    /// its `_ts_system` ordinal, oldest first.
+    #[tokio::test]
+    async fn bitemporal_scan_reads_at_the_cut() {
+        let engine = seeded(true).await;
+        let read = |scope| {
+            let engine = &engine;
+            async move {
+                let cut = scan_cut(engine, "c", scope).expect("cut");
+                scan(engine, "c", params(cut)).await.expect("scan")
+            }
+        };
+        let before = read(SystemTimeScope::AsOf(999)).await;
+        assert!(before.rows.is_empty(), "nothing existed before the insert");
+        let first = read(SystemTimeScope::AsOf(1_000)).await;
+        assert_eq!(first.rows, vec![vec![Value::Integer(1), Value::Integer(10)]]);
+        let current = read(SystemTimeScope::Current).await;
+        assert_eq!(current.rows, vec![vec![Value::Integer(1), Value::Integer(20)]]);
+
+        let all = read(SystemTimeScope::AllVersions).await;
+        assert_eq!(all.columns, vec!["id", "v", TS_SYSTEM]);
+        assert_eq!(
+            all.rows,
+            vec![
+                vec![
+                    Value::Integer(1),
+                    Value::Integer(10),
+                    Value::Integer(1_000 * nodedb_types::NANOS_PER_MS + 7)
+                ],
+                vec![
+                    Value::Integer(1),
+                    Value::Integer(20),
+                    Value::Integer(2_000 * nodedb_types::NANOS_PER_MS + 7)
+                ],
+            ]
+        );
+    }
+
+    /// A temporal scope on a collection that is not bitemporal, and a pinned
+    /// cut, answer `Unsupported`.
+    #[tokio::test]
+    async fn temporal_scope_outside_bitemporal_is_unsupported() {
+        let plain = seeded(false).await;
+        for scope in [SystemTimeScope::AsOf(1_000), SystemTimeScope::AllVersions] {
+            assert!(matches!(
+                scan_cut(&plain, "c", scope),
+                Err(LiteError::Unsupported { .. })
+            ));
+        }
+        let bitemporal = seeded(true).await;
+        assert!(matches!(
+            scan_cut(
+                &bitemporal,
+                "c",
+                SystemTimeScope::Pinned {
+                    ordinal: 1,
+                    cut_marker: 0
+                }
+            ),
+            Err(LiteError::Unsupported { .. })
+        ));
     }
 
     #[test]
