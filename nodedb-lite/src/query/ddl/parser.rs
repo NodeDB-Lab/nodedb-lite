@@ -12,20 +12,38 @@ use crate::error::LiteError;
 pub(crate) fn parse_strict_create_sql(
     sql: &str,
 ) -> Result<(String, nodedb_types::columnar::StrictSchema), LiteError> {
+    let (name, columns) = parse_create_columns(sql)?;
+    Ok((name, strict_schema(columns, false)?))
+}
+
+pub(super) fn parse_strict_schema(
+    sql: &str,
+    bitemporal: bool,
+) -> Result<nodedb_types::columnar::StrictSchema, LiteError> {
+    strict_schema(parse_columns(sql)?, bitemporal)
+}
+
+fn strict_schema(
+    mut columns: Vec<nodedb_types::columnar::ColumnDef>,
+    bitemporal: bool,
+) -> Result<nodedb_types::columnar::StrictSchema, LiteError> {
     use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
 
-    let (name, mut columns) = parse_create_columns(sql)?;
-    if !columns.iter().any(|c| c.primary_key) {
+    if !columns.iter().any(|column| column.primary_key) {
         columns.insert(
             0,
             ColumnDef::required("_rowid", ColumnType::Int64).with_primary_key(),
         );
     }
-    let schema = StrictSchema::new(columns).map_err(|e| LiteError::Query(e.to_string()))?;
-    Ok((name, schema))
+    let schema = if bitemporal {
+        StrictSchema::new_bitemporal(columns)
+    } else {
+        StrictSchema::new(columns)
+    };
+    schema.map_err(|error| LiteError::Query(error.to_string()))
 }
 
-pub(super) fn parse_create_columns(
+fn parse_create_columns(
     sql: &str,
 ) -> Result<(String, Vec<nodedb_types::columnar::ColumnDef>), LiteError> {
     // Extract collection name: word after "CREATE COLLECTION".
@@ -49,6 +67,12 @@ pub(super) fn parse_create_columns(
         return Err(LiteError::Query("missing collection name".into()));
     }
 
+    Ok((name, parse_columns(sql)?))
+}
+
+pub(super) fn parse_columns(
+    sql: &str,
+) -> Result<Vec<nodedb_types::columnar::ColumnDef>, LiteError> {
     // Extract column definitions between parentheses.
     let paren_start = sql.find('(').ok_or(LiteError::Query(
         "expected column definitions in parentheses".into(),
@@ -88,7 +112,7 @@ pub(super) fn parse_create_columns(
         return Err(LiteError::Query("at least one column required".into()));
     }
 
-    Ok((name, columns))
+    Ok(columns)
 }
 
 /// Split a string by commas at the top level (not inside parentheses).

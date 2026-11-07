@@ -275,18 +275,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         default_engine: DefaultEngine,
     ) -> Result<QueryResult, LiteError> {
         let name = name.to_lowercase();
+        let bitemporal = wants_bitemporal(options, flags);
 
         if let Some(engine) = requested_engine(engine, options) {
             return match engine.as_str() {
-                "strict" | "document_strict" => self.handle_create_strict(sql).await,
-                "columnar" => self.handle_create_columnar(sql).await,
-                "kv" => self.handle_create_kv(sql).await,
-                "timeseries" => {
-                    self.handle_create_timeseries(sql, wants_bitemporal(options, flags))
-                        .await
+                "strict" | "document_strict" => {
+                    self.handle_create_strict(sql, &name, bitemporal).await
                 }
+                "columnar" => self.handle_create_columnar(sql, &name, bitemporal).await,
+                "kv" => self.handle_create_kv(sql, &name, bitemporal).await,
+                "timeseries" => self.handle_create_timeseries(sql, bitemporal).await,
                 "document" | "document_schemaless" => {
-                    if wants_bitemporal(options, flags) {
+                    if bitemporal {
                         self.handle_create_bitemporal_document(&name).await
                     } else {
                         self.handle_create_document(&name).await
@@ -299,9 +299,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
 
         match default_engine {
-            DefaultEngine::Strict => self.handle_create_strict(sql).await,
+            DefaultEngine::Strict => self.handle_create_strict(sql, &name, bitemporal).await,
             DefaultEngine::Document => {
-                if wants_bitemporal(options, flags) {
+                if bitemporal {
                     self.handle_create_bitemporal_document(&name).await
                 } else {
                     self.handle_create_document(&name).await
@@ -310,3 +310,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "creation_temporal_tests.rs"]
+mod creation_temporal_tests;

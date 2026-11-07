@@ -7,15 +7,22 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::parser::parse_strict_create_sql;
+use super::parser::parse_strict_schema;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Handle: `CREATE COLLECTION <name> (<col_defs>) WITH storage = 'kv' [, ttl = ...]`
     pub(in crate::query) async fn handle_create_kv(
         &self,
         sql: &str,
+        name: &str,
+        bitemporal: bool,
     ) -> Result<QueryResult, LiteError> {
-        let (name, schema) = parse_strict_create_sql(sql)?;
+        if bitemporal {
+            return Err(LiteError::Unsupported {
+                detail: format!("KV collection '{name}' does not support bitemporal history"),
+            });
+        }
+        let schema = parse_strict_schema(sql, false)?;
 
         // Validate: exactly one PRIMARY KEY column required.
         let pk_columns: Vec<_> = schema.columns.iter().filter(|c| c.primary_key).collect();
@@ -57,7 +64,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // outer fn is already `async`, so we just `.await` directly —
         // no `block_in_place` / `block_on` dance is needed.
         let meta = crate::nodedb::collection::ddl::CollectionMeta {
-            name: name.clone(),
+            name: name.to_string(),
             collection_type: "kv".to_string(),
             created_at_ms: crate::runtime::now_millis(),
             fields: config

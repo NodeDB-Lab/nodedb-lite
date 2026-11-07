@@ -8,16 +8,18 @@ use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
 use super::identity::with_columnar_identity;
-use super::parser::parse_create_columns;
+use super::parser::parse_columns;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Handle: CREATE COLLECTION <name> (<col_defs>) WITH storage = 'columnar'
     pub(in crate::query) async fn handle_create_columnar(
         &self,
         sql: &str,
+        name: &str,
+        bitemporal: bool,
     ) -> Result<QueryResult, LiteError> {
         // Reuse the same parser as strict — column defs are the same syntax.
-        let (name, columns) = parse_create_columns(sql)?;
+        let columns = parse_columns(sql)?;
 
         let declared_primary_key = columns
             .iter()
@@ -60,10 +62,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             nodedb_types::columnar::ColumnarProfile::Plain
         };
 
-        // Check for WITH (bitemporal=true) in the DDL.
-        let bitemporal = upper.contains("BITEMPORAL")
-            && (upper.contains("TRUE") || upper.contains("=TRUE") || upper.contains("= TRUE"));
-
         // Derive the exact engine type for the sync descriptor: the spatial
         // profile registers on Origin as a spatial collection (R-tree), the
         // plain profile as columnar. Capture the column list before the schema
@@ -81,16 +79,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .collect();
 
         self.columnar
-            .create_collection(&name, columnar_schema, profile, bitemporal)
+            .create_collection(name, columnar_schema, profile, bitemporal)
             .await?;
 
-        self.register_columnar_collection(&name);
+        self.register_columnar_collection(name);
 
         // Persist a CollectionMeta so the sync layer can announce this
         // lite-only collection to Origin (columnar/spatial creates otherwise
         // leave no metadata for `get_collection_meta` to read).
         self.persist_engine_collection_meta(
-            &name,
+            name,
             collection_type,
             fields,
             bitemporal,

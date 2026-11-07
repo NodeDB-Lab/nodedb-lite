@@ -7,20 +7,22 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::parser::parse_strict_create_sql;
+use super::parser::parse_strict_schema;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Handle: CREATE COLLECTION <name> (<col_defs>) WITH storage = 'strict'
     pub(in crate::query) async fn handle_create_strict(
         &self,
         sql: &str,
+        name: &str,
+        bitemporal: bool,
     ) -> Result<QueryResult, LiteError> {
-        let (name, schema) = parse_strict_create_sql(sql)?;
+        let schema = parse_strict_schema(sql, bitemporal)?;
 
-        self.strict.create_collection(&name, schema).await?;
+        self.strict.create_collection(name, schema).await?;
 
         // Register the new collection in the query engine.
-        self.register_strict_collection(&name);
+        self.register_strict_collection(name);
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -54,3 +56,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         })
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "strict_history_tests.rs"]
+mod strict_history_tests;
