@@ -15,7 +15,9 @@ use crate::query::engine::LiteQueryEngine;
 use crate::query::engine_read::continuous_aggregate_refusal;
 use crate::query::returning::refuse_returning;
 use crate::query::visitor::adapter::basic::{lower_delete, lower_insert, lower_update};
-use crate::query::visitor::dml::{lower_insert_select, lower_merge, lower_update_from};
+use crate::query::visitor::dml::{
+    lower_insert_select, lower_merge, lower_update_from, lower_upsert,
+};
 use crate::query::visitor::kv_dml::{lower_kv_delete, lower_kv_update};
 use crate::query::visitor::timeseries::lower_timeseries_ingest;
 use crate::storage::engine::StorageEngine;
@@ -35,19 +37,7 @@ pub(super) fn upsert<'a, S: StorageEngine + 'a>(
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     args: UpsertVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_insert(
-        engine,
-        permit,
-        InsertVisitArgs {
-            collection: args.collection,
-            engine: args.engine,
-            route: args.route,
-            rows: args.rows,
-            if_absent: true,
-            column_schema: args.column_schema,
-            primary_key: args.primary_key,
-        },
-    )
+    lower_upsert(engine, permit, args)
 }
 
 pub(super) struct UpdateRequest<'a> {

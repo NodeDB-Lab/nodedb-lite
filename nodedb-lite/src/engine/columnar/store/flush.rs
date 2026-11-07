@@ -164,74 +164,15 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
-    use async_trait::async_trait;
-    use nodedb_types::Namespace;
     use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema};
     use nodedb_types::value::Value;
 
-    use crate::PagedbStorageMem;
+    use super::super::segment_test_storage::SegmentFaultStorage;
     use crate::engine::columnar::ColumnarEngine;
-    use crate::error::LiteError;
     use crate::query::engine::{test_governor, test_scoped_memory};
-    use crate::storage::engine::{KvPair, StorageEngine, WriteOp};
-
-    /// In-memory storage that refuses segment byte writes while
-    /// `fail_segments` is set.
-    struct SegmentFaultStorage {
-        inner: PagedbStorageMem,
-        fail_segments: AtomicBool,
-    }
-
-    #[async_trait]
-    impl StorageEngine for SegmentFaultStorage {
-        async fn get(&self, ns: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, LiteError> {
-            self.inner.get(ns, key).await
-        }
-        async fn put(&self, ns: Namespace, key: &[u8], value: &[u8]) -> Result<(), LiteError> {
-            let segment = ns == Namespace::Columnar && key.windows(5).any(|w| w == b":seg:");
-            if segment && self.fail_segments.load(Ordering::SeqCst) {
-                return Err(LiteError::Storage {
-                    detail: "injected segment write error".into(),
-                });
-            }
-            self.inner.put(ns, key, value).await
-        }
-        async fn delete(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
-            self.inner.delete(ns, key).await
-        }
-        async fn scan_prefix(
-            &self,
-            ns: Namespace,
-            prefix: &[u8],
-        ) -> Result<Vec<KvPair>, LiteError> {
-            self.inner.scan_prefix(ns, prefix).await
-        }
-        async fn scan_range(
-            &self,
-            ns: Namespace,
-            start: &[u8],
-            limit: usize,
-        ) -> Result<Vec<KvPair>, LiteError> {
-            self.inner.scan_range(ns, start, limit).await
-        }
-        async fn scan_range_bounded(
-            &self,
-            ns: Namespace,
-            start: Option<&[u8]>,
-            end: Option<&[u8]>,
-            limit: Option<usize>,
-        ) -> Result<Vec<KvPair>, LiteError> {
-            self.inner.scan_range_bounded(ns, start, end, limit).await
-        }
-        async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
-            self.inner.batch_write(ops).await
-        }
-        async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {
-            self.inner.count(ns).await
-        }
-    }
+    use crate::storage::engine::StorageEngine;
 
     fn row(i: i64) -> Vec<Value> {
         vec![Value::Integer(i), Value::Integer(i * 10)]
@@ -250,10 +191,7 @@ mod tests {
     /// segment names the missing blob, in memory or after a restore.
     #[tokio::test]
     async fn a_failed_segment_write_leaves_the_engine_unchanged() {
-        let storage = Arc::new(SegmentFaultStorage {
-            inner: PagedbStorageMem::open_in_memory().await.expect("storage"),
-            fail_segments: AtomicBool::new(false),
-        });
+        let storage = Arc::new(SegmentFaultStorage::open().await);
         let governor = test_governor();
         let memory = || test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar);
         let engine = ColumnarEngine::new(Arc::clone(&storage), memory());

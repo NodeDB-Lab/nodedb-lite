@@ -27,8 +27,11 @@ mod mutate;
 mod persist;
 mod read;
 mod schema;
+#[cfg(test)]
+mod segment_test_storage;
 mod segments;
 mod state;
+mod upsert;
 
 pub use compact::MaintenanceOutcome;
 pub use read::VersionedRow;

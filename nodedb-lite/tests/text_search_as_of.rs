@@ -375,3 +375,59 @@ async fn strict_truncate_preserves_prior_text() {
         ["gone"]
     );
 }
+
+#[tokio::test]
+async fn sql_upsert_keeps_old_text_and_omitted_fields_after_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("upsert_text.db");
+    let db = open(&path).await;
+    db.execute_sql("CREATE COLLECTION overlays WITH (bitemporal=true)", &[])
+        .await
+        .expect("create");
+    db.execute_sql(
+        "UPSERT INTO overlays (id, body, kept) VALUES ('a', 'alpha', 7)",
+        &[],
+    )
+    .await
+    .expect("insert");
+    assert_eq!(
+        ids(&db, &text_sql("overlays", "alpha", "")).await,
+        vec!["a"]
+    );
+    let cut = cut_between().await;
+    db.execute_sql("UPSERT INTO overlays (id, body) VALUES ('a', 'beta')", &[])
+        .await
+        .expect("overlay");
+    db.flush().await.expect("flush");
+    drop(db);
+    let db = open(&path).await;
+    assert!(
+        ids(&db, &text_sql("overlays", "alpha", ""))
+            .await
+            .is_empty()
+    );
+    assert_eq!(ids(&db, &text_sql("overlays", "beta", "")).await, vec!["a"]);
+    assert_eq!(
+        ids(&db, &text_sql("overlays", "alpha", &at(cut))).await,
+        vec!["a"]
+    );
+    let current = db
+        .execute_sql("SELECT body, kept FROM overlays WHERE id = 'a'", &[])
+        .await
+        .expect("current");
+    assert_eq!(
+        current.rows,
+        vec![vec![Value::String("beta".into()), Value::Integer(7)]]
+    );
+    let past = db
+        .execute_sql(
+            &format!("SELECT body, kept FROM overlays AS OF SYSTEM TIME {cut}"),
+            &[],
+        )
+        .await
+        .expect("past");
+    assert_eq!(
+        past.rows,
+        vec![vec![Value::String("alpha".into()), Value::Integer(7)]]
+    );
+}

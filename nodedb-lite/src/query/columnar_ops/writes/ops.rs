@@ -16,7 +16,7 @@ use crate::storage::engine::StorageEngine;
 
 use super::super::reads::row_to_object;
 use super::payload::decode_payload;
-use super::rows::{apply_conflict_updates, find_row};
+use super::rows::apply_conflict_updates;
 
 /// Parameters for a columnar insert operation.
 pub struct InsertParams<'a> {
@@ -84,13 +84,6 @@ pub async fn insert<S: StorageEngine>(
         .iter()
         .map(|c| c.name.clone())
         .collect();
-    // The declared primary-key column, or column 0 when none is declared.
-    let pk_idx = effective_schema
-        .columns
-        .iter()
-        .position(|c| c.primary_key)
-        .unwrap_or(0);
-
     let defaults =
         crate::query::columnar_defaults::ColumnarDefaults::new(engine, &effective_schema.columns)?;
     let identity = crate::query::columnar_identity::IdentityPolicy::load(
@@ -144,36 +137,29 @@ pub async fn insert<S: StorageEngine>(
                 affected += 1;
             }
             ColumnarInsertIntent::Put => {
-                if on_conflict_updates.is_empty() {
-                    // Plain upsert: the insert ends the bound row of the key
-                    // at the new row's stamp (whole-row overwrite).
-                    engine.columnar.insert(collection, &row_values, stamp)?;
-                    inserted_rows.push(row_values);
-                    affected += 1;
-                } else {
-                    // Merge: read existing row, apply conflict updates, write merged.
-                    let existing = match row_values.get(pk_idx) {
-                        Some(pk) => find_row(engine, collection, pk).await?,
-                        None => None,
-                    };
-                    let merged = match existing {
-                        Some(existing) => {
-                            let incoming_obj = row_to_object(&col_names, &row_values);
-                            apply_conflict_updates(
-                                existing,
-                                &incoming_obj,
-                                on_conflict_updates,
-                                &col_names,
-                                &engine.crs_context(),
-                            )?
-                        }
-                        None => row_values,
-                    };
-                    // The insert ends the bound row of the key at `stamp`.
-                    engine.columnar.insert(collection, &merged, stamp)?;
-                    inserted_rows.push(merged);
-                    affected += 1;
-                }
+                let merged = engine
+                    .columnar
+                    .upsert_with(
+                        collection,
+                        &row_values,
+                        system_from.map(|first| first.saturating_add(row_idx as i64)),
+                        |stored| match stored.filter(|_| !on_conflict_updates.is_empty()) {
+                            Some(existing) => {
+                                let incoming_obj = row_to_object(&col_names, &row_values);
+                                apply_conflict_updates(
+                                    existing.to_vec(),
+                                    &incoming_obj,
+                                    on_conflict_updates,
+                                    &effective_schema.columns,
+                                    &engine.crs_context(),
+                                )
+                            }
+                            None => Ok(row_values.clone()),
+                        },
+                    )
+                    .await?;
+                inserted_rows.push(merged);
+                affected += 1;
             }
             ColumnarInsertIntent::Restore => return Err(restore_refused(collection)),
         }

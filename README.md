@@ -193,6 +193,8 @@ Nonrecursive CTEs and non-`LATERAL` derived tables reject positional column alia
 
 SQL temporal qualifiers apply across a statement. Independent cutoffs inside CTEs or subqueries are unsupported.
 
+SQL UPSERT accepts one document or columnar row per statement. Multirow UPSERT returns an unsupported error before mutation.
+
 See [docs/lite-support-matrix.md](docs/lite-support-matrix.md) for the full engine, SQL, and sync support matrix.
 
 ## Performance
