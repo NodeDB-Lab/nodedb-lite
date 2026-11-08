@@ -12,7 +12,7 @@
 use crate::engine::crdt::engine::PendingDelta;
 use crate::sync::array::PendingArrayOp;
 use crate::sync::outbound::columnar::PendingColumnarBatch;
-use crate::sync::outbound::fts::{PendingFtsDelete, PendingFtsIndex};
+use crate::sync::outbound::fts::PendingFtsOperation;
 use crate::sync::outbound::kv::PendingKvWrite;
 use crate::sync::outbound::spatial::{PendingSpatialDelete, PendingSpatialInsert};
 use crate::sync::outbound::timeseries::PendingTimeseriesBatch;
@@ -252,27 +252,31 @@ pub trait SyncDelegate: Send + Sync + 'static {
     ) -> Result<(), crate::error::LiteError>;
 
     // ── FTS ──────────────────────────────────────────────────────────────────
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending index entries, skipping in-flight.
-    async fn pending_fts_indexes(
+    /// Read one bounded operation prefix across fts inserts and deletes.
+    async fn pending_fts_operations(
         &self,
-    ) -> Result<Vec<(Vec<u8>, PendingFtsIndex)>, crate::error::LiteError>;
-    /// Record that an FTS index entry has been sent and is awaiting Origin ack.
-    async fn mark_fts_index_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_fts_index_in_flight(&self, batch_id: u64);
-    /// Delete the durable index entry directly (for un-encodable entries).
-    async fn acknowledge_fts_index(&self, durable_key: Vec<u8>);
+    ) -> Result<Vec<PendingFtsOperation>, crate::error::LiteError>;
 
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending FTS delete entries, skipping in-flight.
-    async fn pending_fts_deletes(
+    /// Atomically stamp the durable operation. False means an ACK already retired it.
+    async fn stamp_fts_operation(
         &self,
-    ) -> Result<Vec<(Vec<u8>, PendingFtsDelete)>, crate::error::LiteError>;
-    /// Record that an FTS delete entry has been sent and is awaiting Origin ack.
-    async fn mark_fts_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_fts_delete_in_flight(&self, batch_id: u64);
-    /// Delete the durable delete entry directly (for un-encodable entries).
-    async fn acknowledge_fts_delete(&self, durable_key: Vec<u8>);
+        operation: &mut PendingFtsOperation,
+    ) -> Result<bool, crate::error::LiteError>;
+
+    /// Register the stamped operation before sending its frame.
+    async fn mark_fts_operation_in_flight(
+        &self,
+        operation: &PendingFtsOperation,
+    ) -> Result<(), crate::error::LiteError>;
+
+    /// Commit the terminal ACK and exact pending deletion before removing in-flight state.
+    async fn acknowledge_fts_operation(
+        &self,
+        namespace: nodedb_types::Namespace,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError>;
 
     // ── Spatial ──────────────────────────────────────────────────────────────
     /// Drain up to `PUSH_DRAIN_LIMIT` pending insert entries, skipping in-flight.
@@ -356,20 +360,6 @@ pub trait SyncDelegate: Send + Sync + 'static {
         &self,
         key: &[u8],
         batch: &PendingTimeseriesBatch,
-    ) -> Result<(), crate::error::LiteError>;
-
-    /// Persist an assigned stream seq into the durable FTS index entry at `key`.
-    async fn persist_fts_index_seq(
-        &self,
-        key: &[u8],
-        entry: &PendingFtsIndex,
-    ) -> Result<(), crate::error::LiteError>;
-
-    /// Persist an assigned stream seq into the durable FTS delete entry at `key`.
-    async fn persist_fts_delete_seq(
-        &self,
-        key: &[u8],
-        entry: &PendingFtsDelete,
     ) -> Result<(), crate::error::LiteError>;
 
     /// Persist an assigned stream seq into the durable spatial insert entry at `key`.

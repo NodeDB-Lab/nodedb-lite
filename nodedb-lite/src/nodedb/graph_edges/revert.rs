@@ -114,6 +114,10 @@ impl SourceCommitFinalizer for MemorySteps {
         self.csr_passes.clear();
     }
 
+    fn abandon(mut self: Box<Self>) {
+        self.csr_passes.clear();
+    }
+
     fn abort(mut self: Box<Self>, error: LiteError) -> LiteError {
         self.revert_now(error)
     }

@@ -101,21 +101,6 @@ impl<S: StorageEngine> DurableOutboundQueue<S> {
         LiteError::Backpressure { detail: "outbound key counter exhausted: drain and acknowledge pending entries before reopening the queue".into() }
     }
 
-    /// Persist a reserved key, preserving any existing payload and assigned seq.
-    /// The caller exclusively owns this namespace and serializes reserved persistence.
-    /// Retry after ambiguous storage completion uses the same key.
-    pub(crate) async fn persist_reserved(
-        &self,
-        key: &[u8; 8],
-        payload: &[u8],
-    ) -> Result<(), LiteError> {
-        if self.storage.get(self.namespace, key).await?.is_some() {
-            return Ok(());
-        }
-        self.ensure_room(1).await?;
-        self.storage.put(self.namespace, key, payload).await
-    }
-
     /// Check that `entries` more entries fit under the cap.
     ///
     /// Returns [`LiteError::Backpressure`] when `len() + entries > cap`. A
@@ -318,21 +303,6 @@ mod tests {
             ]
         );
     }
-    #[tokio::test]
-    async fn reserved_retry_preserves_payload_at_capacity() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        let queue = DurableOutboundQueue::open_with_cap(storage, Namespace::FtsIndexPending, 1)
-            .await
-            .unwrap();
-        let key = queue.reserve_key().unwrap();
-        queue.persist_reserved(&key, b"seq=7").await.unwrap();
-        queue.persist_reserved(&key, b"seq=0").await.unwrap();
-        assert_eq!(
-            queue.drain_batch(10).await.unwrap(),
-            vec![(key.to_vec(), b"seq=7".to_vec())]
-        );
-    }
-
     #[tokio::test]
     async fn exhausted_counter_never_wraps_or_overwrites_existing_keys() {
         let queue = make_queue().await;

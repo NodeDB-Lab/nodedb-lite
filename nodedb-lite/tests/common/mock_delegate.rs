@@ -11,8 +11,8 @@ use nodedb_lite::engine::crdt::engine::PendingDelta;
 use nodedb_lite::nodedb::CollectionMeta;
 use nodedb_lite::sync::array::PendingArrayOp;
 use nodedb_lite::sync::{
-    PendingColumnarBatch, PendingFtsDelete, PendingFtsIndex, PendingKvWrite, PendingSpatialDelete,
-    PendingSpatialInsert, PendingTimeseriesBatch, SyncDelegate,
+    PendingColumnarBatch, PendingKvWrite, PendingSpatialDelete, PendingSpatialInsert,
+    PendingTimeseriesBatch, SyncDelegate,
 };
 
 pub struct MockDelegate {
@@ -41,6 +41,7 @@ pub struct MockDelegate {
     /// Array catch-up, snapshot, and push-queue state.
     pub array: super::mock_array::MockArrayState,
     pub vector: super::mock_vector::MockVectorState,
+    pub fts: super::mock_fts::MockFtsState,
 }
 
 impl Default for MockDelegate {
@@ -77,6 +78,7 @@ impl MockDelegate {
             reannouncements: std::sync::Mutex::new(std::collections::HashSet::new()),
             array: super::mock_array::MockArrayState::default(),
             vector: super::mock_vector::MockVectorState::default(),
+            fts: super::mock_fts::MockFtsState::default(),
         }
     }
 
@@ -341,19 +343,33 @@ impl SyncDelegate for MockDelegate {
             .retire(namespace, batch_id, collection, applied_seq)
     }
 
-    async fn pending_fts_indexes(&self) -> Result<Vec<(Vec<u8>, PendingFtsIndex)>, LiteError> {
-        Ok(Vec::new())
+    async fn pending_fts_operations(
+        &self,
+    ) -> Result<Vec<nodedb_lite::sync::outbound::fts::PendingFtsOperation>, LiteError> {
+        Ok(self.fts.pending(nodedb_lite::sync::PUSH_DRAIN_LIMIT))
     }
-    async fn mark_fts_index_in_flight(&self, _batch_id: u64, _durable_key: Vec<u8>) {}
-    async fn ack_fts_index_in_flight(&self, _batch_id: u64) {}
-    async fn acknowledge_fts_index(&self, _durable_key: Vec<u8>) {}
-
-    async fn pending_fts_deletes(&self) -> Result<Vec<(Vec<u8>, PendingFtsDelete)>, LiteError> {
-        Ok(Vec::new())
+    async fn stamp_fts_operation(
+        &self,
+        operation: &mut nodedb_lite::sync::outbound::fts::PendingFtsOperation,
+    ) -> Result<bool, LiteError> {
+        self.fts.stamp(operation)
     }
-    async fn mark_fts_delete_in_flight(&self, _batch_id: u64, _durable_key: Vec<u8>) {}
-    async fn ack_fts_delete_in_flight(&self, _batch_id: u64) {}
-    async fn acknowledge_fts_delete(&self, _durable_key: Vec<u8>) {}
+    async fn mark_fts_operation_in_flight(
+        &self,
+        operation: &nodedb_lite::sync::outbound::fts::PendingFtsOperation,
+    ) -> Result<(), LiteError> {
+        self.fts.mark(operation)
+    }
+    async fn acknowledge_fts_operation(
+        &self,
+        namespace: nodedb_types::Namespace,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), LiteError> {
+        self.fts
+            .retire(namespace, batch_id, collection, applied_seq)
+    }
 
     async fn pending_spatial_inserts(&self) -> Vec<(Vec<u8>, PendingSpatialInsert)> {
         Vec::new()
@@ -384,6 +400,7 @@ impl SyncDelegate for MockDelegate {
     async fn acknowledge_timeseries_batch(&self, _durable_key: Vec<u8>) {}
     async fn clear_engine_in_flight(&self) {
         self.vector.clear_in_flight();
+        self.fts.clear_in_flight();
         self.in_flight_clears.fetch_add(1, Ordering::Relaxed);
         self.kv_in_flight.lock().expect("kv_in_flight lock").clear();
     }
@@ -510,20 +527,6 @@ impl SyncDelegate for MockDelegate {
         &self,
         _key: &[u8],
         _batch: &PendingTimeseriesBatch,
-    ) -> Result<(), LiteError> {
-        Ok(())
-    }
-    async fn persist_fts_index_seq(
-        &self,
-        _key: &[u8],
-        _entry: &PendingFtsIndex,
-    ) -> Result<(), LiteError> {
-        Ok(())
-    }
-    async fn persist_fts_delete_seq(
-        &self,
-        _key: &[u8],
-        _entry: &PendingFtsDelete,
     ) -> Result<(), LiteError> {
         Ok(())
     }

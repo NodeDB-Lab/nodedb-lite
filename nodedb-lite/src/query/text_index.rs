@@ -19,7 +19,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-pub(crate) struct PreparedDerivedPublication {
+pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
     indexes: std::sync::Arc<crate::index::IndexCatalog>,
     text: Option<crate::engine::fts::manager::PreparedCollectionMutation>,
@@ -27,13 +27,22 @@ pub(crate) struct PreparedDerivedPublication {
     sparse_state: std::sync::Arc<crate::engine::sparse_vector::SparseVectorState>,
     sparse: crate::engine::sparse_vector::prepared::PreparedSparseDocuments,
     #[cfg(not(target_arch = "wasm32"))]
-    outbound: Option<crate::sync::outbound::fts::PreparedFtsEntries>,
+    outbound: Option<crate::sync::outbound::fts::PreparedFtsEntries<S>>,
+    #[cfg(target_arch = "wasm32")]
+    storage_type: std::marker::PhantomData<S>,
     writes: Vec<crate::storage::engine::WriteOp>,
 }
 
-impl PreparedDerivedPublication {
+impl<S: StorageEngine> PreparedDerivedPublication<S> {
     pub(crate) fn take_writes(&mut self) -> Vec<crate::storage::engine::WriteOp> {
         std::mem::take(&mut self.writes)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_outbound(
+        &mut self,
+    ) -> Option<crate::sync::outbound::fts::PreparedFtsEntries<S>> {
+        self.outbound.take()
     }
 
     pub(crate) fn publish(self) {
@@ -50,10 +59,6 @@ impl PreparedDerivedPublication {
                 .lock_or_recover()
                 .publish_collection_documents(text);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(outbound) = self.outbound {
-            outbound.publish();
-        }
     }
 }
 
@@ -65,7 +70,7 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
     ordinal: i64,
     sync_enabled: bool,
     read_current: impl Fn(&str) -> Option<Value>,
-) -> Result<PreparedDerivedPublication, LiteError> {
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
     use crate::nodedb::lock_ext::LockExt;
 
     #[cfg(target_arch = "wasm32")]
@@ -95,9 +100,7 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
     #[cfg(not(target_arch = "wasm32"))]
     let outbound =
         if let (true, Some(queue), Some((_, entries))) = (sync_enabled, outbound(engine), &text) {
-            let mut prepared = queue.prepare_document_entries(collection, entries).await?;
-            writes.extend(prepared.take_writes());
-            Some(prepared)
+            Some(queue.prepare_document_entries(collection, entries).await?)
         } else {
             None
         };
@@ -111,6 +114,8 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
         sparse,
         #[cfg(not(target_arch = "wasm32"))]
         outbound,
+        #[cfg(target_arch = "wasm32")]
+        storage_type: std::marker::PhantomData,
         writes,
     })
 }
@@ -259,10 +264,5 @@ pub(crate) async fn reindex_strict_rows<S: StorageEngine>(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod prepared_tests {
-    #[test]
-    fn prepared_derived_publication_owns_send_state() {
-        fn assert_send_static<T: Send + 'static>() {}
-        assert_send_static::<super::PreparedDerivedPublication>();
-    }
-}
+#[path = "text_index_prepared_tests.rs"]
+mod prepared_tests;

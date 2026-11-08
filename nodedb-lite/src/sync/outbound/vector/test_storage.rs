@@ -66,7 +66,10 @@ impl InterruptedStorage {
 fn is_pending(namespace: Namespace) -> bool {
     matches!(
         namespace,
-        Namespace::VectorInsertPending | Namespace::VectorDeletePending
+        Namespace::VectorInsertPending
+            | Namespace::VectorDeletePending
+            | Namespace::FtsIndexPending
+            | Namespace::FtsDeletePending
     )
 }
 
@@ -81,7 +84,10 @@ impl StorageEngine for InterruptedStorage {
     async fn get(&self, ns: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, LiteError> {
         if matches!(
             ns,
-            Namespace::VectorInsertPending | Namespace::VectorDeletePending
+            Namespace::VectorInsertPending
+                | Namespace::VectorDeletePending
+                | Namespace::FtsIndexPending
+                | Namespace::FtsDeletePending
         ) && self.pause_pending_get.swap(false, Ordering::SeqCst)
         {
             self.entered.notify_one();

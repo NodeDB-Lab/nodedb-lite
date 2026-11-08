@@ -15,12 +15,10 @@ use crate::engine::document::history::key::{doc_prefix, parse_sys_from};
 use crate::engine::document::history::value::{VersionTag, decode_value};
 use crate::engine::fts::manager::CutScope;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
-use crate::storage::engine::{KvPair, PrefixScan, WriteOp};
+use crate::storage::engine::KvPair;
 use crate::{LiteConfig, NodeDbLite, PagedbStorageMem};
 
-#[path = "../../../tests/support/history_fault_storage.rs"]
-mod history_fault_storage;
-use history_fault_storage::{HistoryFaultControl, HistoryFaultStorage};
+use crate::query::test_storage::{HistoryFaultControl, HistoryFaultStorage};
 
 #[derive(Clone, Copy, Debug)]
 enum Route {

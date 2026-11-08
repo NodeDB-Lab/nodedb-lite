@@ -9,6 +9,7 @@ pub mod clock;
 pub mod harness;
 pub mod mock_array;
 pub mod mock_delegate;
+mod mock_fts;
 pub mod mock_vector;
 pub mod ops;
 pub mod origin;

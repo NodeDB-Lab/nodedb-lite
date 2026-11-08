@@ -171,59 +171,16 @@ pub(super) async fn handle_fts_index_ack(
     let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::FtsIndexAckMsg>() else {
         return;
     };
-    tracing::debug!(
-        collection = %ack.collection,
-        doc_id = %ack.doc_id,
-        batch_id = ack.batch_id,
-        accepted = ack.accepted,
-        "FtsIndexAck received from Origin"
-    );
-    match &ack.status {
-        AckStatus::Applied | AckStatus::Duplicate => {
-            let stream_id = stream_id_for(EngineKind::Fts, &ack.collection);
-            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
-            // Delete-on-ack: remove the in-flight record and delete the durable entry.
-            delegate.ack_fts_index_in_flight(ack.batch_id).await;
-        }
-        AckStatus::Accepted => {
-            // Provisional admission, not a terminal outcome: the entry
-            // stays in flight until Origin reports whether it applied.
-        }
-        AckStatus::Fenced => {
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                "FtsIndexAck: producer fenced by Origin; halting push"
-            );
-            client.set_fenced();
-        }
-        AckStatus::Gap { expected } => {
-            tracing::warn!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                expected,
-                applied_seq = ack.applied_seq,
-                "FtsIndexAck: sequence gap detected by Origin; re-draining un-acked entries from expected"
-            );
-            delegate.clear_engine_in_flight().await;
-        }
-        AckStatus::Rejected { reason } => {
-            // Terminal failure: per the wire contract this index op "will
-            // never apply". Unlike `Fenced` and `Gap`, both of which are
-            // recoverable by re-sending, there is nothing to retry — leaving
-            // it in flight would stall the queue behind an entry Origin has
-            // permanently refused. Retiring it DOES drop the write, so it is
-            // logged at ERROR with Origin's reason rather than lost silently.
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                reason = %reason,
-                "FtsIndexAck: Origin permanently rejected this index op; \
-                 dropping it — the write is LOST and will not retry"
-            );
-            delegate.ack_fts_index_in_flight(ack.batch_id).await;
-        }
-    }
+    handle_fts_ack(
+        client,
+        delegate,
+        nodedb_types::Namespace::FtsIndexPending,
+        ack.batch_id,
+        &ack.collection,
+        ack.applied_seq,
+        &ack.status,
+    )
+    .await;
 }
 
 pub(super) async fn handle_fts_delete_ack(
@@ -234,57 +191,59 @@ pub(super) async fn handle_fts_delete_ack(
     let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::FtsDeleteAckMsg>() else {
         return;
     };
-    tracing::debug!(
-        collection = %ack.collection,
-        doc_id = %ack.doc_id,
-        batch_id = ack.batch_id,
-        accepted = ack.accepted,
-        "FtsDeleteAck received from Origin"
-    );
-    match &ack.status {
-        AckStatus::Applied | AckStatus::Duplicate => {
-            let stream_id = stream_id_for(EngineKind::Fts, &ack.collection);
-            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
-            // Delete-on-ack: remove the in-flight record and delete the durable entry.
-            delegate.ack_fts_delete_in_flight(ack.batch_id).await;
+    handle_fts_ack(
+        client,
+        delegate,
+        nodedb_types::Namespace::FtsDeletePending,
+        ack.batch_id,
+        &ack.collection,
+        ack.applied_seq,
+        &ack.status,
+    )
+    .await;
+}
+
+async fn handle_fts_ack(
+    client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
+    namespace: nodedb_types::Namespace,
+    batch_id: u64,
+    collection: &str,
+    applied_seq: u64,
+    status: &AckStatus,
+) {
+    match status {
+        AckStatus::Applied | AckStatus::Duplicate | AckStatus::Rejected { .. } => {
+            if let AckStatus::Rejected { reason } = status {
+                tracing::error!(collection, batch_id, %reason, "Origin permanently rejected fts operation");
+            }
+            if let Err(error) = delegate
+                .acknowledge_fts_operation(namespace, batch_id, collection, applied_seq)
+                .await
+            {
+                tracing::error!(collection, batch_id, applied_seq, %error,
+                    "fts ACK retirement failed; pending bytes retained and push halted");
+                client.set_fenced();
+            }
         }
-        AckStatus::Accepted => {
-            // Provisional admission, not a terminal outcome: the entry
-            // stays in flight until Origin reports whether it applied.
-        }
+        AckStatus::Accepted => {}
         AckStatus::Fenced => {
             tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                "FtsDeleteAck: producer fenced by Origin; halting push"
+                collection,
+                batch_id,
+                "Origin fenced fts producer; push halted"
             );
             client.set_fenced();
         }
         AckStatus::Gap { expected } => {
             tracing::warn!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
+                collection,
+                batch_id,
                 expected,
-                applied_seq = ack.applied_seq,
-                "FtsDeleteAck: sequence gap detected by Origin; re-draining un-acked entries from expected"
+                applied_seq,
+                "fts sequence gap; durable operations will retry in order"
             );
             delegate.clear_engine_in_flight().await;
-        }
-        AckStatus::Rejected { reason } => {
-            // Terminal failure: per the wire contract this delete op "will
-            // never apply". Unlike `Fenced` and `Gap`, both of which are
-            // recoverable by re-sending, there is nothing to retry — leaving
-            // it in flight would stall the queue behind an entry Origin has
-            // permanently refused. Retiring it DOES drop the write, so it is
-            // logged at ERROR with Origin's reason rather than lost silently.
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                reason = %reason,
-                "FtsDeleteAck: Origin permanently rejected this delete op; \
-                 dropping it — the write is LOST and will not retry"
-            );
-            delegate.ack_fts_delete_in_flight(ack.batch_id).await;
         }
     }
 }

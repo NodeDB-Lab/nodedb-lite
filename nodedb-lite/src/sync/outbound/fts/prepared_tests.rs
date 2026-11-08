@@ -3,7 +3,7 @@
 //! Atomic preparation, cancellation, and live transport coverage.
 
 use super::{
-    FtsOutbound, PendingFtsIndex, PreparedFtsEntries,
+    FtsOutbound, FtsPreparedBatch, PendingFtsIndex, PreparedFtsEntries,
     injected::{InterruptedStorage, Interruption, PutRule},
 };
 use crate::{error::LiteError, nodedb::lock_ext::LockExt, storage::engine::StorageEngine};
@@ -17,16 +17,21 @@ fn entries(id: &str) -> Vec<(String, Vec<(String, String)>)> {
 #[tokio::test]
 async fn preparation_stays_invisible_until_publication() {
     fn owned_send<T: Send + 'static>() {}
-    owned_send::<PreparedFtsEntries>();
+    owned_send::<PreparedFtsEntries<InterruptedStorage>>();
     let storage = Arc::new(InterruptedStorage::new().await);
     let queue = FtsOutbound::open(Arc::clone(&storage)).await.unwrap();
-    let mut prepared = queue
+    let prepared = queue
         .prepare_document_entries("docs", &entries("new"))
         .await
         .unwrap();
     assert_eq!(queue.pending_index_count().await.unwrap(), 0);
     assert!(queue.drain_indexes(10).await.unwrap().is_empty());
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
     let writes = prepared.take_writes();
+    prepared.before_io();
     storage.batch_write(&writes).await.unwrap();
     assert!(queue.drain_indexes(10).await.unwrap().is_empty());
     prepared.publish();
@@ -50,12 +55,18 @@ async fn discarded_preparation_releases_capacity_and_preserves_staging() {
         .unwrap();
     drop(prepared);
     assert_eq!(queue.pending_index_count().await.unwrap(), 0);
-    assert_eq!(queue.staging_indexes.len(), 1);
-    let mut prepared = queue
+    assert_eq!(queue.shared.state.lock_or_recover().staged.len(), 1);
+    let prepared = queue
         .prepare_document_entries("docs", &entries("kept"))
         .await
         .unwrap();
-    storage.batch_write(&prepared.take_writes()).await.unwrap();
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
+    let writes = prepared.take_writes();
+    prepared.before_io();
+    storage.batch_write(&writes).await.unwrap();
     prepared.publish();
     let rows = queue.drain_indexes(10).await.unwrap();
     assert_eq!(
@@ -104,13 +115,26 @@ async fn existing_ack_and_seq_updates_survive_publication_and_reopen() {
     }
     queue.flush_staging().await.unwrap();
     let old = queue.drain_indexes(10).await.unwrap();
-    let mut prepared = queue
+    let prepared = queue
         .prepare_document_entries("docs", &entries("new"))
         .await
         .unwrap();
     queue.ack_index_keys(&[old[0].0.clone()]).await.unwrap();
     let mut sequenced = old[1].1.clone();
     sequenced.seq = 91;
+    let tracker = crate::sync::stream_seq::StreamSeqTracker::load(Arc::clone(&storage))
+        .await
+        .unwrap();
+    tracker
+        .record_ack(
+            nodedb_types::sync::wire::stream_id_for(
+                nodedb_types::sync::wire::EngineKind::Fts,
+                "docs",
+            ),
+            91,
+        )
+        .await
+        .unwrap();
     queue
         .update_index_entry(&old[1].0, &sequenced)
         .await
@@ -118,7 +142,13 @@ async fn existing_ack_and_seq_updates_survive_publication_and_reopen() {
     queue
         .mark_index_in_flight(sequenced.batch_id, old[1].0.clone())
         .await;
-    storage.batch_write(&prepared.take_writes()).await.unwrap();
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
+    let writes = prepared.take_writes();
+    prepared.before_io();
+    storage.batch_write(&writes).await.unwrap();
     prepared.publish();
     let rows = queue.drain_indexes(10).await.unwrap();
     assert_eq!(rows.len(), 1);
@@ -143,15 +173,21 @@ async fn captured_persisted_staging_never_resurrects_after_ack() {
         skip: 0,
         interruption: Interruption::ErrorAfter,
     });
-    assert!(queue.flush_staging().await.is_err());
-    let key = queue.staging_indexes.reserved_keys()[0];
-    let mut prepared = queue
+    queue.flush_staging().await.unwrap();
+    assert!(queue.shared.state.lock_or_recover().staged.is_empty());
+    let key = queue.drain_indexes(10).await.unwrap()[0].0.clone();
+    let prepared = queue
         .prepare_document_entries("docs", &entries("new"))
         .await
         .unwrap();
+    queue.ack_index_keys(&[key]).await.unwrap();
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
     let writes = prepared.take_writes();
-    assert_eq!(writes.len(), 1);
-    queue.ack_index_keys(&[key.to_vec()]).await.unwrap();
+    assert_eq!(writes.len(), 2);
+    prepared.before_io();
     storage.batch_write(&writes).await.unwrap();
     prepared.publish();
     let reopened = FtsOutbound::open(Arc::clone(&storage)).await.unwrap();
@@ -164,14 +200,20 @@ async fn captured_persisted_staging_never_resurrects_after_ack() {
 async fn publication_performs_no_storage_put_and_preserves_later_staging() {
     let storage = Arc::new(InterruptedStorage::new().await);
     let queue = FtsOutbound::open(Arc::clone(&storage)).await.unwrap();
-    let mut prepared = queue
+    let prepared = queue
         .prepare_document_entries("docs", &entries("first"))
         .await
         .unwrap();
     queue
         .stage_index("docs", "later", entries("later").remove(0).1)
         .unwrap();
-    storage.batch_write(&prepared.take_writes()).await.unwrap();
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
+    let writes = prepared.take_writes();
+    prepared.before_io();
+    storage.batch_write(&writes).await.unwrap();
     *storage.rule.lock_or_recover() = Some(PutRule {
         namespace: Namespace::FtsIndexPending,
         skip: 0,
@@ -195,12 +237,19 @@ async fn committed_batch_recovers_indexes_and_deletes_without_publication() {
     let queue = FtsOutbound::open(Arc::clone(&storage)).await.unwrap();
     let mut changes = entries("indexed");
     changes.push(("deleted".into(), Vec::new()));
-    let mut prepared = queue
+    let prepared = queue
         .prepare_document_entries("docs", &changes)
         .await
         .unwrap();
-    storage.batch_write(&prepared.take_writes()).await.unwrap();
-    drop(prepared);
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
+    let writes = prepared.take_writes();
+    prepared.before_io();
+    storage.batch_write(&writes).await.unwrap();
+    queue.seal();
+    prepared.abandon();
     drop(queue);
     let reopened = FtsOutbound::open(Arc::clone(&storage)).await.unwrap();
     assert_eq!(
@@ -225,22 +274,34 @@ async fn recovered_and_new_entries_keep_distinct_index_and_delete_ack_keys() {
     let queue = FtsOutbound::open(Arc::clone(&storage)).await.unwrap();
     let mut changes = entries("old-index");
     changes.push(("old-delete".into(), Vec::new()));
-    let mut prepared = queue
+    let prepared = queue
         .prepare_document_entries("docs", &changes)
         .await
         .unwrap();
-    storage.batch_write(&prepared.take_writes()).await.unwrap();
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
+    let writes = prepared.take_writes();
+    prepared.before_io();
+    storage.batch_write(&writes).await.unwrap();
     prepared.publish();
     drop(queue);
 
     let queue = FtsOutbound::open(Arc::clone(&storage)).await.unwrap();
     let mut changes = entries("new-index");
     changes.push(("new-delete".into(), Vec::new()));
-    let mut prepared = queue
+    let prepared = queue
         .prepare_document_entries("docs", &changes)
         .await
         .unwrap();
-    storage.batch_write(&prepared.take_writes()).await.unwrap();
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
+    let writes = prepared.take_writes();
+    prepared.before_io();
+    storage.batch_write(&writes).await.unwrap();
     prepared.publish();
     let indexes = queue.drain_indexes(10).await.unwrap();
     let deletes = queue.drain_deletes(10).await.unwrap();
@@ -311,13 +372,22 @@ async fn recovery_reads_every_page_and_excludes_counter_exhaustion() {
     }
     storage.batch_write(&writes).await.unwrap();
     let queue = FtsOutbound::open(Arc::clone(&storage)).await.unwrap();
-    let mut prepared = queue
+    let prepared = queue
         .prepare_document_entries("docs", &entries("new"))
         .await
         .unwrap();
-    storage.batch_write(&prepared.take_writes()).await.unwrap();
+    let mut prepared = FtsPreparedBatch::bind(vec![prepared])
+        .await
+        .unwrap()
+        .unwrap();
+    let writes = prepared.take_writes();
+    prepared.before_io();
+    storage.batch_write(&writes).await.unwrap();
     prepared.publish();
-    assert_eq!(queue.drain_indexes(10).await.unwrap()[0].1.batch_id, 901);
+    assert_eq!(
+        queue.drain_indexes(usize::MAX).await.unwrap()[0].1.batch_id,
+        901
+    );
     drop(queue);
     let entry = super::PendingFtsDelete {
         batch_id: u64::MAX,
@@ -330,6 +400,14 @@ async fn recovery_reads_every_page_and_excludes_counter_exhaustion() {
             Namespace::FtsDeletePending,
             &258u64.to_be_bytes(),
             &zerompk::to_msgpack_vec(&entry).unwrap(),
+        )
+        .await
+        .unwrap();
+    storage
+        .put(
+            Namespace::Meta,
+            super::recovery::HIGH_WATER_KEY,
+            &u64::MAX.to_be_bytes(),
         )
         .await
         .unwrap();

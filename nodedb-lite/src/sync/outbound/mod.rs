@@ -10,7 +10,9 @@ pub mod vector;
 
 pub use columnar::{ColumnarOutbound, PendingColumnarBatch};
 pub use durable_queue::DurableOutboundQueue;
-pub use fts::{FtsOutbound, PendingFtsDelete, PendingFtsIndex};
+pub use fts::{
+    FtsOutbound, FtsPreparedBatch, PendingFtsDelete, PendingFtsIndex, PendingFtsOperation,
+};
 pub use kv::{KvOutbound, PendingKvOp, PendingKvWrite};
 pub use queue::{BatchIdGen, PendingQueue};
 pub(crate) use reconcile::reconcile_outbound_enqueue;

@@ -1,306 +1,209 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Durable drains, in-flight records, acknowledgments, and seq updates.
+//! One durable window spans index/delete order and unpublished barriers.
 
-use super::{FtsOutbound, PendingFtsDelete, PendingFtsIndex};
+use super::{FtsOutbound, PendingFtsDelete, PendingFtsIndex, PendingFtsOperation, types::invalid};
 use crate::{error::LiteError, nodedb::lock_ext::LockExt, storage::engine::StorageEngine};
-use std::collections::HashSet;
+use nodedb_types::Namespace;
+use std::sync::Arc;
 
 impl<S: StorageEngine> FtsOutbound<S> {
-    /// Drain index entries in per-kind FIFO order, excluding staged and in-flight keys.
+    pub async fn drain_operations(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingFtsOperation>, LiteError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.shared.state.lock_or_recover().check()?;
+        if let Ok(lease) = Arc::clone(&self.shared.io).try_lock_owned() {
+            self.refresh_dirty().await?;
+            self.spill_with_lease(lease).await?;
+        }
+        let (admission_ceiling, initial_barrier) = {
+            let state = self.shared.state.lock_or_recover();
+            state.check()?;
+            (state.next_batch, state.barrier())
+        };
+        let mut operations = self.read_kind(Namespace::FtsIndexPending, limit).await?;
+        operations.extend(self.read_kind(Namespace::FtsDeletePending, limit).await?);
+        operations.sort_unstable_by_key(PendingFtsOperation::batch_id);
+        if operations
+            .windows(2)
+            .any(|pair| pair[0].batch_id() == pair[1].batch_id())
+        {
+            return Err(invalid("duplicate batch ID across pending kinds"));
+        }
+        let state = self.shared.state.lock_or_recover();
+        state.check()?;
+        // Namespace scans can observe different commits. Exclude all later admissions.
+        let ceiling = initial_barrier
+            .into_iter()
+            .chain(state.barrier())
+            .fold(admission_ceiling, u64::min);
+        operations.retain(|op| op.batch_id() < ceiling);
+        operations.truncate(limit);
+        operations.retain(|op| {
+            !state
+                .in_flight
+                .get(&op.batch_id())
+                .is_some_and(|(ns, key)| *ns == op.namespace() && key == op.durable_key())
+        });
+        Ok(operations)
+    }
+    async fn read_kind(
+        &self,
+        ns: Namespace,
+        limit: usize,
+    ) -> Result<Vec<PendingFtsOperation>, LiteError> {
+        self.storage
+            .scan_range(ns, &[], limit)
+            .await?
+            .into_iter()
+            .map(|(key, payload)| PendingFtsOperation::decode(ns, key, &payload))
+            .collect()
+    }
+    pub async fn mark_operation_in_flight(
+        &self,
+        operation: &PendingFtsOperation,
+    ) -> Result<(), LiteError> {
+        let mut state = self.shared.state.lock_or_recover();
+        state.check()?;
+        state.in_flight.insert(
+            operation.batch_id(),
+            (operation.namespace(), operation.durable_key().to_vec()),
+        );
+        Ok(())
+    }
+    pub async fn clear_in_flight(&self) {
+        self.shared.state.lock_or_recover().in_flight.clear();
+    }
     pub async fn drain_indexes(
         &self,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, PendingFtsIndex)>, LiteError> {
-        let _flush = self.flush_mutex.try_lock().ok();
-        if _flush.is_some() {
-            match self.spill_locked().await {
-                Ok(()) | Err(LiteError::Backpressure { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let reserved = self.staging_indexes.reserved_keys();
-        let in_flight = self.in_flight_indexes.lock().await;
-        let excluded: HashSet<&[u8]> = reserved
-            .iter()
-            .map(|key| key.as_slice())
-            .chain(in_flight.values().map(Vec::as_slice))
-            .collect();
-        let pairs = self.durable_indexes.drain_batch(limit).await?;
-        let barrier = self.barriers.lock_or_recover().0;
-        let mut out = Vec::with_capacity(pairs.len());
-        for (key, payload) in pairs {
-            if barrier.is_some_and(|barrier| key.as_slice() >= barrier.as_slice()) {
-                break;
-            }
-            if excluded.contains(key.as_slice()) {
-                continue;
-            }
-            let entry =
-                zerompk::from_msgpack(&payload).map_err(|error| LiteError::Serialization {
-                    detail: format!("fts index outbound decode: {error}"),
-                })?;
-            out.push((key, entry));
-        }
-        Ok(out)
+        Ok(self
+            .drain_operations(limit)
+            .await?
+            .into_iter()
+            .filter_map(|op| match op {
+                PendingFtsOperation::Index { key, entry } => Some((key, entry)),
+                _ => None,
+            })
+            .collect())
     }
-
-    /// Drain delete entries in per-kind FIFO order, excluding staged and in-flight keys.
     pub async fn drain_deletes(
         &self,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, PendingFtsDelete)>, LiteError> {
-        let _flush = self.flush_mutex.try_lock().ok();
-        if _flush.is_some() {
-            match self.spill_locked().await {
-                Ok(()) | Err(LiteError::Backpressure { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let reserved = self.staging_deletes.reserved_keys();
-        let in_flight = self.in_flight_deletes_map.lock().await;
-        let excluded: HashSet<&[u8]> = reserved
-            .iter()
-            .map(|key| key.as_slice())
-            .chain(in_flight.values().map(Vec::as_slice))
-            .collect();
-        let pairs = self.durable_deletes.drain_batch(limit).await?;
-        let barrier = self.barriers.lock_or_recover().1;
-        let mut out = Vec::with_capacity(pairs.len());
-        for (key, payload) in pairs {
-            if barrier.is_some_and(|barrier| key.as_slice() >= barrier.as_slice()) {
-                break;
-            }
-            if excluded.contains(key.as_slice()) {
-                continue;
-            }
-            let entry =
-                zerompk::from_msgpack(&payload).map_err(|error| LiteError::Serialization {
-                    detail: format!("fts delete outbound decode: {error}"),
-                })?;
-            out.push((key, entry));
-        }
-        Ok(out)
+        Ok(self
+            .drain_operations(limit)
+            .await?
+            .into_iter()
+            .filter_map(|op| match op {
+                PendingFtsOperation::Delete { key, entry } => Some((key, entry)),
+                _ => None,
+            })
+            .collect())
     }
-    /// Record that an index entry has been sent to Origin and is awaiting its ack.
-    pub async fn mark_index_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        self.in_flight_indexes
-            .lock()
-            .await
-            .insert(batch_id, durable_key);
+    #[cfg(test)]
+    pub async fn mark_index_in_flight(&self, batch_id: u64, key: Vec<u8>) {
+        self.shared
+            .state
+            .lock_or_recover()
+            .in_flight
+            .insert(batch_id, (Namespace::FtsIndexPending, key));
     }
-
-    /// Remove the in-flight record for an index entry and return its durable key.
+    #[cfg(test)]
+    pub async fn mark_delete_in_flight(&self, batch_id: u64, key: Vec<u8>) {
+        self.shared
+            .state
+            .lock_or_recover()
+            .in_flight
+            .insert(batch_id, (Namespace::FtsDeletePending, key));
+    }
+    #[cfg(test)]
     pub async fn ack_index_in_flight(&self, batch_id: u64) -> Option<Vec<u8>> {
-        self.in_flight_indexes.lock().await.remove(&batch_id)
+        self.remove_in_flight(batch_id, Namespace::FtsIndexPending)
     }
-
-    /// Record that a delete entry has been sent to Origin and is awaiting its ack.
-    pub async fn mark_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        self.in_flight_deletes_map
-            .lock()
-            .await
-            .insert(batch_id, durable_key);
-    }
-
-    /// Remove the in-flight record for a delete entry and return its durable key.
+    #[cfg(test)]
     pub async fn ack_delete_in_flight(&self, batch_id: u64) -> Option<Vec<u8>> {
-        self.in_flight_deletes_map.lock().await.remove(&batch_id)
+        self.remove_in_flight(batch_id, Namespace::FtsDeletePending)
     }
-
-    /// Clear all in-flight records on reconnect so entries are re-drained.
-    pub async fn clear_in_flight(&self) {
-        self.in_flight_indexes.lock().await.clear();
-        self.in_flight_deletes_map.lock().await.clear();
+    #[cfg(test)]
+    fn remove_in_flight(&self, batch_id: u64, ns: Namespace) -> Option<Vec<u8>> {
+        let mut state = self.shared.state.lock_or_recover();
+        if state
+            .in_flight
+            .get(&batch_id)
+            .is_some_and(|(kind, _)| *kind == ns)
+        {
+            state.in_flight.remove(&batch_id).map(|(_, key)| key)
+        } else {
+            None
+        }
     }
-
-    /// Delete the durable index entries identified by `keys` (Origin ack path).
+    #[cfg(test)]
     pub async fn ack_index_keys(&self, keys: &[Vec<u8>]) -> Result<(), LiteError> {
-        let _capture = self.ack_prepare_mutex.lock().await;
-        self.durable_indexes.ack_keys(keys).await?;
-        self.staging_indexes.remove_acked(keys);
-        Ok(())
+        self.ack_keys(Namespace::FtsIndexPending, keys).await
     }
-
-    /// Delete the durable delete entries identified by `keys` (Origin ack path).
+    #[cfg(test)]
     pub async fn ack_delete_keys(&self, keys: &[Vec<u8>]) -> Result<(), LiteError> {
-        let _capture = self.ack_prepare_mutex.lock().await;
-        self.durable_deletes.ack_keys(keys).await?;
-        self.staging_deletes.remove_acked(keys);
-        Ok(())
+        self.ack_keys(Namespace::FtsDeletePending, keys).await
     }
-
-    /// Update the durable index payload for `key` with the new seq.
+    #[cfg(test)]
+    async fn ack_keys(&self, ns: Namespace, keys: &[Vec<u8>]) -> Result<(), LiteError> {
+        let _lease = self.shared.io.lock().await;
+        self.shared.state.lock_or_recover().check()?;
+        self.shared.state.lock_or_recover().dirty[super::state::index(ns)?] = true;
+        let writes = keys
+            .iter()
+            .map(|key| crate::storage::engine::WriteOp::Delete {
+                ns,
+                key: key.clone(),
+            })
+            .collect::<Vec<_>>();
+        self.storage.batch_write(&writes).await?;
+        self.refresh_dirty().await
+    }
+    #[cfg(test)]
     pub async fn update_index_entry(
         &self,
         key: &[u8],
         entry: &PendingFtsIndex,
     ) -> Result<(), LiteError> {
-        let payload = zerompk::to_msgpack_vec(entry).map_err(|e| LiteError::Serialization {
-            detail: format!("fts index outbound update encode: {e}"),
-        })?;
-        self.durable_indexes.update_entry(key, &payload).await
+        self.update(
+            Namespace::FtsIndexPending,
+            key,
+            zerompk::to_msgpack_vec(entry),
+        )
+        .await
     }
-
-    /// Update the durable delete payload for `key` with the new seq.
+    #[cfg(test)]
     pub async fn update_delete_entry(
         &self,
         key: &[u8],
         entry: &PendingFtsDelete,
     ) -> Result<(), LiteError> {
-        let payload = zerompk::to_msgpack_vec(entry).map_err(|e| LiteError::Serialization {
-            detail: format!("fts delete outbound update encode: {e}"),
-        })?;
-        self.durable_deletes.update_entry(key, &payload).await
-    }
-
-    /// Number of pending index entries in durable storage.
-    pub async fn pending_index_count(&self) -> Result<u64, LiteError> {
-        self.durable_indexes.len().await
-    }
-
-    /// Number of pending delete entries in durable storage.
-    pub async fn pending_delete_count(&self) -> Result<u64, LiteError> {
-        self.durable_deletes.len().await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::injected::{InterruptedStorage, Interruption, PutRule};
-    use super::*;
-    use crate::nodedb::lock_ext::LockExt;
-    use nodedb_types::Namespace;
-    use std::sync::Arc;
-
-    #[tokio::test]
-    async fn staged_ambiguous_delete_is_excluded_while_index_queue_is_full() {
-        let storage = Arc::new(InterruptedStorage::new().await);
-        let queue = FtsOutbound::open_with_cap(Arc::clone(&storage), 1)
-            .await
-            .unwrap();
-        queue
-            .stage_index(
-                "docs",
-                "first",
-                vec![("body".to_string(), "first".to_string())],
-            )
-            .unwrap();
-        queue
-            .stage_index(
-                "docs",
-                "blocked",
-                vec![("body".to_string(), "blocked".to_string())],
-            )
-            .unwrap();
-        queue.stage_delete("docs", "removed").unwrap();
-        *storage.rule.lock_or_recover() = Some(PutRule {
-            namespace: Namespace::FtsDeletePending,
-            skip: 0,
-            interruption: Interruption::BackpressureAfter,
-        });
-        assert!(matches!(
-            queue.flush_staging().await,
-            Err(LiteError::Backpressure { .. })
-        ));
-        assert_eq!(queue.pending_delete_count().await.unwrap(), 1);
-        assert_eq!(queue.staging_deletes.len(), 1);
-        let key = queue.staging_deletes.reserved_keys()[0];
-        *storage.get_backpressure.lock_or_recover() = Some(Namespace::FtsDeletePending);
-        assert!(queue.drain_deletes(10).await.unwrap().is_empty());
-        assert_eq!(queue.staging_deletes.reserved_keys(), vec![key]);
-        let rows = queue.drain_deletes(10).await.unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, key);
-        assert_eq!(rows[0].1.doc_id, "removed");
-    }
-
-    #[tokio::test]
-    async fn storage_errors_take_priority_over_other_kind_backpressure() {
-        let storage = Arc::new(InterruptedStorage::new().await);
-        let queue = FtsOutbound::open_with_cap(Arc::clone(&storage), 1)
-            .await
-            .unwrap();
-        queue
-            .stage_index(
-                "docs",
-                "first",
-                vec![("body".to_string(), "first".to_string())],
-            )
-            .unwrap();
-        queue
-            .stage_index(
-                "docs",
-                "blocked",
-                vec![("body".to_string(), "blocked".to_string())],
-            )
-            .unwrap();
-        queue.stage_delete("docs", "removed").unwrap();
-        *storage.rule.lock_or_recover() = Some(PutRule {
-            namespace: Namespace::FtsDeletePending,
-            skip: 0,
-            interruption: Interruption::ErrorBefore,
-        });
-        assert!(matches!(
-            queue.drain_indexes(10).await,
-            Err(LiteError::Storage { .. })
-        ));
-        assert_eq!(queue.staging_indexes.len(), 1);
-        assert_eq!(queue.staging_deletes.len(), 1);
-        queue.flush_staging().await.unwrap_err();
-        *storage.scan_error.lock_or_recover() = Some(Namespace::FtsIndexPending);
-        assert!(matches!(
-            queue.drain_indexes(10).await,
-            Err(LiteError::Storage { .. })
-        ));
-        *storage.scan_error.lock_or_recover() = Some(Namespace::FtsDeletePending);
-        assert!(matches!(
-            queue.drain_deletes(10).await,
-            Err(LiteError::Storage { .. })
-        ));
-    }
-    async fn make_queue() -> FtsOutbound<crate::storage::pagedb_storage::PagedbStorageMem> {
-        let storage = Arc::new(
-            crate::storage::pagedb_storage::PagedbStorageMem::open_in_memory()
-                .await
-                .unwrap(),
-        );
-        FtsOutbound::open(storage).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn ack_index_keys_removes_entries() {
-        let q = make_queue().await;
-        q.stage_index("docs", "d1", vec![("body".to_string(), "text".to_string())])
-            .unwrap();
-        q.stage_index(
-            "docs",
-            "d2",
-            vec![("body".to_string(), "text2".to_string())],
+        self.update(
+            Namespace::FtsDeletePending,
+            key,
+            zerompk::to_msgpack_vec(entry),
         )
-        .unwrap();
-        q.flush_staging().await.unwrap();
-
-        let pairs = q.drain_indexes(1).await.unwrap();
-        assert_eq!(pairs.len(), 1);
-        let keys: Vec<Vec<u8>> = pairs.into_iter().map(|(k, _)| k).collect();
-        q.ack_index_keys(&keys).await.unwrap();
-
-        assert_eq!(q.pending_index_count().await.unwrap(), 1);
+        .await
     }
-
-    #[tokio::test]
-    async fn ack_delete_keys_removes_entries() {
-        let q = make_queue().await;
-        q.stage_delete("docs", "d1").unwrap();
-        q.stage_delete("docs", "d2").unwrap();
-        q.flush_staging().await.unwrap();
-
-        let pairs = q.drain_deletes(1).await.unwrap();
-        assert_eq!(pairs.len(), 1);
-        let keys: Vec<Vec<u8>> = pairs.into_iter().map(|(k, _)| k).collect();
-        q.ack_delete_keys(&keys).await.unwrap();
-
-        assert_eq!(q.pending_delete_count().await.unwrap(), 1);
+    #[cfg(test)]
+    async fn update(
+        &self,
+        ns: Namespace,
+        key: &[u8],
+        payload: Result<Vec<u8>, zerompk::Error>,
+    ) -> Result<(), LiteError> {
+        let payload = payload.map_err(|error| LiteError::Serialization {
+            detail: format!("FTS pending encode: {error}"),
+        })?;
+        let _lease = self.shared.io.lock().await;
+        self.shared.state.lock_or_recover().check()?;
+        self.storage.put(ns, key, &payload).await
     }
 }

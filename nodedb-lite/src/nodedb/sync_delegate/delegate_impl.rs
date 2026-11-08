@@ -222,42 +222,41 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         .await
     }
 
-    async fn pending_fts_indexes(
+    async fn pending_fts_operations(
         &self,
-    ) -> Result<Vec<(Vec<u8>, crate::sync::outbound::fts::PendingFtsIndex)>, crate::error::LiteError>
-    {
-        super::fts_handlers::pending_fts_indexes_impl(self).await
+    ) -> Result<Vec<crate::sync::outbound::fts::PendingFtsOperation>, crate::error::LiteError> {
+        super::fts_handlers::pending_fts_operations_impl(self).await
     }
 
-    async fn mark_fts_index_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        super::fts_handlers::mark_fts_index_in_flight_impl(self, batch_id, durable_key).await
-    }
-
-    async fn ack_fts_index_in_flight(&self, batch_id: u64) {
-        super::fts_handlers::ack_fts_index_in_flight_impl(self, batch_id).await
-    }
-
-    async fn acknowledge_fts_index(&self, durable_key: Vec<u8>) {
-        super::fts_handlers::acknowledge_fts_index_impl(self, durable_key).await
-    }
-
-    async fn pending_fts_deletes(
+    async fn stamp_fts_operation(
         &self,
-    ) -> Result<Vec<(Vec<u8>, crate::sync::outbound::fts::PendingFtsDelete)>, crate::error::LiteError>
-    {
-        super::fts_handlers::pending_fts_deletes_impl(self).await
+        operation: &mut crate::sync::outbound::fts::PendingFtsOperation,
+    ) -> Result<bool, crate::error::LiteError> {
+        super::fts_handlers::stamp_fts_operation_impl(self, operation).await
     }
 
-    async fn mark_fts_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        super::fts_handlers::mark_fts_delete_in_flight_impl(self, batch_id, durable_key).await
+    async fn mark_fts_operation_in_flight(
+        &self,
+        operation: &crate::sync::outbound::fts::PendingFtsOperation,
+    ) -> Result<(), crate::error::LiteError> {
+        super::fts_handlers::mark_fts_operation_in_flight_impl(self, operation).await
     }
 
-    async fn ack_fts_delete_in_flight(&self, batch_id: u64) {
-        super::fts_handlers::ack_fts_delete_in_flight_impl(self, batch_id).await
-    }
-
-    async fn acknowledge_fts_delete(&self, durable_key: Vec<u8>) {
-        super::fts_handlers::acknowledge_fts_delete_impl(self, durable_key).await
+    async fn acknowledge_fts_operation(
+        &self,
+        namespace: nodedb_types::Namespace,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError> {
+        super::fts_handlers::acknowledge_fts_operation_impl(
+            self,
+            namespace,
+            batch_id,
+            collection,
+            applied_seq,
+        )
+        .await
     }
 
     async fn pending_spatial_inserts(
@@ -451,22 +450,6 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         batch: &crate::sync::outbound::timeseries::PendingTimeseriesBatch,
     ) -> Result<(), crate::error::LiteError> {
         super::timeseries_handlers::persist_timeseries_seq_impl(self, key, batch).await
-    }
-
-    async fn persist_fts_index_seq(
-        &self,
-        key: &[u8],
-        entry: &crate::sync::outbound::fts::PendingFtsIndex,
-    ) -> Result<(), crate::error::LiteError> {
-        super::fts_handlers::persist_fts_index_seq_impl(self, key, entry).await
-    }
-
-    async fn persist_fts_delete_seq(
-        &self,
-        key: &[u8],
-        entry: &crate::sync::outbound::fts::PendingFtsDelete,
-    ) -> Result<(), crate::error::LiteError> {
-        super::fts_handlers::persist_fts_delete_seq_impl(self, key, entry).await
     }
 
     async fn persist_spatial_insert_seq(

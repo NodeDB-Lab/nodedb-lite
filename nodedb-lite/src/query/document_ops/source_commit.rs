@@ -22,6 +22,8 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 pub(crate) trait SourceCommitFinalizer: Send + 'static {
     /// Accept prepared secondary changes after source publication.
     fn commit(self: Box<Self>);
+    /// Release provisional undo ownership without accepting uncertain changes.
+    fn abandon(self: Box<Self>);
     /// Restore provisional secondary changes after a definitely absent batch.
     fn abort(self: Box<Self>, error: LiteError) -> LiteError;
 }
@@ -34,7 +36,7 @@ pub(crate) struct OwnedSourceCommit<S: StorageEngine> {
     pub(crate) indexes: Arc<crate::index::IndexCatalog>,
     pub(crate) sparse: Arc<crate::engine::sparse_vector::SparseVectorState>,
     pub(crate) units: Vec<PreparedCrdtCommit>,
-    pub(crate) derived: Vec<PreparedDerivedPublication>,
+    pub(crate) derived: Vec<PreparedDerivedPublication<S>>,
     pub(crate) writes: Vec<WriteOp>,
     pub(crate) permit: TextMutationPermit,
     pub(crate) guards: Vec<OwnedRwLockReadGuard<()>>,
@@ -108,6 +110,22 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
         for derived in &mut self.derived {
             self.writes.extend(derived.take_writes());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut outbound = {
+            let contributions = self
+                .derived
+                .iter_mut()
+                .filter_map(PreparedDerivedPublication::take_outbound)
+                .collect();
+            match crate::sync::outbound::fts::FtsPreparedBatch::bind(contributions).await {
+                Ok(participant) => participant,
+                Err(error) => return Err(self.abort(error)),
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(participant) = &mut outbound {
+            self.writes.extend(participant.take_writes());
+        }
         let key = b"source_commit_receipt".to_vec();
         let prior = match self.storage.get(Namespace::Meta, &key).await {
             Ok(prior) => prior,
@@ -127,6 +145,10 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
         let (send, receive) = tokio::sync::oneshot::channel();
         crate::runtime::spawn(async move {
             let _registration = registration;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(participant) = &mut outbound {
+                participant.before_io();
+            }
             let result = self.storage.batch_write(&self.writes).await;
             let committed = match result {
                 Ok(()) => Ok(()),
@@ -138,13 +160,21 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
                             "source commit receipt {key:?} is unresolved after {error}: {outcome:?}. Close and reopen the database before writing"
                         );
                         self.fts.commits.fence(detail.clone());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(participant) = &mut outbound {
+                            participant.fence_unknown();
+                        }
                         let _ = send.send(Err(LiteError::Storage { detail }));
                         // Keep the exact candidate and admission until shutdown fences this handle.
                         self.fts.commits.closed().await;
                         // The fenced handle is closing. Disarm provisional undo without
                         // changing uncertain durable state or publishing the native candidate.
                         if let Some(finalizer) = self.finalizer.take() {
-                            finalizer.commit();
+                            finalizer.abandon();
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(participant) = outbound.take() {
+                            participant.abandon();
                         }
                         drop(units);
                         drop(self);
@@ -170,9 +200,19 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
                     if let Some(finalizer) = self.finalizer.take() {
                         finalizer.commit();
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(participant) = outbound.take() {
+                        participant.publish();
+                    }
                     Ok(())
                 }
-                Err(error) => Err(self.abort(error)),
+                Err(error) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(participant) = outbound.take() {
+                        participant.abort();
+                    }
+                    Err(self.abort(error))
+                }
             };
             drop(publications);
             let _ = send.send(committed);
@@ -202,3 +242,7 @@ mod durability_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "source_queue_io_tests.rs"]
 mod queue_io_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "source_fts_tests.rs"]
+mod fts_tests;

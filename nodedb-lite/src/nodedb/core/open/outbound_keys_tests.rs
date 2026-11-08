@@ -12,7 +12,7 @@ use super::overlay_keys_support::config;
 use crate::storage::engine::{KvPair, StorageEngine};
 use crate::{Encryption, NodeDbLite, PagedbStorageDefault, PagedbStorageMem};
 
-const NAMESPACES: [Namespace; 10] = [
+const NAMESPACES: [Namespace; 12] = [
     Namespace::Meta,
     Namespace::Crdt,
     Namespace::LoroState,
@@ -23,6 +23,8 @@ const NAMESPACES: [Namespace; 10] = [
     Namespace::Spatial,
     Namespace::VectorInsertPending,
     Namespace::VectorDeletePending,
+    Namespace::FtsIndexPending,
+    Namespace::FtsDeletePending,
 ];
 
 struct InvalidRecord {
@@ -32,6 +34,7 @@ struct InvalidRecord {
     value: Vec<u8>,
     context: &'static str,
     frontier: Option<(&'static str, u64)>,
+    engine: EngineKind,
 }
 
 fn invalid_records() -> Vec<InvalidRecord> {
@@ -103,6 +106,7 @@ fn invalid_records() -> Vec<InvalidRecord> {
                 value,
                 context,
                 frontier: None,
+                engine: EngineKind::Vector,
             },
         )
         .collect();
@@ -124,8 +128,43 @@ fn invalid_records() -> Vec<InvalidRecord> {
             value: pending_delete(2),
             context: "vector",
             frontier,
+            engine: EngineKind::Vector,
         });
     }
+    let fts_records: Vec<_> = records
+        .iter()
+        .filter(|record| record.context == "vector")
+        .map(|record| InvalidRecord {
+            description: record.description,
+            namespace: match record.namespace {
+                Namespace::VectorInsertPending => Namespace::FtsIndexPending,
+                Namespace::VectorDeletePending => Namespace::FtsDeletePending,
+                other => other,
+            },
+            key: if record.key == b"sync.vector_batch_id" {
+                b"sync.fts_batch_id".to_vec()
+            } else {
+                record.key.clone()
+            },
+            value: if record.frontier.is_some()
+                || record.description == "stamped pending record without frontier"
+            {
+                zerompk::to_msgpack_vec(&crate::sync::outbound::fts::PendingFtsDelete {
+                    batch_id: 1,
+                    collection: "queued".into(),
+                    doc_id: "row".into(),
+                    seq: 2,
+                })
+                .unwrap()
+            } else {
+                record.value.clone()
+            },
+            context: "fts",
+            frontier: record.frontier,
+            engine: EngineKind::Fts,
+        })
+        .collect();
+    records.extend(fts_records);
     records
 }
 
@@ -170,7 +209,7 @@ async fn assert_preserved<S: StorageEngine + Clone>(
             .await
             .unwrap();
         tracker
-            .record_ack(stream_id_for(EngineKind::Vector, collection), assigned)
+            .record_ack(stream_id_for(invalid.engine, collection), assigned)
             .await
             .unwrap();
     }

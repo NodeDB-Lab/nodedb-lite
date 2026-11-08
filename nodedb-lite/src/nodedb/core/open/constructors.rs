@@ -92,6 +92,34 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let outbound_queue_cap = config.outbound_queue_cap;
 
         let storage = Arc::new(storage);
+        #[cfg(not(target_arch = "wasm32"))]
+        let vector_outbound = {
+            let queue = Arc::new(
+                crate::sync::VectorOutbound::open_with_cap(
+                    Arc::clone(&storage),
+                    outbound_queue_cap,
+                )
+                .await
+                .map_err(|error| NodeDbError::storage(format!("vector outbound open: {error}")))?,
+            );
+            sync_enabled.then_some(queue)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let fts_outbound = {
+            let queue = Arc::new(
+                crate::sync::FtsOutbound::open_with_cap(Arc::clone(&storage), outbound_queue_cap)
+                    .await
+                    .map_err(|error| NodeDbError::storage(format!("fts outbound open: {error}")))?,
+            );
+            sync_enabled.then_some(queue)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let stream_seq = Arc::new(
+            crate::sync::StreamSeqTracker::load(Arc::clone(&storage))
+                .await
+                .map_err(NodeDbError::storage)?,
+        );
+
         crate::engine::document::history::validate_storage_keys(storage.as_ref())
             .await
             .map_err(NodeDbError::storage)?;
@@ -110,25 +138,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let (spatial_manager, spatial_checkpoint_present) =
             Self::restore_spatial_indices(&storage, &spatial_memory).await?;
         let spatial = Arc::new(Mutex::new(spatial_manager));
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let vector_outbound = {
-            let queue = Arc::new(
-                crate::sync::VectorOutbound::open_with_cap(
-                    Arc::clone(&storage),
-                    outbound_queue_cap,
-                )
-                .await
-                .map_err(|error| NodeDbError::storage(format!("vector outbound open: {error}")))?,
-            );
-            sync_enabled.then_some(queue)
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let stream_seq = Arc::new(
-            crate::sync::StreamSeqTracker::load(Arc::clone(&storage))
-                .await
-                .map_err(NodeDbError::storage)?,
-        );
 
         // ── Restore Lite identity + CRDT state (snapshots, bitemporal
         // backfill, pending deltas, partial-flush safety, legacy CSR cleanup) ──
@@ -173,6 +182,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             outbound_queue_cap,
             &mut columnar,
             vector_outbound,
+            fts_outbound,
         )
         .await?;
         #[cfg(not(target_arch = "wasm32"))]

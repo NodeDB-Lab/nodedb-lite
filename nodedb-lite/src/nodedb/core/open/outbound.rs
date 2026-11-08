@@ -44,6 +44,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         outbound_queue_cap: usize,
         columnar: &mut ColumnarEngine<S>,
         vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>>,
+        fts_outbound: Option<Arc<crate::sync::FtsOutbound<S>>>,
     ) -> NodeDbResult<OutboundQueues<S>> {
         let columnar_outbound: Option<Arc<crate::sync::ColumnarOutbound<S>>> = if sync_enabled {
             let q = Arc::new(
@@ -55,17 +56,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(|e| NodeDbError::storage(format!("columnar outbound open: {e}")))?,
             );
             columnar.set_outbound(Arc::clone(&q));
-            Some(q)
-        } else {
-            None
-        };
-
-        let fts_outbound_init: Option<Arc<crate::sync::FtsOutbound<S>>> = if sync_enabled {
-            let q = Arc::new(
-                crate::sync::FtsOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
-                    .await
-                    .map_err(|e| NodeDbError::storage(format!("fts outbound open: {e}")))?,
-            );
             Some(q)
         } else {
             None
@@ -115,7 +105,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(OutboundQueues {
             columnar_outbound,
             vector_outbound,
-            fts_outbound: fts_outbound_init,
+            fts_outbound,
             spatial_outbound: spatial_outbound_init,
             timeseries_outbound: timeseries_outbound_init,
             kv_outbound,

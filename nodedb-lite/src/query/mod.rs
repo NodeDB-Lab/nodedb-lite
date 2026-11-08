@@ -37,6 +37,8 @@ mod statement_rows_tests;
 mod statement_scan;
 pub mod strict_dml;
 pub(crate) mod system_cut;
+#[cfg(test)]
+pub(crate) mod test_storage;
 pub(crate) mod text_index;
 pub mod timeseries_ops;
 pub(crate) mod truncate;
