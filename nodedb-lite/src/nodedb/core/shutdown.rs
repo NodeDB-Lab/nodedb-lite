@@ -26,14 +26,31 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Dropping this handle signals closure without waiting. Owned commits finish on the live runtime.
     /// Use this method before reopening storage or stopping the runtime.
     ///
-    /// Idempotent, and safe on a database that started no tasks. It does not
-    /// flush: what is in memory at shutdown is still in memory, so call
-    /// [`flush`](Self::flush) first when the data must be durable.
+    /// Idempotent on databases without tasks. Healthy buffered KV writes flush before source closure.
+    /// Call [`flush`](Self::flush) first to persist other buffered engine state.
     pub async fn shutdown(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.seal_sync_durability();
-        self.fts_state.commits.signal_close();
         self.tasks.signal_shutdown();
+        let kv_order = match crate::query::kv_ops::source::order(
+            &self.kv_local,
+            &self.fts_state.commits,
+        )
+        .await
+        {
+            Ok(order) => {
+                if let Err(error) = self.kv_flush_ordered(std::sync::Arc::clone(&order)).await {
+                    tracing::error!(%error, "shutdown KV flush returned an error; unresolved buffered writes remain unpublished");
+                }
+                Some(order)
+            }
+            Err(error) => {
+                tracing::debug!(%error, "source admission unavailable; shutdown skips new KV flush work");
+                None
+            }
+        };
+        self.fts_state.commits.signal_close();
+        drop(kv_order);
         self.fts_state.commits.drain().await;
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -41,6 +58,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 queue.seal_and_drain().await;
             }
             if let Some(queue) = &self.fts_outbound {
+                queue.seal_and_drain().await;
+            }
+            if let Some(queue) = &self.spatial_outbound {
+                queue.seal_and_drain().await;
+            }
+            if let Some(queue) = &self.columnar_outbound {
+                queue.seal_and_drain().await;
+            }
+            if let Some(queue) = &self.timeseries_outbound {
+                queue.seal_and_drain().await;
+            }
+            if let Some(queue) = &self.kv_outbound {
                 queue.seal_and_drain().await;
             }
             self.stream_seq.seal_and_drain().await;
@@ -59,6 +88,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if let Some(queue) = &self.fts_outbound {
             queue.seal();
         }
+        if let Some(queue) = &self.spatial_outbound {
+            queue.seal();
+        }
+        if let Some(queue) = &self.columnar_outbound {
+            queue.seal();
+        }
+        if let Some(queue) = &self.timeseries_outbound {
+            queue.seal();
+        }
+        if let Some(queue) = &self.kv_outbound {
+            queue.seal();
+        }
         self.stream_seq.seal();
     }
 }
@@ -73,3 +114,7 @@ impl<S: StorageEngine> Drop for NodeDbLite<S> {
         self.tasks.signal_shutdown();
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "shutdown_tests.rs"]
+mod tests;

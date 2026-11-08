@@ -30,7 +30,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> NodeDbResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.kv_flush_inner().await?;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
         let col_prefix_end = {
             let mut p = collection.as_bytes().to_vec();
@@ -113,7 +120,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
             if should_flush {
-                self.kv_flush_inner().await?;
+                self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
             }
         }
 
@@ -126,7 +133,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// deletes any whose TTL deadline has passed. Returns the count of keys
     /// removed.
     pub async fn kv_compact_expired(&self, collection: &str) -> NodeDbResult<usize> {
-        self.kv_flush_inner().await?;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
         let col_prefix = {
             let mut p = collection.as_bytes().to_vec();
@@ -166,10 +180,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         let count = delete_ops.len();
         if count > 0 {
-            self.kv_local
-                .commit(&*self.storage, delete_ops)
+            let source = crate::query::kv_ops::source::engine_source(&self.query_engine);
+            #[cfg(not(target_arch = "wasm32"))]
+            let source = {
+                let mut source = source;
+                source.queue = None;
+                source
+            };
+            source
+                .commit(delete_ops, order, None, false, 0)
                 .await
-                .map_err(NodeDbError::storage)?;
+                .map_err(NodeDbError::from)?;
         }
 
         Ok(count)
@@ -189,7 +210,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
         count: usize,
     ) -> NodeDbResult<Vec<(String, Vec<u8>)>> {
         // Flush pending writes so storage is up to date.
-        self.kv_flush_inner().await?;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
         let start = kv_key(collection, cursor.as_bytes());
         let entries = self
@@ -223,7 +251,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// List all keys in a KV collection.
     pub async fn kv_keys(&self, collection: &str) -> NodeDbResult<Vec<String>> {
         // Flush pending writes first.
-        self.kv_flush_inner().await?;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
         let prefix = kv_key(collection, b"");
         let entries = self

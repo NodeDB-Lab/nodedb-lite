@@ -209,20 +209,28 @@ pub trait SyncDelegate: Send + Sync + 'static {
     ) -> Result<Option<nodedb_types::sync::wire::ArraySchemaSyncMsg>, crate::error::LiteError>;
 
     // ── Columnar ─────────────────────────────────────────────────────────────
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending batches from durable storage,
-    /// skipping any currently in-flight entries.
-    ///
-    /// Returns `(durable_key, batch)` pairs. On successful send, call
-    /// `mark_columnar_batch_in_flight`. The durable entry is deleted only when
-    /// Origin's ack arrives via `ack_columnar_batch_in_flight`.
-    async fn pending_columnar_batches(&self) -> Vec<(Vec<u8>, PendingColumnarBatch)>;
-    /// Record that a columnar batch has been sent and is awaiting Origin ack.
-    async fn mark_columnar_batch_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_columnar_batch_in_flight(&self, batch_id: u64);
-    /// Delete the durable entry for a confirmed batch directly (used for
-    /// un-encodable entries that must be discarded at send time).
-    async fn acknowledge_columnar_batch(&self, durable_key: Vec<u8>);
+    /// Read a bounded durable prefix, excluding in-flight entries.
+    async fn pending_columnar_batches(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, PendingColumnarBatch)>, crate::error::LiteError>;
+    /// Atomically stamp pending bytes. False means the entry already retired.
+    async fn stamp_columnar_batch(
+        &self,
+        key: &[u8],
+        batch: &mut PendingColumnarBatch,
+    ) -> Result<bool, crate::error::LiteError>;
+    /// Register exact durable bytes before sending.
+    async fn mark_columnar_batch_in_flight(
+        &self,
+        batch: &PendingColumnarBatch,
+    ) -> Result<(), crate::error::LiteError>;
+    /// Retire exact identity. A consumed ACK atomically records its frontier.
+    async fn acknowledge_columnar_batch(
+        &self,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError>;
 
     // ── Vector ───────────────────────────────────────────────────────────────
     /// Read one bounded operation prefix across vector inserts and deletes.
@@ -298,68 +306,51 @@ pub trait SyncDelegate: Send + Sync + 'static {
     async fn acknowledge_spatial_delete(&self, durable_key: Vec<u8>);
 
     // ── Timeseries ───────────────────────────────────────────────────────────
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending batches, skipping in-flight entries.
-    async fn pending_timeseries_batches(&self) -> Vec<(Vec<u8>, PendingTimeseriesBatch)>;
-    /// Record that a timeseries batch has been sent and is awaiting Origin ack.
-    ///
-    /// Indexed by `stream_seq` for the cumulative `applied_seq` success path,
-    /// and carrying `batch_id` so a terminally rejected batch — which never
-    /// advances that frontier — can still be named and retired.
+    /// Read a bounded durable prefix, excluding in-flight entries.
+    async fn pending_timeseries_batches(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, PendingTimeseriesBatch)>, crate::error::LiteError>;
+    /// Atomically stamp pending bytes. False means the entry already retired.
+    async fn stamp_timeseries_batch(
+        &self,
+        key: &[u8],
+        batch: &mut PendingTimeseriesBatch,
+    ) -> Result<bool, crate::error::LiteError>;
+    /// Register exact durable bytes before sending.
     async fn mark_timeseries_batch_in_flight(
         &self,
-        stream_seq: u64,
+        batch: &PendingTimeseriesBatch,
+    ) -> Result<(), crate::error::LiteError>;
+    /// Retire exact identity. Consumed ACKs also retire this collection's applied prefix.
+    async fn acknowledge_timeseries_batch(
+        &self,
         batch_id: u64,
-        durable_key: Vec<u8>,
-    );
-    /// On Origin ack: delete all durable entries whose seq ≤ `applied_seq`.
-    async fn ack_timeseries_batches_through_seq(&self, applied_seq: u64);
-    /// On terminal rejection: delete the durable entry for exactly `batch_id`.
-    ///
-    /// Required alongside the sweep above because a rejected batch's seq sits
-    /// *above* `applied_seq` (it never applied), so the cumulative path can
-    /// never retire it and the push loop would re-send it indefinitely.
-    async fn ack_timeseries_batch_by_id(&self, batch_id: u64);
-    /// Delete the durable entry directly (for empty/un-encodable batches).
-    async fn acknowledge_timeseries_batch(&self, durable_key: Vec<u8>);
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError>;
 
     // ── KV ───────────────────────────────────────────────────────────────────
-    /// Up to `PUSH_DRAIN_LIMIT` pending KV writes in queue order, skipping
-    /// the ones in flight. Returns `(durable_key, write)` pairs.
+    /// Read a bounded durable prefix, excluding in-flight entries.
     async fn pending_kv_writes(
         &self,
     ) -> Result<Vec<(Vec<u8>, PendingKvWrite)>, crate::error::LiteError>;
-    /// Persist the seq assigned to the KV write stored under `key`.
-    ///
-    /// Called before the frame is sent. On an error the caller does not
-    /// send, and the write waits for the next tick.
-    async fn persist_kv_write_seq(
+    /// Atomically stamp pending bytes. False means the entry already retired.
+    async fn stamp_kv_write(
         &self,
         key: &[u8],
+        write: &mut PendingKvWrite,
+    ) -> Result<bool, crate::error::LiteError>;
+    /// Register exact durable bytes before sending.
+    async fn mark_kv_write_in_flight(
+        &self,
         write: &PendingKvWrite,
     ) -> Result<(), crate::error::LiteError>;
-    /// Record that the KV write with `batch_id` was sent and awaits its ack.
-    async fn mark_kv_write_in_flight(&self, batch_id: u64);
-    /// Retire the KV write with `batch_id` after Origin's final answer:
-    /// forget it is in flight and delete its durable entry.
-    async fn retire_kv_write(&self, batch_id: u64) -> Result<(), crate::error::LiteError>;
-
-    // ── Stable seq persistence ────────────────────────────────────────────────
-
-    /// Persist an assigned stream seq into the durable columnar entry at `key`.
-    ///
-    /// Must be called before sending the frame. If this returns an error the
-    /// caller must NOT send — it should retain the entry for the next drain tick.
-    async fn persist_columnar_seq(
+    /// Retire exact identity. A consumed ACK atomically records its frontier.
+    async fn retire_kv_write(
         &self,
-        key: &[u8],
-        batch: &PendingColumnarBatch,
-    ) -> Result<(), crate::error::LiteError>;
-
-    /// Persist an assigned stream seq into the durable timeseries entry at `key`.
-    async fn persist_timeseries_seq(
-        &self,
-        key: &[u8],
-        batch: &PendingTimeseriesBatch,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
     ) -> Result<(), crate::error::LiteError>;
 
     /// Persist an assigned stream seq into the durable spatial insert entry at `key`.
@@ -401,13 +392,8 @@ pub trait SyncDelegate: Send + Sync + 'static {
 
     // ── Stream sequence ──────────────────────────────────────────────────────
 
-    /// Assign the next monotonic sequence number for the given `stream_id`.
-    ///
-    /// Delegates to `StreamSeqTracker::next_seq` which persists before
-    /// returning (persist-before-send invariant). On storage error, logs a
-    /// warning and returns `0` — a zero seq applies unconditionally on Origin,
-    /// so this is safe degradation with no data loss.
-    async fn next_stream_seq(&self, stream_id: u64) -> u64;
+    /// Persist the next monotonic sequence before returning it.
+    async fn next_stream_seq(&self, stream_id: u64) -> Result<u64, crate::error::LiteError>;
 
     /// Record that Origin has applied `applied_seq` for `stream_id`.
     ///

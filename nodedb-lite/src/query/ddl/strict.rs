@@ -42,7 +42,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // The rows and the indexes over them go in one storage batch.
         let strict = &self.strict;
         self.indexes
-            .drop_collection_with(&*self.storage, name, || strict.drop_ops(name))
+            .drop_collection_with(&*self.storage, &self.fts_state.commits, name, || {
+                strict.drop_ops(name)
+            })
             .await?;
         self.strict.forget_collection(name)?;
 

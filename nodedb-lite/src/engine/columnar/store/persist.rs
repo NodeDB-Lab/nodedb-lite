@@ -79,6 +79,14 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     /// A failed write marks the state changed again, so the next call
     /// retries it.
     pub async fn persist_state(&self, collection: &str) -> Result<bool, LiteError> {
+        let _lease = self.preparation_lease(collection).await?;
+        self.persist_state_leased(collection).await
+    }
+
+    pub(in crate::engine::columnar) async fn persist_state_leased(
+        &self,
+        collection: &str,
+    ) -> Result<bool, LiteError> {
         let state_arc = self.lookup(collection)?;
         let ops = {
             let mut s = Self::lock_state(&state_arc)?;
@@ -94,17 +102,6 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             return Err(e);
         }
         Ok(true)
-    }
-
-    /// Persist the state of `collection` now, changed or not. Callers that
-    /// rewrite segment bytes call it, so the stamps follow the bytes.
-    pub(in crate::engine::columnar) async fn persist_state_now(
-        &self,
-        collection: &str,
-    ) -> Result<(), LiteError> {
-        let state_arc = self.lookup(collection)?;
-        Self::lock_state(&state_arc)?.dirty = true;
-        self.persist_state(collection).await.map(|_| ())
     }
 }
 
@@ -137,10 +134,11 @@ mod tests {
             .await
             .expect("create");
         let row = |v: i64| vec![Value::Integer(1), Value::Integer(v)];
-        engine.insert("h", &row(1), 100).expect("insert");
+        engine.insert("h", &row(1), 100).await.expect("insert");
         engine.flush_collection("h").await.expect("flush");
         engine
             .update("h", &Value::Integer(1), &row(2), 200)
+            .await
             .expect("update");
         engine.persist_state("h").await.expect("persist");
 

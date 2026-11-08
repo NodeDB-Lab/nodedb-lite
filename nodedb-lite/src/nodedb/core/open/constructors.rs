@@ -113,6 +113,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
             );
             sync_enabled.then_some(queue)
         };
+        // Wire per-engine sync outbound queues when sync is enabled (native only).
+        #[cfg(not(target_arch = "wasm32"))]
+        let outbound_queues = Self::build_outbound_queues(
+            &storage,
+            sync_enabled,
+            outbound_queue_cap,
+            vector_outbound,
+            fts_outbound,
+        )
+        .await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let columnar_outbound = outbound_queues.columnar_outbound;
+        #[cfg(not(target_arch = "wasm32"))]
+        let vector_outbound = outbound_queues.vector_outbound;
+        #[cfg(not(target_arch = "wasm32"))]
+        let fts_outbound_init = outbound_queues.fts_outbound;
+        #[cfg(not(target_arch = "wasm32"))]
+        let spatial_outbound_init = outbound_queues.spatial_outbound;
+        #[cfg(not(target_arch = "wasm32"))]
+        let timeseries_outbound_init = outbound_queues.timeseries_outbound;
+        #[cfg(not(target_arch = "wasm32"))]
+        let kv_outbound = outbound_queues.kv_outbound;
+
         #[cfg(not(target_arch = "wasm32"))]
         let stream_seq = Arc::new(
             crate::sync::StreamSeqTracker::load(Arc::clone(&storage))
@@ -127,6 +150,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             Self::restore_sparse_indices(&storage).await?;
         let (fts_manager, fts_checkpoint_complete) =
             Self::restore_fts_indices(&storage, &governor).await?;
+        let fts_state = Arc::new(FtsState::from_restored(fts_manager));
         let (hnsw_map, hnsw_id_map, hnsw_spans, hnsw_configs) =
             Self::restore_hnsw_indices(&storage).await?;
         let spatial_memory = nodedb_mem::ScopedMemory::new(
@@ -166,45 +190,44 @@ impl<S: StorageEngine> NodeDbLite<S> {
             nodedb_mem::EngineId::Columnar,
         );
         #[cfg(not(target_arch = "wasm32"))]
-        let mut columnar = ColumnarEngine::restore(Arc::clone(&storage), columnar_memory.clone())
-            .await
-            .map_err(NodeDbError::storage)?;
-        #[cfg(target_arch = "wasm32")]
-        let columnar = ColumnarEngine::restore(Arc::clone(&storage), columnar_memory.clone())
-            .await
-            .map_err(NodeDbError::storage)?;
-
-        // Wire per-engine sync outbound queues when sync is enabled (native only).
-        #[cfg(not(target_arch = "wasm32"))]
-        let outbound_queues = Self::build_outbound_queues(
-            &storage,
-            sync_enabled,
-            outbound_queue_cap,
-            &mut columnar,
-            vector_outbound,
-            fts_outbound,
+        let mut columnar = ColumnarEngine::restore_with_commits(
+            Arc::clone(&storage),
+            columnar_memory.clone(),
+            Arc::clone(&fts_state.commits),
         )
-        .await?;
+        .await
+        .map_err(NodeDbError::storage)?;
+        #[cfg(target_arch = "wasm32")]
+        let columnar = ColumnarEngine::restore_with_commits(
+            Arc::clone(&storage),
+            columnar_memory.clone(),
+            Arc::clone(&fts_state.commits),
+        )
+        .await
+        .map_err(NodeDbError::storage)?;
+
         #[cfg(not(target_arch = "wasm32"))]
-        let columnar_outbound = outbound_queues.columnar_outbound;
-        #[cfg(not(target_arch = "wasm32"))]
-        let vector_outbound = outbound_queues.vector_outbound;
-        #[cfg(not(target_arch = "wasm32"))]
-        let fts_outbound_init = outbound_queues.fts_outbound;
-        #[cfg(not(target_arch = "wasm32"))]
-        let spatial_outbound_init = outbound_queues.spatial_outbound;
-        #[cfg(not(target_arch = "wasm32"))]
-        let timeseries_outbound_init = outbound_queues.timeseries_outbound;
-        #[cfg(not(target_arch = "wasm32"))]
-        let kv_outbound = outbound_queues.kv_outbound;
+        {
+            if let Some(queue) = &columnar_outbound {
+                columnar.set_outbound(Arc::clone(queue));
+            }
+            if let Some(queue) = &timeseries_outbound_init {
+                columnar.set_timeseries_outbound(Arc::clone(queue));
+            }
+        }
 
         let crdt = Arc::new(Mutex::new(crdt));
         let strict = Arc::new(strict);
         let columnar = Arc::new(columnar);
         let htap = Arc::new(HtapBridge::new());
-        let timeseries = Arc::new(Mutex::new(
-            crate::engine::timeseries::engine::TimeseriesEngine::new(),
-        ));
+        let mut restored_timeseries =
+            crate::engine::timeseries::engine::TimeseriesEngine::restore(storage.as_ref())
+                .await
+                .map_err(NodeDbError::storage)?;
+        restored_timeseries
+            .account_restored(Arc::clone(&governor))
+            .map_err(NodeDbError::from)?;
+        let timeseries = Arc::new(Mutex::new(restored_timeseries));
         let vector_memory = nodedb_mem::ScopedMemory::new(
             Arc::clone(&governor),
             nodedb_types::DatabaseId::DEFAULT,
@@ -220,7 +243,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             configs: hnsw_configs,
             memory: vector_memory,
         }));
-        let fts_state = Arc::new(FtsState::from_restored(fts_manager));
         let sparse_state = Arc::new(SparseVectorState::from_restored(sparse_manager));
         let array_engine = crate::engine::array::ArrayEngineState::open(&storage)
             .await
@@ -276,6 +298,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
             if let Some(ref q) = spatial_outbound_init {
                 query_engine.set_spatial_outbound(Arc::clone(q));
+            }
+            if let Some(ref q) = timeseries_outbound_init {
+                query_engine.set_timeseries_outbound(Arc::clone(q));
             }
             if let Some(ref q) = kv_outbound {
                 query_engine.set_kv_outbound(Arc::clone(q));
@@ -343,7 +368,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .into_iter()
                 .collect();
             known.extend(db.strict.collection_names());
-            known.extend(db.columnar.collection_names());
+            known.extend(db.columnar.collection_names()?);
             known.extend(
                 crate::nodedb::collection::ddl::load_persisted_collection_metas(&*db.storage)
                     .await?
@@ -360,6 +385,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             crate::index::rebuild::rebuild_at_open(
                 indexes,
                 &*db.storage,
+                &db.fts_state.commits,
                 &db.crdt,
                 &db.strict,
                 loaded.rebuild_all,

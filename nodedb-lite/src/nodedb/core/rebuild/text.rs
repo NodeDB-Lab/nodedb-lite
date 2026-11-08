@@ -35,7 +35,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         );
         for collection in collections {
             if collection.starts_with("__")
-                || self.columnar.schema(&collection).is_some()
+                || self
+                    .columnar
+                    .schema(&collection)
+                    .expect("columnar metadata")
+                    .is_some()
                 || self.is_authoritative_text_collection(&collection).await?
             {
                 continue;

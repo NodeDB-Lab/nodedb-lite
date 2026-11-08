@@ -78,6 +78,9 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     /// Durable outbound queue for KV write sync — `None` when sync is disabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) kv_outbound: Option<Arc<crate::sync::KvOutbound<S>>>,
+    /// Durable native timeseries queue shared with the owning database.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::query) timeseries_outbound: Option<Arc<crate::sync::TimeseriesOutbound<S>>>,
     /// The array sync emitter the owning `NodeDbLite` writes through. `None`
     /// in an engine built without a `NodeDbLite`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -103,6 +106,14 @@ pub struct LiteQueryEngineParams<S: StorageEngine> {
 }
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_timeseries_outbound(
+        &mut self,
+        queue: Arc<crate::sync::TimeseriesOutbound<S>>,
+    ) {
+        self.timeseries_outbound = Some(queue);
+    }
+
     pub fn new(params: LiteQueryEngineParams<S>) -> Self {
         let crs = Arc::new(CrsCatalog::new());
         let indexes = Arc::new(crate::index::IndexCatalog::with_crs(Arc::clone(&crs)));
@@ -143,6 +154,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             spatial_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
             kv_outbound: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            timeseries_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
             array_outbound: None,
         }
@@ -351,9 +364,11 @@ pub(crate) async fn test_engine() -> LiteQueryEngine<crate::PagedbStorageMem> {
     let crdt = Arc::new(Mutex::new(CrdtEngine::new(1).expect("crdt")));
     let governor = test_governor();
     let strict = Arc::new(StrictEngine::new(Arc::clone(&storage)));
-    let columnar = Arc::new(ColumnarEngine::new(
+    let fts_state = Arc::new(FtsState::new(Arc::clone(&governor)));
+    let columnar = Arc::new(ColumnarEngine::new_with_commits(
         Arc::clone(&storage),
         test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar),
+        Arc::clone(&fts_state.commits),
     ));
     let htap = Arc::new(HtapBridge::new());
     let timeseries = Arc::new(Mutex::new(
@@ -367,7 +382,6 @@ pub(crate) async fn test_engine() -> LiteQueryEngine<crate::PagedbStorageMem> {
     let array_state = Arc::new(tokio::sync::Mutex::new(
         ArrayEngineState::open(&storage).await.expect("array"),
     ));
-    let fts_state = Arc::new(FtsState::new(Arc::clone(&governor)));
     let spatial = Arc::new(Mutex::new(SpatialIndexManager::new(test_scoped_memory(
         &governor,
         nodedb_mem::EngineId::Spatial,

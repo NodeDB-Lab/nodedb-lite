@@ -40,7 +40,14 @@ async fn timeseries_bitemporal_options_persist_engine_and_descriptor_intent() {
             .execute_sql(sql)
             .await
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert_eq!(engine.columnar.is_bitemporal("metrics"), expected, "{sql}");
+        assert_eq!(
+            engine
+                .columnar
+                .is_bitemporal("metrics")
+                .expect("columnar metadata"),
+            expected,
+            "{sql}"
+        );
         let bytes = engine
             .storage
             .get(Namespace::Meta, b"collection:metrics")

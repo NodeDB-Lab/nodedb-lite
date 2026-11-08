@@ -208,7 +208,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             EngineType::Columnar | EngineType::Timeseries | EngineType::Spatial => {
                 let schema = self
                     .columnar
-                    .schema(collection)
+                    .schema(collection)?
                     .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
                 let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
                 let rows = self.columnar.list_rows(collection).await?;

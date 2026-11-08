@@ -14,7 +14,7 @@
 use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use super::super::{LockExt, NodeDbLite};
+use super::super::NodeDbLite;
 use super::ddl::CollectionMeta;
 use super::kv::{encode_value, kv_key};
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -67,25 +67,36 @@ impl<S: StorageEngine> NodeDbLite<S> {
             Some(encode_value(0, &body))
         };
 
-        // Scope the guard so it is not live at the await point.
-        {
-            let mut buf = self.kv_local.write_buf.lock_or_recover();
-            buf.overlay.insert(rkey.clone(), entry.clone());
-            buf.ops.push(match entry {
-                Some(value) => WriteOp::Put {
-                    ns: Namespace::Kv,
-                    key: rkey.clone(),
-                    value,
-                },
-                None => WriteOp::Delete {
-                    ns: Namespace::Kv,
-                    key: rkey.clone(),
-                },
-            });
-        }
-        self.kv_local.cache.lock_or_recover().pop(&rkey);
-
-        self.kv_flush_inner().await?;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
+        let write = match entry {
+            Some(value) => WriteOp::Put {
+                ns: Namespace::Kv,
+                key: rkey,
+                value,
+            },
+            None => WriteOp::Delete {
+                ns: Namespace::Kv,
+                key: rkey,
+            },
+        };
+        let source = crate::query::kv_ops::source::engine_source(&self.query_engine);
+        #[cfg(not(target_arch = "wasm32"))]
+        let source = {
+            let mut source = source;
+            source.queue = None;
+            source
+        };
+        source
+            .commit(vec![write], order, None, false, 0)
+            .await
+            .map_err(NodeDbError::from)?;
         Ok(())
     }
 }

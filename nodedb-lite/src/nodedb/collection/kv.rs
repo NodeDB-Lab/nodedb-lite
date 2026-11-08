@@ -1,14 +1,8 @@
 //! KV collection operations for Lite.
 //!
-//! Reads and writes go to the KV store in `Namespace::Kv`. KV never touches
-//! Loro. With sync on, every put and delete is also recorded in the KV
-//! outbound queue before it applies locally, and the push loop sends it to
-//! Origin. See `kv_sync`.
-//!
-//! Writes are buffered in memory and flushed as a single KV transaction
-//! on `kv_flush()` or when the buffer exceeds `KV_FLUSH_THRESHOLD`. An
-//! in-memory overlay lets reads see uncommitted writes without hitting the
-//! KV store.
+//! KV values live in `Namespace::Kv` and never touch Loro.
+//! Sync-enabled writes commit source rows, indexes, and outbound records in one durable batch.
+//! Sync-disabled writes retain the memory buffer and read overlay until flush or threshold.
 //!
 //! ## Value encoding
 //!
@@ -26,59 +20,14 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 /// Flush the write buffer when it reaches this many operations.
 pub(super) const KV_FLUSH_THRESHOLD: usize = 1024;
 
-/// Size of the deadline prefix in bytes (u64 LE).
-const DEADLINE_PREFIX_LEN: usize = 8;
-
-/// Build the composite KV key: `{collection}\0{key}`.
-pub(super) fn kv_key(collection: &str, key: &[u8]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(collection.len() + 1 + key.len());
-    k.extend_from_slice(collection.as_bytes());
-    k.push(0);
-    k.extend_from_slice(key);
-    k
-}
-
-/// Extract `(collection, key_bytes)` from a composite KV key.
-pub(super) fn split_kv_key(composite: &[u8]) -> Option<(&str, &[u8])> {
-    let sep = composite.iter().position(|&b| b == 0)?;
-    let coll = std::str::from_utf8(&composite[..sep]).ok()?;
-    let key = &composite[sep + 1..];
-    Some((coll, key))
-}
-
-/// Encode a value with a deadline prefix.
-///
-/// `deadline_ms = 0` encodes as "no expiry".
-pub(super) fn encode_value(deadline_ms: u64, value: &[u8]) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(DEADLINE_PREFIX_LEN + value.len());
-    encoded.extend_from_slice(&deadline_ms.to_le_bytes());
-    encoded.extend_from_slice(value);
-    encoded
-}
-
-/// Decode a stored value into `(deadline_ms, user_bytes)`.
-///
-/// Returns `None` if the stored bytes are too short (corrupt entry).
-pub(super) fn decode_value(stored: &[u8]) -> Option<(u64, &[u8])> {
-    if stored.len() < DEADLINE_PREFIX_LEN {
-        return None;
-    }
-    let deadline = u64::from_le_bytes(stored[..DEADLINE_PREFIX_LEN].try_into().ok()?);
-    Some((deadline, &stored[DEADLINE_PREFIX_LEN..]))
-}
-
-/// Return `true` if the deadline has passed (key is expired).
-///
-/// A deadline of `0` means no expiry and is never considered expired.
-pub(super) fn is_expired(deadline_ms: u64) -> bool {
-    deadline_ms != 0 && crate::runtime::now_millis() >= deadline_ms
-}
+pub(super) use crate::query::kv_ops::reads::{
+    decode_value, encode_value, is_expired, kv_key, split_kv_key,
+};
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// KV PUT: store a key-value pair with no expiry.
     ///
-    /// Buffered in memory — call `kv_flush()` to commit, or let
-    /// the auto-flush threshold handle it.
+    /// Sync-enabled writes commit before returning. Sync-disabled writes buffer until flush or threshold.
     pub async fn kv_put(&self, collection: &str, key: &str, value: &[u8]) -> NodeDbResult<()> {
         self.kv_put_with_deadline(collection, key, value, 0).await
     }
@@ -101,8 +50,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Internal: write a key with an explicit deadline (0 = no expiry).
     ///
-    /// The write is recorded for sync before it applies, under the
-    /// write-order lock.
+    /// The write-order lease survives cancellation after durable handoff.
     async fn kv_put_with_deadline(
         &self,
         collection: &str,
@@ -111,48 +59,44 @@ impl<S: StorageEngine> NodeDbLite<S> {
         deadline_ms: u64,
     ) -> NodeDbResult<()> {
         self.kv_check_pressure()?;
-        let _order = self.kv_local.write_order.lock().await;
-        if self.kv_local.is_indexed(collection) {
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.kv_outbound.is_some() {
+            self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
             return self
-                .kv_put_indexed(collection, key, value, deadline_ms)
+                .kv_source_commit(
+                    vec![WriteOp::Put {
+                        ns: Namespace::Kv,
+                        key: kv_key(collection, key.as_bytes()),
+                        value: encode_value(deadline_ms, value),
+                    }],
+                    order,
+                    true,
+                )
                 .await;
         }
-        self.kv_record_put(collection, key.as_bytes(), value, deadline_ms)
-            .await?;
-        self.kv_buffer_put(collection, key, value, deadline_ms)
+        if self.kv_local.is_indexed(collection) {
+            self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
+            return self
+                .kv_source_commit(
+                    vec![WriteOp::Put {
+                        ns: Namespace::Kv,
+                        key: kv_key(collection, key.as_bytes()),
+                        value: encode_value(deadline_ms, value),
+                    }],
+                    order,
+                    true,
+                )
+                .await;
+        }
+        self.kv_buffer_put(collection, key, value, deadline_ms, order)
             .await
-    }
-
-    /// Put into a collection with a key-value index: refused before it is
-    /// recorded for sync when a unique index forbids it, then committed
-    /// directly after the buffered writes ahead of it, with its entries.
-    /// Call with the write-order lock held.
-    async fn kv_put_indexed(
-        &self,
-        collection: &str,
-        key: &str,
-        value: &[u8],
-        deadline_ms: u64,
-    ) -> NodeDbResult<()> {
-        let rkey = kv_key(collection, key.as_bytes());
-        let op = WriteOp::Put {
-            ns: Namespace::Kv,
-            key: rkey.clone(),
-            value: encode_value(deadline_ms, value),
-        };
-        self.kv_local
-            .check(&*self.storage, std::slice::from_ref(&op))
-            .await
-            .map_err(NodeDbError::from)?;
-        self.kv_record_put(collection, key.as_bytes(), value, deadline_ms)
-            .await?;
-        self.kv_flush_inner().await?;
-        self.kv_local
-            .commit(&*self.storage, vec![op])
-            .await
-            .map_err(NodeDbError::from)?;
-        self.kv_local.cache.lock_or_recover().pop(&rkey);
-        Ok(())
     }
 
     /// Refuse a KV write while the memory governor is at Emergency pressure.
@@ -175,7 +119,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         key: &str,
         value: &[u8],
         deadline_ms: u64,
+        order: crate::query::kv_ops::source::WriteOrderLease,
     ) -> NodeDbResult<()> {
+        let _source =
+            crate::query::kv_ops::source::write_gate(&self.kv_local, &self.fts_state.commits)
+                .await
+                .map_err(NodeDbError::from)?;
         let rkey = kv_key(collection, key.as_bytes());
         let encoded = encode_value(deadline_ms, value);
 
@@ -196,8 +145,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.kv_local.cache.lock_or_recover().pop(&rkey);
         }
 
+        drop(_source);
         if should_flush {
-            self.kv_flush_inner().await?;
+            self.kv_flush_ordered(order).await?;
         }
 
         Ok(())
@@ -211,6 +161,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Checks the in-memory write buffer first (for uncommitted writes),
     /// then falls through to the KV store.
     pub async fn kv_get(&self, collection: &str, key: &str) -> NodeDbResult<Option<Vec<u8>>> {
+        self.fts_state
+            .commits
+            .check_readable()
+            .map_err(NodeDbError::from)?;
+        let _source = tokio::select! {
+            error = self.fts_state.commits.fenced() => return Err(NodeDbError::from(error)),
+            guard = std::sync::Arc::clone(&self.kv_local.source_gate).read_owned() => guard,
+        };
+        self.fts_state
+            .commits
+            .check_readable()
+            .map_err(NodeDbError::from)?;
         let rkey = kv_key(collection, key.as_bytes());
 
         // Always acquire the write-buffer lock to check the overlay first.
@@ -272,6 +234,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     Some((deadline, user_bytes)) => {
                         if is_expired(deadline) {
                             // Lazy expiration: schedule a delete.
+                            drop(_source);
                             self.kv_lazy_delete(rkey).await?;
                             Ok(None)
                         } else {
@@ -291,6 +254,39 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Internal: queue a lazy delete for an expired key.
     async fn kv_lazy_delete(&self, rkey: Vec<u8>) -> NodeDbResult<()> {
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        let _source =
+            crate::query::kv_ops::source::write_gate(&self.kv_local, &self.fts_state.commits)
+                .await
+                .map_err(NodeDbError::from)?;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let buffered = self
+            .kv_local
+            .write_buf
+            .lock_or_recover()
+            .overlay
+            .get(&rkey)
+            .cloned();
+        let stored = match buffered {
+            Some(entry) => entry,
+            None => self
+                .storage
+                .get(Namespace::Kv, &rkey)
+                .await
+                .map_err(NodeDbError::from)?,
+        };
+        if !stored
+            .as_deref()
+            .and_then(decode_value)
+            .is_some_and(|(deadline, _)| is_expired(deadline))
+        {
+            return Ok(());
+        }
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
             buf.overlay.insert(rkey.clone(), None);
@@ -304,8 +300,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         {
             self.kv_local.cache.lock_or_recover().pop(&rkey);
         }
+        drop(_source);
         if should_flush {
-            self.kv_flush_inner().await?;
+            self.kv_flush_ordered(order).await?;
         }
         Ok(())
     }
@@ -318,13 +315,35 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// The delete is recorded for sync even when the key is absent here,
     /// because Origin can hold the key when this replica does not.
     pub async fn kv_delete(&self, collection: &str, key: &str) -> NodeDbResult<bool> {
-        let _order = self.kv_local.write_order.lock().await;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
         // Capture prior presence so the returned bool means "a live value was
         // removed" rather than an unconditional `true`.
-        let existed = self.kv_get(collection, key).await?.is_some();
-        self.kv_record_delete(collection, key.as_bytes()).await?;
-
+        let existed = self.kv_live_entry(collection, key).await?.0.is_some();
         let rkey = kv_key(collection, key.as_bytes());
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.kv_outbound.is_some() {
+            self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
+            self.kv_source_commit(
+                vec![WriteOp::Delete {
+                    ns: Namespace::Kv,
+                    key: rkey,
+                }],
+                order,
+                false,
+            )
+            .await?;
+            return Ok(existed);
+        }
+        let _source =
+            crate::query::kv_ops::source::write_gate(&self.kv_local, &self.fts_state.commits)
+                .await
+                .map_err(NodeDbError::from)?;
 
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
@@ -341,8 +360,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.kv_local.cache.lock_or_recover().pop(&rkey);
         }
 
+        drop(_source);
         if should_flush {
-            self.kv_flush_inner().await?;
+            self.kv_flush_ordered(order).await?;
         }
 
         Ok(existed)
@@ -351,133 +371,35 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Flush buffered KV writes to storage as a single transaction.
     /// Returns the number of writes flushed.
     pub async fn kv_flush(&self) -> NodeDbResult<usize> {
-        self.kv_flush_inner().await
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(order).await
+    }
+
+    pub(in crate::nodedb) async fn kv_flush_ordered(
+        &self,
+        order: crate::query::kv_ops::source::WriteOrderLease,
+    ) -> NodeDbResult<usize> {
+        crate::query::kv_ops::source::flush_engine(&self.query_engine, order)
+            .await
+            .map_err(NodeDbError::from)
     }
 
     /// Internal: flush the write buffer to storage.
     /// `pub(in crate::nodedb)` so the global `flush()` can drain the KV buffer.
     pub(in crate::nodedb) async fn kv_flush_inner(&self) -> NodeDbResult<usize> {
-        self.kv_local
-            .flush_to(&*self.storage)
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
             .await
-            .map_err(NodeDbError::storage)
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(order).await
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::LiteConfig;
-    use crate::storage::pagedb_storage::PagedbStorageMem;
-
-    async fn open_db() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
-        let storage = PagedbStorageMem::open_in_memory()
-            .await
-            .expect("open in-memory storage");
-        NodeDbLite::open(storage).await.expect("open NodeDbLite")
-    }
-
-    async fn open_db_with_cache_capacity(
-        cap: usize,
-    ) -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
-        let storage = PagedbStorageMem::open_in_memory()
-            .await
-            .expect("open in-memory storage");
-        let config = LiteConfig {
-            kv_cache_capacity: cap,
-            ..LiteConfig::default()
-        };
-        NodeDbLite::open_with_config(storage, config)
-            .await
-            .expect("open NodeDbLite with config")
-    }
-
-    /// Two consecutive gets on the same key: both return the same value.
-    /// The second read is served from the in-process cache.
-    #[tokio::test]
-    async fn cache_hits_on_repeated_get() {
-        let db = open_db().await;
-        db.kv_put("col", "key", b"hello").await.unwrap();
-        // Prime the cache.
-        db.kv_flush().await.unwrap();
-        let v1 = db.kv_get("col", "key").await.unwrap();
-        assert_eq!(v1.as_deref(), Some(b"hello".as_ref()));
-        // Second get — served from cache.
-        let v2 = db.kv_get("col", "key").await.unwrap();
-        assert_eq!(v2.as_deref(), Some(b"hello".as_ref()));
-        // Verify the cache actually holds the entry.
-        assert_eq!(db.kv_local.cache.lock_or_recover().len(), 1);
-    }
-
-    /// After a put-get-put sequence the second get must return the new value,
-    /// not the stale cached one.
-    #[tokio::test]
-    async fn cache_invalidated_on_put() {
-        let db = open_db().await;
-        db.kv_put("col", "key", b"v1").await.unwrap();
-        db.kv_flush().await.unwrap();
-        let _ = db.kv_get("col", "key").await.unwrap(); // populate cache
-        db.kv_put("col", "key", b"v2").await.unwrap();
-        db.kv_flush().await.unwrap();
-        let v = db.kv_get("col", "key").await.unwrap();
-        assert_eq!(v.as_deref(), Some(b"v2".as_ref()));
-    }
-
-    /// After a put-get-delete sequence a subsequent get must return None.
-    #[tokio::test]
-    async fn cache_invalidated_on_delete() {
-        let db = open_db().await;
-        db.kv_put("col", "key", b"v").await.unwrap();
-        db.kv_flush().await.unwrap();
-        let _ = db.kv_get("col", "key").await.unwrap(); // populate cache
-        db.kv_delete("col", "key").await.unwrap();
-        db.kv_flush().await.unwrap();
-        let v = db.kv_get("col", "key").await.unwrap();
-        assert!(v.is_none(), "deleted key must not be returned from cache");
-    }
-
-    /// A key written with a very short TTL must not be served from cache after expiry.
-    #[tokio::test]
-    async fn expired_cached_value_evicted() {
-        let db = open_db().await;
-        // 1 ms TTL — expired almost immediately.
-        db.kv_put_with_ttl("col", "key", b"v", 1).await.unwrap();
-        db.kv_flush().await.unwrap();
-        let _ = db.kv_get("col", "key").await.unwrap(); // may or may not cache
-        // Sleep long enough that the deadline has definitely passed.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let v = db.kv_get("col", "key").await.unwrap();
-        assert!(v.is_none(), "expired key must return None");
-        // Cache must not hold the evicted entry.
-        assert_eq!(
-            db.kv_local.cache.lock_or_recover().len(),
-            0,
-            "expired entry must be evicted from cache"
-        );
-    }
-
-    /// The cache must not grow beyond the configured capacity.
-    #[tokio::test]
-    async fn cache_capacity_eviction() {
-        const CAP: usize = 5;
-        let db = open_db_with_cache_capacity(CAP).await;
-        let col = "cap_test";
-
-        // Write N+10 keys and flush so they land in storage.
-        for i in 0..(CAP + 10) {
-            db.kv_put(col, &i.to_string(), b"x").await.unwrap();
-        }
-        db.kv_flush().await.unwrap();
-
-        // Read all keys — each miss populates the cache.
-        for i in 0..(CAP + 10) {
-            let _ = db.kv_get(col, &i.to_string()).await.unwrap();
-        }
-
-        let cache_len = db.kv_local.cache.lock_or_recover().len();
-        assert!(
-            cache_len <= CAP,
-            "cache must not exceed capacity {CAP}, got {cache_len}"
-        );
-    }
-}
+#[path = "kv_tests.rs"]
+mod tests;

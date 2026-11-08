@@ -178,12 +178,26 @@ pub async fn handle_enforce_timeseries_retention<S: StorageEngine>(
     max_age_ms: i64,
     decided_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let mut ts = engine
-        .timeseries
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?;
     let cutoff_ms = decided_ms.saturating_sub(max_age_ms);
-    let dropped = ts.purge_before_ms(collection, cutoff_ms);
+    let dropped = {
+        let mut prepared =
+            crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation::prepare(
+                std::sync::Arc::clone(&engine.timeseries),
+                &engine.fts_state.commits,
+            )
+            .await?;
+        let dropped = prepared.candidate.purge_before_ms(collection, cutoff_ms);
+        prepared
+            .commit(
+                std::sync::Arc::clone(&engine.storage),
+                std::sync::Arc::clone(&engine.fts_state.commits),
+                #[cfg(not(target_arch = "wasm32"))]
+                Vec::new(),
+                std::sync::Arc::clone(&engine.governor),
+            )
+            .await?;
+        dropped
+    };
     Ok(QueryResult {
         columns: vec!["dropped_partitions".into()],
         rows: vec![vec![Value::Integer(dropped.len() as i64)]],
@@ -405,6 +419,7 @@ mod tests {
         engine
             .columnar
             .insert("events", &[Value::Integer(1), Value::Integer(100)], 1_000)
+            .await
             .unwrap();
         engine.columnar.flush_collection("events").await.unwrap();
 
@@ -412,6 +427,7 @@ mod tests {
         engine
             .columnar
             .delete("events", &Value::Integer(1), 2_000)
+            .await
             .unwrap();
 
         // A bitemporal collection keeps its history through compaction.
@@ -422,7 +438,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(engine.columnar.row_count("events"), 1);
+        assert_eq!(engine.columnar.row_count("events").expect("row count"), 1);
 
         // The audit purge at a far-future cutoff removes the ended version
         // and the segment it emptied.
@@ -431,7 +447,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.rows_affected, 1, "the ended version is purged");
-        assert_eq!(engine.columnar.row_count("events"), 0);
+        assert_eq!(engine.columnar.row_count("events").expect("row count"), 0);
     }
 
     #[tokio::test]

@@ -208,8 +208,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 if self.strict.schema(&name).is_some() {
                     return Some(self.handle_drop_strict(&name).await);
                 }
-                if self.columnar.schema(&name).is_some() {
-                    return Some(self.handle_drop_columnar(&name).await);
+                match self.columnar.schema(&name) {
+                    Ok(Some(_)) => return Some(self.handle_drop_columnar(&name).await),
+                    Ok(None) => {}
+                    Err(error) => return Some(Err(error)),
                 }
                 Some(self.handle_drop_document(&name).await)
             }

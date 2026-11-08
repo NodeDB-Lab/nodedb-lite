@@ -62,7 +62,12 @@ mod tests {
         assert_eq!(engine.truncate_collection("m"), 5);
         assert_eq!(engine.row_count("m"), 0);
         assert_eq!(engine.partition_count("m"), 0);
-        assert!(engine.scan("m", &TimeRange::new(0, i64::MAX)).is_empty());
+        assert!(
+            engine
+                .scan("m", &TimeRange::new(0, i64::MAX))
+                .expect("native rows")
+                .is_empty()
+        );
         assert_eq!(engine.row_count("other"), 1);
 
         ingest(&mut engine, "m", 1);

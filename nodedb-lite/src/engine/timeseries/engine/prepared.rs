@@ -1,0 +1,91 @@
+//! Private native source preparation and receipt-proven publication.
+
+use super::TimeseriesEngine;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::sync::outbound::durable_queue::PreparedQueueBatch;
+use crate::{
+    engine::fts::critical::CriticalCommits,
+    error::LiteError,
+    nodedb::LockExt,
+    storage::{
+        engine::StorageEngine,
+        source_commit::{OwnedPreparedSource, PreparedSourcePublication},
+    },
+};
+use std::sync::{Arc, Mutex};
+use tokio::sync::OwnedMutexGuard;
+
+pub(crate) struct PreparedTimeseriesMutation {
+    pub(crate) candidate: TimeseriesEngine,
+    live: Arc<Mutex<TimeseriesEngine>>,
+    _lease: OwnedMutexGuard<()>,
+}
+
+impl PreparedTimeseriesMutation {
+    pub(crate) async fn prepare(
+        live: Arc<Mutex<TimeseriesEngine>>,
+        commits: &Arc<CriticalCommits>,
+    ) -> Result<Self, LiteError> {
+        commits.check_available()?;
+        let preparation = live.lock_or_recover().preparation();
+        let lease = tokio::select! {
+            lease = preparation.lock_owned() => lease,
+            error = commits.unavailable() => return Err(error),
+        };
+        commits.check_available()?;
+        let candidate = live.lock_or_recover().candidate()?;
+        Ok(Self {
+            candidate,
+            live,
+            _lease: lease,
+        })
+    }
+
+    pub(crate) async fn commit<S: StorageEngine>(
+        mut self,
+        storage: Arc<S>,
+        registry: Arc<CriticalCommits>,
+        #[cfg(not(target_arch = "wasm32"))] queues: Vec<PreparedQueueBatch<S>>,
+        governor: Arc<nodedb_mem::MemoryGovernor>,
+    ) -> Result<(), LiteError> {
+        registry.check_available()?;
+        let writes = self.source_writes(governor)?;
+        OwnedPreparedSource {
+            storage,
+            registry,
+            writes,
+            publication: self,
+            #[cfg(not(target_arch = "wasm32"))]
+            queues,
+            guards: Vec::new(),
+        }
+        .execute()
+        .await
+    }
+
+    pub(crate) fn source_writes(
+        &mut self,
+        governor: Arc<nodedb_mem::MemoryGovernor>,
+    ) -> Result<Vec<crate::storage::engine::WriteOp>, LiteError> {
+        let write = self.candidate.checkpoint_write()?;
+        let encoded_bytes = match &write {
+            crate::storage::engine::WriteOp::Put { value, .. } => value.len(),
+            _ => 0,
+        };
+        self.candidate
+            .reserve_source_memory(governor, encoded_bytes)?;
+        Ok(vec![write])
+    }
+}
+
+impl PreparedSourcePublication for PreparedTimeseriesMutation {
+    fn publish(mut self) {
+        let mut live = self.live.lock_or_recover();
+        self.candidate.battery_state = live.battery_state;
+        *live = self.candidate;
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+    fn abandon(self) {}
+}

@@ -371,7 +371,12 @@ async fn declared_document_conversion_to_columnar_returns_error_before_source_mu
         "CONVERT COLLECTION articles TO columnar (id TEXT NOT NULL PRIMARY KEY, title TEXT, body TEXT)", &[]))
         .await.expect("conversion admission completes").expect_err("declared columnar unsupported");
     assert!(error.to_string().contains("columnar"), "{error}");
-    assert!(db.columnar_engine().schema("articles").is_none());
+    assert!(
+        db.columnar_engine()
+            .schema("articles")
+            .expect("schema")
+            .is_none()
+    );
     assert!(
         db.document_get("articles", "one")
             .await

@@ -109,7 +109,7 @@ impl<S: StorageEngine> DeclarationContext<S> {
                 (collection.to_string(), None, "dropped")
             }
         };
-        if self.columnar.schema(&collection).is_some() {
+        if self.columnar.schema(&collection)?.is_some() {
             return Err(LiteError::Unsupported {
                 detail: format!(
                     "SEARCH INDEX on columnar collection '{collection}': use a document or strict collection"

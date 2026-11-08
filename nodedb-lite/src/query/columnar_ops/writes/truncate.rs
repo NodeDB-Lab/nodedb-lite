@@ -46,13 +46,15 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let _permit = permit;
     crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*engine.storage).await?;
-    engine.columnar.truncate(collection, mode).await?;
+    if engine.columnar.schema(collection)?.is_none() {
+        return Err(LiteError::collection_not_found("columnar", collection));
+    }
+    crate::query::timeseries_ops::truncate::truncate_source(engine, collection, mode).await?;
     clear_overlays(engine, collection)?;
     Ok(truncated())
 }
 
-/// Empty the R-tree entries, the text indexes, and the metric-engine
-/// samples keyed by `collection`.
+/// Clear spatial and text indexes for `collection` after source publication.
 pub(crate) fn clear_overlays<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -67,11 +69,6 @@ pub(crate) fn clear_overlays<S: StorageEngine>(
         manager.remove_collection_postings(collection);
         manager.ensure_declaration_indices()?;
     }
-    engine
-        .timeseries
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?
-        .truncate_collection(collection);
     Ok(())
 }
 
@@ -101,6 +98,7 @@ mod tests {
             engine
                 .columnar
                 .insert("fam", &[Value::Integer(i), Value::Integer(i * 10)], i)
+                .await
                 .expect("insert");
         }
     }
@@ -134,8 +132,8 @@ mod tests {
         let r = truncate(&engine, "fam").await.expect("truncate");
         assert_eq!(r.rows_affected, 0);
         assert_eq!(r.command.as_deref(), Some("TRUNCATE"));
-        assert_eq!(engine.columnar.row_count("fam"), 0);
-        assert!(engine.columnar.schema("fam").is_some());
+        assert_eq!(engine.columnar.row_count("fam").expect("row count"), 0);
+        assert!(engine.columnar.schema("fam").expect("schema").is_some());
         let bbox = BoundingBox::new(0.0, 0.0, 2.0, 2.0);
         assert!(
             engine
@@ -151,6 +149,7 @@ mod tests {
                 .lock()
                 .expect("ts")
                 .scan("fam", &TimeRange::new(0, i64::MAX))
+                .expect("native rows")
                 .is_empty()
         );
     }

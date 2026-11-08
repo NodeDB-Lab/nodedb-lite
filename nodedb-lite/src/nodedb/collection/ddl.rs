@@ -238,7 +238,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .iter()
             .any(|n| n == name)
             || self.strict.schema(name).is_some()
-            || self.columnar.schema(name).is_some()
+            || self.columnar.schema(name)?.is_some()
         {
             return Ok(true);
         }

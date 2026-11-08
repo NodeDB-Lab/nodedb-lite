@@ -75,7 +75,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // Replicate to materialized columnar views (HTAP CDC).
             self.htap
-                .replicate_insert(collection, values, &self.columnar);
+                .replicate_insert(collection, values, &self.columnar)
+                .await?;
 
             Ok(())
         }
@@ -115,7 +116,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
 
             // Replicate delete to materialized columnar views (HTAP CDC).
-            self.htap.replicate_delete(collection, pk, &self.columnar);
+            self.htap
+                .replicate_delete(collection, pk, &self.columnar)
+                .await?;
 
             let deleted = self
                 .strict
@@ -145,59 +148,77 @@ impl<S: StorageEngine> NodeDbLite<S> {
         values: &[nodedb_types::value::Value],
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
-        let result = async {
-            let schema = self.columnar.schema(collection).ok_or_else(|| {
-                NodeDbError::storage(format!("columnar collection '{collection}' not found"))
-            })?;
-            let crs = self.query_engine.crs_context();
-            let row_id = crate::engine::index_integration::row_id(&schema.columns, values);
-            let geometries =
-                crate::engine::index_integration::row_geometries(&schema.columns, values, &crs)?;
-
-            // The columnar write is synchronous, so the SRID check, the
-            // write and the spatial entries share one spatial guard.
-            crate::engine::index_integration::store_with_geometries(
-                collection,
-                &row_id,
-                &geometries,
-                &self.spatial,
-                &crs,
-                || {
-                    self.columnar
-                        .insert(collection, values, crate::runtime::next_system_ordinal())
-                },
-            )?;
-            crate::engine::index_integration::index_row_text(
-                collection,
-                &row_id,
-                &schema.columns,
-                values,
-                &self.fts_state.manager,
-            )?;
-            crate::engine::index_integration::index_row_vectors(
-                &self.vector_state,
-                collection,
-                &row_id,
-                &schema.columns,
-                values,
-            )
-            .await?;
-
-            // Spatial profile: compute geohash for Point geometries and store
-            // in the text index for prefix-based proximity queries.
-            crate::engine::index_integration::index_geohash(
-                collection,
-                &row_id,
-                &schema,
-                self.columnar.profile(collection).as_ref(),
-                values,
-                &self.fts_state.manager,
-                &crs,
-            )?;
-            Ok(())
-        }
-        .await;
-        guard.finish(result)
+        let registration = self.fts_state.commits.register()?;
+        let columnar = std::sync::Arc::clone(&self.columnar);
+        let storage = std::sync::Arc::clone(&self.storage);
+        let spatial = std::sync::Arc::clone(&self.spatial);
+        let fts_state = std::sync::Arc::clone(&self.fts_state);
+        let vector_state = std::sync::Arc::clone(&self.vector_state);
+        let crs = self.query_engine.crs_context();
+        let collection = collection.to_string();
+        let values = values.to_vec();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        crate::runtime::spawn(async move {
+            let _registration = registration;
+            let result: NodeDbResult<()> = async move {
+                let schema = columnar.schema(&collection)?.ok_or_else(|| {
+                    NodeDbError::storage(format!("columnar collection '{collection}' not found"))
+                })?;
+                let row_id = crate::engine::index_integration::row_id(&schema.columns, &values);
+                let mut prepared = columnar.prepare_mutation(&collection).await?;
+                let mut before = None;
+                prepared
+                    .upsert_with(storage.as_ref(), &collection, &values, None, |stored| {
+                        before = stored.map(<[nodedb_types::Value]>::to_vec);
+                        Ok(values.clone())
+                    })
+                    .await?;
+                let before =
+                    before.unwrap_or_else(|| vec![nodedb_types::Value::Null; schema.columns.len()]);
+                let pending = crate::engine::spatial::row_patch::PendingGeometryPatch::index(
+                    &collection,
+                    &row_id,
+                    &schema.columns,
+                    &before,
+                    &values,
+                    &spatial,
+                    crs.fork(),
+                )?;
+                let _index_lease = prepared.retain_lease();
+                columnar
+                    .commit_prepared(&collection, prepared, std::slice::from_ref(&values))
+                    .await?;
+                pending.keep();
+                crate::engine::index_integration::index_row_text(
+                    &collection,
+                    &row_id,
+                    &schema.columns,
+                    &values,
+                    &fts_state.manager,
+                )?;
+                crate::engine::index_integration::index_row_vectors(
+                    &vector_state,
+                    &collection,
+                    &row_id,
+                    &schema.columns,
+                    &values,
+                )
+                .await?;
+                crate::engine::index_integration::index_geohash(
+                    &collection,
+                    &row_id,
+                    &schema,
+                    columnar.profile(&collection)?.as_ref(),
+                    &values,
+                    &fts_state.manager,
+                    &crs,
+                )?;
+                Ok(())
+            }
+            .await;
+            let _ = send.send(guard.finish(result));
+        });
+        receive.await.map_err(|error| NodeDbError::storage(format!("columnar indexed write task ended without its result: {error}. Close and reopen before writing")))?
     }
 
     /// Apply a CRDT field-level update to a strict collection row.

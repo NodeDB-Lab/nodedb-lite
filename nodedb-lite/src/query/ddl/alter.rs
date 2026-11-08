@@ -47,7 +47,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             });
         }
 
-        if self.columnar.schema(&table_name).is_some() {
+        if self.columnar.schema(&table_name)?.is_some() {
             self.columnar.alter_add_column(&table_name, column).await?;
             return Ok(QueryResult {
                 columns: vec!["result".into()],

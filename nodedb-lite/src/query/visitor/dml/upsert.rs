@@ -46,7 +46,7 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
         let columns = match route {
             WriteRoute::ColumnarFamily => engine
                 .columnar
-                .schema(&collection)
+                .schema(&collection)?
                 .map(|schema| schema.columns),
             WriteRoute::Document => engine
                 .strict
@@ -209,7 +209,7 @@ async fn columnar_upsert<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
     check_primary_key_assignment(row, assignments, primary_key, &schema.columns)?;
     for (field, _) in assignments {
@@ -251,16 +251,6 @@ async fn columnar_upsert<S: StorageEngine>(
         })
         .await?;
     index_columnar_rows(engine, collection, [values.as_slice()])?;
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::sync::reconcile_outbound_enqueue(
-        engine
-            .columnar
-            .enqueue_outbound(collection, &[values])
-            .await,
-        "columnar upsert (sql)",
-        collection,
-        "",
-    )?;
     Ok(result(1))
 }
 

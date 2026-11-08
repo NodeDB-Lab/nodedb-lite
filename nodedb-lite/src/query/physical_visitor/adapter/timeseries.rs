@@ -125,29 +125,9 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let lsn = *wal_lsn;
             let surr = surrogates.clone();
             Ok(Box::pin(async move {
-                // `samples` feeds outbound sync, which is compiled out on wasm32.
-                #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-                let (result, samples) =
-                    timeseries_ops::writes::ingest(engine, col.as_str(), &pay, &fmt, lsn, &surr)?;
-                #[cfg(not(target_arch = "wasm32"))]
-                if !samples.is_empty() {
-                    let time_key = timeseries_ops::writes::declared_time_key(engine, col.as_str());
-                    if let Some(schema) = engine.columnar.schema(col.as_str()) {
-                        let rows = timeseries_ops::writes::samples_to_rows(
-                            &samples,
-                            &schema.columns,
-                            time_key.as_deref(),
-                        )?;
-                        if !rows.is_empty() {
-                            crate::sync::reconcile_outbound_enqueue(
-                                engine.columnar.enqueue_outbound(col.as_str(), &rows).await,
-                                "timeseries insert",
-                                col.as_str(),
-                                "",
-                            )?;
-                        }
-                    }
-                }
+                let (result, _) =
+                    timeseries_ops::writes::ingest(engine, col.as_str(), &pay, &fmt, lsn, &surr)
+                        .await?;
                 Ok(result)
             }))
         }

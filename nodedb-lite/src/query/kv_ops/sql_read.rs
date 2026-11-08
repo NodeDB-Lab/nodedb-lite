@@ -60,7 +60,7 @@ pub(crate) async fn kv_select_entries<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<(QueryResult, Vec<Vec<u8>>), LiteError> {
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush(engine).await?;
     let scanned = kv_scan(engine, collection, b"", usize::MAX, None, None).await?;
     let entries = entries_of(scanned)?;
     let keys = entries.iter().map(|(key, _)| key.clone()).collect();
@@ -73,7 +73,7 @@ pub(crate) async fn kv_select_key<S: StorageEngine>(
     collection: &str,
     key: &[u8],
 ) -> Result<QueryResult, LiteError> {
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush(engine).await?;
     let found = kv_get(engine, collection, key, None).await?;
     shape_rows(&entries_of(found)?)
 }
@@ -85,7 +85,7 @@ pub(crate) async fn kv_select_keys<S: StorageEngine>(
     collection: &str,
     keys: &[Vec<u8>],
 ) -> Result<QueryResult, LiteError> {
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush(engine).await?;
     let mut entries = Vec::with_capacity(keys.len());
     for key in keys {
         entries.extend(entries_of(kv_get(engine, collection, key, None).await?)?);

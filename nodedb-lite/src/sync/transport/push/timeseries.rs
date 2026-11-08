@@ -9,7 +9,7 @@ use futures::SinkExt;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
-use nodedb_types::sync::wire::{EngineKind, SyncFrame, SyncMessageType, stream_id_for};
+use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
 use super::send::send_binary;
 use crate::sync::client::SyncClient;
@@ -33,7 +33,17 @@ where
     let producer_id = client.producer_id().await;
     let epoch = client.accepted_epoch().await;
 
-    for (durable_key, mut batch) in delegate.pending_timeseries_batches().await {
+    let pending = match delegate.pending_timeseries_batches().await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::error!(%error, "timeseries pending read failed; delivery stopped");
+            return ControlFlow::Break(());
+        }
+    };
+    for (durable_key, mut batch) in pending {
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
         // Announce the collection's schema before its first data frame so a
         // lite-only collection is registered on Origin before its points land.
         if super::control::ensure_collection_announced(client, delegate, sink, &batch.collection)
@@ -42,30 +52,58 @@ where
         {
             return ControlFlow::Break(());
         }
-        let stream_id = stream_id_for(EngineKind::Timeseries, &batch.collection);
-        if batch.seq == 0 {
-            batch.seq = delegate.next_stream_seq(stream_id).await;
-            if let Err(e) = delegate.persist_timeseries_seq(&durable_key, &batch).await {
-                tracing::warn!(error = %e, "failed to persist stream seq into durable entry; retaining for retry");
-                continue;
-            }
-        }
         let seq = batch.seq;
-        let Some(msg) = encode_batch(&lite_id, &batch, producer_id, epoch, seq) else {
-            // Empty batch — delete from durable storage so the queue doesn't loop.
-            delegate.acknowledge_timeseries_batch(durable_key).await;
-            continue;
+        let Some(mut msg) = encode_batch(&lite_id, &batch, producer_id, epoch, seq) else {
+            tracing::error!(
+                batch_id = batch.batch_id,
+                "timeseries batch has no usable samples; pending batch retained and push halted"
+            );
+            client.set_fenced();
+            return ControlFlow::Break(());
         };
 
-        let Some(frame) = SyncFrame::try_encode(SyncMessageType::TimeseriesPush, &msg) else {
+        let Some(preencoded) = SyncFrame::try_encode(SyncMessageType::TimeseriesPush, &msg) else {
             tracing::error!(
-                collection = %batch.collection, batch_id = batch.batch_id,
-                "failed to encode TimeseriesPush frame; dropping batch"
+                batch_id = batch.batch_id,
+                "timeseries frame preencode failed; pending batch retained and push halted"
             );
-            delegate.acknowledge_timeseries_batch(durable_key).await;
-            continue;
+            client.set_fenced();
+            return ControlFlow::Break(());
         };
+        match delegate
+            .stamp_timeseries_batch(&durable_key, &mut batch)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::error!(%error, "timeseries sequence stamp failed; delivery stopped");
+                return ControlFlow::Break(());
+            }
+        }
+        let frame = if msg.seq == batch.seq {
+            preencoded
+        } else {
+            msg.seq = batch.seq;
+            let Some(frame) = SyncFrame::try_encode(SyncMessageType::TimeseriesPush, &msg) else {
+                tracing::error!(
+                    batch_id = batch.batch_id,
+                    "stamped timeseries frame encode failed; pending entry retained and push halted"
+                );
+                client.set_fenced();
+                return ControlFlow::Break(());
+            };
+            frame
+        };
+        if let Err(error) = delegate.mark_timeseries_batch_in_flight(&batch).await {
+            tracing::error!(%error, "timeseries in-flight registration failed; delivery stopped");
+            return ControlFlow::Break(());
+        }
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
         if let Err(e) = send_binary(sink, frame).await {
+            delegate.clear_engine_in_flight().await;
             tracing::warn!(
                 collection = %batch.collection, batch_id = batch.batch_id, error = %e,
                 "TimeseriesPush send failed; durable entry retained for re-send on reconnect"
@@ -77,12 +115,6 @@ where
             samples = msg.sample_count,
             "sent TimeseriesPush to Origin; awaiting ack before deleting durable entry"
         );
-        // Indexed by seq for the cumulative applied_seq path; batch_id is kept
-        // so a terminal rejection (which never advances applied_seq) can retire
-        // exactly this batch.
-        delegate
-            .mark_timeseries_batch_in_flight(seq, batch.batch_id, durable_key)
-            .await;
     }
     ControlFlow::Continue(())
 }

@@ -94,7 +94,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Run one maintenance pass over every columnar collection.
     pub(super) async fn maintain_columnar(&self) -> NodeDbResult<()> {
-        for name in self.columnar.collection_names() {
+        for name in self.columnar.collection_names()? {
             let outcome = self
                 .columnar
                 .maintain(&name)
@@ -154,9 +154,9 @@ mod tests {
             columnar.flush_collection("gauges").await.expect("segment");
             db.flush().await.expect("flush");
             assert!(
-                columnar.row_count("gauges") <= 1,
+                columnar.row_count("gauges").expect("row count") <= 1,
                 "round {round}: the purge keeps only the current version, held {}",
-                columnar.row_count("gauges")
+                columnar.row_count("gauges").expect("row count")
             );
         }
         let rows = columnar.list_rows("gauges").await.expect("rows");

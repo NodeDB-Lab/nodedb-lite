@@ -17,6 +17,7 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::text_index::PreparedDerivedPublication;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::source_receipt::{SourceOutcome, SourceReceipt};
 
 /// Owned secondary state that resolves with the source batch.
 pub(crate) trait SourceCommitFinalizer: Send + 'static {
@@ -126,22 +127,11 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
         if let Some(participant) = &mut outbound {
             self.writes.extend(participant.take_writes());
         }
-        let key = b"source_commit_receipt".to_vec();
-        let prior = match self.storage.get(Namespace::Meta, &key).await {
-            Ok(prior) => prior,
+        let receipt = match SourceReceipt::prepare(&*self.storage, &self.fts.commits).await {
+            Ok(receipt) => receipt,
             Err(error) => return Err(self.abort(error)),
         };
-        let receipt = loop {
-            let candidate = nodedb_types::id_gen::uuid_v7().into_bytes();
-            if prior.as_ref() != Some(&candidate) {
-                break candidate;
-            }
-        };
-        self.writes.push(WriteOp::Put {
-            ns: Namespace::Meta,
-            key: key.clone(),
-            value: receipt.clone(),
-        });
+        self.writes.push(receipt.write());
         let (send, receive) = tokio::sync::oneshot::channel();
         crate::runtime::spawn(async move {
             let _registration = registration;
@@ -149,38 +139,29 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
             if let Some(participant) = &mut outbound {
                 participant.before_io();
             }
-            let result = self.storage.batch_write(&self.writes).await;
-            let committed = match result {
-                Ok(()) => Ok(()),
-                Err(error) => match self.storage.get(Namespace::Meta, &key).await {
-                    Ok(Some(actual)) if actual == receipt => Ok(()),
-                    Ok(actual) if actual == prior => Err(error),
-                    outcome => {
-                        let detail = format!(
-                            "source commit receipt {key:?} is unresolved after {error}: {outcome:?}. Close and reopen the database before writing"
-                        );
-                        self.fts.commits.fence(detail.clone());
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if let Some(participant) = &mut outbound {
-                            participant.fence_unknown();
-                        }
-                        let _ = send.send(Err(LiteError::Storage { detail }));
-                        // Keep the exact candidate and admission until shutdown fences this handle.
-                        self.fts.commits.closed().await;
-                        // The fenced handle is closing. Disarm provisional undo without
-                        // changing uncertain durable state or publishing the native candidate.
-                        if let Some(finalizer) = self.finalizer.take() {
-                            finalizer.abandon();
-                        }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if let Some(participant) = outbound.take() {
-                            participant.abandon();
-                        }
-                        drop(units);
-                        drop(self);
-                        return;
+            let committed = match receipt.persist(&*self.storage, &self.writes).await {
+                SourceOutcome::Committed => Ok(()),
+                SourceOutcome::Absent(error) => Err(error),
+                SourceOutcome::Unknown(error) => {
+                    self.fts.commits.fence(error.to_string());
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(participant) = &mut outbound {
+                        participant.fence_unknown();
                     }
-                },
+                    let _ = send.send(Err(error));
+                    self.fts.commits.closed().await;
+                    if let Some(finalizer) = self.finalizer.take() {
+                        finalizer.abandon();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(participant) = outbound.take() {
+                        participant.abandon();
+                    }
+                    receipt.resolved();
+                    drop(units);
+                    drop(self);
+                    return;
+                }
             };
             let mut publications: Vec<PublishedCrdtLease> = Vec::new();
             if committed.is_ok() {
@@ -214,6 +195,7 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
                     Err(self.abort(error))
                 }
             };
+            receipt.resolved();
             drop(publications);
             let _ = send.send(committed);
             drop(units);

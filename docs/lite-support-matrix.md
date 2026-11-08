@@ -86,7 +86,7 @@ drive a `NodeDbLite` instance against it.
 | Vector insert / delete sync | `VectorInsert` (`0xA2`/`0xA3`), `VectorDelete` (`0xA4`/`0xA5`)       | `tests/sync_interop_vector.rs`           |
 | FTS index / delete sync     | `FtsIndex` (`0xA6`/`0xA7`), `FtsDelete` (`0xA8`/`0xA9`)              | `tests/sync_interop_fts.rs`              |
 | Spatial insert / delete sync| `SpatialInsert` (`0xAA`/`0xAB`), `SpatialDelete` (`0xAC`/`0xAD`)     | `tests/sync_interop_spatial.rs`          |
-| Timeseries insert sync      | Shares the `ColumnarInsert` (`0xA0`) frame                           | `tests/sync_interop_timeseries.rs`       |
+| Timeseries insert sync      | `TimeseriesPush` (`0x40`), `TimeseriesAck` (`0x41`)                    | `tests/sync_interop_timeseries.rs`       |
 
 A documented public version of the sync wire contract (wire version,
 vector-clock encoding, frame catalogue) will land in `docs/` before 1.0.

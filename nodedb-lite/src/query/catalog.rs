@@ -21,6 +21,7 @@ use nodedb_types::sync::wire::CollectionDescriptor;
 use crate::engine::columnar::ColumnarEngine;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::strict::StrictEngine;
+use crate::error::LiteError;
 use crate::index::IndexCatalog;
 use crate::nodedb::collection::CollectionMeta;
 use crate::storage::engine::StorageEngine;
@@ -89,7 +90,11 @@ impl<S: StorageEngine> LiteCatalog<S> {
     }
 
     /// Build a `CollectionInfo` from persisted metadata.
-    fn info_from_meta(&self, name: &str, meta: &CollectionMeta) -> CollectionInfo {
+    fn info_from_meta(
+        &self,
+        name: &str,
+        meta: &CollectionMeta,
+    ) -> Result<CollectionInfo, LiteError> {
         // Prefer the full serialized descriptor when present (synced collections).
         if let Some(dj) = &meta.descriptor_json
             && let Ok(desc) = sonic_rs::from_str::<CollectionDescriptor>(dj)
@@ -109,8 +114,8 @@ impl<S: StorageEngine> LiteCatalog<S> {
         name: &str,
         fields: &[(String, String)],
         descriptor: Option<&CollectionDescriptor>,
-    ) -> (Vec<ColumnInfo>, Option<String>) {
-        match self.columnar.schema(name) {
+    ) -> Result<(Vec<ColumnInfo>, Option<String>), LiteError> {
+        Ok(match self.columnar.schema(name)? {
             Some(mut schema) => {
                 if let Some(index) = descriptor.and_then(|descriptor| {
                     crate::nodedb::collection::identity::private_storage_index(descriptor, &schema)
@@ -120,11 +125,15 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 columns_from_columnar_schema(&schema)
             }
             None => (columns_from_fields(fields), None),
-        }
+        })
     }
 
     /// Build from a full descriptor. Exhaustive over `CollectionType`.
-    fn info_from_descriptor(&self, name: &str, desc: &CollectionDescriptor) -> CollectionInfo {
+    fn info_from_descriptor(
+        &self,
+        name: &str,
+        desc: &CollectionDescriptor,
+    ) -> Result<CollectionInfo, LiteError> {
         let (engine, columns, primary_key) = match &desc.collection_type {
             // A schemaless document is keyed by its `id`, whatever else it holds.
             CollectionType::Document(DocumentMode::Schemaless) => (
@@ -152,7 +161,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 | ColumnarProfile::Spatial { .. },
             ) => {
                 let (columns, primary_key) =
-                    self.columnar_columns_or_fields(name, &desc.fields, Some(desc));
+                    self.columnar_columns_or_fields(name, &desc.fields, Some(desc))?;
                 (EngineType::Columnar, columns, primary_key)
             }
             CollectionType::KeyValue(cfg) => {
@@ -160,7 +169,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 (EngineType::KeyValue, cols, pk)
             }
         };
-        CollectionInfo {
+        Ok(CollectionInfo {
             name: name.into(),
             engine,
             columns,
@@ -172,11 +181,15 @@ impl<S: StorageEngine> LiteCatalog<S> {
             vector_primary: desc.vector_primary.clone(),
             partition_strategy: desc.partition_strategy.clone(),
             open_schema: CollectionInfo::open_schema_for(engine),
-        }
+        })
     }
 
     /// Build from the flat meta strings when no descriptor is stored.
-    fn info_from_meta_strings(&self, name: &str, meta: &CollectionMeta) -> CollectionInfo {
+    fn info_from_meta_strings(
+        &self,
+        name: &str,
+        meta: &CollectionMeta,
+    ) -> Result<CollectionInfo, LiteError> {
         let (engine, columns, primary_key) = match meta.collection_type.as_str() {
             "document_strict" => {
                 let schema = self
@@ -199,7 +212,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
             // `Columnar` (profile applied engine-side; see `info_from_descriptor`).
             "columnar" | "timeseries" | "spatial" => {
                 let (columns, primary_key) =
-                    self.columnar_columns_or_fields(name, &meta.fields, None);
+                    self.columnar_columns_or_fields(name, &meta.fields, None)?;
                 (EngineType::Columnar, columns, primary_key)
             }
             "kv" => match parse_kv_config(meta.config_json.as_deref()) {
@@ -221,7 +234,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 Some("id".into()),
             ),
         };
-        CollectionInfo {
+        Ok(CollectionInfo {
             name: name.into(),
             engine,
             columns,
@@ -233,7 +246,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
             vector_primary: None,
             partition_strategy: nodedb_types::PartitionStrategy::default(),
             open_schema: CollectionInfo::open_schema_for(engine),
-        }
+        })
     }
 }
 
@@ -255,7 +268,12 @@ impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
         _database_id: nodedb_types::id::DatabaseId,
         name: &str,
     ) -> Result<Option<CollectionInfo>, nodedb_sql::catalog::SqlCatalogError> {
-        let mut info = self.resolve_collection(name);
+        let mut info = self.resolve_collection(name).map_err(|error| {
+            nodedb_sql::catalog::SqlCatalogError::Unreadable {
+                relation: name.into(),
+                detail: error.to_string(),
+            }
+        })?;
         if let Some(info) = &mut info
             && matches!(
                 info.engine,
@@ -275,10 +293,10 @@ impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
 
 impl<S: StorageEngine> LiteCatalog<S> {
     /// The collection named `name`, without its indexes.
-    fn resolve_collection(&self, name: &str) -> Option<CollectionInfo> {
+    fn resolve_collection(&self, name: &str) -> Result<Option<CollectionInfo>, LiteError> {
         // Persisted metadata (DDL or synced) is authoritative.
         if let Some(meta) = self.metas.get(name) {
-            return Some(self.info_from_meta(name, meta));
+            return self.info_from_meta(name, meta).map(Some);
         }
 
         // ── Backward-compat fallback: engine-based detection for collections
@@ -287,7 +305,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
         // Strict collections: surface the real schema, including bitemporal.
         if let Some(schema) = self.strict.schema(name) {
             let (columns, pk) = columns_from_strict_schema(&schema);
-            return Some(CollectionInfo {
+            return Ok(Some(CollectionInfo {
                 name: name.into(),
                 engine: EngineType::DocumentStrict,
                 columns,
@@ -299,7 +317,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 vector_primary: None,
                 partition_strategy: nodedb_types::PartitionStrategy::default(),
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
-            });
+            }));
         }
 
         // Columnar-family collections surface to the SQL planner as `Columnar`
@@ -307,28 +325,28 @@ impl<S: StorageEngine> LiteCatalog<S> {
         // through the columnar DML path and the columnar engine applies the
         // profile internally. Columns come from the live engine schema; the
         // bitemporal flag is surfaced from the engine.
-        if let Some(schema) = self.columnar.schema(name) {
+        if let Some(schema) = self.columnar.schema(name)? {
             let (columns, primary_key) = columns_from_columnar_schema(&schema);
-            return Some(CollectionInfo {
+            return Ok(Some(CollectionInfo {
                 name: name.into(),
                 engine: EngineType::Columnar,
                 columns,
                 primary_key,
                 has_auto_tier: false,
                 indexes: Vec::new(),
-                bitemporal: self.columnar.is_bitemporal(name),
+                bitemporal: self.columnar.is_bitemporal(name)?,
                 primary: nodedb_types::PrimaryEngine::Document,
                 vector_primary: None,
                 partition_strategy: nodedb_types::PartitionStrategy::default(),
                 open_schema: CollectionInfo::open_schema_for(EngineType::Columnar),
-            });
+            }));
         }
 
         // CRDT (schemaless) collections: dynamic schema, synthesize an id key.
         if let Ok(crdt) = self.crdt.lock()
             && crdt.collection_names().iter().any(|n| n == name)
         {
-            return Some(CollectionInfo {
+            return Ok(Some(CollectionInfo {
                 name: name.into(),
                 engine: EngineType::DocumentSchemaless,
                 columns: vec![ColumnInfo {
@@ -350,10 +368,10 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 vector_primary: None,
                 partition_strategy: nodedb_types::PartitionStrategy::default(),
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
-            });
+            }));
         }
 
-        None
+        Ok(None)
     }
 }
 

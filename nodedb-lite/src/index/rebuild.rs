@@ -29,6 +29,7 @@ use nodedb_types::value::Value;
 
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::document::history::ops::{is_bitemporal, scan_live_documents};
+use crate::engine::fts::critical::CriticalCommits;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::query::kv_ops::indexes::kv_index_rows;
@@ -77,19 +78,22 @@ async fn history_rows<S: StorageEngine>(
 pub(crate) async fn build_index<S: StorageEngine>(
     catalog: &IndexCatalog,
     storage: &S,
+    registry: &CriticalCommits,
     crdt: &Mutex<CrdtEngine>,
     strict: &StrictEngine<S>,
     def: Arc<IndexDef>,
 ) -> Result<u64, LiteError> {
+    registry.check_available()?;
     match def.engine {
-        IndexEngine::Document => build_document_index(catalog, storage, crdt, def).await,
+        IndexEngine::Document => build_document_index(catalog, storage, registry, crdt, def).await,
         IndexEngine::Strict | IndexEngine::KeyValue => {
             // No row write may land between the row read and the install.
-            let _ddl = catalog.durable_ddl.write().await;
+            let _ddl = catalog.admit_ddl(registry).await?;
             let rows = match def.engine {
                 IndexEngine::Strict => strict.rows_with_ids(&def.collection).await?,
                 _ => kv_index_rows(storage, &def.collection).await?,
             };
+            registry.check_available()?;
             let name = def.name.clone();
             let fresh = catalog.def_named(&name).is_none();
             let (built, ops) = catalog.install(def, rows)?;
@@ -108,15 +112,23 @@ pub(crate) async fn build_index<S: StorageEngine>(
 async fn build_document_index<S: StorageEngine>(
     catalog: &IndexCatalog,
     storage: &S,
+    registry: &CriticalCommits,
     crdt: &Mutex<CrdtEngine>,
     def: Arc<IndexDef>,
 ) -> Result<u64, LiteError> {
     if is_bitemporal(storage, &def.collection).await? {
         // No bitemporal write may land between the history read and the
         // install; writes after the install maintain the new index.
-        let _building = catalog.bitemporal_build.write().await;
+        registry.check_available()?;
+        let _building = tokio::select! {
+            error = registry.unavailable() => return Err(error),
+            guard = Arc::clone(&catalog.bitemporal_build).write_owned() => guard,
+        };
+        registry.check_available()?;
         let rows = history_rows(storage, &def.collection).await?;
+        registry.check_available()?;
         let crdt = crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        registry.check_available()?;
         // CRDT copies of rows the history holds no live version of were
         // deleted: they stay out of the index whatever later reaches them.
         let live: HashSet<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
@@ -132,7 +144,9 @@ async fn build_document_index<S: StorageEngine>(
     }
     // One CRDT lock hold covers the row read and the install, so no write
     // falls between them.
+    registry.check_available()?;
     let crdt = crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    registry.check_available()?;
     let rows = crdt_rows(&crdt, &def.collection);
     let (built, _flushed_later) = catalog.install(def, rows)?;
     Ok(built)
@@ -143,6 +157,7 @@ async fn build_document_index<S: StorageEngine>(
 pub(crate) async fn rebuild_at_open<S: StorageEngine>(
     catalog: &IndexCatalog,
     storage: &S,
+    registry: &CriticalCommits,
     crdt: &Mutex<CrdtEngine>,
     strict: &StrictEngine<S>,
     rebuild_all: bool,
@@ -152,7 +167,7 @@ pub(crate) async fn rebuild_at_open<S: StorageEngine>(
             || (def.engine == IndexEngine::Document
                 && is_bitemporal(storage, &def.collection).await?);
         if stale {
-            build_index(catalog, storage, crdt, strict, def).await?;
+            build_index(catalog, storage, registry, crdt, strict, def).await?;
         }
     }
     Ok(())

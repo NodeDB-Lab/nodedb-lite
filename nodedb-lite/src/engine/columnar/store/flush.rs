@@ -1,150 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Flush private memtables before publishing their durable segment metadata.
 
-//! Memtable segment writes and collection flushing.
-//!
-//! A flush copies the memtable under the lock and leaves it in place. The
-//! segment bytes go to a fresh blob with the lock dropped. The engine
-//! drains the memtable and names the blob only after the bytes are stored.
-//! So a failed write leaves the engine as it was before the flush.
-
-use std::sync::{Arc, Mutex};
-
-use super::segments::{columnar_err_to_lite, remove_segment_bytes, store_segment_bytes};
-use super::state::{CollectionState, ColumnarEngine, SegmentMeta};
+use super::segments::{columnar_err_to_lite, store_segment_bytes};
+use super::state::{ColumnarEngine, SegmentMeta};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
-use nodedb_columnar::memtable::{ColumnData, DICT_ENCODE_MAX_CARDINALITY};
 use nodedb_columnar::writer::SegmentWriter;
-use nodedb_types::columnar::ColumnarSchema;
-
-/// A flush captured under the lock: a copy of the memtable and the ids its
-/// segment takes.
-struct FlushPlan {
-    segment_id: u32,
-    blob_id: u32,
-    memtable_epoch: u64,
-    profile_tag: u8,
-    schema: ColumnarSchema,
-    columns: Vec<ColumnData>,
-    row_count: usize,
-}
 
 impl<S: StorageEngine> ColumnarEngine<S> {
-    /// Flush the memtable for a collection to a new segment.
-    ///
-    /// The memtable rows keep their version stamps, delete marks, and chain
-    /// entries in the new segment. The segment bytes are written first, then
-    /// the engine state and segment list in one batch.
-    ///
-    /// A write to the memtable while the bytes are stored keeps the
-    /// memtable in place, and the next flush writes it. A failed write
-    /// changes no engine state.
+    /// Commit the memtable's segment and snapshot before publishing either.
     pub async fn flush_collection(&self, collection: &str) -> Result<(), LiteError> {
-        let state_arc = self.lookup(collection)?;
-        let Some(plan) = Self::plan_flush(&state_arc, collection)? else {
+        let mut prepared = self.prepare_mutation(collection).await?;
+        let state = &mut prepared.candidate;
+        if state.mutation.memtable().is_empty() {
             return Ok(());
-        };
-
-        // Encoding and storage I/O run with the lock dropped.
-        let encoded = SegmentWriter::new(plan.profile_tag, self.memory.clone()).write_segment(
-            &plan.schema,
-            &plan.columns,
-            plan.row_count,
-            None,
-        );
-        let stored = match encoded {
-            Ok(bytes) => {
-                store_segment_bytes(&*self.storage, collection, plan.blob_id, &bytes).await
-            }
-            Err(e) => Err(columnar_err_to_lite(e)),
-        };
-        if let Err(error) = stored {
-            Self::lock_state(&state_arc)?.return_blob_id(plan.blob_id);
-            return Err(error);
-        }
-
-        if !Self::install_flush(&state_arc, &plan)? {
-            remove_segment_bytes(&*self.storage, collection, plan.blob_id).await?;
-            Self::lock_state(&state_arc)?.return_blob_id(plan.blob_id);
-            return Ok(());
-        }
-        self.persist_state(collection).await?;
-        Ok(())
-    }
-
-    /// Copy the memtable of `state_arc` and take the ids of its segment.
-    /// `None` for an empty memtable.
-    fn plan_flush(
-        state_arc: &Arc<Mutex<CollectionState>>,
-        collection: &str,
-    ) -> Result<Option<FlushPlan>, LiteError> {
-        let mut s = Self::lock_state(state_arc)?;
-        let memtable = s.mutation.memtable();
-        if memtable.is_empty() {
-            return Ok(None);
         }
         let segment_id =
-            u32::try_from(s.mutation.next_segment_id()).map_err(|_| LiteError::Storage {
+            u32::try_from(state.mutation.next_segment_id()).map_err(|_| LiteError::Storage {
                 detail: format!("columnar collection '{collection}' ran out of segment ids"),
             })?;
-        // The copy dictionary-encodes low-cardinality strings, as a drain
-        // of the memtable does.
-        let columns: Vec<ColumnData> = memtable
-            .columns()
-            .iter()
-            .map(|col| {
-                ColumnData::try_dict_encode(col, DICT_ENCODE_MAX_CARDINALITY)
-                    .unwrap_or_else(|| col.clone())
-            })
-            .collect();
-        let schema = memtable.schema().clone();
-        let row_count = memtable.row_count();
-        let blob_id = s.take_blob_id(collection)?;
-        Ok(Some(FlushPlan {
+        let blob_id = state.take_blob_id(collection)?;
+        let schema = state.mutation.schema().clone();
+        let row_count = state.mutation.memtable().row_count();
+        let (_, columns, _) = state.mutation.memtable_mut().drain();
+        let bytes = SegmentWriter::new(state.profile_tag(), self.memory.clone())
+            .write_segment(&schema, &columns, row_count, None)
+            .map_err(columnar_err_to_lite)?;
+        state
+            .mutation
+            .on_memtable_flushed(u64::from(segment_id))
+            .map_err(columnar_err_to_lite)?;
+        state.segments.push(SegmentMeta {
             segment_id,
             blob_id,
-            memtable_epoch: s.memtable_epoch,
-            profile_tag: s.profile_tag(),
-            schema,
-            columns,
-            row_count,
-        }))
-    }
-
-    /// Drain the memtable into the stored segment of `plan`. Returns
-    /// `false`, and changes nothing, when the memtable changed since the
-    /// plan.
-    fn install_flush(
-        state_arc: &Arc<Mutex<CollectionState>>,
-        plan: &FlushPlan,
-    ) -> Result<bool, LiteError> {
-        let mut s = Self::lock_state(state_arc)?;
-        if s.memtable_epoch != plan.memtable_epoch
-            || s.mutation.next_segment_id() != u64::from(plan.segment_id)
-        {
-            return Ok(false);
-        }
-        drop(s.mutation.memtable_mut().drain());
-        s.mutation
-            .on_memtable_flushed(u64::from(plan.segment_id))
-            .map_err(|e| LiteError::Storage {
-                detail: format!("on_memtable_flushed: {e}"),
-            })?;
-        s.segments.push(SegmentMeta {
-            segment_id: plan.segment_id,
-            blob_id: plan.blob_id,
-            row_count: plan.row_count as u64,
+            row_count: row_count as u64,
         });
-        s.memtable_changed();
-        Ok(true)
+        state.memtable_changed();
+        store_segment_bytes(self.storage.as_ref(), collection, blob_id, &bytes).await?;
+        self.commit_prepared(collection, prepared, &[]).await
     }
 
-    /// Flush the memtable of `collection` when it reached its flush
-    /// threshold. Returns whether a flush ran.
+    /// Flush a collection when its memtable reaches its threshold.
     pub async fn flush_if_due(&self, collection: &str) -> Result<bool, LiteError> {
         let due = {
-            let state_arc = self.lookup(collection)?;
-            Self::lock_state(&state_arc)?.mutation.should_flush()
+            let state = self.lookup(collection)?;
+            Self::lock_state(&state)?.mutation.should_flush()
         };
         if due {
             self.flush_collection(collection).await?;
@@ -152,9 +52,9 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         Ok(due)
     }
 
-    /// Flush all collections' memtables.
+    /// Flush every collection's memtable.
     pub async fn flush_all(&self) -> Result<(), LiteError> {
-        for name in self.collection_names() {
+        for name in self.collection_names()? {
             self.flush_collection(&name).await?;
         }
         Ok(())
@@ -205,7 +105,7 @@ mod tests {
             .await
             .expect("create");
         for i in 1..=3 {
-            engine.insert("c", &row(i), i).expect("insert");
+            engine.insert("c", &row(i), i).await.expect("insert");
         }
         let expected: Vec<Vec<Value>> = (1..=3).map(row).collect();
 
@@ -224,7 +124,7 @@ mod tests {
 
         storage.fail_segments.store(false, Ordering::SeqCst);
         engine.flush_collection("c").await.expect("flush");
-        assert_eq!(engine.row_count("c"), 3);
+        assert_eq!(engine.row_count("c").expect("row count"), 3);
         assert_eq!(sorted_rows(&engine).await, expected);
         let restored = ColumnarEngine::restore(Arc::clone(&storage), memory())
             .await

@@ -30,11 +30,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ) -> Result<QueryResult, LiteError> {
         let def = parse_create_sql(sql)?;
 
-        let mut ts = match self.timeseries.lock() {
-            Ok(t) => t,
-            Err(p) => p.into_inner(),
-        };
-        ts.continuous_agg_mgr.register(def.clone())?;
+        crate::query::meta_ops::handle_register_continuous_aggregate(self, def.clone()).await?;
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -59,11 +55,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .trim()
             .to_lowercase();
 
-        let mut ts = match self.timeseries.lock() {
-            Ok(t) => t,
-            Err(p) => p.into_inner(),
-        };
-        ts.continuous_agg_mgr.unregister(&name);
+        crate::query::meta_ops::handle_unregister_continuous_aggregate(self, &name).await?;
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -80,6 +72,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
+        self.fts_state.commits.check_readable()?;
         let upper = sql.trim().to_uppercase();
         let source_filter = upper
             .strip_prefix("SHOW CONTINUOUS AGGREGATES FOR ")

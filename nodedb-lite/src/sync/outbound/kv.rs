@@ -18,18 +18,22 @@
 //! key is assigned once and survives a restart, so the ack of a push sent
 //! before a restart still names the entry it acknowledges.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nodedb_types::Namespace;
 use nodedb_types::sync::wire::KvPushOp;
 use nodedb_types::value::Value;
-use tokio::sync::Mutex;
 
-use super::durable_queue::DurableOutboundQueue;
+use super::durable_queue::{
+    DurableOutboundQueue, PayloadQueue, PendingPayload, PreparedQueueBatch, decode_payload,
+    encode_payload,
+};
 use crate::error::LiteError;
 use crate::query::kv_ops::body::decode_kv_map;
 use crate::storage::engine::StorageEngine;
+use crate::sync::stream_seq::{PendingStamp, StreamSeqTracker};
+use nodedb_types::sync::wire::EngineKind;
 
 /// The write a [`PendingKvWrite`] carries.
 #[derive(
@@ -116,6 +120,8 @@ impl PendingKvOp {
     zerompk::FromMessagePack,
 )]
 pub struct PendingKvWrite {
+    /// Persisted namespace-wide batch identity.
+    pub batch_id: u64,
     /// Target KV collection.
     pub collection: String,
     /// The entry's key bytes.
@@ -132,6 +138,7 @@ impl PendingKvWrite {
     /// A write with no seq assigned yet.
     pub fn new(collection: &str, key: &[u8], op: PendingKvOp) -> Self {
         Self {
+            batch_id: 0,
             collection: collection.to_string(),
             key: key.to_vec(),
             op,
@@ -140,205 +147,115 @@ impl PendingKvWrite {
     }
 }
 
-/// Durable outbound queue for KV write sync.
 pub struct KvOutbound<S: StorageEngine> {
-    durable: DurableOutboundQueue<S>,
-    /// Batch IDs sent to Origin and not yet acknowledged.
-    in_flight: Mutex<HashSet<u64>>,
+    durable: PayloadQueue<S, PendingKvWrite>,
 }
-
 impl<S: StorageEngine> KvOutbound<S> {
-    /// Open the queue over [`Namespace::KvPushPending`].
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
         Self::open_with_cap(storage, DurableOutboundQueue::<S>::DEFAULT_CAP).await
     }
-
-    /// Open with a custom cap.
     pub async fn open_with_cap(storage: Arc<S>, cap: usize) -> Result<Self, LiteError> {
-        let durable =
-            DurableOutboundQueue::open_with_cap(storage, Namespace::KvPushPending, cap).await?;
         Ok(Self {
-            durable,
-            in_flight: Mutex::new(HashSet::new()),
+            durable: PayloadQueue::open(storage, Namespace::KvPushPending, cap).await?,
         })
     }
-
-    /// Durably enqueue `write`.
-    ///
-    /// Returns [`LiteError::Backpressure`] when the queue is at its cap.
-    pub async fn enqueue(&self, write: &PendingKvWrite) -> Result<(), LiteError> {
-        let payload = encode(write)?;
-        self.durable.enqueue(&payload).await
-    }
-
-    /// Check that `writes` more writes fit under the cap.
-    ///
-    /// Returns [`LiteError::Backpressure`] when they do not.
-    pub async fn ensure_room(&self, writes: usize) -> Result<(), LiteError> {
-        self.durable.ensure_room(writes).await
-    }
-
-    /// Up to `limit` pending writes in FIFO order, skipping the ones in
-    /// flight. Returns `(durable_key, write)` pairs.
-    pub async fn drain(&self, limit: usize) -> Result<Vec<(Vec<u8>, PendingKvWrite)>, LiteError> {
-        let in_flight = self.in_flight.lock().await;
-        let pairs = self.durable.drain_batch(limit).await?;
-        let mut out = Vec::with_capacity(pairs.len());
-        for (key, payload) in pairs {
-            if in_flight.contains(&kv_batch_id(&key)?) {
-                continue;
-            }
-            let write: PendingKvWrite =
-                zerompk::from_msgpack(&payload).map_err(|e| LiteError::Serialization {
-                    detail: format!("kv outbound decode: {e}"),
-                })?;
-            out.push((key, write));
-        }
-        Ok(out)
-    }
-
-    /// Record that the entry with `batch_id` was sent and awaits its ack.
-    pub async fn mark_in_flight(&self, batch_id: u64) {
-        self.in_flight.lock().await.insert(batch_id);
-    }
-
-    /// Retire the entry with `batch_id`: forget it is in flight and delete
-    /// its durable record.
-    pub async fn retire(&self, batch_id: u64) -> Result<(), LiteError> {
-        self.in_flight.lock().await.remove(&batch_id);
+    pub async fn prepare_writes(
+        &self,
+        writes: Vec<PendingKvWrite>,
+    ) -> Result<PreparedQueueBatch<S>, LiteError> {
         self.durable
-            .ack_keys(&[batch_id.to_be_bytes().to_vec()])
+            .prepare(writes.len(), |ids| {
+                writes
+                    .into_iter()
+                    .zip(ids)
+                    .map(|(mut write, id)| {
+                        write.batch_id = *id;
+                        write.seq = 0;
+                        write.encode()
+                    })
+                    .collect()
+            })
             .await
     }
-
-    /// Forget every in-flight entry so the next drain re-sends them.
-    pub async fn clear_in_flight(&self) {
-        self.in_flight.lock().await.clear();
+    pub async fn enqueue(&self, write: &PendingKvWrite) -> Result<(), LiteError> {
+        self.prepare_writes(vec![write.clone()])
+            .await?
+            .execute()
+            .await
     }
-
-    /// Persist `write` under `durable_key`, carrying its assigned seq.
-    pub async fn update_entry(
+    pub async fn ensure_room(&self, count: usize) -> Result<(), LiteError> {
+        self.durable.queue.ensure_room(count).await
+    }
+    pub async fn drain(&self, limit: usize) -> Result<Vec<(Vec<u8>, PendingKvWrite)>, LiteError> {
+        self.durable.drain(limit).await
+    }
+    pub(crate) async fn stamp(
         &self,
-        durable_key: &[u8],
-        write: &PendingKvWrite,
+        tracker: &StreamSeqTracker<S>,
+        key: &[u8],
+        batch: &PendingKvWrite,
+    ) -> Result<PendingStamp, LiteError> {
+        self.durable
+            .stamp(tracker, EngineKind::Kv, key, batch)
+            .await
+    }
+    pub async fn mark_in_flight(&self, batch: &PendingKvWrite) -> Result<(), LiteError> {
+        self.durable.mark_in_flight(batch).await
+    }
+    pub(crate) async fn retire_applied(
+        &self,
+        tracker: &StreamSeqTracker<S>,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
     ) -> Result<(), LiteError> {
-        let payload = encode(write)?;
-        self.durable.update_entry(durable_key, &payload).await
+        self.durable
+            .retire_applied(tracker, EngineKind::Kv, batch_id, collection, applied_seq)
+            .await
     }
-
-    /// Number of pending entries in durable storage.
+    pub async fn clear_in_flight(&self) {
+        self.durable.clear_in_flight().await
+    }
     pub async fn pending_count(&self) -> Result<u64, LiteError> {
-        self.durable.len().await
+        self.durable.queue.len().await
+    }
+    pub fn seal(&self) {
+        self.durable.queue.seal();
+    }
+    pub async fn seal_and_drain(&self) {
+        self.durable.queue.seal_and_drain().await;
     }
 }
-
-/// The batch ID of the KV outbound entry stored under `durable_key`.
-pub fn kv_batch_id(durable_key: &[u8]) -> Result<u64, LiteError> {
-    let bytes: [u8; 8] = durable_key
-        .try_into()
-        .map_err(|_| LiteError::Serialization {
-            detail: format!(
-                "kv outbound: durable key is {} bytes, not an 8-byte ID",
-                durable_key.len()
-            ),
-        })?;
-    Ok(u64::from_be_bytes(bytes))
+impl PendingPayload for PendingKvWrite {
+    fn batch_id(&self) -> u64 {
+        self.batch_id
+    }
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+    fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+    fn encode(&self) -> Result<Vec<u8>, LiteError> {
+        encode_payload(self)
+    }
+    fn decode(payload: &[u8]) -> Result<Self, LiteError> {
+        decode_payload(payload)
+    }
 }
-
-fn encode(write: &PendingKvWrite) -> Result<Vec<u8>, LiteError> {
-    zerompk::to_msgpack_vec(write).map_err(|e| LiteError::Serialization {
-        detail: format!("kv outbound encode: {e}"),
-    })
+pub fn kv_batch_id(key: &[u8]) -> Result<u64, LiteError> {
+    let bytes: [u8; 8] = key.try_into().map_err(|_| LiteError::Corrupted {
+        detail: "KV outbound key requires eight bytes: restore a valid backup".into(),
+    })?;
+    Ok(u64::from_be_bytes(bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::pagedb_storage::PagedbStorageMem;
-
-    async fn open_queue(storage: Arc<PagedbStorageMem>) -> KvOutbound<PagedbStorageMem> {
-        KvOutbound::open(storage).await.expect("open kv outbound")
-    }
-
-    fn put(key: &str) -> PendingKvWrite {
-        PendingKvWrite::new(
-            "cfg",
-            key.as_bytes(),
-            PendingKvOp::Put {
-                row: vec![0x80],
-                expire_at_ms: 0,
-            },
-        )
-    }
-
-    #[tokio::test]
-    async fn writes_drain_in_the_order_they_were_enqueued() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.expect("storage"));
-        let q = open_queue(storage).await;
-        q.enqueue(&put("a")).await.expect("enqueue");
-        q.enqueue(&PendingKvWrite::new("cfg", b"a", PendingKvOp::Delete))
-            .await
-            .expect("enqueue");
-
-        let drained = q.drain(usize::MAX).await.expect("drain");
-        assert_eq!(drained.len(), 2);
-        assert!(matches!(drained[0].1.op, PendingKvOp::Put { .. }));
-        assert_eq!(drained[1].1.op, PendingKvOp::Delete);
-    }
-
-    #[tokio::test]
-    async fn an_in_flight_write_is_not_drained_again_until_cleared() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.expect("storage"));
-        let q = open_queue(storage).await;
-        q.enqueue(&put("a")).await.expect("enqueue");
-        let (key, _) = q.drain(usize::MAX).await.expect("drain").remove(0);
-        let batch_id = kv_batch_id(&key).expect("batch id");
-
-        q.mark_in_flight(batch_id).await;
-        assert!(q.drain(usize::MAX).await.expect("drain").is_empty());
-
-        q.clear_in_flight().await;
-        assert_eq!(q.drain(usize::MAX).await.expect("drain").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn an_ack_retires_the_write() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.expect("storage"));
-        let q = open_queue(storage).await;
-        q.enqueue(&put("a")).await.expect("enqueue");
-        q.enqueue(&put("b")).await.expect("enqueue");
-        let (key, _) = q.drain(usize::MAX).await.expect("drain").remove(0);
-        let batch_id = kv_batch_id(&key).expect("batch id");
-
-        q.mark_in_flight(batch_id).await;
-        q.retire(batch_id).await.expect("retire");
-
-        assert_eq!(q.pending_count().await.expect("count"), 1);
-        let left = q.drain(usize::MAX).await.expect("drain");
-        assert_eq!(left[0].1.key, b"b".to_vec());
-    }
-
-    #[tokio::test]
-    async fn an_assigned_seq_survives_a_reopen_under_the_same_batch_id() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.expect("storage"));
-        let (key, batch_id) = {
-            let q = open_queue(Arc::clone(&storage)).await;
-            q.enqueue(&put("a")).await.expect("enqueue");
-            let (key, mut write) = q.drain(usize::MAX).await.expect("drain").remove(0);
-            write.seq = 7;
-            q.update_entry(&key, &write).await.expect("persist seq");
-            let batch_id = kv_batch_id(&key).expect("batch id");
-            (key, batch_id)
-        };
-
-        let q = open_queue(storage).await;
-        let drained = q.drain(usize::MAX).await.expect("drain");
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].0, key);
-        assert_eq!(drained[0].1.seq, 7);
-        assert_eq!(kv_batch_id(&drained[0].0).expect("batch id"), batch_id);
-    }
-
     fn row_of(op: &PendingKvOp) -> Value {
         match op {
             PendingKvOp::Put { row, .. } => nodedb_types::value_from_msgpack(row).expect("row"),
@@ -383,32 +300,5 @@ mod tests {
     fn a_raw_stored_body_becomes_the_value_row() {
         let op = PendingKvOp::put_stored(b"k4", b"12", 0).expect("row");
         assert_eq!(row_of(&op).get("value"), Some(&Value::String("12".into())));
-    }
-
-    #[tokio::test]
-    async fn room_is_checked_before_a_batch_of_writes() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.expect("storage"));
-        let q = KvOutbound::open_with_cap(storage, 2)
-            .await
-            .expect("open kv outbound");
-        q.enqueue(&put("a")).await.expect("enqueue");
-        q.ensure_room(1).await.expect("one more fits");
-        assert!(matches!(
-            q.ensure_room(2).await,
-            Err(LiteError::Backpressure { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_full_queue_refuses_with_backpressure() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.expect("storage"));
-        let q = KvOutbound::open_with_cap(storage, 1)
-            .await
-            .expect("open kv outbound");
-        q.enqueue(&put("a")).await.expect("enqueue");
-        assert!(matches!(
-            q.enqueue(&put("b")).await,
-            Err(LiteError::Backpressure { .. })
-        ));
     }
 }

@@ -16,6 +16,7 @@ pub struct WalEntry {
     /// Timestamp in milliseconds.
     pub timestamp_ms: i64,
     /// Value.
+    #[serde(with = "super::snapshot::float")]
     pub value: f64,
 }
 

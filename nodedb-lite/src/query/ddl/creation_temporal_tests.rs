@@ -134,8 +134,22 @@ async fn columnar_creation_uses_parsed_boolean_and_name() {
             .execute_sql(sql)
             .await
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert!(engine.columnar.schema(name).is_some(), "{sql}");
-        assert_eq!(engine.columnar.is_bitemporal(name), temporal, "{sql}");
+        assert!(
+            engine
+                .columnar
+                .schema(name)
+                .expect("columnar metadata")
+                .is_some(),
+            "{sql}"
+        );
+        assert_eq!(
+            engine
+                .columnar
+                .is_bitemporal(name)
+                .expect("columnar metadata"),
+            temporal,
+            "{sql}"
+        );
         let bytes = engine
             .storage
             .get(Namespace::Meta, format!("collection:{name}").as_bytes())
@@ -176,7 +190,13 @@ async fn kv_temporal_creation_refuses_before_metadata_mutation() {
             before
         );
         assert!(engine.strict.schema("records").is_none());
-        assert!(engine.columnar.schema("records").is_none());
+        assert!(
+            engine
+                .columnar
+                .schema("records")
+                .expect("columnar metadata")
+                .is_none()
+        );
     }
     for suffix in ["WITH (storage='kv', bitemporal=false)", "WITH storage='kv'"] {
         let engine = test_engine().await;

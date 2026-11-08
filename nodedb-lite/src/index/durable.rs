@@ -33,6 +33,17 @@ type RowEntryOps = (String, String, Vec<IndexWriteOp>);
 
 type CollectionRowImages<'a> = (&'a str, Vec<(&'a str, Option<Value>)>);
 
+pub(crate) struct PreparedDurableRows {
+    changes: Vec<RowEntryOps>,
+    writes: Vec<WriteOp>,
+}
+
+impl PreparedDurableRows {
+    pub(crate) fn take_writes(&mut self) -> Vec<WriteOp> {
+        std::mem::take(&mut self.writes)
+    }
+}
+
 impl IndexCatalog {
     /// The entry changes `images` imply, after refusing any a unique index
     /// forbids. Call with `durable_rows` held.
@@ -108,30 +119,43 @@ impl IndexCatalog {
         Ok(changes)
     }
 
-    /// Refuse the rows in `images` as [`Self::commit_rows`] would, without
-    /// writing anything: for a caller that must know before it records the
-    /// write elsewhere, and that keeps other writers out until it commits.
-    pub(crate) async fn check_rows<R, F>(
+    pub(crate) async fn prepare_durable_rows<R, F>(
         &self,
         engine: IndexEngine,
-        images: &[RowImage],
+        mut writes: Vec<WriteOp>,
+        images: Vec<RowImage>,
         read_row: R,
-    ) -> Result<(), LiteError>
+    ) -> Result<PreparedDurableRows, LiteError>
     where
         R: Fn(String, String) -> F,
         F: Future<Output = Result<Option<Value>, LiteError>>,
     {
-        let _ddl = self.durable_ddl.read().await;
-        if !images
-            .iter()
-            .any(|image| self.has_defs(&image.collection, engine))
-        {
-            return Ok(());
+        let changes = self.plan_checked(engine, &images, &read_row).await?;
+        for (_, _, operations) in &changes {
+            for operation in operations {
+                writes.push(match operation {
+                    IndexWriteOp::Put(key) => WriteOp::Put {
+                        ns: Namespace::Meta,
+                        key: key.clone(),
+                        value: Vec::new(),
+                    },
+                    IndexWriteOp::Delete(key) => WriteOp::Delete {
+                        ns: Namespace::Meta,
+                        key: key.clone(),
+                    },
+                });
+            }
         }
-        let _rows = self.durable_rows.lock().await;
-        self.plan_checked(engine, images, &read_row)
-            .await
-            .map(|_| ())
+        Ok(PreparedDurableRows { changes, writes })
+    }
+
+    pub(crate) fn publish_durable_rows(&self, prepared: PreparedDurableRows) {
+        let mut state = self.lock();
+        state.collecting(true, |state| {
+            for (collection, id, operations) in prepared.changes {
+                state.apply(&collection, &id, operations);
+            }
+        });
     }
 
     /// Commit `ops` — the row writes of `engine` — with the index entries the
@@ -194,7 +218,7 @@ impl IndexCatalog {
         &self,
         storage: &S,
         engine: IndexEngine,
-        mut ops: Vec<WriteOp>,
+        ops: Vec<WriteOp>,
         images: Vec<RowImage>,
         read_row: R,
         extra: X,
@@ -220,39 +244,14 @@ impl IndexCatalog {
             };
         }
         let _rows = self.durable_rows.lock().await;
-        let changes = if indexed {
-            self.plan_checked(engine, &images, &read_row).await?
-        } else {
-            Vec::new()
-        };
-
-        for (_, _, entry_ops) in &changes {
-            for op in entry_ops {
-                ops.push(match op {
-                    IndexWriteOp::Put(k) => WriteOp::Put {
-                        ns: Namespace::Meta,
-                        key: k.clone(),
-                        value: Vec::new(),
-                    },
-                    IndexWriteOp::Delete(k) => WriteOp::Delete {
-                        ns: Namespace::Meta,
-                        key: k.clone(),
-                    },
-                });
-            }
-        }
-        let ops = extra(ops).await?;
+        let mut prepared = self
+            .prepare_durable_rows(engine, ops, images, read_row)
+            .await?;
+        let ops = extra(prepared.take_writes()).await?;
         if !ops.is_empty() {
             storage.batch_write(&ops).await?;
         }
-
-        // Committed: memory follows. The writes above already stored it.
-        let mut state = self.lock();
-        let ((), _stored) = state.collecting(true, |state| {
-            for (collection, doc_id, entry_ops) in changes {
-                state.apply(&collection, &doc_id, entry_ops);
-            }
-        });
+        self.publish_durable_rows(prepared);
         Ok(())
     }
 }

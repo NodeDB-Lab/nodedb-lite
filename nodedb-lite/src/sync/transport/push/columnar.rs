@@ -13,7 +13,7 @@ use futures::SinkExt;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
-use nodedb_types::sync::wire::{EngineKind, SyncFrame, SyncMessageType, stream_id_for};
+use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
 use super::send::send_binary;
 use crate::sync::client::SyncClient;
@@ -36,7 +36,17 @@ where
     let producer_id = client.producer_id().await;
     let epoch = client.accepted_epoch().await;
 
-    for (durable_key, mut batch) in delegate.pending_columnar_batches().await {
+    let pending = match delegate.pending_columnar_batches().await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::error!(%error, "columnar pending read failed; delivery stopped");
+            return ControlFlow::Break(());
+        }
+    };
+    for (durable_key, mut batch) in pending {
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
         // Announce the collection's schema before its first data frame so
         // Origin registers a lite-only collection rather than dropping the
         // insert for an unknown collection.
@@ -46,23 +56,23 @@ where
         {
             return ControlFlow::Break(());
         }
-        let rows_msgpack: Vec<Vec<u8>> = batch
+        let rows_msgpack = match batch
             .rows
             .iter()
-            .filter_map(|row| zerompk::to_msgpack_vec(row).ok())
-            .collect();
-
-        let stream_id = stream_id_for(EngineKind::Columnar, &batch.collection);
-        if batch.seq == 0 {
-            batch.seq = delegate.next_stream_seq(stream_id).await;
-            if let Err(e) = delegate.persist_columnar_seq(&durable_key, &batch).await {
-                tracing::warn!(error = %e, "failed to persist stream seq into durable entry; retaining for retry");
-                continue;
+            .map(zerompk::to_msgpack_vec)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::error!(%error, batch_id = batch.batch_id, "columnar rows encode failed; pending batch retained and push halted");
+                client.set_fenced();
+                return ControlFlow::Break(());
             }
-        }
+        };
+
         let seq = batch.seq;
 
-        let msg = nodedb_types::sync::wire::ColumnarInsertMsg {
+        let mut msg = nodedb_types::sync::wire::ColumnarInsertMsg {
             lite_id: lite_id.clone(),
             collection: batch.collection.clone(),
             rows: rows_msgpack,
@@ -73,17 +83,48 @@ where
             seq,
         };
 
-        let Some(frame) = SyncFrame::try_encode(SyncMessageType::ColumnarInsert, &msg) else {
+        let Some(preencoded) = SyncFrame::try_encode(SyncMessageType::ColumnarInsert, &msg) else {
             tracing::error!(
-                collection = %batch.collection,
                 batch_id = batch.batch_id,
-                "failed to encode ColumnarInsert frame; dropping batch"
+                "columnar frame preencode failed; pending batch retained and push halted"
             );
-            // Delete from durable storage so the queue doesn't loop on an un-encodable batch.
-            delegate.acknowledge_columnar_batch(durable_key).await;
-            continue;
+            client.set_fenced();
+            return ControlFlow::Break(());
         };
+        match delegate
+            .stamp_columnar_batch(&durable_key, &mut batch)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::error!(%error, "columnar sequence stamp failed; delivery stopped");
+                return ControlFlow::Break(());
+            }
+        }
+        let frame = if msg.seq == batch.seq {
+            preencoded
+        } else {
+            msg.seq = batch.seq;
+            let Some(frame) = SyncFrame::try_encode(SyncMessageType::ColumnarInsert, &msg) else {
+                tracing::error!(
+                    batch_id = batch.batch_id,
+                    "stamped columnar frame encode failed; pending entry retained and push halted"
+                );
+                client.set_fenced();
+                return ControlFlow::Break(());
+            };
+            frame
+        };
+        if let Err(error) = delegate.mark_columnar_batch_in_flight(&batch).await {
+            tracing::error!(%error, "columnar in-flight registration failed; delivery stopped");
+            return ControlFlow::Break(());
+        }
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
         if let Err(e) = send_binary(sink, frame).await {
+            delegate.clear_engine_in_flight().await;
             tracing::warn!(
                 collection = %batch.collection,
                 batch_id = batch.batch_id,
@@ -98,10 +139,10 @@ where
             rows = msg.rows.len(),
             "sent ColumnarInsert to Origin; awaiting ack before deleting durable entry"
         );
-        // Mark in-flight: durable entry survives until Origin ack.
-        delegate
-            .mark_columnar_batch_in_flight(batch.batch_id, durable_key)
-            .await;
     }
     ControlFlow::Continue(())
 }
+
+#[cfg(test)]
+#[path = "remaining_stream_tests.rs"]
+mod tests;

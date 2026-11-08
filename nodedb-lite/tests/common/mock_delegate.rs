@@ -105,7 +105,10 @@ impl MockDelegate {
     }
 
     /// Queue KV writes for the push loop, as `(durable_key, write)` pairs.
-    pub fn set_pending_kv(&self, writes: Vec<(Vec<u8>, PendingKvWrite)>) {
+    pub fn set_pending_kv(&self, mut writes: Vec<(Vec<u8>, PendingKvWrite)>) {
+        for (key, write) in &mut writes {
+            write.batch_id = u64::from_be_bytes(key.as_slice().try_into().expect("8-byte key"));
+        }
         *self.kv_pending.lock().expect("kv_pending lock") = writes;
     }
 
@@ -308,12 +311,33 @@ impl SyncDelegate for MockDelegate {
         Ok(self.array.schema(array))
     }
 
-    async fn pending_columnar_batches(&self) -> Vec<(Vec<u8>, PendingColumnarBatch)> {
-        Vec::new()
+    async fn pending_columnar_batches(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, PendingColumnarBatch)>, LiteError> {
+        Ok(Vec::new())
     }
-    async fn mark_columnar_batch_in_flight(&self, _batch_id: u64, _durable_key: Vec<u8>) {}
-    async fn ack_columnar_batch_in_flight(&self, _batch_id: u64) {}
-    async fn acknowledge_columnar_batch(&self, _durable_key: Vec<u8>) {}
+    async fn stamp_columnar_batch(
+        &self,
+        _key: &[u8],
+        batch: &mut PendingColumnarBatch,
+    ) -> Result<bool, LiteError> {
+        batch.seq = 1;
+        Ok(true)
+    }
+    async fn mark_columnar_batch_in_flight(
+        &self,
+        _batch: &PendingColumnarBatch,
+    ) -> Result<(), LiteError> {
+        Ok(())
+    }
+    async fn acknowledge_columnar_batch(
+        &self,
+        _batch_id: u64,
+        _collection: &str,
+        _applied_seq: u64,
+    ) -> Result<(), LiteError> {
+        Ok(())
+    }
 
     async fn pending_vector_operations(
         &self,
@@ -385,19 +409,33 @@ impl SyncDelegate for MockDelegate {
     async fn ack_spatial_delete_in_flight(&self, _batch_id: u64) {}
     async fn acknowledge_spatial_delete(&self, _durable_key: Vec<u8>) {}
 
-    async fn pending_timeseries_batches(&self) -> Vec<(Vec<u8>, PendingTimeseriesBatch)> {
-        Vec::new()
+    async fn pending_timeseries_batches(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, PendingTimeseriesBatch)>, LiteError> {
+        Ok(Vec::new())
+    }
+    async fn stamp_timeseries_batch(
+        &self,
+        _key: &[u8],
+        batch: &mut PendingTimeseriesBatch,
+    ) -> Result<bool, LiteError> {
+        batch.seq = 1;
+        Ok(true)
     }
     async fn mark_timeseries_batch_in_flight(
         &self,
-        _stream_seq: u64,
-        _batch_id: u64,
-        _durable_key: Vec<u8>,
-    ) {
+        _batch: &PendingTimeseriesBatch,
+    ) -> Result<(), LiteError> {
+        Ok(())
     }
-    async fn ack_timeseries_batches_through_seq(&self, _applied_seq: u64) {}
-    async fn ack_timeseries_batch_by_id(&self, _batch_id: u64) {}
-    async fn acknowledge_timeseries_batch(&self, _durable_key: Vec<u8>) {}
+    async fn acknowledge_timeseries_batch(
+        &self,
+        _batch_id: u64,
+        _collection: &str,
+        _applied_seq: u64,
+    ) -> Result<(), LiteError> {
+        Ok(())
+    }
     async fn clear_engine_in_flight(&self) {
         self.vector.clear_in_flight();
         self.fts.clear_in_flight();
@@ -420,24 +458,42 @@ impl SyncDelegate for MockDelegate {
             .cloned()
             .collect())
     }
-    async fn persist_kv_write_seq(
+    async fn stamp_kv_write(
         &self,
         key: &[u8],
-        write: &PendingKvWrite,
-    ) -> Result<(), LiteError> {
+        write: &mut PendingKvWrite,
+    ) -> Result<bool, LiteError> {
+        if write.seq == 0 {
+            write.seq = 1;
+        }
         let mut pending = self.kv_pending.lock().expect("kv_pending lock");
         if let Some(entry) = pending.iter_mut().find(|(k, _)| k.as_slice() == key) {
             entry.1 = write.clone();
         }
-        Ok(())
+        Ok(true)
     }
-    async fn mark_kv_write_in_flight(&self, batch_id: u64) {
+    async fn mark_kv_write_in_flight(&self, write: &PendingKvWrite) -> Result<(), LiteError> {
+        let batch_id = write.batch_id;
         self.kv_in_flight
             .lock()
             .expect("kv_in_flight lock")
             .push(batch_id);
+        Ok(())
     }
-    async fn retire_kv_write(&self, batch_id: u64) -> Result<(), LiteError> {
+    async fn retire_kv_write(
+        &self,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), LiteError> {
+        self.record_stream_ack(
+            nodedb_types::sync::wire::stream_id_for(
+                nodedb_types::sync::wire::EngineKind::Kv,
+                collection,
+            ),
+            applied_seq,
+        )
+        .await;
         self.kv_in_flight
             .lock()
             .expect("kv_in_flight lock")
@@ -453,8 +509,8 @@ impl SyncDelegate for MockDelegate {
     async fn load_producer_state(&self) -> (u64, u64) {
         (0, 0)
     }
-    async fn next_stream_seq(&self, _stream_id: u64) -> u64 {
-        0
+    async fn next_stream_seq(&self, _stream_id: u64) -> Result<u64, LiteError> {
+        Ok(1)
     }
     async fn record_stream_ack(&self, stream_id: u64, applied_seq: u64) {
         self.stream_acks
@@ -516,20 +572,6 @@ impl SyncDelegate for MockDelegate {
         Ok(before - pending.len())
     }
 
-    async fn persist_columnar_seq(
-        &self,
-        _key: &[u8],
-        _batch: &PendingColumnarBatch,
-    ) -> Result<(), LiteError> {
-        Ok(())
-    }
-    async fn persist_timeseries_seq(
-        &self,
-        _key: &[u8],
-        _batch: &PendingTimeseriesBatch,
-    ) -> Result<(), LiteError> {
-        Ok(())
-    }
     async fn persist_spatial_insert_seq(
         &self,
         _key: &[u8],

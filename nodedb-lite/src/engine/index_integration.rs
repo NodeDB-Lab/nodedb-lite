@@ -11,9 +11,9 @@
 //!
 //! Callers: `NodeDbLite` indexes a row's geometries in the same spatial
 //! guard as their SRID check, so the stored row and the R-tree never
-//! disagree. A strict row's entries go in before its async write, through
-//! `PendingGeometries`. A columnar row's synchronous write runs inside the
-//! guard, through `store_with_geometries`. Text and vector columns follow
+//! disagree during ordinary indexed writes. Strict inserts use
+//! `PendingGeometries`. Columnar writes use a prepared source candidate
+//! and `PendingGeometryPatch` inside owned work. Text and vector columns follow
 //! the write, through `index_row_text` and `index_row_vectors`.
 //! `deindex_row_text` and `deindex_row_vectors` run before `delete()` to
 //! remove a row's entries. Vector columns reach their HNSW
@@ -99,6 +99,7 @@ pub(crate) fn index_geometries(
 /// stored row is always indexed. A refused geometry runs no `store`. A
 /// failed `store` changes no index. `store` must not block on the spatial
 /// lock. A row with no geometry runs `store` without the lock.
+#[cfg(test)]
 pub(crate) fn store_with_geometries<T>(
     collection: &str,
     row_id: &str,

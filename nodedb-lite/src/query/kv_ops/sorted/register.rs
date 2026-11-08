@@ -62,14 +62,18 @@ pub async fn kv_register_sorted_index<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     req: RegisterSortedIndex<'_>,
 ) -> Result<QueryResult, LiteError> {
+    let order =
+        crate::query::kv_ops::source::order(&engine.kv_local, &engine.fts_state.commits).await?;
     let def = Arc::new(SortedIndexDef::build(&req)?);
     // The flush takes the DDL lock for reading, so it runs before the
     // install takes it for writing.
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush_engine(engine, Arc::clone(&order)).await?;
     let storage = &*engine.storage;
     let backfilled = engine
         .indexes
-        .install_sorted(storage, Arc::clone(&def), || backfill(storage, &def))
+        .install_sorted(storage, &engine.fts_state.commits, Arc::clone(&def), || {
+            backfill(storage, &def)
+        })
         .await?;
     Ok(QueryResult {
         columns: vec!["index".into(), "backfilled".into()],
@@ -88,9 +92,11 @@ pub async fn kv_drop_sorted_index<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     index_name: &str,
 ) -> Result<QueryResult, LiteError> {
+    let _order =
+        crate::query::kv_ops::source::order(&engine.kv_local, &engine.fts_state.commits).await?;
     match engine
         .indexes
-        .drop_sorted(&*engine.storage, index_name)
+        .drop_sorted(&*engine.storage, &engine.fts_state.commits, index_name)
         .await?
     {
         Some(def) => Ok(QueryResult {

@@ -5,15 +5,35 @@
 use super::lifecycle::{META_COLUMNAR_COLLECTIONS, META_COLUMNAR_SCHEMA_PREFIX};
 use super::persist;
 use super::segments::{columnar_err_to_lite, remove_segment_bytes};
-use super::state::{CollectionState, ColumnarEngine, SegmentMeta};
+use super::state::{CollectionMap, CollectionState, ColumnarEngine};
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
 use nodedb_columnar::mutation::MutationEngine;
 use nodedb_types::Namespace;
 use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::OwnedMutexGuard;
+
+#[derive(serde::Serialize, zerompk::ToMessagePack)]
+struct StoredSchema<'a> {
+    schema: &'a ColumnarSchema,
+    profile: &'a ColumnarProfile,
+    bitemporal: bool,
+}
 
 impl<S: StorageEngine> ColumnarEngine<S> {
+    async fn catalog_lease(&self) -> Result<OwnedMutexGuard<()>, LiteError> {
+        self.commits.check_available()?;
+        tokio::select! {
+            lease = Arc::clone(&self.catalog_preparation).lock_owned() => {
+                self.commits.check_available()?;
+                Ok(lease)
+            }
+            error = self.commits.unavailable() => Err(error),
+        }
+    }
+
     /// Create a new columnar collection.
     pub async fn create_collection(
         &self,
@@ -22,6 +42,9 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         profile: ColumnarProfile,
         bitemporal: bool,
     ) -> Result<(), LiteError> {
+        self.commits.check_available()?;
+        let catalog_lease = Arc::new(self.catalog_lease().await?);
+        self.commits.check_available()?;
         // Snapshot existing names + dup check under read lock.
         let mut names: Vec<String> = {
             let guard = self
@@ -38,12 +61,6 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         names.push(name.to_string());
 
         // Persist schema + collection list (lock dropped).
-        #[derive(serde::Serialize, zerompk::ToMessagePack)]
-        struct StoredSchema<'a> {
-            schema: &'a ColumnarSchema,
-            profile: &'a ColumnarProfile,
-            bitemporal: bool,
-        }
         let meta_key = format!("{META_COLUMNAR_SCHEMA_PREFIX}{name}");
         let schema_bytes = zerompk::to_msgpack_vec(&StoredSchema {
             schema: &schema,
@@ -59,24 +76,23 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 detail: e.to_string(),
             })?;
 
-        self.storage
-            .batch_write(&[
-                WriteOp::Put {
-                    ns: Namespace::Meta,
-                    key: meta_key.into_bytes(),
-                    value: schema_bytes,
-                },
-                WriteOp::Put {
-                    ns: Namespace::Meta,
-                    key: META_COLUMNAR_COLLECTIONS.to_vec(),
-                    value: names_bytes,
-                },
-            ])
-            .await?;
+        let writes = vec![
+            WriteOp::Put {
+                ns: Namespace::Meta,
+                key: meta_key.into_bytes(),
+                value: schema_bytes,
+            },
+            WriteOp::Put {
+                ns: Namespace::Meta,
+                key: META_COLUMNAR_COLLECTIONS.to_vec(),
+                value: names_bytes,
+            },
+        ];
 
         let mutation = MutationEngine::new(name.to_string(), schema);
         let state = CollectionState {
             mutation,
+            preparation: Arc::new(tokio::sync::Mutex::new(())),
             profile,
             bitemporal,
             segments: Vec::new(),
@@ -85,48 +101,48 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             memtable_epoch: 0,
         };
 
-        let mut guard = self
+        let mut candidate = self
             .collections
-            .write()
-            .map_err(|_| LiteError::LockPoisoned)?;
-        if guard.contains_key(name) {
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "columnar collection '{name}' was created concurrently by another writer"
-                ),
-            });
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .clone();
+        candidate.insert(name.to_string(), Arc::new(Mutex::new(state)));
+        OwnedPreparedSource {
+            storage: Arc::clone(&self.storage),
+            registry: Arc::clone(&self.commits),
+            writes,
+            publication: PreparedCatalog {
+                live: Arc::clone(&self.collections),
+                candidate,
+                _catalog: Arc::clone(&catalog_lease),
+                _collection: None,
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: Vec::new(),
+            guards: Vec::new(),
         }
-        guard.insert(name.to_string(), Arc::new(Mutex::new(state)));
-
-        Ok(())
+        .execute()
+        .await
     }
 
-    /// Drop a columnar collection and all its data.
+    /// Drop a collection after its durable catalog removal commits.
     pub async fn drop_collection(&self, name: &str) -> Result<(), LiteError> {
-        // Snapshot state and remove from map under write lock.
-        let (segments, remaining_names): (Vec<SegmentMeta>, Vec<String>) = {
-            let mut guard = self
-                .collections
-                .write()
-                .map_err(|_| LiteError::LockPoisoned)?;
-            let state_arc = guard
-                .remove(name)
-                .ok_or_else(|| LiteError::collection_not_found("columnar", name))?;
-            let segments = {
-                let s = state_arc.lock().map_err(|_| LiteError::LockPoisoned)?;
-                s.segments.clone()
-            };
-            let names: Vec<String> = guard.keys().cloned().collect();
-            (segments, names)
-        };
-
-        // Delete large segment bytes via the segment ext (or KV fallback).
-        for seg in &segments {
-            remove_segment_bytes(&*self.storage, name, seg.blob_id).await?;
-        }
-
-        // Remove small B+ tree entries (engine state, metadata, schema).
-        let mut ops = vec![
+        let catalog_lease = Arc::new(self.catalog_lease().await?);
+        let collection_lease = self.preparation_lease(name).await?;
+        let live = self.lookup(name)?;
+        let segments = Self::lock_state(&live)?.segments.clone();
+        let mut candidate = self
+            .collections
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .clone();
+        candidate.remove(name);
+        let names = candidate.keys().cloned().collect::<Vec<_>>();
+        let names_bytes =
+            zerompk::to_msgpack_vec(&names).map_err(|error| LiteError::Serialization {
+                detail: error.to_string(),
+            })?;
+        let writes = vec![
             WriteOp::Delete {
                 ns: Namespace::Columnar,
                 key: persist::state_key(name).into_bytes(),
@@ -135,23 +151,35 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 ns: Namespace::Columnar,
                 key: persist::meta_key(name).into_bytes(),
             },
+            WriteOp::Delete {
+                ns: Namespace::Meta,
+                key: format!("{META_COLUMNAR_SCHEMA_PREFIX}{name}").into_bytes(),
+            },
+            WriteOp::Put {
+                ns: Namespace::Meta,
+                key: META_COLUMNAR_COLLECTIONS.to_vec(),
+                value: names_bytes,
+            },
         ];
-        ops.push(WriteOp::Delete {
-            ns: Namespace::Meta,
-            key: format!("{META_COLUMNAR_SCHEMA_PREFIX}{name}").into_bytes(),
-        });
-
-        let names_bytes =
-            zerompk::to_msgpack_vec(&remaining_names).map_err(|e| LiteError::Serialization {
-                detail: e.to_string(),
-            })?;
-        ops.push(WriteOp::Put {
-            ns: Namespace::Meta,
-            key: META_COLUMNAR_COLLECTIONS.to_vec(),
-            value: names_bytes,
-        });
-
-        self.storage.batch_write(&ops).await?;
+        OwnedPreparedSource {
+            storage: Arc::clone(&self.storage),
+            registry: Arc::clone(&self.commits),
+            writes,
+            publication: PreparedCatalog {
+                live: Arc::clone(&self.collections),
+                candidate,
+                _catalog: Arc::clone(&catalog_lease),
+                _collection: Some(collection_lease),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: Vec::new(),
+            guards: Vec::new(),
+        }
+        .execute()
+        .await?;
+        for segment in segments {
+            remove_segment_bytes(self.storage.as_ref(), name, segment.blob_id).await?;
+        }
         Ok(())
     }
 
@@ -170,12 +198,11 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             });
         }
 
-        let state_arc = self.lookup(name)?;
+        let mut prepared = self.prepare_mutation(name).await?;
 
-        // Widen the engine under the inner lock. The memtable backfills the
-        // new column with nulls, and every row keeps its versions.
+        // Widen the private candidate. Backfill the new column with nulls and retain row versions.
         let (schema, profile, bitemporal) = {
-            let mut s = Self::lock_state(&state_arc)?;
+            let s = &mut prepared.candidate;
             if s.mutation
                 .schema()
                 .columns
@@ -200,20 +227,16 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 .export_snapshot(&[], &[])
                 .map_err(columnar_err_to_lite)?;
             snapshot.schema = schema.clone();
-            let (widened, _, _) =
+            let threshold = s.mutation.memtable().flush_threshold();
+            let (mut widened, _, _) =
                 MutationEngine::from_snapshot(snapshot).map_err(columnar_err_to_lite)?;
+            widened.memtable_mut().set_flush_threshold(threshold);
             s.mutation = widened;
             s.memtable_changed();
             (schema, s.profile.clone(), s.bitemporal)
         };
 
-        // Persist updated schema (lock dropped).
-        #[derive(serde::Serialize, zerompk::ToMessagePack)]
-        struct StoredSchema<'a> {
-            schema: &'a ColumnarSchema,
-            profile: &'a ColumnarProfile,
-            bitemporal: bool,
-        }
+        // Commit the updated schema with the candidate snapshot.
         let meta_key = format!("{META_COLUMNAR_SCHEMA_PREFIX}{name}");
         let schema_bytes = zerompk::to_msgpack_vec(&StoredSchema {
             schema: &schema,
@@ -224,35 +247,77 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             detail: e.to_string(),
         })?;
 
-        self.storage
-            .put(Namespace::Meta, meta_key.as_bytes(), &schema_bytes)
-            .await?;
-        self.persist_state(name).await?;
+        self.commit_prepared_with_writes(
+            name,
+            prepared,
+            &[],
+            vec![WriteOp::Put {
+                ns: Namespace::Meta,
+                key: meta_key.into_bytes(),
+                value: schema_bytes,
+            }],
+        )
+        .await?;
 
         Ok(())
     }
 
-    /// Get the schema for a collection (returns a clone).
-    pub fn schema(&self, name: &str) -> Option<ColumnarSchema> {
-        let guard = self.collections.read().ok()?;
-        let state_arc = guard.get(name)?;
-        let s = state_arc.lock().ok()?;
-        Some(s.mutation.schema().clone())
+    /// Get the schema for a collection.
+    pub fn schema(&self, name: &str) -> Result<Option<ColumnarSchema>, LiteError> {
+        self.commits.check_readable()?;
+        let collections = self
+            .collections
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        let Some(state) = collections.get(name) else {
+            return Ok(None);
+        };
+        let state = Self::lock_state(state)?;
+        Ok(Some(state.mutation.schema().clone()))
     }
 
-    /// Get the profile for a collection (returns a clone).
-    pub fn profile(&self, name: &str) -> Option<ColumnarProfile> {
-        let guard = self.collections.read().ok()?;
-        let state_arc = guard.get(name)?;
-        let s = state_arc.lock().ok()?;
-        Some(s.profile.clone())
+    /// Get the profile for a collection.
+    pub fn profile(&self, name: &str) -> Result<Option<ColumnarProfile>, LiteError> {
+        self.commits.check_readable()?;
+        let collections = self
+            .collections
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        let Some(state) = collections.get(name) else {
+            return Ok(None);
+        };
+        let state = Self::lock_state(state)?;
+        Ok(Some(state.profile.clone()))
     }
 
     /// List all columnar collection names.
-    pub fn collection_names(&self) -> Vec<String> {
-        self.collections
+    pub fn collection_names(&self) -> Result<Vec<String>, LiteError> {
+        self.commits.check_readable()?;
+        let collections = self
+            .collections
             .read()
-            .map(|g| g.keys().cloned().collect())
-            .unwrap_or_default()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        Ok(collections.keys().cloned().collect())
     }
+}
+
+struct PreparedCatalog {
+    live: Arc<RwLock<CollectionMap>>,
+    candidate: CollectionMap,
+    _catalog: Arc<OwnedMutexGuard<()>>,
+    _collection: Option<OwnedMutexGuard<()>>,
+}
+
+impl PreparedSourcePublication for PreparedCatalog {
+    fn publish(self) {
+        let mut live = match self.live.write() {
+            Ok(live) => live,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *live = self.candidate;
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+    fn abandon(self) {}
 }

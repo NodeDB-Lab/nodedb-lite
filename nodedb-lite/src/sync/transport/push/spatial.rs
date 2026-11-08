@@ -41,7 +41,13 @@ where
         }
         let stream_id = stream_id_for(EngineKind::Spatial, &entry.collection);
         if entry.seq == 0 {
-            entry.seq = delegate.next_stream_seq(stream_id).await;
+            entry.seq = match delegate.next_stream_seq(stream_id).await {
+                Ok(seq) => seq,
+                Err(error) => {
+                    tracing::error!(%error, "spatial sequence assignment failed; delivery stopped");
+                    return ControlFlow::Break(());
+                }
+            };
             if let Err(e) = delegate
                 .persist_spatial_insert_seq(&durable_key, &entry)
                 .await
@@ -97,7 +103,13 @@ where
         }
         let stream_id = stream_id_for(EngineKind::Spatial, &entry.collection);
         if entry.seq == 0 {
-            entry.seq = delegate.next_stream_seq(stream_id).await;
+            entry.seq = match delegate.next_stream_seq(stream_id).await {
+                Ok(seq) => seq,
+                Err(error) => {
+                    tracing::error!(%error, "spatial sequence assignment failed; delivery stopped");
+                    return ControlFlow::Break(());
+                }
+            };
             if let Err(e) = delegate
                 .persist_spatial_delete_seq(&durable_key, &entry)
                 .await

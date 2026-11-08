@@ -14,7 +14,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 
 /// Materialized bucket: pre-computed aggregates for one (bucket_ts, group_key) pair.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct MaterializedBucket {
     pub bucket_ts: i64,
     /// GROUP BY key: "\0"-joined tag values. Empty string if no GROUP BY.
@@ -29,16 +29,24 @@ pub struct MaterializedBucket {
 /// `CountDistinct`, a t-digest for `Percentile`, a SpaceSaving table for
 /// `TopK`. Sketches key a value by the FNV-1a hash of its `f64` bits, the
 /// identity Origin gives a float cell.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Accumulator {
     pub count: u64,
+    #[serde(with = "super::snapshot::float")]
     pub sum: f64,
+    #[serde(with = "super::snapshot::float")]
     pub min: f64,
+    #[serde(with = "super::snapshot::float")]
     pub max: f64,
+    #[serde(with = "super::snapshot::optional_float")]
     pub first: Option<f64>,
+    #[serde(with = "super::snapshot::optional_float")]
     pub last: Option<f64>,
+    #[serde(with = "super::snapshot::hll")]
     pub hll: Option<HyperLogLog>,
+    #[serde(with = "super::snapshot::tdigest")]
     pub tdigest: Option<TDigest>,
+    #[serde(with = "super::snapshot::topk")]
     pub topk: Option<SpaceSaving>,
 }
 
@@ -185,9 +193,11 @@ type BucketKey = (i64, String);
 ///
 /// Processes flush data and maintains materialized bucketed aggregates
 /// in memory. Supports GROUP BY and multiple aggregate expressions.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct LiteContinuousAggManager {
     definitions: HashMap<String, ContinuousAggregateDef>,
     /// `agg_name → (bucket_ts, group_key) → MaterializedBucket`.
+    #[serde(with = "super::snapshot::materialized")]
     materialized: HashMap<String, HashMap<BucketKey, MaterializedBucket>>,
     /// `source_collection → [agg_names]`.
     dependencies: HashMap<String, Vec<String>>,

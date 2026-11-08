@@ -10,8 +10,7 @@ use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> ColumnarEngine<S> {
-    /// Resolve one post-image against the current complete-key row, then insert atomically.
-    /// Segment reads retry when another mutation changes the captured row.
+    /// Resolve one post-image against a private candidate and commit it durably.
     pub(crate) async fn upsert_with(
         &self,
         collection: &str,
@@ -19,67 +18,74 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         system_from: Option<i64>,
         resolve: impl FnOnce(Option<&[Value]>) -> Result<Vec<Value>, LiteError>,
     ) -> Result<Vec<Value>, LiteError> {
-        let state_arc = self.lookup(collection)?;
-        loop {
-            let (key, location, sys_from, meta, schema) = {
-                let mut state = Self::lock_state(&state_arc)?;
-                let key = checked_key(&state, collection, incoming)?;
-                let location = state.mutation.pk_index().get(&key).copied();
-                match location {
-                    None => {
-                        let values = resolve(None)?;
-                        return commit(&mut state, collection, &key, values, system_from);
-                    }
-                    Some(location)
-                        if location.segment_id == state.mutation.memtable_segment_id() =>
-                    {
-                        let stored = state
-                            .mutation
-                            .lookup_memtable_row_by_pk(&key)
-                            .map_err(columnar_err_to_lite)?;
-                        let values = resolve(stored.as_deref())?;
-                        return commit(&mut state, collection, &key, values, system_from);
-                    }
-                    Some(location) => {
-                        let meta = state
-                            .segments
-                            .iter()
-                            .find(|meta| u64::from(meta.segment_id) == location.segment_id)
-                            .cloned()
-                            .ok_or_else(|| LiteError::Storage {
-                                detail: format!(
-                                    "columnar collection '{collection}' primary key references missing segment {}",
-                                    location.segment_id
-                                ),
-                            })?;
-                        let sys_from = state.mutation.sys_from_at(location);
-                        (
-                            key,
-                            location,
-                            sys_from,
-                            meta,
-                            state.mutation.schema().clone(),
-                        )
-                    }
+        let mut prepared = self.prepare_mutation(collection).await?;
+        let values = prepared
+            .upsert_with(
+                self.storage.as_ref(),
+                collection,
+                incoming,
+                system_from,
+                resolve,
+            )
+            .await?;
+        self.commit_prepared(collection, prepared, std::slice::from_ref(&values))
+            .await?;
+        Ok(values)
+    }
+}
+
+impl super::prepared::PreparedColumnarMutation {
+    pub(crate) async fn upsert_with<S: StorageEngine>(
+        &mut self,
+        storage: &S,
+        collection: &str,
+        incoming: &[Value],
+        system_from: Option<i64>,
+        resolve: impl FnOnce(Option<&[Value]>) -> Result<Vec<Value>, LiteError>,
+    ) -> Result<Vec<Value>, LiteError> {
+        let state = &mut self.candidate;
+        let key = checked_key(state, collection, incoming)?;
+        let stored = match state.mutation.pk_index().get(&key).copied() {
+            None => None,
+            Some(location) if location.segment_id == state.mutation.memtable_segment_id() => state
+                .mutation
+                .lookup_memtable_row_by_pk(&key)
+                .map_err(columnar_err_to_lite)?,
+            Some(location) => {
+                let meta = state
+                    .segments
+                    .iter()
+                    .find(|meta| u64::from(meta.segment_id) == location.segment_id)
+                    .ok_or_else(|| LiteError::Storage {
+                        detail: format!(
+                            "columnar collection '{collection}' references missing segment {}",
+                            location.segment_id
+                        ),
+                    })?;
+                let bytes = load_segment_bytes(storage, collection, meta.blob_id)
+                    .await?
+                    .ok_or_else(|| LiteError::Storage {
+                        detail: format!(
+                            "columnar collection '{collection}' segment {} is missing",
+                            meta.segment_id
+                        ),
+                    })?;
+                let reader = nodedb_columnar::reader::SegmentReader::open(&bytes)
+                    .map_err(columnar_err_to_lite)?;
+                if reader.row_count() != meta.row_count
+                    || u64::from(location.row_index) >= reader.row_count()
+                {
+                    return Err(LiteError::Storage {
+                        detail: format!(
+                            "columnar collection '{collection}' segment {} has an invalid row count",
+                            meta.segment_id
+                        ),
+                    });
                 }
-            };
-            let bytes = load_segment_bytes(self.storage.as_ref(), collection, meta.blob_id).await?;
-            let stored = bytes
-                .as_deref()
-                .map(|bytes| {
-                    let reader = nodedb_columnar::reader::SegmentReader::open(bytes)
-                        .map_err(columnar_err_to_lite)?;
-                    if reader.row_count() != meta.row_count
-                        || u64::from(location.row_index) >= reader.row_count()
-                    {
-                        return Err(LiteError::Storage {
-                            detail: format!(
-                                "columnar collection '{collection}' segment {} has an invalid row count",
-                                meta.segment_id
-                            ),
-                        });
-                    }
-                    schema
+                Some(
+                    state
+                        .mutation
+                        .schema()
                         .columns
                         .iter()
                         .enumerate()
@@ -90,30 +96,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                             let column = reader.read_column(index).map_err(columnar_err_to_lite)?;
                             Ok(decoded_column_value(&column, location.row_index as usize))
                         })
-                        .collect::<Result<Vec<_>, LiteError>>()
-                })
-                .transpose();
-            let mut state = Self::lock_state(&state_arc)?;
-            let unchanged = state.mutation.pk_index().get(&key) == Some(&location)
-                && state.mutation.sys_from_at(location) == sys_from
-                && state.mutation.schema() == &schema
-                && state.segments.iter().any(|current| {
-                    current.segment_id == meta.segment_id
-                        && current.blob_id == meta.blob_id
-                        && current.row_count == meta.row_count
-                });
-            if !unchanged {
-                continue;
+                        .collect::<Result<Vec<_>, LiteError>>()?,
+                )
             }
-            let stored = stored?.ok_or_else(|| LiteError::Storage {
-                detail: format!(
-                    "columnar collection '{collection}' segment {} is missing",
-                    meta.segment_id
-                ),
-            })?;
-            let values = resolve(Some(&stored))?;
-            return commit(&mut state, collection, &key, values, system_from);
-        }
+        };
+        let values = resolve(stored.as_deref())?;
+        commit(state, collection, &key, values, system_from)
     }
 }
 
@@ -192,8 +180,14 @@ mod tests {
                 Value::Integer(n),
             ]
         };
-        engine.insert("composite", &row(1, 10), 1).expect("first");
-        engine.insert("composite", &row(2, 20), 2).expect("second");
+        engine
+            .insert("composite", &row(1, 10), 1)
+            .await
+            .expect("first");
+        engine
+            .insert("composite", &row(2, 20), 2)
+            .await
+            .expect("second");
         for flush in [false, true] {
             if flush {
                 engine.flush_collection("composite").await.expect("flush");
@@ -232,7 +226,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_segment_read_retries_before_resolving_the_assignment_once() {
+    async fn segment_assignment_holds_the_collection_lease_until_publication() {
         use super::super::segment_test_storage::SegmentFaultStorage;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -257,6 +251,7 @@ mod tests {
                 &[Value::Integer(1), Value::Integer(10)],
                 crate::runtime::next_system_ordinal(),
             )
+            .await
             .expect("initial row");
         engine.flush_collection("counts").await.expect("flush");
         storage.pause_segment_read.store(true, Ordering::SeqCst);
@@ -266,20 +261,35 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(
                 stored,
-                Some([Value::Integer(1), Value::Integer(20)].as_slice())
+                Some([Value::Integer(1), Value::Integer(10)].as_slice())
             );
             Ok(vec![Value::Integer(1), Value::Integer(21)])
         });
         let intervening = async {
             storage.read_entered.notified().await;
-            let stamp = crate::runtime::next_system_ordinal();
-            engine
-                .insert("counts", &[Value::Integer(1), Value::Integer(20)], stamp)
-                .expect("intervening write");
+            let mut next = Box::pin(engine.prepare_mutation("counts"));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(10), &mut next)
+                    .await
+                    .is_err()
+            );
             storage.resume_read.notify_one();
-            stamp
+            let prepared = next.await.expect("next candidate");
+            let stored = prepared
+                .candidate
+                .mutation
+                .lookup_memtable_row_by_pk(
+                    &prepared
+                        .candidate
+                        .mutation
+                        .encode_pk_from_row(&incoming)
+                        .expect("key"),
+                )
+                .expect("row");
+            assert_eq!(stored, Some(vec![Value::Integer(1), Value::Integer(21)]));
+            drop(prepared);
         };
-        let (written, stamp) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (written, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(upsert, intervening)
         })
         .await
@@ -295,9 +305,5 @@ mod tests {
             .expect("current rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].values, vec![Value::Integer(1), Value::Integer(21)]);
-        assert!(
-            rows[0].sys_from > stamp,
-            "post-image follows the intervening write"
-        );
     }
 }

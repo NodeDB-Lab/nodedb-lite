@@ -45,7 +45,11 @@ async fn timeseries_user_identity_fields_preserve_repeated_values_and_name_colli
         .await.expect("create");
     engine.execute_sql("INSERT INTO samples (time, id, _rowid, _rowid_1, value) VALUES ('2024-01-01 00:00:00', 'same', 'user', 'other', 1), ('2024-01-01 00:00:00', 'same', 'user', 'other', 2), ('2024-01-01 00:00:00', 'same', 'user', 'other', 3)")
         .await.expect("insert");
-    let schema = engine.columnar.schema("samples").expect("schema");
+    let schema = engine
+        .columnar
+        .schema("samples")
+        .expect("columnar metadata")
+        .expect("schema");
     assert_eq!(schema.columns[0].name, "_rowid_2");
     assert!(schema.columns[0].primary_key);
     assert!(

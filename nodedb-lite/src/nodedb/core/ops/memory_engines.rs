@@ -121,10 +121,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self.htap
     }
 
-    /// Access the timeseries engine (continuous aggregates, ingest, flush).
-    pub fn timeseries_engine(
+    /// Read a detached native Timeseries snapshot. Changes affect this copy only.
+    pub fn timeseries_snapshot(
         &self,
-    ) -> &Arc<Mutex<crate::engine::timeseries::engine::TimeseriesEngine>> {
-        &self.timeseries
+    ) -> Result<crate::engine::timeseries::engine::TimeseriesEngine, crate::error::LiteError> {
+        self.fts_state.commits.check_readable()?;
+        let mut snapshot = self.timeseries.lock_or_recover().detached_snapshot()?;
+        snapshot.account_restored(Arc::clone(&self.governor))?;
+        Ok(snapshot)
     }
 }

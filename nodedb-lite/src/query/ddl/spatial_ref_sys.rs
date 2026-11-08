@@ -114,8 +114,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 scan.columns(&name, &schema.columns);
             }
         }
-        for name in self.columnar.collection_names() {
-            if let Some(schema) = self.columnar.schema(&name) {
+        for name in self.columnar.collection_names()? {
+            if let Some(schema) = self.columnar.schema(&name)? {
                 scan.columns(&name, &schema.columns);
             }
         }

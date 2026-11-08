@@ -15,7 +15,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
-use super::store::{ColumnarEngine, SegmentMeta, remove_segment_bytes};
+use super::store::{ColumnarEngine, PreparedColumnarMutation, remove_segment_bytes};
 
 /// How a `TRUNCATE` treats a collection's history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,56 +48,65 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     ///
     /// Errors when `collection` is not a columnar collection.
     pub async fn truncate(&self, collection: &str, mode: TruncateMode) -> Result<usize, LiteError> {
-        let state_arc = self.lookup(collection)?;
-        let keeps_history = Self::lock_state(&state_arc)?.is_bitemporal() && !mode.erase_history;
-        if keeps_history {
-            return self.close_every_key(collection, mode.stamp).await;
-        }
-
-        // Drain in-memory state under the lock, then do storage I/O with the
-        // lock dropped.
-        let (segments, truncated): (Vec<SegmentMeta>, usize) = {
-            let mut s = Self::lock_state(&state_arc)?;
-            let truncated = s.mutation.live_row_count();
-            // Lite runs no transaction undo log, so the pre-image is dropped.
-            drop(s.mutation.truncate());
-            s.memtable_changed();
-            (std::mem::take(&mut s.segments), truncated)
-        };
-
-        // The empty state lands first, so a crash never leaves a segment
-        // list naming removed bytes.
-        self.persist_state_now(collection).await?;
-        for seg in &segments {
-            remove_segment_bytes(&*self.storage, collection, seg.blob_id).await?;
-        }
-
+        let (prepared, truncated, retired) = self.prepare_truncate(collection, mode).await?;
+        let _retirement_lease = prepared.retain_lease();
+        self.commit_prepared(collection, prepared, &[]).await?;
+        self.retire_truncated_segments(collection, &retired).await?;
         Ok(truncated)
     }
 
-    /// End every current row of `collection` at `stamp`, keeping history.
-    async fn close_every_key(&self, collection: &str, stamp: i64) -> Result<usize, LiteError> {
-        let pk_idx = self
-            .schema(collection)
-            .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?
-            .columns
-            .iter()
-            .position(|c| c.primary_key)
-            .unwrap_or(0);
-        let pks: Vec<Value> = self
-            .list_rows(collection)
-            .await?
-            .into_iter()
-            .map(|row| row.get(pk_idx).cloned().unwrap_or(Value::Null))
-            .collect();
-        let mut closed = 0usize;
-        for pk in &pks {
-            if self.delete(collection, pk, stamp)? {
-                closed += 1;
-            }
+    pub(crate) async fn retire_truncated_segments(
+        &self,
+        collection: &str,
+        retired: &[u32],
+    ) -> Result<(), LiteError> {
+        for &blob_id in retired {
+            remove_segment_bytes(self.storage.as_ref(), collection, blob_id).await?;
         }
-        self.persist_state(collection).await?;
-        Ok(closed)
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_truncate(
+        &self,
+        collection: &str,
+        mode: TruncateMode,
+    ) -> Result<(PreparedColumnarMutation, usize, Vec<u32>), LiteError> {
+        let mut prepared = self.prepare_mutation(collection).await?;
+        let truncated = prepared.candidate.mutation.live_row_count();
+        let segments = if prepared.candidate.is_bitemporal() && !mode.erase_history {
+            let pk_idx = prepared
+                .candidate
+                .mutation
+                .schema()
+                .columns
+                .iter()
+                .position(|column| column.primary_key)
+                .unwrap_or(0);
+            let rows = self.list_rows(collection).await?;
+            for row in rows {
+                let pk = row.get(pk_idx).cloned().unwrap_or(Value::Null);
+                prepared
+                    .candidate
+                    .mutation
+                    .delete(&pk, mode.stamp)
+                    .map_err(|error| LiteError::BadRequest {
+                        detail: error.to_string(),
+                    })?;
+            }
+            Vec::new()
+        } else {
+            drop(prepared.candidate.mutation.truncate());
+            std::mem::take(&mut prepared.candidate.segments)
+        };
+        prepared.candidate.memtable_changed();
+        Ok((
+            prepared,
+            truncated,
+            segments
+                .into_iter()
+                .map(|segment| segment.blob_id)
+                .collect(),
+        ))
     }
 }
 
@@ -150,7 +159,7 @@ mod tests {
     async fn truncate_empties_memtable_and_keeps_schema() {
         let engine = engine(false).await;
         for i in 1..=3 {
-            engine.insert("t", &row(i), 10).expect("insert");
+            engine.insert("t", &row(i), 10).await.expect("insert");
         }
         assert_eq!(
             engine
@@ -159,23 +168,27 @@ mod tests {
                 .expect("truncate"),
             3
         );
-        assert_eq!(engine.row_count("t"), 0);
+        assert_eq!(engine.row_count("t").expect("row count"), 0);
         assert!(engine.list_rows("t").await.expect("rows").is_empty());
-        assert!(engine.schema("t").is_some(), "schema survives");
+        assert!(
+            engine.schema("t").expect("columnar metadata").is_some(),
+            "schema survives"
+        );
         engine
             .insert("t", &row(1), 30)
+            .await
             .expect("insert after truncate");
-        assert_eq!(engine.row_count("t"), 1);
+        assert_eq!(engine.row_count("t").expect("row count"), 1);
     }
 
     #[tokio::test]
     async fn truncate_drops_flushed_segments() {
         let engine = engine(false).await;
         for i in 1..=3 {
-            engine.insert("t", &row(i), 10).expect("insert");
+            engine.insert("t", &row(i), 10).await.expect("insert");
         }
         engine.flush_collection("t").await.expect("flush");
-        engine.insert("t", &row(4), 20).expect("insert");
+        engine.insert("t", &row(4), 20).await.expect("insert");
         assert_eq!(
             engine
                 .truncate("t", mode(30, false))
@@ -200,8 +213,8 @@ mod tests {
         use nodedb_columnar::VersionCut;
 
         let engine = engine(true).await;
-        engine.insert("t", &row(1), 10).expect("insert");
-        engine.insert("t", &row(2), 11).expect("insert");
+        engine.insert("t", &row(1), 10).await.expect("insert");
+        engine.insert("t", &row(2), 11).await.expect("insert");
         assert_eq!(
             engine
                 .truncate("t", mode(20, false))

@@ -39,16 +39,13 @@ pub struct InsertParams<'a> {
 /// Insert rows into a columnar collection.
 ///
 /// Decodes the payload per `format` ("json", "msgpack", "ilp"), respects
-/// `intent` (Insert / InsertIfAbsent / InsertUnique / Put), and assigns surrogates from the
-/// provided list falling back to 0 when the list is shorter than the row count.
+/// `intent` (Insert / InsertIfAbsent / InsertUnique / Put). Surrogates are ignored.
 ///
 /// `ColumnarInsertIntent::Restore` answers `LiteError::Unsupported`: only
 /// Origin's backup restore emits it, and Lite has no backup restore.
 ///
 /// Returns the `QueryResult` together with the column-ordered rows that were
-/// actually written to the memtable. The caller is responsible for calling
-/// `engine.columnar.enqueue_outbound` from an async context to durably queue
-/// those rows for replication to Origin.
+/// committed with their outbound entries.
 pub async fn insert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -69,12 +66,14 @@ pub async fn insert<S: StorageEngine>(
     }
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     // If caller supplied a schema override, decode it and use it for column ordering.
     let effective_schema: ColumnarSchema = if !schema_bytes.is_empty() {
-        zerompk::from_msgpack(schema_bytes).unwrap_or(schema)
+        zerompk::from_msgpack(schema_bytes).map_err(|error| LiteError::Serialization {
+            detail: format!("decode columnar schema for '{collection}': {error}"),
+        })?
     } else {
         schema
     };
@@ -98,72 +97,55 @@ pub async fn insert<S: StorageEngine>(
     }
     let first_stamp = system_from.unwrap_or_else(|| reserve_system_ordinals(rows.len()));
 
-    if matches!(
-        intent,
-        ColumnarInsertIntent::InsertUnique | ColumnarInsertIntent::InsertIfAbsent
-    ) {
-        let inserted_rows = engine.columnar.insert_checked_batch(
+    if matches!(intent, ColumnarInsertIntent::Restore) {
+        return Err(restore_refused(collection));
+    }
+    let _ = surrogates;
+    let mut prepared = engine.columnar.prepare_mutation(collection).await?;
+    let inserted_rows = if matches!(intent, ColumnarInsertIntent::Put) {
+        let mut written = Vec::with_capacity(rows.len());
+        for (index, row_values) in rows.into_iter().enumerate() {
+            let merged = prepared
+                .upsert_with(
+                    engine.storage.as_ref(),
+                    collection,
+                    &row_values,
+                    Some(first_stamp.saturating_add(index as i64)),
+                    |stored| match stored.filter(|_| !on_conflict_updates.is_empty()) {
+                        Some(existing) => {
+                            let incoming_obj = row_to_object(&col_names, &row_values);
+                            apply_conflict_updates(
+                                existing.to_vec(),
+                                &incoming_obj,
+                                on_conflict_updates,
+                                &effective_schema.columns,
+                                &engine.crs_context(),
+                            )
+                        }
+                        None => Ok(row_values.clone()),
+                    },
+                )
+                .await?;
+            written.push(merged);
+        }
+        written
+    } else {
+        prepared.insert_rows(
             collection,
             rows,
-            true,
+            matches!(
+                intent,
+                ColumnarInsertIntent::InsertUnique | ColumnarInsertIntent::InsertIfAbsent
+            ),
             matches!(intent, ColumnarInsertIntent::InsertIfAbsent),
             Some(first_stamp),
-        )?;
-        index_columnar_rows(engine, collection, inserted_rows.iter().map(Vec::as_slice))?;
-        let result = QueryResult {
-            rows_affected: inserted_rows.len() as u64,
-            command: Some("INSERT".into()),
-            ..QueryResult::empty()
-        };
-        return Ok((result, inserted_rows));
-    }
-
-    let mut affected: u64 = 0;
-    let mut inserted_rows: Vec<Vec<Value>> = Vec::new();
-
-    for (row_idx, row_values) in rows.into_iter().enumerate() {
-        let _surrogate = surrogates
-            .get(row_idx)
-            .copied()
-            .unwrap_or(nodedb_types::Surrogate(0));
-        let stamp = first_stamp.saturating_add(row_idx as i64);
-
-        match intent {
-            ColumnarInsertIntent::Insert
-            | ColumnarInsertIntent::InsertUnique
-            | ColumnarInsertIntent::InsertIfAbsent => {
-                engine.columnar.insert(collection, &row_values, stamp)?;
-                inserted_rows.push(row_values);
-                affected += 1;
-            }
-            ColumnarInsertIntent::Put => {
-                let merged = engine
-                    .columnar
-                    .upsert_with(
-                        collection,
-                        &row_values,
-                        system_from.map(|first| first.saturating_add(row_idx as i64)),
-                        |stored| match stored.filter(|_| !on_conflict_updates.is_empty()) {
-                            Some(existing) => {
-                                let incoming_obj = row_to_object(&col_names, &row_values);
-                                apply_conflict_updates(
-                                    existing.to_vec(),
-                                    &incoming_obj,
-                                    on_conflict_updates,
-                                    &effective_schema.columns,
-                                    &engine.crs_context(),
-                                )
-                            }
-                            None => Ok(row_values.clone()),
-                        },
-                    )
-                    .await?;
-                inserted_rows.push(merged);
-                affected += 1;
-            }
-            ColumnarInsertIntent::Restore => return Err(restore_refused(collection)),
-        }
-    }
+        )?
+    };
+    engine
+        .columnar
+        .commit_prepared(collection, prepared, &inserted_rows)
+        .await?;
+    let affected = inserted_rows.len() as u64;
 
     index_columnar_rows(engine, collection, inserted_rows.iter().map(Vec::as_slice))?;
     Ok((
@@ -196,7 +178,7 @@ pub async fn update<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -257,14 +239,12 @@ pub async fn update<S: StorageEngine>(
     }
 
     let stamp = system_from.unwrap_or_else(next_system_ordinal);
-    let mut affected: u64 = 0;
-    for (pk, new_values) in pending {
-        engine
-            .columnar
-            .update(collection, &pk, &new_values, stamp)?;
-        index_columnar_rows(engine, collection, [new_values.as_slice()])?;
-        affected += 1;
-    }
+    let written = engine
+        .columnar
+        .update_durable_batch(collection, pending, stamp)
+        .await?;
+    index_columnar_rows(engine, collection, written.iter().map(Vec::as_slice))?;
+    let affected = written.len() as u64;
 
     Ok(QueryResult {
         columns: Vec::new(),
@@ -303,7 +283,7 @@ pub async fn delete<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -334,13 +314,12 @@ pub async fn delete<S: StorageEngine>(
     }
 
     let stamp = system_from.unwrap_or_else(next_system_ordinal);
-    let mut affected: u64 = 0;
-    for pk in &pks_to_delete {
-        if engine.columnar.delete(collection, pk, stamp)? {
-            affected += 1;
-        }
-    }
-    remove_columnar_rows(engine, collection, &pks_to_delete)?;
+    let removed = engine
+        .columnar
+        .delete_durable_batch(collection, pks_to_delete, stamp)
+        .await?;
+    remove_columnar_rows(engine, collection, &removed)?;
+    let affected = removed.len() as u64;
 
     Ok(QueryResult {
         columns: Vec::new(),
@@ -351,199 +330,5 @@ pub async fn delete<S: StorageEngine>(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile};
-
-    use super::*;
-    use crate::query::engine::test_engine;
-
-    async fn seed(engine: &LiteQueryEngine<crate::PagedbStorageMem>) {
-        let schema = ColumnarSchema::new(vec![
-            ColumnDef::required("sku", ColumnType::String).with_primary_key(),
-            ColumnDef::nullable("qty", ColumnType::Int64),
-        ])
-        .expect("schema");
-        engine
-            .columnar
-            .create_collection("items", schema, ColumnarProfile::Plain, false)
-            .await
-            .expect("create");
-    }
-
-    fn payload(sku: &str, qty: i64) -> Vec<u8> {
-        let mut row = HashMap::new();
-        row.insert("sku".to_string(), Value::String(sku.into()));
-        row.insert("qty".to_string(), Value::Integer(qty));
-        zerompk::to_msgpack_vec(&Value::Object(row)).expect("encode")
-    }
-
-    async fn run(
-        engine: &LiteQueryEngine<crate::PagedbStorageMem>,
-        intent: ColumnarInsertIntent,
-        bytes: &[u8],
-    ) -> Result<u64, LiteError> {
-        insert(
-            engine,
-            "items",
-            InsertParams {
-                payload: bytes,
-                format: "msgpack",
-                intent,
-                on_conflict_updates: &[],
-                surrogates: &[],
-                schema_bytes: &[],
-                system_from: None,
-                restored_versions: &[],
-            },
-        )
-        .await
-        .map(|(r, _)| r.rows_affected)
-    }
-
-    /// Only Origin's backup restore emits a RESTORE re-issue. Lite refuses
-    /// it with a typed error and writes nothing.
-    #[tokio::test]
-    async fn restore_intent_is_refused() {
-        let engine = test_engine().await;
-        seed(&engine).await;
-        let err = run(&engine, ColumnarInsertIntent::Restore, &payload("a", 1))
-            .await
-            .expect_err("restore");
-        assert!(matches!(err, LiteError::Unsupported { .. }), "{err}");
-        assert!(
-            engine
-                .columnar
-                .list_rows("items")
-                .await
-                .expect("rows")
-                .is_empty()
-        );
-    }
-
-    fn filter_sku(sku: &str) -> Vec<u8> {
-        let filter = ScanFilter {
-            field: "sku".into(),
-            op: nodedb_query::scan_filter::FilterOp::Eq,
-            value: Value::String(sku.into()),
-            clauses: Vec::new(),
-            expr: None,
-        };
-        zerompk::to_msgpack_vec(&vec![filter]).expect("encode filter")
-    }
-
-    /// An update ends the old version at its stamp and a delete ends the
-    /// current one. Each stays readable at a cut before its end.
-    #[tokio::test]
-    async fn update_and_delete_keep_versions_at_their_stamps() {
-        use nodedb_columnar::VersionCut;
-
-        let engine = test_engine().await;
-        seed(&engine).await;
-        insert(
-            &engine,
-            "items",
-            InsertParams {
-                payload: &payload("a", 1),
-                format: "msgpack",
-                intent: ColumnarInsertIntent::Insert,
-                on_conflict_updates: &[],
-                surrogates: &[],
-                schema_bytes: &[],
-                system_from: Some(100),
-                restored_versions: &[],
-            },
-        )
-        .await
-        .expect("insert");
-        let set_qty = vec![(
-            "qty".to_string(),
-            UpdateValue::Literal(nodedb_types::value_to_msgpack(&Value::Integer(2)).expect("v")),
-        )];
-        let updated = update(&engine, "items", &filter_sku("a"), &set_qty, Some(200))
-            .await
-            .expect("update");
-        assert_eq!(updated.rows_affected, 1);
-        let deleted = delete(&engine, "items", &filter_sku("a"), Some(300))
-            .await
-            .expect("delete");
-        assert_eq!(deleted.rows_affected, 1);
-
-        let qty_at = |cut| {
-            let engine = &engine;
-            async move {
-                engine
-                    .columnar
-                    .scan_versions("items", cut)
-                    .await
-                    .expect("scan")
-                    .into_iter()
-                    .map(|row| (row.sys_from, row.values[1].clone()))
-                    .collect::<Vec<_>>()
-            }
-        };
-        assert_eq!(
-            qty_at(VersionCut::At(150)).await,
-            vec![(100, Value::Integer(1))]
-        );
-        assert_eq!(
-            qty_at(VersionCut::At(250)).await,
-            vec![(200, Value::Integer(2))]
-        );
-        assert!(
-            qty_at(VersionCut::At(300)).await.is_empty(),
-            "deleted at 300"
-        );
-        assert!(qty_at(VersionCut::Current).await.is_empty());
-        let mut all = qty_at(VersionCut::All).await;
-        all.sort_by_key(|(from, _)| *from);
-        assert_eq!(
-            all,
-            vec![(100, Value::Integer(1)), (200, Value::Integer(2))],
-            "both versions stay as history"
-        );
-    }
-
-    #[tokio::test]
-    async fn insert_unique_duplicate_pk_is_a_unique_violation() {
-        let engine = test_engine().await;
-        seed(&engine).await;
-        let first = run(
-            &engine,
-            ColumnarInsertIntent::InsertUnique,
-            &payload("a", 1),
-        )
-        .await
-        .expect("first insert");
-        assert_eq!(first, 1);
-        let err = run(
-            &engine,
-            ColumnarInsertIntent::InsertUnique,
-            &payload("a", 2),
-        )
-        .await
-        .expect_err("duplicate");
-        assert!(matches!(err, LiteError::UniqueViolation { .. }), "{err}");
-        let rows = engine.columnar.list_rows("items").await.expect("rows");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][1], Value::Integer(1), "the first row is kept");
-    }
-
-    #[tokio::test]
-    async fn insert_if_absent_duplicate_pk_is_skipped() {
-        let engine = test_engine().await;
-        seed(&engine).await;
-        run(&engine, ColumnarInsertIntent::Insert, &payload("a", 1))
-            .await
-            .expect("first insert");
-        let n = run(
-            &engine,
-            ColumnarInsertIntent::InsertIfAbsent,
-            &payload("a", 2),
-        )
-        .await
-        .expect("if absent");
-        assert_eq!(n, 0);
-    }
-}
+#[path = "mutation_tests.rs"]
+mod tests;

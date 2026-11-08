@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use nodedb_types::value::Value;
 
 use crate::engine::columnar::ColumnarEngine;
+use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 /// Metadata for a single materialized view.
@@ -106,43 +107,49 @@ impl HtapBridge {
 
     /// Replicate an INSERT from a source strict collection to all its
     /// materialized columnar views.
-    pub fn replicate_insert<S: StorageEngine>(
+    pub async fn replicate_insert<S: StorageEngine>(
         &self,
         source: &str,
         values: &[Value],
         columnar: &ColumnarEngine<S>,
-    ) {
-        let mut g = self.lock_views();
-        let Some(views) = g.get_mut(source) else {
-            return;
-        };
+    ) -> Result<(), LiteError> {
+        let targets = self.views_for_source(source);
         let stamp = crate::runtime::next_system_ordinal();
-        for view in views.iter_mut() {
-            if columnar.insert(&view.target, values, stamp).is_ok() {
-                view.rows_replicated += 1;
+        for target in targets {
+            columnar.insert(&target.target, values, stamp).await?;
+            let mut views = self.lock_views();
+            if let Some(view) = views
+                .get_mut(source)
+                .and_then(|views| views.iter_mut().find(|view| view.target == target.target))
+            {
+                view.rows_replicated = view.rows_replicated.saturating_add(1);
                 view.last_replicated_ms = crate::runtime::now_millis();
             }
         }
+        Ok(())
     }
 
-    /// Replicate a DELETE from a source strict collection to all its
-    /// materialized columnar views.
-    pub fn replicate_delete<S: StorageEngine>(
+    /// Replicate a DELETE to each materialized view and return storage errors.
+    pub async fn replicate_delete<S: StorageEngine>(
         &self,
         source: &str,
         pk: &Value,
         columnar: &ColumnarEngine<S>,
-    ) {
-        let mut g = self.lock_views();
-        let Some(views) = g.get_mut(source) else {
-            return;
-        };
+    ) -> Result<(), LiteError> {
+        let targets = self.views_for_source(source);
         let stamp = crate::runtime::next_system_ordinal();
-        for view in views.iter_mut() {
-            if columnar.delete(&view.target, pk, stamp).unwrap_or(false) {
-                view.last_replicated_ms = crate::runtime::now_millis();
+        for target in targets {
+            if columnar.delete(&target.target, pk, stamp).await? {
+                let mut views = self.lock_views();
+                if let Some(view) = views
+                    .get_mut(source)
+                    .and_then(|views| views.iter_mut().find(|view| view.target == target.target))
+                {
+                    view.last_replicated_ms = crate::runtime::now_millis();
+                }
             }
         }
+        Ok(())
     }
 
     /// Get the replication lag in milliseconds for a materialized view.
@@ -206,5 +213,39 @@ mod tests {
         bridge.register_view("customers", "customer_analytics");
 
         assert_eq!(bridge.all_targets().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn replication_propagates_source_storage_errors() {
+        let storage = std::sync::Arc::new(
+            crate::PagedbStorageMem::open_in_memory()
+                .await
+                .expect("storage"),
+        );
+        let governor = crate::query::engine::test_governor();
+        let memory =
+            crate::query::engine::test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar);
+        let columnar = ColumnarEngine::new(storage, memory);
+        let bridge = HtapBridge::new();
+        bridge.register_view("source", "missing_target");
+        assert!(
+            bridge
+                .replicate_insert("source", &[Value::Integer(1)], &columnar)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            bridge
+                .view_by_target("missing_target")
+                .expect("view")
+                .rows_replicated,
+            0
+        );
+        assert!(
+            bridge
+                .replicate_delete("source", &Value::Integer(1), &columnar)
+                .await
+                .is_err()
+        );
     }
 }

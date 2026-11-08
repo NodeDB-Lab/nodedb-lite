@@ -51,14 +51,14 @@ pub fn scan_cut<S: StorageEngine>(
         scope,
         SystemTimeScope::AsOf(_) | SystemTimeScope::AllVersions
     );
-    if history_read && engine.columnar.schema(collection).is_none() {
+    if history_read && engine.columnar.schema(collection)?.is_none() {
         return Err(LiteError::collection_not_found("columnar", collection));
     }
     read_cut(
         "columnar",
         collection,
         scope,
-        engine.columnar.is_bitemporal(collection),
+        engine.columnar.is_bitemporal(collection)?,
     )
 }
 
@@ -84,11 +84,11 @@ pub async fn scan<S: StorageEngine>(
     } = params;
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     if valid_at_ms.is_some() {
-        if !engine.columnar.is_bitemporal(collection) {
+        if !engine.columnar.is_bitemporal(collection)? {
             return Err(LiteError::Unsupported {
                 detail: format!(
                     "valid-time reads require bitemporal columnar collection '{collection}'"
@@ -305,7 +305,7 @@ pub async fn materialize_scan<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -435,167 +435,8 @@ fn encode_materialize_payload(next_cursor: &[u8], entries: &[Vec<u8>]) -> Vec<u8
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_materialize_empty() {
-        let payload = encode_materialize_payload(&[], &[]);
-        // [next_cursor: bin, entries: []] — 2-element fixarray
-        assert_eq!(payload[0], 0x92); // fixarray len 2
-        // next_cursor bin8 0 bytes
-        assert_eq!(payload[1], 0xc4);
-        assert_eq!(payload[2], 0x00);
-        // entries fixarray 0
-        assert_eq!(payload[3], 0x90);
-    }
-
-    #[test]
-    fn encode_materialize_one_entry() {
-        let entry = b"hello";
-        let cursor = b"abc";
-        let payload = encode_materialize_payload(cursor, &[entry.to_vec()]);
-        // Outer fixarray(2), cursor bin8(3), entries fixarray(1), entry bin8(5)
-        assert_eq!(payload[0], 0x92);
-        assert_eq!(payload[1], 0xc4);
-        assert_eq!(payload[2], 3);
-        assert_eq!(&payload[3..6], b"abc");
-        assert_eq!(payload[6], 0x91); // fixarray len 1
-        assert_eq!(payload[7], 0xc4);
-        assert_eq!(payload[8], 5);
-        assert_eq!(&payload[9..], b"hello");
-    }
-
-    pub(super) fn params(cut: VersionCut) -> ScanParams {
-        ScanParams {
-            projection: Vec::new(),
-            limit: 0,
-            filters_bytes: Vec::new(),
-            sort_keys: Vec::new(),
-            cut,
-            valid_at_ms: None,
-            prefilter: None,
-            computed_columns: Vec::new(),
-        }
-    }
-
-    async fn seeded(bitemporal: bool) -> LiteQueryEngine<crate::PagedbStorageMem> {
-        use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema};
-        let engine = crate::query::engine::test_engine().await;
-        let schema = ColumnarSchema::new(vec![
-            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
-            ColumnDef::nullable("v", ColumnType::Int64),
-        ])
-        .expect("schema");
-        engine
-            .columnar
-            .create_collection("c", schema, ColumnarProfile::Plain, bitemporal)
-            .await
-            .expect("create");
-        // Written in millisecond 1_000, updated in millisecond 2_000.
-        let at_ms = |ms: i64| ms * nodedb_types::NANOS_PER_MS + 7;
-        engine
-            .columnar
-            .insert("c", &[Value::Integer(1), Value::Integer(10)], at_ms(1_000))
-            .expect("insert");
-        engine
-            .columnar
-            .update(
-                "c",
-                &Value::Integer(1),
-                &[Value::Integer(1), Value::Integer(20)],
-                at_ms(2_000),
-            )
-            .expect("update");
-        engine
-    }
-
-    /// `AS OF SYSTEM TIME` on a bitemporal collection reads the version of
-    /// its millisecond. `AS OF SYSTEM TIME NULL` reads every version with
-    /// its `_ts_system` ordinal, oldest first.
-    #[tokio::test]
-    async fn bitemporal_scan_reads_at_the_cut() {
-        let engine = seeded(true).await;
-        let read = |scope| {
-            let engine = &engine;
-            async move {
-                let cut = scan_cut(engine, "c", scope).expect("cut");
-                scan(engine, "c", params(cut)).await.expect("scan")
-            }
-        };
-        let before = read(SystemTimeScope::AsOf(999)).await;
-        assert!(before.rows.is_empty(), "nothing existed before the insert");
-        let first = read(SystemTimeScope::AsOf(1_000)).await;
-        assert_eq!(
-            first.rows,
-            vec![vec![Value::Integer(1), Value::Integer(10)]]
-        );
-        let current = read(SystemTimeScope::Current).await;
-        assert_eq!(
-            current.rows,
-            vec![vec![Value::Integer(1), Value::Integer(20)]]
-        );
-
-        let all = read(SystemTimeScope::AllVersions).await;
-        assert_eq!(all.columns, vec!["id", "v", TS_SYSTEM]);
-        assert_eq!(
-            all.rows,
-            vec![
-                vec![
-                    Value::Integer(1),
-                    Value::Integer(10),
-                    Value::Integer(1_000 * nodedb_types::NANOS_PER_MS + 7)
-                ],
-                vec![
-                    Value::Integer(1),
-                    Value::Integer(20),
-                    Value::Integer(2_000 * nodedb_types::NANOS_PER_MS + 7)
-                ],
-            ]
-        );
-    }
-
-    /// A temporal scope on a collection that is not bitemporal, and a pinned
-    /// cut, answer `Unsupported`.
-    #[tokio::test]
-    async fn temporal_scope_outside_bitemporal_is_unsupported() {
-        let plain = seeded(false).await;
-        for scope in [SystemTimeScope::AsOf(1_000), SystemTimeScope::AllVersions] {
-            assert!(matches!(
-                scan_cut(&plain, "c", scope),
-                Err(LiteError::Unsupported { .. })
-            ));
-        }
-        let bitemporal = seeded(true).await;
-        assert!(matches!(
-            scan_cut(
-                &bitemporal,
-                "c",
-                SystemTimeScope::Pinned {
-                    ordinal: 1,
-                    cut_marker: 0
-                }
-            ),
-            Err(LiteError::Unsupported { .. })
-        ));
-    }
-
-    #[test]
-    fn compare_values_ordering() {
-        assert_eq!(
-            compare_values(&Value::Integer(1), &Value::Integer(2)),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_values(&Value::String("b".into()), &Value::String("a".into())),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_values(&Value::Null, &Value::Integer(0)),
-            Ordering::Less
-        );
-    }
-}
+#[path = "scan_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "valid_time_tests.rs"]

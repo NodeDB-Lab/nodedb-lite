@@ -84,7 +84,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // The collection's indexes cover the strict rows from here on, so
         // each row inserted below enters them, unique checks included.
         self.indexes
-            .move_collection(&*self.storage, source_name, IndexEngine::Strict)
+            .move_collection(
+                &*self.storage,
+                &self.fts_state.commits,
+                source_name,
+                IndexEngine::Strict,
+            )
             .await?;
 
         // Convert each document to a row and insert.
@@ -208,6 +213,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             if let Err(e) = self
                 .columnar
                 .insert(source_name, row, first.saturating_add(n as i64))
+                .await
             {
                 self.columnar.drop_collection(source_name).await?;
                 return Err(conversion_refused(
@@ -279,7 +285,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             // The collection's indexes cover documents from here on, so each
             // document written below enters them, unique checks included.
             self.indexes
-                .move_collection(&*self.storage, source_name, IndexEngine::Document)
+                .move_collection(
+                    &*self.storage,
+                    &self.fts_state.commits,
+                    source_name,
+                    IndexEngine::Document,
+                )
                 .await?;
             let upserted = {
                 let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;

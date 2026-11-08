@@ -116,6 +116,7 @@ async fn valid_time_points_use_half_open_intervals() {
             &[Value::Integer(1), Value::Integer(100), Value::Integer(200)],
             1,
         )
+        .await
         .expect("bounded interval");
     engine
         .columnar
@@ -124,6 +125,7 @@ async fn valid_time_points_use_half_open_intervals() {
             &[Value::Integer(2), Value::Integer(200), Value::Null],
             2,
         )
+        .await
         .expect("open interval");
     for (point, ids) in [(99, vec![]), (100, vec![1]), (199, vec![1]), (200, vec![2])] {
         let mut params = super::tests::params(VersionCut::Current);

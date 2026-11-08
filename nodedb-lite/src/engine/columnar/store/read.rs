@@ -63,6 +63,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     ) -> Result<Vec<VersionedRow>, LiteError> {
         for _ in 0..SCAN_ATTEMPTS {
             if let Some(rows) = self.scan_once(collection, cut).await? {
+                self.commits.check_readable()?;
                 return Ok(rows);
             }
         }
@@ -202,32 +203,36 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             }
         }
 
+        self.commits.check_readable()?;
         Ok(segments)
     }
 
     /// Get the delete bitmap for a segment (returns a clone). A marked row
     /// is ended: it is history, or a purge removed it.
-    pub fn delete_bitmap(&self, collection: &str, segment_id: u32) -> Option<DeleteBitmap> {
-        let guard = self.collections.read().ok()?;
-        let state_arc = guard.get(collection)?;
-        let s = state_arc.lock().ok()?;
-        s.mutation.delete_bitmap(u64::from(segment_id)).cloned()
+    pub fn delete_bitmap(
+        &self,
+        collection: &str,
+        segment_id: u32,
+    ) -> Result<Option<DeleteBitmap>, LiteError> {
+        self.commits.check_readable()?;
+        let collections = self
+            .collections
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        let Some(state) = collections.get(collection) else {
+            return Ok(None);
+        };
+        let state = Self::lock_state(state)?;
+        Ok(state.mutation.delete_bitmap(u64::from(segment_id)).cloned())
     }
 
     /// Stored rows across all segments + memtable for a collection: current
     /// rows and ended rows kept as history.
-    pub fn row_count(&self, collection: &str) -> usize {
-        let Ok(guard) = self.collections.read() else {
-            return 0;
-        };
-        let Some(state_arc) = guard.get(collection) else {
-            return 0;
-        };
-        let Ok(s) = state_arc.lock() else {
-            return 0;
-        };
-        let seg_rows: u64 = s.segments.iter().map(|m| m.row_count).sum();
-        seg_rows as usize + s.mutation.memtable().row_count()
+    pub fn row_count(&self, collection: &str) -> Result<usize, LiteError> {
+        let state = self.lookup(collection)?;
+        let state = Self::lock_state(&state)?;
+        let segments: u64 = state.segments.iter().map(|meta| meta.row_count).sum();
+        Ok(segments as usize + state.mutation.memtable().row_count())
     }
 
     /// Number of current rows: one per bound primary key.
@@ -238,16 +243,16 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     }
 
     /// Whether a collection has bitemporal tracking enabled.
-    pub fn is_bitemporal(&self, collection: &str) -> bool {
-        let Ok(guard) = self.collections.read() else {
-            return false;
+    pub fn is_bitemporal(&self, collection: &str) -> Result<bool, LiteError> {
+        self.commits.check_readable()?;
+        let collections = self
+            .collections
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        let Some(state) = collections.get(collection) else {
+            return Ok(false);
         };
-        let Some(state_arc) = guard.get(collection) else {
-            return false;
-        };
-        let Ok(s) = state_arc.lock() else {
-            return false;
-        };
-        s.bitemporal
+        let state = Self::lock_state(state)?;
+        Ok(state.bitemporal)
     }
 }

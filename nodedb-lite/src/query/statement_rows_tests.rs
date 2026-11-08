@@ -80,6 +80,7 @@ async fn scoped_typed_document_and_data_fields_stay_literal() {
             &[Value::Integer(1), document.clone(), data.clone()],
             crate::runtime::next_system_ordinal(),
         )
+        .await
         .expect("seed");
     let result = engine.execute_sql("WITH c AS (SELECT * FROM typed_rows) SELECT document, data FROM c WHERE document = '{\"hidden\":999}'")
         .await.expect("literal scoped fields");

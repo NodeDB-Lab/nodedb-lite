@@ -118,9 +118,7 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             let first_stamp = *system_from;
             let restored = restored_versions.clone();
             Ok(Box::pin(async move {
-                // `inserted_rows` feeds outbound sync, which is compiled out on wasm32.
-                #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-                let (result, inserted_rows) = columnar_ops::writes::insert(
+                let (result, _inserted_rows) = columnar_ops::writes::insert(
                     engine,
                     col.as_str(),
                     columnar_ops::writes::InsertParams {
@@ -135,18 +133,6 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
                     },
                 )
                 .await?;
-                #[cfg(not(target_arch = "wasm32"))]
-                if !inserted_rows.is_empty() {
-                    crate::sync::reconcile_outbound_enqueue(
-                        engine
-                            .columnar
-                            .enqueue_outbound(col.as_str(), &inserted_rows)
-                            .await,
-                        "columnar insert",
-                        col.as_str(),
-                        "",
-                    )?;
-                }
                 Ok(result)
             }))
         }

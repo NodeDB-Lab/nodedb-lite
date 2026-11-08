@@ -286,7 +286,13 @@ where
         let seq = match seq_by_mid.get(&msg.mutation_id).copied() {
             Some(s) if s != 0 => s, // reuse stable seq (reconnect re-send)
             _ => {
-                let s = delegate.next_stream_seq(stream_id).await;
+                let s = match delegate.next_stream_seq(stream_id).await {
+                    Ok(seq) => seq,
+                    Err(error) => {
+                        tracing::error!(%error, "CRDT sequence assignment failed; delivery stopped");
+                        return ControlFlow::Break(());
+                    }
+                };
                 delegate.set_pending_delta_seq(msg.mutation_id, s).await; // persist back to engine
                 s
             }

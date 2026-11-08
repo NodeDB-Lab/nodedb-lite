@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use nodedb_types::Namespace;
 
+use crate::engine::fts::critical::CriticalCommits;
 use crate::error::LiteError;
 use crate::query::kv_ops::sorted::entries_prefix;
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -37,7 +38,12 @@ fn defs_of(state: &IndexState, collection: &str) -> Vec<Arc<IndexDef>> {
         .collect()
 }
 
-async fn write<S: StorageEngine>(storage: &S, ops: Vec<WriteOp>) -> Result<(), LiteError> {
+async fn write<S: StorageEngine>(
+    storage: &S,
+    registry: &CriticalCommits,
+    ops: Vec<WriteOp>,
+) -> Result<(), LiteError> {
+    registry.check_available()?;
     if ops.is_empty() {
         Ok(())
     } else {
@@ -52,12 +58,26 @@ pub(crate) struct SortedRemoval {
 }
 
 impl IndexCatalog {
+    pub(crate) async fn admit_ddl(
+        &self,
+        registry: &CriticalCommits,
+    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, LiteError> {
+        registry.check_available()?;
+        let guard = tokio::select! {
+            error = registry.unavailable() => return Err(error),
+            guard = Arc::clone(&self.durable_ddl).write_owned() => guard,
+        };
+        registry.check_available()?;
+        Ok(guard)
+    }
+
     /// Apply `change` to the definitions `select` picks: on a scratch copy
     /// first, to learn the storage writes of its strict and key-value
     /// indexes; then, once those are stored, on the catalog itself.
     async fn apply_ddl<S, R>(
         &self,
         storage: &S,
+        registry: &CriticalCommits,
         select: impl Fn(&IndexState) -> Vec<Arc<IndexDef>>,
         change: impl Fn(&mut IndexState, &[Arc<IndexDef>]) -> Result<(R, Vec<WriteOp>), LiteError>,
     ) -> Result<R, LiteError>
@@ -65,8 +85,9 @@ impl IndexCatalog {
         S: StorageEngine,
     {
         // No strict or key-value row write runs until the change is applied.
-        let _ddl = self.durable_ddl.write().await;
-        self.apply_locked(storage, Vec::new(), select, change).await
+        let _ddl = self.admit_ddl(registry).await?;
+        self.apply_locked(storage, registry, Vec::new(), select, change)
+            .await
     }
 
     /// [`Self::apply_ddl`] with `durable_ddl` already held for write, and
@@ -74,6 +95,7 @@ impl IndexCatalog {
     async fn apply_locked<S, R>(
         &self,
         storage: &S,
+        registry: &CriticalCommits,
         extra: Vec<WriteOp>,
         select: impl Fn(&IndexState) -> Vec<Arc<IndexDef>>,
         change: impl Fn(&mut IndexState, &[Arc<IndexDef>]) -> Result<(R, Vec<WriteOp>), LiteError>,
@@ -90,7 +112,7 @@ impl IndexCatalog {
         };
         let mut batch = extra;
         batch.extend(ops);
-        write(storage, batch).await?;
+        write(storage, registry, batch).await?;
         let mut state = self.lock();
         let (result, _stored) = change(&mut state, &defs)?;
         Ok(result)
@@ -100,10 +122,12 @@ impl IndexCatalog {
     pub(crate) async fn drop_index<S: StorageEngine>(
         &self,
         storage: &S,
+        registry: &CriticalCommits,
         name: &str,
     ) -> Result<Option<Arc<IndexDef>>, LiteError> {
         self.apply_ddl(
             storage,
+            registry,
             |state| state.defs.get(name).cloned().into_iter().collect(),
             |state, defs| {
                 let mut ops = Vec::new();
@@ -148,6 +172,7 @@ impl IndexCatalog {
     pub(crate) async fn drop_collection_with<S, F, Fut>(
         &self,
         storage: &S,
+        registry: &CriticalCommits,
         collection: &str,
         rows: F,
     ) -> Result<(), LiteError>
@@ -156,7 +181,7 @@ impl IndexCatalog {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<WriteOp>, LiteError>>,
     {
-        let _ddl = self.durable_ddl.write().await;
+        let _ddl = self.admit_ddl(registry).await?;
         let mut extra = rows().await?;
         let sorted = self
             .sorted_removal(storage, self.sorted_on(collection))
@@ -164,6 +189,7 @@ impl IndexCatalog {
         extra.extend(sorted.ops);
         self.apply_locked(
             storage,
+            registry,
             extra,
             |state| defs_of(state, collection),
             |state, defs| {
@@ -227,6 +253,7 @@ impl IndexCatalog {
     pub(crate) async fn install_sorted<S, F, Fut, R>(
         &self,
         storage: &S,
+        registry: &CriticalCommits,
         def: Arc<SortedIndexDef>,
         entries: F,
     ) -> Result<R, LiteError>
@@ -235,7 +262,7 @@ impl IndexCatalog {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Vec<WriteOp>, R), LiteError>>,
     {
-        let _ddl = self.durable_ddl.write().await;
+        let _ddl = self.admit_ddl(registry).await?;
         let replaced = self.sorted_named(&def.name).into_iter().collect();
         let mut ops = self.sorted_removal(storage, replaced).await?.ops;
         let (entry_ops, result) = entries().await?;
@@ -245,7 +272,7 @@ impl IndexCatalog {
             key: key::sorted_def_key(&def.name),
             value: def.encode()?,
         });
-        write(storage, ops).await?;
+        write(storage, registry, ops).await?;
         self.lock().sorted.insert(def.name.clone(), def);
         Ok(result)
     }
@@ -255,14 +282,15 @@ impl IndexCatalog {
     pub(crate) async fn drop_sorted<S: StorageEngine>(
         &self,
         storage: &S,
+        registry: &CriticalCommits,
         name: &str,
     ) -> Result<Option<Arc<SortedIndexDef>>, LiteError> {
-        let _ddl = self.durable_ddl.write().await;
+        let _ddl = self.admit_ddl(registry).await?;
         let Some(def) = self.sorted_named(name) else {
             return Ok(None);
         };
         let removal = self.sorted_removal(storage, vec![Arc::clone(&def)]).await?;
-        write(storage, removal.ops).await?;
+        write(storage, registry, removal.ops).await?;
         self.forget_sorted(&removal.names);
         Ok(Some(def))
     }
@@ -273,11 +301,13 @@ impl IndexCatalog {
     pub(crate) async fn move_collection<S: StorageEngine>(
         &self,
         storage: &S,
+        registry: &CriticalCommits,
         collection: &str,
         engine: IndexEngine,
     ) -> Result<Vec<Arc<IndexDef>>, LiteError> {
         self.apply_ddl(
             storage,
+            registry,
             |state| defs_of(state, collection),
             |state, defs| {
                 let mut ops = Vec::new();
@@ -305,157 +335,5 @@ impl IndexCatalog {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use nodedb_types::Namespace;
-    use nodedb_types::value::Value;
-
-    use super::*;
-    use crate::index::catalog::canonical_field;
-    use crate::storage::engine::KvPair;
-    use crate::storage::pagedb_storage::PagedbStorageMem;
-
-    /// Storage that holds nothing and rejects every write.
-    struct RejectingStorage;
-
-    fn rejected() -> LiteError {
-        LiteError::Storage {
-            detail: "writes rejected".into(),
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl StorageEngine for RejectingStorage {
-        async fn get(&self, _: Namespace, _: &[u8]) -> Result<Option<Vec<u8>>, LiteError> {
-            Ok(None)
-        }
-        async fn put(&self, _: Namespace, _: &[u8], _: &[u8]) -> Result<(), LiteError> {
-            Err(rejected())
-        }
-        async fn delete(&self, _: Namespace, _: &[u8]) -> Result<(), LiteError> {
-            Err(rejected())
-        }
-        async fn scan_prefix(&self, _: Namespace, _: &[u8]) -> Result<Vec<KvPair>, LiteError> {
-            Ok(Vec::new())
-        }
-        async fn batch_write(&self, _: &[WriteOp]) -> Result<(), LiteError> {
-            Err(rejected())
-        }
-        async fn count(&self, _: Namespace) -> Result<u64, LiteError> {
-            Ok(0)
-        }
-        async fn scan_range(
-            &self,
-            _: Namespace,
-            _: &[u8],
-            _: usize,
-        ) -> Result<Vec<KvPair>, LiteError> {
-            Ok(Vec::new())
-        }
-        async fn scan_keys_range(
-            &self,
-            _ns: Namespace,
-            _start: Option<&[u8]>,
-            _end: Option<&[u8]>,
-            _limit: usize,
-        ) -> Result<Vec<Vec<u8>>, LiteError> {
-            Ok(Vec::new())
-        }
-
-        async fn scan_range_bounded(
-            &self,
-            _: Namespace,
-            _: Option<&[u8]>,
-            _: Option<&[u8]>,
-            _: Option<usize>,
-        ) -> Result<Vec<KvPair>, LiteError> {
-            Ok(Vec::new())
-        }
-    }
-
-    fn email_row(email: &str) -> Value {
-        Value::Object(HashMap::from([(
-            "email".to_string(),
-            Value::String(email.into()),
-        )]))
-    }
-
-    fn email_index(engine: IndexEngine) -> Arc<IndexDef> {
-        let (path, is_array) = canonical_field("email");
-        Arc::new(IndexDef {
-            name: "idx_email".into(),
-            collection: "users".into(),
-            path,
-            unique: true,
-            case_insensitive: false,
-            is_array,
-            predicate: None,
-            engine,
-        })
-    }
-
-    /// The catalog still holds `before` on `users`, with its one entry.
-    fn assert_unchanged(catalog: &IndexCatalog, before: &IndexDef) {
-        let def = catalog.def_named("idx_email").expect("definition kept");
-        assert_eq!(def.collection, before.collection);
-        assert_eq!(def.engine, before.engine);
-        assert_eq!(
-            catalog.lookup_eq(&def, &Value::String("a@x".into())),
-            vec!["6b31"]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rejected_write_leaves_durable_indexes_unchanged() {
-        for engine in [IndexEngine::Strict, IndexEngine::KeyValue] {
-            let catalog = IndexCatalog::new();
-            let def = email_index(engine);
-            catalog
-                .install(Arc::clone(&def), [("6b31".to_string(), email_row("a@x"))])
-                .expect("install");
-
-            assert!(
-                catalog
-                    .drop_index(&RejectingStorage, "idx_email")
-                    .await
-                    .is_err()
-            );
-            assert_unchanged(&catalog, &def);
-
-            assert!(
-                catalog
-                    .drop_collection_with(&RejectingStorage, "users", || async { Ok(Vec::new()) })
-                    .await
-                    .is_err()
-            );
-            assert_unchanged(&catalog, &def);
-
-            assert!(
-                catalog
-                    .move_collection(&RejectingStorage, "users", IndexEngine::Document)
-                    .await
-                    .is_err()
-            );
-            assert_unchanged(&catalog, &def);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_stored_drop_reaches_memory() {
-        let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
-        let catalog = IndexCatalog::new();
-        let def = email_index(IndexEngine::Strict);
-        catalog
-            .install(def, [("6b31".to_string(), email_row("a@x"))])
-            .expect("install");
-
-        let dropped = catalog
-            .drop_index(&storage, "idx_email")
-            .await
-            .expect("drop");
-
-        assert!(dropped.is_some());
-        assert!(catalog.def_named("idx_email").is_none());
-    }
-}
+#[path = "ddl_tests.rs"]
+mod tests;

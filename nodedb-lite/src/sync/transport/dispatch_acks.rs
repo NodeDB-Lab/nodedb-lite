@@ -19,61 +19,30 @@ pub(super) async fn handle_columnar_insert_ack(
     let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::ColumnarInsertAckMsg>() else {
         return;
     };
-    tracing::debug!(
-        collection = %ack.collection,
-        batch_id = ack.batch_id,
-        accepted = ack.accepted,
-        rejected = ack.rejected,
-        "ColumnarInsertAck received from Origin"
-    );
     match &ack.status {
-        AckStatus::Applied | AckStatus::Duplicate => {
-            let stream_id = stream_id_for(EngineKind::Columnar, &ack.collection);
-            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
-            // Delete-on-ack: remove the in-flight record and delete the durable entry.
-            delegate.ack_columnar_batch_in_flight(ack.batch_id).await;
+        AckStatus::Applied | AckStatus::Duplicate | AckStatus::Rejected { .. } => {
+            if let AckStatus::Rejected { reason } = &ack.status {
+                tracing::error!(collection = %ack.collection, batch_id = ack.batch_id, %reason,
+                    "Origin rejected columnar batch; retirement requires its consumed frontier");
+            }
+            let applied_seq = ack.applied_seq;
+            if let Err(error) = delegate
+                .acknowledge_columnar_batch(ack.batch_id, &ack.collection, applied_seq)
+                .await
+            {
+                tracing::error!(collection = %ack.collection, batch_id = ack.batch_id, %error,
+                    "columnar ACK retirement failed; correlation retained and push halted");
+                client.set_fenced();
+            }
         }
-        AckStatus::Accepted => {
-            // Provisional admission, not a terminal outcome: the entry
-            // stays in flight until Origin reports whether it applied.
-        }
+        AckStatus::Accepted => {}
         AckStatus::Fenced => {
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                "ColumnarInsertAck: producer fenced by Origin; halting push"
-            );
             client.set_fenced();
         }
         AckStatus::Gap { expected } => {
-            tracing::warn!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                expected,
-                applied_seq = ack.applied_seq,
-                "ColumnarInsertAck: sequence gap detected by Origin; re-draining un-acked entries from expected"
-            );
-            // Re-drain by clearing all in-flight maps: the push loop will
-            // re-send every durable un-acked entry starting from the oldest,
-            // which is ≤ expected. Origin deduplicates already-applied entries
-            // via its idempotent gate.
+            tracing::warn!(collection = %ack.collection, batch_id = ack.batch_id, expected,
+                "columnar sequence gap; durable entries retry in order");
             delegate.clear_engine_in_flight().await;
-        }
-        AckStatus::Rejected { reason } => {
-            // Terminal failure: per the wire contract this batch "will never
-            // apply". Unlike `Fenced` and `Gap`, both of which are recoverable
-            // by re-sending, there is nothing to retry — leaving it in flight
-            // would stall the queue behind a batch Origin has permanently
-            // refused. Retiring it DOES drop the write, so it is logged at
-            // ERROR with Origin's reason rather than lost silently.
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                reason = %reason,
-                "ColumnarInsertAck: Origin permanently rejected this batch; \
-                 dropping it — the write is LOST and will not retry"
-            );
-            delegate.ack_columnar_batch_in_flight(ack.batch_id).await;
         }
     }
 }
@@ -384,65 +353,30 @@ pub(super) async fn handle_timeseries_ack(
     let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::TimeseriesAckMsg>() else {
         return;
     };
-    tracing::debug!(
-        collection = %ack.collection,
-        accepted = ack.accepted,
-        rejected = ack.rejected,
-        lsn = ack.lsn,
-        "TimeseriesAck received from Origin"
-    );
     match &ack.status {
-        AckStatus::Applied | AckStatus::Duplicate => {
-            let stream_id = stream_id_for(EngineKind::Timeseries, &ack.collection);
-            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
-            // Delete-on-ack: delete all durable entries whose seq ≤ applied_seq.
-            delegate
-                .ack_timeseries_batches_through_seq(ack.applied_seq)
-                .await;
+        AckStatus::Applied | AckStatus::Duplicate | AckStatus::Rejected { .. } => {
+            if let AckStatus::Rejected { reason } = &ack.status {
+                tracing::error!(collection = %ack.collection, batch_id = ack.batch_id, %reason,
+                    "Origin rejected timeseries batch; retirement requires its consumed frontier");
+            }
+            let applied_seq = ack.applied_seq;
+            if let Err(error) = delegate
+                .acknowledge_timeseries_batch(ack.batch_id, &ack.collection, applied_seq)
+                .await
+            {
+                tracing::error!(collection = %ack.collection, batch_id = ack.batch_id, %error,
+                    "timeseries ACK retirement failed; correlation retained and push halted");
+                client.set_fenced();
+            }
         }
-        AckStatus::Accepted => {
-            // Provisional admission, not a terminal outcome: the entry
-            // stays in flight until Origin reports whether it applied.
-        }
+        AckStatus::Accepted => {}
         AckStatus::Fenced => {
-            tracing::error!(
-                collection = %ack.collection,
-                "TimeseriesAck: producer fenced by Origin; halting push"
-            );
             client.set_fenced();
         }
         AckStatus::Gap { expected } => {
-            tracing::warn!(
-                collection = %ack.collection,
-                expected,
-                applied_seq = ack.applied_seq,
-                "TimeseriesAck: sequence gap detected by Origin; re-draining un-acked entries from expected"
-            );
+            tracing::warn!(collection = %ack.collection, batch_id = ack.batch_id, expected,
+                "timeseries sequence gap; durable entries retry in order");
             delegate.clear_engine_in_flight().await;
-        }
-        AckStatus::Rejected { reason } => {
-            // Terminal failure: per the wire contract this batch "will never
-            // apply". Unlike `Fenced` and `Gap`, both of which are recoverable
-            // by re-sending, there is nothing to retry — so it is retired by
-            // `batch_id`, naming exactly the batch Origin refused.
-            //
-            // The `applied_seq` sweep the success arm uses CANNOT serve this
-            // case: a rejected batch never applied, so it never advances the
-            // frontier and its seq sits above `applied_seq`. Retiring through
-            // the frontier would skip it, and the push loop would re-send a
-            // batch Origin has permanently refused, forever.
-            //
-            // Retiring DOES drop the write, so it is logged at ERROR with
-            // Origin's reason rather than lost silently.
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                applied_seq = ack.applied_seq,
-                reason = %reason,
-                "TimeseriesAck: Origin permanently rejected this batch; \
-                 dropping it — the write is LOST and will not retry"
-            );
-            delegate.ack_timeseries_batch_by_id(ack.batch_id).await;
         }
     }
 }

@@ -164,24 +164,41 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
 
     async fn pending_columnar_batches(
         &self,
-    ) -> Vec<(
-        Vec<u8>,
-        crate::sync::outbound::columnar::PendingColumnarBatch,
-    )> {
+    ) -> Result<
+        Vec<(
+            Vec<u8>,
+            crate::sync::outbound::columnar::PendingColumnarBatch,
+        )>,
+        crate::error::LiteError,
+    > {
         super::columnar_handlers::pending_columnar_batches_impl(self).await
     }
-
-    async fn mark_columnar_batch_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        super::columnar_handlers::mark_columnar_batch_in_flight_impl(self, batch_id, durable_key)
-            .await
+    async fn stamp_columnar_batch(
+        &self,
+        key: &[u8],
+        batch: &mut crate::sync::outbound::columnar::PendingColumnarBatch,
+    ) -> Result<bool, crate::error::LiteError> {
+        super::columnar_handlers::stamp_columnar_batch_impl(self, key, batch).await
     }
-
-    async fn ack_columnar_batch_in_flight(&self, batch_id: u64) {
-        super::columnar_handlers::ack_columnar_batch_in_flight_impl(self, batch_id).await
+    async fn mark_columnar_batch_in_flight(
+        &self,
+        batch: &crate::sync::outbound::columnar::PendingColumnarBatch,
+    ) -> Result<(), crate::error::LiteError> {
+        super::columnar_handlers::mark_columnar_batch_in_flight_impl(self, batch).await
     }
-
-    async fn acknowledge_columnar_batch(&self, durable_key: Vec<u8>) {
-        super::columnar_handlers::acknowledge_columnar_batch_impl(self, durable_key).await
+    async fn acknowledge_columnar_batch(
+        &self,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError> {
+        super::columnar_handlers::acknowledge_columnar_batch_impl(
+            self,
+            batch_id,
+            collection,
+            applied_seq,
+        )
+        .await
     }
 
     async fn pending_vector_operations(
@@ -305,38 +322,41 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
 
     async fn pending_timeseries_batches(
         &self,
-    ) -> Vec<(
-        Vec<u8>,
-        crate::sync::outbound::timeseries::PendingTimeseriesBatch,
-    )> {
+    ) -> Result<
+        Vec<(
+            Vec<u8>,
+            crate::sync::outbound::timeseries::PendingTimeseriesBatch,
+        )>,
+        crate::error::LiteError,
+    > {
         super::timeseries_handlers::pending_timeseries_batches_impl(self).await
     }
-
+    async fn stamp_timeseries_batch(
+        &self,
+        key: &[u8],
+        batch: &mut crate::sync::outbound::timeseries::PendingTimeseriesBatch,
+    ) -> Result<bool, crate::error::LiteError> {
+        super::timeseries_handlers::stamp_timeseries_batch_impl(self, key, batch).await
+    }
     async fn mark_timeseries_batch_in_flight(
         &self,
-        stream_seq: u64,
+        batch: &crate::sync::outbound::timeseries::PendingTimeseriesBatch,
+    ) -> Result<(), crate::error::LiteError> {
+        super::timeseries_handlers::mark_timeseries_batch_in_flight_impl(self, batch).await
+    }
+    async fn acknowledge_timeseries_batch(
+        &self,
         batch_id: u64,
-        durable_key: Vec<u8>,
-    ) {
-        super::timeseries_handlers::mark_timeseries_batch_in_flight_impl(
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError> {
+        super::timeseries_handlers::acknowledge_timeseries_batch_impl(
             self,
-            stream_seq,
             batch_id,
-            durable_key,
+            collection,
+            applied_seq,
         )
         .await
-    }
-
-    async fn ack_timeseries_batches_through_seq(&self, applied_seq: u64) {
-        super::timeseries_handlers::ack_timeseries_batches_through_seq_impl(self, applied_seq).await
-    }
-
-    async fn ack_timeseries_batch_by_id(&self, batch_id: u64) {
-        super::timeseries_handlers::ack_timeseries_batch_by_id_impl(self, batch_id).await
-    }
-
-    async fn acknowledge_timeseries_batch(&self, durable_key: Vec<u8>) {
-        super::timeseries_handlers::acknowledge_timeseries_batch_impl(self, durable_key).await
     }
 
     async fn pending_kv_writes(
@@ -345,28 +365,33 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
     {
         super::kv_handlers::pending_kv_writes_impl(self).await
     }
-
-    async fn persist_kv_write_seq(
+    async fn stamp_kv_write(
         &self,
         key: &[u8],
+        write: &mut crate::sync::outbound::kv::PendingKvWrite,
+    ) -> Result<bool, crate::error::LiteError> {
+        super::kv_handlers::stamp_kv_write_impl(self, key, write).await
+    }
+    async fn mark_kv_write_in_flight(
+        &self,
         write: &crate::sync::outbound::kv::PendingKvWrite,
     ) -> Result<(), crate::error::LiteError> {
-        super::kv_handlers::persist_kv_write_seq_impl(self, key, write).await
+        super::kv_handlers::mark_kv_write_in_flight_impl(self, write).await
     }
-
-    async fn mark_kv_write_in_flight(&self, batch_id: u64) {
-        super::kv_handlers::mark_kv_write_in_flight_impl(self, batch_id).await
-    }
-
-    async fn retire_kv_write(&self, batch_id: u64) -> Result<(), crate::error::LiteError> {
-        super::kv_handlers::retire_kv_write_impl(self, batch_id).await
+    async fn retire_kv_write(
+        &self,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError> {
+        super::kv_handlers::retire_kv_write_impl(self, batch_id, collection, applied_seq).await
     }
 
     async fn clear_engine_in_flight(&self) {
         super::outbound_state::clear_engine_in_flight_impl(self).await
     }
 
-    async fn next_stream_seq(&self, stream_id: u64) -> u64 {
+    async fn next_stream_seq(&self, stream_id: u64) -> Result<u64, crate::error::LiteError> {
         super::outbound_state::next_stream_seq_impl(self, stream_id).await
     }
 
@@ -434,22 +459,6 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
 
     async fn drop_collection_sync_state(&self, collection: &str) -> Result<usize, NodeDbError> {
         NodeDbLite::drop_collection_sync_state(self, collection).await
-    }
-
-    async fn persist_columnar_seq(
-        &self,
-        key: &[u8],
-        batch: &crate::sync::outbound::columnar::PendingColumnarBatch,
-    ) -> Result<(), crate::error::LiteError> {
-        super::columnar_handlers::persist_columnar_seq_impl(self, key, batch).await
-    }
-
-    async fn persist_timeseries_seq(
-        &self,
-        key: &[u8],
-        batch: &crate::sync::outbound::timeseries::PendingTimeseriesBatch,
-    ) -> Result<(), crate::error::LiteError> {
-        super::timeseries_handlers::persist_timeseries_seq_impl(self, key, batch).await
     }
 
     async fn persist_spatial_insert_seq(

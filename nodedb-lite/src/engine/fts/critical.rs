@@ -19,6 +19,7 @@ struct State {
 pub(crate) struct CriticalCommits {
     state: Mutex<State>,
     changed: watch::Sender<usize>,
+    pub(crate) receipt_io: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for CriticalCommits {
@@ -26,6 +27,7 @@ impl Default for CriticalCommits {
         Self {
             state: Mutex::new(State::default()),
             changed: watch::channel(0).0,
+            receipt_io: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }

@@ -19,17 +19,16 @@ pub(super) async fn put_encoded<S: StorageEngine>(
     rkey: Vec<u8>,
     encoded: Vec<u8>,
 ) -> Result<(), LiteError> {
-    engine
-        .kv_local
-        .commit(
-            &*engine.storage,
-            vec![WriteOp::Put {
-                ns: Namespace::Kv,
-                key: rkey,
-                value: encoded,
-            }],
-        )
-        .await
+    crate::query::kv_ops::source::commit_engine(
+        engine,
+        vec![WriteOp::Put {
+            ns: Namespace::Kv,
+            key: rkey,
+            value: encoded,
+        }],
+        None,
+    )
+    .await
 }
 
 /// `kv_put`, tagged `INSERT` instead of `UPSERT`. Backs every insert variant
@@ -54,23 +53,26 @@ pub async fn kv_put<S: StorageEngine>(
     value: &[u8],
     ttl_ms: u64,
 ) -> Result<QueryResult, LiteError> {
-    let deadline = if ttl_ms > 0 {
-        crate::runtime::now_millis().saturating_add(ttl_ms)
-    } else {
-        0
-    };
-    put_encoded(
-        engine,
-        kv_key(collection, key),
-        encode_value(deadline, value),
-    )
-    .await?;
-    Ok(QueryResult {
-        columns: vec![],
-        rows: vec![],
-        rows_affected: 1,
-        command: Some("UPSERT".into()),
+    crate::query::kv_ops::source::ordered(engine, async {
+        let deadline = if ttl_ms > 0 {
+            crate::runtime::now_millis().saturating_add(ttl_ms)
+        } else {
+            0
+        };
+        put_encoded(
+            engine,
+            kv_key(collection, key),
+            encode_value(deadline, value),
+        )
+        .await?;
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: 1,
+            command: Some("UPSERT".into()),
+        })
     })
+    .await
 }
 
 /// Insert: write only if key absent; error on duplicate.
@@ -81,23 +83,28 @@ pub async fn kv_insert<S: StorageEngine>(
     value: &[u8],
     ttl_ms: u64,
 ) -> Result<QueryResult, LiteError> {
-    let rkey = kv_key(collection, key);
-    let existing = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
-    if let Some(raw) = existing
-        && let Some((deadline, _)) = decode_value(&raw)
-        && !is_expired(deadline)
-    {
-        return Err(LiteError::BadRequest {
-            detail: format!("unique_violation: key already exists in collection '{collection}'"),
-        });
-    }
-    insert_via_put(engine, collection, key, value, ttl_ms).await
+    crate::query::kv_ops::source::ordered(engine, async {
+        let rkey = kv_key(collection, key);
+        let existing = engine
+            .storage
+            .get(Namespace::Kv, &rkey)
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
+            })?;
+        if let Some(raw) = existing
+            && let Some((deadline, _)) = decode_value(&raw)
+            && !is_expired(deadline)
+        {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "unique_violation: key already exists in collection '{collection}'"
+                ),
+            });
+        }
+        insert_via_put(engine, collection, key, value, ttl_ms).await
+    })
+    .await
 }
 
 /// InsertIfAbsent: write if absent, silently no-op on duplicate.
@@ -108,26 +115,29 @@ pub async fn kv_insert_if_absent<S: StorageEngine>(
     value: &[u8],
     ttl_ms: u64,
 ) -> Result<QueryResult, LiteError> {
-    let rkey = kv_key(collection, key);
-    let existing = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
-    if let Some(raw) = existing
-        && let Some((deadline, _)) = decode_value(&raw)
-        && !is_expired(deadline)
-    {
-        return Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: 0,
-            command: Some("INSERT".into()),
-        });
-    }
-    insert_via_put(engine, collection, key, value, ttl_ms).await
+    crate::query::kv_ops::source::ordered(engine, async {
+        let rkey = kv_key(collection, key);
+        let existing = engine
+            .storage
+            .get(Namespace::Kv, &rkey)
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
+            })?;
+        if let Some(raw) = existing
+            && let Some((deadline, _)) = decode_value(&raw)
+            && !is_expired(deadline)
+        {
+            return Ok(QueryResult {
+                columns: vec![],
+                rows: vec![],
+                rows_affected: 0,
+                command: Some("INSERT".into()),
+            });
+        }
+        insert_via_put(engine, collection, key, value, ttl_ms).await
+    })
+    .await
 }
 
 /// InsertOnConflictUpdate: write if absent; on conflict apply field updates.
@@ -147,54 +157,58 @@ pub async fn kv_insert_on_conflict_update<S: StorageEngine>(
     ttl_ms: u64,
     updates: &[(String, UpdateValue)],
 ) -> Result<QueryResult, LiteError> {
-    let rkey = kv_key(collection, key);
-    let existing = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
+    crate::query::kv_ops::source::ordered(engine, async {
+        let rkey = kv_key(collection, key);
+        let existing = engine
+            .storage
+            .get(Namespace::Kv, &rkey)
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
+            })?;
 
-    let raw = match existing {
-        None => return insert_via_put(engine, collection, key, value, ttl_ms).await,
-        Some(raw) => match decode_value(&raw) {
+        let raw = match existing {
             None => return insert_via_put(engine, collection, key, value, ttl_ms).await,
-            Some((deadline, _)) if is_expired(deadline) => {
-                return insert_via_put(engine, collection, key, value, ttl_ms).await;
-            }
-            Some(_) => raw,
-        },
-    };
+            Some(raw) => match decode_value(&raw) {
+                None => return insert_via_put(engine, collection, key, value, ttl_ms).await,
+                Some((deadline, _)) if is_expired(deadline) => {
+                    return insert_via_put(engine, collection, key, value, ttl_ms).await;
+                }
+                Some(_) => raw,
+            },
+        };
 
-    let (old_deadline, old_user_bytes) = decode_value(&raw).ok_or_else(|| LiteError::Storage {
-        detail: "corrupt KV entry".into(),
-    })?;
+        let (old_deadline, old_user_bytes) =
+            decode_value(&raw).ok_or_else(|| LiteError::Storage {
+                detail: "corrupt KV entry".into(),
+            })?;
 
-    // Origin's merge: both sides decode to rows (a raw body reads as
-    // `{"value": <text>}`), and the merged row re-encodes in the stored
-    // body's shape, so a raw row stays raw.
-    let (mut map, shape) = kv_body_columns(old_user_bytes)?;
-    let (excluded, _) = kv_body_columns(value)?;
+        // Origin's merge: both sides decode to rows (a raw body reads as
+        // `{"value": <text>}`), and the merged row re-encodes in the stored
+        // body's shape, so a raw row stays raw.
+        let (mut map, shape) = kv_body_columns(old_user_bytes)?;
+        let (excluded, _) = kv_body_columns(value)?;
 
-    apply_patch(&mut map, updates, &excluded, &engine.crs_context())?;
+        apply_patch(&mut map, updates, &excluded, &engine.crs_context())?;
 
-    let new_user_bytes = encode_kv_body(map, shape)?;
+        let new_user_bytes = encode_kv_body(map, shape)?;
 
-    let keep_deadline = if ttl_ms > 0 {
-        crate::runtime::now_millis().saturating_add(ttl_ms)
-    } else {
-        old_deadline
-    };
+        let keep_deadline = if ttl_ms > 0 {
+            crate::runtime::now_millis().saturating_add(ttl_ms)
+        } else {
+            old_deadline
+        };
 
-    put_encoded(engine, rkey, encode_value(keep_deadline, &new_user_bytes)).await?;
+        put_encoded(engine, rkey, encode_value(keep_deadline, &new_user_bytes)).await?;
 
-    Ok(QueryResult {
-        columns: vec![],
-        rows: vec![],
-        rows_affected: 1,
-        command: Some("UPDATE".into()),
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: 1,
+            command: Some("UPDATE".into()),
+        })
     })
+    .await
 }
 
 #[cfg(test)]

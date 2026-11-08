@@ -17,14 +17,63 @@ pub async fn truncate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    if engine.columnar.schema(collection).is_some() {
-        engine
-            .columnar
-            .truncate(collection, crate::engine::columnar::TruncateMode::at_now())
-            .await?;
-    }
+    truncate_source(
+        engine,
+        collection,
+        crate::engine::columnar::TruncateMode::at_now(),
+    )
+    .await?;
     columnar_ops::writes::clear_overlays(engine, collection)?;
     Ok(truncated())
+}
+
+/// Commit both native source snapshots before publishing either candidate.
+pub(in crate::query) async fn truncate_source<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    mode: crate::engine::columnar::TruncateMode,
+) -> Result<(), LiteError> {
+    use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
+    use crate::storage::source_commit::OwnedPreparedSource;
+    use std::sync::Arc;
+    let mut native = PreparedTimeseriesMutation::prepare(
+        Arc::clone(&engine.timeseries),
+        &engine.fts_state.commits,
+    )
+    .await?;
+    native.candidate.truncate_collection(collection);
+    if engine.columnar.schema(collection)?.is_some() {
+        let (columnar, _, retired) = engine.columnar.prepare_truncate(collection, mode).await?;
+        let _retirement_lease = columnar.retain_lease();
+        let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
+        writes.extend(columnar.source_writes(collection)?);
+        OwnedPreparedSource {
+            storage: Arc::clone(&engine.storage),
+            registry: Arc::clone(&engine.fts_state.commits),
+            writes,
+            publication: (native, columnar),
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: Vec::new(),
+            guards: Vec::new(),
+        }
+        .execute()
+        .await?;
+        engine
+            .columnar
+            .retire_truncated_segments(collection, &retired)
+            .await?;
+    } else {
+        native
+            .commit(
+                Arc::clone(&engine.storage),
+                Arc::clone(&engine.fts_state.commits),
+                #[cfg(not(target_arch = "wasm32"))]
+                Vec::new(),
+                Arc::clone(&engine.governor),
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -57,6 +106,7 @@ mod tests {
                 .lock()
                 .expect("ts")
                 .scan("raw", &TimeRange::new(0, i64::MAX))
+                .expect("native rows")
                 .is_empty()
         );
     }

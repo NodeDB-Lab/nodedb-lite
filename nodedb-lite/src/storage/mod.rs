@@ -25,3 +25,6 @@ mod pagedb_storage_spatial;
 pub mod spatial_segment_ext;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod vector_segment_ext;
+
+pub(crate) mod source_commit;
+pub(crate) mod source_receipt;

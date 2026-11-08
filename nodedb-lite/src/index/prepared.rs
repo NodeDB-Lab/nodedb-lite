@@ -309,7 +309,11 @@ mod tests {
         );
 
         catalog
-            .drop_index(&storage, "email")
+            .drop_index(
+                &storage,
+                &crate::engine::fts::critical::CriticalCommits::default(),
+                "email",
+            )
             .await
             .unwrap()
             .unwrap();

@@ -5,16 +5,21 @@ use nodedb_types::timeseries::{MetricSample, SeriesKey};
 use super::core::{CollectionTs, TimeseriesEngine};
 
 /// Downsampling accumulator for a single series within a resolution window.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct DownsampleAccumulator {
     pub window_start_ms: i64,
+    #[serde(with = "super::snapshot::float")]
     pub sum: f64,
     pub count: u64,
     pub min_ts: i64,
 }
 
 /// Ingest rate estimator for burst detection (EWMA-based).
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct IngestRateEstimator {
+    #[serde(with = "super::snapshot::float")]
     rate: f64,
+    #[serde(with = "super::snapshot::float")]
     baseline: f64,
     last_update_ms: i64,
     rows_since: u64,

@@ -96,6 +96,9 @@ impl TimeseriesEngine {
         let partition = FlushedPartition {
             meta: meta.clone(),
             key_prefix: key_prefix.clone(),
+            ts_block: ts_block.clone(),
+            val_block: val_block.clone(),
+            series_block: series_block.clone(),
         };
         coll.partitions.push(partition);
 

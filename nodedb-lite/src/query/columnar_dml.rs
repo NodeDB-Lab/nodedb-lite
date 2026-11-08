@@ -38,7 +38,7 @@ pub async fn insert_columnar<S: StorageEngine>(
 ) -> Result<(QueryResult, Vec<Vec<nodedb_types::Value>>), LiteError> {
     let columnar = &engine.columnar;
     let schema = columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     let identity = super::columnar_identity::IdentityPolicy::load(
@@ -55,13 +55,15 @@ pub async fn insert_columnar<S: StorageEngine>(
             Ok(values)
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
-    let written = columnar.insert_checked_batch(
-        collection,
-        values,
-        identity.declared || if_absent,
-        if_absent,
-        None,
-    )?;
+    let written = columnar
+        .insert_durable_batch(
+            collection,
+            values,
+            identity.declared || if_absent,
+            if_absent,
+            None,
+        )
+        .await?;
     let affected = written.len() as u64;
 
     Ok((
@@ -81,7 +83,7 @@ fn columnar_schema<S: StorageEngine>(
 ) -> Result<(ColumnarSchema, usize), LiteError> {
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
     let pk_idx = schema
         .columns
@@ -191,15 +193,10 @@ pub async fn update_columnar<S: StorageEngine>(
 
     // One ordinal for the statement: each old version ends there.
     let stamp = crate::runtime::next_system_ordinal();
-    let mut written: Vec<Vec<Value>> = Vec::with_capacity(planned.len());
-    for (pk, new_values) in planned {
-        if engine
-            .columnar
-            .update(collection, &pk, &new_values, stamp)?
-        {
-            written.push(new_values);
-        }
-    }
+    let written = engine
+        .columnar
+        .update_durable_batch(collection, planned, stamp)
+        .await?;
     index_columnar_rows(engine, collection, written.iter().map(Vec::as_slice))?;
     Ok(QueryResult {
         columns: Vec::new(),
@@ -219,15 +216,15 @@ pub async fn delete_columnar<S: StorageEngine>(
     let (schema, pk_idx) = columnar_schema(engine, collection)?;
     // One ordinal for the statement: each removed row ends there.
     let stamp = crate::runtime::next_system_ordinal();
-    let mut removed: Vec<Value> = Vec::new();
-    for row in target_rows(engine, collection, &schema, pk_idx, filters, target_keys).await? {
-        let Some(pk) = row.get(pk_idx) else {
-            continue;
-        };
-        if engine.columnar.delete(collection, pk, stamp)? {
-            removed.push(pk.clone());
-        }
-    }
+    let keys = target_rows(engine, collection, &schema, pk_idx, filters, target_keys)
+        .await?
+        .into_iter()
+        .filter_map(|row| row.get(pk_idx).cloned())
+        .collect();
+    let removed = engine
+        .columnar
+        .delete_durable_batch(collection, keys, stamp)
+        .await?;
     remove_columnar_rows(engine, collection, &removed)?;
     Ok(QueryResult {
         columns: Vec::new(),

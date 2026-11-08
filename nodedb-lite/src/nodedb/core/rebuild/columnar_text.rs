@@ -7,11 +7,11 @@ use crate::{error::LiteError, nodedb::core::types::NodeDbLite, storage::engine::
 impl<S: StorageEngine> NodeDbLite<S> {
     pub(super) async fn rebuild_columnar_text(&self) -> Result<(), LiteError> {
         let crs = self.query_engine.crs_context();
-        for collection in self.columnar.collection_names() {
-            let Some(schema) = self.columnar.schema(&collection) else {
+        for collection in self.columnar.collection_names()? {
+            let Some(schema) = self.columnar.schema(&collection)? else {
                 continue;
             };
-            let profile = self.columnar.profile(&collection);
+            let profile = self.columnar.profile(&collection)?;
             for values in self.columnar.list_rows(&collection).await? {
                 let row_id = crate::engine::index_integration::row_id(&schema.columns, &values);
                 crate::engine::index_integration::index_row_text(

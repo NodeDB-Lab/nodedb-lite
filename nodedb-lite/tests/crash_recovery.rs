@@ -145,7 +145,7 @@ async fn columnar_insert_and_flush() {
 
     // Verify row count after flush.
     let columnar = db.columnar_engine();
-    assert_eq!(columnar.row_count("metrics"), 10);
+    assert_eq!(columnar.row_count("metrics").expect("row count"), 10);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -190,6 +190,7 @@ async fn columnar_delete_bitmap_persists() {
                 &Value::Integer(2),
                 nodedb_lite::runtime::next_system_ordinal(),
             )
+            .await
             .unwrap();
         assert!(deleted);
     }
@@ -197,7 +198,7 @@ async fn columnar_delete_bitmap_persists() {
     // Verify the delete was tracked.
     let columnar = db.columnar_engine();
     // Row count includes the deleted row in the segment but the bitmap marks it.
-    assert_eq!(columnar.row_count("items"), 5); // Segment still has 5 rows.
+    assert_eq!(columnar.row_count("items").expect("row count"), 5); // Segment still has 5 rows.
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -243,6 +244,7 @@ async fn compaction_produces_valid_segment() {
                     &Value::Integer(i),
                     nodedb_lite::runtime::next_system_ordinal(),
                 )
+                .await
                 .unwrap();
         }
     }
@@ -258,7 +260,7 @@ async fn compaction_produces_valid_segment() {
     // Verify the compacted segment has the right number of live rows.
     let columnar = db.columnar_engine();
     // After compaction, the segment should have 10 live rows.
-    assert_eq!(columnar.row_count("orders"), 10);
+    assert_eq!(columnar.row_count("orders").expect("row count"), 10);
 }
 
 // ═══════════════════════════════════════════════════════════════════════

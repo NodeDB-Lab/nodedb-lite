@@ -16,10 +16,58 @@ fn lock_ts<S: StorageEngine>(
     std::sync::MutexGuard<'_, crate::engine::timeseries::engine::core::TimeseriesEngine>,
     LiteError,
 > {
+    engine.fts_state.commits.check_readable()?;
     engine
         .timeseries
         .lock()
         .map_err(|_| LiteError::LockPoisoned)
+}
+
+enum AggregateMutation {
+    Register(ContinuousAggregateDef),
+    Unregister(String),
+    Retention(i64),
+}
+
+async fn modify_aggregate<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    mutation: AggregateMutation,
+) -> Result<usize, LiteError> {
+    use std::sync::Arc;
+    let mut prepared =
+        crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation::prepare(
+            Arc::clone(&engine.timeseries),
+            &engine.fts_state.commits,
+        )
+        .await?;
+    let dropped = apply_aggregate(&mut prepared.candidate, mutation)?;
+    prepared
+        .commit(
+            Arc::clone(&engine.storage),
+            Arc::clone(&engine.fts_state.commits),
+            #[cfg(not(target_arch = "wasm32"))]
+            Vec::new(),
+            Arc::clone(&engine.governor),
+        )
+        .await?;
+    Ok(dropped)
+}
+
+fn apply_aggregate(
+    native: &mut crate::engine::timeseries::engine::TimeseriesEngine,
+    mutation: AggregateMutation,
+) -> Result<usize, LiteError> {
+    match mutation {
+        AggregateMutation::Register(definition) => {
+            native.continuous_agg_mgr.register(definition)?;
+            Ok(0)
+        }
+        AggregateMutation::Unregister(name) => {
+            native.continuous_agg_mgr.unregister(&name);
+            Ok(0)
+        }
+        AggregateMutation::Retention(now) => Ok(native.continuous_agg_mgr.apply_retention(now)),
+    }
 }
 
 /// Refuse a pass that removes partitions of a collection while one of the
@@ -70,8 +118,7 @@ pub async fn handle_register_continuous_aggregate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     def: ContinuousAggregateDef,
 ) -> Result<QueryResult, LiteError> {
-    let mut ts = lock_ts(engine)?;
-    ts.continuous_agg_mgr.register(def.clone())?;
+    modify_aggregate(engine, AggregateMutation::Register(def.clone())).await?;
     Ok(QueryResult {
         columns: vec!["name".into()],
         rows: vec![vec![Value::String(def.name)]],
@@ -85,8 +132,7 @@ pub async fn handle_unregister_continuous_aggregate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     name: &str,
 ) -> Result<QueryResult, LiteError> {
-    let mut ts = lock_ts(engine)?;
-    ts.continuous_agg_mgr.unregister(name);
+    modify_aggregate(engine, AggregateMutation::Unregister(name.to_owned())).await?;
     Ok(QueryResult {
         columns: vec!["name".into()],
         rows: vec![vec![Value::String(name.to_owned())]],
@@ -123,8 +169,7 @@ pub async fn handle_apply_continuous_agg_retention<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     decided_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let mut ts = lock_ts(engine)?;
-    let dropped = ts.continuous_agg_mgr.apply_retention(decided_ms);
+    let dropped = modify_aggregate(engine, AggregateMutation::Retention(decided_ms)).await?;
     Ok(QueryResult {
         columns: vec!["dropped_buckets".into()],
         rows: vec![vec![Value::Integer(dropped as i64)]],

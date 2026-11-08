@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sync recording for the public KV API, and the KV counter.
+//! Public KV source commits and counters.
 //!
-//! With sync on, a public put or delete records itself in the KV outbound
-//! queue before it applies locally. The push loop sends each record to
-//! Origin as a `KvPushMsg`. Every public write holds the write-order lock
-//! across the record and the apply, so the queue order is the apply order.
-//!
-//! A full outbound queue refuses the write with `Backpressure` before it
-//! changes local state.
+//! Source rows and outbound records share one durable batch.
+//! Queue capacity checks run before source IO.
 
 use nodedb_physical::kv_atomic::compute;
 use nodedb_physical::physical_plan::KvCounterShape;
@@ -34,20 +29,52 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// and writes nothing. The new value syncs to Origin like any put.
     pub async fn kv_increment(&self, collection: &str, key: &str, delta: i64) -> NodeDbResult<i64> {
         self.kv_check_pressure()?;
-        let _order = self.kv_local.write_order.lock().await;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
         let (current, deadline) = self.kv_live_entry(collection, key).await?;
         let (value, written) = compute::incr(current.as_deref(), delta, &KvCounterShape::Raw)
             .map_err(|e| NodeDbError::from(atomic_error(collection, e)))?;
-        self.kv_record_stored(collection, key.as_bytes(), &written, deadline)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.kv_outbound.is_some() {
+            self.kv_source_commit(
+                vec![crate::storage::engine::WriteOp::Put {
+                    ns: Namespace::Kv,
+                    key: kv_key(collection, key.as_bytes()),
+                    value: super::kv::encode_value(deadline, &written),
+                }],
+                order,
+                false,
+            )
             .await?;
-        self.kv_buffer_put(collection, key, &written, deadline)
+            return Ok(value);
+        }
+        if self.kv_local.is_indexed(collection) {
+            self.kv_source_commit(
+                vec![crate::storage::engine::WriteOp::Put {
+                    ns: Namespace::Kv,
+                    key: kv_key(collection, key.as_bytes()),
+                    value: super::kv::encode_value(deadline, &written),
+                }],
+                order,
+                false,
+            )
+            .await?;
+            return Ok(value);
+        }
+        self.kv_buffer_put(collection, key, &written, deadline, order)
             .await?;
         Ok(value)
     }
 
     /// The live value at `key` and its expiry deadline, reading the write
     /// buffer first. An absent or expired key reads as `(None, 0)`.
-    async fn kv_live_entry(
+    pub(super) async fn kv_live_entry(
         &self,
         collection: &str,
         key: &str,
@@ -80,63 +107,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
     }
 
-    /// Record a put of the raw value `value` for sync. A no-op with sync
-    /// off.
-    pub(super) async fn kv_record_put(
+    pub(super) async fn kv_source_commit(
         &self,
-        collection: &str,
-        key: &[u8],
-        value: &[u8],
-        deadline_ms: u64,
+        writes: Vec<crate::storage::engine::WriteOp>,
+        order: crate::query::kv_ops::source::WriteOrderLease,
+        raw_puts: bool,
     ) -> NodeDbResult<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(queue) = &self.kv_outbound {
-            let op = crate::sync::PendingKvOp::put_raw(key, value, deadline_ms)?;
-            queue
-                .enqueue(&crate::sync::PendingKvWrite::new(collection, key, op))
-                .await?;
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (collection, key, value, deadline_ms);
-        Ok(())
-    }
-
-    /// Record a put of the stored body `body` for sync. A typed row body
-    /// is sent as its columns. A no-op with sync off.
-    async fn kv_record_stored(
-        &self,
-        collection: &str,
-        key: &[u8],
-        body: &[u8],
-        deadline_ms: u64,
-    ) -> NodeDbResult<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(queue) = &self.kv_outbound {
-            let op = crate::sync::PendingKvOp::put_stored(key, body, deadline_ms)?;
-            queue
-                .enqueue(&crate::sync::PendingKvWrite::new(collection, key, op))
-                .await?;
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (collection, key, body, deadline_ms);
-        Ok(())
-    }
-
-    /// Record a delete of `key` for sync. A no-op with sync off.
-    pub(super) async fn kv_record_delete(&self, collection: &str, key: &[u8]) -> NodeDbResult<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(queue) = &self.kv_outbound {
-            queue
-                .enqueue(&crate::sync::PendingKvWrite::new(
-                    collection,
-                    key,
-                    crate::sync::PendingKvOp::Delete,
-                ))
-                .await?;
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (collection, key);
-        Ok(())
+        crate::query::kv_ops::source::engine_source(&self.query_engine)
+            .commit(writes, order, None, raw_puts, 0)
+            .await
+            .map_err(NodeDbError::from)
     }
 }
 

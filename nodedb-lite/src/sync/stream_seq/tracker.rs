@@ -49,6 +49,14 @@ pub struct StreamSeqTracker<S: StorageEngine> {
     pub(super) inner: Arc<Inner<S>>,
 }
 
+impl<S: StorageEngine> Clone for StreamSeqTracker<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
 /// Read one checked frontier without publishing tracker state or writing storage.
 pub(crate) async fn persisted_last_assigned<S: StorageEngine>(
     storage: &S,
@@ -96,6 +104,15 @@ impl<S: StorageEngine> StreamSeqTracker<S> {
     pub(crate) async fn seal_and_drain(&self) {
         self.seal();
         let _drained = self.inner.admission.write().await;
+    }
+
+    /// Check a stream fence without creating or changing its frontier.
+    pub(crate) async fn check_stream(&self, stream_id: u64) -> Result<(), LiteError> {
+        let states = self.inner.state.lock().await;
+        match states.get(&stream_id) {
+            Some(state) => state.checked().map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     /// Persist an unbound sequence for callers without a pending payload.

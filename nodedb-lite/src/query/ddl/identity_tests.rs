@@ -59,13 +59,36 @@ async fn repeated_times_preserve_full_rows_and_stored_identities() {
             .flat_map(|(_, batch)| batch.rows.clone())
             .collect::<Vec<_>>();
         assert_eq!(queued_rows, result.rows);
+        let tracker = crate::sync::StreamSeqTracker::load(Arc::clone(&engine.storage))
+            .await
+            .expect("stream tracker");
+        let mut identities = Vec::new();
         for (index, (key, batch)) in queued.iter().enumerate() {
+            let mut batch = batch.clone();
+            let crate::sync::stream_seq::PendingStamp::Ready(seq) = outbound
+                .stamp(&tracker, key, &batch)
+                .await
+                .expect("stamp durable batch")
+            else {
+                panic!("queued batch retired before registration");
+            };
+            assert_eq!(seq, index as u64 + 1);
+            batch.seq = seq;
+            identities.push((batch.batch_id, batch.seq));
             outbound
-                .mark_in_flight_by_seq(index as u64 + 1, batch.batch_id, key.clone())
-                .await;
+                .mark_in_flight(&batch)
+                .await
+                .expect("register durable batch");
         }
         outbound.clear_in_flight().await;
         let retried = outbound.drain_batch(3).await.expect("retry rows");
+        assert_eq!(
+            retried
+                .iter()
+                .map(|(_, batch)| (batch.batch_id, batch.seq))
+                .collect::<Vec<_>>(),
+            identities
+        );
         let retried_rows = retried
             .into_iter()
             .flat_map(|(_, batch)| batch.rows)
@@ -163,7 +186,11 @@ async fn declared_identity_keeps_missing_and_null_errors() {
             .await
             .is_err()
     );
-    let schema = engine.columnar.schema("readings").expect("schema");
+    let schema = engine
+        .columnar
+        .schema("readings")
+        .expect("columnar metadata")
+        .expect("schema");
     assert_eq!(schema.columns.len(), 3);
     assert!(schema.columns[0].primary_key);
     assert_eq!(schema.columns[0].default, None);
@@ -290,6 +317,7 @@ async fn composite_primary_keys_use_every_declared_column() {
             &[Value::Integer(1), Value::Integer(1), Value::Integer(90)],
             crate::runtime::next_system_ordinal(),
         )
+        .await
         .expect("direct keyed overwrite");
     let rows = engine.columnar.list_rows("composite").await.expect("rows");
     assert_eq!(rows.len(), 3);
@@ -449,6 +477,7 @@ async fn physical_skip_preserves_payload_row_stamp() {
     engine
         .columnar
         .insert("stamped", &[Value::String("a".into())], 90)
+        .await
         .expect("seed");
     let (result, written) = insert(
         &engine,

@@ -22,10 +22,21 @@ pub(super) const META_COLUMNAR_COLLECTIONS: &[u8] = b"meta:columnar_collections"
 
 impl<S: StorageEngine> ColumnarEngine<S> {
     /// Create a new empty columnar engine.
+    #[cfg(test)]
     pub fn new(storage: Arc<S>, memory: ScopedMemory) -> Self {
+        Self::new_with_commits(storage, memory, Arc::default())
+    }
+
+    pub(crate) fn new_with_commits(
+        storage: Arc<S>,
+        memory: ScopedMemory,
+        commits: Arc<crate::engine::fts::critical::CriticalCommits>,
+    ) -> Self {
         Self {
             storage,
-            collections: RwLock::new(HashMap::new()),
+            commits,
+            collections: Arc::new(RwLock::new(HashMap::new())),
+            catalog_preparation: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(not(target_arch = "wasm32"))]
             outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -53,8 +64,17 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     }
 
     /// Restore columnar collections from storage on startup.
+    #[cfg(test)]
     pub async fn restore(storage: Arc<S>, memory: ScopedMemory) -> Result<Self, LiteError> {
-        let engine = Self::new(Arc::clone(&storage), memory);
+        Self::restore_with_commits(storage, memory, Arc::default()).await
+    }
+
+    pub(crate) async fn restore_with_commits(
+        storage: Arc<S>,
+        memory: ScopedMemory,
+        commits: Arc<crate::engine::fts::critical::CriticalCommits>,
+    ) -> Result<Self, LiteError> {
+        let engine = Self::new_with_commits(Arc::clone(&storage), memory, commits);
 
         let list_bytes = storage
             .get(Namespace::Meta, META_COLUMNAR_COLLECTIONS)
@@ -108,6 +128,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 name,
                 Arc::new(Mutex::new(CollectionState {
                     mutation,
+                    preparation: Arc::new(tokio::sync::Mutex::new(())),
                     profile: stored.profile,
                     bitemporal: stored.bitemporal,
                     segments: list.segments,
@@ -133,6 +154,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         &self,
         name: &str,
     ) -> Result<Arc<Mutex<CollectionState>>, LiteError> {
+        self.commits.check_readable()?;
         let guard = self
             .collections
             .read()

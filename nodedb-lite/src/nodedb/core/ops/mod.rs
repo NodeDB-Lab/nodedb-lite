@@ -8,6 +8,8 @@ mod memory_engines;
 mod peer_identity;
 mod spatial;
 mod text_index;
+#[cfg(not(target_arch = "wasm32"))]
+mod timeseries;
 
 pub(crate) mod remote_edges;
 #[cfg(test)]

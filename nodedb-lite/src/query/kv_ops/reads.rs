@@ -61,6 +61,7 @@ pub async fn kv_get<S: StorageEngine>(
     key: &[u8],
     _surrogate_ceiling: Option<u32>,
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
     let stored = engine
         .storage
@@ -103,6 +104,7 @@ pub async fn kv_get_ttl<S: StorageEngine>(
     collection: &str,
     key: &[u8],
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
     let stored = engine
         .storage
@@ -142,6 +144,7 @@ pub async fn kv_batch_get<S: StorageEngine>(
     collection: &str,
     keys: &[Vec<u8>],
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
     for key in keys {
         let rkey = kv_key(collection, key);
@@ -182,6 +185,7 @@ pub async fn kv_field_get<S: StorageEngine>(
     key: &[u8],
     fields: &[String],
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
     let stored = engine
         .storage
@@ -234,6 +238,7 @@ pub async fn kv_scan<S: StorageEngine>(
     match_pattern: Option<&str>,
     _surrogate_ceiling: Option<u32>,
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     let start = kv_key(collection, cursor);
     // Every key of `collection` sorts below `{collection}\x01`, so the scan
     // stops at the collection's end instead of reading later collections.
@@ -304,6 +309,7 @@ pub async fn kv_materialize_scan<S: StorageEngine>(
     only_key: Option<&[u8]>,
     _surrogate_ceiling: Option<u32>,
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     if let Some(key) = only_key {
         let stored = engine
             .storage

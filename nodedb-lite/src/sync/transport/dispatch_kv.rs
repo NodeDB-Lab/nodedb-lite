@@ -6,13 +6,12 @@
 //! - `Fenced`: this producer is fenced, and the push halts.
 //! - `Gap`: Origin expects an earlier seq. Every in-flight write is re-sent
 //!   from the oldest, and Origin drops the ones it already applied.
-//! - `Rejected`: Origin refused the write for good. It is logged at ERROR
-//!   with Origin's reason and retired, the way every engine queue handles a
-//!   terminal refusal. The write stays in this replica's KV store.
+//! - `Rejected`: retire only when Origin's durable frontier consumes the exact write.
+//!   An unconsumed rejection retains pending data and halts push.
 
 use std::sync::Arc;
 
-use nodedb_types::sync::wire::{AckStatus, EngineKind, KvPushAckMsg, SyncFrame, stream_id_for};
+use nodedb_types::sync::wire::{AckStatus, KvPushAckMsg, SyncFrame};
 
 use crate::sync::client::SyncClient;
 use crate::sync::delegate::SyncDelegate;
@@ -46,9 +45,7 @@ pub(super) async fn apply_kv_push_ack(
     );
     match &ack.status {
         AckStatus::Applied | AckStatus::Duplicate => {
-            let stream_id = stream_id_for(EngineKind::Kv, &ack.collection);
-            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
-            retire(delegate, ack).await;
+            retire(client, delegate, ack, ack.applied_seq).await;
         }
         AckStatus::Accepted => {
             // Provisional admission, not a final outcome: the write stays
@@ -78,16 +75,24 @@ pub(super) async fn apply_kv_push_ack(
                 key = %String::from_utf8_lossy(&ack.key),
                 batch_id = ack.batch_id,
                 reason = %reason,
-                "KvPushAck: Origin permanently rejected this KV write; \
-                 retiring it — Origin does not hold this write and it will not retry"
+                "Origin rejected KV write; retirement requires its consumed frontier"
             );
-            retire(delegate, ack).await;
+            retire(client, delegate, ack, ack.applied_seq).await;
         }
     }
 }
 
-async fn retire(delegate: &Arc<dyn SyncDelegate>, ack: &KvPushAckMsg) {
-    if let Err(e) = delegate.retire_kv_write(ack.batch_id).await {
+async fn retire(
+    client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
+    ack: &KvPushAckMsg,
+    applied_seq: u64,
+) {
+    if let Err(e) = delegate
+        .retire_kv_write(ack.batch_id, &ack.collection, applied_seq)
+        .await
+    {
+        client.set_fenced();
         // The durable entry survives, so the write is re-sent after the next
         // reconnect and Origin answers it as a duplicate.
         tracing::error!(

@@ -25,6 +25,9 @@ mod flush;
 mod lifecycle;
 mod mutate;
 mod persist;
+mod prepared;
+#[cfg(test)]
+mod prepared_tests;
 mod read;
 mod schema;
 #[cfg(test)]
@@ -34,7 +37,7 @@ mod state;
 mod upsert;
 
 pub use compact::MaintenanceOutcome;
+pub(crate) use prepared::PreparedColumnarMutation;
 pub use read::VersionedRow;
 pub(super) use segments::remove_segment_bytes;
 pub use state::ColumnarEngine;
-pub(super) use state::SegmentMeta;

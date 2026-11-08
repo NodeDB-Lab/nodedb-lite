@@ -38,14 +38,17 @@ async fn seeded(bitemporal: bool) -> LiteQueryEngine<PagedbStorageMem> {
     engine
         .columnar
         .insert("history", &row(1, 10), ordinal(1_000))
+        .await
         .expect("insert");
     engine
         .columnar
         .update("history", &Value::Integer(1), &row(1, 20), ordinal(2_000))
+        .await
         .expect("update");
     engine
         .columnar
         .insert("history", &row(2, 30), ordinal(2_000))
+        .await
         .expect("second key");
     engine
 }
@@ -232,6 +235,7 @@ async fn delete_truncate_reinsert_and_restore_keep_retained_cuts() {
     engine
         .columnar
         .delete("history", &Value::Integer(1), ordinal(3_000))
+        .await
         .expect("delete");
     engine
         .columnar
@@ -247,6 +251,7 @@ async fn delete_truncate_reinsert_and_restore_keep_retained_cuts() {
     engine
         .columnar
         .insert("history", &row(1, 40), ordinal(5_000))
+        .await
         .expect("reinsert");
     engine
         .columnar

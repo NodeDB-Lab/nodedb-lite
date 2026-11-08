@@ -73,7 +73,7 @@ async fn index_engine_for<S: StorageEngine>(
     if engine.strict.schema(collection).is_some() {
         return Ok(IndexEngine::Strict);
     }
-    if engine.columnar.schema(collection).is_some() {
+    if engine.columnar.schema(collection)?.is_some() {
         return Err(LiteError::Unsupported {
             detail: format!(
                 "CREATE INDEX on columnar collection '{collection}': columnar collections \
@@ -187,7 +187,11 @@ pub async fn drop_index<S: StorageEngine>(
     if_exists: bool,
 ) -> Result<QueryResult, LiteError> {
     let _crs = engine.crs.begin_write().await;
-    match engine.indexes.drop_index(&*engine.storage, name).await? {
+    match engine
+        .indexes
+        .drop_index(&*engine.storage, &engine.fts_state.commits, name)
+        .await?
+    {
         Some(_) => Ok(affected(0)),
         None if if_exists => Ok(affected(0)),
         None => Err(LiteError::BadRequest {
@@ -251,6 +255,7 @@ async fn build_index_unlocked<S: StorageEngine>(
     build_index(
         &engine.indexes,
         &*engine.storage,
+        &engine.fts_state.commits,
         &engine.crdt,
         &engine.strict,
         def,

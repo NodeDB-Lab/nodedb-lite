@@ -32,18 +32,8 @@ pub(super) async fn clear_engine_in_flight_impl<S: StorageEngine>(db: &NodeDbLit
 pub(super) async fn next_stream_seq_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     stream_id: u64,
-) -> u64 {
-    match db.stream_seq.next_seq(stream_id).await {
-        Ok(seq) => seq,
-        Err(e) => {
-            tracing::warn!(
-                stream_id,
-                error = %e,
-                "SyncDelegate::next_stream_seq: persist failed; using sentinel 0"
-            );
-            0
-        }
-    }
+) -> Result<u64, crate::error::LiteError> {
+    db.stream_seq.next_seq(stream_id).await
 }
 
 pub(super) async fn record_stream_ack_impl<S: StorageEngine>(

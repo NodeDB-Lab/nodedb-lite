@@ -259,7 +259,7 @@ pub struct IndexCatalog {
     /// Serializes strict and key-value row writes to indexed collections from
     /// entry planning through commit, so each plans from the entries the
     /// previous one left.
-    pub(crate) durable_rows: tokio::sync::Mutex<()>,
+    pub(crate) durable_rows: Arc<tokio::sync::Mutex<()>>,
     /// Held for writing while an index on a bitemporal collection is built from
     /// its history, and for reading by every bitemporal document write, so no
     /// write lands between the history read and the build.

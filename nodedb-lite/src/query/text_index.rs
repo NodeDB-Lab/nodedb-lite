@@ -195,10 +195,10 @@ pub(crate) fn index_columnar_rows<'a, S: StorageEngine>(
     collection: &str,
     rows: impl IntoIterator<Item = &'a [Value]>,
 ) -> Result<(), LiteError> {
-    let Some(schema) = engine.columnar.schema(collection) else {
+    let Some(schema) = engine.columnar.schema(collection)? else {
         return Ok(());
     };
-    let profile = engine.columnar.profile(collection);
+    let profile = engine.columnar.profile(collection)?;
     let crs = engine.crs_context();
     for values in rows {
         let id = row_id(&schema.columns, values);

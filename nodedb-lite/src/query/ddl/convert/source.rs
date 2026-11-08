@@ -20,7 +20,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ) -> Result<(), LiteError> {
         for def in self
             .indexes
-            .move_collection(&*self.storage, collection, engine)
+            .move_collection(&*self.storage, &self.fts_state.commits, collection, engine)
             .await?
         {
             crate::query::document_ops::indexes::rebuild_index(self, def).await?;

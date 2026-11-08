@@ -68,7 +68,9 @@ fn ts_scan_bucketed_with_gap_fill() {
     // Data at t=1000, t=2000, t=4000 (bucket 3000 is empty — gap).
     let eng = ingest_samples("metrics", &[(1000, 10.0), (2000, 20.0), (4000, 40.0)]);
 
-    let buckets = eng.aggregate_by_bucket("metrics", &TimeRange::new(0, 5000), 1000);
+    let buckets = eng
+        .aggregate_by_bucket("metrics", &TimeRange::new(0, 5000), 1000)
+        .expect("native buckets");
 
     let starts: Vec<i64> = buckets.iter().map(|(b, _, _, _, _)| *b).collect();
     assert!(starts.contains(&1000), "missing bucket at 1000");
@@ -93,7 +95,9 @@ fn ts_scan_system_as_of_cutoff() {
     // Samples at t=1000 (before cutoff) and t=9000 (after cutoff).
     let eng = ingest_samples("metrics", &[(1000, 1.0), (9000, 9.0)]);
 
-    let all = eng.scan("metrics", &TimeRange::new(0, i64::MAX));
+    let all = eng
+        .scan("metrics", &TimeRange::new(0, i64::MAX))
+        .expect("native rows");
     assert_eq!(all.len(), 2);
 
     // The scan handler applies system_as_of_ms as a proxy filter on ts.

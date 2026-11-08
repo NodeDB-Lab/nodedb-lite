@@ -44,15 +44,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     collection,
                     written.iter().map(Vec::as_slice),
                 )?;
-                // Durable outbound enqueue must run here (async) — the sync insert
-                // path cannot await. Covers the SQL-INSERT route to Origin sync.
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::sync::reconcile_outbound_enqueue(
-                    self.columnar.enqueue_outbound(collection, &written).await,
-                    "columnar insert (sql)",
-                    collection,
-                    "",
-                )?;
                 return Ok(result);
             }
             WriteRoute::Document => {}

@@ -72,7 +72,8 @@ async fn visible_entries<S: StorageEngine>(
     def: &SortedIndexDef,
     now_ms: u64,
 ) -> Result<Vec<Visible>, LiteError> {
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush(engine).await?;
+    let _source = crate::query::kv_ops::source::read(engine).await?;
     let start = window_start(&def.window, now_ms);
     let prefix = score_prefix(&def.name);
     let pk_offset = if def.window.is_windowed() {
@@ -131,10 +132,12 @@ pub async fn kv_sorted_index_score<S: StorageEngine>(
     index_name: &str,
     primary_key: &[u8],
 ) -> Result<QueryResult, LiteError> {
+    engine.fts_state.commits.check_readable()?;
     let Some(def) = engine.indexes.sorted_named(index_name) else {
         return Ok(result(&["score"], vec![vec![Value::Null]]));
     };
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush(engine).await?;
+    let _source = crate::query::kv_ops::source::read(engine).await?;
     let stored = engine
         .storage
         .get(Namespace::Meta, &pk_entry_key(&def.name, primary_key))
@@ -161,6 +164,7 @@ pub async fn kv_sorted_index_rank<S: StorageEngine>(
     index_name: &str,
     primary_key: &[u8],
 ) -> Result<QueryResult, LiteError> {
+    engine.fts_state.commits.check_readable()?;
     let Some(def) = engine.indexes.sorted_named(index_name) else {
         return Ok(result(&["rank"], vec![vec![Value::Null]]));
     };
@@ -178,6 +182,7 @@ pub async fn kv_sorted_index_top_k<S: StorageEngine>(
     index_name: &str,
     k: u32,
 ) -> Result<QueryResult, LiteError> {
+    engine.fts_state.commits.check_readable()?;
     let def = require(engine, index_name)?;
     let entries = visible_entries(engine, &def, crate::runtime::now_millis()).await?;
     Ok(ranked_rows(entries.iter().take(k as usize).enumerate()))
@@ -208,6 +213,7 @@ pub async fn kv_sorted_index_range<S: StorageEngine>(
     score_min: Option<&[u8]>,
     score_max: Option<&[u8]>,
 ) -> Result<QueryResult, LiteError> {
+    engine.fts_state.commits.check_readable()?;
     let def = require(engine, index_name)?;
     let min = score_bound(&def, score_min)?;
     let max = score_bound(&def, score_max)?;
@@ -232,6 +238,7 @@ pub async fn kv_sorted_index_count<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     index_name: &str,
 ) -> Result<QueryResult, LiteError> {
+    engine.fts_state.commits.check_readable()?;
     let def = require(engine, index_name)?;
     let entries = visible_entries(engine, &def, crate::runtime::now_millis()).await?;
     Ok(result(

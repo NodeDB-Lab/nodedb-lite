@@ -48,6 +48,7 @@ pub(in crate::engine::columnar) struct SegmentList {
 /// version purge removes ended rows below its horizon.
 pub(in crate::engine::columnar) struct CollectionState {
     pub(in crate::engine::columnar) mutation: MutationEngine,
+    pub(super) preparation: Arc<tokio::sync::Mutex<()>>,
     pub(super) profile: ColumnarProfile,
     /// Whether this collection has bitemporal system-time tracking. A
     /// bitemporal collection keeps history for its audit window. Any other
@@ -70,14 +71,6 @@ impl CollectionState {
     pub(in crate::engine::columnar) fn memtable_changed(&mut self) {
         self.memtable_epoch = self.memtable_epoch.wrapping_add(1);
         self.dirty = true;
-    }
-
-    /// Give back `blob_id` when it is the last blob id taken. A blob id a
-    /// later take holds stays used, so blob ids never repeat.
-    pub(in crate::engine::columnar) fn return_blob_id(&mut self, blob_id: u32) {
-        if blob_id.checked_add(1) == Some(self.next_blob_id) {
-            self.next_blob_id = blob_id;
-        }
     }
 
     /// Take the next unused blob id.
@@ -132,7 +125,9 @@ pub(super) type CollectionMap = HashMap<String, Arc<Mutex<CollectionState>>>;
 /// Manages all columnar collections for a NodeDbLite instance.
 pub struct ColumnarEngine<S: StorageEngine> {
     pub(in crate::engine::columnar) storage: Arc<S>,
-    pub(super) collections: RwLock<CollectionMap>,
+    pub(super) collections: Arc<RwLock<CollectionMap>>,
+    pub(super) catalog_preparation: Arc<tokio::sync::Mutex<()>>,
+    pub(super) commits: Arc<crate::engine::fts::critical::CriticalCommits>,
     /// Optional outbound queue for plain columnar insert sync.
     /// `None` when sync is disabled or not yet configured.
     #[cfg(not(target_arch = "wasm32"))]

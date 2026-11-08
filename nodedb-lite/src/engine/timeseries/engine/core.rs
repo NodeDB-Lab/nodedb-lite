@@ -12,13 +12,21 @@ use super::wal::WalEntry;
 ///
 /// Not `Send` — owned by a single task. The `NodeDbLite` wrapper handles
 /// async bridging.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct TimeseriesEngine {
+    #[serde(skip)]
+    pub(super) preparation: std::sync::Arc<tokio::sync::Mutex<()>>,
+    #[serde(skip)]
+    pub(super) reservations: Vec<nodedb_mem::ReservationToken>,
+    pub(super) seen_lsns: std::collections::HashSet<(String, u64)>,
     pub(super) collections: HashMap<String, CollectionTs>,
     pub(super) catalog: SeriesCatalog,
     pub(super) config: TieredPartitionConfig,
     pub(super) sync_watermarks: HashMap<SeriesId, u64>,
     pub(super) next_sync_lsn: u64,
+    #[serde(skip)]
     pub(super) battery_state: nodedb_types::timeseries::BatteryState,
+    #[serde(with = "super::snapshot::pairs")]
     pub(super) downsample_accumulators: HashMap<(String, SeriesId), DownsampleAccumulator>,
     pub(super) wal_entries: Vec<WalEntry>,
     pub(super) wal_flush_watermark: u64,
@@ -30,8 +38,10 @@ pub struct TimeseriesEngine {
 }
 
 /// Per-collection timeseries state.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CollectionTs {
     pub timestamps: Vec<i64>,
+    #[serde(with = "super::snapshot::float_vec")]
     pub values: Vec<f64>,
     pub series_ids: Vec<SeriesId>,
     pub memory_bytes: usize,
@@ -40,10 +50,13 @@ pub(super) struct CollectionTs {
 }
 
 /// A flushed partition stored in the KV store.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct FlushedPartition {
     pub meta: PartitionMeta,
     pub key_prefix: String,
+    pub ts_block: Vec<u8>,
+    pub val_block: Vec<u8>,
+    pub series_block: Vec<u8>,
 }
 
 impl CollectionTs {
@@ -78,6 +91,9 @@ impl TimeseriesEngine {
     /// Create with custom config.
     pub fn with_config(config: TieredPartitionConfig) -> Self {
         Self {
+            preparation: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            seen_lsns: Default::default(),
+            reservations: Vec::new(),
             collections: HashMap::new(),
             catalog: SeriesCatalog::new(),
             config,

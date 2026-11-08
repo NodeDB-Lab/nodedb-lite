@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use crate::engine::columnar::ColumnarEngine;
 use crate::nodedb::core::types::NodeDbLite;
 use crate::storage::engine::StorageEngine;
 
@@ -42,24 +41,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
         storage: &Arc<S>,
         sync_enabled: bool,
         outbound_queue_cap: usize,
-        columnar: &mut ColumnarEngine<S>,
         vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>>,
         fts_outbound: Option<Arc<crate::sync::FtsOutbound<S>>>,
     ) -> NodeDbResult<OutboundQueues<S>> {
-        let columnar_outbound: Option<Arc<crate::sync::ColumnarOutbound<S>>> = if sync_enabled {
-            let q = Arc::new(
-                crate::sync::ColumnarOutbound::open_with_cap(
-                    Arc::clone(storage),
-                    outbound_queue_cap,
-                )
+        let columnar_queue = Arc::new(
+            crate::sync::ColumnarOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
                 .await
-                .map_err(|e| NodeDbError::storage(format!("columnar outbound open: {e}")))?,
-            );
-            columnar.set_outbound(Arc::clone(&q));
-            Some(q)
-        } else {
-            None
-        };
+                .map_err(|error| {
+                    NodeDbError::storage(format!("columnar outbound open: {error}"))
+                })?,
+        );
+        let columnar_outbound = sync_enabled.then_some(columnar_queue);
 
         let spatial_outbound_init: Option<Arc<crate::sync::SpatialOutbound<S>>> = if sync_enabled {
             let q = Arc::new(
@@ -75,32 +67,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
             None
         };
 
-        let timeseries_outbound_init: Option<Arc<crate::sync::TimeseriesOutbound<S>>> =
-            if sync_enabled {
-                let q = Arc::new(
-                    crate::sync::TimeseriesOutbound::open_with_cap(
-                        Arc::clone(storage),
-                        outbound_queue_cap,
-                    )
-                    .await
-                    .map_err(|e| NodeDbError::storage(format!("timeseries outbound open: {e}")))?,
-                );
-                columnar.set_timeseries_outbound(Arc::clone(&q));
-                Some(q)
-            } else {
-                None
-            };
-
-        let kv_outbound: Option<Arc<crate::sync::KvOutbound<S>>> = if sync_enabled {
-            let q = Arc::new(
-                crate::sync::KvOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
-                    .await
-                    .map_err(|e| NodeDbError::storage(format!("kv outbound open: {e}")))?,
-            );
-            Some(q)
-        } else {
-            None
-        };
+        let timeseries_queue = Arc::new(
+            crate::sync::TimeseriesOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
+                .await
+                .map_err(|error| {
+                    NodeDbError::storage(format!("timeseries outbound open: {error}"))
+                })?,
+        );
+        let timeseries_outbound_init = sync_enabled.then_some(timeseries_queue);
+        let kv_queue = Arc::new(
+            crate::sync::KvOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
+                .await
+                .map_err(|error| NodeDbError::storage(format!("kv outbound open: {error}")))?,
+        );
+        let kv_outbound = sync_enabled.then_some(kv_queue);
 
         Ok(OutboundQueues {
             columnar_outbound,

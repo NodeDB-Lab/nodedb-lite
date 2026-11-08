@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: Apache-2.0
+//! KV source writes and outbound records share one durable receipt.
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::reads::{decode_value, is_expired, split_kv_key};
+use crate::engine::fts::critical::CriticalCommits;
+use crate::error::LiteError;
+use crate::index::durable::PreparedDurableRows;
+use crate::index::{IndexCatalog, IndexEngine};
+use crate::nodedb::KvLocalState;
+use crate::nodedb::LockExt;
+use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
+use nodedb_types::Namespace;
+use std::sync::Arc;
+use tokio::sync::OwnedMutexGuard;
+
+pub(crate) type WriteOrderLease = Arc<OwnedMutexGuard<()>>;
+tokio::task_local! { pub(crate) static WRITE_ORDER: WriteOrderLease; }
+
+pub(crate) async fn order(
+    local: &KvLocalState,
+    registry: &CriticalCommits,
+) -> Result<WriteOrderLease, LiteError> {
+    registry.check_available()?;
+    if let Ok(lease) = WRITE_ORDER.try_with(Arc::clone) {
+        return Ok(lease);
+    }
+    let guard = tokio::select! {
+        error = registry.unavailable() => return Err(error),
+        guard = Arc::clone(&local.write_order).lock_owned() => guard,
+    };
+    registry.check_available()?;
+    Ok(Arc::new(guard))
+}
+
+pub(crate) async fn write_gate(
+    local: &KvLocalState,
+    registry: &CriticalCommits,
+) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, LiteError> {
+    registry.check_available()?;
+    let guard = tokio::select! {
+        error = registry.unavailable() => return Err(error),
+        guard = Arc::clone(&local.source_gate).write_owned() => guard,
+    };
+    registry.check_available()?;
+    Ok(guard)
+}
+
+pub(crate) async fn ordered<S, F>(
+    engine: &crate::query::engine::LiteQueryEngine<S>,
+    write: F,
+) -> Result<nodedb_types::result::QueryResult, LiteError>
+where
+    S: StorageEngine,
+    F: std::future::Future<Output = Result<nodedb_types::result::QueryResult, LiteError>>,
+{
+    engine.fts_state.commits.check_available()?;
+    if WRITE_ORDER.try_with(|_| ()).is_ok() {
+        return write.await;
+    }
+    let lease = order(&engine.kv_local, &engine.fts_state.commits).await?;
+    flush_engine(engine, Arc::clone(&lease)).await?;
+    WRITE_ORDER.scope(lease, write).await
+}
+
+struct KvPublication {
+    local: Arc<KvLocalState>,
+    indexes: Arc<IndexCatalog>,
+    rows: PreparedDurableRows,
+    keys: Vec<Vec<u8>>,
+    sorted_names: Vec<String>,
+    buffered: usize,
+}
+impl KvPublication {
+    fn publish(self) {
+        self.indexes.publish_durable_rows(self.rows);
+        self.indexes.forget_sorted(&self.sorted_names);
+        if self.buffered > 0 {
+            let mut buffer = self.local.write_buf.lock_or_recover();
+            buffer.ops.drain(..self.buffered);
+            buffer.overlay.clear();
+        }
+        let mut cache = self.local.cache.lock_or_recover();
+        for key in self.keys {
+            cache.pop(&key);
+        }
+    }
+}
+impl PreparedSourcePublication for KvPublication {
+    fn publish(self) {
+        KvPublication::publish(self);
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+    fn abandon(self) {}
+}
+
+pub(crate) struct KvSource<S: StorageEngine> {
+    pub(crate) storage: Arc<S>,
+    pub(crate) local: Arc<KvLocalState>,
+    pub(crate) indexes: Arc<IndexCatalog>,
+    pub(crate) registry: Arc<CriticalCommits>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queue: Option<Arc<crate::sync::KvOutbound<S>>>,
+}
+
+impl<S: StorageEngine> KvSource<S> {
+    pub(crate) async fn commit(
+        self,
+        writes: Vec<WriteOp>,
+        order: WriteOrderLease,
+        truncate: Option<&str>,
+        raw_puts: bool,
+        buffered: usize,
+    ) -> Result<(), LiteError> {
+        let Self {
+            storage,
+            local,
+            indexes,
+            registry,
+            #[cfg(not(target_arch = "wasm32"))]
+            queue,
+        } = self;
+        registry.check_available()?;
+        if writes.is_empty() && truncate.is_none() {
+            return Ok(());
+        }
+        let source_guard = write_gate(&local, &registry).await?;
+        let ddl = if truncate.is_some() {
+            None
+        } else {
+            Some(tokio::select! {
+                error = registry.unavailable() => return Err(error),
+                guard = Arc::clone(&indexes.durable_ddl).read_owned() => guard,
+            })
+        };
+        let exclusive = if truncate.is_some() {
+            Some(tokio::select! {
+                error = registry.unavailable() => return Err(error),
+                guard = Arc::clone(&indexes.durable_ddl).write_owned() => guard,
+            })
+        } else {
+            None
+        };
+        let rows_guard = tokio::select! {
+            error = registry.unavailable() => return Err(error),
+            guard = Arc::clone(&indexes.durable_rows).lock_owned() => guard,
+        };
+        registry.check_available()?;
+        let mut keys = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut pending = Vec::new();
+        let mut final_writes = Vec::new();
+        let mut slots = std::collections::HashMap::new();
+        for write in &writes {
+            let key = match write {
+                WriteOp::Put {
+                    ns: Namespace::Kv,
+                    key,
+                    ..
+                }
+                | WriteOp::Delete {
+                    ns: Namespace::Kv,
+                    key,
+                } => key,
+                _ => continue,
+            };
+            match slots.get(key).copied() {
+                Some(slot) => final_writes[slot] = write,
+                None => {
+                    slots.insert(key, final_writes.len());
+                    final_writes.push(write);
+                }
+            }
+        }
+        for write in final_writes {
+            let (key, encoded) = match write {
+                WriteOp::Put {
+                    ns: Namespace::Kv,
+                    key,
+                    value,
+                } => (key, Some(value)),
+                WriteOp::Delete {
+                    ns: Namespace::Kv,
+                    key,
+                } => (key, None),
+                _ => continue,
+            };
+            keys.push(key.clone());
+            #[cfg(not(target_arch = "wasm32"))]
+            if queue.is_some() {
+                let (collection, user_key) = split_kv_key(key).ok_or_else(|| LiteError::Storage {
+                detail: format!("KV source key {key:?} lacks a collection separator: restore a valid key"),
+            })?;
+                let op = match encoded {
+                    None => crate::sync::PendingKvOp::Delete,
+                    Some(encoded) => {
+                        let (deadline, body) = decode_value(encoded).ok_or_else(|| LiteError::Storage {
+                        detail: format!("KV source value at {key:?} lacks its expiry prefix: restore a valid value"),
+                    })?;
+                        if !raw_puts && is_expired(deadline) {
+                            crate::sync::PendingKvOp::Delete
+                        } else if raw_puts {
+                            crate::sync::PendingKvOp::put_raw(user_key, body, deadline)?
+                        } else {
+                            crate::sync::PendingKvOp::put_stored(user_key, body, deadline)?
+                        }
+                    }
+                };
+                pending.push(crate::sync::PendingKvWrite::new(collection, user_key, op));
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = encoded;
+        }
+        let images = super::indexes::kv_images(&writes, &indexes)?;
+        let mut rows = indexes
+            .prepare_durable_rows(IndexEngine::KeyValue, writes, images, |collection, id| {
+                let storage = Arc::clone(&storage);
+                async move { super::indexes::kv_row_by_doc_id(&*storage, &collection, &id).await }
+            })
+            .await?;
+        let mut writes = rows.take_writes();
+        let sorted_names = match truncate {
+            Some(collection) => {
+                let removal = indexes
+                    .sorted_removal(&*storage, indexes.sorted_on(collection))
+                    .await?;
+                writes.extend(removal.ops);
+                removal.names
+            }
+            None => {
+                writes.extend(
+                    super::sorted::plan_sorted_ops(
+                        &*storage,
+                        &indexes.sorted_by_collection(),
+                        &writes,
+                    )
+                    .await?,
+                );
+                Vec::new()
+            }
+        };
+        let publication = KvPublication {
+            local,
+            indexes,
+            rows,
+            keys,
+            sorted_names,
+            buffered,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let queues = {
+            let mut queues = Vec::new();
+            if let Some(queue) = queue {
+                queues.push(queue.prepare_writes(pending).await?);
+            }
+            queues
+        };
+        #[cfg(target_arch = "wasm32")]
+        let _ = raw_puts;
+        OwnedPreparedSource {
+            storage,
+            registry,
+            writes,
+            publication,
+            #[cfg(not(target_arch = "wasm32"))]
+            queues,
+            guards: vec![
+                Box::new(order),
+                Box::new(ddl),
+                Box::new(exclusive),
+                Box::new(rows_guard),
+                Box::new(source_guard),
+            ],
+        }
+        .execute()
+        .await
+    }
+}
+
+pub(crate) fn engine_source<S: StorageEngine>(
+    engine: &crate::query::engine::LiteQueryEngine<S>,
+) -> KvSource<S> {
+    KvSource {
+        storage: Arc::clone(&engine.storage),
+        local: Arc::clone(&engine.kv_local),
+        indexes: Arc::clone(&engine.indexes),
+        registry: Arc::clone(&engine.fts_state.commits),
+        #[cfg(not(target_arch = "wasm32"))]
+        queue: engine.kv_outbound.clone(),
+    }
+}
+
+pub(crate) async fn commit_engine<S: StorageEngine>(
+    engine: &crate::query::engine::LiteQueryEngine<S>,
+    writes: Vec<WriteOp>,
+    truncate: Option<&str>,
+) -> Result<(), LiteError> {
+    let lease = WRITE_ORDER
+        .try_with(Arc::clone)
+        .map_err(|_| LiteError::Storage {
+            detail: "KV source preparation lacks ordered admission: call the ordered source helper"
+                .into(),
+        })?;
+    engine_source(engine)
+        .commit(writes, lease, truncate, false, 0)
+        .await
+}
+
+pub(crate) async fn flush_engine<S: StorageEngine>(
+    engine: &crate::query::engine::LiteQueryEngine<S>,
+    lease: WriteOrderLease,
+) -> Result<usize, LiteError> {
+    let writes = engine.kv_local.write_buf.lock_or_recover().ops.clone();
+    let count = writes.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    let source = engine_source(engine);
+    #[cfg(not(target_arch = "wasm32"))]
+    let source = {
+        let mut source = source;
+        source.queue = None;
+        source
+    };
+    source.commit(writes, lease, None, false, count).await?;
+    Ok(count)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "source_tests.rs"]
+mod tests;
+
+pub(crate) async fn flush<S: StorageEngine>(
+    engine: &crate::query::engine::LiteQueryEngine<S>,
+) -> Result<usize, LiteError> {
+    let lease = order(&engine.kv_local, &engine.fts_state.commits).await?;
+    flush_engine(engine, lease).await
+}
+
+pub(crate) async fn read<S: StorageEngine>(
+    engine: &crate::query::engine::LiteQueryEngine<S>,
+) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, LiteError> {
+    engine.fts_state.commits.check_readable()?;
+    let guard = tokio::select! {
+        error = engine.fts_state.commits.fenced() => return Err(error),
+        guard = Arc::clone(&engine.kv_local.source_gate).read_owned() => guard,
+    };
+    engine.fts_state.commits.check_readable()?;
+    Ok(guard)
+}

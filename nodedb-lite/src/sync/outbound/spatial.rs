@@ -20,14 +20,13 @@
 //! from the durable queues. [`ack_insert_keys`] / [`ack_delete_keys`] delete
 //! confirmed entries by key.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nodedb_types::Namespace;
 use tokio::sync::Mutex;
 
-use super::durable_queue::DurableOutboundQueue;
+use super::durable_queue::{DurableOutboundQueue, PendingPayload};
 use super::queue::PendingQueue;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -60,7 +59,6 @@ pub struct PendingSpatialInsert {
     /// Stable idempotent-producer seq for this entry. 0 = not yet assigned;
     /// assigned at first drain and persisted so re-sends after reconnect reuse
     /// the same seq (Origin dedups instead of double-applying).
-    #[serde(default)]
     pub seq: u64,
 }
 
@@ -85,7 +83,6 @@ pub struct PendingSpatialDelete {
     /// Stable idempotent-producer seq for this entry. 0 = not yet assigned;
     /// assigned at first drain and persisted so re-sends after reconnect reuse
     /// the same seq (Origin dedups instead of double-applying).
-    #[serde(default)]
     pub seq: u64,
 }
 
@@ -104,8 +101,6 @@ pub struct SpatialOutbound<S: StorageEngine> {
     durable_inserts: DurableOutboundQueue<S>,
     /// Durable FIFO queue for delete ops.
     durable_deletes: DurableOutboundQueue<S>,
-    /// Shared monotonic ID generator.
-    ids: AtomicU64,
     /// batch_id → durable_key for in-flight insert entries.
     in_flight_inserts: Mutex<HashMap<u64, Vec<u8>>>,
     /// batch_id → durable_key for in-flight delete entries.
@@ -138,7 +133,6 @@ impl<S: StorageEngine> SpatialOutbound<S> {
             staging_deletes: PendingQueue::new(),
             durable_inserts,
             durable_deletes,
-            ids: AtomicU64::new(1),
             in_flight_inserts: Mutex::new(HashMap::new()),
             in_flight_deletes_map: Mutex::new(HashMap::new()),
         })
@@ -178,9 +172,8 @@ impl<S: StorageEngine> SpatialOutbound<S> {
                 return;
             }
         };
-        let batch_id = self.ids.fetch_add(1, Ordering::Relaxed);
         self.staging_inserts.push(PendingSpatialInsert {
-            batch_id,
+            batch_id: 0,
             collection: collection.to_string(),
             field: field.to_string(),
             doc_id: doc_id.to_string(),
@@ -204,9 +197,8 @@ impl<S: StorageEngine> SpatialOutbound<S> {
             );
             return;
         }
-        let batch_id = self.ids.fetch_add(1, Ordering::Relaxed);
         self.staging_deletes.push(PendingSpatialDelete {
-            batch_id,
+            batch_id: 0,
             collection: collection.to_string(),
             field: field.to_string(),
             doc_id: doc_id.to_string(),
@@ -231,17 +223,28 @@ impl<S: StorageEngine> SpatialOutbound<S> {
                 failed_inserts.push(entry);
                 continue;
             }
-            let payload =
-                zerompk::to_msgpack_vec(&entry).map_err(|e| LiteError::Serialization {
-                    detail: format!("spatial insert outbound encode: {e}"),
-                })?;
-            match self.durable_inserts.enqueue(&payload).await {
+            let persisted = async {
+                self.durable_inserts
+                    .prepare(1, |ids| {
+                        ids.iter()
+                            .map(|id| {
+                                let mut pending = entry.clone();
+                                pending.batch_id = *id;
+                                pending.encode()
+                            })
+                            .collect()
+                    })
+                    .await?
+                    .execute()
+                    .await
+            }
+            .await;
+            match persisted {
                 Ok(()) => {}
-                Err(e @ LiteError::Backpressure { .. }) => {
+                Err(e) => {
                     failed_inserts.push(entry);
                     backpressure = Some(e);
                 }
-                Err(e) => return Err(e),
             }
         }
         for entry in failed_inserts.into_iter().rev() {
@@ -256,17 +259,28 @@ impl<S: StorageEngine> SpatialOutbound<S> {
                 failed_deletes.push(entry);
                 continue;
             }
-            let payload =
-                zerompk::to_msgpack_vec(&entry).map_err(|e| LiteError::Serialization {
-                    detail: format!("spatial delete outbound encode: {e}"),
-                })?;
-            match self.durable_deletes.enqueue(&payload).await {
+            let persisted = async {
+                self.durable_deletes
+                    .prepare(1, |ids| {
+                        ids.iter()
+                            .map(|id| {
+                                let mut pending = entry.clone();
+                                pending.batch_id = *id;
+                                pending.encode()
+                            })
+                            .collect()
+                    })
+                    .await?
+                    .execute()
+                    .await
+            }
+            .await;
+            match persisted {
                 Ok(()) => {}
-                Err(e @ LiteError::Backpressure { .. }) => {
+                Err(e) => {
                     failed_deletes.push(entry);
                     backpressure = Some(e);
                 }
-                Err(e) => return Err(e),
             }
         }
         for entry in failed_deletes.into_iter().rev() {
@@ -296,9 +310,10 @@ impl<S: StorageEngine> SpatialOutbound<S> {
         }
         let in_flight = self.in_flight_inserts.lock().await;
         let pairs = self.durable_inserts.drain_batch(limit).await?;
+        let in_flight_keys: HashSet<&[u8]> = in_flight.values().map(Vec::as_slice).collect();
         let mut out = Vec::with_capacity(pairs.len());
         for (key, payload) in pairs {
-            if in_flight.values().any(|k| k == &key) {
+            if in_flight_keys.contains(key.as_slice()) {
                 continue;
             }
             let entry: PendingSpatialInsert =
@@ -325,9 +340,10 @@ impl<S: StorageEngine> SpatialOutbound<S> {
         }
         let in_flight = self.in_flight_deletes_map.lock().await;
         let pairs = self.durable_deletes.drain_batch(limit).await?;
+        let in_flight_keys: HashSet<&[u8]> = in_flight.values().map(Vec::as_slice).collect();
         let mut out = Vec::with_capacity(pairs.len());
         for (key, payload) in pairs {
-            if in_flight.values().any(|k| k == &key) {
+            if in_flight_keys.contains(key.as_slice()) {
                 continue;
             }
             let entry: PendingSpatialDelete =
@@ -373,12 +389,22 @@ impl<S: StorageEngine> SpatialOutbound<S> {
 
     /// Delete the durable insert entries identified by `keys` (Origin ack path).
     pub async fn ack_insert_keys(&self, keys: &[Vec<u8>]) -> Result<(), LiteError> {
-        self.durable_inserts.ack_keys(keys).await
+        for key in keys {
+            self.durable_inserts
+                .retire_spatial_key::<PendingSpatialInsert>(key)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Delete the durable delete entries identified by `keys` (Origin ack path).
     pub async fn ack_delete_keys(&self, keys: &[Vec<u8>]) -> Result<(), LiteError> {
-        self.durable_deletes.ack_keys(keys).await
+        for key in keys {
+            self.durable_deletes
+                .retire_spatial_key::<PendingSpatialDelete>(key)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Update the durable insert payload for `key` with the new seq.
@@ -387,10 +413,9 @@ impl<S: StorageEngine> SpatialOutbound<S> {
         key: &[u8],
         insert: &PendingSpatialInsert,
     ) -> Result<(), LiteError> {
-        let payload = zerompk::to_msgpack_vec(insert).map_err(|e| LiteError::Serialization {
-            detail: format!("spatial insert outbound update encode: {e}"),
-        })?;
-        self.durable_inserts.update_entry(key, &payload).await
+        self.durable_inserts
+            .persist_spatial_stamp(key, insert)
+            .await
     }
 
     /// Update the durable delete payload for `key` with the new seq.
@@ -399,10 +424,19 @@ impl<S: StorageEngine> SpatialOutbound<S> {
         key: &[u8],
         delete: &PendingSpatialDelete,
     ) -> Result<(), LiteError> {
-        let payload = zerompk::to_msgpack_vec(delete).map_err(|e| LiteError::Serialization {
-            detail: format!("spatial delete outbound update encode: {e}"),
-        })?;
-        self.durable_deletes.update_entry(key, &payload).await
+        self.durable_deletes
+            .persist_spatial_stamp(key, delete)
+            .await
+    }
+
+    pub fn seal(&self) {
+        self.durable_inserts.seal();
+        self.durable_deletes.seal();
+    }
+    pub async fn seal_and_drain(&self) {
+        self.seal();
+        self.durable_inserts.seal_and_drain().await;
+        self.durable_deletes.seal_and_drain().await;
     }
 
     /// Number of pending insert entries in durable storage.
@@ -416,156 +450,13 @@ impl<S: StorageEngine> SpatialOutbound<S> {
     }
 }
 
+#[path = "spatial/payload.rs"]
+mod payload;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::pagedb_storage::PagedbStorageMem;
+#[path = "spatial/tests.rs"]
+mod tests;
 
-    fn point_geometry() -> nodedb_types::geometry::SridGeometry {
-        nodedb_types::geometry::SridGeometry::wgs84(nodedb_types::geometry::Geometry::point(
-            1.0, 2.0,
-        ))
-    }
-
-    async fn make_queue() -> SpatialOutbound<PagedbStorageMem> {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        SpatialOutbound::open(storage).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn stage_and_flush_inserts() {
-        let q = make_queue().await;
-        q.stage_insert("places", "loc", "doc1", &point_geometry());
-        q.stage_insert("places", "loc", "doc2", &point_geometry());
-
-        assert_eq!(q.pending_insert_count().await.unwrap(), 0);
-
-        q.flush_staging().await.unwrap();
-
-        let pairs = q.drain_inserts(usize::MAX).await.unwrap();
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0].1.doc_id, "doc1");
-        assert_eq!(pairs[1].1.doc_id, "doc2");
-    }
-
-    #[tokio::test]
-    async fn stage_and_flush_deletes() {
-        let q = make_queue().await;
-        q.stage_delete("places", "loc", "doc1");
-
-        q.flush_staging().await.unwrap();
-
-        let pairs = q.drain_deletes(usize::MAX).await.unwrap();
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].1.doc_id, "doc1");
-    }
-
-    #[tokio::test]
-    async fn ack_insert_keys_removes_entries() {
-        let q = make_queue().await;
-        q.stage_insert("places", "loc", "doc1", &point_geometry());
-        q.stage_insert("places", "loc", "doc2", &point_geometry());
-        q.flush_staging().await.unwrap();
-
-        let pairs = q.drain_inserts(1).await.unwrap();
-        assert_eq!(pairs.len(), 1);
-        let keys: Vec<Vec<u8>> = pairs.into_iter().map(|(k, _)| k).collect();
-        q.ack_insert_keys(&keys).await.unwrap();
-
-        assert_eq!(q.pending_insert_count().await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn ack_delete_keys_removes_entries() {
-        let q = make_queue().await;
-        q.stage_delete("places", "loc", "doc1");
-        q.stage_delete("places", "loc", "doc2");
-        q.flush_staging().await.unwrap();
-
-        let pairs = q.drain_deletes(1).await.unwrap();
-        assert_eq!(pairs.len(), 1);
-        let keys: Vec<Vec<u8>> = pairs.into_iter().map(|(k, _)| k).collect();
-        q.ack_delete_keys(&keys).await.unwrap();
-
-        assert_eq!(q.pending_delete_count().await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn geometry_bytes_round_trip() {
-        let geom = point_geometry();
-        let q = make_queue().await;
-        q.stage_insert("places", "loc", "doc1", &geom);
-        q.flush_staging().await.unwrap();
-        let pairs = q.drain_inserts(usize::MAX).await.unwrap();
-        assert!(!pairs[0].1.geometry_bytes.is_empty());
-        let restored: nodedb_types::geometry::SridGeometry =
-            zerompk::from_msgpack(&pairs[0].1.geometry_bytes)
-                .expect("geometry round-trip deserialise");
-        assert_eq!(geom, restored);
-    }
-
-    /// A projected geometry with Z and M crosses the queue as
-    /// `[srid, geometry, z, m]` and decodes to the same SRID and ordinates.
-    #[tokio::test]
-    async fn srid_and_ordinates_survive_the_queue() {
-        use nodedb_types::geometry::{Geometry, Ordinates, Srid, SridGeometry};
-        let geom = SridGeometry::with_ordinates(
-            Srid::new(32650).unwrap(),
-            Geometry::line_string(vec![[500_000.0, 4_000_000.0], [500_010.0, 4_000_020.0]]),
-            Ordinates::new(Some(vec![12.5, 13.0]), Some(vec![1.0, 2.0])),
-        )
-        .unwrap();
-        let q = make_queue().await;
-        q.stage_insert("sites", "path", "doc1", &geom);
-        q.flush_staging().await.unwrap();
-        let pairs = q.drain_inserts(usize::MAX).await.unwrap();
-        let bytes = &pairs[0].1.geometry_bytes;
-
-        let msg = nodedb_types::sync::wire::SpatialInsertMsg {
-            lite_id: "lite-1".into(),
-            collection: "sites".into(),
-            field: "path".into(),
-            doc_id: "doc1".into(),
-            geometry_bytes: bytes.clone(),
-            batch_id: pairs[0].1.batch_id,
-            producer_id: 1,
-            epoch: 1,
-            seq: 1,
-        };
-        let wire = zerompk::to_msgpack_vec(&msg).unwrap();
-        let back: nodedb_types::sync::wire::SpatialInsertMsg =
-            zerompk::from_msgpack(&wire).unwrap();
-        let restored: SridGeometry = zerompk::from_msgpack(&back.geometry_bytes).unwrap();
-        assert_eq!(restored, geom);
-        assert_eq!(restored.srid.code(), 32650);
-        assert_eq!(restored.ordinates().z(), Some(&[12.5, 13.0][..]));
-        assert_eq!(restored.ordinates().m(), Some(&[1.0, 2.0][..]));
-    }
-
-    #[tokio::test]
-    async fn durable_cap_returns_backpressure() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        let q = SpatialOutbound::open_with_cap(storage, 2).await.unwrap();
-        q.stage_insert("places", "loc", "a", &point_geometry());
-        q.stage_insert("places", "loc", "b", &point_geometry());
-        q.stage_insert("places", "loc", "c", &point_geometry());
-        let err = q.flush_staging().await.unwrap_err();
-        assert!(matches!(err, LiteError::Backpressure { .. }));
-        assert_eq!(q.staging_inserts.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn survives_reload() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        {
-            let q = SpatialOutbound::open(Arc::clone(&storage)).await.unwrap();
-            q.stage_insert("places", "loc", "v1", &point_geometry());
-            q.flush_staging().await.unwrap();
-        }
-        let q = SpatialOutbound::open(Arc::clone(&storage)).await.unwrap();
-        assert_eq!(q.pending_insert_count().await.unwrap(), 1);
-        q.stage_insert("places", "loc", "v2", &point_geometry());
-        q.flush_staging().await.unwrap();
-        assert_eq!(q.pending_insert_count().await.unwrap(), 2);
-    }
-}
+#[cfg(test)]
+#[path = "spatial/persistence_tests.rs"]
+mod persistence_tests;

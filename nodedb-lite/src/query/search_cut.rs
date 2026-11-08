@@ -77,7 +77,7 @@ pub(crate) async fn search_cut<S: StorageEngine>(
             if strict_bitemporal || is_bitemporal(&*engine.storage, collection).await? {
                 return Ok(scope.as_of_ordinal());
             }
-            let detail = if engine.columnar.is_bitemporal(collection) {
+            let detail = if engine.columnar.is_bitemporal(collection)? {
                 format!(
                     "{what} on '{collection}' at {scope:?}: Lite reads no columnar row body \
                      at a cut for an index search"
@@ -105,7 +105,7 @@ pub(crate) async fn collection_is_bitemporal<S: StorageEngine>(
 ) -> Result<bool, LiteError> {
     Ok(is_bitemporal(storage, collection).await?
         || strict.schema(collection).is_some_and(|s| s.bitemporal)
-        || columnar.is_bitemporal(collection))
+        || columnar.is_bitemporal(collection)?)
 }
 
 /// The fields of document `doc_id` of `collection` visible at ordinal `at`.
