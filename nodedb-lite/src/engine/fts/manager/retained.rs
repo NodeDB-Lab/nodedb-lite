@@ -2,9 +2,9 @@
 
 //! Conservative retained-index leases survive retraction and move with publication.
 
+use crate::engine::fts::FtsIndexKey;
 use crate::engine::fts::LiteFtsIndex;
 use crate::error::LiteError;
-use nodedb_fts::IndexScope;
 use nodedb_mem::{EngineId, MemoryGovernor, ReservationToken, ScopedMemory};
 use nodedb_types::{DatabaseId, Surrogate, TenantId};
 use std::collections::HashMap;
@@ -26,7 +26,7 @@ fn memory(governor: Arc<MemoryGovernor>) -> ScopedMemory {
     )
 }
 
-fn overflow(key: &str) -> LiteError {
+fn overflow(key: &FtsIndexKey) -> LiteError {
     LiteError::Backpressure {
         detail: format!(
             "retained full-text index '{key}' exceeds addressable memory. Reduce indexed fields or text"
@@ -42,9 +42,9 @@ fn occurrence_cost(key_len: usize, term_len: usize) -> Option<usize> {
     term_len.checked_mul(4)?.checked_add(per_token)
 }
 
-fn estimate_row(key: &str, tokens: &[String]) -> Result<usize, LiteError> {
+fn estimate_row(key: &FtsIndexKey, tokens: &[String]) -> Result<usize, LiteError> {
     tokens.iter().try_fold(0usize, |bytes, token| {
-        occurrence_cost(key.len(), token.len())
+        occurrence_cost(key.name_bytes(), token.len())
             .and_then(|cost| bytes.checked_add(cost))
             .ok_or_else(|| overflow(key))
     })
@@ -53,7 +53,7 @@ fn estimate_row(key: &str, tokens: &[String]) -> Result<usize, LiteError> {
 impl RetainedIndex {
     pub(super) fn reserve_clone(
         governor: Arc<MemoryGovernor>,
-        key: &str,
+        key: &FtsIndexKey,
         bytes: usize,
     ) -> Result<Self, LiteError> {
         let token = memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure {
@@ -68,18 +68,19 @@ impl RetainedIndex {
     pub(super) fn reserve_history(
         &mut self,
         governor: Arc<MemoryGovernor>,
-        key: &str,
+        key: &FtsIndexKey,
         index: &LiteFtsIndex,
         surrogate: Surrogate,
     ) -> Result<(), LiteError> {
         let bytes = index
             .memtable()
-            .with_scope_postings(0, 0, IndexScope::document(key), |postings| {
+            .with_scope_postings(0, 0, key.scope(), |postings| {
                 let mut bytes = 0usize;
                 for (term, list) in postings {
                     for posting in list.iter().filter(|posting| posting.doc_id == surrogate) {
                         let occurrences = posting.positions.len().max(posting.term_freq as usize);
-                        let cost = occurrence_cost(key.len(), term.len()).unwrap_or(usize::MAX);
+                        let cost =
+                            occurrence_cost(key.name_bytes(), term.len()).unwrap_or(usize::MAX);
                         bytes = bytes.saturating_add(cost.saturating_mul(occurrences));
                     }
                 }
@@ -99,10 +100,10 @@ impl RetainedIndex {
     pub(super) fn reserve_base(
         &mut self,
         governor: Arc<MemoryGovernor>,
-        key: &str,
+        key: &FtsIndexKey,
     ) -> Result<(), LiteError> {
         let bytes = key
-            .len()
+            .name_bytes()
             .checked_mul(4)
             .and_then(|bytes| bytes.checked_add(1024))
             .ok_or_else(|| overflow(key))?;
@@ -113,7 +114,7 @@ impl RetainedIndex {
     pub(super) fn reserve_write(
         &mut self,
         governor: Arc<MemoryGovernor>,
-        key: &str,
+        key: &FtsIndexKey,
         surrogate: Surrogate,
         tokens: &[String],
     ) -> Result<(), LiteError> {
@@ -154,12 +155,16 @@ impl RetainedIndex {
         Ok(())
     }
 
-    pub(super) fn restored(governor: Arc<MemoryGovernor>, key: &str, index: &LiteFtsIndex) -> Self {
-        let mut bytes = 1024usize.saturating_add(key.len().saturating_mul(4));
+    pub(super) fn restored(
+        governor: Arc<MemoryGovernor>,
+        key: &FtsIndexKey,
+        index: &LiteFtsIndex,
+    ) -> Self {
+        let mut bytes = 1024usize.saturating_add(key.name_bytes().saturating_mul(4));
         let mut row_estimated_bytes: HashMap<u32, usize> = HashMap::new();
-        let scope = IndexScope::document(key);
+        let scope = key.scope();
         for term in index.memtable().terms(0, 0, scope) {
-            let cost = occurrence_cost(key.len(), term.len()).unwrap_or(usize::MAX);
+            let cost = occurrence_cost(key.name_bytes(), term.len()).unwrap_or(usize::MAX);
             for posting in index.memtable().get_postings(0, 0, scope, &term) {
                 let occurrences = if posting.positions.is_empty() {
                     posting.term_freq as usize
@@ -191,6 +196,7 @@ impl RetainedIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::fts::manager::index_key;
     use nodedb_mem::{EngineLimits, GovernorConfig};
 
     #[test]
@@ -203,14 +209,21 @@ mod tests {
             .unwrap(),
         );
         let mut lease = RetainedIndex::default();
-        lease.reserve_base(Arc::clone(&governor), "docs").unwrap();
         lease
-            .reserve_write(Arc::clone(&governor), "docs", Surrogate(1), &["x".into()])
+            .reserve_base(Arc::clone(&governor), &index_key("docs", ""))
+            .unwrap();
+        lease
+            .reserve_write(
+                Arc::clone(&governor),
+                &index_key("docs", ""),
+                Surrogate(1),
+                &["x".into()],
+            )
             .unwrap();
         assert!(matches!(
             lease.reserve_write(
                 Arc::clone(&governor),
-                "docs",
+                &index_key("docs", ""),
                 Surrogate(1000),
                 &["x".into()]
             ),
@@ -223,7 +236,12 @@ mod tests {
             .unwrap()
             .allocated;
         lease
-            .reserve_write(Arc::clone(&governor), "docs", Surrogate(1), &["x".into()])
+            .reserve_write(
+                Arc::clone(&governor),
+                &index_key("docs", ""),
+                Surrogate(1),
+                &["x".into()],
+            )
             .unwrap();
         assert_eq!(
             governor
@@ -339,7 +357,8 @@ mod tests {
         index
             .index_analyzed_document(0, 0, "docs", Surrogate(1), &tokens)
             .unwrap();
-        let mut lease = RetainedIndex::restored(Arc::clone(&governor), "docs", &index);
+        let mut lease =
+            RetainedIndex::restored(Arc::clone(&governor), &index_key("docs", ""), &index);
         let before = governor
             .snapshot()
             .into_iter()
@@ -347,7 +366,12 @@ mod tests {
             .unwrap()
             .allocated;
         lease
-            .reserve_write(Arc::clone(&governor), "docs", Surrogate(1), &tokens)
+            .reserve_write(
+                Arc::clone(&governor),
+                &index_key("docs", ""),
+                Surrogate(1),
+                &tokens,
+            )
             .unwrap();
         assert_eq!(
             governor
@@ -363,7 +387,12 @@ mod tests {
             .unwrap();
         assert!(diverse.len() > tokens.len());
         lease
-            .reserve_write(Arc::clone(&governor), "docs", Surrogate(1), &diverse)
+            .reserve_write(
+                Arc::clone(&governor),
+                &index_key("docs", ""),
+                Surrogate(1),
+                &diverse,
+            )
             .unwrap();
         assert!(
             governor
@@ -408,7 +437,11 @@ mod tests {
                 .allocated,
             base
         );
-        assert!(manager.indices["docs"].memtable().is_empty());
+        assert!(
+            manager.indices[&index_key("docs", "")]
+                .memtable()
+                .is_empty()
+        );
     }
 
     #[test]

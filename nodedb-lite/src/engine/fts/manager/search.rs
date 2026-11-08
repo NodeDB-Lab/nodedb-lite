@@ -3,12 +3,13 @@
 //! BM25 read side of [`FtsCollectionManager`]: index resolution, ranked
 //! search, allowed-set search, and the all-documents score scan.
 
+use crate::engine::fts::FtsIndexKey;
 use std::collections::{HashMap, HashSet};
 
+use nodedb_fts::FtsSearchParams;
 use nodedb_fts::TextSearchResult;
 use nodedb_fts::backend::FtsBackend;
 use nodedb_fts::posting::QueryMode as FtsQueryMode;
-use nodedb_fts::{FtsSearchParams, IndexScope};
 use nodedb_types::text_search::{QueryMode, TextSearchParams};
 
 use super::registry::{FtsCollectionManager, FtsResult, index_key, read_err, search_err};
@@ -22,7 +23,7 @@ pub(super) fn fts_mode(mode: QueryMode) -> FtsQueryMode {
 
 /// An index resolved for one read: its key and the index itself.
 pub(super) struct Resolved<'a> {
-    pub key: String,
+    pub key: FtsIndexKey,
     pub idx: &'a LiteFtsIndex,
 }
 
@@ -80,7 +81,7 @@ impl FtsCollectionManager {
     ) -> Result<Vec<TextSearchResult>, LiteError> {
         index
             .idx
-            .search(0, 0, &index.key, params)
+            .search(0, 0, index.key.scope(), params)
             .map_err(|e| search_err(collection, e))
     }
 
@@ -194,12 +195,7 @@ impl FtsCollectionManager {
             let held = index
                 .idx
                 .backend()
-                .read_doc_length(
-                    0,
-                    0,
-                    IndexScope::document(&index.key),
-                    nodedb_types::Surrogate(sur),
-                )
+                .read_doc_length(0, 0, index.key.scope(), nodedb_types::Surrogate(sur))
                 .map_err(|e| read_err(collection, e))?
                 .is_some();
             if held {

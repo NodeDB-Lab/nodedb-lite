@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 
-use nodedb_fts::IndexScope;
 use nodedb_fts::posting::QueryMode as FtsQueryMode;
 use nodedb_types::Surrogate;
 use nodedb_types::text_search::TextSearchParams;
@@ -18,14 +17,12 @@ pub(super) type TermPositions = HashMap<Surrogate, Vec<u32>>;
 
 /// Postings of `term` in the resolved index, as document → positions.
 ///
-/// The resolved index key is the memtable collection, with the
-/// whole-document scope. Lite is single-database and single-tenant, so both
-/// ids are 0.
+/// Postings use the exact collection and field. Both database and tenant IDs are zero.
 pub(super) fn term_positions(index: &Resolved<'_>, term: &str) -> TermPositions {
     index
         .idx
         .memtable()
-        .get_postings(0, 0, IndexScope::document(&index.key), term)
+        .get_postings(0, 0, index.key.scope(), term)
         .into_iter()
         .map(|p| (p.doc_id, p.positions))
         .collect()
@@ -82,7 +79,7 @@ impl FtsCollectionManager {
         let phrase = terms.join(" ");
         let tokens = index
             .idx
-            .analyze_for_collection(0, 0, &index.key, &phrase)
+            .analyze_for_collection(0, 0, index.key.collection(), &phrase)
             .map_err(|e| read_err(collection, e))?;
         if tokens.is_empty() {
             return Ok(Vec::new());

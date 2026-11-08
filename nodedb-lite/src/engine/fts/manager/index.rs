@@ -3,6 +3,7 @@
 //! Write side of [`FtsCollectionManager`]: whole-document, per-field, and
 //! schemaless-document indexing, removal, and the Origin surrogate map.
 
+use crate::engine::fts::FtsIndexKey;
 use std::collections::{HashMap, HashSet};
 
 use nodedb_fts::UNVERSIONED;
@@ -21,9 +22,7 @@ pub fn whole_document_text(fields: &HashMap<String, Value>) -> String {
 impl FtsCollectionManager {
     // ── Schemaless documents ──────────────────────────────────────────────────
 
-    /// Index a schemaless document: its whole-document text under the bare
-    /// `"{collection}"` key and each top-level string field under
-    /// `"{collection}:{field}"`.
+    /// Index whole-document text and each top-level string field in separate scopes.
     ///
     /// Replaces whatever the document held before. The document is retracted
     /// from every other field index of the collection, so a field it no longer
@@ -57,7 +56,7 @@ impl FtsCollectionManager {
         let whole = index_key(collection, "");
         self.index_text(collection, &whole, doc_id, &text, ordinal)?;
 
-        let mut indexed: HashSet<String> = HashSet::new();
+        let mut indexed: HashSet<FtsIndexKey> = HashSet::new();
         let mut pairs = Vec::with_capacity(texts.len());
         for (field, value) in texts {
             if field.is_empty() {
@@ -106,7 +105,6 @@ impl FtsCollectionManager {
 
     /// Index `text` as a document's whole-document entry.
     ///
-    /// The document is stored under the bare `"{collection}"` key.
     /// Calling again with the same `doc_id` replaces the previous entry.
     ///
     /// Empty text is a removal, not a no-op: a document updated until it has
@@ -135,7 +133,7 @@ impl FtsCollectionManager {
 
     /// Index a single field value for a document.
     ///
-    /// Key is `"{collection}:{field}"`. Calling again with the same `doc_id`
+    /// Calling again with the same collection, field, and `doc_id`
     /// replaces the previous entry (upsert semantics).
     ///
     /// Empty text is a removal, not a no-op: clearing a field must stop the
@@ -179,7 +177,7 @@ impl FtsCollectionManager {
     fn index_text(
         &mut self,
         collection: &str,
-        key: &str,
+        key: &FtsIndexKey,
         doc_id: &str,
         text: &str,
         ordinal: i64,
@@ -191,7 +189,7 @@ impl FtsCollectionManager {
         if !self.indices.contains_key(key) {
             let mut retained = super::retained::RetainedIndex::default();
             retained.reserve_base(std::sync::Arc::clone(&self.governor), key)?;
-            let fresh = self.new_index_for(collection, key)?;
+            let fresh = self.new_index_for(key)?;
             self.indices.insert(key.to_owned(), fresh);
             self.retained.insert(key.to_owned(), retained);
         }
@@ -204,7 +202,7 @@ impl FtsCollectionManager {
                     format!("index '{key}' vanished before analysis"),
                 )
             })?
-            .analyze_for_collection(0, 0, key, text)
+            .analyze_for_collection(0, 0, key.collection(), text)
             .map_err(|error| fts_err(collection, error))?;
         self.retained
             .get_mut(key)
@@ -231,7 +229,7 @@ impl FtsCollectionManager {
     fn retract(
         &mut self,
         collection: &str,
-        key: &str,
+        key: &FtsIndexKey,
         doc_id: &str,
         ordinal: i64,
     ) -> Result<(), LiteError> {
@@ -287,6 +285,7 @@ mod tests {
 
     use super::super::registry::test_governor;
     use super::FtsCollectionManager;
+    use crate::engine::fts::manager::index_key;
 
     fn doc(pairs: &[(&str, &str)]) -> HashMap<String, Value> {
         pairs
@@ -327,7 +326,7 @@ mod tests {
             .expect("index update must succeed");
         assert!(
             !mgr.indices
-                .get("col:title")
+                .get(&index_key("col", "title"))
                 .expect("field index exists")
                 .memtable()
                 .is_empty(),
@@ -338,7 +337,7 @@ mod tests {
             .expect("index update must succeed");
         assert!(
             mgr.indices
-                .get("col:title")
+                .get(&index_key("col", "title"))
                 .expect("field index exists")
                 .memtable()
                 .is_empty(),

@@ -3,12 +3,14 @@ pub(crate) mod catalog;
 pub mod checkpoint;
 pub(crate) mod coordinator;
 pub(crate) mod critical;
+pub mod key;
 pub(crate) mod maintain;
 pub mod manager;
 pub(crate) mod rebuild;
 pub mod search;
 pub mod state;
 
+pub use key::FtsIndexKey;
 pub use manager::FtsCollectionManager;
 pub(crate) use search::{TextSearchRequest, run_text_search, run_text_search_at};
 pub use state::{FtsState, LiteFtsIndex};

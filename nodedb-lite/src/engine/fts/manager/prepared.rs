@@ -2,6 +2,7 @@
 
 //! Collection candidates preserve live postings and every retained text version.
 
+use crate::engine::fts::FtsIndexKey;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ pub(crate) struct PreparedCollectionMutation {
     forward: HashMap<String, u32>,
     reverse: HashMap<u32, String>,
     next_surrogate: u32,
-    system_key: String,
+    system_key: FtsIndexKey,
 }
 
 impl FtsCollectionManager {

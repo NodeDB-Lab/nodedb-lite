@@ -12,8 +12,7 @@ use crate::storage::engine::StorageEngine;
 use crate::nodedb::core::types::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Load declarations before reading compatible posting artifacts.
-    /// Incomplete or outdated checkpoints rebuild from authoritative sources.
+    /// Check every saved artifact before selecting compatible posting state.
     pub(in crate::nodedb::core::open) async fn restore_fts_indices(
         storage: &Arc<S>,
         governor: &Arc<MemoryGovernor>,
@@ -21,45 +20,33 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut mgr = crate::engine::fts::FtsCollectionManager::new(Arc::clone(governor));
         let declarations = crate::engine::fts::catalog::load_declarations(storage.as_ref()).await?;
         mgr.load_declarations(declarations);
-        if !crate::engine::fts::checkpoint::checkpoint_compatible(
+        let compatible = crate::engine::fts::checkpoint::checkpoint_compatible(
             storage.as_ref(),
             &mgr.declaration_revisions(),
         )
-        .await?
-        {
-            mgr.ensure_declaration_indices()?;
-            return Ok((mgr, false));
+        .await?;
+        let restored = if compatible {
+            crate::engine::fts::checkpoint::restore_fts(storage.as_ref(), Arc::clone(governor))
+                .await?
+        } else {
+            crate::engine::fts::checkpoint::restore_fts_with_mode(
+                storage.as_ref(),
+                Arc::clone(governor),
+                false,
+            )
+            .await?
+        };
+        let complete = compatible && !restored.indices.is_empty() && restored.per_field_layout;
+        if complete {
+            mgr.load_checkpoint(
+                restored.indices,
+                restored.id_to_surrogate,
+                restored.surrogate_to_id,
+                restored.next_surrogate,
+            );
         }
-
-        match crate::engine::fts::checkpoint::restore_fts(storage.as_ref(), Arc::clone(governor))
-            .await
-        {
-            Ok(restored) if !restored.indices.is_empty() => {
-                let complete = restored.per_field_layout;
-                mgr.load_checkpoint(
-                    restored.indices,
-                    restored.id_to_surrogate,
-                    restored.surrogate_to_id,
-                    restored.next_surrogate,
-                );
-                mgr.ensure_declaration_indices()?;
-                Ok((mgr, complete))
-            }
-            // No checkpoint found — caller will rebuild from CRDT state.
-            Ok(_) => {
-                mgr.ensure_declaration_indices()?;
-                Ok((mgr, false))
-            }
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "FTS checkpoint restore failed — starting with empty index; \
-                     will rebuild from CRDT state on cold open"
-                );
-                mgr.ensure_declaration_indices()?;
-                Ok((mgr, false))
-            }
-        }
+        mgr.ensure_declaration_indices()?;
+        Ok((mgr, complete))
     }
 }
 
@@ -200,7 +187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incomplete_checkpoint_skips_obsolete_posting_artifacts() {
+    async fn incomplete_checkpoint_refuses_invalid_artifacts_without_rewriting_them() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("incomplete_text.db");
         let db = open(&path).await;
@@ -222,10 +209,18 @@ mod tests {
         db.shutdown().await;
         drop(db);
 
-        let reopened = open(&path).await;
+        let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+            .await
+            .unwrap();
+        let saved = storage.scan_prefix(Namespace::Fts, b"").await.unwrap();
+        let error = NodeDbLite::open_with_config(storage.clone(), config())
+            .await
+            .err()
+            .expect("untrusted artifacts still require unambiguous identities");
+        assert!(error.to_string().contains("export and rebuild"), "{error}");
         assert_eq!(
-            hits(&reopened, "articles", "recoverabletoken").await,
-            ["one"]
+            storage.scan_prefix(Namespace::Fts, b"").await.unwrap(),
+            saved
         );
     }
 

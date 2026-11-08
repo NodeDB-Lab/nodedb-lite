@@ -56,9 +56,14 @@ fn prepared_collection_preserves_untouched_documents_and_historical_tokens() {
     assert!(hits(&manager, "beta").is_empty());
     let surrogate = manager.lookup_surrogate("changed").unwrap();
     for (at, expected) in [(15, "alpha"), (25, "beta")] {
-        let view = super::versioned::cut_view_at("docs", &manager.indices["docs"], "docs", at)
-            .unwrap()
-            .unwrap();
+        let view = super::versioned::cut_view_at(
+            "docs",
+            &manager.indices[&super::index_key("docs", "")],
+            &super::index_key("docs", ""),
+            at,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(view.doc(surrogate).unwrap().tokens, [expected]);
     }
 }

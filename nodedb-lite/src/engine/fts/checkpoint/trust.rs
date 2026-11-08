@@ -83,9 +83,10 @@ pub(crate) async fn checkpoint_compatible<S: StorageEngine>(
     let Some(bytes) = storage.get(Namespace::Meta, KEY).await? else {
         return Ok(false);
     };
-    let Ok(state) = zerompk::from_msgpack::<CheckpointState>(&bytes) else {
-        return Ok(false);
-    };
+    let state: CheckpointState =
+        super::payload::decode(KEY, &bytes).map_err(|error| LiteError::Serialization {
+            detail: error.to_string(),
+        })?;
     if state.format_version != FORMAT
         || state.semantics_version != SEMANTICS
         || !state.complete

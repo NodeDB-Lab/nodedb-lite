@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use nodedb_fts::backend::FtsBackend;
 use nodedb_fts::posting::QueryMode as FtsQueryMode;
-use nodedb_fts::{FtsSearchParams, IndexScope, StagedView, TextSearchResult};
+use nodedb_fts::{FtsSearchParams, StagedView, TextSearchResult};
 use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::{Surrogate, SurrogateBitmap};
 
@@ -42,7 +42,7 @@ fn staged_query(
 ) -> Result<Vec<TextSearchResult>, LiteError> {
     index
         .idx
-        .search_staged(0, 0, index.key.as_str(), params, staged)
+        .search_staged(0, 0, index.key.scope(), params, staged)
         .map_err(|e| search_err(collection, e))
 }
 
@@ -76,7 +76,7 @@ impl FtsCollectionManager {
         staged: Option<&StagedView>,
         allowed: &SurrogateBitmap,
     ) -> Result<Vec<Surrogate>, LiteError> {
-        let scope = IndexScope::document(&index.key);
+        let scope = index.key.scope();
         let mut members = Vec::new();
         for surrogate in allowed.iter() {
             let ended = staged.is_some_and(|view| view.doc(surrogate).is_some());
@@ -194,7 +194,7 @@ impl FtsCollectionManager {
         let phrase = terms.join(" ");
         let tokens = index
             .idx
-            .analyze_for_collection(0, 0, &index.key, &phrase)
+            .analyze_for_collection(0, 0, index.key.collection(), &phrase)
             .map_err(|e| read_err(collection, e))?;
         if tokens.is_empty() {
             return Ok(Vec::new());

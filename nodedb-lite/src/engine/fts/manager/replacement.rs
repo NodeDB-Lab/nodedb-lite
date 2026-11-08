@@ -2,6 +2,7 @@
 
 //! Private collection candidates reserve IDs from the live manager.
 
+use crate::engine::fts::FtsIndexKey;
 use nodedb_fts::UNVERSIONED;
 use nodedb_mem::MemoryGovernor;
 use nodedb_types::{Surrogate, Value};
@@ -17,9 +18,9 @@ use crate::error::LiteError;
 pub(crate) struct CollectionReplacement {
     pub(super) collection: String,
     pub(super) record: SearchDeclarationRecord,
-    pub(super) indices: HashMap<String, LiteFtsIndex>,
+    pub(super) indices: HashMap<FtsIndexKey, LiteFtsIndex>,
     pub(super) governor: Arc<MemoryGovernor>,
-    pub(super) retained: HashMap<String, super::retained::RetainedIndex>,
+    pub(super) retained: HashMap<FtsIndexKey, super::retained::RetainedIndex>,
     pub(super) defaults: (String, bool),
 }
 
@@ -126,7 +127,7 @@ impl CollectionReplacement {
         let texts = super::fields::selected_texts(fields, self.record.declaration.as_ref());
         let whole = super::fields::joined_text(&texts);
         self.index_text("", surrogate, &whole, ordinal)?;
-        let mut written: HashSet<String> = HashSet::from([index_key(&self.collection, "")]);
+        let mut written: HashSet<FtsIndexKey> = HashSet::from([index_key(&self.collection, "")]);
         for (field, text) in texts {
             if !field.is_empty() {
                 self.index_text(field, surrogate, text, ordinal)?;
@@ -150,7 +151,7 @@ impl CollectionReplacement {
     fn retract_except(
         &mut self,
         surrogate: Surrogate,
-        kept: &HashSet<String>,
+        kept: &HashSet<FtsIndexKey>,
         ordinal: i64,
     ) -> Result<(), LiteError> {
         for (key, index) in self.indices.iter_mut() {
@@ -197,7 +198,7 @@ impl CollectionReplacement {
                     format!("candidate index '{key}' is absent"),
                 )
             })?
-            .analyze_for_collection(0, 0, &key, text)
+            .analyze_for_collection(0, 0, key.collection(), text)
             .map_err(|error| fts_err(&self.collection, error))?;
         self.retained
             .get_mut(&key)
@@ -231,10 +232,10 @@ impl CollectionReplacement {
             let index = resident_index(Arc::clone(&self.governor));
             let (analyzer, fuzzy) = (&self.defaults.0, self.defaults.1);
             index
-                .set_collection_analyzer(0, 0, &key, analyzer)
+                .set_collection_analyzer(0, 0, key.collection(), analyzer)
                 .map_err(|error| fts_err(&self.collection, error))?;
             index
-                .set_collection_fuzzy(0, 0, &key, fuzzy)
+                .set_collection_fuzzy(0, 0, key.collection(), fuzzy)
                 .map_err(|error| fts_err(&self.collection, error))?;
             self.indices.insert(key.clone(), index);
             self.retained.insert(key, retained);

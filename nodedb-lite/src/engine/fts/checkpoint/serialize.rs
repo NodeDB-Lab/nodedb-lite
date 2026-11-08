@@ -14,8 +14,9 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::format::{
     COLLECTIONS_KEY, DB, FtsSurrogateState, LAYOUT_KEY, LAYOUT_PER_FIELD, META_SUBKEYS,
-    PostingsBlob, SURROGATES_KEY, TID, compact_to_ser, doclens_key, meta_key, scoped_term_prefix,
+    PostingsBlob, SURROGATES_KEY, TID, compact_to_ser, doclens_key, meta_key,
 };
+use crate::engine::fts::key::FtsIndexKey;
 use crate::storage::engine::WriteOp;
 
 fn put(key: Vec<u8>, value: Vec<u8>) -> WriteOp {
@@ -30,17 +31,15 @@ fn to_msgpack<T: zerompk::ToMessagePack>(value: &T) -> NodeDbResult<Vec<u8>> {
     zerompk::to_msgpack_vec(value).map_err(|e| NodeDbError::serialization("msgpack", e))
 }
 
-/// Serialize all term postings of `idx` into one msgpack blob. Each stored
-/// term carries the [`scoped_term_prefix`] of `index_key`.
+/// Serialize bare term postings under their enclosing structured index identity.
 ///
 /// Returns `None` if the memtable has no terms (empty index — nothing to write).
 fn serialize_postings_blob(
-    index_key: &str,
+    index_key: &FtsIndexKey,
     idx: &FtsIndex<MemoryBackend>,
 ) -> NodeDbResult<Option<Vec<u8>>> {
     let mt = idx.memtable();
-    let scope = IndexScope::document(index_key);
-    let prefix = scoped_term_prefix(index_key);
+    let scope = index_key.scope();
     let mut entries: PostingsBlob = Vec::new();
 
     for term in mt.terms(DB, TID, scope) {
@@ -48,12 +47,14 @@ fn serialize_postings_blob(
         if postings.is_empty() {
             continue;
         }
-        entries.push((
-            format!("{prefix}{term}"),
-            postings.iter().map(compact_to_ser).collect(),
-        ));
+        entries.push((term, {
+            let mut values: Vec<_> = postings.iter().map(compact_to_ser).collect();
+            values.sort_by_key(|value| value.0);
+            values
+        }));
     }
 
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
     if entries.is_empty() {
         return Ok(None);
     }
@@ -62,12 +63,12 @@ fn serialize_postings_blob(
 
 /// Collect KV `WriteOp`s for doc-lengths and meta blobs (always on B+ tree).
 fn metadata_ops_for_index(
-    index_key: &str,
+    index_key: &FtsIndexKey,
     idx: &FtsIndex<MemoryBackend>,
     ops: &mut Vec<WriteOp>,
 ) -> NodeDbResult<()> {
     let mt = idx.memtable();
-    let scope = IndexScope::document(index_key);
+    let scope = index_key.scope();
 
     // ── Doc lengths (per-doc lengths needed by BM25 scoring) ─────────────────
     let mut surrogates: Vec<u32> = mt
@@ -92,21 +93,25 @@ fn metadata_ops_for_index(
             doclens.push((s, len));
         }
     }
-    if !doclens.is_empty() {
-        ops.push(put(
-            doclens_key(index_key).into_bytes(),
-            to_msgpack(&doclens)?,
-        ));
-    }
+    ops.push(put(doclens_key(index_key)?, to_msgpack(&doclens)?));
 
     // ── Meta blobs (fieldnorms, analyzer, language) ───────────────────────────
     for &subkey in META_SUBKEYS {
         if let Some(data) = idx
             .backend()
-            .read_meta(DB, TID, scope, subkey)
+            .read_meta(
+                DB,
+                TID,
+                if subkey == "fieldnorms" {
+                    scope
+                } else {
+                    IndexScope::document(index_key.collection())
+                },
+                subkey,
+            )
             .map_err(|e| NodeDbError::storage(format!("fts meta read: {e}")))?
         {
-            ops.push(put(meta_key(index_key, subkey).into_bytes(), data));
+            ops.push(put(meta_key(index_key, subkey)?, data));
         }
     }
 
@@ -114,14 +119,14 @@ fn metadata_ops_for_index(
 }
 
 /// `(index_key, blob)` posting segments of one checkpoint.
-type SegmentWrites = Vec<(String, Vec<u8>)>;
+pub(crate) type SegmentWrites = Vec<(FtsIndexKey, Vec<u8>)>;
 
 /// Serialize FTS state into write ops (no I/O, safe to call while holding a
 /// mutex guard). Returns `(kv_ops, segment_writes)`. The caller writes
 /// `segment_writes` through `FtsSegmentExt::write_fts_segment` when the
 /// backend has one.
 pub(crate) fn serialize_fts(
-    indices: &HashMap<String, FtsIndex<MemoryBackend>>,
+    indices: &HashMap<FtsIndexKey, FtsIndex<MemoryBackend>>,
     id_to_surrogate: &HashMap<String, u32>,
     next_surrogate: u32,
 ) -> NodeDbResult<(Vec<WriteOp>, SegmentWrites)> {
@@ -129,7 +134,11 @@ pub(crate) fn serialize_fts(
     let mut segment_writes: SegmentWrites = Vec::new();
 
     // ── Collection list, layout version, surrogate maps ──────────────────────
-    let index_keys: Vec<String> = indices.keys().cloned().collect();
+    let mut index_keys: Vec<_> = indices
+        .keys()
+        .map(|key| (key.collection(), key.field()))
+        .collect();
+    index_keys.sort_unstable();
     ops.push(put(COLLECTIONS_KEY.to_vec(), to_msgpack(&index_keys)?));
     ops.push(put(LAYOUT_KEY.to_vec(), vec![LAYOUT_PER_FIELD]));
     let surrogate_state = FtsSurrogateState {

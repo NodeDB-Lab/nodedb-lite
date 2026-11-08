@@ -6,6 +6,8 @@
 
 mod cut;
 mod fields;
+#[cfg(test)]
+mod identity_tests;
 pub mod index;
 pub mod phrase;
 mod policy;

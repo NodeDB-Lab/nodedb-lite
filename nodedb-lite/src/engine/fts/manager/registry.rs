@@ -5,8 +5,7 @@
 //!
 //! Wraps `nodedb_fts::FtsIndex<MemoryBackend>` with per-collection management:
 //! - Incremental insert/remove on document put/delete
-//! - Per-collection keying: `"{collection}:{field}"` per field, plus the bare
-//!   `"{collection}"` for the whole-document index
+//! - Exact collection and field identities, including the whole-document index
 //! - BM25 search delegated directly to nodedb-fts (BMW, analyzers, fuzzy)
 //! - Persistent: checkpoint serialized to `Namespace::Fts` on `flush()`,
 //!   restored on `NodeDbLite::open` without re-tokenizing source documents.
@@ -22,7 +21,7 @@ use nodedb_fts::lsm::memtable::MemtableConfig;
 use nodedb_mem::MemoryGovernor;
 use nodedb_types::Surrogate;
 
-use crate::engine::fts::LiteFtsIndex;
+use crate::engine::fts::{FtsIndexKey, LiteFtsIndex};
 use crate::error::LiteError;
 
 /// A resolved FTS result with the original string doc_id restored.
@@ -32,25 +31,13 @@ pub struct FtsResult {
     pub fuzzy: bool,
 }
 
-/// Index key for `field` of `collection`. An empty `field` names the
-/// whole-document index.
-///
-/// The whole-document key is the bare collection name. Every field key
-/// carries a `:` after the collection name, so no non-empty field name —
-/// `_doc` included — can produce the whole-document key.
-pub fn index_key(collection: &str, field: &str) -> String {
-    if field.is_empty() {
-        collection.to_owned()
-    } else {
-        format!("{collection}:{field}")
-    }
+/// Exact index identity. An empty field names the whole-document index.
+pub fn index_key(collection: &str, field: &str) -> FtsIndexKey {
+    FtsIndexKey::new(collection, field)
 }
 
-/// Whether index `key` belongs to `collection`: its whole-document key or
-/// one of its `"{collection}:{field}"` keys.
-pub(crate) fn key_of_collection(key: &str, collection: &str) -> bool {
-    key.strip_prefix(collection)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+pub(crate) fn key_of_collection(key: &FtsIndexKey, collection: &str) -> bool {
+    key.collection() == collection
 }
 
 /// Create an index that keeps every posting in its memtable.
@@ -108,15 +95,13 @@ pub(in crate::engine::fts) fn read_err(collection: &str, e: impl Display) -> Lit
 /// Manages per-collection (and per-field) in-memory full-text search indexes.
 ///
 /// Each `(collection, field)` pair gets its own `FtsIndex<MemoryBackend>`.
-/// The bare `"{collection}"` key holds whole-document text (all string
-/// fields concatenated), searched when a caller names no field.
+/// An empty field names whole-document text, searched when no field is supplied.
 pub struct FtsCollectionManager {
-    pub(super) retained: HashMap<String, super::retained::RetainedIndex>,
+    pub(super) retained: HashMap<FtsIndexKey, super::retained::RetainedIndex>,
     pub(super) declarations:
         std::collections::BTreeMap<String, crate::engine::fts::catalog::SearchDeclarationRecord>,
-    /// Key: `"{collection}:{field}"` → FTS index.
-    /// Whole-document index uses the bare key `"{collection}"`.
-    pub(in crate::engine::fts) indices: HashMap<String, FtsIndex<MemoryBackend>>,
+    /// Exact collection and field identity → FTS index.
+    pub(in crate::engine::fts) indices: HashMap<FtsIndexKey, FtsIndex<MemoryBackend>>,
     /// Forward map: original string doc_id → dense u32 surrogate.
     ///
     /// Surrogates **must** be dense (0, 1, 2, …) because `nodedb_fts::Memtable`
@@ -223,18 +208,18 @@ impl FtsCollectionManager {
         self.indices.is_empty()
     }
 
-    /// Number of distinct collection prefixes with active indexes.
+    /// Number of distinct collections with active indexes.
     pub fn collection_count(&self) -> usize {
         self.indices
             .keys()
-            .map(|k| k.split(':').next().unwrap_or(k.as_str()))
+            .map(FtsIndexKey::collection)
             .collect::<HashSet<_>>()
             .len()
     }
 
     /// Keys of every index belonging to `collection`, per-field and
     /// whole-document alike.
-    pub(in crate::engine::fts) fn collection_keys(&self, collection: &str) -> Vec<String> {
+    pub(in crate::engine::fts) fn collection_keys(&self, collection: &str) -> Vec<FtsIndexKey> {
         self.indices
             .keys()
             .filter(|k| key_of_collection(k, collection))
@@ -261,7 +246,7 @@ impl FtsCollectionManager {
     pub(crate) fn checkpoint_data(
         &self,
     ) -> (
-        &HashMap<String, FtsIndex<MemoryBackend>>,
+        &HashMap<FtsIndexKey, FtsIndex<MemoryBackend>>,
         &HashMap<String, u32>,
         u32,
     ) {
@@ -272,7 +257,7 @@ impl FtsCollectionManager {
     /// `restore_fts_indices` when a valid checkpoint is found.
     pub(crate) fn load_checkpoint(
         &mut self,
-        indices: HashMap<String, FtsIndex<MemoryBackend>>,
+        indices: HashMap<FtsIndexKey, FtsIndex<MemoryBackend>>,
         id_to_surrogate: HashMap<String, u32>,
         surrogate_to_id: HashMap<u32, String>,
         next_surrogate: u32,
@@ -322,18 +307,16 @@ mod tests {
     #[test]
     fn no_field_name_produces_the_whole_document_key() {
         let whole = index_key("col", "");
-        assert_eq!(whole, "col");
         for field in ["_doc", ":", "doc", "col"] {
             assert_ne!(index_key("col", field), whole, "field {field:?}");
         }
-        assert_eq!(index_key("col", "_doc"), "col:_doc");
     }
 
     #[test]
     fn keys_are_owned_by_their_collection_only() {
-        assert!(key_of_collection("col", "col"));
-        assert!(key_of_collection("col:title", "col"));
-        assert!(!key_of_collection("column", "col"));
-        assert!(!key_of_collection("column:title", "col"));
+        assert!(key_of_collection(&index_key("col", ""), "col"));
+        assert!(key_of_collection(&index_key("col", "title"), "col"));
+        assert!(!key_of_collection(&index_key("column", ""), "col"));
+        assert!(!key_of_collection(&index_key("col:title", ""), "col"));
     }
 }

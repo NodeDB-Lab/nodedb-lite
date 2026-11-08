@@ -8,24 +8,24 @@
 //! [`UNVERSIONED`] keeps no history. The logic lives in
 //! `nodedb_fts::history`. This module runs it over a resident index.
 
+use crate::engine::fts::FtsIndexKey;
 use std::collections::HashSet;
 
+use nodedb_fts::StagedView;
 use nodedb_fts::backend::FtsBackend;
 use nodedb_fts::history::{self, HistoryDoc, TextCut, UNVERSIONED};
-use nodedb_fts::{IndexScope, StagedView};
 use nodedb_types::Surrogate;
 
 use super::registry::{FtsCollectionManager, fts_err, read_err};
 use crate::engine::fts::LiteFtsIndex;
 use crate::error::LiteError;
 
-/// The history address of `surrogate` in index `key`. Lite keys each index
-/// by its own name, with both scope ids 0.
-fn history_doc(key: &str, surrogate: Surrogate) -> HistoryDoc<'_> {
+/// The history address uses the exact collection and field, with both scope IDs zero.
+fn history_doc(key: &FtsIndexKey, surrogate: Surrogate) -> HistoryDoc<'_> {
     HistoryDoc {
         database_id: 0,
         tid: 0,
-        index: IndexScope::document(key),
+        index: key.scope(),
         surrogate,
     }
 }
@@ -33,9 +33,9 @@ fn history_doc(key: &str, surrogate: Surrogate) -> HistoryDoc<'_> {
 /// The analyzed tokens `surrogate` holds in index `key`, in position order.
 /// A posting without positions adds its term once per occurrence, after the
 /// placed tokens.
-fn indexed_tokens(idx: &LiteFtsIndex, key: &str, surrogate: Surrogate) -> Vec<String> {
+fn indexed_tokens(idx: &LiteFtsIndex, key: &FtsIndexKey, surrogate: Surrogate) -> Vec<String> {
     idx.memtable()
-        .with_scope_postings(0, 0, IndexScope::document(key), |postings| {
+        .with_scope_postings(0, 0, key.scope(), |postings| {
             let mut placed: Vec<(u32, &str)> = Vec::new();
             let mut unplaced: Vec<&str> = Vec::new();
             for (term, list) in postings {
@@ -64,13 +64,13 @@ fn indexed_tokens(idx: &LiteFtsIndex, key: &str, surrogate: Surrogate) -> Vec<St
 pub(super) fn retract_at(
     collection: &str,
     idx: &mut LiteFtsIndex,
-    key: &str,
+    key: &FtsIndexKey,
     surrogate: Surrogate,
     ordinal: i64,
 ) -> Result<(), LiteError> {
     let held = idx
         .backend()
-        .read_doc_length(0, 0, IndexScope::document(key), surrogate)
+        .read_doc_length(0, 0, key.scope(), surrogate)
         .map_err(|e| fts_err(collection, e))?
         .is_some();
     if !held {
@@ -86,7 +86,7 @@ pub(super) fn retract_at(
         )
         .map_err(|e| fts_err(collection, e))?;
     }
-    idx.remove_document(0, 0, key, surrogate)
+    idx.remove_document(0, 0, key.scope(), surrogate)
         .map_err(|e| fts_err(collection, e))
 }
 
@@ -96,12 +96,12 @@ pub(super) fn retract_at(
 pub(super) fn index_at(
     collection: &str,
     idx: &mut LiteFtsIndex,
-    key: &str,
+    key: &FtsIndexKey,
     surrogate: Surrogate,
     tokens: &[String],
     ordinal: i64,
 ) -> Result<(), LiteError> {
-    idx.index_analyzed_document(0, 0, key, surrogate, tokens)
+    idx.index_analyzed_document(0, 0, key.scope(), surrogate, tokens)
         .map_err(|e| fts_err(collection, e))?;
     if tokens.is_empty() {
         return Ok(());
@@ -116,17 +116,11 @@ pub(super) fn index_at(
 pub(super) fn cut_view_at(
     collection: &str,
     idx: &LiteFtsIndex,
-    key: &str,
+    key: &FtsIndexKey,
     at: i64,
 ) -> Result<Option<StagedView>, LiteError> {
-    let view = history::cut_view(
-        idx.backend(),
-        0,
-        0,
-        IndexScope::document(key),
-        TextCut::at(at),
-    )
-    .map_err(|e| read_err(collection, e))?;
+    let view = history::cut_view(idx.backend(), 0, 0, key.scope(), TextCut::at(at))
+        .map_err(|e| read_err(collection, e))?;
     Ok((!view.is_empty()).then(|| view.into_staged()))
 }
 
@@ -137,18 +131,12 @@ fn purge_below(collection: &str, idx: &mut LiteFtsIndex, horizon: i64) -> Result
         .map_err(|e| fts_err(collection, e))
 }
 
-/// The collection index `key` belongs to: the name before its first `:`.
-fn collection_of(key: &str) -> &str {
-    key.split_once(':')
-        .map_or(key, |(collection, _)| collection)
-}
-
 impl FtsCollectionManager {
     /// Every collection with a text index.
     pub(crate) fn text_collections(&self) -> HashSet<String> {
         self.indices
             .keys()
-            .map(|key| collection_of(key).to_owned())
+            .map(|key| key.collection().to_owned())
             .collect()
     }
 
@@ -161,7 +149,7 @@ impl FtsCollectionManager {
     ) -> Result<usize, LiteError> {
         let mut dropped = 0;
         for (key, index) in self.indices.iter_mut() {
-            let collection = collection_of(key);
+            let collection = key.collection();
             if let Some(horizon) = horizon_of(collection) {
                 dropped += purge_below(collection, index, horizon)?;
             }
@@ -173,6 +161,7 @@ impl FtsCollectionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::fts::manager::index_key;
     use crate::engine::fts::manager::registry::{resident_index, test_governor};
 
     fn tokens(words: &[&str]) -> Vec<String> {
@@ -188,22 +177,34 @@ mod tests {
         index_at(
             "c",
             &mut idx,
-            "c",
+            &index_key("c", ""),
             doc,
             &tokens(&["alpha", "beta", "alpha"]),
             10,
         )
         .expect("index");
-        retract_at("c", &mut idx, "c", doc, 20).expect("retract");
-        index_at("c", &mut idx, "c", doc, &tokens(&["gamma"]), 20).expect("index");
+        retract_at("c", &mut idx, &index_key("c", ""), doc, 20).expect("retract");
+        index_at(
+            "c",
+            &mut idx,
+            &index_key("c", ""),
+            doc,
+            &tokens(&["gamma"]),
+            20,
+        )
+        .expect("index");
 
-        let view = cut_view_at("c", &idx, "c", 15)
+        let view = cut_view_at("c", &idx, &index_key("c", ""), 15)
             .expect("view")
             .expect("the cut differs from the live index");
         assert!(view.hides(doc));
         let ended = view.doc(doc).expect("the ended version");
         assert_eq!(ended.tokens, tokens(&["alpha", "beta", "alpha"]));
-        assert!(cut_view_at("c", &idx, "c", 20).expect("view").is_none());
+        assert!(
+            cut_view_at("c", &idx, &index_key("c", ""), 20)
+                .expect("view")
+                .is_none()
+        );
     }
 
     /// An unversioned write keeps no history.
@@ -211,9 +212,21 @@ mod tests {
     fn an_unversioned_write_keeps_no_history() {
         let mut idx = resident_index(test_governor());
         let doc = Surrogate(1);
-        index_at("c", &mut idx, "c", doc, &tokens(&["alpha"]), UNVERSIONED).expect("index");
-        retract_at("c", &mut idx, "c", doc, UNVERSIONED).expect("retract");
-        assert!(cut_view_at("c", &idx, "c", 5).expect("view").is_none());
+        index_at(
+            "c",
+            &mut idx,
+            &index_key("c", ""),
+            doc,
+            &tokens(&["alpha"]),
+            UNVERSIONED,
+        )
+        .expect("index");
+        retract_at("c", &mut idx, &index_key("c", ""), doc, UNVERSIONED).expect("retract");
+        assert!(
+            cut_view_at("c", &idx, &index_key("c", ""), 5)
+                .expect("view")
+                .is_none()
+        );
     }
 
     /// The manager purge bounds the history of each collection with a
@@ -234,8 +247,11 @@ mod tests {
             }
         }
         let ended_at = |mgr: &FtsCollectionManager, collection: &str, at: i64| {
-            let idx = mgr.indices.get(collection).expect("whole-document index");
-            cut_view_at(collection, idx, collection, at)
+            let idx = mgr
+                .indices
+                .get(&index_key(collection, ""))
+                .expect("whole-document index");
+            cut_view_at(collection, idx, &index_key(collection, ""), at)
                 .expect("view")
                 .is_some()
         };
@@ -258,10 +274,26 @@ mod tests {
     fn a_purge_drops_the_versions_below_the_horizon() {
         let mut idx = resident_index(test_governor());
         let doc = Surrogate(1);
-        index_at("c", &mut idx, "c", doc, &tokens(&["alpha"]), 10).expect("index");
-        retract_at("c", &mut idx, "c", doc, 20).expect("retract");
-        assert!(cut_view_at("c", &idx, "c", 15).expect("view").is_some());
+        index_at(
+            "c",
+            &mut idx,
+            &index_key("c", ""),
+            doc,
+            &tokens(&["alpha"]),
+            10,
+        )
+        .expect("index");
+        retract_at("c", &mut idx, &index_key("c", ""), doc, 20).expect("retract");
+        assert!(
+            cut_view_at("c", &idx, &index_key("c", ""), 15)
+                .expect("view")
+                .is_some()
+        );
         assert_eq!(purge_below("c", &mut idx, 25).expect("purge"), 1);
-        assert!(cut_view_at("c", &idx, "c", 15).expect("view").is_none());
+        assert!(
+            cut_view_at("c", &idx, &index_key("c", ""), 15)
+                .expect("view")
+                .is_none()
+        );
     }
 }

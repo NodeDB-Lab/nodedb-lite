@@ -4,6 +4,8 @@
 
 mod constructors;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod fts_keys_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod history_keys_tests;
 // Sync outbound queue wiring is native-only — Lite's sync path is compiled
 // out entirely on wasm32, so this whole module would otherwise be dead code.
