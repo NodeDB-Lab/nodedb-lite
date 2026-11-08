@@ -189,3 +189,118 @@ async fn local_only_commit_captures_unrelated_native_index_sparse_deferred_and_a
     }
     db.shutdown().await;
 }
+
+#[tokio::test]
+async fn source_sparse_writes_preserve_persisted_colon_pair_indexes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = open(directory.path()).await;
+    db.sparse_insert("a:b", "c", "same", &[(7, 5.0)]).unwrap();
+    db.flush().await.unwrap();
+
+    let mut source = Document::new("same");
+    source.set("b:c", Value::String("{7: 2.0}".into()));
+    db.document_put("a", source).await.unwrap();
+    assert_eq!(
+        db.sparse_search("a:b", "c", &[(7, 1.0)], 10).unwrap(),
+        vec![("same".into(), 5.0)]
+    );
+    db.shutdown().await;
+    drop(db);
+
+    let db = open(directory.path()).await;
+    assert_eq!(
+        db.sparse_search("a:b", "c", &[(7, 1.0)], 10).unwrap(),
+        vec![("same".into(), 5.0)]
+    );
+    assert_eq!(
+        db.sparse_search("a", "b:c", &[(7, 1.0)], 10).unwrap(),
+        vec![("same".into(), 2.0)]
+    );
+    db.document_delete("a", "same").await.unwrap();
+    assert_eq!(
+        db.sparse_search("a:b", "c", &[(7, 1.0)], 10).unwrap(),
+        vec![("same".into(), 5.0)]
+    );
+    db.shutdown().await;
+    drop(db);
+
+    let db = open(directory.path()).await;
+    assert_eq!(
+        db.sparse_search("a:b", "c", &[(7, 1.0)], 10).unwrap(),
+        vec![("same".into(), 5.0)]
+    );
+    assert!(
+        db.sparse_search("a", "b:c", &[(7, 1.0)], 10)
+            .unwrap()
+            .is_empty()
+    );
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn source_sparse_checkpoint_excludes_unflushed_unrelated_manual_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = open(directory.path()).await;
+    db.sparse_insert("manual", "terms", "volatile", &[(3, 4.0)])
+        .unwrap();
+    let mut source = Document::new("durable");
+    source.set("terms", Value::String("{3: 2.0}".into()));
+    db.document_put("docs", source).await.unwrap();
+    assert_eq!(
+        db.sparse_search("manual", "terms", &[(3, 1.0)], 10)
+            .unwrap(),
+        vec![("volatile".into(), 4.0)]
+    );
+    assert_eq!(db.sparse_state.manager.lock_or_recover().index_count(), 2);
+    db.shutdown().await;
+    drop(db);
+
+    let db = open(directory.path()).await;
+    assert_eq!(
+        db.sparse_search("docs", "terms", &[(3, 1.0)], 10).unwrap(),
+        vec![("durable".into(), 2.0)]
+    );
+    assert!(
+        db.sparse_search("manual", "terms", &[(3, 1.0)], 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(db.sparse_state.manager.lock_or_recover().index_count(), 1);
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn text_checkpoint_rebuild_preserves_manual_sparse_fields_on_source_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = open(directory.path()).await;
+    db.document_put("docs", document("d", "source"))
+        .await
+        .unwrap();
+    db.sparse_insert("docs", "manual", "d", &[(9, 6.0)])
+        .unwrap();
+    db.flush().await.unwrap();
+    db.document_put("unrelated", document("other", "later"))
+        .await
+        .unwrap();
+    let declarations = db
+        .fts_state
+        .manager
+        .lock_or_recover()
+        .declaration_revisions();
+    assert!(
+        !crate::engine::fts::checkpoint::checkpoint_compatible(db.storage.as_ref(), &declarations)
+            .await
+            .unwrap()
+    );
+    db.shutdown().await;
+    drop(db);
+
+    let db = open(directory.path()).await;
+    let restored = db.document_get("docs", "d").await.unwrap().unwrap();
+    assert!(!restored.fields.contains_key("manual"));
+    assert_eq!(
+        db.sparse_search("docs", "manual", &[(9, 1.0)], 10).unwrap(),
+        vec![("d".into(), 6.0)]
+    );
+    db.shutdown().await;
+}

@@ -64,7 +64,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .lock_or_recover()
                 .publish_replacement(candidate);
         }
-        self.rebuild_sparse_documents().await?;
         self.rebuild_columnar_text().await?;
         Ok(())
     }

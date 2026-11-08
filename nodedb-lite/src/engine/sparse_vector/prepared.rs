@@ -9,28 +9,24 @@ use nodedb_types::{SparseVector, Value};
 use crate::error::LiteError;
 use crate::storage::engine::WriteOp;
 
-use super::checkpoint::{SerDocument, serialize_index_documents, serialize_index_keys};
+use super::checkpoint::{SerDocument, serialize_checkpoint_marker, serialize_index_documents};
+use super::key::SparseIndexKey;
 use super::manager::SparseVectorManager;
 
 struct PreparedSparseRow {
     id: String,
-    fields: Vec<(String, SparseVector)>,
+    fields: Vec<(SparseIndexKey, SparseVector)>,
 }
 
 pub(crate) struct PreparedSparseDocuments {
     collection: String,
     rows: Vec<PreparedSparseRow>,
-    index_keys: Vec<String>,
     writes: Vec<WriteOp>,
 }
 
 impl PreparedSparseDocuments {
     pub(crate) fn take_writes(&mut self) -> Vec<WriteOp> {
         std::mem::take(&mut self.writes)
-    }
-
-    pub(crate) fn index_keys(&self) -> &[String] {
-        &self.index_keys
     }
 }
 
@@ -53,33 +49,35 @@ impl SparseVectorManager {
             .collect();
         let changed_ids: HashSet<_> = rows.keys().map(String::as_str).collect();
         let indices = self.checkpoint_data();
-        let prefix = format!("{collection}:");
-        let mut affected: BTreeSet<String> = indices
+        let mut affected: BTreeSet<SparseIndexKey> = indices
             .iter()
             .filter(|(key, index)| {
-                key.starts_with(&prefix) && changed_ids.iter().any(|id| index.contains_document(id))
+                key.collection() == collection
+                    && changed_ids.iter().any(|id| index.contains_document(id))
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let mut additions: BTreeMap<&str, Vec<SerDocument>> = BTreeMap::new();
+        let mut additions: BTreeMap<&SparseIndexKey, Vec<SerDocument>> = BTreeMap::new();
         for (id, fields) in &rows {
             for (key, vector) in fields {
                 affected.insert(key.clone());
                 additions
-                    .entry(key.as_str())
+                    .entry(key)
                     .or_default()
                     .push((id.clone(), vector.entries().to_vec()));
             }
         }
-        let index_keys: Vec<_> = affected.into_iter().collect();
-        let mut writes = Vec::with_capacity(index_keys.len());
-        for key in &index_keys {
+        let mut writes = Vec::with_capacity(affected.len().saturating_add(1));
+        if !affected.is_empty() {
+            writes.push(serialize_checkpoint_marker());
+        }
+        for key in &affected {
             let mut documents = indices
                 .get(key)
                 .map(|index| index.documents())
                 .unwrap_or_default();
             documents.retain(|(id, _)| !changed_ids.contains(id.as_str()));
-            if let Some(added) = additions.remove(key.as_str()) {
+            if let Some(added) = additions.remove(key) {
                 documents.extend(added);
             }
             documents.sort_by(|a, b| a.0.cmp(&b.0));
@@ -93,38 +91,29 @@ impl SparseVectorManager {
                 .into_iter()
                 .map(|(id, fields)| PreparedSparseRow { id, fields })
                 .collect(),
-            index_keys,
             writes,
         })
     }
 
-    /// Serialize prerequisite collection blobs and one shared key list before source handoff.
+    /// Serialize owned prerequisite blobs without declaring unrelated in-memory indexes.
     pub(crate) fn stage_source_checkpoint(
         &self,
         prerequisite_collections: &[String],
-        candidate_index_keys: &[String],
     ) -> Result<Vec<WriteOp>, LiteError> {
-        let prefixes: Vec<_> = prerequisite_collections
+        let collections: HashSet<_> = prerequisite_collections
             .iter()
-            .map(|collection| format!("{collection}:"))
+            .map(String::as_str)
             .collect();
-        let indices = self.checkpoint_data();
-        let selected: BTreeMap<_, _> = indices
+        let selected: BTreeMap<_, _> = self
+            .checkpoint_data()
             .iter()
-            .filter(|(key, _)| {
-                prefixes
-                    .iter()
-                    .any(|prefix| key.starts_with(prefix.as_str()))
-            })
+            .filter(|(key, _)| collections.contains(key.collection()))
             .collect();
-        if selected.is_empty() && candidate_index_keys.is_empty() {
+        if selected.is_empty() {
             return Ok(Vec::new());
         }
-        let mut keys: BTreeSet<_> = indices.keys().cloned().collect();
-        keys.extend(candidate_index_keys.iter().cloned());
-        let keys: Vec<_> = keys.into_iter().collect();
         let mut writes = Vec::with_capacity(selected.len().saturating_add(1));
-        writes.push(serialize_index_keys(&keys).map_err(serialization_error)?);
+        writes.push(serialize_checkpoint_marker());
         for (key, index) in selected {
             writes.push(
                 serialize_index_documents(key, &index.documents()).map_err(serialization_error)?,
@@ -144,10 +133,13 @@ impl SparseVectorManager {
 pub(super) fn parse_fields(
     collection: &str,
     fields: &HashMap<String, Value>,
-) -> Vec<(String, SparseVector)> {
+) -> Vec<(SparseIndexKey, SparseVector)> {
     let mut parsed: Vec<_> = fields
         .iter()
         .filter_map(|(field, value)| {
+            if field.is_empty() && fields.contains_key("_sparse") {
+                return None;
+            }
             let Value::String(literal) = value else {
                 return None;
             };

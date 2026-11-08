@@ -95,6 +95,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         crate::engine::document::history::validate_storage_keys(storage.as_ref())
             .await
             .map_err(NodeDbError::storage)?;
+        let (sparse_manager, sparse_checkpoint_present) =
+            Self::restore_sparse_indices(&storage).await?;
 
         // ── Restore Lite identity + CRDT state (snapshots, bitemporal
         // backfill, pending deltas, partial-flush safety, legacy CSR cleanup) ──
@@ -104,10 +106,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // ── Restore FTS indices ──
         let (fts_manager, fts_checkpoint_complete) =
             Self::restore_fts_indices(&storage, &governor).await?;
-
-        // ── Restore sparse-vector inverted indices ──
-        let (sparse_manager, sparse_checkpoint_present) =
-            Self::restore_sparse_indices(&storage).await;
 
         // ── Restore per-collection CSR indices ──
         let graph_memory = nodedb_mem::ScopedMemory::new(
@@ -347,8 +345,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // and valid-time sources replace their postings on every open.
         {
             let fts_empty = db.fts_state.manager.lock_or_recover().is_empty();
-            if fts_empty || !fts_checkpoint_complete || !sparse_checkpoint_present {
+            if fts_empty || !fts_checkpoint_complete {
                 db.rebuild_text_indices().await?;
+            }
+            if !sparse_checkpoint_present {
+                db.rebuild_sparse_checkpoint().await?;
             }
             db.rebuild_authoritative_text_indices().await?;
             for (collection, rows) in &replayed_rows {

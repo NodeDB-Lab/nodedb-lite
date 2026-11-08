@@ -3,7 +3,7 @@
 //! Per-`(collection, field)` sparse inverted index manager for Lite.
 //!
 //! Mirrors the FTS manager's shape: one index per named field, keyed
-//! `"{collection}:{field}"`, maintained incrementally on document write and
+//! by explicit collection and field identities, maintained on document write and
 //! delete. Source commits and flushes persist their checkpoint blobs.
 
 use std::collections::{HashMap, HashSet};
@@ -12,14 +12,11 @@ use nodedb_types::SparseVector;
 use nodedb_types::Value;
 
 use super::index::{SparseHit, SparseInvertedIndex};
-
-/// Index key used when a caller does not name a field.
-const DEFAULT_FIELD: &str = "_sparse";
+use super::key::SparseIndexKey;
 
 /// Manages sparse inverted indexes for every `(collection, field)` pair.
 pub struct SparseVectorManager {
-    /// Key: `"{collection}:{field}"` → inverted index.
-    indices: HashMap<String, SparseInvertedIndex>,
+    indices: HashMap<SparseIndexKey, SparseInvertedIndex>,
 }
 
 impl Default for SparseVectorManager {
@@ -36,16 +33,9 @@ impl SparseVectorManager {
         }
     }
 
-    /// Build the `"{collection}:{field}"` index key.
-    ///
-    /// An empty `field` maps to the default field name so callers that do not
-    /// name a field still address a stable index.
-    pub fn index_key(collection: &str, field: &str) -> String {
-        if field.is_empty() {
-            format!("{collection}:{DEFAULT_FIELD}")
-        } else {
-            format!("{collection}:{field}")
-        }
+    /// Address one collection and normalized sparse field.
+    pub fn index_key(collection: &str, field: &str) -> SparseIndexKey {
+        SparseIndexKey::new(collection, field)
     }
 
     /// Whether no collection has any sparse index.
@@ -86,10 +76,9 @@ impl SparseVectorManager {
     /// Used by the document-delete path, which knows the collection and the
     /// document ID but not which fields carried sparse vectors.
     pub fn remove_document_all_fields(&mut self, collection: &str, doc_id: &str) -> usize {
-        let prefix = format!("{collection}:");
         let mut removed = 0usize;
         for (key, index) in self.indices.iter_mut() {
-            if key.starts_with(&prefix) && index.delete(doc_id) {
+            if key.collection() == collection && index.delete(doc_id) {
                 removed += 1;
             }
         }
@@ -117,18 +106,17 @@ impl SparseVectorManager {
         &mut self,
         collection: &str,
         doc_id: &str,
-        fields: &[(String, SparseVector)],
+        fields: &[(SparseIndexKey, SparseVector)],
     ) {
-        let indexed_fields: HashSet<_> = fields.iter().map(|(key, _)| key.as_str()).collect();
+        let indexed_fields: HashSet<_> = fields.iter().map(|(key, _)| key).collect();
         for (key, vector) in fields {
             self.indices
                 .entry(key.clone())
                 .or_default()
                 .insert(doc_id, vector);
         }
-        let prefix = format!("{collection}:");
         for (key, index) in self.indices.iter_mut() {
-            if key.starts_with(&prefix) && !indexed_fields.contains(key.as_str()) {
+            if key.collection() == collection && !indexed_fields.contains(key) {
                 index.delete(doc_id);
             }
         }
@@ -153,12 +141,12 @@ impl SparseVectorManager {
     }
 
     /// Borrow every index for checkpoint serialization.
-    pub fn checkpoint_data(&self) -> &HashMap<String, SparseInvertedIndex> {
+    pub fn checkpoint_data(&self) -> &HashMap<SparseIndexKey, SparseInvertedIndex> {
         &self.indices
     }
 
     /// Install indexes restored from a checkpoint, replacing current state.
-    pub fn load_checkpoint(&mut self, indices: HashMap<String, SparseInvertedIndex>) {
+    pub fn load_checkpoint(&mut self, indices: HashMap<SparseIndexKey, SparseInvertedIndex>) {
         self.indices = indices;
     }
 }
@@ -239,5 +227,59 @@ mod tests {
         mgr.index_document("docs", "emb", "d1", &sv(&[(1, 1.0)]));
         assert!(mgr.remove_document("docs", "emb", "d1"));
         assert!(!mgr.remove_document("docs", "emb", "d1"));
+    }
+
+    #[test]
+    fn colon_pairs_keep_exact_collection_ownership_during_reconciliation() {
+        let mut manager = SparseVectorManager::new();
+        manager.index_document("a", "b:c", "same", &sv(&[(1, 1.0)]));
+        manager.index_document("a:b", "c", "same", &sv(&[(2, 1.0)]));
+        manager.index_document_fields("a", "same", &HashMap::new());
+        assert!(manager.search("a", "b:c", &sv(&[(1, 1.0)]), 10).is_empty());
+        assert_eq!(manager.search("a:b", "c", &sv(&[(2, 1.0)]), 10).len(), 1);
+        manager.index_document("a", "b:c", "same", &sv(&[(1, 1.0)]));
+        assert_eq!(manager.remove_document_all_fields("a", "same"), 1);
+        assert_eq!(manager.search("a:b", "c", &sv(&[(2, 1.0)]), 10).len(), 1);
+    }
+
+    #[test]
+    fn explicit_default_field_wins_over_empty_alias_in_both_insertion_orders() {
+        for reversed in [false, true] {
+            let mut manager = SparseVectorManager::new();
+            let mut pairs = [("", "{1: 1}"), ("_sparse", "{2: 1}")];
+            if reversed {
+                pairs.reverse();
+            }
+            let fields = pairs
+                .into_iter()
+                .map(|(field, value)| (field.to_owned(), Value::String(value.to_owned())))
+                .collect();
+            manager.index_document_fields("docs", "same", &fields);
+            assert!(manager.search("docs", "", &sv(&[(1, 1.0)]), 10).is_empty());
+            assert_eq!(
+                manager
+                    .search("docs", "_sparse", &sv(&[(2, 1.0)]), 10)
+                    .len(),
+                1
+            );
+            let fields = HashMap::from([
+                ("".into(), Value::String("{1: 1}".into())),
+                ("_sparse".into(), Value::Null),
+            ]);
+            manager.index_document_fields("docs", "same", &fields);
+            assert!(manager.search("docs", "", &sv(&[(1, 1.0)]), 10).is_empty());
+            assert!(
+                manager
+                    .search("docs", "_sparse", &sv(&[(2, 1.0)]), 10)
+                    .is_empty()
+            );
+            manager.index_document("docs", "", "direct", &sv(&[(3, 1.0)]));
+            assert_eq!(
+                manager
+                    .search("docs", "_sparse", &sv(&[(3, 1.0)]), 10)
+                    .len(),
+                1
+            );
+        }
     }
 }

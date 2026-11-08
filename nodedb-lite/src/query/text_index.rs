@@ -32,10 +32,6 @@ pub(crate) struct PreparedDerivedPublication {
 }
 
 impl PreparedDerivedPublication {
-    pub(crate) fn sparse_index_keys(&self) -> &[String] {
-        self.sparse.index_keys()
-    }
-
     pub(crate) fn take_writes(&mut self) -> Vec<crate::storage::engine::WriteOp> {
         std::mem::take(&mut self.writes)
     }

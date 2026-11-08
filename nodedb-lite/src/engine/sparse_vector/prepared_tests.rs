@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use nodedb_types::{SparseVector, Value};
 
-use super::super::checkpoint::{restore_sparse, serialize_sparse};
+use super::super::checkpoint::{restore_sparse, serialize_sparse, write_serialized_sparse};
 use super::super::manager::SparseVectorManager;
 use crate::PagedbStorageMem;
 use crate::storage::engine::StorageEngine;
@@ -29,7 +29,7 @@ fn hits(manager: &SparseVectorManager, collection: &str, field: &str, dim: u32) 
 }
 
 #[test]
-fn discarded_sparse_candidate_preserves_postings_and_index_keys() {
+fn discarded_sparse_candidate_preserves_postings_and_indexes() {
     let mut manager = SparseVectorManager::new();
     manager.index_document("docs", "emb", "old", &vector(&[(1, 1.0)]));
     let mut candidate = manager
@@ -61,21 +61,23 @@ fn sparse_publication_preserves_unrelated_manual_writes_and_removes_stale_fields
 }
 
 #[tokio::test]
-async fn sparse_checkpoint_changes_preserve_global_keys_and_replace_only_affected_blobs() {
+async fn sparse_checkpoint_changes_replace_only_affected_blobs() {
     let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
     let mut manager = SparseVectorManager::new();
     manager.index_document("docs", "old_field", "changed", &vector(&[(1, 1.0)]));
     manager.index_document("other", "manual", "untouched", &vector(&[(9, 1.0)]));
     let initial = serialize_sparse(manager.checkpoint_data()).expect("checkpoint");
-    storage.batch_write(&initial).await.expect("initial batch");
+    write_serialized_sparse(&storage, initial)
+        .await
+        .expect("initial batch");
     let mut candidate = manager
         .prepare_document_changes("docs", &[("changed", Some(row("new_field", "{2: 3}")))])
         .expect("prepare");
     let mut writes = manager
-        .stage_source_checkpoint(&[], candidate.index_keys())
+        .stage_source_checkpoint(&[])
         .expect("shared checkpoint");
     writes.extend(candidate.take_writes());
-    assert_eq!(writes.len(), 3, "global keys and two affected fields");
+    assert_eq!(writes.len(), 3, "marker and two affected fields");
     storage.batch_write(&writes).await.expect("source batch");
     let mut restored = SparseVectorManager::new();
     restored.load_checkpoint(
@@ -98,15 +100,17 @@ async fn sparse_checkpoint_deletions_restore_empty_without_resurrecting_prior_po
     let mut manager = SparseVectorManager::new();
     manager.index_document("docs", "emb", "deleted", &vector(&[(1, 1.0)]));
     manager.index_document("docs", "emb", "manual", &vector(&[(9, 1.0)]));
-    storage
-        .batch_write(&serialize_sparse(manager.checkpoint_data()).expect("checkpoint"))
-        .await
-        .expect("initial batch");
+    write_serialized_sparse(
+        &storage,
+        serialize_sparse(manager.checkpoint_data()).expect("checkpoint"),
+    )
+    .await
+    .expect("initial batch");
     let mut candidate = manager
         .prepare_document_changes("docs", &[("deleted", None)])
         .expect("prepare");
     let mut writes = manager
-        .stage_source_checkpoint(&[], candidate.index_keys())
+        .stage_source_checkpoint(&[])
         .expect("shared checkpoint");
     writes.extend(candidate.take_writes());
     storage.batch_write(&writes).await.expect("source batch");
@@ -137,15 +141,17 @@ fn nonsparse_postimage_removes_prior_postings_without_creating_an_index() {
 }
 
 #[tokio::test]
-async fn shared_sparse_checkpoint_unions_candidate_keys_and_captures_prerequisite_collections() {
+async fn shared_sparse_checkpoint_captures_only_owned_prerequisite_collections() {
     let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
     let mut manager = SparseVectorManager::new();
     manager.index_document("pending", "emb", "prior", &vector(&[(1, 1.0)]));
     manager.index_document("other", "manual", "untouched", &vector(&[(9, 1.0)]));
-    storage
-        .batch_write(&serialize_sparse(manager.checkpoint_data()).expect("checkpoint"))
-        .await
-        .expect("initial batch");
+    write_serialized_sparse(
+        &storage,
+        serialize_sparse(manager.checkpoint_data()).expect("checkpoint"),
+    )
+    .await
+    .expect("initial batch");
     manager.index_document("pending", "emb", "prior", &vector(&[(6, 1.0)]));
     let mut first = manager
         .prepare_document_changes("first", &[("a", Some(row("emb", "{2: 3}")))])
@@ -153,27 +159,21 @@ async fn shared_sparse_checkpoint_unions_candidate_keys_and_captures_prerequisit
     let mut second = manager
         .prepare_document_changes("second", &[("b", Some(row("features", "{3: 4}")))])
         .expect("second candidate");
-    let candidate_keys: Vec<_> = first
-        .index_keys()
-        .iter()
-        .chain(second.index_keys())
-        .cloned()
-        .collect();
     let mut writes = manager
-        .stage_source_checkpoint(&["pending".into()], &candidate_keys)
+        .stage_source_checkpoint(&["pending".into()])
         .expect("shared checkpoint");
-    assert_eq!(writes.len(), 2, "shared keys and one prerequisite field");
+    assert_eq!(writes.len(), 2, "marker and one prerequisite field");
     let first_writes = first.take_writes();
     let second_writes = second.take_writes();
     assert_eq!(
         first_writes.len(),
-        1,
-        "candidate contains its field blob only"
+        2,
+        "candidate contains its marker and owned field blob"
     );
     assert_eq!(
         second_writes.len(),
-        1,
-        "candidate contains its field blob only"
+        2,
+        "candidate contains its marker and owned field blob"
     );
     writes.extend(first_writes);
     writes.extend(second_writes);
@@ -198,7 +198,7 @@ fn source_checkpoint_without_sparse_candidates_or_prerequisites_emits_no_writes(
     manager.index_document("other", "manual", "untouched", &vector(&[(9, 1.0)]));
     assert!(
         manager
-            .stage_source_checkpoint(&[], &[])
+            .stage_source_checkpoint(&[])
             .expect("checkpoint")
             .is_empty()
     );

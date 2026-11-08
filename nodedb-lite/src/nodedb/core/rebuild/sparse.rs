@@ -11,8 +11,24 @@ use crate::{
     nodedb::{convert::loro_value_to_document, core::types::NodeDbLite, lock_ext::LockExt},
     storage::engine::StorageEngine,
 };
+use nodedb_types::error::NodeDbResult;
 
 impl<S: StorageEngine> NodeDbLite<S> {
+    /// Persist every rebuilt sparse index before partial source checkpoints can run.
+    pub(crate) async fn rebuild_sparse_checkpoint(&self) -> NodeDbResult<()> {
+        let _permit = self.fts_state.admit_exclusive().await?;
+        self.rebuild_sparse_documents().await?;
+        let checkpoint = {
+            let manager = self.sparse_state.manager.lock_or_recover();
+            crate::engine::sparse_vector::checkpoint::serialize_sparse(manager.checkpoint_data())?
+        };
+        crate::engine::sparse_vector::checkpoint::write_serialized_sparse(
+            self.storage.as_ref(),
+            checkpoint,
+        )
+        .await
+    }
+
     pub(super) async fn rebuild_sparse_documents(&self) -> Result<(), LiteError> {
         let collections = self.crdt.lock_or_recover().collection_names();
         for collection in collections {

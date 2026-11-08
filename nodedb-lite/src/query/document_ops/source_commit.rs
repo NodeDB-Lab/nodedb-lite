@@ -67,16 +67,11 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
             let index_flush = self
                 .indexes
                 .stage_document_prerequisites(prerequisite_collections, &mut self.writes);
-            let candidate_sparse_keys: Vec<String> = self
-                .derived
-                .iter()
-                .flat_map(|derived| derived.sparse_index_keys().iter().cloned())
-                .collect();
             self.writes.extend(
                 self.sparse
                     .manager
                     .lock_or_recover()
-                    .stage_source_checkpoint(prerequisite_collections, &candidate_sparse_keys)?,
+                    .stage_source_checkpoint(prerequisite_collections)?,
             );
             for write in durability.state_writes() {
                 crate::nodedb::append_crdt_state_write(&mut self.writes, write);

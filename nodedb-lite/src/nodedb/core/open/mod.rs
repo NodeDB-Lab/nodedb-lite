@@ -14,3 +14,5 @@ mod outbound;
 #[cfg(not(target_arch = "wasm32"))]
 mod recovery;
 mod restore;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sparse_keys_tests;
