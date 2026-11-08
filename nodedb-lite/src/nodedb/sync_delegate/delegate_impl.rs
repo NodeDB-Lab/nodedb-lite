@@ -184,40 +184,42 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::columnar_handlers::acknowledge_columnar_batch_impl(self, durable_key).await
     }
 
-    async fn pending_vector_inserts(
+    async fn pending_vector_operations(
         &self,
-    ) -> Vec<(Vec<u8>, crate::sync::outbound::vector::PendingVectorInsert)> {
-        super::vector_handlers::pending_vector_inserts_impl(self).await
+    ) -> Result<Vec<crate::sync::outbound::vector::PendingVectorOperation>, crate::error::LiteError>
+    {
+        super::vector_handlers::pending_vector_operations_impl(self).await
     }
 
-    async fn mark_vector_insert_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        super::vector_handlers::mark_vector_insert_in_flight_impl(self, batch_id, durable_key).await
-    }
-
-    async fn ack_vector_insert_in_flight(&self, batch_id: u64) {
-        super::vector_handlers::ack_vector_insert_in_flight_impl(self, batch_id).await
-    }
-
-    async fn acknowledge_vector_insert(&self, durable_key: Vec<u8>) {
-        super::vector_handlers::acknowledge_vector_insert_impl(self, durable_key).await
-    }
-
-    async fn pending_vector_deletes(
+    async fn stamp_vector_operation(
         &self,
-    ) -> Vec<(Vec<u8>, crate::sync::outbound::vector::PendingVectorDelete)> {
-        super::vector_handlers::pending_vector_deletes_impl(self).await
+        operation: &mut crate::sync::outbound::vector::PendingVectorOperation,
+    ) -> Result<bool, crate::error::LiteError> {
+        super::vector_handlers::stamp_vector_operation_impl(self, operation).await
     }
 
-    async fn mark_vector_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        super::vector_handlers::mark_vector_delete_in_flight_impl(self, batch_id, durable_key).await
+    async fn mark_vector_operation_in_flight(
+        &self,
+        operation: &crate::sync::outbound::vector::PendingVectorOperation,
+    ) -> Result<(), crate::error::LiteError> {
+        super::vector_handlers::mark_vector_operation_in_flight_impl(self, operation).await
     }
 
-    async fn ack_vector_delete_in_flight(&self, batch_id: u64) {
-        super::vector_handlers::ack_vector_delete_in_flight_impl(self, batch_id).await
-    }
-
-    async fn acknowledge_vector_delete(&self, durable_key: Vec<u8>) {
-        super::vector_handlers::acknowledge_vector_delete_impl(self, durable_key).await
+    async fn acknowledge_vector_operation(
+        &self,
+        namespace: nodedb_types::Namespace,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError> {
+        super::vector_handlers::acknowledge_vector_operation_impl(
+            self,
+            namespace,
+            batch_id,
+            collection,
+            applied_seq,
+        )
+        .await
     }
 
     async fn pending_fts_indexes(
@@ -449,22 +451,6 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         batch: &crate::sync::outbound::timeseries::PendingTimeseriesBatch,
     ) -> Result<(), crate::error::LiteError> {
         super::timeseries_handlers::persist_timeseries_seq_impl(self, key, batch).await
-    }
-
-    async fn persist_vector_insert_seq(
-        &self,
-        key: &[u8],
-        insert: &crate::sync::outbound::vector::PendingVectorInsert,
-    ) -> Result<(), crate::error::LiteError> {
-        super::vector_handlers::persist_vector_insert_seq_impl(self, key, insert).await
-    }
-
-    async fn persist_vector_delete_seq(
-        &self,
-        key: &[u8],
-        delete: &crate::sync::outbound::vector::PendingVectorDelete,
-    ) -> Result<(), crate::error::LiteError> {
-        super::vector_handlers::persist_vector_delete_seq_impl(self, key, delete).await
     }
 
     async fn persist_fts_index_seq(

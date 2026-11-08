@@ -111,6 +111,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
             Self::restore_spatial_indices(&storage, &spatial_memory).await?;
         let spatial = Arc::new(Mutex::new(spatial_manager));
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let vector_outbound = {
+            let queue = Arc::new(
+                crate::sync::VectorOutbound::open_with_cap(
+                    Arc::clone(&storage),
+                    outbound_queue_cap,
+                )
+                .await
+                .map_err(|error| NodeDbError::storage(format!("vector outbound open: {error}")))?,
+            );
+            sync_enabled.then_some(queue)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let stream_seq = Arc::new(
+            crate::sync::StreamSeqTracker::load(Arc::clone(&storage))
+                .await
+                .map_err(NodeDbError::storage)?,
+        );
+
         // ── Restore Lite identity + CRDT state (snapshots, bitemporal
         // backfill, pending deltas, partial-flush safety, legacy CSR cleanup) ──
         let (crdt, lite_identity, replayed_rows) =
@@ -148,9 +167,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // Wire per-engine sync outbound queues when sync is enabled (native only).
         #[cfg(not(target_arch = "wasm32"))]
-        let outbound_queues =
-            Self::build_outbound_queues(&storage, sync_enabled, outbound_queue_cap, &mut columnar)
-                .await?;
+        let outbound_queues = Self::build_outbound_queues(
+            &storage,
+            sync_enabled,
+            outbound_queue_cap,
+            &mut columnar,
+            vector_outbound,
+        )
+        .await?;
         #[cfg(not(target_arch = "wasm32"))]
         let columnar_outbound = outbound_queues.columnar_outbound;
         #[cfg(not(target_arch = "wasm32"))]
@@ -193,8 +217,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map_err(NodeDbError::storage)?;
         let array_state = Arc::new(tokio::sync::Mutex::new(array_engine));
 
-        // ── Array CRDT sync state (send path, receive path, stream sequence
-        // frontier) — non-wasm only ──
+        // ── Array CRDT sync state (send path and receive path) — native only ──
         #[cfg(not(target_arch = "wasm32"))]
         let array_sync = Self::build_array_sync_state(&storage, &array_state).await?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -203,8 +226,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let array_outbound = array_sync.array_outbound;
         #[cfg(not(target_arch = "wasm32"))]
         let array_inbound = array_sync.array_inbound;
-        #[cfg(not(target_arch = "wasm32"))]
-        let stream_seq = array_sync.stream_seq;
 
         let csr_arc = Arc::new(Mutex::new(csr));
         let query_engine =

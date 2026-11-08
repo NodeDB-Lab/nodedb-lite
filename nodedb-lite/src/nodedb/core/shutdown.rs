@@ -31,12 +31,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// [`flush`](Self::flush) first when the data must be durable.
     pub async fn shutdown(&self) {
         self.fts_state.commits.signal_close();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.seal_sync_durability();
         self.tasks.signal_shutdown();
         self.fts_state.commits.drain().await;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(queue) = &self.vector_outbound {
+                queue.seal_and_drain().await;
+            }
+            self.stream_seq.seal_and_drain().await;
+        }
         self.tasks.shutdown().await;
         if let Err(error) = self.fts_state.admit_shutdown_exclusive().await {
             tracing::error!(%error, "source shutdown admission unavailable");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn seal_sync_durability(&self) {
+        if let Some(queue) = &self.vector_outbound {
+            queue.seal();
+        }
+        self.stream_seq.seal();
     }
 }
 
@@ -45,6 +62,8 @@ impl<S: StorageEngine> Drop for NodeDbLite<S> {
         // Owned source tasks retain storage until their batch resolves. Closing
         // releases quarantined candidates without aborting an in-flight batch.
         self.fts_state.commits.signal_close();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.seal_sync_durability();
         self.tasks.signal_shutdown();
     }
 }

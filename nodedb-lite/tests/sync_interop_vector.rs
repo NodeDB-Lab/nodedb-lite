@@ -32,6 +32,9 @@
 
 pub mod common;
 
+#[path = "sync_interop_vector/ordered.rs"]
+mod ordered;
+
 use std::sync::Arc;
 use std::time::Duration;
 

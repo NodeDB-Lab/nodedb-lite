@@ -61,14 +61,6 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         txn.commit().await.map(|_| ()).map_err(LiteError::from)
     }
 
-    pub(super) async fn count_rows(&self, ns: Namespace) -> Result<u64, LiteError> {
-        // No count primitive in pagedb B+ tree — scan the prefix and count.
-        let ns_prefix = vec![ns as u8];
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        let raw = txn.scan_prefix(&ns_prefix).await.map_err(LiteError::from)?;
-        Ok(raw.len() as u64)
-    }
-
     pub(super) async fn compact_rows(&self) -> Result<CompactionOutcome, LiteError> {
         let stats = self.db.compact_now().await.map_err(LiteError::from)?;
         // `compact_now` repacks and truncates; it does not touch retired segment files. Reclaiming those is `gc_now`, which picks up the retirements that a reader pin deferred past their commit.

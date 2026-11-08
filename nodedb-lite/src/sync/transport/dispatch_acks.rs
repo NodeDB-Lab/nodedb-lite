@@ -86,67 +86,16 @@ pub(super) async fn handle_vector_insert_ack(
     let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::VectorInsertAckMsg>() else {
         return;
     };
-    tracing::debug!(
-        collection = %ack.collection,
-        id = %ack.id,
-        batch_id = ack.batch_id,
-        accepted = ack.accepted,
-        "VectorInsertAck received from Origin"
-    );
-    match &ack.status {
-        AckStatus::Applied | AckStatus::Duplicate => {
-            let stream_id = stream_id_for(EngineKind::Vector, &ack.collection);
-            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
-            // Delete-on-ack: remove the in-flight record and delete the durable entry.
-            delegate.ack_vector_insert_in_flight(ack.batch_id).await;
-        }
-        AckStatus::Accepted => {
-            // Provisional admission, not a terminal outcome: the entry
-            // stays in flight until Origin reports whether it applied.
-        }
-        AckStatus::Fenced => {
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                "VectorInsertAck: producer fenced by Origin; halting push"
-            );
-            client.set_fenced();
-        }
-        AckStatus::Gap { expected } => {
-            tracing::warn!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                expected,
-                applied_seq = ack.applied_seq,
-                "VectorInsertAck: sequence gap detected by Origin; re-draining un-acked entries from expected"
-            );
-            delegate.clear_engine_in_flight().await;
-        }
-        AckStatus::Rejected { reason } => {
-            // Terminal failure: per the wire contract this insert "will never
-            // apply". Unlike `Fenced` and `Gap`, both of which are recoverable
-            // by re-sending, there is nothing to retry — leaving it in flight
-            // would stall the queue behind an insert Origin has permanently
-            // refused. Retiring it DOES drop the write, so it is logged at
-            // ERROR with Origin's reason rather than lost silently.
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                reason = %reason,
-                "VectorInsertAck: Origin permanently rejected this insert; \
-                 dropping it — the write is LOST and will not retry"
-            );
-            delegate.ack_vector_insert_in_flight(ack.batch_id).await;
-        }
-    }
-    if !ack.accepted {
-        tracing::warn!(
-            collection = %ack.collection,
-            id = %ack.id,
-            reason = ?ack.reject_reason,
-            "VectorInsert rejected by Origin"
-        );
-    }
+    handle_vector_ack(
+        client,
+        delegate,
+        nodedb_types::Namespace::VectorInsertPending,
+        ack.batch_id,
+        &ack.collection,
+        ack.applied_seq,
+        &ack.status,
+    )
+    .await;
 }
 
 pub(super) async fn handle_vector_delete_ack(
@@ -157,57 +106,59 @@ pub(super) async fn handle_vector_delete_ack(
     let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::VectorDeleteAckMsg>() else {
         return;
     };
-    tracing::debug!(
-        collection = %ack.collection,
-        id = %ack.id,
-        batch_id = ack.batch_id,
-        accepted = ack.accepted,
-        "VectorDeleteAck received from Origin"
-    );
-    match &ack.status {
-        AckStatus::Applied | AckStatus::Duplicate => {
-            let stream_id = stream_id_for(EngineKind::Vector, &ack.collection);
-            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
-            // Delete-on-ack: remove the in-flight record and delete the durable entry.
-            delegate.ack_vector_delete_in_flight(ack.batch_id).await;
+    handle_vector_ack(
+        client,
+        delegate,
+        nodedb_types::Namespace::VectorDeletePending,
+        ack.batch_id,
+        &ack.collection,
+        ack.applied_seq,
+        &ack.status,
+    )
+    .await;
+}
+
+async fn handle_vector_ack(
+    client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
+    namespace: nodedb_types::Namespace,
+    batch_id: u64,
+    collection: &str,
+    applied_seq: u64,
+    status: &AckStatus,
+) {
+    match status {
+        AckStatus::Applied | AckStatus::Duplicate | AckStatus::Rejected { .. } => {
+            if let AckStatus::Rejected { reason } = status {
+                tracing::error!(collection, batch_id, %reason, "Origin permanently rejected vector operation");
+            }
+            if let Err(error) = delegate
+                .acknowledge_vector_operation(namespace, batch_id, collection, applied_seq)
+                .await
+            {
+                tracing::error!(collection, batch_id, applied_seq, %error,
+                    "vector ACK retirement failed; pending bytes retained and push halted");
+                client.set_fenced();
+            }
         }
-        AckStatus::Accepted => {
-            // Provisional admission, not a terminal outcome: the entry
-            // stays in flight until Origin reports whether it applied.
-        }
+        AckStatus::Accepted => {}
         AckStatus::Fenced => {
             tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                "VectorDeleteAck: producer fenced by Origin; halting push"
+                collection,
+                batch_id,
+                "Origin fenced vector producer; push halted"
             );
             client.set_fenced();
         }
         AckStatus::Gap { expected } => {
             tracing::warn!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
+                collection,
+                batch_id,
                 expected,
-                applied_seq = ack.applied_seq,
-                "VectorDeleteAck: sequence gap detected by Origin; re-draining un-acked entries from expected"
+                applied_seq,
+                "vector sequence gap; durable operations will retry in order"
             );
             delegate.clear_engine_in_flight().await;
-        }
-        AckStatus::Rejected { reason } => {
-            // Terminal failure: per the wire contract this delete "will never
-            // apply". Unlike `Fenced` and `Gap`, both of which are recoverable
-            // by re-sending, there is nothing to retry — leaving it in flight
-            // would stall the queue behind a delete Origin has permanently
-            // refused. Retiring it DOES drop the write, so it is logged at
-            // ERROR with Origin's reason rather than lost silently.
-            tracing::error!(
-                collection = %ack.collection,
-                batch_id = ack.batch_id,
-                reason = %reason,
-                "VectorDeleteAck: Origin permanently rejected this delete; \
-                 dropping it — the write is LOST and will not retry"
-            );
-            delegate.ack_vector_delete_in_flight(ack.batch_id).await;
         }
     }
 }

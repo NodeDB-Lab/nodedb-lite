@@ -12,8 +12,7 @@ use nodedb_lite::nodedb::CollectionMeta;
 use nodedb_lite::sync::array::PendingArrayOp;
 use nodedb_lite::sync::{
     PendingColumnarBatch, PendingFtsDelete, PendingFtsIndex, PendingKvWrite, PendingSpatialDelete,
-    PendingSpatialInsert, PendingTimeseriesBatch, PendingVectorDelete, PendingVectorInsert,
-    SyncDelegate,
+    PendingSpatialInsert, PendingTimeseriesBatch, SyncDelegate,
 };
 
 pub struct MockDelegate {
@@ -41,6 +40,7 @@ pub struct MockDelegate {
     reannouncements: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Array catch-up, snapshot, and push-queue state.
     pub array: super::mock_array::MockArrayState,
+    pub vector: super::mock_vector::MockVectorState,
 }
 
 impl Default for MockDelegate {
@@ -76,6 +76,7 @@ impl MockDelegate {
             dropped_collections: std::sync::Mutex::new(Vec::new()),
             reannouncements: std::sync::Mutex::new(std::collections::HashSet::new()),
             array: super::mock_array::MockArrayState::default(),
+            vector: super::mock_vector::MockVectorState::default(),
         }
     }
 
@@ -312,19 +313,33 @@ impl SyncDelegate for MockDelegate {
     async fn ack_columnar_batch_in_flight(&self, _batch_id: u64) {}
     async fn acknowledge_columnar_batch(&self, _durable_key: Vec<u8>) {}
 
-    async fn pending_vector_inserts(&self) -> Vec<(Vec<u8>, PendingVectorInsert)> {
-        Vec::new()
+    async fn pending_vector_operations(
+        &self,
+    ) -> Result<Vec<nodedb_lite::sync::outbound::vector::PendingVectorOperation>, LiteError> {
+        Ok(self.vector.pending(nodedb_lite::sync::PUSH_DRAIN_LIMIT))
     }
-    async fn mark_vector_insert_in_flight(&self, _batch_id: u64, _durable_key: Vec<u8>) {}
-    async fn ack_vector_insert_in_flight(&self, _batch_id: u64) {}
-    async fn acknowledge_vector_insert(&self, _durable_key: Vec<u8>) {}
-
-    async fn pending_vector_deletes(&self) -> Vec<(Vec<u8>, PendingVectorDelete)> {
-        Vec::new()
+    async fn stamp_vector_operation(
+        &self,
+        operation: &mut nodedb_lite::sync::outbound::vector::PendingVectorOperation,
+    ) -> Result<bool, LiteError> {
+        self.vector.stamp(operation)
     }
-    async fn mark_vector_delete_in_flight(&self, _batch_id: u64, _durable_key: Vec<u8>) {}
-    async fn ack_vector_delete_in_flight(&self, _batch_id: u64) {}
-    async fn acknowledge_vector_delete(&self, _durable_key: Vec<u8>) {}
+    async fn mark_vector_operation_in_flight(
+        &self,
+        operation: &nodedb_lite::sync::outbound::vector::PendingVectorOperation,
+    ) -> Result<(), LiteError> {
+        self.vector.mark(operation)
+    }
+    async fn acknowledge_vector_operation(
+        &self,
+        namespace: nodedb_types::Namespace,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), LiteError> {
+        self.vector
+            .retire(namespace, batch_id, collection, applied_seq)
+    }
 
     async fn pending_fts_indexes(&self) -> Result<Vec<(Vec<u8>, PendingFtsIndex)>, LiteError> {
         Ok(Vec::new())
@@ -368,6 +383,7 @@ impl SyncDelegate for MockDelegate {
     async fn ack_timeseries_batch_by_id(&self, _batch_id: u64) {}
     async fn acknowledge_timeseries_batch(&self, _durable_key: Vec<u8>) {}
     async fn clear_engine_in_flight(&self) {
+        self.vector.clear_in_flight();
         self.in_flight_clears.fetch_add(1, Ordering::Relaxed);
         self.kv_in_flight.lock().expect("kv_in_flight lock").clear();
     }
@@ -494,20 +510,6 @@ impl SyncDelegate for MockDelegate {
         &self,
         _key: &[u8],
         _batch: &PendingTimeseriesBatch,
-    ) -> Result<(), LiteError> {
-        Ok(())
-    }
-    async fn persist_vector_insert_seq(
-        &self,
-        _key: &[u8],
-        _insert: &PendingVectorInsert,
-    ) -> Result<(), LiteError> {
-        Ok(())
-    }
-    async fn persist_vector_delete_seq(
-        &self,
-        _key: &[u8],
-        _delete: &PendingVectorDelete,
     ) -> Result<(), LiteError> {
         Ok(())
     }

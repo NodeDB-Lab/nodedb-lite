@@ -1,10 +1,6 @@
-//! Vector insert / delete push — delete-on-ack model.
-//!
-//! On successful send the durable entry is NOT deleted; instead the batch_id →
-//! durable_key mapping is recorded in-flight. The durable entry is deleted only
-//! when Origin sends a VectorInsertAck / VectorDeleteAck (Applied or Duplicate).
-//! A send failure leaves the durable entry intact so it is re-sent on reconnect;
-//! Origin's idempotent gate deduplicates re-sent entries.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Ordered vector delivery. Durable entries remain until their terminal ACK commits.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -13,11 +9,12 @@ use futures::SinkExt;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
-use nodedb_types::sync::wire::{EngineKind, SyncFrame, SyncMessageType, stream_id_for};
+use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
 use super::send::send_binary;
 use crate::sync::client::SyncClient;
 use crate::sync::delegate::SyncDelegate;
+use crate::sync::outbound::vector::PendingVectorOperation;
 
 pub(super) async fn push<S>(
     client: &Arc<SyncClient>,
@@ -28,126 +25,105 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    // The instance's own identity, not its Loro peer id: Origin dedups these
-    // entries by `lite_id`, and a peer id both names a different thing and
-    // changes under a collision rotation, which would split one producer's
-    // stream in two.
+    let operations = match delegate.pending_vector_operations().await {
+        Ok(operations) => operations,
+        Err(error) => {
+            tracing::error!(%error, "vector pending read failed; delivery stopped with entries retained");
+            return ControlFlow::Break(());
+        }
+    };
     let lite_id = delegate.sync_identity().lite_id;
     let producer_id = client.producer_id().await;
     let epoch = client.accepted_epoch().await;
 
-    for (durable_key, mut entry) in delegate.pending_vector_inserts().await {
-        // Announce the collection's schema before its first data frame so a
-        // lite-only collection is registered on Origin before its vectors land.
-        if super::control::ensure_collection_announced(client, delegate, sink, &entry.collection)
-            .await
-            .is_break()
-        {
+    for mut operation in operations {
+        if client.is_fenced() {
             return ControlFlow::Break(());
         }
-        let stream_id = stream_id_for(EngineKind::Vector, &entry.collection);
-        if entry.seq == 0 {
-            entry.seq = delegate.next_stream_seq(stream_id).await;
-            if let Err(e) = delegate
-                .persist_vector_insert_seq(&durable_key, &entry)
-                .await
-            {
-                tracing::warn!(error = %e, "failed to persist stream seq into durable entry; retaining for retry");
-                continue;
+        super::control::ensure_collection_announced(client, delegate, sink, operation.collection())
+            .await?;
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
+        match delegate.stamp_vector_operation(&mut operation).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::error!(%error, "vector sequence stamp failed; delivery stopped with entries retained");
+                return ControlFlow::Break(());
             }
         }
-        let seq = entry.seq;
-        let msg = nodedb_types::sync::wire::VectorInsertMsg {
-            lite_id: lite_id.clone(),
-            collection: entry.collection.clone(),
-            id: entry.id.clone(),
-            vector: entry.vector.clone(),
-            dim: entry.dim,
-            field_name: entry.field_name.clone(),
-            batch_id: entry.batch_id,
-            producer_id,
-            epoch,
-            seq,
-        };
-        let Some(frame) = SyncFrame::try_encode(SyncMessageType::VectorInsert, &msg) else {
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
+        let Some(frame) = encode_operation(&operation, &lite_id, producer_id, epoch) else {
             tracing::error!(
-                collection = %entry.collection, id = %entry.id, batch_id = entry.batch_id,
-                "failed to encode VectorInsert frame; dropping entry"
+                collection = operation.collection(),
+                batch_id = operation.batch_id(),
+                "vector frame encode failed; delivery stopped with entry retained"
             );
-            // Delete un-encodable entries so they do not loop forever.
-            delegate.acknowledge_vector_insert(durable_key).await;
-            continue;
+            return ControlFlow::Break(());
         };
-        if let Err(e) = send_binary(sink, frame).await {
+        if let Err(error) = delegate.mark_vector_operation_in_flight(&operation).await {
+            tracing::error!(%error, "vector in-flight registration failed; delivery stopped with entry retained");
+            return ControlFlow::Break(());
+        }
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
+        if let Err(error) = send_binary(sink, frame).await {
             tracing::warn!(
-                collection = %entry.collection, id = %entry.id, batch_id = entry.batch_id, error = %e,
-                "VectorInsert send failed; durable entry retained for re-send on reconnect"
+                collection = operation.collection(), batch_id = operation.batch_id(), %error,
+                "vector send failed; durable entry retained for reconnect"
             );
             return ControlFlow::Break(());
         }
-        tracing::debug!(
-            collection = %entry.collection, id = %entry.id, batch_id = entry.batch_id, dim = entry.dim,
-            "sent VectorInsert to Origin; awaiting ack before deleting durable entry"
-        );
-        // Mark in-flight: durable entry survives until Origin ack.
-        delegate
-            .mark_vector_insert_in_flight(entry.batch_id, durable_key)
-            .await;
-    }
-
-    for (durable_key, mut entry) in delegate.pending_vector_deletes().await {
-        if super::control::ensure_collection_announced(client, delegate, sink, &entry.collection)
-            .await
-            .is_break()
-        {
-            return ControlFlow::Break(());
-        }
-        let stream_id = stream_id_for(EngineKind::Vector, &entry.collection);
-        if entry.seq == 0 {
-            entry.seq = delegate.next_stream_seq(stream_id).await;
-            if let Err(e) = delegate
-                .persist_vector_delete_seq(&durable_key, &entry)
-                .await
-            {
-                tracing::warn!(error = %e, "failed to persist stream seq into durable entry; retaining for retry");
-                continue;
-            }
-        }
-        let seq = entry.seq;
-        let msg = nodedb_types::sync::wire::VectorDeleteMsg {
-            lite_id: lite_id.clone(),
-            collection: entry.collection.clone(),
-            id: entry.id.clone(),
-            field_name: entry.field_name.clone(),
-            batch_id: entry.batch_id,
-            producer_id,
-            epoch,
-            seq,
-        };
-        let Some(frame) = SyncFrame::try_encode(SyncMessageType::VectorDelete, &msg) else {
-            tracing::error!(
-                collection = %entry.collection, id = %entry.id, batch_id = entry.batch_id,
-                "failed to encode VectorDelete frame; dropping entry"
-            );
-            // Delete un-encodable entries so they do not loop forever.
-            delegate.acknowledge_vector_delete(durable_key).await;
-            continue;
-        };
-        if let Err(e) = send_binary(sink, frame).await {
-            tracing::warn!(
-                collection = %entry.collection, id = %entry.id, batch_id = entry.batch_id, error = %e,
-                "VectorDelete send failed; durable entry retained for re-send on reconnect"
-            );
-            return ControlFlow::Break(());
-        }
-        tracing::debug!(
-            collection = %entry.collection, id = %entry.id, batch_id = entry.batch_id,
-            "sent VectorDelete to Origin; awaiting ack before deleting durable entry"
-        );
-        // Mark in-flight: durable entry survives until Origin ack.
-        delegate
-            .mark_vector_delete_in_flight(entry.batch_id, durable_key)
-            .await;
     }
     ControlFlow::Continue(())
 }
+
+fn encode_operation(
+    operation: &PendingVectorOperation,
+    lite_id: &str,
+    producer_id: u64,
+    epoch: u64,
+) -> Option<SyncFrame> {
+    match operation {
+        PendingVectorOperation::Insert { entry, .. } => SyncFrame::try_encode(
+            SyncMessageType::VectorInsert,
+            &nodedb_types::sync::wire::VectorInsertMsg {
+                lite_id: lite_id.to_owned(),
+                collection: entry.collection.clone(),
+                id: entry.id.clone(),
+                vector: entry.vector.clone(),
+                dim: entry.dim,
+                field_name: entry.field_name.clone(),
+                batch_id: entry.batch_id,
+                producer_id,
+                epoch,
+                seq: entry.seq,
+            },
+        ),
+        PendingVectorOperation::Delete { entry, .. } => SyncFrame::try_encode(
+            SyncMessageType::VectorDelete,
+            &nodedb_types::sync::wire::VectorDeleteMsg {
+                lite_id: lite_id.to_owned(),
+                collection: entry.collection.clone(),
+                id: entry.id.clone(),
+                field_name: entry.field_name.clone(),
+                batch_id: entry.batch_id,
+                producer_id,
+                epoch,
+                seq: entry.seq,
+            },
+        ),
+    }
+}
+
+#[cfg(test)]
+#[path = "vector_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "vector_lifecycle_tests.rs"]
+mod lifecycle_tests;

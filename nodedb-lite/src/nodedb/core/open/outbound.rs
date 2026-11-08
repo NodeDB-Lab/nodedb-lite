@@ -27,14 +27,12 @@ pub(super) struct OutboundQueues<S: StorageEngine> {
     pub(super) kv_outbound: Option<Arc<crate::sync::KvOutbound<S>>>,
 }
 
-/// Array CRDT sync state: send path (outbound), receive path (inbound), and
-/// the outbound stream sequence frontier.
+/// Array CRDT sync state: send path and receive path.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct ArraySyncState<S: StorageEngine> {
     pub(super) array_schemas: Arc<crate::sync::array::SchemaRegistry<S>>,
     pub(super) array_outbound: Arc<crate::sync::array::ArrayOutbound<S>>,
     pub(super) array_inbound: Arc<crate::sync::array::ArrayInbound<S>>,
-    pub(super) stream_seq: Arc<crate::sync::StreamSeqTracker<S>>,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -45,6 +43,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         sync_enabled: bool,
         outbound_queue_cap: usize,
         columnar: &mut ColumnarEngine<S>,
+        vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>>,
     ) -> NodeDbResult<OutboundQueues<S>> {
         let columnar_outbound: Option<Arc<crate::sync::ColumnarOutbound<S>>> = if sync_enabled {
             let q = Arc::new(
@@ -56,17 +55,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(|e| NodeDbError::storage(format!("columnar outbound open: {e}")))?,
             );
             columnar.set_outbound(Arc::clone(&q));
-            Some(q)
-        } else {
-            None
-        };
-
-        let vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>> = if sync_enabled {
-            let q = Arc::new(
-                crate::sync::VectorOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
-                    .await
-                    .map_err(|e| NodeDbError::storage(format!("vector outbound open: {e}")))?,
-            );
             Some(q)
         } else {
             None
@@ -134,8 +122,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         })
     }
 
-    /// Build array CRDT sync state (send path, receive path, and the outbound
-    /// stream sequence frontier) — native only.
+    /// Build array CRDT sync send and receive state on native targets.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn build_array_sync_state(
         storage: &Arc<S>,
@@ -171,12 +158,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(NodeDbError::storage)?,
         );
 
-        // ── Outbound stream sequence frontier ────────────────────────────────
-        let stream_seq = Arc::new(
-            crate::sync::StreamSeqTracker::load(Arc::clone(storage))
-                .await
-                .map_err(NodeDbError::storage)?,
-        );
         let array_apply_engine = Arc::new(
             crate::sync::array::LiteApplyEngine::new(
                 Arc::clone(storage),
@@ -198,7 +179,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             array_schemas,
             array_outbound,
             array_inbound,
-            stream_seq,
         })
     }
 }

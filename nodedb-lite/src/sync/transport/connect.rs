@@ -186,18 +186,38 @@ pub(super) async fn connect_and_run(
 
     // Own the child handles in a drop guard: cancellation of this future
     // (abort from the FFI stop/close path) drops it and aborts both children.
-    let children = AbortChildrenOnDrop {
-        handles: vec![push_handle, ping_handle],
+    let mut children = AbortChildrenOnDrop {
+        push: push_handle,
+        ping: ping_handle,
     };
 
-    let recv_result = receive_loop(client, delegate, &mut stream).await;
-
-    // Normal path: abort children before returning. The guard would do it
-    // anyway on drop; this makes shutdown explicit and ordered.
-    drop(children);
+    // A stopped writer ends the session even when Origin keeps its socket open.
+    let ended = tokio::select! {
+        result = receive_loop(client, delegate, &mut stream) => SessionEnd::Received(result),
+        result = &mut children.push => SessionEnd::Push(result),
+        result = &mut children.ping => SessionEnd::Ping(result),
+    };
+    children.push.abort();
+    children.ping.abort();
+    // A completed JoinHandle cannot be polled twice. Join only the other children.
+    let result = match ended {
+        SessionEnd::Received(result) => {
+            let _ = (&mut children.push).await;
+            let _ = (&mut children.ping).await;
+            result
+        }
+        SessionEnd::Push(result) => {
+            let _ = (&mut children.ping).await;
+            Err(child_stopped("push", result))
+        }
+        SessionEnd::Ping(result) => {
+            let _ = (&mut children.push).await;
+            Err(child_stopped("ping", result))
+        }
+    };
 
     client.set_state(SyncState::Disconnected).await;
-    recv_result
+    result
 }
 
 /// Aborts every child task when dropped — including when the parent future is
@@ -207,13 +227,32 @@ pub(super) async fn connect_and_run(
 /// `ping_loop` (their `JoinHandle`s drop), and the children keep polling the
 /// sink and database after the caller considers the sync task quiescent.
 struct AbortChildrenOnDrop {
-    handles: Vec<tokio::task::JoinHandle<()>>,
+    push: tokio::task::JoinHandle<()>,
+    ping: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for AbortChildrenOnDrop {
     fn drop(&mut self) {
-        for handle in &self.handles {
-            handle.abort();
-        }
+        self.push.abort();
+        self.ping.abort();
     }
 }
+
+enum SessionEnd {
+    Received(Result<(), LiteError>),
+    Push(Result<(), tokio::task::JoinError>),
+    Ping(Result<(), tokio::task::JoinError>),
+}
+
+fn child_stopped(child: &str, result: Result<(), tokio::task::JoinError>) -> LiteError {
+    LiteError::Sync {
+        detail: match result {
+            Ok(()) => format!("sync {child} task stopped; reconnecting"),
+            Err(error) => format!("sync {child} task stopped: {error}; reconnecting"),
+        },
+    }
+}
+
+#[cfg(test)]
+#[path = "connect_tests.rs"]
+mod tests;
