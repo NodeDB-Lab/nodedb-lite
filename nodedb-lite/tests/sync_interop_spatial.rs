@@ -25,6 +25,9 @@
 
 pub mod common;
 
+#[path = "sync_interop_spatial/outcomes.rs"]
+mod outcomes;
+
 use std::sync::Arc;
 use std::time::Duration;
 
