@@ -13,6 +13,8 @@ use nodedb_mem::{EngineId, MemoryGovernor, ScopedMemory};
 use nodedb_types::{DatabaseId, TenantId};
 
 use crate::engine::crdt::CrdtEngine;
+use crate::engine::fts::FtsState;
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::graph::index::CsrIndex;
 use crate::nodedb::NodeDbLite;
 use crate::storage::engine::StorageEngine;
@@ -21,9 +23,12 @@ use super::gate::EdgeWriteGates;
 
 /// Borrowed handles to the state every edge unit shares.
 pub(crate) struct EdgeUnitHandles<'h, S: StorageEngine> {
-    pub storage: &'h S,
-    pub crdt: &'h Mutex<CrdtEngine>,
-    pub csr: &'h Mutex<HashMap<String, CsrIndex>>,
+    pub admission: &'h Arc<FtsState>,
+    pub permit: Option<&'h TextMutationPermit>,
+    pub storage: &'h Arc<S>,
+    pub crdt: &'h Arc<Mutex<CrdtEngine>>,
+    pub csr: &'h Arc<Mutex<HashMap<String, CsrIndex>>>,
+    pub engine: &'h crate::query::engine::LiteQueryEngine<S>,
     pub gates: &'h EdgeWriteGates,
     pub governor: &'h Arc<MemoryGovernor>,
 }
@@ -37,10 +42,17 @@ impl<S: StorageEngine> Clone for EdgeUnitHandles<'_, S> {
 impl<S: StorageEngine> Copy for EdgeUnitHandles<'_, S> {}
 
 impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
-    /// The graph memory scope a new CSR index charges.
-    ///
-    /// Lite runs one database and one tenant, so the scope uses
-    /// [`DatabaseId::DEFAULT`] and tenant zero.
+    /// Native candidates charge CRDT-scoped memory.
+    pub(super) fn crdt_memory(&self) -> ScopedMemory {
+        ScopedMemory::new(
+            Arc::clone(self.governor),
+            DatabaseId::DEFAULT,
+            TenantId::new(0),
+            EngineId::Crdt,
+        )
+    }
+
+    /// New CSR indexes and owned undo identifiers charge graph-scoped memory.
     pub(super) fn graph_memory(&self) -> ScopedMemory {
         ScopedMemory::new(
             Arc::clone(self.governor),
@@ -56,9 +68,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// query engine build the same handles.
     pub(crate) fn edge_unit_handles(&self) -> EdgeUnitHandles<'_, S> {
         EdgeUnitHandles {
-            storage: self.storage.as_ref(),
-            crdt: self.crdt.as_ref(),
-            csr: self.csr.as_ref(),
+            admission: &self.fts_state,
+            permit: None,
+            storage: &self.storage,
+            crdt: &self.crdt,
+            csr: &self.csr,
+            engine: &self.query_engine,
             gates: &self.query_engine.edge_write_gates,
             governor: &self.governor,
         }

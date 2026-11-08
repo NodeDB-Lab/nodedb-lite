@@ -121,7 +121,7 @@ impl CrdtEngine {
                 collection,
                 previous.iter().chain(ids.iter()).map(String::as_str),
                 |id| {
-                    self.read(collection, id)
+                    self.read_document(collection, id)
                         .map(|row| crate::index::document::row_value(&row))
                 },
             );
@@ -284,7 +284,7 @@ mod tests {
         restored.rotate_peer_id(3).unwrap();
         assert_eq!(ids(&restored), ["b"]);
         let mutation = restored.pending_deltas()[0].mutation_id;
-        restored.reject_delta(mutation);
+        restored.reject_delta(mutation).unwrap();
         assert!(ids(&restored).is_empty());
         assert_eq!(restored.live_id_bytes, 0);
     }
@@ -317,10 +317,12 @@ mod tests {
         engine.list_delete("docs", "*", "blocks", 0).unwrap();
         assert_eq!(ids(&engine), ["*"]);
         let mutation = engine.pending_deltas().last().unwrap().mutation_id;
-        engine.reject_delta_with_policy(
-            mutation,
-            &nodedb_types::sync::compensation::CompensationHint::IntegrityViolation,
-        );
+        engine
+            .reject_delta_with_policy(
+                mutation,
+                &nodedb_types::sync::compensation::CompensationHint::IntegrityViolation,
+            )
+            .unwrap();
         assert!(ids(&engine).is_empty());
         assert_eq!(engine.live_id_bytes, 0);
     }

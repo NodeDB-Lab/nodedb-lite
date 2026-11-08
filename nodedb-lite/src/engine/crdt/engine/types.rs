@@ -60,9 +60,10 @@ pub(super) const DELTA_CHECKPOINT_MIN_BYTES: usize = 64 * 1024;
 
 /// CRDT engine for edge devices.
 ///
-/// Not `Send` — owned by a single task. The `NodeDbLite` wrapper handles
-/// the async bridging via `spawn_blocking` or `Mutex` as needed.
+/// `NodeDbLite` serializes access through its shared engine mutex.
 pub struct CrdtEngine {
+    pub(super) preparation_leases: HashMap<String, std::sync::Weak<()>>,
+    pub(super) persistence_revisions: HashMap<String, u64>,
     /// This device's base peer ID. Each collection's document derives its own
     /// Loro peer ID from it (see `CrdtEngine::collection_peer_id`).
     pub(super) peer_id: u64,
@@ -151,7 +152,11 @@ pub struct CrdtEngine {
     /// changes, so the entry would stay in memory until the process ended and
     /// the write it carries would never reach Origin.
     pub(in crate::engine::crdt) unpersisted_deltas: HashMap<u64, u64>,
-    /// Revision stamped on the next queue entry to be added or edited.
+    /// Removed outbox entries awaiting durable deletion, each with its retirement revision.
+    pub(super) retired_deltas: HashMap<u64, u64>,
+    /// Exact maximum currently queued ID, independent of reserved private candidate IDs.
+    pub(super) pending_max_mutation_id: u64,
+    /// Revision stamped on the next queue addition, edit, or retirement.
     pub(in crate::engine::crdt) delta_revision: u64,
     /// Number of queue entries written and acknowledged durable.
     ///

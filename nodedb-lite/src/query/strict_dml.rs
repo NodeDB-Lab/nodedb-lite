@@ -47,7 +47,7 @@ pub(crate) async fn insert_strict_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return insert_strict_admitted(engine, permit, collection, rows, if_absent).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = insert_strict_admitted(engine, guard.permit(), collection, rows, if_absent).await;
     guard.finish(result)
 }
@@ -143,7 +143,7 @@ pub(crate) async fn update_strict_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = update_strict_admitted(
         engine,
         guard.permit(),
@@ -246,7 +246,7 @@ pub(crate) async fn delete_strict_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return delete_strict_admitted(engine, permit, collection, filters, target_keys).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         delete_strict_admitted(engine, guard.permit(), collection, filters, target_keys).await;
     guard.finish(result)

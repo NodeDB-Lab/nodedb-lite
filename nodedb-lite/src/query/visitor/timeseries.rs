@@ -399,7 +399,7 @@ mod tests {
             ("ts".to_string(), SqlValue::Int(1_700_000_000_000)),
             ("value".to_string(), SqlValue::Float(42.0)),
         ]];
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let result = super::lower_timeseries_ingest(&engine, guard.permit(), "metrics", &rows);
         assert!(result.is_ok());
     }

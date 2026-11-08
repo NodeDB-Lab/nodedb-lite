@@ -23,6 +23,9 @@ use crate::storage::pagedb_storage::PagedbStorageMem;
 pub(crate) struct HistoryFaultStorage {
     inner: PagedbStorageMem,
     pub(crate) fail_next_history: AtomicBool,
+    pub(crate) pause_next_history: AtomicBool,
+    pub(crate) history_entered: tokio::sync::Notify,
+    pub(crate) history_release: tokio::sync::Notify,
 }
 
 impl HistoryFaultStorage {
@@ -32,6 +35,9 @@ impl HistoryFaultStorage {
                 .await
                 .expect("in-memory pagedb"),
             fail_next_history: AtomicBool::new(false),
+            pause_next_history: AtomicBool::new(false),
+            history_entered: tokio::sync::Notify::new(),
+            history_release: tokio::sync::Notify::new(),
         }
     }
 }
@@ -72,6 +78,10 @@ impl StorageEngine for HistoryFaultStorage {
             WriteOp::Put { ns, .. } | WriteOp::Delete { ns, .. } => *ns == Namespace::GraphHistory,
         });
         if touches_history {
+            if self.pause_next_history.swap(false, Ordering::SeqCst) {
+                self.history_entered.notify_one();
+                self.history_release.notified().await;
+            }
             let fail_this = self.fail_next_history.swap(false, Ordering::SeqCst);
             tokio::task::yield_now().await;
             if fail_this {

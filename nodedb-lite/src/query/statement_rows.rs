@@ -53,14 +53,13 @@ pub(crate) struct ExecutionContext<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowShape {
     Relational,
-    DocumentEnvelope,
     NativeDocumentEnvelope,
 }
 
 impl RowShape {
     pub(crate) fn from_engine(engine: EngineType) -> Self {
         if engine == EngineType::DocumentSchemaless {
-            Self::DocumentEnvelope
+            Self::NativeDocumentEnvelope
         } else {
             Self::Relational
         }
@@ -98,9 +97,6 @@ impl RowShape {
             Self::Relational => Ok(Value::Object(
                 columns.iter().cloned().zip(row.iter().cloned()).collect(),
             )),
-            Self::DocumentEnvelope => {
-                Ok(super::visitor::scan_post::row_to_typed_value(columns, row))
-            }
             Self::NativeDocumentEnvelope => {
                 let Some(Value::Bytes(payload)) = row.get(1) else {
                     return Err(LiteError::Serialization {
@@ -109,16 +105,7 @@ impl RowShape {
                                 .into(),
                     });
                 };
-                let value: Value =
-                    zerompk::from_msgpack(payload).map_err(|error| LiteError::Serialization {
-                        detail: format!("decode native document envelope: {error}"),
-                    })?;
-                let Value::Object(fields) = value else {
-                    return Err(LiteError::Serialization {
-                        detail: "native document envelope payload must contain a Value::Object"
-                            .into(),
-                    });
-                };
+                let fields = crate::nodedb::convert::decode_document_fields(payload)?;
                 let mut values: HashMap<_, _> = columns
                     .iter()
                     .zip(row)
@@ -194,7 +181,8 @@ mod tests {
     fn native_document_envelope_rejects_invalid_or_non_object_payloads() {
         for payload in [
             vec![0xc1],
-            zerompk::to_msgpack_vec(&Value::Integer(9)).expect("native scalar"),
+            nodedb_types::json_msgpack::value_to_msgpack(&Value::Integer(9))
+                .expect("native scalar"),
         ] {
             let result = StatementResult {
                 result: QueryResult {
@@ -212,10 +200,9 @@ mod tests {
 
     #[test]
     fn native_document_envelope_keeps_metadata_beside_public_fields() {
-        let payload = zerompk::to_msgpack_vec(&Value::Object(HashMap::from([(
-            "label".into(),
-            Value::String("retained".into()),
-        )])))
+        let payload = nodedb_types::json_msgpack::value_to_msgpack(&Value::Object(HashMap::from(
+            [("label".into(), Value::String("retained".into()))],
+        )))
         .expect("native object");
         let result = StatementResult {
             result: QueryResult {

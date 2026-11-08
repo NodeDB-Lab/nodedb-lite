@@ -15,11 +15,12 @@ use crate::engine::fts::{LiteFtsIndex, catalog::SearchDeclarationRecord};
 use crate::error::LiteError;
 
 pub(crate) struct CollectionReplacement {
-    collection: String,
-    record: SearchDeclarationRecord,
-    indices: HashMap<String, LiteFtsIndex>,
-    governor: Arc<MemoryGovernor>,
-    retained: HashMap<String, super::retained::RetainedIndex>,
+    pub(super) collection: String,
+    pub(super) record: SearchDeclarationRecord,
+    pub(super) indices: HashMap<String, LiteFtsIndex>,
+    pub(super) governor: Arc<MemoryGovernor>,
+    pub(super) retained: HashMap<String, super::retained::RetainedIndex>,
+    pub(super) defaults: (String, bool),
 }
 
 impl FtsCollectionManager {
@@ -33,6 +34,10 @@ impl FtsCollectionManager {
         }
         let mut replacement = CollectionReplacement {
             collection: collection.into(),
+            defaults: record.declaration.as_ref().map_or_else(
+                || ("standard".to_owned(), false),
+                |declaration| (declaration.analyzer.clone(), declaration.fuzzy),
+            ),
             record,
             indices: HashMap::new(),
             governor: Arc::clone(&self.governor),
@@ -150,6 +155,11 @@ impl CollectionReplacement {
     ) -> Result<(), LiteError> {
         for (key, index) in self.indices.iter_mut() {
             if !kept.contains(key) {
+                if ordinal != UNVERSIONED
+                    && let Some(retained) = self.retained.get_mut(key)
+                {
+                    retained.reserve_history(Arc::clone(&self.governor), key, index, surrogate)?;
+                }
                 super::versioned::retract_at(&self.collection, index, key, surrogate, ordinal)?;
             }
         }
@@ -168,6 +178,11 @@ impl CollectionReplacement {
         let key = index_key(&self.collection, field);
         if text.is_empty() {
             if let Some(index) = self.indices.get_mut(&key) {
+                if ordinal != UNVERSIONED
+                    && let Some(retained) = self.retained.get_mut(&key)
+                {
+                    retained.reserve_history(Arc::clone(&self.governor), &key, index, surrogate)?;
+                }
                 super::versioned::retract_at(&self.collection, index, &key, surrogate, ordinal)?;
             }
             return Ok(());
@@ -199,6 +214,11 @@ impl CollectionReplacement {
                 format!("candidate index '{key}' is absent"),
             )
         })?;
+        if ordinal != UNVERSIONED
+            && let Some(retained) = self.retained.get_mut(&key)
+        {
+            retained.reserve_history(Arc::clone(&self.governor), &key, index, surrogate)?;
+        }
         super::versioned::retract_at(&self.collection, index, &key, surrogate, ordinal)?;
         super::versioned::index_at(&self.collection, index, &key, surrogate, &tokens, ordinal)
     }
@@ -209,13 +229,7 @@ impl CollectionReplacement {
             let mut retained = super::retained::RetainedIndex::default();
             retained.reserve_base(Arc::clone(&self.governor), &key)?;
             let index = resident_index(Arc::clone(&self.governor));
-            let (analyzer, fuzzy) = self
-                .record
-                .declaration
-                .as_ref()
-                .map_or(("standard", false), |declaration| {
-                    (declaration.analyzer.as_str(), declaration.fuzzy)
-                });
+            let (analyzer, fuzzy) = (&self.defaults.0, self.defaults.1);
             index
                 .set_collection_analyzer(0, 0, &key, analyzer)
                 .map_err(|error| fts_err(&self.collection, error))?;

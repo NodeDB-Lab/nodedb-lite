@@ -103,7 +103,7 @@ pub(super) mod support {
         intent: VectorPrimaryInsertIntent,
         on_conflict_updates: &[(String, SqlExpr)],
     ) -> Result<QueryResult, LiteError> {
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let result = lower_vector_primary_insert(
             engine,
             guard.permit(),
@@ -128,7 +128,7 @@ pub(super) mod support {
         filters: &[Filter],
         target_keys: &[SqlValue],
     ) -> Result<QueryResult, LiteError> {
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let result = lower_vector_primary_delete(
             engine,
             guard.permit(),
@@ -150,7 +150,7 @@ pub(super) mod support {
         assignments: &[(String, SqlExpr)],
         target_keys: &[SqlValue],
     ) -> Result<QueryResult, LiteError> {
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let result = lower_vector_primary_update(
             engine,
             guard.permit(),

@@ -30,7 +30,8 @@ impl CrdtEngine {
 
     /// A document's current contents.
     fn current_row(&self, collection: &str, doc_id: &str) -> Option<Value> {
-        self.read(collection, doc_id).map(|row| row_value(&row))
+        self.read_document(collection, doc_id)
+            .map(|row| row_value(&row))
     }
 
     /// Refuse the row writes `rows`, before any is applied, when one would

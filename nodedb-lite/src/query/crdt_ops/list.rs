@@ -52,7 +52,7 @@ pub(crate) async fn handle_list_insert_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_list_insert_admitted(
         engine,
         guard.permit(),
@@ -122,7 +122,7 @@ pub(crate) async fn handle_list_delete_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_list_delete_admitted(
         engine,
         guard.permit(),
@@ -197,7 +197,7 @@ pub(crate) async fn handle_list_move_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_list_move_admitted(
         engine,
         guard.permit(),

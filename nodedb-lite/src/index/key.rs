@@ -68,9 +68,15 @@ pub(crate) fn defs_prefix() -> Vec<u8> {
 
 /// The key one index definition is stored under.
 pub(crate) fn def_key(collection: &str, name: &str) -> Vec<u8> {
+    let mut key = collection_defs_prefix(collection);
+    push_component(&mut key, name);
+    key
+}
+
+/// Prefix of every stored index definition on `collection`.
+pub(crate) fn collection_defs_prefix(collection: &str) -> Vec<u8> {
     let mut key = defs_prefix();
     push_component(&mut key, collection);
-    push_component(&mut key, name);
     key
 }
 
@@ -384,5 +390,12 @@ mod tests {
         let ab = collection_prefix("a:b");
         assert!(!ab.starts_with(&a));
         assert!(!a.starts_with(&ab));
+
+        let a = collection_defs_prefix("a");
+        let ab = collection_defs_prefix("a:b");
+        assert!(!ab.starts_with(&a));
+        assert!(!a.starts_with(&ab));
+        assert!(def_key("a", "index:b").starts_with(&a));
+        assert!(!def_key("a:b", "index").starts_with(&a));
     }
 }

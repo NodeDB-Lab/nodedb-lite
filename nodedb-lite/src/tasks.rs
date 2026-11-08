@@ -121,6 +121,13 @@ impl TaskRegistry {
         stopped
     }
 
+    /// Request cooperative shutdown without cancelling any in-flight work.
+    pub(crate) fn signal_shutdown(&self) {
+        for task in self.lock().iter() {
+            let _ = task.stop.send(true);
+        }
+    }
+
     /// Stop every registered task and wait for them to wind down.
     ///
     /// Idempotent: a second call has nothing left to stop.

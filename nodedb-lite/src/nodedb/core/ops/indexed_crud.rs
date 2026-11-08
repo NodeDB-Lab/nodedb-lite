@@ -24,7 +24,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         values: &[nodedb_types::value::Value],
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let schema = self.strict.schema(collection).ok_or_else(|| {
                 NodeDbError::storage(format!("strict collection '{collection}' not found"))
@@ -89,7 +89,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         pk: &nodedb_types::value::Value,
     ) -> NodeDbResult<bool> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let schema = self.strict.schema(collection).ok_or_else(|| {
                 NodeDbError::storage(format!("strict collection '{collection}' not found"))
@@ -144,7 +144,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         values: &[nodedb_types::value::Value],
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let schema = self.columnar.schema(collection).ok_or_else(|| {
                 NodeDbError::storage(format!("columnar collection '{collection}' not found"))
@@ -210,7 +210,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         pk: &nodedb_types::value::Value,
         field_updates: &std::collections::HashMap<String, nodedb_types::value::Value>,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let schema = self.strict.schema(collection).ok_or_else(|| {
                 NodeDbError::storage(format!("strict collection '{collection}' not found"))

@@ -33,7 +33,7 @@ pub async fn point_get<S: StorageEngine>(
         }
     } else {
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        match crdt.read(collection, document_id) {
+        match crdt.read_document(collection, document_id) {
             Some(val) => {
                 let bytes = crdt_value_to_msgpack(&val)?;
                 drop(crdt);
@@ -74,7 +74,7 @@ pub async fn scan<S: StorageEngine>(
         let ids = crdt.list_ids(collection);
         let mut rows = Vec::with_capacity(ids.len().min(limit));
         for id in ids.iter().skip(offset).take(limit) {
-            if let Some(val) = crdt.read(collection, id) {
+            if let Some(val) = crdt.read_document(collection, id) {
                 let bytes = crdt_value_to_msgpack(&val)?;
                 rows.push(vec![Value::String(id.clone()), Value::Bytes(bytes)]);
             }
@@ -161,7 +161,7 @@ pub async fn range_scan<S: StorageEngine>(
             {
                 continue;
             }
-            if let Some(val) = crdt.read(collection, id) {
+            if let Some(val) = crdt.read_document(collection, id) {
                 let bytes = crdt_value_to_msgpack(&val)?;
                 rows.push(vec![Value::String(id.clone()), Value::Bytes(bytes)]);
                 if rows.len() >= limit {
@@ -210,9 +210,12 @@ fn strict_columns<S: StorageEngine>(engine: &LiteQueryEngine<S>, collection: &st
 
 fn crdt_value_to_msgpack(val: &loro::LoroValue) -> Result<Vec<u8>, LiteError> {
     let ndb_val = loro_value_to_ndb_value(val);
-    zerompk::to_msgpack_vec(&ndb_val).map_err(|e| LiteError::Serialization {
-        detail: format!("serialize crdt value: {e}"),
-    })
+    let Value::Object(fields) = ndb_val else {
+        return Err(LiteError::Serialization {
+            detail: "materialized document must contain an object".into(),
+        });
+    };
+    crate::nodedb::convert::encode_document_fields(&fields)
 }
 
 pub(crate) fn loro_value_to_ndb_value(v: &loro::LoroValue) -> Value {

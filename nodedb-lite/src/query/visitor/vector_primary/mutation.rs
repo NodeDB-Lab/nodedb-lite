@@ -230,7 +230,7 @@ mod tests {
             .await
             .expect("insert");
 
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let result =
             lower_vector_primary_truncate(&engine, guard.permit(), COLLECTION, FIELD, true)
                 .expect("lower")

@@ -70,14 +70,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// The collection must be supplied by the caller: each collection has its
     /// own document, and the update bytes alone do not identify which one.
     pub fn import_remote_deltas(&self, collection: &str, data: &[u8]) -> NodeDbResult<()> {
+        let guard = self
+            .fts_state
+            .try_admit_mutation("import_remote_deltas")
+            .map_err(NodeDbError::from)?;
         let _edge_guard = collection
             .strip_prefix("__edges__")
             .map(|graph| self.query_engine.edge_write_gates.try_lock(graph))
             .transpose()
-            .map_err(NodeDbError::from)?;
-        let guard = self
-            .fts_state
-            .try_admit_mutation("import_remote_deltas")
             .map_err(NodeDbError::from)?;
         let result = self.import_remote_deltas_admitted(collection, data);
         guard.finish(result)
@@ -90,7 +90,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         data: &[u8],
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let _edge_guard = match collection.strip_prefix("__edges__") {
             Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
             None => None,
@@ -131,7 +131,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         payload: &[u8],
         delete: bool,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let _edge_guard = match collection.strip_prefix("__edges__") {
             Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
             None => None,
@@ -225,7 +225,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map_err(NodeDbError::from)?;
         let result = (|| {
             let mut crdt = self.crdt.lock_or_recover();
-            let rejected = crdt.reject_delta(mutation_id);
+            let rejected = crdt.reject_delta(mutation_id).map_err(NodeDbError::from)?;
             drop(crdt);
             if let Some(delta) = rejected {
                 self.reindex_documents_local(&delta.collection, [delta.document_id.as_str()])?;

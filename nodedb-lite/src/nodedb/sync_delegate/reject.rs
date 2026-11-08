@@ -49,7 +49,10 @@ pub(super) fn handle_reject_with_policy_impl<S: StorageEngine>(
             .iter()
             .find(|delta| delta.mutation_id == mutation_id)
             .map(|delta| (delta.collection.clone(), delta.document_id.clone()));
-        match crdt.reject_delta_with_policy(mutation_id, hint) {
+        match crdt
+            .reject_delta_with_policy(mutation_id, hint)
+            .map_err(nodedb_types::error::NodeDbError::from)?
+        {
             Some(nodedb_crdt::PolicyResolution::AutoResolved(action)) => {
                 tracing::info!(
                     mutation_id,
@@ -78,7 +81,8 @@ pub(super) fn handle_reject_with_policy_impl<S: StorageEngine>(
                     webhook_url,
                     "SyncDelegate: delta requires webhook (not supported on Lite)"
                 );
-                let _ = crdt.reject_delta(mutation_id);
+                crdt.reject_delta(mutation_id)
+                    .map_err(nodedb_types::error::NodeDbError::from)?;
             }
             None => {
                 tracing::debug!(

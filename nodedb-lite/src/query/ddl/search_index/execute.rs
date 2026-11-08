@@ -40,7 +40,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             columnar: Arc::clone(&self.columnar),
             fts: Arc::clone(&self.fts_state),
         };
-        let permit = self.fts_state.admit_exclusive().await;
+        let permit = self.fts_state.admit_exclusive().await?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
         // Caller cancellation cannot interrupt a committed declaration's publication.
         crate::runtime::spawn(async move {

@@ -72,7 +72,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         items: &[BatchItem<'_>],
     ) -> NodeDbResult<Vec<String>> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             if items.is_empty() {
                 return Ok(Vec::new());
@@ -143,6 +143,26 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 resolved.push((doc_id, doc_fields, vec_fields));
             }
 
+            let mut history_bodies = Vec::with_capacity(items.len());
+            let mut temporal_collections = std::collections::HashMap::new();
+            for item in items {
+                let temporal = if let Some(temporal) = temporal_collections.get(item.doc_collection)
+                {
+                    *temporal
+                } else {
+                    let temporal = is_bitemporal(&*self.storage, item.doc_collection)
+                        .await
+                        .map_err(NodeDbError::storage)?;
+                    temporal_collections.insert(item.doc_collection, temporal);
+                    temporal
+                };
+                history_bodies.push(if temporal {
+                    Some(document_to_msgpack(&item.doc).map_err(NodeDbError::storage)?)
+                } else {
+                    None
+                });
+            }
+
             // A written document is live again, even one deleted in history.
             for (item, (doc_id, _, _)) in items.iter().zip(&resolved) {
                 self.query_engine
@@ -180,13 +200,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Post-lock work: bitemporal history + FTS + HNSW (matches single-item ordering).
             let now_ms = now_millis_i64();
 
-            for (item, (doc_id, _, _)) in items.iter().zip(&resolved) {
+            for ((item, (doc_id, _, _)), body) in items.iter().zip(&resolved).zip(&history_bodies) {
                 // The text index writes at the version's ordinal.
-                let text_ordinal = if is_bitemporal(&*self.storage, item.doc_collection)
-                    .await
-                    .map_err(NodeDbError::storage)?
-                {
-                    let body = document_to_msgpack(&item.doc);
+                let text_ordinal = if let Some(body) = body {
                     // Each item takes its own ordinal: two items of one
                     // document keep two distinct versions.
                     let system_from = next_system_ordinal();
@@ -194,7 +210,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         &*self.storage,
                         item.doc_collection,
                         doc_id,
-                        &body,
+                        body,
                         system_from,
                         Some(now_ms),
                         None,

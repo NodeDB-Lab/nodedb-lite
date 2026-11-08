@@ -9,6 +9,9 @@ mod fields;
 pub mod index;
 pub mod phrase;
 mod policy;
+mod prepared;
+#[cfg(test)]
+mod prepared_tests;
 pub mod registry;
 mod replacement;
 mod retained;
@@ -17,6 +20,7 @@ mod versioned;
 
 pub(crate) use cut::CutScope;
 pub use index::whole_document_text;
+pub(crate) use prepared::PreparedCollectionMutation;
 pub(crate) use registry::resident_index;
 #[cfg(test)]
 pub(crate) use registry::test_governor;

@@ -5,6 +5,7 @@ pub mod index_reads;
 pub mod indexes;
 pub mod reads;
 pub mod sets;
+pub(crate) mod source_commit;
 mod write_helpers;
 pub mod writes;
 

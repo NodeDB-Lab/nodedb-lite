@@ -65,7 +65,7 @@ pub(crate) async fn handle_unregister_collection_coordinated<S: StorageEngine>(
         return handle_unregister_collection_admitted(engine, permit, _tenant_id, name, _purge_lsn)
             .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         handle_unregister_collection_admitted(engine, guard.permit(), _tenant_id, name, _purge_lsn)
             .await;
@@ -175,7 +175,7 @@ pub(crate) async fn handle_convert_collection_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_convert_collection_admitted(
         engine,
         guard.permit(),

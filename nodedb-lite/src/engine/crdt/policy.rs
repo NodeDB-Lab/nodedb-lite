@@ -102,12 +102,16 @@ impl CrdtEngine {
         &mut self,
         mutation_id: u64,
         hint: &CompensationHint,
-    ) -> Option<PolicyResolution> {
-        let pos = self
+    ) -> Result<Option<PolicyResolution>, crate::error::LiteError> {
+        let Some(pos) = self
             .pending_deltas
             .iter()
-            .position(|d| d.mutation_id == mutation_id)?;
+            .position(|d| d.mutation_id == mutation_id)
+        else {
+            return Ok(None);
+        };
 
+        self.check_preparation_lease(&self.pending_deltas[pos].collection)?;
         let delta = &self.pending_deltas[pos];
         let collection = delta.collection.clone();
         let doc_id = delta.document_id.clone();
@@ -188,10 +192,10 @@ impl CrdtEngine {
             CompensationHint::IntegrityViolation => {
                 self.delete_local_row(&collection, &doc_id);
                 self.sync_indexes(&collection, [doc_id.as_str()]);
-                self.pending_deltas.remove(pos);
-                return Some(PolicyResolution::Escalate {
+                drop(self.remove_pending_at(pos));
+                return Ok(Some(PolicyResolution::Escalate {
                     violations: violation_from_hint(hint),
-                });
+                }));
             }
             _ => PolicyResolution::Escalate {
                 violations: violation_from_hint(hint),
@@ -201,17 +205,17 @@ impl CrdtEngine {
         match &resolution {
             PolicyResolution::Escalate { .. } => {
                 self.delete_local_row(&collection, &doc_id);
-                self.pending_deltas.remove(pos);
+                drop(self.remove_pending_at(pos));
             }
             PolicyResolution::AutoResolved(_) => {
-                self.pending_deltas.remove(pos);
+                drop(self.remove_pending_at(pos));
             }
             PolicyResolution::Deferred { .. } | PolicyResolution::WebhookRequired { .. } => {}
         }
         // A rename or a rollback changed the row; its index entries follow.
         self.sync_indexes(&collection, [doc_id.as_str()]);
 
-        Some(resolution)
+        Ok(Some(resolution))
     }
 
     /// Best-effort local removal of a row from its own collection's document.

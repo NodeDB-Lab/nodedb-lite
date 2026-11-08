@@ -16,7 +16,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         plan: &SqlPlan,
     ) -> Result<QueryResult, LiteError> {
         if plan_mutates_source(plan) {
-            let guard = self.fts_state.admit_mutation().await;
+            let guard = self.fts_state.admit_mutation().await?;
             let result = self.execute_plan_admitted(plan, Some(guard.permit())).await;
             guard.finish(result)
         } else {
@@ -46,6 +46,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         plan: &SqlPlan,
         context: ExecutionContext<'_>,
     ) -> Result<StatementResult, LiteError> {
+        self.fts_state.commits.check_readable()?;
+
         if let Some(result) = super::statement_scan::bound_read(self, plan, &context)? {
             return Ok(StatementResult {
                 result,

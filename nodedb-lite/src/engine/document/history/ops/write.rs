@@ -36,9 +36,19 @@ pub async fn write_versions<S: StorageEngine>(
     system_from: i64,
     versions: &[VersionWrite<'_>],
 ) -> Result<(), LiteError> {
-    if versions.is_empty() {
+    let ops = version_write_ops(collection, system_from, versions)?;
+    if ops.is_empty() {
         return Ok(());
     }
+    storage.batch_write(&ops).await
+}
+
+/// Build existing history encodings for inclusion in a larger atomic batch.
+pub(crate) fn version_write_ops(
+    collection: &str,
+    system_from: i64,
+    versions: &[VersionWrite<'_>],
+) -> Result<Vec<WriteOp>, LiteError> {
     let mut ops = Vec::with_capacity(versions.len() * 2);
     for version in versions {
         match *version {
@@ -75,7 +85,7 @@ pub async fn write_versions<S: StorageEngine>(
             }
         }
     }
-    storage.batch_write(&ops).await
+    Ok(ops)
 }
 
 /// Append a new `LIVE` version for `(collection, doc_id)` at `system_from`.

@@ -1,119 +1,132 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The undo of an edge unit's in-memory steps after a later step fails.
-//!
-//! [`MemorySteps`] owns every CSR pass and CRDT unit until the unit commits.
-//! A unit that fails reverts them through it. A unit whose future is
-//! dropped mid-await reverts them on drop, so a cancelled unit writes no
-//! edge either. The unit holds its write gates until after the revert, so
-//! the revert never meets a concurrent unit's write.
+//! CSR steps remain owned through durable source publication.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use crate::engine::crdt::CrdtEngine;
-use crate::engine::crdt::engine::CrdtUnit;
-use crate::engine::graph::csr_unit::{CsrChange, revert_csr_pass};
+use nodedb_mem::{ReservationToken, ScopedMemory};
+
+use crate::engine::fts::FtsState;
+use crate::engine::graph::csr_unit::{CsrChange, CsrPassError, revert_csr_pass};
 use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
+use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 
-/// The in-memory steps an edge unit applied and has not committed.
-pub(super) struct MemorySteps<'h, 'a> {
-    crdt: &'h Mutex<CrdtEngine>,
-    csr: &'h Mutex<HashMap<String, CsrIndex>>,
-    /// The collections the unit writes, named in a drop's warning.
-    collections: Vec<&'a str>,
-    units: Vec<CrdtUnit>,
-    csr_passes: Vec<(&'a str, Vec<CsrChange<'a>>)>,
+use super::gate::EdgeWriteGuard;
+
+/// Changed CSR entries and their admission remain owned until the commit resolves.
+pub(super) struct MemorySteps {
+    csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    fts: Arc<FtsState>,
+    _gates: Vec<EdgeWriteGuard>,
+    memory: ScopedMemory,
+    reservations: Vec<ReservationToken>,
+    csr_passes: Vec<(String, Vec<CsrChange<'static>>)>,
 }
 
-impl<'h, 'a> MemorySteps<'h, 'a> {
-    /// Own nothing yet, for a unit that writes `collections`.
+impl MemorySteps {
     pub(super) fn new(
-        crdt: &'h Mutex<CrdtEngine>,
-        csr: &'h Mutex<HashMap<String, CsrIndex>>,
-        collections: Vec<&'a str>,
+        csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+        fts: Arc<FtsState>,
+        gates: Vec<EdgeWriteGuard>,
+        memory: ScopedMemory,
     ) -> Self {
         Self {
-            crdt,
             csr,
-            collections,
-            units: Vec::new(),
+            fts,
+            _gates: gates,
+            memory,
+            reservations: Vec::new(),
             csr_passes: Vec::new(),
         }
     }
 
-    /// Own the CSR pass `changes` applied to `collection`.
-    pub(super) fn push_csr(&mut self, collection: &'a str, changes: Vec<CsrChange<'a>>) {
+    pub(super) fn reserve_pass(
+        &mut self,
+        collection: &str,
+        edges: &[(&str, &str, &str)],
+    ) -> Result<(), LiteError> {
+        let bytes = edges
+            .iter()
+            .fold(collection.len(), |bytes, (src, label, dst)| {
+                bytes
+                    .saturating_add(src.len())
+                    .saturating_add(label.len())
+                    .saturating_add(dst.len())
+                    .saturating_add(std::mem::size_of::<CsrChange<'static>>())
+            });
+        let reservation = self.memory.reserve(bytes).map_err(|error| LiteError::Backpressure {
+            detail: format!("preparing graph undo identifiers needs {bytes} bytes: {error}. Increase the graph memory budget"),
+        })?;
+        self.reservations.push(reservation);
+        Ok(())
+    }
+
+    pub(super) fn push_csr(&mut self, collection: &str, changes: Vec<CsrChange<'_>>) {
         if !changes.is_empty() {
-            self.csr_passes.push((collection, changes));
+            self.csr_passes.push((
+                collection.to_owned(),
+                changes.into_iter().map(CsrChange::into_owned).collect(),
+            ));
         }
     }
 
-    /// Own a CRDT unit applied after its collection's CSR pass.
-    pub(super) fn push_unit(&mut self, unit: CrdtUnit) {
-        self.units.push(unit);
+    pub(super) fn revert_csr(self, error: CsrPassError) -> LiteError {
+        let error = match error.recovery_error {
+            None => *error.cause,
+            Some(recovery) => {
+                let detail = format!("{}; {recovery}", error.cause);
+                self.fts.commits.fence(detail.clone());
+                LiteError::Storage { detail }
+            }
+        };
+        self.revert(error)
     }
 
-    /// Keep every step. Nothing is reverted.
-    pub(super) fn commit(mut self) {
-        self.units.clear();
-        self.csr_passes.clear();
-    }
-
-    /// Revert every CRDT unit, then every CSR pass, last first, and return
-    /// `error`.
-    ///
-    /// A revert that fails returns a storage error that names `error` and
-    /// every revert error. The rows or edges it names keep the unit's write.
     pub(super) fn revert(mut self, error: LiteError) -> LiteError {
         self.revert_now(error)
     }
 
     fn revert_now(&mut self, error: LiteError) -> LiteError {
-        let mut revert_errors: Vec<String> = Vec::new();
-        let units = std::mem::take(&mut self.units);
-        if !units.is_empty() {
-            let mut crdt = self.crdt.lock_or_recover();
-            for unit in units.into_iter().rev() {
-                if let Err(e) = crdt.revert_unit(unit) {
-                    revert_errors.push(e.to_string());
-                }
-            }
-        }
-        let csr_passes = std::mem::take(&mut self.csr_passes);
-        if !csr_passes.is_empty() {
-            let mut csr_map = self.csr.lock_or_recover();
-            for (collection, changes) in csr_passes.into_iter().rev() {
-                if let Some(csr) = csr_map.get_mut(collection)
-                    && let Err(e) = revert_csr_pass(csr, changes)
-                {
-                    revert_errors.push(e.to_string());
-                }
+        let mut revert_errors = Vec::new();
+        let passes = std::mem::take(&mut self.csr_passes);
+        let mut csr_map = self.csr.lock_or_recover();
+        for (collection, changes) in passes.into_iter().rev() {
+            if let Some(csr) = csr_map.get_mut(&collection)
+                && let Err(error) = revert_csr_pass(csr, changes)
+            {
+                revert_errors.push(error.to_string());
             }
         }
         if revert_errors.is_empty() {
             return error;
         }
-        LiteError::Storage {
-            detail: format!("{error}; {}", revert_errors.join("; ")),
-        }
+        let detail = format!("{error}; {}", revert_errors.join("; "));
+        self.fts.commits.fence(detail.clone());
+        LiteError::Storage { detail }
     }
 }
 
-impl Drop for MemorySteps<'_, '_> {
+impl SourceCommitFinalizer for MemorySteps {
+    fn commit(mut self: Box<Self>) {
+        self.csr_passes.clear();
+    }
+
+    fn abort(mut self: Box<Self>, error: LiteError) -> LiteError {
+        self.revert_now(error)
+    }
+}
+
+impl Drop for MemorySteps {
     fn drop(&mut self) {
-        if self.units.is_empty() && self.csr_passes.is_empty() {
+        if self.csr_passes.is_empty() {
             return;
         }
-        let cancelled = LiteError::Storage {
-            detail: format!(
-                "an edge unit on graph collections {:?} was dropped before it committed",
-                self.collections
-            ),
-        };
-        let reverted = self.revert_now(cancelled);
-        tracing::warn!(error = %reverted, "reverted the in-memory steps of a dropped edge unit");
+        let error = self.revert_now(LiteError::Storage {
+            detail: "an edge unit was dropped before durable handoff".into(),
+        });
+        tracing::warn!(%error, "reverted the CSR steps of a dropped edge unit");
     }
 }

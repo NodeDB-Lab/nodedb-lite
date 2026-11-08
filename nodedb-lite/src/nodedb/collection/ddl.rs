@@ -46,7 +46,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         name: &str,
         fields: &[(String, String)],
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .create_collection_admitted(guard.permit(), name, fields)
             .await;
@@ -96,7 +96,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         name: &str,
         config: &nodedb_types::KvConfig,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .create_kv_collection_admitted(guard.permit(), name, config)
             .await;
@@ -186,7 +186,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// for all document removals). Also removes the secondary and text
     /// indexes.
     pub async fn drop_collection(&self, name: &str) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             self.fts_state
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())

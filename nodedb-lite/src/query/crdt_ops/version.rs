@@ -160,7 +160,7 @@ pub(crate) async fn handle_restore_to_version_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_restore_to_version_admitted(
         engine,
         guard.permit(),
@@ -220,7 +220,7 @@ pub(crate) async fn handle_compact_at_version_coordinated<S: StorageEngine>(
         return handle_compact_at_version_admitted(engine, permit, collection, target_version_json)
             .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         handle_compact_at_version_admitted(engine, guard.permit(), collection, target_version_json)
             .await;

@@ -210,6 +210,8 @@ Nonrecursive CTEs and non-`LATERAL` derived tables reject positional column alia
 
 SQL temporal qualifiers apply across a statement. Independent cutoffs inside CTEs or subqueries are unsupported.
 
+Schemaless SQL `SELECT *` returns `id` and `document`. The document payload contains MessagePack bytes and preserves native binary values. Physical document envelopes retain `id` and `data`. Decode payloads with `nodedb_types::json_msgpack::value_from_msgpack`.
+
 SQL UPSERT accepts one document or columnar row per statement. Multirow UPSERT returns an unsupported error before mutation.
 
 See [docs/lite-support-matrix.md](docs/lite-support-matrix.md) for the full engine, SQL, and sync support matrix.

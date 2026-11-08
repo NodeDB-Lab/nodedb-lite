@@ -158,7 +158,7 @@ mod tests {
             .upsert("docs", "a", &[("value", loro::LoroValue::I64(1))])
             .unwrap();
         db.fts_state.mark_checkpoint_trusted();
-        let permit = db.fts_state.admit_exclusive().await;
+        let permit = db.fts_state.admit_exclusive().await.unwrap();
         let updates = HashMap::from([("value".into(), Value::Integer(2))]);
         let result = db.bulk_update("docs", &[], &updates);
         assert!(result.is_err());

@@ -8,7 +8,7 @@ use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::assignments::{coerce_to_columns, resolve_updates, row_object};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{reindex_documents_at, reindex_strict_rows};
+use crate::query::text_index::reindex_strict_rows;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -34,7 +34,7 @@ pub(crate) async fn point_update_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return point_update_admitted(engine, permit, collection, document_id, updates).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         point_update_admitted(engine, guard.permit(), collection, document_id, updates).await;
     guard.finish(result)
@@ -70,25 +70,19 @@ pub(crate) async fn point_update_admitted<S: StorageEngine>(
             if !crdt.exists(collection, document_id) {
                 return Ok(affected(0, "UPDATE"));
             }
-            crdt.read(collection, document_id)
+            crdt.read_document(collection, document_id)
         };
         let current = match existing_val {
             Some(val) => loro_value_to_ndb_value(&val),
             None => Value::Object(HashMap::new()),
         };
-        // Every assignment reads the pre-image, so resolve before merging.
-        let resolved = resolve_updates(updates, &current, &engine.crs_context())?;
-        let mut merged: HashMap<String, loro::LoroValue> = match current {
-            Value::Object(map) => map
+        // Every assignment reads the deep preimage. Only assigned fields enter the patch.
+        let assigned: Vec<(String, loro::LoroValue)> =
+            resolve_updates(updates, &current, &engine.crs_context())?
                 .into_iter()
-                .map(|(k, v)| (k, ndb_value_to_loro(v)))
-                .collect(),
-            _ => HashMap::new(),
-        };
-        for (field, val) in resolved {
-            merged.insert(field, ndb_value_to_loro(val));
-        }
-        let loro_fields: Vec<(&str, loro::LoroValue)> = merged
+                .map(|(field, value)| (field, ndb_value_to_loro(value)))
+                .collect();
+        let loro_fields: Vec<(&str, loro::LoroValue)> = assigned
             .iter()
             .map(|(k, v)| (k.as_str(), v.clone()))
             .collect();
@@ -97,11 +91,10 @@ pub(crate) async fn point_update_admitted<S: StorageEngine>(
             history.apply(
                 &mut crdt,
                 collection,
-                &[(document_id, CrdtUnitWrite::Upsert(&loro_fields))],
+                &[(document_id, CrdtUnitWrite::SetFields(&loro_fields))],
             )?;
         }
         history.record(engine, collection, [document_id]).await?;
-        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
         Ok(affected(1, "UPDATE"))
     }
 }

@@ -25,38 +25,38 @@ type Gate = Arc<tokio::sync::Mutex<()>>;
 /// One write gate per graph collection that has an edge unit in flight.
 #[derive(Default)]
 pub(crate) struct EdgeWriteGates {
-    gates: Mutex<HashMap<String, Gate>>,
+    gates: Arc<Mutex<HashMap<String, Gate>>>,
 }
 
 /// A held gate. Dropping it releases the gate, and removes it from the map
 /// when no other unit holds or waits for it.
-pub(crate) struct EdgeWriteGuard<'g> {
+pub(crate) struct EdgeWriteGuard {
     guard: Option<OwnedMutexGuard<()>>,
-    _lease: EdgeGateLease<'g>,
+    _lease: EdgeGateLease,
 }
 
 /// Every holder and waiter owns a lease before it starts acquiring the mutex.
-struct EdgeGateLease<'g> {
-    gates: &'g EdgeWriteGates,
+struct EdgeGateLease {
+    gates: Arc<Mutex<HashMap<String, Gate>>>,
     collection: String,
     gate: Gate,
 }
 
 impl EdgeWriteGates {
-    fn lease(&self, collection: &str) -> EdgeGateLease<'_> {
+    fn lease(&self, collection: &str) -> EdgeGateLease {
         let gate = {
             let mut gates = self.gates.lock_or_recover();
             Arc::clone(gates.entry(collection.to_string()).or_default())
         };
         EdgeGateLease {
-            gates: self,
+            gates: Arc::clone(&self.gates),
             collection: collection.to_string(),
             gate,
         }
     }
 
     /// Wait for the gate of `collection` and hold it.
-    pub(crate) async fn lock(&self, collection: &str) -> EdgeWriteGuard<'_> {
+    pub(crate) async fn lock(&self, collection: &str) -> EdgeWriteGuard {
         let lease = self.lease(collection);
         let guard = Arc::clone(&lease.gate).lock_owned().await;
         EdgeWriteGuard {
@@ -69,7 +69,7 @@ impl EdgeWriteGates {
     pub(crate) fn try_lock(
         &self,
         collection: &str,
-    ) -> Result<EdgeWriteGuard<'_>, crate::error::LiteError> {
+    ) -> Result<EdgeWriteGuard, crate::error::LiteError> {
         let lease = self.lease(collection);
         let guard = Arc::clone(&lease.gate).try_lock_owned().map_err(|_| crate::error::LiteError::Backpressure {
             detail: format!("edge mutation admission busy for '{collection}': retry after the current mutation"),
@@ -80,12 +80,18 @@ impl EdgeWriteGates {
         })
     }
 
+    /// Check collection availability without exporting guards to ordering tests.
+    #[cfg(test)]
+    pub(crate) async fn check_available(&self, collections: &[&str]) {
+        drop(self.lock_all(collections).await);
+    }
+
     /// Wait for the gate of every collection in `collections` and hold them
     /// all. A name given twice takes its gate once.
     ///
     /// Every unit takes its gates in name order, so two units never wait on
     /// each other.
-    pub(super) async fn lock_all(&self, collections: &[&str]) -> Vec<EdgeWriteGuard<'_>> {
+    pub(super) async fn lock_all(&self, collections: &[&str]) -> Vec<EdgeWriteGuard> {
         let mut names: Vec<&str> = collections.to_vec();
         names.sort_unstable();
         names.dedup();
@@ -97,16 +103,16 @@ impl EdgeWriteGates {
     }
 }
 
-impl Drop for EdgeWriteGuard<'_> {
+impl Drop for EdgeWriteGuard {
     fn drop(&mut self) {
         // Release ownership before the lease checks whether another holder or waiter remains.
         drop(self.guard.take());
     }
 }
 
-impl Drop for EdgeGateLease<'_> {
+impl Drop for EdgeGateLease {
     fn drop(&mut self) {
-        let mut gates = self.gates.gates.lock_or_recover();
+        let mut gates = self.gates.lock_or_recover();
         // Acquisition and removal share this lock. Only the map and this lease remain at two references.
         if Arc::strong_count(&self.gate) == 2 {
             gates.remove(&self.collection);

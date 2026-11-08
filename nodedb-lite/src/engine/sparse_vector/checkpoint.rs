@@ -36,7 +36,7 @@ use super::index::SparseInvertedIndex;
 const INDEX_LIST_KEY: &[u8] = b"sparse:_indices";
 
 /// A single document's sparse vector as persisted.
-type SerDocument = (String, Vec<(u32, f32)>);
+pub(super) type SerDocument = (String, Vec<(u32, f32)>);
 
 /// Per-index documents key: `sparse:{index_key}:docs`.
 fn documents_key(index_key: &str) -> String {
@@ -58,26 +58,37 @@ pub(crate) fn serialize_sparse(
 
     let mut index_keys: Vec<String> = indices.keys().cloned().collect();
     index_keys.sort();
-    let keys_bytes = zerompk::to_msgpack_vec(&index_keys)
-        .map_err(|e| NodeDbError::serialization("msgpack", e))?;
-    ops.push(WriteOp::Put {
-        ns: Namespace::Vector,
-        key: INDEX_LIST_KEY.to_vec(),
-        value: keys_bytes,
-    });
+    ops.push(serialize_index_keys(&index_keys)?);
 
     for (index_key, index) in indices {
         let documents: Vec<SerDocument> = index.documents();
-        let bytes = zerompk::to_msgpack_vec(&documents)
-            .map_err(|e| NodeDbError::serialization("msgpack", e))?;
-        ops.push(WriteOp::Put {
-            ns: Namespace::Vector,
-            key: documents_key(index_key).into_bytes(),
-            value: bytes,
-        });
+        ops.push(serialize_index_documents(index_key, &documents)?);
     }
 
     Ok(ops)
+}
+
+pub(super) fn serialize_index_keys(index_keys: &[String]) -> NodeDbResult<WriteOp> {
+    let value = zerompk::to_msgpack_vec(&index_keys)
+        .map_err(|error| NodeDbError::serialization("msgpack", error))?;
+    Ok(WriteOp::Put {
+        ns: Namespace::Vector,
+        key: INDEX_LIST_KEY.to_vec(),
+        value,
+    })
+}
+
+pub(super) fn serialize_index_documents(
+    index_key: &str,
+    documents: &[SerDocument],
+) -> NodeDbResult<WriteOp> {
+    let value = zerompk::to_msgpack_vec(&documents)
+        .map_err(|error| NodeDbError::serialization("msgpack", error))?;
+    Ok(WriteOp::Put {
+        ns: Namespace::Vector,
+        key: documents_key(index_key).into_bytes(),
+        value,
+    })
 }
 
 /// Write pre-serialized sparse index state to storage.

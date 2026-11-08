@@ -4,9 +4,9 @@
 //!
 //! Mirrors the FTS manager's shape: one index per named field, keyed
 //! `"{collection}:{field}"`, maintained incrementally on document write and
-//! delete, and checkpointed to storage on flush so a reopen is free.
+//! delete. Source commits and flushes persist their checkpoint blobs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_types::SparseVector;
 use nodedb_types::Value;
@@ -109,23 +109,26 @@ impl SparseVectorManager {
         doc_id: &str,
         fields: &HashMap<String, Value>,
     ) {
-        let mut indexed_fields: Vec<String> = Vec::new();
+        let fields = super::prepared::parse_fields(collection, fields);
+        self.reconcile_document_fields(collection, doc_id, &fields);
+    }
 
-        for (field, value) in fields {
-            let Value::String(literal) = value else {
-                continue;
-            };
-            let Ok(vector) = SparseVector::parse_literal(literal) else {
-                continue;
-            };
-            self.index_document(collection, field, doc_id, &vector);
-            indexed_fields.push(Self::index_key(collection, field));
+    pub(super) fn reconcile_document_fields(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        fields: &[(String, SparseVector)],
+    ) {
+        let indexed_fields: HashSet<_> = fields.iter().map(|(key, _)| key.as_str()).collect();
+        for (key, vector) in fields {
+            self.indices
+                .entry(key.clone())
+                .or_default()
+                .insert(doc_id, vector);
         }
-
-        // Drop the document from any other sparse index of this collection.
         let prefix = format!("{collection}:");
         for (key, index) in self.indices.iter_mut() {
-            if key.starts_with(&prefix) && !indexed_fields.iter().any(|k| k == key) {
+            if key.starts_with(&prefix) && !indexed_fields.contains(key.as_str()) {
                 index.delete(doc_id);
             }
         }

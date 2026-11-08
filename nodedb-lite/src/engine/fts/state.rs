@@ -21,6 +21,7 @@ pub type LiteFtsIndex = super::FtsIndex<super::MemoryBackend>;
 /// FTS is not storage-parameterised — the manager uses an in-memory backend
 /// independent of `S`. No generic parameter is needed here.
 pub struct FtsState {
+    pub(crate) commits: Arc<super::critical::CriticalCommits>,
     pub(crate) manager: Mutex<FtsCollectionManager>,
     pub(super) mutation_gate: Arc<tokio::sync::Mutex<()>>,
     pub(super) checkpoint_trusted: AtomicBool,
@@ -30,6 +31,7 @@ impl FtsState {
     /// Create a new, empty `FtsState` bound to `governor` for memory accounting.
     pub fn new(governor: Arc<MemoryGovernor>) -> Self {
         Self {
+            commits: Arc::new(super::critical::CriticalCommits::default()),
             manager: Mutex::new(FtsCollectionManager::new(governor)),
             mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             checkpoint_trusted: AtomicBool::new(false),
@@ -39,6 +41,7 @@ impl FtsState {
     /// Wrap an already-restored `FtsCollectionManager`.
     pub fn from_restored(manager: FtsCollectionManager) -> Self {
         Self {
+            commits: Arc::new(super::critical::CriticalCommits::default()),
             manager: Mutex::new(manager),
             mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             checkpoint_trusted: AtomicBool::new(false),

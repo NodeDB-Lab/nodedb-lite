@@ -41,7 +41,7 @@ fn documents(result: &QueryResult) -> Vec<HashMap<String, Value>> {
         .rows
         .iter()
         .map(|row| match &row[1] {
-            Value::Bytes(bytes) => match zerompk::from_msgpack::<Value>(bytes) {
+            Value::Bytes(bytes) => match nodedb_types::json_msgpack::value_from_msgpack(bytes) {
                 Ok(Value::Object(fields)) => fields,
                 other => panic!("data is not an object: {other:?}"),
             },

@@ -138,7 +138,7 @@ async fn candidate_rows<S: StorageEngine>(
                 })?
             };
             if keep(&doc) {
-                let row = document_rows::value_row(&id, doc);
+                let row = document_rows::value_row(&id, doc)?;
                 rows.push((id, row));
             }
         }
@@ -146,11 +146,11 @@ async fn candidate_rows<S: StorageEngine>(
     }
     let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
     for id in ids {
-        let Some(doc) = crdt.read(collection, &id) else {
+        let Some(doc) = crdt.read_document(collection, &id) else {
             continue;
         };
         if keep(&row_value(&doc)) {
-            let row = document_rows::crdt_row(&id, &doc);
+            let row = document_rows::crdt_row(&id, &doc)?;
             rows.push((id, row));
         }
     }

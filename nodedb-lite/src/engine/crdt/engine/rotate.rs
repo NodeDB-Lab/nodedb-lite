@@ -32,6 +32,7 @@ impl CrdtEngine {
     /// leave some collections authoring under an id Origin refuses while
     /// others moved on, with no record of which is which.
     pub fn rotate_peer_id(&mut self, new_peer_id: u64) -> Result<(), LiteError> {
+        self.check_all_preparation_leases()?;
         if new_peer_id == self.peer_id {
             return Err(LiteError::Storage {
                 detail: "peer-id rotation was handed the id it is replacing".to_string(),
@@ -107,11 +108,15 @@ impl CrdtEngine {
             rotated.insert(collection.clone(), rekeyed.state);
         }
 
-        // Nothing above mutated `self`, so a failure returned before this point
-        // leaves the engine exactly as it was.
+        // Deferred export can update the queue. Native state and peer identity
+        // remain unchanged until every collection rebuild succeeds.
         self.states = rotated;
         self.live_ids = live_ids;
         self.live_id_bytes = live_id_bytes;
+        self.clear_pending_deltas();
+        for delta in &pending {
+            self.mark_delta_unpersisted(delta.mutation_id);
+        }
         self.pending_deltas = pending;
         self.acked_versions.clear();
         self.next_mutation_id

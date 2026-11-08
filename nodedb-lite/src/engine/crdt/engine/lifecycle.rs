@@ -48,6 +48,8 @@ impl CrdtEngine {
     pub fn new(peer_id: u64) -> Result<Self, LiteError> {
         Ok(Self {
             peer_id,
+            preparation_leases: HashMap::new(),
+            persistence_revisions: HashMap::new(),
             states: BTreeMap::new(),
             live_ids: BTreeMap::new(),
             live_id_bytes: 0,
@@ -58,6 +60,8 @@ impl CrdtEngine {
             registered_collections: std::collections::HashSet::new(),
             deferred: Vec::new(),
             unpersisted_deltas: HashMap::new(),
+            retired_deltas: HashMap::new(),
+            pending_max_mutation_id: 0,
             delta_revision: 0,
             flushed_versions: HashMap::new(),
             checkpoint_bytes: HashMap::new(),
@@ -116,6 +120,7 @@ impl CrdtEngine {
         &mut self,
         collection: &str,
     ) -> Result<&mut CrdtState, LiteError> {
+        self.check_preparation_lease(collection)?;
         let peer_id = Self::collection_peer_id(self.peer_id, collection);
         match self.states.entry(collection.to_string()) {
             Entry::Occupied(e) => Ok(e.into_mut()),
@@ -276,9 +281,9 @@ impl CrdtEngine {
             .map_err(|e| LiteError::crdt(&format!("snapshot export for '{collection}'"), e))
     }
 
-    /// Access a collection's underlying `CrdtState` for advanced operations.
-    /// Raw mutations bypass derived indexes and ordered live-ID enumeration.
-    pub fn state(&self, collection: &str) -> Option<&CrdtState> {
+    /// Read native version history inside the crate.
+    /// Content mutations must use guarded engine methods.
+    pub(crate) fn state(&self, collection: &str) -> Option<&CrdtState> {
         self.states.get(collection)
     }
 
@@ -344,6 +349,7 @@ impl CrdtEngine {
         collection: &str,
         version: &loro::VersionVector,
     ) -> Result<(), LiteError> {
+        self.check_preparation_lease(collection)?;
         let Some(state) = self.states.get_mut(collection) else {
             return Ok(());
         };

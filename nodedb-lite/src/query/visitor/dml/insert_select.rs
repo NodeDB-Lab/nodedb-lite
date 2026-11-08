@@ -229,7 +229,7 @@ mod tests {
             )
             .await
             .expect("renamed");
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let column_map = vec![("k".to_string(), col("id")), ("m".to_string(), col("n"))];
         let source_columns = vec![
             ("k".to_string(), "id".to_string()),
@@ -263,7 +263,7 @@ mod tests {
     async fn insert_select_missing_output_column_is_refused() {
         let engine = test_engine().await;
         seed(&engine).await;
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let source_columns = vec![
             ("id".to_string(), "id".to_string()),
             ("n".to_string(), "absent".to_string()),
@@ -291,7 +291,7 @@ mod tests {
     async fn insert_select_literal_null_into_pk_is_rejected_before_scanning() {
         let engine = test_engine().await;
         seed(&engine).await;
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let column_map = vec![
             ("id".to_string(), SqlExpr::Literal(SqlValue::Null)),
             ("n".to_string(), col("n")),
@@ -324,7 +324,7 @@ mod tests {
     async fn insert_select_empty_map_copies_rows_unchanged() {
         let engine = test_engine().await;
         seed(&engine).await;
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let r = lower_insert_select(
             &engine,
             crate::query::statement_rows::ExecutionContext {

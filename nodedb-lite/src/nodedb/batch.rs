@@ -30,101 +30,106 @@ impl<S: StorageEngine> NodeDbLite<S> {
             return Ok(());
         }
 
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::storage(
-                crate::error::LiteError::Backpressure {
-                    detail:
-                        "batch vector insert rejected: memory governor is at Emergency pressure"
-                            .into(),
-                },
-            ));
-        }
+        let guard = self.fts_state.admit_mutation().await?;
+        let result = async {
+            if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
+                return Err(NodeDbError::storage(
+                    crate::error::LiteError::Backpressure {
+                        detail:
+                            "batch vector insert rejected: memory governor is at Emergency pressure"
+                                .into(),
+                    },
+                ));
+            }
 
-        let dim = vectors[0].1.len();
+            let dim = vectors[0].1.len();
 
-        // Every vector must fit the collection's index, loaded back if it was
-        // evicted, or the batch's first vector when there is none; a refusal
-        // writes nothing.
-        check_insert_widths(
-            &self.vector_state,
-            collection,
-            vectors.iter().map(|(_, e)| e.len()),
-        )
-        .await
-        .map_err(NodeDbError::from)?;
+            // Every vector must fit the collection's index, loaded back if it was
+            // evicted, or the batch's first vector when there is none; a refusal
+            // writes nothing.
+            check_insert_widths(
+                &self.vector_state,
+                collection,
+                vectors.iter().map(|(_, e)| e.len()),
+            )
+            .await
+            .map_err(NodeDbError::from)?;
 
-        // Durable rows first, in ONE batch write. They are the source of truth
-        // the in-memory index and the pagedb segment are both derived from: a
-        // flush that finds no durable row for a collection writes no segment for
-        // it, so skipping this would make a bulk load non-durable.
-        {
-            let ops: Vec<_> = vectors
-                .iter()
-                .filter(|(_, embedding)| !embedding.is_empty())
-                .map(|(id, embedding)| {
-                    crate::engine::vector::durable::put_op(collection, id, embedding)
-                })
-                .collect();
-            if !ops.is_empty() {
-                self.storage
-                    .batch_write(&ops)
+            // Durable rows first, in ONE batch write. They are the source of truth
+            // the in-memory index and the pagedb segment are both derived from: a
+            // flush that finds no durable row for a collection writes no segment for
+            // it, so skipping this would make a bulk load non-durable.
+            {
+                let ops: Vec<_> = vectors
+                    .iter()
+                    .filter(|(_, embedding)| !embedding.is_empty())
+                    .map(|(id, embedding)| {
+                        crate::engine::vector::durable::put_op(collection, id, embedding)
+                    })
+                    .collect();
+                if !ops.is_empty() {
+                    self.storage
+                        .batch_write(&ops)
+                        .await
+                        .map_err(NodeDbError::storage)?;
+                }
+            }
+
+            // Each id's final node, for the codec sidecar: a node an id held
+            // earlier in the batch is already tombstoned.
+            let mut bound: std::collections::HashMap<&str, (u32, &[f32])> =
+                std::collections::HashMap::with_capacity(vectors.len());
+            {
+                let mut resident = lock_resident_or_create(&self.vector_state, collection, dim)
                     .await
-                    .map_err(NodeDbError::storage)?;
+                    .map_err(NodeDbError::from)?;
+                let index = resident.index();
+                for &(id, embedding) in vectors {
+                    let node = bind_node(
+                        &self.vector_state,
+                        index,
+                        collection,
+                        id,
+                        embedding.to_vec(),
+                    )
+                    .map_err(NodeDbError::from)?;
+                    bound.insert(id, (node, embedding));
+                }
             }
-        }
-
-        // Each id's final node, for the codec sidecar: a node an id held
-        // earlier in the batch is already tombstoned.
-        let mut bound: std::collections::HashMap<&str, (u32, &[f32])> =
-            std::collections::HashMap::with_capacity(vectors.len());
-        {
-            let mut resident = lock_resident_or_create(&self.vector_state, collection, dim)
-                .await
-                .map_err(NodeDbError::from)?;
-            let index = resident.index();
-            for &(id, embedding) in vectors {
-                let node = bind_node(
-                    &self.vector_state,
-                    index,
-                    collection,
-                    id,
-                    embedding.to_vec(),
-                )
-                .map_err(NodeDbError::from)?;
-                bound.insert(id, (node, embedding));
+            // Encoded after the index lock is released: installing a sidecar
+            // trains on the index.
+            for (node, embedding) in bound.into_values() {
+                encode_sidecar(&self.vector_state, collection, node, embedding)
+                    .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
             }
+
+            {
+                let mut crdt = self.crdt.lock_or_recover();
+
+                use crate::engine::crdt::{CrdtField, CrdtRowOp, CrdtRowWrite};
+
+                let fields: Vec<Vec<CrdtField<'_>>> = vectors
+                    .iter()
+                    .map(|&(_, emb)| {
+                        vec![(EMBEDDING_DIM_FIELD, loro::LoroValue::I64(emb.len() as i64))]
+                    })
+                    .collect();
+
+                // A merge: each vector attaches to its row and keeps its fields.
+                let ops: Vec<CrdtRowOp<'_>> = vectors
+                    .iter()
+                    .zip(fields.iter())
+                    .map(|(&(id, _), f)| (CrdtRowWrite::SetFields, collection, id, f.as_slice()))
+                    .collect();
+
+                crdt.batch_write(&ops).map_err(NodeDbError::from)?;
+            }
+
+            self.update_memory_stats();
+            Ok(())
         }
-        // Encoded after the index lock is released: installing a sidecar
-        // trains on the index.
-        for (node, embedding) in bound.into_values() {
-            encode_sidecar(&self.vector_state, collection, node, embedding)
-                .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
-        }
-
-        {
-            let mut crdt = self.crdt.lock_or_recover();
-
-            use crate::engine::crdt::{CrdtField, CrdtRowOp, CrdtRowWrite};
-
-            let fields: Vec<Vec<CrdtField<'_>>> = vectors
-                .iter()
-                .map(|&(_, emb)| {
-                    vec![(EMBEDDING_DIM_FIELD, loro::LoroValue::I64(emb.len() as i64))]
-                })
-                .collect();
-
-            // A merge: each vector attaches to its row and keeps its fields.
-            let ops: Vec<CrdtRowOp<'_>> = vectors
-                .iter()
-                .zip(fields.iter())
-                .map(|(&(id, _), f)| (CrdtRowWrite::SetFields, collection, id, f.as_slice()))
-                .collect();
-
-            crdt.batch_write(&ops).map_err(NodeDbError::from)?;
-        }
-
-        self.update_memory_stats();
-        Ok(())
+        .await;
+        guard.finish(result)
     }
 
     /// Insert graph edges into `collection` for a bulk load, as one unit:

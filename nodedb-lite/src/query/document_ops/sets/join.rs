@@ -53,7 +53,7 @@ pub(crate) async fn update_from_join_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return update_from_join_admitted(engine, permit, join, updates).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = update_from_join_admitted(engine, guard.permit(), join, updates).await;
     guard.finish(result)
 }
@@ -160,7 +160,7 @@ mod tests {
                 "joined".into(),
             ))?),
         )];
-        let guard = db.query_engine.fts_state.admit_mutation().await;
+        let guard = db.query_engine.fts_state.admit_mutation().await.unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             super::update_from_join_coordinated(

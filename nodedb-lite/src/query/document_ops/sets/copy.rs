@@ -49,7 +49,7 @@ pub(crate) async fn insert_select_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return insert_select_admitted(engine, permit, read).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = insert_select_admitted(engine, guard.permit(), read).await;
     guard.finish(result)
 }
@@ -189,7 +189,7 @@ mod tests {
         )])))?;
         crate::query::document_ops::writes::point_put(&db.query_engine, "source", "one", &bytes)
             .await?;
-        let guard = db.query_engine.fts_state.admit_mutation().await;
+        let guard = db.query_engine.fts_state.admit_mutation().await.unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             super::insert_select_coordinated(

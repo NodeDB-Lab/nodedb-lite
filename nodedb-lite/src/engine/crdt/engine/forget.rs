@@ -30,6 +30,7 @@ impl CrdtEngine {
         &mut self,
         collection: &str,
     ) -> Result<ForgottenCollection, LiteError> {
+        self.check_preparation_lease(collection)?;
         // Built first, so a failure leaves the engine unchanged.
         let fresh = if self.states.contains_key(collection) {
             Some(
@@ -50,9 +51,7 @@ impl CrdtEngine {
                 true
             }
         });
-        for mutation_id in &forgotten.mutation_ids {
-            self.unpersisted_deltas.remove(mutation_id);
-        }
+        self.mark_deltas_retired(forgotten.mutation_ids.iter().copied());
         self.deferred.retain(|op| op.collection != collection);
         self.acked_versions.remove(collection);
 

@@ -16,12 +16,15 @@ use tokio::sync::Mutex;
 
 /// Unflushed staging remains volatile. Durable queues preserve each kind's FIFO order.
 pub struct FtsOutbound<S: StorageEngine> {
-    pub(super) staging_indexes: Staging<PendingFtsIndex>,
-    pub(super) staging_deletes: Staging<PendingFtsDelete>,
+    pub(super) staging_indexes: Arc<Staging<PendingFtsIndex>>,
+    pub(super) staging_deletes: Arc<Staging<PendingFtsDelete>>,
     pub(super) durable_indexes: DurableOutboundQueue<S>,
     pub(super) durable_deletes: DurableOutboundQueue<S>,
     pub(super) ids: AtomicU64,
-    pub(super) flush_mutex: Mutex<()>,
+    pub(super) flush_mutex: Arc<Mutex<()>>,
+    pub(super) storage: Arc<S>,
+    pub(super) ack_prepare_mutex: Mutex<()>,
+    pub(super) barriers: super::prepared::Barriers,
     pub(super) in_flight_indexes: Mutex<HashMap<u64, Vec<u8>>>,
     pub(super) in_flight_deletes_map: Mutex<HashMap<u64, Vec<u8>>>,
 }
@@ -38,15 +41,23 @@ impl<S: StorageEngine> FtsOutbound<S> {
             cap,
         )
         .await?;
-        let durable_deletes =
-            DurableOutboundQueue::open_with_cap(storage, Namespace::FtsDeletePending, cap).await?;
+        let durable_deletes = DurableOutboundQueue::open_with_cap(
+            Arc::clone(&storage),
+            Namespace::FtsDeletePending,
+            cap,
+        )
+        .await?;
+        let next_batch_id = super::recovery::next_batch_id(storage.as_ref()).await?;
         Ok(Self {
-            staging_indexes: Staging::new(),
-            staging_deletes: Staging::new(),
+            staging_indexes: Arc::new(Staging::new()),
+            staging_deletes: Arc::new(Staging::new()),
             durable_indexes,
             durable_deletes,
-            ids: AtomicU64::new(1),
-            flush_mutex: Mutex::new(()),
+            ids: AtomicU64::new(next_batch_id),
+            flush_mutex: Arc::new(Mutex::new(())),
+            storage,
+            ack_prepare_mutex: Mutex::new(()),
+            barriers: Arc::new(std::sync::Mutex::new((None, None))),
             in_flight_indexes: Mutex::new(HashMap::new()),
             in_flight_deletes_map: Mutex::new(HashMap::new()),
         })

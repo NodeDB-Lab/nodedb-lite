@@ -78,7 +78,13 @@ fn schemaless_document_fields_project_by_name() {
         columns: vec!["id".into(), "document".into()],
         rows: vec![vec![
             Value::String("d1".into()),
-            Value::String(r#"{"name":"Ann","age":30}"#.into()),
+            Value::Bytes(
+                crate::nodedb::convert::encode_document_fields(&std::collections::HashMap::from([
+                    ("name".into(), Value::String("Ann".into())),
+                    ("age".into(), Value::Integer(30)),
+                ]))
+                .expect("native document"),
+            ),
         ]],
         rows_affected: 0,
         command: None,
@@ -87,12 +93,13 @@ fn schemaless_document_fields_project_by_name() {
         Projection::Column("t.name".into()),
         Projection::Column("id".into()),
     ];
-    project_scan_result(
+    project_scan_result_shaped(
         &mut result,
         &projection,
         &[],
         &LiteSequenceRegistry::new(),
         &CrsContext::builtin_only(),
+        RowShape::NativeDocumentEnvelope,
     )
     .expect("project");
     assert_eq!(result.columns, vec!["name".to_string(), "id".to_string()]);

@@ -18,7 +18,7 @@ use crate::query::assignments::{
 use crate::query::coerce::{build_row, coerce_sql_value, sql_value_to_string};
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{index_columnar_rows, reindex_documents_at};
+use crate::query::text_index::index_columnar_rows;
 use crate::query::visitor::adapter::LiteFut;
 use crate::storage::engine::StorageEngine;
 
@@ -145,7 +145,6 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
                         )?;
                     }
                     history.record(engine, &collection, [id.as_str()]).await?;
-                    reindex_documents_at(engine, &collection, [id.as_str()], history.ordinal())?;
                     Ok(result(1))
                 } else {
                     let payload = super::rows::row_to_msgpack(incoming)?;

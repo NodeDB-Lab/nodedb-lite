@@ -31,6 +31,8 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
         direction: Direction,
         edge_filter: Option<&EdgeFilter>,
     ) -> NodeDbResult<SubGraph> {
+        self.fts_state.commits.check_readable()?;
+
         self.graph_traverse_impl(collection, start, depth, direction, edge_filter)
             .await
     }
@@ -56,6 +58,8 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
         collection: Option<&str>,
         as_of: Option<i64>,
     ) -> NodeDbResult<Vec<GraphStats>> {
+        self.fts_state.commits.check_readable()?;
+
         self.graph_stats_impl(collection, as_of).await
     }
 
@@ -66,6 +70,8 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
         damping: Option<f64>,
         max_iterations: Option<u32>,
     ) -> NodeDbResult<Vec<(String, f64)>> {
+        self.fts_state.commits.check_readable()?;
+
         self.graph_pagerank_impl(collection, personalization, damping, max_iterations)
             .await
     }
@@ -78,6 +84,8 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
         max_depth: u8,
         edge_filter: Option<&EdgeFilter>,
     ) -> NodeDbResult<Option<Vec<NodeId>>> {
+        self.fts_state.commits.check_readable()?;
+
         self.graph_shortest_path_impl(collection, from, to, max_depth, edge_filter)
             .await
     }

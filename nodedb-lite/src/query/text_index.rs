@@ -2,11 +2,10 @@
 
 //! Text-index upkeep for SQL writes.
 //!
-//! Every SQL write to a schemaless or strict collection ends here, so a
-//! SQL-written row is text-searchable and a SQL update or delete leaves no
-//! stale terms. The index work itself is shared with the `NodeDb` trait
-//! path: `engine::fts::maintain` for schemaless documents and
-//! `engine::index_integration` for strict rows.
+//! Prepared schemaless writes build private text, sparse, and document-index candidates
+//! here, then publish them after the source batch commits. Other callers use
+//! `engine::fts::maintain` for schemaless text and `engine::index_integration`
+//! for strict rows.
 
 use nodedb_fts::UNVERSIONED;
 use nodedb_types::value::Value;
@@ -19,6 +18,106 @@ use crate::engine::index_integration::{
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+
+pub(crate) struct PreparedDerivedPublication {
+    fts: std::sync::Arc<crate::engine::fts::FtsState>,
+    indexes: std::sync::Arc<crate::index::IndexCatalog>,
+    text: Option<crate::engine::fts::manager::PreparedCollectionMutation>,
+    document: crate::index::prepared::PreparedDocumentIndexes,
+    sparse_state: std::sync::Arc<crate::engine::sparse_vector::SparseVectorState>,
+    sparse: crate::engine::sparse_vector::prepared::PreparedSparseDocuments,
+    #[cfg(not(target_arch = "wasm32"))]
+    outbound: Option<crate::sync::outbound::fts::PreparedFtsEntries>,
+    writes: Vec<crate::storage::engine::WriteOp>,
+}
+
+impl PreparedDerivedPublication {
+    pub(crate) fn sparse_index_keys(&self) -> &[String] {
+        self.sparse.index_keys()
+    }
+
+    pub(crate) fn take_writes(&mut self) -> Vec<crate::storage::engine::WriteOp> {
+        std::mem::take(&mut self.writes)
+    }
+
+    pub(crate) fn publish(self) {
+        use crate::nodedb::lock_ext::LockExt;
+
+        self.indexes.publish_document_changes(self.document);
+        self.sparse_state
+            .manager
+            .lock_or_recover()
+            .publish_document_changes(self.sparse);
+        if let Some(text) = self.text {
+            self.fts
+                .manager
+                .lock_or_recover()
+                .publish_collection_documents(text);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(outbound) = self.outbound {
+            outbound.publish();
+        }
+    }
+}
+
+/// Hold source admission, the collection lease, and `durable_ddl` through publication.
+pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    ordinal: i64,
+    sync_enabled: bool,
+    read_current: impl Fn(&str) -> Option<Value>,
+) -> Result<PreparedDerivedPublication, LiteError> {
+    use crate::nodedb::lock_ext::LockExt;
+
+    #[cfg(target_arch = "wasm32")]
+    let _ = sync_enabled;
+
+    let mut document = engine
+        .indexes
+        .prepare_document_changes(collection, rows, read_current)?;
+    let mut writes = document.take_writes();
+    let mut sparse = engine
+        .sparse_state
+        .manager
+        .lock_or_recover()
+        .prepare_document_changes(collection, rows)?;
+    writes.extend(sparse.take_writes());
+    let text = if collection.starts_with("__") {
+        None
+    } else {
+        Some(
+            engine
+                .fts_state
+                .manager
+                .lock_or_recover()
+                .prepare_collection_documents(collection, rows, ordinal)?,
+        )
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let outbound =
+        if let (true, Some(queue), Some((_, entries))) = (sync_enabled, outbound(engine), &text) {
+            let mut prepared = queue.prepare_document_entries(collection, entries).await?;
+            writes.extend(prepared.take_writes());
+            Some(prepared)
+        } else {
+            None
+        };
+    writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
+    Ok(PreparedDerivedPublication {
+        fts: std::sync::Arc::clone(&engine.fts_state),
+        indexes: std::sync::Arc::clone(&engine.indexes),
+        text: text.map(|(candidate, _)| candidate),
+        document,
+        sparse_state: std::sync::Arc::clone(&engine.sparse_state),
+        sparse,
+        #[cfg(not(target_arch = "wasm32"))]
+        outbound,
+        writes,
+    })
+}
 
 /// The queue a SQL write's text is staged on for Origin, like the CRDT delta
 /// the same write produces.
@@ -161,4 +260,13 @@ pub(crate) async fn reindex_strict_rows<S: StorageEngine>(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod prepared_tests {
+    #[test]
+    fn prepared_derived_publication_owns_send_state() {
+        fn assert_send_static<T: Send + 'static>() {}
+        assert_send_static::<super::PreparedDerivedPublication>();
+    }
 }

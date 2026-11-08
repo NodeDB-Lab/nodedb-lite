@@ -23,11 +23,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// [`TASK_STOP_TIMEOUT`](crate::tasks::TASK_STOP_TIMEOUT) is aborted.
     /// Admitted search DDL completes before this returns.
     ///
+    /// Dropping this handle signals closure without waiting. Owned commits finish on the live runtime.
+    /// Use this method before reopening storage or stopping the runtime.
+    ///
     /// Idempotent, and safe on a database that started no tasks. It does not
     /// flush: what is in memory at shutdown is still in memory, so call
     /// [`flush`](Self::flush) first when the data must be durable.
     pub async fn shutdown(&self) {
+        self.fts_state.commits.signal_close();
+        self.tasks.signal_shutdown();
+        self.fts_state.commits.drain().await;
         self.tasks.shutdown().await;
-        let _permit = self.fts_state.admit_exclusive().await;
+        if let Err(error) = self.fts_state.admit_shutdown_exclusive().await {
+            tracing::error!(%error, "source shutdown admission unavailable");
+        }
+    }
+}
+
+impl<S: StorageEngine> Drop for NodeDbLite<S> {
+    fn drop(&mut self) {
+        // Owned source tasks retain storage until their batch resolves. Closing
+        // releases quarantined candidates without aborting an in-flight batch.
+        self.fts_state.commits.signal_close();
+        self.tasks.signal_shutdown();
     }
 }

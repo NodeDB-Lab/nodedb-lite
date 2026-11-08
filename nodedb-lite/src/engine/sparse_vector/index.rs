@@ -170,6 +170,11 @@ impl SparseInvertedIndex {
         self.doc_id_forward.len()
     }
 
+    /// Whether this index contains the document's sparse vector.
+    pub(super) fn contains_document(&self, doc_id: &str) -> bool {
+        self.doc_id_forward.contains_key(doc_id)
+    }
+
     /// Whether the index holds no documents.
     pub fn is_empty(&self) -> bool {
         self.doc_id_forward.is_empty()

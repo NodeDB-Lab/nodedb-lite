@@ -2,6 +2,7 @@ pub mod analyzer;
 pub(crate) mod catalog;
 pub mod checkpoint;
 pub(crate) mod coordinator;
+pub(crate) mod critical;
 pub(crate) mod maintain;
 pub mod manager;
 pub(crate) mod rebuild;

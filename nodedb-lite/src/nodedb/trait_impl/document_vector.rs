@@ -32,7 +32,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         id: &str,
         embedding: &[f32],
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             use crate::engine::crdt::{CrdtRowOp, CrdtRowWrite};
             use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
@@ -64,6 +64,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let bitemporal = is_bitemporal(&*self.storage, doc_collection)
                 .await
                 .map_err(NodeDbError::storage)?;
+            let history_body = if bitemporal {
+                Some(document_to_msgpack(&doc).map_err(NodeDbError::storage)?)
+            } else {
+                None
+            };
             let _index_build = self.hold_bitemporal_build(bitemporal).await;
             self.query_engine.indexes.revive(doc_collection, &doc_id);
 
@@ -96,9 +101,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // For bitemporal collections, record versioned history (outside
             // the CRDT lock). The text index writes at the version's ordinal.
-            let text_ordinal = if bitemporal {
+            let text_ordinal = if let Some(body) = history_body {
                 let system_from = next_system_ordinal();
-                let body = document_to_msgpack(&doc);
                 versioned_put(
                     &*self.storage,
                     doc_collection,

@@ -88,6 +88,7 @@ impl From<CrdtError> for LiteError {
             // Engine faults: a Loro failure, a pending transaction on the
             // authoritative document, or an apply this replica could not run.
             fault @ (CrdtError::DeltaApplyFailed(_)
+            | CrdtError::SourceTransactionPending { .. }
             | CrdtError::PreviewSourceTransactionPending { .. }
             | CrdtError::Loro(_)) => Self::Storage {
                 detail: fault.to_string(),
@@ -232,6 +233,7 @@ mod tests {
     #[test]
     fn only_engine_faults_stay_storage() {
         for e in [
+            CrdtError::SourceTransactionPending { operations: 1 },
             CrdtError::PreviewSourceTransactionPending { operations: 1 },
             CrdtError::Loro("boom".into()),
             CrdtError::DeltaApplyFailed("boom".into()),

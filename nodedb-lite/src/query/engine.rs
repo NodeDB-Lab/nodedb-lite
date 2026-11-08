@@ -33,6 +33,7 @@ use super::meta_ops::CancellationRegistry;
 
 /// Lite-side query engine.
 pub struct LiteQueryEngine<S: StorageEngine> {
+    _source_owner: Arc<crate::engine::fts::critical::SourceCommitOwner>,
     pub(in crate::query) crdt: Arc<Mutex<CrdtEngine>>,
     pub(in crate::query) strict: Arc<StrictEngine<S>>,
     pub(in crate::query) columnar: Arc<ColumnarEngine<S>>,
@@ -116,6 +117,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .vector_state
             .set_strict_engine(Arc::clone(&params.strict));
         Self {
+            _source_owner: params.fts_state.commits.owner(),
             crdt: params.crdt,
             strict: params.strict,
             columnar: params.columnar,

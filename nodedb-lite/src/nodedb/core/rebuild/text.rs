@@ -19,7 +19,7 @@ const CRDT_REBUILD_ID_COUNT: usize = 256;
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Rebuild ordinary document text and legacy columnar text after an incompatible checkpoint.
     pub(crate) async fn rebuild_text_indices(&self) -> Result<(), LiteError> {
-        let permit = self.fts_state.admit_exclusive().await;
+        let permit = self.fts_state.admit_exclusive().await?;
         let mut collections: BTreeSet<String> = self
             .crdt
             .lock_or_recover()
@@ -71,7 +71,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Strict and valid-time text replaces checkpoint postings on every open.
     pub(crate) async fn rebuild_authoritative_text_indices(&self) -> Result<(), LiteError> {
-        let permit = self.fts_state.admit_exclusive().await;
+        let permit = self.fts_state.admit_exclusive().await?;
         let mut collections: BTreeSet<String> =
             self.strict.collection_names().into_iter().collect();
         collections.extend(self.list_bitemporal_collections().await?);

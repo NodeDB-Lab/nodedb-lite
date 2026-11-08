@@ -10,7 +10,6 @@ use super::assignments::{convert_assignments, resolve_updates};
 use super::dml_targets::document_targets;
 use super::document_ops::history_writes::HistoryWrite;
 use super::engine::{LiteQueryEngine, sql_value_to_string};
-use super::text_index::reindex_documents_at;
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::nodedb::convert::{loro_value_to_document, value_to_loro};
@@ -109,12 +108,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         history
             .record(self, collection, written.iter().map(String::as_str))
             .await?;
-        reindex_documents_at(
-            self,
-            collection,
-            written.iter().map(String::as_str),
-            history.ordinal(),
-        )?;
         Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -166,7 +159,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             let mut row_fields: Vec<Vec<(String, loro::LoroValue)>> =
                 Vec::with_capacity(targets.len());
             for key in targets {
-                let Some(stored) = crdt.read(collection, &key) else {
+                let Some(stored) = crdt.read_document(collection, &key) else {
                     continue;
                 };
                 let current = Value::Object(loro_value_to_document(&key, &stored).fields);
@@ -197,12 +190,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         history
             .record(self, collection, written.iter().map(String::as_str))
             .await?;
-        reindex_documents_at(
-            self,
-            collection,
-            written.iter().map(String::as_str),
-            history.ordinal(),
-        )?;
         Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
@@ -256,12 +243,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         history
             .record(self, collection, removed.iter().map(String::as_str))
             .await?;
-        reindex_documents_at(
-            self,
-            collection,
-            removed.iter().map(String::as_str),
-            history.ordinal(),
-        )?;
         Ok(QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),

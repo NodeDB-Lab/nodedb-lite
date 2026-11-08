@@ -318,7 +318,7 @@ async fn historical_schemaless_star_preserves_literal_payload_fields() {
         .execute_rows(&plan, ExecutionContext::default())
         .await
         .expect("raw star");
-    assert_eq!(raw.shape, RowShape::DocumentEnvelope);
+    assert_eq!(raw.shape, RowShape::NativeDocumentEnvelope);
     assert_eq!(raw.result.columns, ["id", "document"]);
     let public = raw.relational().expect("public star");
     let column = |name| {

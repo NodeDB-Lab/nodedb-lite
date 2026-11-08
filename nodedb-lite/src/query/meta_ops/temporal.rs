@@ -112,14 +112,36 @@ pub async fn handle_temporal_purge_crdt<S: StorageEngine>(
     _collection: &str,
     _cutoff_system_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-    crdt.compact_history()?;
-    Ok(QueryResult {
-        columns: vec!["compacted".into()],
-        rows: vec![vec![Value::Bool(true)]],
-        rows_affected: 1,
-        command: None,
-    })
+    handle_temporal_purge_crdt_coordinated(engine, None, _tenant_id, _collection, _cutoff_system_ms)
+        .await
+}
+
+pub(crate) async fn handle_temporal_purge_crdt_coordinated<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
+    _tenant_id: u64,
+    _collection: &str,
+    _cutoff_system_ms: i64,
+) -> Result<QueryResult, LiteError> {
+    let guard = if permit.is_none() {
+        Some(engine.fts_state.admit_mutation().await?)
+    } else {
+        None
+    };
+    let result = (|| {
+        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        crdt.compact_history()?;
+        Ok(QueryResult {
+            columns: vec!["compacted".into()],
+            rows: vec![vec![Value::Bool(true)]],
+            rows_affected: 1,
+            command: None,
+        })
+    })();
+    match guard {
+        Some(guard) => guard.finish(result),
+        None => result,
+    }
 }
 
 /// `TemporalPurgeArray` — purge superseded tile versions older than cutoff.

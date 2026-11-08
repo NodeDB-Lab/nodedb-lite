@@ -15,7 +15,7 @@ pub async fn handle_read<S: StorageEngine>(
     document_id: &str,
 ) -> Result<QueryResult, LiteError> {
     let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let value = crdt.read(collection, document_id);
+    let value = crdt.read_document(collection, document_id);
     let row = match value {
         Some(v) => {
             let json = sonic_rs::to_string(&v).map_err(|e| LiteError::Serialization {

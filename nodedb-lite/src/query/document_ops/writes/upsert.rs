@@ -11,7 +11,7 @@ use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::assignments::{coerce_to_columns, resolve_updates_with_excluded, row_object};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{reindex_documents_at, reindex_strict_rows};
+use crate::query::text_index::reindex_strict_rows;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -56,7 +56,7 @@ pub(crate) async fn upsert_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = upsert_admitted(
         engine,
         guard.permit(),
@@ -156,7 +156,7 @@ pub(crate) async fn upsert_admitted<S: StorageEngine>(
         let mut history = HistoryWrite::begin(engine, permit, collection).await?;
         {
             let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            let stored = crdt.read(collection, document_id);
+            let stored = crdt.read_document(collection, document_id);
             match stored {
                 Some(stored) if !on_conflict_updates.is_empty() => {
                     // Each assignment reads the stored row, with `EXCLUDED.col`
@@ -236,7 +236,6 @@ pub(crate) async fn upsert_admitted<S: StorageEngine>(
             }
         }
         history.record(engine, collection, [document_id]).await?;
-        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
     }
     Ok(affected(1, "UPSERT"))
 }

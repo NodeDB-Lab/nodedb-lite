@@ -133,7 +133,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// collection metadata stays: Origin still holds a collection of this
     /// name. Returns the number of pending deltas dropped.
     pub(crate) async fn drop_collection_sync_state(&self, collection: &str) -> NodeDbResult<usize> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let _edge_guard = match collection.strip_prefix("__edges__") {
             Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
             None => None,

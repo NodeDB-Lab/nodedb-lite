@@ -26,6 +26,7 @@ pub(super) struct EdgePutFields<'p> {
 
 pub(super) fn edge_put<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     collection: &QualifiedCollection,
     fields: EdgePutFields<'_>,
 ) -> GraphFut<'a> {
@@ -37,7 +38,10 @@ pub(super) fn edge_put<'a, S: StorageEngine + 'a>(
         valid_from_ms,
         valid_until_ms,
     } = fields;
-    let handles = engine.edge_unit_handles();
+    let handles = crate::nodedb::graph_edges::EdgeUnitHandles {
+        permit,
+        ..engine.edge_unit_handles()
+    };
     let collection = collection.clone();
     let src_id = src_id.to_owned();
     let label = label.to_owned();
@@ -62,15 +66,20 @@ pub(super) fn edge_put<'a, S: StorageEngine + 'a>(
 
 pub(super) fn edge_put_batch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     batch_edges: &[BatchEdge],
 ) -> GraphFut<'a> {
-    let handles = engine.edge_unit_handles();
+    let handles = crate::nodedb::graph_edges::EdgeUnitHandles {
+        permit,
+        ..engine.edge_unit_handles()
+    };
     let batch_edges = batch_edges.to_vec();
     Box::pin(async move { edges::edge_put_batch(handles, &batch_edges).await })
 }
 
 pub(super) fn edge_delete<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     collection: &QualifiedCollection,
     src_id: &str,
     label: &str,
@@ -78,7 +87,10 @@ pub(super) fn edge_delete<'a, S: StorageEngine + 'a>(
     rls_write_check: &RlsWriteCheck,
 ) -> Result<GraphFut<'a>, LiteError> {
     deny_policy("GraphOp::EdgeDelete", None, &[], rls_write_check)?;
-    let handles = engine.edge_unit_handles();
+    let handles = crate::nodedb::graph_edges::EdgeUnitHandles {
+        permit,
+        ..engine.edge_unit_handles()
+    };
     let collection = collection.clone();
     let src_id = src_id.to_owned();
     let label = label.to_owned();
@@ -105,9 +117,13 @@ pub(super) fn resolve_edge_delete<'a>() -> GraphFut<'a> {
 
 pub(super) fn edge_delete_batch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     batch_edges: &[BatchEdge],
 ) -> GraphFut<'a> {
-    let handles = engine.edge_unit_handles();
+    let handles = crate::nodedb::graph_edges::EdgeUnitHandles {
+        permit,
+        ..engine.edge_unit_handles()
+    };
     let batch_edges = batch_edges.to_vec();
     Box::pin(async move { edges::edge_delete_batch(handles, &batch_edges).await })
 }
@@ -212,5 +228,55 @@ mod tests {
         );
         assert_eq!(sql.map(|r| r.rows_affected).ok(), Some(1));
         assert_eq!(edge_state(&db).await, (1, 1, 1), "the committed edge stays");
+    }
+
+    #[tokio::test]
+    async fn graph_writes_wait_for_source_admission_and_reuse_permits() {
+        use super::super::dispatch::dispatch_admitted;
+        use std::time::Duration;
+
+        let db = open_failing_once().await;
+        db.storage.fail_next_history.store(false, Ordering::SeqCst);
+        let (from, to) = (node("a"), node("b"));
+        let permit = db.fts_state.admit_exclusive().await.unwrap();
+        let mut write = Box::pin(db.graph_insert_edge("h", &from, &to, "E", None));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut write)
+                .await
+                .is_err()
+        );
+        assert_eq!(edge_state(&db).await, (0, 0, 0));
+        let collections = ["h"];
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            db.query_engine
+                .edge_write_gates
+                .check_available(&collections),
+        )
+        .await
+        .unwrap();
+        drop(permit);
+        write.await.unwrap();
+        assert_eq!(edge_state(&db).await, (1, 1, 1));
+
+        let permit = db.fts_state.admit_exclusive().await.unwrap();
+        let op = put_ab();
+        let mut physical = dispatch(&db.query_engine, &op).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut physical)
+                .await
+                .is_err()
+        );
+        drop(permit);
+        physical.await.unwrap();
+
+        let permit = db.fts_state.admit_exclusive().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dispatch_admitted(&db.query_engine, Some(&permit), &op).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 }

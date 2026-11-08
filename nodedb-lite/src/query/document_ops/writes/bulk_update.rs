@@ -8,7 +8,7 @@ use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::assignments::{coerce_to_columns, has_expr, resolve_updates, row_object};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{reindex_documents_at, reindex_strict_rows};
+use crate::query::text_index::reindex_strict_rows;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -36,7 +36,7 @@ pub(crate) async fn bulk_update_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return bulk_update_admitted(engine, permit, collection, updates).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = bulk_update_admitted(engine, guard.permit(), collection, updates).await;
     guard.finish(result)
 }
@@ -102,7 +102,7 @@ pub(crate) async fn bulk_update_admitted<S: StorageEngine>(
                 let resolved = match &shared {
                     Some(resolved) => resolved.clone(),
                     None => {
-                        let current = match crdt.read(collection, id) {
+                        let current = match crdt.read_document(collection, id) {
                             Some(val) => loro_value_to_ndb_value(&val),
                             None => Value::Object(HashMap::new()),
                         };
@@ -137,12 +137,6 @@ pub(crate) async fn bulk_update_admitted<S: StorageEngine>(
         history
             .record(engine, collection, ids.iter().map(String::as_str))
             .await?;
-        reindex_documents_at(
-            engine,
-            collection,
-            ids.iter().map(String::as_str),
-            history.ordinal(),
-        )?;
         Ok(affected(affected_n, "UPDATE"))
     }
 }

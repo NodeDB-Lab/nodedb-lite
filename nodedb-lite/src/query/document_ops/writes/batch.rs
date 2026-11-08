@@ -9,7 +9,7 @@ use super::super::write_helpers::{decode_strict_fields, fields_to_values, strict
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{index_strict_rows, reindex_documents_at};
+use crate::query::text_index::index_strict_rows;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -39,7 +39,7 @@ pub(crate) async fn batch_insert_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return batch_insert_admitted(engine, permit, collection, documents, if_absent).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         batch_insert_admitted(engine, guard.permit(), collection, documents, if_absent).await;
     guard.finish(result)
@@ -129,12 +129,6 @@ pub(crate) async fn batch_insert_admitted<S: StorageEngine>(
         history
             .record(engine, collection, kept_ids.iter().copied())
             .await?;
-        reindex_documents_at(
-            engine,
-            collection,
-            kept_ids.iter().copied(),
-            history.ordinal(),
-        )?;
         Ok(affected(affected_n, "INSERT"))
     }
 }

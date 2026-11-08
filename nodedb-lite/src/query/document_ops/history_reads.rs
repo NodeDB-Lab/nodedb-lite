@@ -107,7 +107,15 @@ pub(crate) async fn scan_at<S: StorageEngine>(
     let QueryResult { columns, rows, .. } = result;
     let mut kept = Vec::new();
     for row in rows {
-        if filters.is_empty() || row_matches(&columns, &row, &filters, engine)? {
+        if filters.is_empty()
+            || row_matches(
+                &columns,
+                &row,
+                &filters,
+                engine.strict.schema(collection).is_none(),
+                engine,
+            )?
+        {
             kept.push(row);
         }
     }
@@ -360,37 +368,21 @@ fn history_doc_id(collection: &str, prefix: &[u8], key: &[u8]) -> Result<String,
         })
 }
 
-/// The fields of a stored MessagePack body. An empty body has no fields.
+/// The fields of a stored native MessagePack document map.
 pub(crate) fn body_object(
     collection: &str,
     body: &[u8],
 ) -> Result<HashMap<String, Value>, LiteError> {
-    if body.is_empty() {
-        return Ok(HashMap::new());
-    }
-    match nodedb_types::json_msgpack::value_from_msgpack(body) {
-        Ok(Value::Object(fields)) => Ok(fields),
-        Ok(other) => Err(LiteError::Serialization {
-            detail: format!(
-                "document history body of '{collection}' is {}, expected an object",
-                other.type_name()
-            ),
-        }),
-        Err(e) => Err(LiteError::Serialization {
-            detail: format!("document history body of '{collection}': {e}"),
-        }),
-    }
+    crate::nodedb::convert::decode_document_fields(body).map_err(|error| LiteError::Serialization {
+        detail: format!("document history body of '{collection}': {error}"),
+    })
 }
 
 /// History rows in the `id` / `data` shape, `data` the zerompk document.
 fn data_result(rows: Vec<DocRow>) -> Result<QueryResult, LiteError> {
     let mut out = Vec::with_capacity(rows.len());
     for (id, fields) in rows {
-        let data = zerompk::to_msgpack_vec(&Value::Object(fields)).map_err(|e| {
-            LiteError::Serialization {
-                detail: format!("serialize document '{id}': {e}"),
-            }
-        })?;
+        let data = crate::nodedb::convert::encode_document_fields(&fields)?;
         out.push(vec![Value::String(id), Value::Bytes(data)]);
     }
     Ok(QueryResult {
@@ -409,21 +401,16 @@ fn row_matches<S: StorageEngine>(
     columns: &[String],
     row: &[Value],
     filters: &[ScanFilter],
+    schemaless: bool,
     engine: &LiteQueryEngine<S>,
 ) -> Result<bool, LiteError> {
     let mut doc: HashMap<String, Value> = HashMap::new();
     for (column, value) in columns.iter().zip(row) {
         match (column.as_str(), value) {
-            ("data", Value::Bytes(bytes)) if !is_strict_shape(columns) => {
-                let decoded: Value =
-                    zerompk::from_msgpack(bytes).map_err(|e| LiteError::Serialization {
-                        detail: format!("decode scanned document: {e}"),
-                    })?;
-                if let Value::Object(fields) = decoded {
-                    doc.extend(fields);
-                }
+            ("data", Value::Bytes(bytes)) if schemaless => {
+                doc.extend(crate::nodedb::convert::decode_document_fields(bytes)?);
             }
-            ("id", _) if !is_strict_shape(columns) => {
+            ("id", _) if schemaless => {
                 doc.entry(column.clone()).or_insert_with(|| value.clone());
             }
             _ => {
@@ -436,11 +423,6 @@ fn row_matches<S: StorageEngine>(
         &Value::Object(doc),
         &engine.crs_context(),
     )?)
-}
-
-/// Whether `columns` is the strict column list, not the `id` / `data` pair.
-fn is_strict_shape(columns: &[String]) -> bool {
-    !(columns.len() == 2 && columns[0] == "id" && columns[1] == "data")
 }
 
 #[cfg(test)]

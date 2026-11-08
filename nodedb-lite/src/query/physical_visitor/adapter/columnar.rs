@@ -31,7 +31,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     }
     let op = op.clone();
     Ok(Box::pin(async move {
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await?;
         let result = match dispatch_admitted(engine, Some(guard.permit()), &op) {
             Ok(future) => future.await,
             Err(error) => Err(error),

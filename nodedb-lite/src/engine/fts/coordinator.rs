@@ -11,8 +11,9 @@ use super::state::FtsState;
 use crate::error::LiteError;
 
 /// Exclusive admission shared by admitted helpers and checkpoint writers.
+#[derive(Clone)]
 pub(crate) struct TextMutationPermit {
-    _permit: OwnedMutexGuard<()>,
+    _permit: Arc<OwnedMutexGuard<()>>,
 }
 
 /// A source mutation marks checkpoint trust false unless it finishes successfully.
@@ -23,8 +24,8 @@ pub(crate) struct TextMutationGuard {
 }
 
 impl FtsState {
-    pub(crate) async fn admit_mutation(self: &Arc<Self>) -> TextMutationGuard {
-        self.mutation_guard(self.admit_exclusive().await)
+    pub(crate) async fn admit_mutation(self: &Arc<Self>) -> Result<TextMutationGuard, LiteError> {
+        Ok(self.mutation_guard(self.admit_exclusive().await?))
     }
 
     /// Transfer owned admission into a source-write guard inside durable work.
@@ -43,20 +44,44 @@ impl FtsState {
         self: &Arc<Self>,
         operation: &str,
     ) -> Result<TextMutationGuard, LiteError> {
+        self.commits.check_available()?;
         let permit = self.mutation_gate.clone().try_lock_owned().map_err(|_| LiteError::Backpressure {
             detail: format!("text mutation admission busy for '{operation}': retry after the current mutation"),
         })?;
+        self.commits.check_available()?;
         Ok(TextMutationGuard {
             state: self.clone(),
-            permit: TextMutationPermit { _permit: permit },
+            permit: TextMutationPermit {
+                _permit: Arc::new(permit),
+            },
             armed: true,
         })
     }
 
-    pub(crate) async fn admit_exclusive(self: &Arc<Self>) -> TextMutationPermit {
-        TextMutationPermit {
-            _permit: self.mutation_gate.clone().lock_owned().await,
-        }
+    pub(crate) async fn admit_exclusive(self: &Arc<Self>) -> Result<TextMutationPermit, LiteError> {
+        self.commits.check_available()?;
+        let permit = tokio::select! {
+            error = self.commits.unavailable() => return Err(error),
+            permit = self.mutation_gate.clone().lock_owned() => permit,
+        };
+        self.commits.check_available()?;
+        Ok(TextMutationPermit {
+            _permit: Arc::new(permit),
+        })
+    }
+
+    pub(crate) async fn admit_shutdown_exclusive(
+        self: &Arc<Self>,
+    ) -> Result<TextMutationPermit, LiteError> {
+        self.commits.check_shutdown_available()?;
+        let permit = tokio::select! {
+            error = self.commits.fenced() => return Err(error),
+            permit = self.mutation_gate.clone().lock_owned() => permit,
+        };
+        self.commits.check_shutdown_available()?;
+        Ok(TextMutationPermit {
+            _permit: Arc::new(permit),
+        })
     }
 
     /// Persist collection deletion policy before its source metadata changes.
@@ -129,24 +154,25 @@ mod tests {
     #[tokio::test]
     async fn mutation_error_and_cancelled_guard_keep_distrust_sticky() {
         let state = state();
-        let guard = state.admit_mutation().await;
+        let guard = state.admit_mutation().await.unwrap();
         assert!(guard.finish::<(), _>(Err("operation error")).is_err());
         assert!(!state.checkpoint_trusted());
         state
             .admit_mutation()
             .await
+            .unwrap()
             .finish::<(), ()>(Ok(()))
             .unwrap();
         assert!(!state.checkpoint_trusted());
         state.mark_checkpoint_trusted();
-        drop(state.admit_mutation().await);
+        drop(state.admit_mutation().await.unwrap());
         assert!(!state.checkpoint_trusted());
     }
 
     #[tokio::test]
     async fn synchronous_busy_admission_preserves_trust() {
         let state = state();
-        let permit = state.admit_exclusive().await;
+        let permit = state.admit_exclusive().await.unwrap();
         assert!(matches!(
             state.try_admit_mutation("bulk update"),
             Err(LiteError::Backpressure { .. })
@@ -164,7 +190,7 @@ mod tests {
     #[tokio::test]
     async fn asynchronous_mutation_waits_for_exclusive_admission() {
         let state = state();
-        let permit = state.admit_exclusive().await;
+        let permit = state.admit_exclusive().await.unwrap();
         let mut admission = Box::pin(state.admit_mutation());
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), &mut admission)
@@ -173,7 +199,7 @@ mod tests {
         );
         assert!(state.checkpoint_trusted());
         drop(permit);
-        let guard = admission.await;
+        let guard = admission.await.unwrap();
         let _borrowed = guard.permit();
         guard.finish::<(), ()>(Ok(())).unwrap();
         assert!(state.checkpoint_trusted());
@@ -185,7 +211,7 @@ mod tests {
         let owned = state.clone();
         let (entered, ready) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let guard = owned.admit_mutation().await;
+            let guard = owned.admit_mutation().await.unwrap();
             entered.send(()).unwrap();
             std::future::pending::<()>().await;
             guard.finish::<(), ()>(Ok(())).unwrap();
@@ -199,5 +225,70 @@ mod tests {
             .unwrap()
             .finish::<(), ()>(Ok(()))
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_fence_rejects_new_admission_and_wakes_queued_writes() {
+        use std::time::Duration;
+        let state = state();
+        let permit = state.admit_exclusive().await.unwrap();
+        let mut first = Box::pin(state.admit_mutation());
+        let mut second = Box::pin(state.admit_exclusive());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut first)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut second)
+                .await
+                .is_err()
+        );
+        state
+            .commits
+            .fence("receipt unreadable. Reopen the database".into());
+        let first = tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .unwrap();
+        assert!(
+            matches!(first, Err(LiteError::Storage { ref detail }) if detail.contains("receipt unreadable"))
+        );
+        assert!(
+            matches!(second, Err(LiteError::Storage { ref detail }) if detail.contains("receipt unreadable"))
+        );
+        assert!(matches!(
+            state.try_admit_mutation("write"),
+            Err(LiteError::Storage { .. })
+        ));
+        assert!(matches!(
+            state.admit_mutation().await,
+            Err(LiteError::Storage { .. })
+        ));
+        drop(permit);
+        assert!(matches!(
+            state.admit_exclusive().await,
+            Err(LiteError::Storage { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn healthy_shutdown_admission_requires_drain_and_preserves_source_fence() {
+        let state = state();
+        assert!(state.admit_shutdown_exclusive().await.is_err());
+        state.commits.drain().await;
+        assert!(state.admit_exclusive().await.is_err());
+        let permit = state.admit_shutdown_exclusive().await.unwrap();
+        assert!(state.commits.check_readable().is_ok());
+        drop(permit);
+        state
+            .commits
+            .fence("receipt unreadable. Reopen the database".into());
+        assert!(matches!(
+            state.admit_shutdown_exclusive().await,
+            Err(LiteError::Storage { .. })
+        ));
     }
 }

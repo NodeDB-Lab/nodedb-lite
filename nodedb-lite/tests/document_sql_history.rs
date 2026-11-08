@@ -6,14 +6,17 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use nodedb_client::NodeDb;
+use nodedb_lite::storage::engine::{KvPair, PrefixScan};
 use nodedb_lite::{LiteConfig, LiteError, NodeDbLite, PagedbStorageMem, StorageEngine, WriteOp};
-use nodedb_types::Namespace;
+
+#[path = "support/history_fault_storage.rs"]
+mod history_fault_storage;
+use history_fault_storage::{HistoryFaultControl, HistoryFaultStorage};
 use nodedb_types::document::Document;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 
 async fn open() -> Arc<NodeDbLite<PagedbStorageMem>> {
     let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
@@ -166,75 +169,11 @@ async fn an_api_delete_excludes_sql_updates_and_permits_reinsertion() {
     );
 }
 
-struct HistoryFaultStorage {
-    inner: PagedbStorageMem,
-    mode: Arc<AtomicU8>,
-}
-
-#[async_trait]
-impl StorageEngine for HistoryFaultStorage {
-    async fn get(&self, ns: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, LiteError> {
-        self.inner.get(ns, key).await
-    }
-    async fn put(&self, ns: Namespace, key: &[u8], value: &[u8]) -> Result<(), LiteError> {
-        self.inner.put(ns, key, value).await
-    }
-    async fn delete(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
-        self.inner.delete(ns, key).await
-    }
-    async fn scan_prefix(
-        &self,
-        ns: Namespace,
-        prefix: &[u8],
-    ) -> Result<Vec<nodedb_lite::storage::engine::KvPair>, LiteError> {
-        self.inner.scan_prefix(ns, prefix).await
-    }
-    async fn scan_range(
-        &self,
-        ns: Namespace,
-        start: &[u8],
-        limit: usize,
-    ) -> Result<Vec<nodedb_lite::storage::engine::KvPair>, LiteError> {
-        self.inner.scan_range(ns, start, limit).await
-    }
-    async fn scan_range_bounded(
-        &self,
-        ns: Namespace,
-        start: Option<&[u8]>,
-        end: Option<&[u8]>,
-        limit: Option<usize>,
-    ) -> Result<Vec<nodedb_lite::storage::engine::KvPair>, LiteError> {
-        self.inner.scan_range_bounded(ns, start, end, limit).await
-    }
-    async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
-        if ops.iter().any(|op| {
-            matches!(
-                op,
-                WriteOp::Put {
-                    ns: Namespace::DocumentHistory,
-                    ..
-                }
-            )
-        }) {
-            match self.mode.load(Ordering::SeqCst) {
-                1 => {
-                    return Err(LiteError::Storage {
-                        detail: "injected document history write error".into(),
-                    });
-                }
-                2 => std::future::pending::<()>().await,
-                _ => {}
-            }
-        }
-        self.inner.batch_write(ops).await
-    }
-    async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {
-        self.inner.count(ns).await
-    }
-}
-
-async fn fault_db() -> (Arc<NodeDbLite<HistoryFaultStorage>>, Arc<AtomicU8>) {
-    let mode = Arc::new(AtomicU8::new(0));
+async fn fault_db() -> (
+    Arc<NodeDbLite<HistoryFaultStorage>>,
+    Arc<HistoryFaultControl>,
+) {
+    let mode = Arc::new(HistoryFaultControl::default());
     let storage = HistoryFaultStorage {
         inner: PagedbStorageMem::open_in_memory().await.expect("storage"),
         mode: mode.clone(),
@@ -308,7 +247,7 @@ async fn a_history_storage_error_restores_current_rows_and_outbound_state() {
 #[tokio::test]
 async fn a_cancelled_history_write_restores_rows_before_the_next_writer() {
     let (db, mode) = fault_db().await;
-    mode.store(2, Ordering::SeqCst);
+    mode.store(4, Ordering::SeqCst);
     let mut write = Box::pin(db.execute_sql("UPDATE docs SET v = 'changed' WHERE id = 'd1'", &[]));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut write)
@@ -355,7 +294,8 @@ async fn an_api_delete_history_error_restores_current_rows_and_outbound_state() 
 #[tokio::test]
 async fn a_cancelled_api_delete_restores_current_rows_and_outbound_state() {
     let (db, mode) = fault_db().await;
-    mode.store(2, Ordering::SeqCst);
+    let batches = mode.batches();
+    mode.store(4, Ordering::SeqCst);
     let mut deletion = Box::pin(db.document_delete("docs", "d1"));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut deletion)
@@ -363,6 +303,7 @@ async fn a_cancelled_api_delete_restores_current_rows_and_outbound_state() {
             .is_err()
     );
     drop(deletion);
+    assert_eq!(mode.batches(), batches);
     mode.store(0, Ordering::SeqCst);
     assert_restored(&db).await;
 }
@@ -380,7 +321,7 @@ impl nodedb_lite::SyncGate for LocalOnlyGate {
 }
 
 #[tokio::test]
-async fn a_local_only_delete_keeps_original_and_compensating_deltas_private() {
+async fn a_local_only_delete_keeps_discarded_and_committed_deltas_private() {
     let (db, mode) = fault_db().await;
     db.set_sync_gate(Arc::new(LocalOnlyGate));
     let mut private = Document::new("private");
@@ -413,7 +354,7 @@ async fn a_local_only_delete_keeps_original_and_compensating_deltas_private() {
         .collect();
     assert_eq!(pending_after, pending_before);
 
-    mode.store(2, Ordering::SeqCst);
+    mode.store(4, Ordering::SeqCst);
     let mut deletion = Box::pin(db.document_delete("docs", "private"));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut deletion)
@@ -452,3 +393,6 @@ async fn a_local_only_delete_keeps_original_and_compensating_deltas_private() {
         .collect();
     assert_eq!(pending_after, pending_before);
 }
+
+#[path = "support/document_commit_recovery.rs"]
+mod commit_recovery;

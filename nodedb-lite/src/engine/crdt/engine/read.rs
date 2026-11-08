@@ -24,6 +24,21 @@ impl CrdtEngine {
         self.states.get(collection)?.read_row(collection, doc_id)
     }
 
+    /// Read a document with live containers materialized as native values.
+    pub fn read_document(&self, collection: &str, doc_id: &str) -> Option<LoroValue> {
+        self.states
+            .get(collection)?
+            .read_row_deep(collection, doc_id)
+    }
+
+    /// Read every current document with its live containers materialized.
+    pub fn scan_documents(&self, collection: &str) -> Vec<(String, LoroValue)> {
+        self.list_ids(collection)
+            .into_iter()
+            .filter_map(|id| self.read_document(collection, &id).map(|row| (id, row)))
+            .collect()
+    }
+
     /// Check if a document exists.
     pub fn exists(&self, collection: &str, doc_id: &str) -> bool {
         self.states

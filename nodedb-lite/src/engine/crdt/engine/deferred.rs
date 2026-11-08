@@ -102,36 +102,63 @@ impl CrdtEngine {
     /// its own recorded counter range so the resulting delta is applicable on
     /// its own — a single coalesced delta spanning rows and collections is not.
     pub fn flush_deltas(&mut self) -> Result<usize, LiteError> {
-        let deferred = std::mem::take(&mut self.deferred);
-        let count = deferred.len();
-
-        for op in deferred {
-            let Some(state) = self.states.get(&op.collection) else {
-                continue;
-            };
-            let delta_bytes = state
+        self.flush_deltas_with_export(|state, op| {
+            state
                 .export_local_range(op.from_counter, op.to_counter)
-                .map_err(|e| {
-                    LiteError::crdt(&format!("flush delta export for '{}'", op.collection), e)
-                })?;
-            // An empty range exports no bytes, and an empty blob is not
-            // importable — never enqueue one.
+                .map_err(|error| {
+                    LiteError::crdt(
+                        &format!("flush delta export for '{}'", op.collection),
+                        error,
+                    )
+                })
+        })
+    }
+
+    fn flush_deltas_with_export(
+        &mut self,
+        mut export: impl FnMut(&CrdtState, &DeferredOp) -> Result<Vec<u8>, LiteError>,
+    ) -> Result<usize, LiteError> {
+        let count = self.deferred.len();
+        let mut pending = Vec::new();
+        pending
+            .try_reserve(count)
+            .map_err(deferred_capacity_error)?;
+        for op in &self.deferred {
+            let state = self.states.get(&op.collection).ok_or_else(|| LiteError::Storage {
+                detail: format!("deferred CRDT collection '{}' is absent. Restore its native state before retrying flush", op.collection),
+            })?;
+            let delta_bytes = export(state, op)?;
             if delta_bytes.is_empty() {
                 continue;
             }
-
-            let mutation_id = self.next_mutation_id.fetch_add(1, Ordering::Relaxed);
-            self.pending_deltas.push(PendingDelta {
-                mutation_id,
-                collection: op.collection,
-                document_id: op.document_id,
+            pending.push(PendingDelta {
+                mutation_id: self.next_mutation_id.fetch_add(1, Ordering::Relaxed),
+                collection: op.collection.clone(),
+                document_id: op.document_id.clone(),
                 delta_bytes,
                 seq: 0,
             });
-            self.mark_delta_unpersisted(mutation_id);
         }
-
+        self.pending_deltas
+            .try_reserve(pending.len())
+            .map_err(deferred_capacity_error)?;
+        self.unpersisted_deltas
+            .try_reserve(pending.len())
+            .map_err(deferred_capacity_error)?;
+        for delta in pending {
+            self.mark_delta_unpersisted(delta.mutation_id);
+            self.pending_deltas.push(delta);
+        }
+        self.deferred.clear();
         Ok(count)
+    }
+}
+
+fn deferred_capacity_error(error: std::collections::TryReserveError) -> LiteError {
+    LiteError::Backpressure {
+        detail: format!(
+            "preparing deferred CRDT deltas: {error}. Free memory before retrying flush"
+        ),
     }
 }
 
@@ -139,6 +166,49 @@ impl CrdtEngine {
 mod tests {
     use super::{CrdtEngine, LiteError, Rollback};
     use loro::LoroValue;
+
+    #[test]
+    fn deferred_export_error_retains_every_operation_for_retry_and_replay() {
+        let mut engine = CrdtEngine::new(7).unwrap();
+        engine
+            .upsert("docs", "existing", &[("n", LoroValue::I64(0))])
+            .unwrap();
+        engine
+            .upsert_deferred("docs", "a", &[("n", LoroValue::I64(1))])
+            .unwrap();
+        engine
+            .upsert_deferred("docs", "b", &[("n", LoroValue::I64(2))])
+            .unwrap();
+        let queued = engine.pending_count();
+        let dirty = engine.unpersisted_deltas.clone();
+        let mut exports = 0;
+        let result = engine.flush_deltas_with_export(|state, op| {
+            exports += 1;
+            if exports == 2 {
+                return Err(LiteError::Storage {
+                    detail: "injected native export error".into(),
+                });
+            }
+            state
+                .export_local_range(op.from_counter, op.to_counter)
+                .map_err(|error| LiteError::crdt("test deferred export", error))
+        });
+        assert!(result.is_err());
+        assert_eq!(engine.deferred.len(), 2);
+        assert_eq!(engine.pending_count(), queued);
+        assert_eq!(engine.unpersisted_deltas, dirty);
+
+        assert_eq!(engine.flush_deltas().unwrap(), 2);
+        assert!(engine.deferred.is_empty());
+        let receiver = nodedb_crdt::CrdtState::new(19).unwrap();
+        for delta in engine.pending_deltas() {
+            receiver.import(&delta.delta_bytes).unwrap();
+        }
+        for id in ["existing", "a", "b"] {
+            assert_eq!(receiver.read_row("docs", id), engine.read("docs", id));
+        }
+        assert_eq!(engine.pending_count(), queued + 2);
+    }
 
     /// Deferred writes must flush as one self-contained delta per row, tagged with
     /// the row's real collection and document ID — not a single coalesced blob.

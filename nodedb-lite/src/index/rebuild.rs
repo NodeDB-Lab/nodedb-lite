@@ -40,12 +40,9 @@ use super::store::IndexCatalog;
 
 /// Every current row of a collection held in the CRDT store.
 pub(crate) fn crdt_rows(crdt: &CrdtEngine, collection: &str) -> Vec<(String, Value)> {
-    crdt.list_ids(collection)
+    crdt.scan_documents(collection)
         .into_iter()
-        .filter_map(|id| {
-            let row = crdt.read(collection, &id)?;
-            Some((id, row_value(&row)))
-        })
+        .map(|(id, row)| (id, row_value(&row)))
         .collect()
 }
 

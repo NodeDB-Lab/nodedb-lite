@@ -9,6 +9,7 @@ mod handles;
 #[cfg(test)]
 pub(crate) mod history_fault;
 mod insert;
+mod publication;
 mod revert;
 
 pub(crate) use check::check_edge_count;
@@ -16,3 +17,6 @@ pub(crate) use delete::delete_edges;
 pub(crate) use gate::EdgeWriteGates;
 pub(crate) use handles::EdgeUnitHandles;
 pub(crate) use insert::{EdgeInsert, insert_edges};
+
+#[cfg(test)]
+mod prepared_tests;

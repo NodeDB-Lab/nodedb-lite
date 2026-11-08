@@ -130,7 +130,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await?
             .into_iter()
             .map(|(id, fields)| document_rows::value_row(&id, Value::Object(fields)))
-            .collect();
+            .collect::<Result<Vec<_>, LiteError>>()?;
         Ok(QueryResult {
             columns: document_rows::columns(),
             rows,
@@ -164,7 +164,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     let rows = live_docs
                         .iter()
                         .map(|(id, body)| document_rows::body_row(id, body))
-                        .collect();
+                        .collect::<Result<Vec<_>, LiteError>>()?;
                     return Ok(QueryResult {
                         columns: document_rows::columns(),
                         rows,
@@ -178,10 +178,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 let rows = ids
                     .iter()
                     .filter_map(|id| {
-                        let val = crdt.read(collection, id)?;
-                        Some(document_rows::crdt_row(id, &val))
+                        crdt.read_document(collection, id)
+                            .map(|val| document_rows::crdt_row(id, &val))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, LiteError>>()?;
                 Ok(QueryResult {
                     columns: document_rows::columns(),
                     rows,
@@ -260,6 +260,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                         columns: document_rows::columns(),
                         rows: version
                             .map(|v| document_rows::body_row(&key_str, &v.body))
+                            .transpose()?
                             .into_iter()
                             .collect(),
                         rows_affected: 0,
@@ -267,9 +268,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     });
                 }
                 let crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-                match crdt.read(collection, &key_str) {
+                match crdt.read_document(collection, &key_str) {
                     Some(val) => {
-                        let row = document_rows::crdt_row(&key_str, &val);
+                        let row = document_rows::crdt_row(&key_str, &val)?;
                         Ok(QueryResult {
                             columns: document_rows::columns(),
                             rows: vec![row],

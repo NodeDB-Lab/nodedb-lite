@@ -3,18 +3,11 @@
 //! The index catalog: definitions and entries held in memory, persisted with
 //! the CRDT state they derive from.
 //!
-//! Schemaless rows live in memory in the CRDT store and reach disk only when
-//! a flush writes the CRDT state. Index entries follow the same contract. The
-//! entries a write changes are applied here under the CRDT lock that guards
-//! the row write, and recorded as dirty. A flush stages the dirty keys into
-//! the same storage batch as the CRDT state, under the same lock hold. The
-//! stored rows and the stored entries therefore always describe the same
-//! instant: a crash between flushes loses the row write and its entries
-//! together, and no post-crash repair is needed for rows held in the CRDT
-//! store.
+//! Prepared schemaless writes persist source state and index entries in one
+//! atomic batch, then publish their touched entries. Raw CRDT writes retain
+//! dirty entries until a source commit or flush persists them with the source state.
 //!
-//! Index definitions are persisted the same way, so an index created or
-//! dropped after the last flush is lost with the rows written after it.
+//! Schemaless index DDL keeps dirty definitions until their collection commits or a flush persists them.
 //!
 //! Strict and key-value rows are written to storage on every write. Their
 //! index entries and definitions are written in the same storage batch as
@@ -40,9 +33,9 @@ use super::sorted_def::SortedIndexDef;
 /// A key whose stored form is behind memory: `Some` bytes to put, `None` to
 /// delete. `seq` identifies the change so a flush acknowledges only the
 /// version it wrote.
-struct Dirty {
-    seq: u64,
-    value: Option<Vec<u8>>,
+pub(super) struct Dirty {
+    pub(super) seq: u64,
+    pub(super) value: Option<Vec<u8>>,
 }
 
 /// Mutable catalog state behind [`IndexCatalog`]'s lock.
@@ -62,7 +55,7 @@ pub(crate) struct IndexState {
     /// Bitemporal rows deleted in history whose CRDT copy remains. They hold
     /// no entries whatever their CRDT copy holds.
     pub(super) tombstoned: HashSet<(String, String)>,
-    dirty: HashMap<Vec<u8>, Dirty>,
+    pub(super) dirty: HashMap<Vec<u8>, Dirty>,
     next_seq: u64,
     /// While set, changes are collected as storage writes for the caller to
     /// commit instead of being left for the flush.
@@ -70,6 +63,32 @@ pub(crate) struct IndexState {
 }
 
 impl IndexState {
+    pub(super) fn stage_dirty(
+        &self,
+        ops: &mut Vec<WriteOp>,
+        selected: impl Fn(&[u8]) -> bool,
+    ) -> IndexFlush {
+        let mut written = Vec::new();
+        for (key, dirty) in &self.dirty {
+            if !selected(key) {
+                continue;
+            }
+            ops.push(match &dirty.value {
+                Some(value) => WriteOp::Put {
+                    ns: Namespace::Meta,
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+                None => WriteOp::Delete {
+                    ns: Namespace::Meta,
+                    key: key.clone(),
+                },
+            });
+            written.push((key.clone(), dirty.seq));
+        }
+        IndexFlush { written }
+    }
+
     /// Definitions on `collection` that cover `engine` rows.
     pub(super) fn defs_on(&self, collection: &str, engine: IndexEngine) -> Vec<Arc<IndexDef>> {
         self.defs
@@ -215,7 +234,7 @@ impl IndexState {
 
 /// Everything a flush staged, acknowledged once its batch commits.
 pub(crate) struct IndexFlush {
-    written: Vec<(Vec<u8>, u64)>,
+    pub(super) written: Vec<(Vec<u8>, u64)>,
 }
 
 /// What loading the stored catalog found.
@@ -236,7 +255,7 @@ pub struct IndexCatalog {
     /// writing by index DDL on those engines, so no row write lands between
     /// a build's row read and its install, or runs against a definition
     /// being dropped or moved.
-    pub(crate) durable_ddl: tokio::sync::RwLock<()>,
+    pub(crate) durable_ddl: Arc<tokio::sync::RwLock<()>>,
     /// Serializes strict and key-value row writes to indexed collections from
     /// entry planning through commit, so each plans from the entries the
     /// previous one left.
@@ -244,7 +263,7 @@ pub struct IndexCatalog {
     /// Held for writing while an index on a bitemporal collection is built from
     /// its history, and for reading by every bitemporal document write, so no
     /// write lands between the history read and the build.
-    pub(crate) bitemporal_build: tokio::sync::RwLock<()>,
+    pub(crate) bitemporal_build: Arc<tokio::sync::RwLock<()>>,
     /// The user-defined CRSs a partial-index predicate resolves against.
     crs: Arc<CrsCatalog>,
 }
@@ -348,23 +367,7 @@ impl IndexCatalog {
     /// Stage every dirty key into `ops`. Call under the CRDT lock, in the
     /// same hold that plans the CRDT writes of the same batch.
     pub(crate) fn stage_flush(&self, ops: &mut Vec<WriteOp>) -> IndexFlush {
-        let state = self.lock();
-        let mut written = Vec::with_capacity(state.dirty.len());
-        for (k, dirty) in &state.dirty {
-            ops.push(match &dirty.value {
-                Some(value) => WriteOp::Put {
-                    ns: Namespace::Meta,
-                    key: k.clone(),
-                    value: value.clone(),
-                },
-                None => WriteOp::Delete {
-                    ns: Namespace::Meta,
-                    key: k.clone(),
-                },
-            });
-            written.push((k.clone(), dirty.seq));
-        }
-        IndexFlush { written }
+        self.lock().stage_dirty(ops, |_| true)
     }
 
     /// Forget the dirty marks a committed flush wrote. A key changed again

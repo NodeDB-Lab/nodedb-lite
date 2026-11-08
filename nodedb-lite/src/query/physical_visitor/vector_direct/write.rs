@@ -90,7 +90,7 @@ where
 
     Ok(Box::pin(async move {
         let guard = if permit.is_none() {
-            Some(engine.fts_state.admit_mutation().await)
+            Some(engine.fts_state.admit_mutation().await?)
         } else {
             None
         };

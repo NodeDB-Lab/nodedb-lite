@@ -266,7 +266,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(|e| NodeDbError::segment_corrupted(e.to_string()))?;
         } else if let Some(delta_bytes) = storage.get(Namespace::Crdt, META_CRDT_DELTAS).await? {
             // Fall back to legacy bulk blob.
-            crdt.restore_pending_deltas(&delta_bytes);
+            crdt.restore_pending_deltas(&delta_bytes)
+                .map_err(|error| NodeDbError::segment_corrupted(error.to_string()))?;
         }
 
         // Partial flush safety: check if the last-flushed mutation_id matches.
@@ -316,3 +317,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok((crdt, lite_identity, replayed))
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "queued_crdt_tests.rs"]
+mod queued_tests;

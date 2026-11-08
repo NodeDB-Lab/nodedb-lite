@@ -282,6 +282,7 @@ async fn mixed_star_materializes_payload_fields_for_scan_index_and_point_get() {
         .await
         .expect("ordinary star");
     assert_eq!(pure_star.columns, ["id", "document"]);
+    assert!(matches!(pure_star.rows[0][1], Value::Bytes(_)));
 }
 
 #[tokio::test]

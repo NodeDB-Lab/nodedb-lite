@@ -45,6 +45,8 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     type Error = LiteError;
 
     fn vector(&mut self, op: &VectorOp) -> Result<LitePhysicalFut<'a>, LiteError> {
+        self.engine.fts_state.commits.check_readable()?;
+
         match self.permit {
             Some(permit) => {
                 super::super::vector_op::execute_vector_op_admitted(self.engine, Some(permit), op)
@@ -58,6 +60,8 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn text(&mut self, op: &TextOp) -> Result<LitePhysicalFut<'a>, LiteError> {
+        self.engine.fts_state.commits.check_readable()?;
+
         match self.permit {
             Some(permit) => {
                 super::super::text_op::execute_text_op_admitted(self.engine, Some(permit), op)
@@ -67,6 +71,8 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn document(&mut self, op: &DocumentOp) -> Result<LitePhysicalFut<'a>, LiteError> {
+        self.engine.fts_state.commits.check_readable()?;
+
         document::dispatch(self.engine, self.permit, op)
     }
 
@@ -75,6 +81,8 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn crdt(&mut self, op: &CrdtOp) -> Result<LitePhysicalFut<'a>, LiteError> {
+        self.engine.fts_state.commits.check_readable()?;
+
         crdt::dispatch(self.engine, self.permit, op)
     }
 
@@ -95,10 +103,14 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn graph(&mut self, op: &GraphOp) -> Result<LitePhysicalFut<'a>, LiteError> {
-        graph::dispatch(self.engine, op)
+        self.engine.fts_state.commits.check_readable()?;
+
+        graph::dispatch_admitted(self.engine, self.permit, op)
     }
 
     fn query(&mut self, op: &QueryOp) -> Result<LitePhysicalFut<'a>, LiteError> {
+        self.engine.fts_state.commits.check_readable()?;
+
         query::dispatch(self.engine, op)
     }
 

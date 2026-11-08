@@ -190,9 +190,12 @@ pub trait StorageEngine: Send + Sync + 'static {
 
     /// Atomically apply a batch of writes.
     ///
-    /// All operations in the batch succeed or fail together (transaction).
-    /// This is the primary write path for engines that need to persist
-    /// multiple related blobs atomically (e.g., HNSW node + metadata).
+    /// All operations commit together or remain absent. An error does not prove absence.
+    /// After this call completes, a subsequent successful read observes its final outcome.
+    /// No part of this batch can commit later, after that read completes.
+    /// An uncertain backend must return read errors until recovery, never a stale successful read.
+    /// Callers resolve ambiguous errors with an exact receipt included in this atomic batch.
+    /// Dropping this future provides no outcome guarantee. Durable callers retain owned work through completion.
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError>;
 
     /// Count the number of entries in a namespace.

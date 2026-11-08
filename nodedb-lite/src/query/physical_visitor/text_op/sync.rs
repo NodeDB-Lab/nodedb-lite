@@ -42,7 +42,7 @@ pub(super) fn fts_index_doc<'a, S: StorageEngine + 'a>(
     let fts_state = Arc::clone(&engine.fts_state);
     Box::pin(async move {
         let guard = if permit.is_none() {
-            Some(fts_state.admit_mutation().await)
+            Some(fts_state.admit_mutation().await?)
         } else {
             None
         };
@@ -90,7 +90,7 @@ pub(super) fn fts_delete_doc<'a, S: StorageEngine + 'a>(
     let fts_state = Arc::clone(&engine.fts_state);
     Box::pin(async move {
         let guard = if permit.is_none() {
-            Some(fts_state.admit_mutation().await)
+            Some(fts_state.admit_mutation().await?)
         } else {
             None
         };

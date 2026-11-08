@@ -3,7 +3,7 @@
 //! Durable drains, in-flight records, acknowledgments, and seq updates.
 
 use super::{FtsOutbound, PendingFtsDelete, PendingFtsIndex};
-use crate::{error::LiteError, storage::engine::StorageEngine};
+use crate::{error::LiteError, nodedb::lock_ext::LockExt, storage::engine::StorageEngine};
 use std::collections::HashSet;
 
 impl<S: StorageEngine> FtsOutbound<S> {
@@ -12,10 +12,12 @@ impl<S: StorageEngine> FtsOutbound<S> {
         &self,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, PendingFtsIndex)>, LiteError> {
-        let _flush = self.flush_mutex.lock().await;
-        match self.spill_locked().await {
-            Ok(()) | Err(LiteError::Backpressure { .. }) => {}
-            Err(error) => return Err(error),
+        let _flush = self.flush_mutex.try_lock().ok();
+        if _flush.is_some() {
+            match self.spill_locked().await {
+                Ok(()) | Err(LiteError::Backpressure { .. }) => {}
+                Err(error) => return Err(error),
+            }
         }
         let reserved = self.staging_indexes.reserved_keys();
         let in_flight = self.in_flight_indexes.lock().await;
@@ -25,8 +27,12 @@ impl<S: StorageEngine> FtsOutbound<S> {
             .chain(in_flight.values().map(Vec::as_slice))
             .collect();
         let pairs = self.durable_indexes.drain_batch(limit).await?;
+        let barrier = self.barriers.lock_or_recover().0;
         let mut out = Vec::with_capacity(pairs.len());
         for (key, payload) in pairs {
+            if barrier.is_some_and(|barrier| key.as_slice() >= barrier.as_slice()) {
+                break;
+            }
             if excluded.contains(key.as_slice()) {
                 continue;
             }
@@ -44,10 +50,12 @@ impl<S: StorageEngine> FtsOutbound<S> {
         &self,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, PendingFtsDelete)>, LiteError> {
-        let _flush = self.flush_mutex.lock().await;
-        match self.spill_locked().await {
-            Ok(()) | Err(LiteError::Backpressure { .. }) => {}
-            Err(error) => return Err(error),
+        let _flush = self.flush_mutex.try_lock().ok();
+        if _flush.is_some() {
+            match self.spill_locked().await {
+                Ok(()) | Err(LiteError::Backpressure { .. }) => {}
+                Err(error) => return Err(error),
+            }
         }
         let reserved = self.staging_deletes.reserved_keys();
         let in_flight = self.in_flight_deletes_map.lock().await;
@@ -57,8 +65,12 @@ impl<S: StorageEngine> FtsOutbound<S> {
             .chain(in_flight.values().map(Vec::as_slice))
             .collect();
         let pairs = self.durable_deletes.drain_batch(limit).await?;
+        let barrier = self.barriers.lock_or_recover().1;
         let mut out = Vec::with_capacity(pairs.len());
         for (key, payload) in pairs {
+            if barrier.is_some_and(|barrier| key.as_slice() >= barrier.as_slice()) {
+                break;
+            }
             if excluded.contains(key.as_slice()) {
                 continue;
             }
@@ -104,12 +116,18 @@ impl<S: StorageEngine> FtsOutbound<S> {
 
     /// Delete the durable index entries identified by `keys` (Origin ack path).
     pub async fn ack_index_keys(&self, keys: &[Vec<u8>]) -> Result<(), LiteError> {
-        self.durable_indexes.ack_keys(keys).await
+        let _capture = self.ack_prepare_mutex.lock().await;
+        self.durable_indexes.ack_keys(keys).await?;
+        self.staging_indexes.remove_acked(keys);
+        Ok(())
     }
 
     /// Delete the durable delete entries identified by `keys` (Origin ack path).
     pub async fn ack_delete_keys(&self, keys: &[Vec<u8>]) -> Result<(), LiteError> {
-        self.durable_deletes.ack_keys(keys).await
+        let _capture = self.ack_prepare_mutex.lock().await;
+        self.durable_deletes.ack_keys(keys).await?;
+        self.staging_deletes.remove_acked(keys);
+        Ok(())
     }
 
     /// Update the durable index payload for `key` with the new seq.

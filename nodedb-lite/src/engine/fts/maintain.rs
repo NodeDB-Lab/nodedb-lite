@@ -117,7 +117,7 @@ pub(crate) fn reindex_crdt_documents<'a, S: StorageEngine>(
     for doc_id in doc_ids {
         let current = crdt
             .lock_or_recover()
-            .read(collection, doc_id)
+            .read_document(collection, doc_id)
             .map(|loro_val| loro_value_to_document(doc_id, &loro_val).fields);
         match current {
             Some(fields) => index_document(fts, outbound, collection, doc_id, &fields, ordinal)?,

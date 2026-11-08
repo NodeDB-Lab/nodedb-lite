@@ -51,6 +51,7 @@ pub(super) fn parse_metric(s: &str) -> Result<DistanceMetric, LiteError> {
 /// replaces its vector.
 pub(super) fn vector_insert<'a, S>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     collection: String,
     embedding: Vec<f32>,
     field_name: String,
@@ -62,53 +63,65 @@ where
     let vector_state = Arc::clone(&engine.vector_state);
     let crdt = Arc::clone(&engine.crdt);
     Box::pin(async move {
-        let index_key = if field_name.is_empty() {
-            collection.clone()
+        let guard = if permit.is_none() {
+            Some(engine.fts_state.admit_mutation().await?)
         } else {
-            format!("{collection}:{field_name}")
+            None
         };
-        // A vector of another width than the index, loaded back if it was
-        // evicted, is refused before its durable row is written.
-        check_insert_widths(&vector_state, &index_key, [embedding.len()]).await?;
-        // Durable row first: it is the source of truth that both the in-memory
-        // index and the pagedb segment are derived from, so it must never be the
-        // copy missing after a crash — and a flush that finds no durable row for
-        // a collection writes no segment for it at all.
-        if !embedding.is_empty() {
-            let op = crate::engine::vector::durable::put_op(&index_key, &doc_id, &embedding);
-            vector_state
-                .storage
-                .batch_write(std::slice::from_ref(&op))
-                .await
-                .map_err(|e| LiteError::Storage {
-                    detail: format!("Insert: durable vector write failed: {e}"),
-                })?;
-        }
-        // Replaces the node `doc_id` held before, so the id stays one node.
-        let internal_id = upsert_node(&vector_state, &index_key, &doc_id, &embedding).await?;
-        encode_sidecar(&vector_state, &index_key, internal_id, &embedding).map_err(|e| {
-            LiteError::BadRequest {
-                detail: format!("Insert: sidecar install failed: {e}"),
+        let result = async {
+            let index_key = if field_name.is_empty() {
+                collection.clone()
+            } else {
+                format!("{collection}:{field_name}")
+            };
+            // A vector of another width than the index, loaded back if it was
+            // evicted, is refused before its durable row is written.
+            check_insert_widths(&vector_state, &index_key, [embedding.len()]).await?;
+            // Durable row first: it is the source of truth that both the in-memory
+            // index and the pagedb segment are derived from, so it must never be the
+            // copy missing after a crash — and a flush that finds no durable row for
+            // a collection writes no segment for it at all.
+            if !embedding.is_empty() {
+                let op = crate::engine::vector::durable::put_op(&index_key, &doc_id, &embedding);
+                vector_state
+                    .storage
+                    .batch_write(std::slice::from_ref(&op))
+                    .await
+                    .map_err(|e| LiteError::Storage {
+                        detail: format!("Insert: durable vector write failed: {e}"),
+                    })?;
             }
-        })?;
-        {
-            let mut crdt = crdt.lock_or_recover();
-            crdt.set_fields(
-                &collection,
-                &doc_id,
-                &[(
-                    EMBEDDING_DIM_FIELD,
-                    loro::LoroValue::I64(embedding.len() as i64),
-                )],
-            )
-            .map_err(|e| e.within("Insert: CRDT field merge"))?;
+            // Replaces the node `doc_id` held before, so the id stays one node.
+            let internal_id = upsert_node(&vector_state, &index_key, &doc_id, &embedding).await?;
+            encode_sidecar(&vector_state, &index_key, internal_id, &embedding).map_err(|e| {
+                LiteError::BadRequest {
+                    detail: format!("Insert: sidecar install failed: {e}"),
+                }
+            })?;
+            {
+                let mut crdt = crdt.lock_or_recover();
+                crdt.set_fields(
+                    &collection,
+                    &doc_id,
+                    &[(
+                        EMBEDDING_DIM_FIELD,
+                        loro::LoroValue::I64(embedding.len() as i64),
+                    )],
+                )
+                .map_err(|e| e.within("Insert: CRDT field merge"))?;
+            }
+            Ok(QueryResult {
+                columns: vec![],
+                rows: vec![],
+                rows_affected: 1,
+                command: None,
+            })
         }
-        Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: 1,
-            command: None,
-        })
+        .await;
+        match guard {
+            Some(guard) => guard.finish(result),
+            None => result,
+        }
     })
 }
 
@@ -117,6 +130,7 @@ where
 /// field remains.
 pub(super) fn vector_delete_by_id<'a, S>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     collection: String,
     vector_id: u32,
 ) -> LitePhysicalFut<'a>
@@ -126,53 +140,65 @@ where
     let vector_state = Arc::clone(&engine.vector_state);
     let crdt = Arc::clone(&engine.crdt);
     Box::pin(async move {
-        let doc_id = vector_state
-            .vector_id_map
-            .lock_or_recover()
-            .doc_id(&collection, vector_id)
-            .map(str::to_owned)
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!(
-                    "Delete: vector_id {vector_id} not found in collection '{collection}'"
-                ),
-            })?;
-        // Durable row first: left behind, it would bring the vector back on
-        // the next rebuild.
-        crate::engine::vector::durable::remove(&*vector_state.storage, &collection, &doc_id)
-            .await?;
-        let remaining = {
-            // The index, loaded back if it was evicted, takes the tombstone.
-            let mut indices = lock_resident(&vector_state, &collection).await?;
-            unbind_node(
-                &vector_state,
-                indices.get_mut(&collection),
-                &collection,
-                &doc_id,
-            );
-            vector_state
+        let guard = if permit.is_none() {
+            Some(engine.fts_state.admit_mutation().await?)
+        } else {
+            None
+        };
+        let result = async {
+            let doc_id = vector_state
                 .vector_id_map
                 .lock_or_recover()
-                .attached_vectors(&collection, &doc_id)
-        };
-        let vector_primary = is_vector_primary(&*vector_state.storage, &collection).await?;
-        {
-            let mut crdt = crdt.lock_or_recover();
-            detach_vector_row(
-                &mut crdt,
-                &collection,
-                &doc_id,
-                VectorSlot::Base,
-                &remaining,
-                vector_primary,
-            )
-            .map_err(|e| e.within("Delete: CRDT detach"))?;
+                .doc_id(&collection, vector_id)
+                .map(str::to_owned)
+                .ok_or_else(|| LiteError::BadRequest {
+                    detail: format!(
+                        "Delete: vector_id {vector_id} not found in collection '{collection}'"
+                    ),
+                })?;
+            // Durable row first: left behind, it would bring the vector back on
+            // the next rebuild.
+            crate::engine::vector::durable::remove(&*vector_state.storage, &collection, &doc_id)
+                .await?;
+            let remaining = {
+                // The index, loaded back if it was evicted, takes the tombstone.
+                let mut indices = lock_resident(&vector_state, &collection).await?;
+                unbind_node(
+                    &vector_state,
+                    indices.get_mut(&collection),
+                    &collection,
+                    &doc_id,
+                );
+                vector_state
+                    .vector_id_map
+                    .lock_or_recover()
+                    .attached_vectors(&collection, &doc_id)
+            };
+            let vector_primary = is_vector_primary(&*vector_state.storage, &collection).await?;
+            {
+                let mut crdt = crdt.lock_or_recover();
+                detach_vector_row(
+                    &mut crdt,
+                    &collection,
+                    &doc_id,
+                    VectorSlot::Base,
+                    &remaining,
+                    vector_primary,
+                )
+                .map_err(|e| e.within("Delete: CRDT detach"))?;
+            }
+            Ok(QueryResult {
+                columns: vec![],
+                rows: vec![],
+                rows_affected: 1,
+                command: None,
+            })
         }
-        Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: 1,
-            command: None,
-        })
+        .await;
+        match guard {
+            Some(guard) => guard.finish(result),
+            None => result,
+        }
     })
 }
 
@@ -181,6 +207,7 @@ where
 /// existed, else 0. A missing surrogate reports 0.
 pub(super) fn vector_delete_by_surrogate<'a, S>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     collection: String,
     surrogate: Option<Surrogate>,
     field_name: String,
@@ -202,42 +229,54 @@ where
     let vector_state = Arc::clone(&engine.vector_state);
     let crdt = Arc::clone(&engine.crdt);
     Box::pin(async move {
-        let index_key = if field_name.is_empty() {
-            collection.clone()
+        let guard = if permit.is_none() {
+            Some(engine.fts_state.admit_mutation().await?)
         } else {
-            format!("{collection}:{field_name}")
+            None
         };
-        let had_node = remove_live_node(&vector_state, &index_key, &doc_id).await?;
-        let remaining = vector_state
-            .vector_id_map
-            .lock_or_recover()
-            .attached_vectors(&collection, &doc_id);
-        let slot = if field_name.is_empty() {
-            VectorSlot::Base
-        } else {
-            VectorSlot::Named(&field_name)
-        };
-        let vector_primary = is_vector_primary(&*vector_state.storage, &collection).await?;
-        let had_row = {
-            let mut crdt = crdt.lock_or_recover();
-            let had_row = crdt.exists(&collection, &doc_id);
-            detach_vector_row(
-                &mut crdt,
-                &collection,
-                &doc_id,
-                slot,
-                &remaining,
-                vector_primary,
-            )
-            .map_err(|e| e.within("DeleteBySurrogate: CRDT detach"))?;
-            had_row
-        };
-        Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: u64::from(had_node || had_row),
-            command: None,
-        })
+        let result = async {
+            let index_key = if field_name.is_empty() {
+                collection.clone()
+            } else {
+                format!("{collection}:{field_name}")
+            };
+            let had_node = remove_live_node(&vector_state, &index_key, &doc_id).await?;
+            let remaining = vector_state
+                .vector_id_map
+                .lock_or_recover()
+                .attached_vectors(&collection, &doc_id);
+            let slot = if field_name.is_empty() {
+                VectorSlot::Base
+            } else {
+                VectorSlot::Named(&field_name)
+            };
+            let vector_primary = is_vector_primary(&*vector_state.storage, &collection).await?;
+            let had_row = {
+                let mut crdt = crdt.lock_or_recover();
+                let had_row = crdt.exists(&collection, &doc_id);
+                detach_vector_row(
+                    &mut crdt,
+                    &collection,
+                    &doc_id,
+                    slot,
+                    &remaining,
+                    vector_primary,
+                )
+                .map_err(|e| e.within("DeleteBySurrogate: CRDT detach"))?;
+                had_row
+            };
+            Ok(QueryResult {
+                columns: vec![],
+                rows: vec![],
+                rows_affected: u64::from(had_node || had_row),
+                command: None,
+            })
+        }
+        .await;
+        match guard {
+            Some(guard) => guard.finish(result),
+            None => result,
+        }
     })
 }
 

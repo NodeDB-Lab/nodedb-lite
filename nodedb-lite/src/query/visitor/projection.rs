@@ -122,7 +122,7 @@ pub(crate) fn project_scan_result(
         window_specs,
         sequences,
         crs,
-        RowShape::DocumentEnvelope,
+        RowShape::Relational,
     )
 }
 

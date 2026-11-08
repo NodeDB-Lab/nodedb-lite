@@ -19,6 +19,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         params: &HybridSearchParams<'_>,
     ) -> NodeDbResult<Vec<SearchResult>> {
+        self.fts_state.commits.check_readable()?;
+
         if params.top_k == 0 || params.allowed_ids.is_some_and(HashSet::is_empty) {
             return Ok(Vec::new());
         }

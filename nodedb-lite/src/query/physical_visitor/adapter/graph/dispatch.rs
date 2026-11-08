@@ -30,8 +30,17 @@ pub(in super::super) type GraphFut<'a> =
     Pin<Box<dyn Future<Output = Result<QueryResult, LiteError>> + 'a>>;
 
 /// Dispatch a `GraphOp` to the correct Lite handler.
+#[cfg(test)]
 pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    op: &GraphOp,
+) -> Result<GraphFut<'a>, LiteError> {
+    dispatch_admitted(engine, None, op)
+}
+
+pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
+    engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     op: &GraphOp,
 ) -> Result<GraphFut<'a>, LiteError> {
     let fut: GraphFut<'a> = match op {
@@ -49,6 +58,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             valid_until_ms,
         } => edges::edge_put(
             engine,
+            permit,
             collection,
             edges::EdgePutFields {
                 src_id,
@@ -60,7 +70,9 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             },
         ),
 
-        GraphOp::EdgePutBatch { edges: batch_edges } => edges::edge_put_batch(engine, batch_edges),
+        GraphOp::EdgePutBatch { edges: batch_edges } => {
+            edges::edge_put_batch(engine, permit, batch_edges)
+        }
 
         GraphOp::EdgeDelete {
             collection,
@@ -69,12 +81,20 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             dst_id,
             rls_write_check,
             ..
-        } => edges::edge_delete(engine, collection, src_id, label, dst_id, rls_write_check)?,
+        } => edges::edge_delete(
+            engine,
+            permit,
+            collection,
+            src_id,
+            label,
+            dst_id,
+            rls_write_check,
+        )?,
 
         GraphOp::ResolveEdgeDelete(_) => edges::resolve_edge_delete(),
 
         GraphOp::EdgeDeleteBatch { edges: batch_edges } => {
-            edges::edge_delete_batch(engine, batch_edges)
+            edges::edge_delete_batch(engine, permit, batch_edges)
         }
 
         GraphOp::Hop {

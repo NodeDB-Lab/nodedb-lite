@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const STAGING_CAP: usize = 4096;
+pub(super) const STAGING_CAP: usize = 4096;
 
 struct Entry<T> {
     payload: Arc<T>,
@@ -80,6 +80,43 @@ impl<T> Staging<T> {
         Ok(())
     }
 
+    pub(super) fn capture<S: StorageEngine>(
+        &self,
+        durable: &DurableOutboundQueue<S>,
+    ) -> Result<Vec<ReservedFront<T>>, LiteError> {
+        let mut entries = self.entries.lock_or_recover();
+        entries
+            .iter_mut()
+            .map(|entry| {
+                let key = match entry.key {
+                    Some(key) => key,
+                    None => {
+                        let key = durable.reserve_key()?;
+                        entry.key = Some(key);
+                        key
+                    }
+                };
+                Ok((key, Arc::clone(&entry.payload)))
+            })
+            .collect()
+    }
+
+    pub(super) fn publish_prefix(&self, keys: &[[u8; 8]]) {
+        let mut entries = self.entries.lock_or_recover();
+        for key in keys {
+            if entries.front().is_some_and(|entry| entry.key == Some(*key)) {
+                entries.pop_front();
+            }
+        }
+    }
+
+    pub(super) fn remove_acked(&self, keys: &[Vec<u8>]) {
+        let keys: std::collections::HashSet<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        self.entries
+            .lock_or_recover()
+            .retain(|entry| entry.key.is_none_or(|key| !keys.contains(key.as_slice())));
+    }
+
     pub(super) fn reserved_keys(&self) -> Vec<[u8; 8]> {
         self.entries
             .lock_or_recover()
@@ -95,7 +132,7 @@ impl<T> Staging<T> {
 }
 
 impl<S: StorageEngine> FtsOutbound<S> {
-    fn next_batch_id(&self) -> Result<u64, LiteError> {
+    pub(super) fn next_batch_id(&self) -> Result<u64, LiteError> {
         crate::sync::outbound::queue::take_next(&self.ids).ok_or_else(|| LiteError::Backpressure {
             detail: "FTS batch counter exhausted: drain and acknowledge pending entries before reopening the queue".into(),
         })

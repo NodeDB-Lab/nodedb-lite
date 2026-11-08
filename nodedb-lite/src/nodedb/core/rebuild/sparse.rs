@@ -36,7 +36,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     let fields = self
                         .crdt
                         .lock_or_recover()
-                        .read(&collection, &id)
+                        .read_document(&collection, &id)
                         .map(|value| loro_value_to_document(&id, &value).fields);
                     if let Some(fields) = fields {
                         self.sparse_state

@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reopen source commits without an intervening global flush.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use loro::LoroValue;
+use nodedb_client::NodeDb;
+use nodedb_types::Value;
+use nodedb_types::document::Document;
+
+use crate::nodedb::{LockExt, SyncGate};
+use crate::{Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault};
+
+async fn open(path: &std::path::Path) -> Arc<NodeDbLite<PagedbStorageDefault>> {
+    let storage = PagedbStorageDefault::open(path, Encryption::Plaintext)
+        .await
+        .unwrap();
+    NodeDbLite::open_with_config(
+        storage,
+        LiteConfig {
+            auto_flush_ms: 0,
+            sync_enabled: false,
+            ..LiteConfig::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn document(id: &str, value: &str) -> Document {
+    let mut document = Document::new(id);
+    document.set("v", Value::String(value.to_owned()));
+    document
+}
+
+#[tokio::test]
+async fn prepared_write_after_flush_reopens_with_matching_native_state_and_queue() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = open(directory.path()).await;
+    db.document_put("docs", document("a", "before"))
+        .await
+        .unwrap();
+    db.flush().await.unwrap();
+    db.document_put("docs", document("a", "after"))
+        .await
+        .unwrap();
+    let expected = db.pending_crdt_deltas().unwrap();
+    db.shutdown().await;
+    drop(db);
+
+    let db = open(directory.path()).await;
+    assert_eq!(
+        db.document_get("docs", "a").await.unwrap().unwrap().fields["v"],
+        Value::String("after".into())
+    );
+    let restored = db.pending_crdt_deltas().unwrap();
+    assert_eq!(restored.len(), expected.len());
+    for (restored, expected) in restored.iter().zip(&expected) {
+        assert_eq!(restored.mutation_id, expected.mutation_id);
+        assert_eq!(restored.delta_bytes, expected.delta_bytes);
+    }
+    db.shutdown().await;
+}
+
+struct KeepLocal;
+
+impl SyncGate for KeepLocal {
+    fn should_sync(&self, collection: &str, _fields: &HashMap<String, Value>) -> bool {
+        collection != "local"
+    }
+}
+
+#[tokio::test]
+async fn local_only_commit_captures_unrelated_native_index_sparse_deferred_and_ack_prerequisites() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = open(directory.path()).await;
+    let mut initial = document("a", "before");
+    initial.set("terms", Value::String("{1: 1.0}".into()));
+    db.document_put("plain", initial).await.unwrap();
+    db.execute_sql("CREATE INDEX by_plain_value ON plain (v)", &[])
+        .await
+        .unwrap();
+    db.flush().await.unwrap();
+    let acked = db.pending_crdt_deltas().unwrap()[0].mutation_id;
+    db.acknowledge_deltas(acked).unwrap();
+    let raw_id = {
+        let mut crdt = db.crdt.lock_or_recover();
+        let raw_id = crdt
+            .upsert(
+                "plain",
+                "a",
+                &[
+                    ("v", LoroValue::from("raw")),
+                    ("terms", LoroValue::from("{2: 5.0}")),
+                ],
+            )
+            .unwrap();
+        db.sparse_state
+            .manager
+            .lock_or_recover()
+            .index_document_fields(
+                "plain",
+                "a",
+                &HashMap::from([
+                    ("v".to_owned(), Value::String("raw".into())),
+                    ("terms".to_owned(), Value::String("{2: 5.0}".into())),
+                ]),
+            );
+        crdt.upsert_deferred("deferred", "b", &[("v", LoroValue::from("deferred"))])
+            .unwrap();
+        crdt.set_pending_delta_seq(raw_id, 55);
+        raw_id
+    };
+    db.set_sync_gate(Arc::new(KeepLocal));
+    db.document_put("local", document("c", "local"))
+        .await
+        .unwrap();
+    let expected = db.pending_crdt_deltas().unwrap();
+    assert_eq!(expected.len(), 2);
+    assert!(
+        expected
+            .iter()
+            .all(|delta| delta.collection != "local" && delta.mutation_id != acked)
+    );
+    db.shutdown().await;
+    drop(db);
+
+    let db = open(directory.path()).await;
+    assert_eq!(
+        db.document_get("plain", "a").await.unwrap().unwrap().fields["v"],
+        Value::String("raw".into())
+    );
+    assert_eq!(
+        db.document_get("deferred", "b")
+            .await
+            .unwrap()
+            .unwrap()
+            .fields["v"],
+        Value::String("deferred".into())
+    );
+    assert_eq!(
+        db.document_get("local", "c").await.unwrap().unwrap().fields["v"],
+        Value::String("local".into())
+    );
+    let restored = db.pending_crdt_deltas().unwrap();
+    assert_eq!(restored.len(), 2);
+    assert!(
+        restored
+            .iter()
+            .all(|delta| delta.mutation_id != acked && delta.collection != "local")
+    );
+    assert_eq!(
+        restored
+            .iter()
+            .find(|delta| delta.mutation_id == raw_id)
+            .unwrap()
+            .seq,
+        55
+    );
+    let current = db
+        .execute_sql("SELECT id FROM plain WHERE v = 'raw'", &[])
+        .await
+        .unwrap();
+    assert_eq!(current.rows.len(), 1);
+    assert!(
+        db.execute_sql("SELECT id FROM plain WHERE v = 'before'", &[])
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert_eq!(
+        db.sparse_search("plain", "terms", &[(2, 1.0)], 10).unwrap(),
+        vec![("a".into(), 5.0)]
+    );
+    assert!(
+        db.sparse_search("plain", "terms", &[(1, 1.0)], 10)
+            .unwrap()
+            .is_empty()
+    );
+    for expected in expected {
+        let delta = restored
+            .iter()
+            .find(|delta| delta.mutation_id == expected.mutation_id)
+            .unwrap();
+        assert_eq!(delta.delta_bytes, expected.delta_bytes);
+    }
+    db.shutdown().await;
+}

@@ -33,7 +33,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         descriptor: &CollectionDescriptor,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let name = descriptor.name.as_str();
             let key = format!("collection:{name}");

@@ -9,4 +9,4 @@ mod scope;
 mod traversal;
 mod unsupported;
 
-pub(super) use dispatch::dispatch;
+pub(super) use dispatch::dispatch_admitted;

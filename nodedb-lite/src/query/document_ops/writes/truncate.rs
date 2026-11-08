@@ -27,7 +27,7 @@ pub(crate) async fn truncate_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return truncate_admitted(engine, permit, collection).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = truncate_admitted(engine, guard.permit(), collection).await;
     guard.finish(result)
 }
@@ -65,20 +65,6 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
         history
             .record(engine, collection, ids.iter().map(String::as_str))
             .await?;
-        {
-            let mut sparse = engine
-                .sparse_state
-                .manager
-                .lock()
-                .map_err(|_| LiteError::LockPoisoned)?;
-            for id in &ids {
-                sparse.remove_document_all_fields(collection, id);
-            }
-        }
-        let closed = history
-            .keeps_history()
-            .then(|| (ids.as_slice(), history.ordinal()));
-        clear_text(engine, collection, closed)?;
     }
     clear_spatial(engine, collection)?;
     crate::query::physical_visitor::clear_collection_indexes(&engine.vector_state, collection)
@@ -144,7 +130,7 @@ mod tests {
             Value::String("searchable".into()),
         )])))?;
         super::super::point_put(&db.query_engine, "docs", "one", &bytes).await?;
-        let guard = db.query_engine.fts_state.admit_mutation().await;
+        let guard = db.query_engine.fts_state.admit_mutation().await?;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             super::truncate_coordinated(&db.query_engine, Some(guard.permit()), "docs"),

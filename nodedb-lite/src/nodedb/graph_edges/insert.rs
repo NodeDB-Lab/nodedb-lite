@@ -1,28 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The edge insert unit behind `graph_insert_edge`, `graph_insert_edges`,
-//! `batch_graph_insert_edges` and the SQL `EdgePut` handlers.
-//!
-//! The unit runs in this order:
-//!
-//! 1. Take the write gate of every collection it writes.
-//! 2. Check every edge, and resolve its valid time. A refusal writes
-//!    nothing.
-//! 3. Read each collection's bitemporal flag and encode every history row.
-//! 4. Apply each collection's CSR pass, then its CRDT unit. Both live in
-//!    memory, and a failed step reverts the steps before it.
-//! 5. Write every history row in one atomic storage batch. A failed batch
-//!    reverts every CRDT unit and CSR pass.
-//!
-//! The only durable write comes last and is atomic. So a failure at any
-//! step leaves no edge written, and its undo never needs a second durable
-//! write.
+//! Prepare edge insert candidates before one owned durable source publication.
 
 use nodedb_types::document::Document;
 use nodedb_types::error::NodeDbResult;
 use nodedb_types::id::{EdgeId, NodeId};
 
-use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
 use crate::engine::graph::edge::{edge_crdt_collection, edge_crdt_fields, edge_history_value};
 use crate::engine::graph::history::{self, EdgeValidTime};
@@ -74,6 +58,23 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
     statement: &str,
     groups: &[(&str, &[EdgeInsert<'_>])],
 ) -> Result<Vec<EdgeId>, LiteError> {
+    if handles.permit.is_some() {
+        return insert_edges_admitted(handles, statement, groups).await;
+    }
+    let guard = handles.admission.admit_mutation().await?;
+    let handles = EdgeUnitHandles {
+        permit: Some(guard.permit()),
+        ..handles
+    };
+    let result = insert_edges_admitted(handles, statement, groups).await;
+    guard.finish(result)
+}
+
+async fn insert_edges_admitted<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
+    statement: &str,
+    groups: &[(&str, &[EdgeInsert<'_>])],
+) -> Result<Vec<EdgeId>, LiteError> {
     let edge_count: usize = groups.iter().map(|(_, edges)| edges.len()).sum();
     if edge_count == 0 {
         return Ok(Vec::new());
@@ -88,7 +89,8 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
     // ordinal comes after them, so units on one collection take their
     // ordinals in commit order.
     let collections: Vec<&str> = groups.iter().map(|&(collection, _)| collection).collect();
-    let _gates = handles.gates.lock_all(&collections).await;
+    handles.admission.commits.check_available()?;
+    let gates = handles.gates.lock_all(&collections).await;
     let system_from = next_system_ordinal();
     let mut edge_ids: Vec<EdgeId> = Vec::with_capacity(edge_count);
     let mut valid_times: Vec<EdgeValidTime> = Vec::with_capacity(edge_count);
@@ -108,7 +110,7 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
         let keys = &edge_keys[at..at + edges.len()];
         let valids = &valid_times[at..at + edges.len()];
         at += edges.len();
-        if history::is_bitemporal(handles.storage, collection).await? {
+        if history::is_bitemporal(handles.storage.as_ref(), collection).await? {
             for ((edge, key), valid) in edges.iter().zip(keys).zip(valids) {
                 let props = edge_history_value(edge.from, edge.to, edge.label, &edge.properties);
                 history_ops.push(history::edge_insert_op(
@@ -125,7 +127,13 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
     }
 
     let memory = handles.graph_memory();
-    let mut steps = MemorySteps::new(handles.crdt, handles.csr, collections);
+    let mut steps = MemorySteps::new(
+        handles.csr.clone(),
+        handles.admission.clone(),
+        gates,
+        handles.graph_memory(),
+    );
+    let mut units: Vec<PreparedCrdtUnit> = Vec::new();
     let mut at = 0;
     for &(collection, edges) in groups {
         let keys = &edge_keys[at..at + edges.len()];
@@ -135,6 +143,9 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
             .iter()
             .map(|e| (e.from.as_str(), e.label, e.to.as_str()))
             .collect();
+        if let Err(error) = steps.reserve_pass(collection, &csr_edges) {
+            return Err(steps.revert(error));
+        }
         let csr_changes = {
             let mut csr_map = handles.csr.lock_or_recover();
             let csr = csr_map
@@ -144,7 +155,7 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
         };
         match csr_changes {
             Ok(changes) => steps.push_csr(collection, changes),
-            Err(error) => return Err(steps.revert(error)),
+            Err(error) => return Err(steps.revert_csr(error)),
         }
 
         let edge_coll = edge_crdt_collection(collection);
@@ -157,19 +168,21 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
             .zip(&field_lists)
             .map(|(key, fields)| (key.as_str(), CrdtUnitWrite::Upsert(fields.as_slice())))
             .collect();
-        let applied = handles.crdt.lock_or_recover().apply_unit(&edge_coll, &rows);
-        match applied {
-            Ok(unit) => steps.push_unit(unit),
-            Err(error) => return Err(steps.revert(error)),
+        let applied = {
+            let mut crdt = handles.crdt.lock_or_recover();
+            if let Some(unit) = units.iter_mut().find(|unit| unit.collection() == edge_coll) {
+                crdt.extend_prepared_unit(unit, &rows)
+            } else {
+                crdt.prepare_unit(&edge_coll, &rows, true, handles.crdt_memory())
+                    .map(|unit| units.push(unit))
+            }
+        };
+        if let Err(error) = applied {
+            return Err(steps.revert(error));
         }
     }
 
-    if !history_ops.is_empty()
-        && let Err(error) = handles.storage.batch_write(&history_ops).await
-    {
-        return Err(steps.revert(error));
-    }
-    steps.commit();
+    super::publication::publish(handles, units, history_ops, steps, system_from).await?;
     Ok(edge_ids)
 }
 

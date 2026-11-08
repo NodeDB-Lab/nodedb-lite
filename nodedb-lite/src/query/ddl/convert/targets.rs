@@ -42,7 +42,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         source_name: &str,
         target_schema: StrictSchema,
     ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .convert_to_strict_admitted(guard.permit(), source_name, target_schema)
             .await;
@@ -159,7 +159,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         source_name: &str,
         target_schema: StrictSchema,
     ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .convert_to_columnar_admitted(guard.permit(), source_name, target_schema)
             .await;
@@ -258,7 +258,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         source_name: &str,
     ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .convert_to_document_admitted(guard.permit(), source_name)
             .await;

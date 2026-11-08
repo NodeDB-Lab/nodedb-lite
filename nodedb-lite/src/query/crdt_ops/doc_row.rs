@@ -7,9 +7,10 @@
 //! builds the Loro mutation — the same intent-carrying contract the list ops
 //! use.
 //!
-//! Unlike Origin, Lite needs no dual write: its schemaless scan reads straight
-//! out of the Loro store (`query/document_ops/reads.rs::scan` walks
-//! `list_ids` + `read`), so mutating the CRDT state IS the materialization.
+//! Schemaless scans read deep values from the native Loro store.
+//! Writes prepare native state, history, and indexes before one durable commit.
+
+use std::collections::HashMap;
 
 use loro::LoroValue;
 use nodedb_physical::physical_plan::CrdtWriteVerb;
@@ -17,11 +18,12 @@ use nodedb_physical::physical_plan::document::{ReturningColumns, ReturningSpec};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::nodedb::collection::import::json_to_loro;
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::reads::loro_value_to_ndb_value;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::reindex_documents;
 use crate::storage::engine::StorageEngine;
 
 /// Insert-or-replace / partial-update a document row's scalar fields.
@@ -72,14 +74,14 @@ pub(crate) async fn handle_doc_upsert_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return handle_doc_upsert_admitted(engine, permit, request).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_doc_upsert_admitted(engine, guard.permit(), request).await;
     guard.finish(result)
 }
 
 pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    _permit: &crate::engine::fts::coordinator::TextMutationPermit,
+    permit: &crate::engine::fts::coordinator::TextMutationPermit,
     request: DocUpsertRequest<'_>,
 ) -> Result<QueryResult, LiteError> {
     let DocUpsertRequest {
@@ -96,17 +98,25 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         .map(|(k, v)| (k.as_str(), v.clone()))
         .collect();
 
+    let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     {
         let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        if partial {
-            crdt.set_fields(collection, document_id, &field_refs)?;
+        let write = if partial {
+            CrdtUnitWrite::SetFields(&field_refs)
         } else {
-            crdt.upsert(collection, document_id, &field_refs)?;
-        }
+            CrdtUnitWrite::Upsert(&field_refs)
+        };
+        history.apply(&mut crdt, collection, &[(document_id, write)])?;
     }
-    reindex_documents(engine, collection, [document_id])?;
-
-    project_returning(engine, collection, document_id, returning, 1, verb)
+    let result = project_returning(
+        history.read_document(collection, document_id),
+        document_id,
+        returning,
+        1,
+        verb,
+    );
+    history.record(engine, collection, [document_id]).await?;
+    Ok(result)
 }
 
 /// Delete a document row, tombstoning it in the collection's Loro map.
@@ -133,7 +143,7 @@ pub(crate) async fn handle_doc_delete_coordinated<S: StorageEngine>(
         return handle_doc_delete_admitted(engine, permit, collection, document_id, returning)
             .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         handle_doc_delete_admitted(engine, guard.permit(), collection, document_id, returning)
             .await;
@@ -147,10 +157,10 @@ pub(crate) async fn handle_doc_delete_admitted<S: StorageEngine>(
     document_id: &str,
     returning: Option<&ReturningSpec>,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
+    let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     let pre_delete = if returning.is_some() {
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        crdt.read(collection, document_id)
+        crdt.read_document(collection, document_id)
     } else {
         None
     };
@@ -159,12 +169,16 @@ pub(crate) async fn handle_doc_delete_admitted<S: StorageEngine>(
         let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         let existed = crdt.exists(collection, document_id);
         if existed {
-            crdt.delete(collection, document_id)?;
+            history.apply(
+                &mut crdt,
+                collection,
+                &[(document_id, CrdtUnitWrite::Delete)],
+            )?;
         }
         existed
     };
     if existed {
-        reindex_documents(engine, collection, [document_id])?;
+        history.record(engine, collection, [document_id]).await?;
     }
 
     let affected = u64::from(existed);
@@ -177,7 +191,7 @@ pub(crate) async fn handle_doc_delete_admitted<S: StorageEngine>(
             Some("DELETE"),
         )),
         (Some(spec), None) => Ok(QueryResult {
-            columns: returning_columns(spec, &[]),
+            columns: returning_columns(spec),
             rows: Vec::new(),
             rows_affected: affected,
             command: Some("DELETE".into()),
@@ -209,51 +223,38 @@ fn parse_fields(fields_json: &str) -> Result<Vec<(String, LoroValue)>, LiteError
 }
 
 /// Read the row back and project it for RETURNING, or return a bare count.
-fn project_returning<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
+fn project_returning(
+    row: Option<LoroValue>,
     document_id: &str,
     returning: Option<&ReturningSpec>,
     affected: u64,
     verb: CrdtWriteVerb,
-) -> Result<QueryResult, LiteError> {
+) -> QueryResult {
     let Some(spec) = returning else {
-        return Ok(QueryResult {
+        return QueryResult {
             columns: Vec::new(),
             rows: Vec::new(),
             rows_affected: affected,
             command: Some(verb.command_tag().into()),
-        });
-    };
-
-    let row = {
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        crdt.read(collection, document_id)
+        };
     };
 
     match row {
-        Some(v) => Ok(rows_from_value(
-            &v,
-            document_id,
-            spec,
-            affected,
-            Some(verb.command_tag()),
-        )),
-        None => Ok(QueryResult {
-            columns: returning_columns(spec, &[]),
+        Some(v) => rows_from_value(&v, document_id, spec, affected, Some(verb.command_tag())),
+        None => QueryResult {
+            columns: returning_columns(spec),
             rows: Vec::new(),
             rows_affected: affected,
             command: Some(verb.command_tag().into()),
-        }),
+        },
     }
 }
 
 /// Build the RETURNING result for one row.
 ///
-/// `RETURNING *` emits the row's own field order with `id` first; a named list
-/// emits exactly the requested columns under their aliases, with absent fields
-/// resolving to `Null` rather than being dropped, so every result row has the
-/// same arity as the column header.
+/// `RETURNING *` sorts all field names, including `id`.
+/// Stored IDs retain their type. Missing IDs use the document key.
+/// Named projections retain aliases and return `Null` for absent fields.
 fn rows_from_value(
     value: &LoroValue,
     document_id: &str,
@@ -262,23 +263,19 @@ fn rows_from_value(
     command: Option<&'static str>,
 ) -> QueryResult {
     let ndb = loro_value_to_ndb_value(value);
-    let fields: Vec<(String, Value)> = match ndb {
-        Value::Object(map) => {
-            let mut pairs: Vec<(String, Value)> = map.into_iter().collect();
-            pairs.sort_by(|a, b| a.0.cmp(&b.0));
-            pairs
-        }
-        other => vec![("value".to_string(), other)],
+    let mut fields = match ndb {
+        Value::Object(map) => map,
+        other => HashMap::from([("value".to_string(), other)]),
     };
+    fields
+        .entry("id".to_string())
+        .or_insert_with(|| Value::String(document_id.to_string()));
 
     match &spec.columns {
         ReturningColumns::Star => {
-            let mut columns = vec!["id".to_string()];
-            let mut row = vec![Value::String(document_id.to_string())];
-            for (k, v) in fields {
-                columns.push(k);
-                row.push(v);
-            }
+            let mut fields: Vec<_> = fields.into_iter().collect();
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            let (columns, row) = fields.into_iter().unzip();
             QueryResult {
                 columns,
                 rows: vec![row],
@@ -291,15 +288,7 @@ fn rows_from_value(
             let mut row = Vec::with_capacity(items.len());
             for item in items {
                 columns.push(item.alias.clone().unwrap_or_else(|| item.name.clone()));
-                if item.name == "id" {
-                    row.push(Value::String(document_id.to_string()));
-                } else {
-                    let found = fields
-                        .iter()
-                        .find(|(k, _)| *k == item.name)
-                        .map(|(_, v)| v.clone());
-                    row.push(found.unwrap_or(Value::Null));
-                }
+                row.push(fields.get(&item.name).cloned().unwrap_or(Value::Null));
             }
             QueryResult {
                 columns,
@@ -312,16 +301,16 @@ fn rows_from_value(
 }
 
 /// Column header for a RETURNING projection with no row to emit.
-fn returning_columns(spec: &ReturningSpec, star_fields: &[String]) -> Vec<String> {
+fn returning_columns(spec: &ReturningSpec) -> Vec<String> {
     match &spec.columns {
-        ReturningColumns::Star => {
-            let mut cols = vec!["id".to_string()];
-            cols.extend(star_fields.iter().cloned());
-            cols
-        }
+        ReturningColumns::Star => Vec::new(),
         ReturningColumns::Named(items) => items
             .iter()
             .map(|item| item.alias.clone().unwrap_or_else(|| item.name.clone()))
             .collect(),
     }
 }
+
+#[cfg(test)]
+#[path = "doc_row_tests.rs"]
+mod tests;

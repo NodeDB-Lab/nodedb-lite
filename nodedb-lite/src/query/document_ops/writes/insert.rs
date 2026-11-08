@@ -7,7 +7,7 @@ use super::super::write_helpers::{decode_strict_fields, fields_to_values, strict
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{index_strict_rows, reindex_documents_at, reindex_strict_rows};
+use crate::query::text_index::{index_strict_rows, reindex_strict_rows};
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -33,7 +33,7 @@ pub(crate) async fn point_put_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return point_put_admitted(engine, permit, collection, document_id, value_bytes).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         point_put_admitted(engine, guard.permit(), collection, document_id, value_bytes).await;
     guard.finish(result)
@@ -78,7 +78,6 @@ pub(crate) async fn point_put_admitted<S: StorageEngine>(
             )?;
         }
         history.record(engine, collection, [document_id]).await?;
-        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
     }
     Ok(affected(1, "INSERT"))
 }
@@ -121,7 +120,7 @@ pub(crate) async fn point_insert_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = point_insert_admitted(
         engine,
         guard.permit(),
@@ -186,7 +185,6 @@ pub(crate) async fn point_insert_admitted<S: StorageEngine>(
             )?;
         }
         history.record(engine, collection, [document_id]).await?;
-        reindex_documents_at(engine, collection, [document_id], history.ordinal())?;
     }
     Ok(affected(1, "INSERT"))
 }

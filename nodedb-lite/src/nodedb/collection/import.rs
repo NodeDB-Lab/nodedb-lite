@@ -13,7 +13,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// Returns the number of documents imported.
     pub async fn copy_from_ndjson(&self, collection: &str, ndjson: &str) -> NodeDbResult<u64> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let mut docs: Vec<(String, Vec<(String, loro::LoroValue)>)> = Vec::new();
             for line in ndjson.lines() {

@@ -2,9 +2,8 @@
 
 //! Sparse-vector index maintenance and the public sparse search API.
 //!
-//! Write-path hooks (`index_document_sparse` / `remove_document_sparse`) are
-//! invoked from the same points as their full-text counterparts, so every
-//! document write keeps the sparse inverted index in step with document state.
+//! Prepared document commits publish sparse changes with their native source.
+//! Other writers retain explicit index maintenance hooks.
 
 use nodedb_types::SparseVector;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
@@ -85,6 +84,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         query_entries: &[(u32, f32)],
         top_k: usize,
     ) -> NodeDbResult<Vec<(String, f32)>> {
+        self.fts_state
+            .commits
+            .check_readable()
+            .map_err(NodeDbError::storage)?;
         let query =
             SparseVector::from_entries(query_entries.to_vec()).map_err(NodeDbError::bad_request)?;
         let hits = self

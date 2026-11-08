@@ -1,19 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The edge delete unit behind `graph_delete_edge`, `graph_delete_edges`
-//! and the SQL `EdgeDelete` handlers.
-//!
-//! The unit runs in the order the insert unit does: take the write gates,
-//! read and encode the history writes, apply each collection's CSR pass and
-//! CRDT unit in memory, then write the history in one atomic storage batch.
-//! A failure at any step reverts the steps before it, so no edge is removed.
+//! Prepare edge delete candidates before one owned durable source publication.
 
 use std::collections::HashSet;
 
 use nodedb_types::error::NodeDbResult;
 use nodedb_types::id::EdgeId;
 
-use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
 use crate::engine::graph::edge::edge_crdt_collection;
 use crate::engine::graph::history;
@@ -56,6 +50,23 @@ pub(crate) async fn delete_edges<S: StorageEngine>(
     statement: &str,
     groups: &[(&str, &[EdgeId])],
 ) -> Result<u64, LiteError> {
+    if handles.permit.is_some() {
+        return delete_edges_admitted(handles, statement, groups).await;
+    }
+    let guard = handles.admission.admit_mutation().await?;
+    let handles = EdgeUnitHandles {
+        permit: Some(guard.permit()),
+        ..handles
+    };
+    let result = delete_edges_admitted(handles, statement, groups).await;
+    guard.finish(result)
+}
+
+async fn delete_edges_admitted<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
+    statement: &str,
+    groups: &[(&str, &[EdgeId])],
+) -> Result<u64, LiteError> {
     let mut seen: HashSet<(&str, String)> = HashSet::new();
     let mut targets: Vec<DeleteGroup<'_>> = Vec::with_capacity(groups.len());
     for &(collection, edges) in groups {
@@ -76,33 +87,44 @@ pub(crate) async fn delete_edges<S: StorageEngine>(
 
     // Held to the unit's commit or revert, and dropped after `steps`.
     let collections: Vec<&str> = targets.iter().map(|&(collection, _)| collection).collect();
-    let _gates = handles.gates.lock_all(&collections).await;
+    handles.admission.commits.check_available()?;
+    let gates = handles.gates.lock_all(&collections).await;
     let system_to = next_system_ordinal();
     let mut history_ops = Vec::new();
     for &(collection, ref group) in &targets {
-        if history::is_bitemporal(handles.storage, collection).await? {
+        if history::is_bitemporal(handles.storage.as_ref(), collection).await? {
             for (_, key) in group {
                 history_ops.extend(
-                    history::edge_delete_ops(handles.storage, collection, key, system_to).await?,
+                    history::edge_delete_ops(handles.storage.as_ref(), collection, key, system_to)
+                        .await?,
                 );
             }
         }
     }
 
-    let mut steps = MemorySteps::new(handles.crdt, handles.csr, collections);
+    let mut steps = MemorySteps::new(
+        handles.csr.clone(),
+        handles.admission.clone(),
+        gates,
+        handles.graph_memory(),
+    );
+    let mut units: Vec<PreparedCrdtUnit> = Vec::new();
     let mut live = 0u64;
     for &(collection, ref group) in &targets {
         let csr_edges: Vec<(&str, &str, &str)> = group
             .iter()
             .map(|(e, _)| (e.src.as_str(), e.label.as_str(), e.dst.as_str()))
             .collect();
+        if let Err(error) = steps.reserve_pass(collection, &csr_edges) {
+            return Err(steps.revert(error));
+        }
         let csr_changes = match handles.csr.lock_or_recover().get_mut(collection) {
             Some(csr) => apply_csr_pass(csr, &csr_edges, CsrPass::Remove),
             None => Ok(Vec::new()),
         };
         match csr_changes {
             Ok(changes) => steps.push_csr(collection, changes),
-            Err(error) => return Err(steps.revert(error)),
+            Err(error) => return Err(steps.revert_csr(error)),
         }
 
         let edge_coll = edge_crdt_collection(collection);
@@ -110,31 +132,28 @@ pub(crate) async fn delete_edges<S: StorageEngine>(
             .iter()
             .map(|(_, key)| (key.as_str(), CrdtUnitWrite::Delete))
             .collect();
-        // The live count and the unit share one lock, so no write lands
-        // between them.
         let applied = {
             let mut crdt = handles.crdt.lock_or_recover();
-            let group_live = group
-                .iter()
-                .filter(|(_, key)| crdt.exists(&edge_coll, key))
-                .count() as u64;
-            crdt.apply_unit(&edge_coll, &rows)
-                .map(|unit| (unit, group_live))
-        };
-        match applied {
-            Ok((unit, group_live)) => {
-                steps.push_unit(unit);
-                live += group_live;
+            if let Some(unit) = units.iter_mut().find(|unit| unit.collection() == edge_coll) {
+                live += group
+                    .iter()
+                    .filter(|(_, key)| unit.read_deep(key).is_some())
+                    .count() as u64;
+                crdt.extend_prepared_unit(unit, &rows)
+            } else {
+                live += group
+                    .iter()
+                    .filter(|(_, key)| crdt.exists(&edge_coll, key))
+                    .count() as u64;
+                crdt.prepare_unit(&edge_coll, &rows, true, handles.crdt_memory())
+                    .map(|unit| units.push(unit))
             }
-            Err(error) => return Err(steps.revert(error)),
+        };
+        if let Err(error) = applied {
+            return Err(steps.revert(error));
         }
     }
 
-    if !history_ops.is_empty()
-        && let Err(error) = handles.storage.batch_write(&history_ops).await
-    {
-        return Err(steps.revert(error));
-    }
-    steps.commit();
+    super::publication::publish(handles, units, history_ops, steps, system_to).await?;
     Ok(live)
 }

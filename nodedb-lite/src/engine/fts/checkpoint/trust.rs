@@ -3,7 +3,7 @@
 //! Durable checkpoint completeness and declaration compatibility.
 
 use crate::error::LiteError;
-use crate::storage::engine::StorageEngine;
+use crate::storage::engine::{StorageEngine, WriteOp};
 use nodedb_types::Namespace;
 use std::collections::BTreeMap;
 
@@ -41,6 +41,23 @@ pub(crate) async fn persist_checkpoint_incomplete<S: StorageEngine>(
         },
     )
     .await
+}
+
+pub(crate) fn checkpoint_incomplete_op() -> Result<WriteOp, LiteError> {
+    let state = CheckpointState {
+        format_version: FORMAT,
+        semantics_version: SEMANTICS,
+        complete: false,
+        revisions: BTreeMap::new(),
+    };
+    let value = zerompk::to_msgpack_vec(&state).map_err(|error| LiteError::Serialization {
+        detail: format!("FTS checkpoint state: {error}"),
+    })?;
+    Ok(WriteOp::Put {
+        ns: Namespace::Meta,
+        key: KEY.to_vec(),
+        value,
+    })
 }
 
 pub(crate) async fn persist_checkpoint_complete<S: StorageEngine>(

@@ -2,6 +2,7 @@
 pub mod checkpoint;
 pub mod index;
 pub mod manager;
+pub(crate) mod prepared;
 pub mod state;
 
 pub use index::{SparseHit, SparseInvertedIndex};

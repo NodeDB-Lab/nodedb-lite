@@ -56,7 +56,7 @@ pub(crate) async fn merge_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return merge_admitted(engine, permit, join, clauses).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = merge_admitted(engine, guard.permit(), join, clauses).await;
     guard.finish(result)
 }

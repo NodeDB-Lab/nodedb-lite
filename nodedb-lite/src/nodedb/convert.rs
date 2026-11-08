@@ -79,13 +79,44 @@ pub(crate) fn loro_value_to_document(id: &str, value: &LoroValue) -> Document {
     doc
 }
 
-/// Serialize a `Document`'s fields to msgpack for storage in the history table.
-///
-/// Encodes the fields as a msgpack map via the JSON bridge (same path as the
-/// bulk ingest writer).
-pub(crate) fn document_to_msgpack(doc: &Document) -> Vec<u8> {
-    let json = serde_json::to_value(&doc.fields).unwrap_or_default();
-    nodedb_types::json_msgpack::json_to_msgpack_or_empty(&json)
+/// Encode document fields as a native MessagePack map without adding an ID.
+pub(crate) fn document_to_msgpack(doc: &Document) -> Result<Vec<u8>, crate::error::LiteError> {
+    encode_document_fields(&doc.fields)
+}
+
+/// Encode one fields-only document map with the canonical native codec.
+pub(crate) fn encode_document_fields(
+    fields: &std::collections::HashMap<String, Value>,
+) -> Result<Vec<u8>, crate::error::LiteError> {
+    let fields: Vec<_> = fields
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+        .collect();
+    nodedb_types::json_msgpack::ordered_map_to_msgpack(&fields).map_err(|error| {
+        crate::error::LiteError::Serialization {
+            detail: format!("encode document fields: {error}"),
+        }
+    })
+}
+
+/// Decode one fields-only native MessagePack map.
+pub(crate) fn decode_document_fields(
+    bytes: &[u8],
+) -> Result<std::collections::HashMap<String, Value>, crate::error::LiteError> {
+    let value = nodedb_types::json_msgpack::value_from_msgpack(bytes).map_err(|error| {
+        crate::error::LiteError::Serialization {
+            detail: format!("decode document fields: {error}"),
+        }
+    })?;
+    match value {
+        Value::Object(fields) => Ok(fields),
+        other => Err(crate::error::LiteError::Serialization {
+            detail: format!(
+                "document payload is {}, expected an object",
+                other.type_name()
+            ),
+        }),
+    }
 }
 
 /// Convert `LoroValue` to `nodedb_types::Value`.
@@ -104,5 +135,52 @@ pub(crate) fn loro_value_to_value(v: &LoroValue) -> Value {
                 .collect(),
         ),
         _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn document_bodies_keep_native_values_in_a_fields_only_map() {
+        let mut document = Document::new("outside");
+        document.fields = HashMap::from([
+            ("binary".into(), Value::Bytes(vec![0, 128, 255])),
+            ("integer".into(), Value::Integer(i64::MAX)),
+            ("float".into(), Value::Float(1.000_000_000_000_000_2)),
+            (
+                "nested".into(),
+                Value::Object(HashMap::from([(
+                    "items".into(),
+                    Value::Array(vec![
+                        Value::Bool(true),
+                        Value::Null,
+                        Value::Bytes(vec![255]),
+                    ]),
+                )])),
+            ),
+        ]);
+        let bytes = document_to_msgpack(&document).expect("document encoding");
+        assert!(matches!(bytes[0], 0x80..=0x8f | 0xde | 0xdf));
+        let fields = decode_document_fields(&bytes).expect("document decoding");
+        assert_eq!(fields, document.fields);
+        assert!(!fields.contains_key("id"));
+    }
+
+    #[test]
+    fn document_body_decoder_rejects_invalid_and_non_object_payloads() {
+        for bytes in [vec![0xc1], vec![], vec![0x91, 0x01], vec![0xc0], vec![0x01]] {
+            assert!(matches!(
+                decode_document_fields(&bytes),
+                Err(crate::error::LiteError::Serialization { .. })
+            ));
+        }
+        assert!(
+            decode_document_fields(&[0x80])
+                .expect("empty map")
+                .is_empty()
+        );
     }
 }

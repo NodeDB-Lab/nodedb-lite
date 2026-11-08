@@ -36,6 +36,7 @@ pub struct CrdtWrite {
     /// a way the frontier cannot show, since compaction leaves the frontier
     /// where it was; the epoch is what distinguishes the two.
     pub epoch: u64,
+    revision: u64,
 }
 
 /// Which of the two shapes a [`CrdtWrite`] carries.
@@ -62,6 +63,7 @@ pub struct CrdtPersisted {
     pub version: loro::VersionVector,
     /// Compaction epoch the write was planned at — see [`CrdtWrite::epoch`].
     pub epoch: u64,
+    revision: u64,
 }
 
 impl CrdtWrite {
@@ -73,11 +75,51 @@ impl CrdtWrite {
             bytes: self.bytes.len(),
             version: self.version.clone(),
             epoch: self.epoch,
+            revision: self.revision,
         }
     }
 }
 
 impl CrdtEngine {
+    pub(super) fn plan_collection_state(
+        &self,
+        collection: &str,
+        state: &nodedb_crdt::CrdtState,
+    ) -> Result<Option<CrdtWrite>, LiteError> {
+        let version = state.oplog_version_vector();
+        let persisted = self.flushed_versions.get(collection);
+        if persisted == Some(&version) {
+            return Ok(None);
+        }
+        let seq = self.next_delta_seq.get(collection).copied().unwrap_or(0);
+        let (kind, bytes) = match persisted {
+            Some(from) if !self.checkpoint_is_due(collection) => {
+                let bytes = state.export_updates_since(from).map_err(|error| {
+                    LiteError::crdt(&format!("delta export for '{collection}'"), error)
+                })?;
+                (CrdtWriteKind::Delta { seq }, bytes)
+            }
+            _ => (
+                CrdtWriteKind::Checkpoint {
+                    superseded_deltas: seq,
+                },
+                self.export_one(collection, state)?,
+            ),
+        };
+        Ok(Some(CrdtWrite {
+            collection: collection.to_owned(),
+            kind,
+            bytes,
+            version,
+            epoch: self.state_epoch(collection),
+            revision: self
+                .persistence_revisions
+                .get(collection)
+                .copied()
+                .unwrap_or(0),
+        }))
+    }
+
     /// Decide what every collection needs written and export it.
     ///
     /// A collection whose oplog frontier has not moved since its last
@@ -93,35 +135,9 @@ impl CrdtEngine {
     pub fn plan_persistence(&self) -> Result<Vec<CrdtWrite>, LiteError> {
         let mut out = Vec::new();
         for (collection, state) in &self.states {
-            let version = state.oplog_version_vector();
-            let persisted = self.flushed_versions.get(collection);
-            if persisted == Some(&version) {
-                continue;
+            if let Some(write) = self.plan_collection_state(collection, state)? {
+                out.push(write);
             }
-
-            let (kind, bytes) = match persisted {
-                Some(from) if !self.checkpoint_is_due(collection) => {
-                    let bytes = state.export_updates_since(from).map_err(|e| {
-                        LiteError::crdt(&format!("delta export for '{collection}'"), e)
-                    })?;
-                    let seq = self.next_delta_seq.get(collection).copied().unwrap_or(0);
-                    (CrdtWriteKind::Delta { seq }, bytes)
-                }
-                _ => {
-                    let superseded_deltas =
-                        self.next_delta_seq.get(collection).copied().unwrap_or(0);
-                    let bytes = self.export_one(collection, state)?;
-                    (CrdtWriteKind::Checkpoint { superseded_deltas }, bytes)
-                }
-            };
-
-            out.push(CrdtWrite {
-                collection: collection.clone(),
-                kind,
-                bytes,
-                version,
-                epoch: self.state_epoch(collection),
-            });
         }
         Ok(out)
     }
@@ -149,7 +165,14 @@ impl CrdtEngine {
     /// Call only after the batch has committed — see [`Self::plan_persistence`].
     pub fn mark_persisted(&mut self, persisted: impl IntoIterator<Item = CrdtPersisted>) {
         for entry in persisted {
-            if self.state_epoch(&entry.collection) != entry.epoch {
+            if self.state_epoch(&entry.collection) != entry.epoch
+                || self
+                    .persistence_revisions
+                    .get(&entry.collection)
+                    .copied()
+                    .unwrap_or(0)
+                    != entry.revision
+            {
                 continue;
             }
             match entry.kind {
@@ -168,6 +191,10 @@ impl CrdtEngine {
                         .insert(entry.collection.clone(), seq + 1);
                 }
             }
+            *self
+                .persistence_revisions
+                .entry(entry.collection.clone())
+                .or_default() += 1;
             self.flushed_versions
                 .insert(entry.collection, entry.version);
         }
@@ -183,6 +210,10 @@ impl CrdtEngine {
         delta_bytes: usize,
         next_delta_seq: u64,
     ) {
+        *self
+            .persistence_revisions
+            .entry(collection.to_owned())
+            .or_default() += 1;
         self.flushed_versions
             .insert(collection.to_string(), version);
         self.checkpoint_bytes

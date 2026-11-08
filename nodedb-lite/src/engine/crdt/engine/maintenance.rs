@@ -12,6 +12,7 @@ impl CrdtEngine {
     /// Replaces each internal LoroDoc with a shallow snapshot. Historical
     /// operations are discarded. Current state is fully preserved.
     pub fn compact_history(&mut self) -> Result<(), LiteError> {
+        self.check_all_preparation_leases()?;
         for (collection, state) in &mut self.states {
             state.compact_history().map_err(|e| {
                 LiteError::crdt(&format!("history compaction for '{collection}'"), e)
@@ -49,6 +50,7 @@ impl CrdtEngine {
         state_bytes
             .saturating_add(delta_bytes)
             .saturating_add(self.live_id_bytes)
+            .saturating_add(self.retired_deltas.capacity().saturating_mul(32))
     }
 }
 

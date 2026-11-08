@@ -20,6 +20,8 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, LiteError> {
         let composite = KeyBuf::new(ns, key);
+        // A fresh reader observes completed publication. Pagedb rejects reads when a
+        // header outcome or durable publication is uncertain, preserving receipt ordering.
         let txn = self.db.begin_read().await.map_err(LiteError::from)?;
         // pagedb hands back a `Bytes` sharing the cached page; `StorageEngine` is defined in owned `Vec<u8>`, so the borrow ends at this boundary.
         txn.get(composite.as_slice())
@@ -227,6 +229,37 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn completed_batches_precede_fresh_receipt_and_payload_reads() {
+        let storage = make_storage().await;
+        for ordinal in 0u64..4 {
+            let expected = ordinal.to_be_bytes().to_vec();
+            storage
+                .batch_write(&[
+                    WriteOp::Put {
+                        ns: Namespace::Meta,
+                        key: b"receipt".to_vec(),
+                        value: expected.clone(),
+                    },
+                    WriteOp::Put {
+                        ns: Namespace::LoroState,
+                        key: b"payload".to_vec(),
+                        value: expected.clone(),
+                    },
+                ])
+                .await
+                .unwrap();
+            assert_eq!(
+                storage.get(Namespace::Meta, b"receipt").await.unwrap(),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                storage.get(Namespace::LoroState, b"payload").await.unwrap(),
+                Some(expected)
+            );
+        }
     }
 
     /// Same-key put-then-delete in a batch: the delete must win.

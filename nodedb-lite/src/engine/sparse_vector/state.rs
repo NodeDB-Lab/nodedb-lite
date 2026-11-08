@@ -13,7 +13,7 @@ use super::manager::SparseVectorManager;
 /// Arc-shareable wrapper around the per-collection sparse index manager.
 ///
 /// The manager is purely in-memory and independent of the storage parameter
-/// `S` — persistence happens through the checkpoint module at flush time — so
+/// `S` — persistence uses checkpoint operations at flush or source commit — so
 /// no generic parameter is needed here.
 pub struct SparseVectorState {
     pub(crate) manager: Mutex<SparseVectorManager>,

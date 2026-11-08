@@ -16,6 +16,7 @@ impl<S: StorageEngine> FtsOutbound<S> {
     }
 
     pub(super) async fn spill_locked(&self) -> Result<(), LiteError> {
+        let _capture = self.ack_prepare_mutex.lock().await;
         let indexes = spill(&self.staging_indexes, &self.durable_indexes).await;
         let deletes = spill(&self.staging_deletes, &self.durable_deletes).await;
         match (indexes, deletes) {

@@ -125,11 +125,11 @@ pub struct FtsCollectionManager {
     /// into the u32 space produced sparse surrogates near `u32::MAX`, which
     /// allocated multi-gigabyte zero-filled vectors per insert and made
     /// indexing effectively hang.
-    id_to_surrogate: HashMap<String, u32>,
+    pub(super) id_to_surrogate: HashMap<String, u32>,
     /// Reverse map: surrogate u32 → original string doc_id.
     pub(super) surrogate_to_id: HashMap<u32, String>,
     /// Next surrogate to assign on first sighting of a doc_id.
-    next_surrogate: u32,
+    pub(super) next_surrogate: u32,
     /// Reverse map: Origin global surrogate → Lite string doc_id.
     ///
     /// Populated when `FtsIndexDoc` frames arrive from Origin via the sync path.

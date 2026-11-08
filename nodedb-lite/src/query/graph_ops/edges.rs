@@ -48,9 +48,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// the same handles for its graph API.
     pub(in crate::query) fn edge_unit_handles(&self) -> EdgeUnitHandles<'_, S> {
         EdgeUnitHandles {
-            storage: self.storage.as_ref(),
-            crdt: self.crdt.as_ref(),
-            csr: self.csr.as_ref(),
+            admission: &self.fts_state,
+            permit: None,
+            storage: &self.storage,
+            crdt: &self.crdt,
+            csr: &self.csr,
+            engine: self,
             gates: &self.edge_write_gates,
             governor: &self.governor,
         }

@@ -13,8 +13,10 @@
 //! through this engine. It wraps each as a Loro operation, generating a
 //! delta that will eventually sync to Origin.
 
+mod bound;
 mod checkpoint;
 mod deferred;
+mod durability;
 mod forget;
 mod index_hook;
 mod lifecycle;
@@ -24,14 +26,20 @@ mod maintenance;
 mod mutate;
 mod pending;
 mod persist;
+mod prepared;
+mod prepared_persist;
+mod queue_tracking;
 mod read;
 mod rollback;
 mod rotate;
+mod row_write;
 pub mod types;
-mod unit;
 
+pub(crate) use bound::{BoundPreparedCrdtCommit, PublishedCrdtLease};
 pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind};
 pub use forget::ForgottenCollection;
 pub use lifecycle::TrackedImport;
+pub use prepared::PreparedCrdtUnit;
+pub use prepared_persist::PreparedCrdtCommit;
+pub use row_write::CrdtUnitWrite;
 pub use types::{CrdtBatchOp, CrdtEngine, CrdtField, CrdtRowOp, CrdtRowWrite, PendingDelta};
-pub use unit::{CrdtUnit, CrdtUnitWrite};

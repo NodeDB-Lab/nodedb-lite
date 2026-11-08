@@ -216,7 +216,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let col = collection.clone();
             let cut = *cutoff_system_ms;
             Ok(Box::pin(async move {
-                meta_ops::handle_temporal_purge_crdt(engine, tid, col.as_str(), cut).await
+                meta_ops::temporal::handle_temporal_purge_crdt_coordinated(
+                    engine,
+                    permit,
+                    tid,
+                    col.as_str(),
+                    cut,
+                )
+                .await
             }))
         }
         MetaOp::TemporalPurgeArray {

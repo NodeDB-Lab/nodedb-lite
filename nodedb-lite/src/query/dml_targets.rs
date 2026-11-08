@@ -37,7 +37,7 @@ pub(crate) fn document_targets<S: StorageEngine>(
         crdt.list_ids(collection)
             .into_iter()
             .filter_map(|id| {
-                let value = crdt.read(collection, &id)?;
+                let value = crdt.read_document(collection, &id)?;
                 let fields = loro_value_to_document(&id, &value).fields;
                 Some((id, fields))
             })

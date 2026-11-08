@@ -12,21 +12,20 @@
 //! bitemporal collections the history table is authoritative for reads and
 //! `document_delete` appends a tombstone and removes the current CRDT row.
 
-use nodedb_fts::UNVERSIONED;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::document::history::ops::{
-    is_bitemporal, versioned_get_as_of, versioned_get_current, versioned_put, versioned_tombstone,
+    is_bitemporal, versioned_get_as_of, versioned_get_current,
 };
 use crate::query::document_ops::history_writes::HistoryWrite;
 // Note: versioned_get_current is used only for the non-as_of path of document_get.
 use crate::engine::document::history::value::DecodedVersion;
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
-use crate::nodedb::convert::{document_to_msgpack, loro_value_to_document, value_to_loro};
-use crate::runtime::{next_system_ordinal, now_millis_i64};
+use crate::nodedb::convert::{loro_value_to_document, value_to_loro};
+use crate::runtime::now_millis_i64;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -47,29 +46,31 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let version = versioned_get_current(&*self.storage, collection, id)
                 .await
                 .map_err(NodeDbError::storage)?;
-            return Ok(version.map(|v| decoded_version_to_document(id, &v)));
+            return version
+                .map(|v| decoded_version_to_document(id, &v))
+                .transpose()
+                .map_err(NodeDbError::storage);
         }
 
         let crdt = self.crdt.lock_or_recover();
-        let Some(value) = crdt.read(collection, id) else {
+        let Some(value) = crdt.read_document(collection, id) else {
             return Ok(None);
         };
         Ok(Some(loro_value_to_document(id, &value)))
     }
 
-    /// Upsert a document.
-    ///
-    /// For bitemporal collections: writes to the CRDT store first (so sync and
-    /// current-state CRDT reads continue to work), then appends a versioned
-    /// `LIVE` record to the history table with `system_from_ms = now`.
-    ///
-    /// For plain collections: unchanged CRDT put + FTS indexing.
+    /// Upsert native state, history, text, and secondary indexes in one durable batch.
+    /// API valid time starts at the current wall-clock millisecond.
     pub(super) async fn document_put_impl(
         &self,
         collection: &str,
         doc: Document,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self
+            .fts_state
+            .admit_mutation()
+            .await
+            .map_err(NodeDbError::storage)?;
         let result = async {
             if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
                 return Err(NodeDbError::storage(
@@ -86,54 +87,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 doc.id.clone()
             };
 
-            let bitemporal = is_bitemporal(&*self.storage, collection)
+            let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
                 .await
                 .map_err(NodeDbError::storage)?;
-            let _index_build = self.hold_bitemporal_build(bitemporal).await;
-            self.query_engine.indexes.revive(collection, &doc_id);
-
-            // Always write to the CRDT store (current-state + sync).
+            let fields: Vec<_> = doc
+                .fields
+                .iter()
+                .map(|(key, value)| (key.as_str(), value_to_loro(value)))
+                .collect();
             {
                 let mut crdt = self.crdt.lock_or_recover();
-                let fields: Vec<(&str, loro::LoroValue)> = doc
-                    .fields
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-                    .collect();
-                let mutation_id = crdt
-                    .upsert(collection, &doc_id, &fields)
-                    .map_err(NodeDbError::from)?;
-                // Keep local-only documents out of the outbound CRDT delta stream.
-                if !self.should_sync_doc(collection, &doc.fields) {
-                    crdt.drop_pending(mutation_id);
-                }
+                history
+                    .apply_with_sync(
+                        &mut crdt,
+                        collection,
+                        &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
+                        self.should_sync_doc(collection, &doc.fields),
+                    )
+                    .map_err(NodeDbError::storage)?;
             }
-
-            // For bitemporal collections, also record the versioned history
-            // entry. The text index writes at the version's ordinal.
-            let text_ordinal = if bitemporal {
-                let system_from = next_system_ordinal();
-                let body = document_to_msgpack(&doc);
-                versioned_put(
-                    &*self.storage,
-                    collection,
-                    &doc_id,
-                    &body,
-                    system_from,
-                    // Valid time is wall-clock milliseconds, apart from the
-                    // system-time ordinal that keys the version.
-                    Some(now_millis_i64()),
-                    None,
-                )
+            history
+                .record_with_valid_time(&self.query_engine, collection, now_millis_i64(), i64::MAX)
                 .await
                 .map_err(NodeDbError::storage)?;
-                system_from
-            } else {
-                UNVERSIONED
-            };
-
-            self.index_document_text_at(collection, &doc_id, &doc.fields, text_ordinal)?;
-            self.index_document_sparse(collection, &doc_id, &doc.fields);
 
             Ok(())
         }
@@ -143,69 +119,34 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Delete a document.
     ///
-    /// Bitemporal deletion owns CRDT undo until its tombstone persists.
-    /// A storage error or cancellation compensates the current row and outbound state.
+    /// Bitemporal deletion prepares native state before an owned atomic commit.
     pub(super) async fn document_delete_impl(
         &self,
         collection: &str,
         id: &str,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self
+            .fts_state
+            .admit_mutation()
+            .await
+            .map_err(NodeDbError::storage)?;
         let result = async {
-            if is_bitemporal(&*self.storage, collection)
+            let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
                 .await
-                .map_err(NodeDbError::storage)?
+                .map_err(NodeDbError::storage)?;
             {
-                let mut history =
-                    HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
-                        .await
-                        .map_err(NodeDbError::storage)?;
-                {
-                    let mut crdt = self.crdt.lock_or_recover();
-                    let sync = crdt.read(collection, id).is_none_or(|stored| {
-                        self.should_sync_doc(
-                            collection,
-                            &loro_value_to_document(id, &stored).fields,
-                        )
-                    });
-                    history
-                        .apply_with_sync(
-                            &mut crdt,
-                            collection,
-                            &[(id, CrdtUnitWrite::Delete)],
-                            sync,
-                        )
-                        .map_err(NodeDbError::storage)?;
-                }
-                let system_from = history.ordinal();
-                // Wall-clock valid_from, so a "valid as-of now" query sees
-                // the deletion at once.
-                let persisted = versioned_tombstone(
-                    &*self.storage,
-                    collection,
-                    id,
-                    system_from,
-                    Some(now_millis_i64()),
-                )
-                .await;
+                let mut crdt = self.crdt.lock_or_recover();
+                let sync = crdt.read_document(collection, id).is_none_or(|stored| {
+                    self.should_sync_doc(collection, &loro_value_to_document(id, &stored).fields)
+                });
                 history
-                    .finish_persistence(persisted)
+                    .apply_with_sync(&mut crdt, collection, &[(id, CrdtUnitWrite::Delete)], sync)
                     .map_err(NodeDbError::storage)?;
-                self.query_engine.indexes.tombstone(collection, [id]);
-                // FTS removal still applies — the document is logically gone now.
-                // The text ends at the tombstone's ordinal.
-                self.remove_document_text_at(collection, id, system_from)?;
-                self.remove_document_sparse(collection, id);
-                return Ok(());
             }
-
-            let mut crdt = self.crdt.lock_or_recover();
-            crdt.delete(collection, id).map_err(NodeDbError::storage)?;
-            drop(crdt);
-
-            self.remove_document_text(collection, id)?;
-            self.remove_document_sparse(collection, id);
-
+            history
+                .record_with_valid_time(&self.query_engine, collection, now_millis_i64(), i64::MAX)
+                .await
+                .map_err(NodeDbError::storage)?;
             Ok(())
         }
         .await;
@@ -244,7 +185,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await
             .map_err(NodeDbError::storage)?;
 
-        Ok(version.map(|v| decoded_version_to_document(id, &v)))
+        version
+            .map(|v| decoded_version_to_document(id, &v))
+            .transpose()
+            .map_err(NodeDbError::storage)
     }
 
     /// Put a document with explicit valid-time bounds into a bitemporal collection.
@@ -258,7 +202,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         valid_from_ms: Option<i64>,
         valid_until_ms: Option<i64>,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self
+            .fts_state
+            .admit_mutation()
+            .await
+            .map_err(NodeDbError::storage)?;
         let result = async {
         if !is_bitemporal(&*self.storage, collection)
             .await
@@ -274,39 +222,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
         } else {
             doc.id.clone()
         };
-        let _index_build = self.hold_bitemporal_build(true).await;
-        self.query_engine.indexes.revive(collection, &doc_id);
-
-        // Write to CRDT store for current-state access + sync.
+        let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
+            .await.map_err(NodeDbError::storage)?;
+        let fields: Vec<_> = doc.fields.iter()
+            .map(|(key, value)| (key.as_str(), value_to_loro(value))).collect();
         {
             let mut crdt = self.crdt.lock_or_recover();
-            let fields: Vec<(&str, loro::LoroValue)> = doc
-                .fields
-                .iter()
-                .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-                .collect();
-            crdt.upsert(collection, &doc_id, &fields)
-                .map_err(NodeDbError::from)?;
+            history.apply_with_sync(
+                &mut crdt, collection, &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
+                self.should_sync_doc(collection, &doc.fields),
+            ).map_err(NodeDbError::storage)?;
         }
-
-        let system_from = next_system_ordinal();
-        let body = document_to_msgpack(&doc);
-        versioned_put(
-            &*self.storage,
-            collection,
-            &doc_id,
-            &body,
-            system_from,
-            // An unspecified valid_from means "valid from now" in wall-clock
-            // milliseconds.
-            valid_from_ms.or_else(|| Some(now_millis_i64())),
-            valid_until_ms,
-        )
-        .await
-        .map_err(NodeDbError::storage)?;
-
-        self.index_document_text_at(collection, &doc_id, &doc.fields, system_from)?;
-        self.index_document_sparse(collection, &doc_id, &doc.fields);
+        history.record_with_valid_time(
+            &self.query_engine, collection,
+            valid_from_ms.unwrap_or_else(now_millis_i64),
+            valid_until_ms.unwrap_or(i64::MAX),
+        ).await.map_err(NodeDbError::storage)?;
 
         Ok(())
 
@@ -335,26 +266,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Decode a `DecodedVersion` body (msgpack bytes) into a `Document`.
-///
-/// Uses `nodedb_types::json_msgpack::value_from_msgpack` for decoding,
-/// falling back to an empty document on any parse error.
-fn decoded_version_to_document(id: &str, version: &DecodedVersion) -> Document {
-    use nodedb_types::value::Value;
-
+/// Decode the fields of a live document version without changing native types.
+fn decoded_version_to_document(
+    id: &str,
+    version: &DecodedVersion,
+) -> Result<Document, crate::error::LiteError> {
+    let fields = crate::nodedb::convert::decode_document_fields(&version.body)?;
     let mut doc = Document::new(id);
-    if version.body.is_empty() {
-        return doc;
-    }
-
-    if let Ok(Value::Object(fields)) = nodedb_types::json_msgpack::value_from_msgpack(&version.body)
-    {
-        for (k, v) in fields {
-            doc.set(k, v);
-        }
-    }
-
-    doc
+    doc.fields = fields;
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -379,7 +299,7 @@ mod tests {
         .unwrap();
         let mut doc = Document::new("a");
         doc.set("body", Value::String("coordinated source".into()));
-        let permit = db.fts_state.admit_exclusive().await;
+        let permit = db.fts_state.admit_exclusive().await.unwrap();
         let mut write = Box::pin(db.document_put("docs", doc));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), &mut write)

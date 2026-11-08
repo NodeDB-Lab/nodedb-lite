@@ -23,8 +23,9 @@ impl CrdtEngine {
     /// Clear all pending deltas (used for partial flush recovery).
     /// The CRDT state is authoritative — pending deltas are regenerated on next mutation.
     pub fn clear_pending_deltas(&mut self) {
-        self.pending_deltas.clear();
-        self.unpersisted_deltas.clear();
+        let removed = std::mem::take(&mut self.pending_deltas);
+        self.mark_deltas_retired(removed.iter().map(|delta| delta.mutation_id));
+        self.pending_max_mutation_id = 0;
     }
 
     /// Mark a queue entry as not matching its stored form, stamping it with a
@@ -34,6 +35,7 @@ impl CrdtEngine {
     /// so an edit that lands while a flush is committing is distinguishable
     /// from the state that flush actually wrote.
     pub(in crate::engine::crdt) fn mark_delta_unpersisted(&mut self, mutation_id: u64) {
+        self.pending_max_mutation_id = self.pending_max_mutation_id.max(mutation_id);
         self.delta_revision += 1;
         self.unpersisted_deltas
             .insert(mutation_id, self.delta_revision);
@@ -48,7 +50,12 @@ impl CrdtEngine {
     /// committed, passing the revision handed out here — not the entry's
     /// current one, which may have moved on since.
     pub fn pending_deltas_needing_write(&self) -> impl Iterator<Item = (&PendingDelta, u64)> {
-        self.pending_deltas.iter().filter_map(|d| {
+        let count = if self.unpersisted_deltas.is_empty() {
+            0
+        } else {
+            self.pending_deltas.len()
+        };
+        self.pending_deltas.iter().take(count).filter_map(|d| {
             self.unpersisted_deltas
                 .get(&d.mutation_id)
                 .map(|&revision| (d, revision))
@@ -91,28 +98,13 @@ impl CrdtEngine {
     /// it is simply never pushed to Origin. Used to keep a document local-only
     /// when the host's `SyncGate` rejects it for sync.
     pub fn drop_pending(&mut self, mutation_id: u64) {
-        self.pending_deltas.retain(|d| d.mutation_id != mutation_id);
-        self.unpersisted_deltas.remove(&mutation_id);
-    }
-
-    /// Suppress deltas from this synchronous mutation, including its error compensation.
-    /// Suppression retains preexisting deltas and advances mutation counters normally.
-    pub(crate) fn with_queue_suppressed<T>(&mut self, mutation: impl FnOnce(&mut Self) -> T) -> T {
-        let first = self
-            .next_mutation_id
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let result = mutation(self);
-        let appended: Vec<u64> = self
+        if let Some(position) = self
             .pending_deltas
             .iter()
-            .rev()
-            .take_while(|delta| delta.mutation_id >= first)
-            .map(|delta| delta.mutation_id)
-            .collect();
-        for mutation_id in appended {
-            self.drop_pending(mutation_id);
+            .position(|delta| delta.mutation_id == mutation_id)
+        {
+            drop(self.remove_pending_at(position));
         }
-        result
     }
 
     /// Assign a stable stream seq to a pending delta the first time it is sent.
@@ -148,8 +140,7 @@ impl CrdtEngine {
     /// acknowledged mutation is removed; the rest stay queued until their own
     /// acks arrive.
     pub fn acknowledge(&mut self, acked_id: u64) {
-        self.pending_deltas.retain(|d| d.mutation_id != acked_id);
-        self.unpersisted_deltas.remove(&acked_id);
+        self.drop_pending(acked_id);
     }
 
     /// Roll back a specific pending delta (after DeltaReject with CompensationHint).
@@ -159,14 +150,17 @@ impl CrdtEngine {
     /// application re-create it with corrected values.
     ///
     /// Returns the rejected delta if found.
-    pub fn reject_delta(&mut self, mutation_id: u64) -> Option<PendingDelta> {
+    pub fn reject_delta(
+        &mut self,
+        mutation_id: u64,
+    ) -> Result<Option<PendingDelta>, crate::error::LiteError> {
         if let Some(pos) = self
             .pending_deltas
             .iter()
             .position(|d| d.mutation_id == mutation_id)
         {
-            let delta = self.pending_deltas.remove(pos);
-            self.unpersisted_deltas.remove(&mutation_id);
+            self.check_preparation_lease(&self.pending_deltas[pos].collection)?;
+            let delta = self.remove_pending_at(pos);
             // Best-effort rollback: delete the affected document from its own
             // collection's document. The application should handle the
             // CompensationHint and re-create with corrected values.
@@ -174,9 +168,9 @@ impl CrdtEngine {
                 let _ = state.delete(&delta.collection, &delta.document_id);
             }
             self.sync_indexes(&delta.collection, [delta.document_id.as_str()]);
-            Some(delta)
+            Ok(Some(delta))
         } else {
-            None
+            Ok(None)
         }
     }
     // ─── Vector Clock ────────────────────────────────────────────────
@@ -260,7 +254,7 @@ mod tests {
             .unwrap();
 
         assert!(engine.exists("users", "u1"));
-        let rejected = engine.reject_delta(mid).unwrap();
+        let rejected = engine.reject_delta(mid).unwrap().unwrap();
         assert_eq!(rejected.collection, "users");
         assert!(!engine.exists("users", "u1"));
         assert_eq!(engine.pending_count(), 0);

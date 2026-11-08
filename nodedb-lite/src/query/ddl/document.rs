@@ -21,7 +21,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         name: &str,
     ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
             set_bitemporal(&*self.storage, name, true)
@@ -55,7 +55,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         name: &str,
     ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
             self.register_document_collection(name, false).await?;
@@ -85,7 +85,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         name: &str,
     ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             self.fts_state
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())

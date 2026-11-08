@@ -31,7 +31,7 @@ pub(crate) async fn handle_apply_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return handle_apply_admitted(engine, permit, collection, delta, mutation_id).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         handle_apply_admitted(engine, guard.permit(), collection, delta, mutation_id).await;
     guard.finish(result)
@@ -76,7 +76,7 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
         }
         Err(import_err) => {
             let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            crdt.reject_delta(mutation_id);
+            crdt.reject_delta(mutation_id)?;
             Err(import_err)
         }
     }
@@ -104,7 +104,7 @@ pub(crate) async fn handle_import_snapshot_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return handle_import_snapshot_admitted(engine, permit, collection, bytes).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_import_snapshot_admitted(engine, guard.permit(), collection, bytes).await;
     guard.finish(result)
 }

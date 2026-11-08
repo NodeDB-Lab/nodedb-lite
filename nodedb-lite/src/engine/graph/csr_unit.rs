@@ -6,6 +6,8 @@
 //! Lite keys one `CsrIndex` per collection, so every edge sits under the
 //! unscoped `""` CSR collection.
 
+use std::borrow::Cow;
+
 use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
 
@@ -15,10 +17,21 @@ const UNSCOPED: &str = "";
 /// One edge a CSR pass changed, and its weight before the pass. `None`
 /// means the edge was absent.
 pub(crate) struct CsrChange<'a> {
-    src: &'a str,
-    label: &'a str,
-    dst: &'a str,
+    src: Cow<'a, str>,
+    label: Cow<'a, str>,
+    dst: Cow<'a, str>,
     prior: Option<f64>,
+}
+
+impl CsrChange<'_> {
+    pub(crate) fn into_owned(self) -> CsrChange<'static> {
+        CsrChange {
+            src: Cow::Owned(self.src.into_owned()),
+            label: Cow::Owned(self.label.into_owned()),
+            dst: Cow::Owned(self.dst.into_owned()),
+            prior: self.prior,
+        }
+    }
 }
 
 /// What a CSR pass does to each edge.
@@ -26,6 +39,13 @@ pub(crate) struct CsrChange<'a> {
 pub(crate) enum CsrPass {
     Add,
     Remove,
+}
+
+/// A refused pass distinguishes its cause from incomplete recovery.
+#[derive(Debug)]
+pub(crate) struct CsrPassError {
+    pub(crate) cause: Box<LiteError>,
+    pub(crate) recovery_error: Option<Box<LiteError>>,
 }
 
 /// Apply `pass` to every `(src, label, dst)` edge of `edges`.
@@ -36,7 +56,7 @@ pub(crate) fn apply_csr_pass<'a>(
     csr: &mut CsrIndex,
     edges: &[(&'a str, &'a str, &'a str)],
     pass: CsrPass,
-) -> Result<Vec<CsrChange<'a>>, LiteError> {
+) -> Result<Vec<CsrChange<'a>>, CsrPassError> {
     let mut changes: Vec<CsrChange<'a>> = Vec::with_capacity(edges.len());
     for &(src, label, dst) in edges {
         let prior = csr.edge_weight_in_collection(src, label, dst, UNSCOPED);
@@ -46,20 +66,18 @@ pub(crate) fn apply_csr_pass<'a>(
                     let refused = LiteError::Storage {
                         detail: format!("graph CSR refused edge ({src})-[{label}]->({dst}): {e}"),
                     };
-                    return Err(match revert_csr_pass(csr, changes) {
-                        Ok(()) => refused,
-                        Err(revert) => LiteError::Storage {
-                            detail: format!("{refused}; {revert}"),
-                        },
+                    return Err(CsrPassError {
+                        cause: Box::new(refused),
+                        recovery_error: revert_csr_pass(csr, changes).err().map(Box::new),
                     });
                 }
             }
             CsrPass::Remove => csr.remove_edge(src, label, dst),
         }
         changes.push(CsrChange {
-            src,
-            label,
-            dst,
+            src: Cow::Borrowed(src),
+            label: Cow::Borrowed(label),
+            dst: Cow::Borrowed(dst),
             prior,
         });
     }
@@ -76,9 +94,9 @@ pub(crate) fn revert_csr_pass(
     let mut first_error: Option<LiteError> = None;
     for change in changes.into_iter().rev() {
         let restored = csr.restore_edge_in_collection(
-            change.src,
-            change.label,
-            change.dst,
+            &change.src,
+            &change.label,
+            &change.dst,
             UNSCOPED,
             change.prior,
         );

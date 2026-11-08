@@ -33,7 +33,7 @@ pub(crate) async fn truncate_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return truncate_admitted(engine, permit, collection, mode).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = truncate_admitted(engine, guard.permit(), collection, mode).await;
     guard.finish(result)
 }

@@ -22,3 +22,5 @@ pub use graph_rag::{GraphRagParams, HybridSearchParams};
 pub use health::{HealthStatus, OverallStatus};
 pub(crate) use lock_ext::LockExt;
 pub use trait_impl::BatchItem;
+
+pub(crate) use core::{append_crdt_state_write, append_incremental_crdt_queue_metadata};

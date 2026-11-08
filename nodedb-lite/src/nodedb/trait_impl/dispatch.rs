@@ -142,6 +142,8 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
     // ─── Document Operations ─────────────────────────────────────────
 
     async fn document_get(&self, collection: &str, id: &str) -> NodeDbResult<Option<Document>> {
+        self.fts_state.commits.check_readable()?;
+
         self.document_get_impl(collection, id).await
     }
 
@@ -172,6 +174,8 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         as_of_ms: Option<i64>,
         valid_time_ms: Option<i64>,
     ) -> NodeDbResult<Option<Document>> {
+        self.fts_state.commits.check_readable()?;
+
         self.document_get_as_of_impl(collection, id, as_of_ms, valid_time_ms)
             .await
     }
@@ -202,6 +206,8 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         params: TextSearchParams,
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
+        self.fts_state.commits.check_readable()?;
+
         self.text_search_impl(collection, field, query, top_k, params, allowed_ids)
             .await
     }

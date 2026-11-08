@@ -14,8 +14,7 @@ use nodedb_sql::types::query::{Projection, SortKey, WindowSpec};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
-pub(in crate::query) use super::scan_rows::row_to_typed_value;
-use super::scan_rows::{row_to_json, value_to_json};
+use super::scan_rows::value_to_json;
 
 use crate::error::LiteError;
 use crate::query::expr_convert::convert_sql_expr;
@@ -80,7 +79,7 @@ pub(crate) fn apply_scan_post_processing_shaped(
 
     // 5. DISTINCT — over the projected row.
     if distinct {
-        distinct_rows_shaped(&mut result, &[], shape);
+        distinct_rows_shaped(&mut result, &[], shape)?;
     }
 
     // 6. OFFSET
@@ -135,7 +134,7 @@ pub(crate) fn filter_mask(
     filters: &[Filter],
     crs: &CrsContext<'_>,
 ) -> Result<Vec<bool>, LiteError> {
-    filter_mask_shaped(result, filters, crs, RowShape::DocumentEnvelope)
+    filter_mask_shaped(result, filters, crs, RowShape::Relational)
 }
 
 fn filter_mask_shaped(
@@ -155,7 +154,6 @@ fn filter_mask_shaped(
     let mut keep = Vec::with_capacity(result.rows.len());
     for row in &result.rows {
         let json_doc = match shape {
-            RowShape::DocumentEnvelope => row_to_json(columns, row),
             RowShape::NativeDocumentEnvelope => value_to_json(&shape.row_value(columns, row)?),
             RowShape::Relational => serde_json::Value::Object(
                 columns
@@ -192,7 +190,7 @@ pub(crate) fn distinct_rows_shaped(
     result: &mut QueryResult,
     projection: &[String],
     shape: RowShape,
-) {
+) -> Result<(), LiteError> {
     if shape == RowShape::Relational {
         let indices: Vec<_> = projection
             .iter()
@@ -215,18 +213,24 @@ pub(crate) fn distinct_rows_shaped(
             };
             seen.insert(serde_json::Value::Array(values).to_string())
         });
-        return;
+        return Ok(());
     }
-    let columns = result.columns.clone();
-    let mut seen: HashSet<String> = HashSet::new();
-    result.rows.retain(|row| {
-        let doc = if projection.is_empty() {
-            row_to_json(&columns, row)
-        } else {
-            project_row(&columns, row, projection)
-        };
-        seen.insert(serde_json::to_string(&doc).unwrap_or_default())
-    });
+    let columns = &result.columns;
+    let mut seen = HashSet::new();
+    let mut keep = Vec::with_capacity(result.rows.len());
+    for row in &result.rows {
+        let value = shape.row_value(columns, row)?;
+        let mut doc = value_to_json(&value);
+        if !projection.is_empty()
+            && let serde_json::Value::Object(fields) = &mut doc
+        {
+            fields.retain(|name, _| projection.contains(name));
+        }
+        keep.push(seen.insert(doc.to_string()));
+    }
+    let mut keep = keep.into_iter();
+    result.rows.retain(|_| keep.next().unwrap_or(false));
+    Ok(())
 }
 
 /// Sort rows by `sort_keys` in place. A no-op when `sort_keys` is empty.
@@ -235,7 +239,7 @@ pub(crate) fn sort_rows(
     sort_keys: &[SortKey],
     crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
-    sort_rows_shaped(result, sort_keys, crs, RowShape::DocumentEnvelope)
+    sort_rows_shaped(result, sort_keys, crs, RowShape::Relational)
 }
 
 pub(crate) fn sort_rows_shaped(
@@ -264,21 +268,6 @@ pub(crate) fn sort_rows_shaped(
     decorated.sort_by(|a, b| compare_keys(&a.0, &b.0, &resolved));
     result.rows = decorated.into_iter().map(|(_, row)| row).collect();
     Ok(())
-}
-
-/// A row reduced to the named columns, as JSON — the DISTINCT key for a
-/// projected target list.
-fn project_row(columns: &[String], row: &[Value], projection: &[String]) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for name in projection {
-        let value = columns
-            .iter()
-            .position(|c| c == name)
-            .and_then(|i| row.get(i))
-            .map_or(serde_json::Value::Null, value_to_json);
-        map.insert(name.clone(), value);
-    }
-    serde_json::Value::Object(map)
 }
 
 /// Per-sort-key descriptor resolved to either a column index or a query-side expression.
@@ -402,40 +391,37 @@ mod tests {
 
     #[test]
     fn envelope_sort_reads_public_fields_and_preserves_storage_rows() {
-        for shape in [RowShape::DocumentEnvelope, RowShape::NativeDocumentEnvelope] {
-            let payload = |rank: i64| {
-                let value = Value::Object(std::collections::HashMap::from([
-                    ("rank".into(), Value::Integer(rank)),
-                    ("document".into(), Value::String(format!("literal {rank}"))),
-                ]));
-                if shape == RowShape::DocumentEnvelope {
-                    Value::String(format!(r#"{{"rank":{rank},"document":"literal {rank}"}}"#))
-                } else {
-                    Value::Bytes(zerompk::to_msgpack_vec(&value).expect("native payload"))
-                }
-            };
-            let original = vec![
-                vec![Value::String("a".into()), payload(2)],
-                vec![Value::String("b".into()), payload(1)],
-            ];
-            let mut result = QueryResult {
-                columns: vec!["id".into(), "document".into()],
-                rows: original.clone(),
-                rows_affected: 0,
-                command: None,
-            };
-            for field in ["rank", "document"] {
-                result.rows = original.clone();
-                sort_rows_shaped(
-                    &mut result,
-                    &[ascending(field)],
-                    &CrsContext::builtin_only(),
-                    shape,
-                )
-                .expect("public payload sort");
-                assert_eq!(result.columns, ["id", "document"]);
-                assert_eq!(result.rows, [original[1].clone(), original[0].clone()]);
-            }
+        let shape = RowShape::NativeDocumentEnvelope;
+        let payload = |rank: i64| {
+            let fields = std::collections::HashMap::from([
+                ("rank".into(), Value::Integer(rank)),
+                ("document".into(), Value::String(format!("literal {rank}"))),
+            ]);
+            Value::Bytes(
+                crate::nodedb::convert::encode_document_fields(&fields).expect("native payload"),
+            )
+        };
+        let original = vec![
+            vec![Value::String("a".into()), payload(2)],
+            vec![Value::String("b".into()), payload(1)],
+        ];
+        let mut result = QueryResult {
+            columns: vec!["id".into(), "data".into()],
+            rows: original.clone(),
+            rows_affected: 0,
+            command: None,
+        };
+        for field in ["rank", "document"] {
+            result.rows = original.clone();
+            sort_rows_shaped(
+                &mut result,
+                &[ascending(field)],
+                &CrsContext::builtin_only(),
+                shape,
+            )
+            .expect("public payload sort");
+            assert_eq!(result.columns, ["id", "data"]);
+            assert_eq!(result.rows, [original[1].clone(), original[0].clone()]);
         }
     }
 

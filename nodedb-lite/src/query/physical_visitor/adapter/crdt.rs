@@ -278,11 +278,10 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             rls_filters,
             ..
         } => {
-            // DocUpsert has no rls_write_check slot: only returning and
-            // rls_filters carry a policy here.
+            // The row handler projects RETURNING. This guard retains RLS refusal.
             deny_policy(
                 "CrdtOp::DocUpsert",
-                returning.as_ref(),
+                None,
                 &[rls_filters.as_slice()],
                 &RlsWriteCheck::NoPolicyApplies,
             )?;
@@ -316,10 +315,10 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             rls_filters,
             ..
         } => {
-            // DocDelete has no rls_write_check slot; see DocUpsert above.
+            // The row handler projects RETURNING. This guard retains RLS refusal.
             deny_policy(
                 "CrdtOp::DocDelete",
-                returning.as_ref(),
+                None,
                 &[rls_filters.as_slice()],
                 &RlsWriteCheck::NoPolicyApplies,
             )?;

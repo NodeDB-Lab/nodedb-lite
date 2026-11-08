@@ -33,7 +33,7 @@ where
     let fts_state = Arc::clone(&engine.fts_state);
     Ok(Box::pin(async move {
         let guard = if permit.is_none() {
-            Some(fts_state.admit_mutation().await)
+            Some(fts_state.admit_mutation().await?)
         } else {
             None
         };

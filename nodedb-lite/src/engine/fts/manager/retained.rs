@@ -51,6 +51,51 @@ fn estimate_row(key: &str, tokens: &[String]) -> Result<usize, LiteError> {
 }
 
 impl RetainedIndex {
+    pub(super) fn reserve_clone(
+        governor: Arc<MemoryGovernor>,
+        key: &str,
+        bytes: usize,
+    ) -> Result<Self, LiteError> {
+        let token = memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure {
+            detail: format!("retained full-text index '{key}' needs {bytes} bytes: {error}. Increase the FTS budget or reduce indexed text"),
+        })?;
+        Ok(Self {
+            chunks: vec![token],
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn reserve_history(
+        &mut self,
+        governor: Arc<MemoryGovernor>,
+        key: &str,
+        index: &LiteFtsIndex,
+        surrogate: Surrogate,
+    ) -> Result<(), LiteError> {
+        let bytes = index
+            .memtable()
+            .with_scope_postings(0, 0, IndexScope::document(key), |postings| {
+                let mut bytes = 0usize;
+                for (term, list) in postings {
+                    for posting in list.iter().filter(|posting| posting.doc_id == surrogate) {
+                        let occurrences = posting.positions.len().max(posting.term_freq as usize);
+                        let cost = occurrence_cost(key.len(), term.len()).unwrap_or(usize::MAX);
+                        bytes = bytes.saturating_add(cost.saturating_mul(occurrences));
+                    }
+                }
+                bytes
+            })
+            .unwrap_or_default();
+        if bytes != 0 {
+            let bytes = bytes.checked_add(512).ok_or_else(|| overflow(key))?;
+            let token = memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure {
+                detail: format!("full-text history '{key}' needs {bytes} bytes: {error}. Increase the FTS budget or reduce indexed text"),
+            })?;
+            self.chunks.push(token);
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve_base(
         &mut self,
         governor: Arc<MemoryGovernor>,

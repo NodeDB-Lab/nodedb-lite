@@ -96,7 +96,7 @@ fn unique_violation_rename_suffix_policy_auto_resolves() {
         conflicting_value: "alice".into(),
     };
 
-    let resolution = engine.reject_delta_with_policy(mutation_id, &hint);
+    let resolution = engine.reject_delta_with_policy(mutation_id, &hint).unwrap();
     assert_auto_resolved(resolution);
 
     // After auto-resolve the delta must be removed from pending.
@@ -133,7 +133,7 @@ fn unique_violation_escalate_policy_returns_escalate() {
         conflicting_value: "bob@example.com".into(),
     };
 
-    let resolution = engine.reject_delta_with_policy(mutation_id, &hint);
+    let resolution = engine.reject_delta_with_policy(mutation_id, &hint).unwrap();
     assert_escalate(resolution);
 
     assert_eq!(
@@ -156,7 +156,7 @@ fn foreign_key_missing_cascade_defer_returns_deferred() {
         referenced_id: "user-orphan".into(),
     };
 
-    let resolution = engine.reject_delta_with_policy(mutation_id, &hint);
+    let resolution = engine.reject_delta_with_policy(mutation_id, &hint).unwrap();
     assert_deferred(resolution);
 
     // Delta must remain in pending (will be retried when parent arrives).
@@ -176,8 +176,9 @@ fn integrity_violation_always_escalates() {
     let (mut engine, mutation_id) =
         engine_with_pending(4004, "crdt_test", "doc-corrupt", "data", "bad-bytes");
 
-    let resolution =
-        engine.reject_delta_with_policy(mutation_id, &CompensationHint::IntegrityViolation);
+    let resolution = engine
+        .reject_delta_with_policy(mutation_id, &CompensationHint::IntegrityViolation)
+        .unwrap();
     assert_escalate(resolution);
 
     assert_eq!(
@@ -196,8 +197,9 @@ fn permission_denied_escalates_via_catchall() {
     let (mut engine, mutation_id) =
         engine_with_pending(4005, "secure_coll", "doc-denied", "field", "value");
 
-    let resolution =
-        engine.reject_delta_with_policy(mutation_id, &CompensationHint::PermissionDenied);
+    let resolution = engine
+        .reject_delta_with_policy(mutation_id, &CompensationHint::PermissionDenied)
+        .unwrap();
     assert_escalate(resolution);
 
     assert_eq!(engine.pending_count(), 0);
@@ -216,7 +218,7 @@ fn rate_limited_escalates_via_catchall() {
     let hint = CompensationHint::RateLimited {
         retry_after_ms: 5000,
     };
-    let resolution = engine.reject_delta_with_policy(mutation_id, &hint);
+    let resolution = engine.reject_delta_with_policy(mutation_id, &hint).unwrap();
     assert_escalate(resolution);
 
     assert_eq!(engine.pending_count(), 0);
@@ -241,7 +243,7 @@ fn schema_violation_escalates_via_catchall() {
         field: "unknown_field".into(),
         reason: "field not in schema".into(),
     };
-    let resolution = engine.reject_delta_with_policy(mutation_id, &hint);
+    let resolution = engine.reject_delta_with_policy(mutation_id, &hint).unwrap();
     assert_escalate(resolution);
 
     assert_eq!(engine.pending_count(), 0);
@@ -259,7 +261,7 @@ fn custom_hint_escalates_via_catchall() {
         constraint: "quota".into(),
         detail: "tenant quota exceeded".into(),
     };
-    let resolution = engine.reject_delta_with_policy(mutation_id, &hint);
+    let resolution = engine.reject_delta_with_policy(mutation_id, &hint).unwrap();
     assert_escalate(resolution);
 
     assert_eq!(engine.pending_count(), 0);
@@ -284,7 +286,7 @@ fn webhook_required_falls_back_to_reject_delta() {
         engine_with_pending(4009, "webhook_coll", "doc-webhook", "data", "payload");
 
     // Simulate the SyncDelegate fallback: call reject_delta directly.
-    let removed = engine.reject_delta(mutation_id);
+    let removed = engine.reject_delta(mutation_id).unwrap();
     assert!(
         removed.is_some(),
         "reject_delta must return the removed PendingDelta"
@@ -375,7 +377,9 @@ fn policy_resolution_matrix() {
             "value",
         );
 
-        let resolution = engine.reject_delta_with_policy(mutation_id, &case.hint);
+        let resolution = engine
+            .reject_delta_with_policy(mutation_id, &case.hint)
+            .unwrap();
         let actual = match &resolution {
             Some(PolicyResolution::AutoResolved(_)) => "AutoResolved",
             Some(PolicyResolution::Deferred { .. }) => "Deferred",
@@ -407,7 +411,7 @@ fn deferred_rejection_retains_local_document() {
         referenced_id: "user-future".into(),
     };
 
-    let resolution = engine.reject_delta_with_policy(mutation_id, &hint);
+    let resolution = engine.reject_delta_with_policy(mutation_id, &hint).unwrap();
     assert_deferred(resolution);
 
     // The document must still be readable after deferral.
@@ -440,7 +444,7 @@ fn auto_resolved_unique_renames_field_in_local_state() {
         conflicting_value: "johndoe".into(),
     };
 
-    let resolution = engine.reject_delta_with_policy(mutation_id, &hint);
+    let resolution = engine.reject_delta_with_policy(mutation_id, &hint).unwrap();
 
     match resolution {
         Some(PolicyResolution::AutoResolved(ResolvedAction::RenamedField { field, new_value })) => {
