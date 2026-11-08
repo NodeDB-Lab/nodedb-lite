@@ -279,3 +279,32 @@ async fn an_all_versions_point_get_is_unsupported() {
         .expect_err("refused");
     assert!(matches!(err, LiteError::Unsupported { .. }), "{err}");
 }
+
+#[tokio::test]
+async fn history_scans_decode_canonical_document_identities() {
+    let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+    for (collection, id, version) in [
+        ("a", "b:c", "one"),
+        ("a:b", "c", "two"),
+        ("a", "\0文", "three"),
+        ("a", "", "four"),
+    ] {
+        versioned_put(&storage, collection, id, &body(version), -10, None, None)
+            .await
+            .unwrap();
+    }
+    let cut = HistoryCut {
+        cut: VersionCut::At(0),
+        valid_at_ms: None,
+    };
+    let mut rows = history_rows(&storage, "a", cut).await.unwrap();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        vec!["", "\0文", "b:c"]
+    );
+    assert_eq!(version_of(&rows[2].1), Some("one"));
+    let neighbor = history_rows(&storage, "a:b", cut).await.unwrap();
+    assert_eq!(neighbor[0].0, "c");
+    assert_eq!(version_of(&neighbor[0].1), Some("two"));
+}

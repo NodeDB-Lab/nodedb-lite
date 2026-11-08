@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use nodedb_types::{Namespace, Value};
 
-use super::super::key::{coll_prefix, parse_sys_from};
+use super::super::key::{coll_prefix, decode_versioned_key};
 use super::super::value::decode_value;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -53,16 +53,7 @@ pub(crate) async fn document_version_page<S: StorageEngine>(
         last_key: None,
     };
     for (key, value) in scan.entries {
-        let rest = key.get(prefix.len()..).unwrap_or_default();
-        let nul = rest
-            .iter()
-            .rposition(|&b| b == 0)
-            .ok_or_else(|| invalid(collection, "a version key has no NUL separator".into()))?;
-        let id = std::str::from_utf8(&rest[..nul])
-            .map_err(|error| invalid(collection, format!("a version id is not UTF-8: {error}")))?
-            .to_owned();
-        let system_from = parse_sys_from(&key)
-            .ok_or_else(|| invalid(collection, format!("version of '{id}' has no system time")))?;
+        let (_, id, system_from) = decode_versioned_key(&key)?;
         let version = decode_value(&value)?;
         let fields = if version.is_live() {
             Some(object_fields(collection, &id, &version.body)?)

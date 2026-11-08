@@ -92,6 +92,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let outbound_queue_cap = config.outbound_queue_cap;
 
         let storage = Arc::new(storage);
+        crate::engine::document::history::validate_storage_keys(storage.as_ref())
+            .await
+            .map_err(NodeDbError::storage)?;
 
         // ── Restore Lite identity + CRDT state (snapshots, bitemporal
         // backfill, pending deltas, partial-flush safety, legacy CSR cleanup) ──

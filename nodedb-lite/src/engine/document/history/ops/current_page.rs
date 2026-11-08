@@ -3,7 +3,7 @@
 //! Current live documents from bounded authoritative pointer pages.
 
 use super::super::{
-    key::{coll_prefix, versioned_doc_key},
+    key::{coll_prefix, decode_latest_key, versioned_doc_key},
     value::decode_value,
 };
 use crate::{error::LiteError, storage::engine::StorageEngine};
@@ -38,8 +38,7 @@ pub(crate) async fn current_document_page<S: StorageEngine>(
     };
     let mut used = 0usize;
     for (key, pointer) in pointers.entries {
-        let id = std::str::from_utf8(&key[prefix.len()..])
-            .map_err(|error| invalid(collection, format!("pointer ID is not UTF-8: {error}")))?;
+        let (_, id) = decode_latest_key(&key)?;
         let timestamp = std::str::from_utf8(&pointer)
             .map_err(|error| invalid(collection, format!("pointer is not UTF-8: {error}")))?
             .trim()
@@ -47,7 +46,7 @@ pub(crate) async fn current_document_page<S: StorageEngine>(
             .map_err(|error| {
                 invalid(collection, format!("pointer timestamp for '{id}': {error}"))
             })?;
-        let history_key = versioned_doc_key(collection, id, timestamp)?;
+        let history_key = versioned_doc_key(collection, &id, timestamp)?;
         let pointer_bytes = key.len().saturating_add(pointer.len());
         let remaining = max_bytes.saturating_sub(used).saturating_sub(pointer_bytes);
         let history = match storage
@@ -74,8 +73,8 @@ pub(crate) async fn current_document_page<S: StorageEngine>(
             .saturating_add(value.len());
         let version = decode_value(&value)?;
         if version.is_live() {
-            let fields = super::version_page::object_fields(collection, id, &version.body)?;
-            result.entries.push((key.clone(), id.to_owned(), fields));
+            let fields = super::version_page::object_fields(collection, &id, &version.body)?;
+            result.entries.push((key.clone(), id, fields));
         }
         result.last_key = Some(key);
     }

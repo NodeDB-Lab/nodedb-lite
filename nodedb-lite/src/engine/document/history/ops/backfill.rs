@@ -1,22 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Rebuild the `LatestVersion` index from existing `DocumentHistory` rows for
-//! databases written before the index was introduced.
+//! Rebuild current pointers from authoritative document history.
 
 use nodedb_types::Namespace;
 
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
-use super::super::key::{coll_prefix, format_sys_from, latest_version_key, parse_sys_from};
+use super::super::key::{coll_prefix, decode_versioned_key, format_sys_from, latest_version_key};
 use super::super::value::{VersionTag, decode_value};
 
 /// Populate the `LatestVersion` index for `collection` from existing history rows.
 ///
-/// Call this once per collection at open time.  If the index already has
-/// entries for the collection (i.e. this database was written with the current
-/// code), the function scans history, computes the correct pointers, and
-/// overwrites any that are missing or stale — safe to call repeatedly.
+/// Recompute missing or stale pointers during collection open.
 ///
 /// Pages retain one document across boundaries. Pointer writes use bounded batches.
 pub async fn backfill_latest_version<S: StorageEngine>(
@@ -52,22 +48,11 @@ async fn backfill_pages<S: StorageEngine>(
         }
         for (key, value) in page.entries {
             cursor = Some(key.clone());
-            let suffix = &key[prefix.len()..];
-            let Some(separator) = suffix.iter().position(|&byte| byte == 0) else {
-                continue;
-            };
-            let Ok(id) = std::str::from_utf8(&suffix[..separator]) else {
-                continue;
-            };
-            let Ok(decoded) = decode_value(&value) else {
-                continue;
-            };
-            let Some(timestamp) = parse_sys_from(&key) else {
-                continue;
-            };
+            let (_, id, timestamp) = decode_versioned_key(&key)?;
+            let decoded = decode_value(&value)?;
             if latest
                 .as_ref()
-                .is_some_and(|(previous, _, _)| previous != id)
+                .is_some_and(|(previous, _, _)| previous != &id)
                 && let Some(previous) = latest.take()
             {
                 queue_pointer(
@@ -86,7 +71,7 @@ async fn backfill_pages<S: StorageEngine>(
                     *previous = timestamp;
                     *tag = decoded.tag;
                 }
-                None => latest = Some((id.to_owned(), timestamp, decoded.tag)),
+                None => latest = Some((id, timestamp, decoded.tag)),
                 _ => {}
             }
         }
@@ -199,6 +184,94 @@ mod tests {
                 .unwrap()
                 .body,
             b"neighbor"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_identities_keep_collection_ownership_across_pages() {
+        let storage = mem_storage().await;
+        let mut ids = vec!["", "\0", "a", "a\0b", "a:b", "ab", "文😀"];
+        ids.sort();
+        for id in &ids {
+            versioned_put(&storage, "a", id, &[], -10, None, None)
+                .await
+                .unwrap();
+            versioned_put(&storage, "a", id, &[], 10, None, None)
+                .await
+                .unwrap();
+            storage
+                .delete(Namespace::LatestVersion, &latest_version_key("a", id))
+                .await
+                .unwrap();
+        }
+        versioned_put(&storage, "a:b", "c", b"neighbor", 20, None, None)
+            .await
+            .unwrap();
+        versioned_put(&storage, "a", "b:c", &[], 30, None, None)
+            .await
+            .unwrap();
+        backfill_pages(&storage, "a", 1, 4096).await.unwrap();
+        ids.push("b:c");
+        ids.sort();
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = super::super::current_page::current_document_page(
+                &storage,
+                "a",
+                cursor.as_deref(),
+                1,
+                4096,
+            )
+            .await
+            .unwrap();
+            let Some(last) = page.last_key else { break };
+            seen.extend(page.entries.into_iter().map(|(_, id, _)| id));
+            cursor = Some(last);
+        }
+        assert_eq!(seen, ids);
+        let mut versions = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = super::super::version_page::document_version_page(
+                &storage,
+                "a",
+                cursor.as_deref(),
+                1,
+                4096,
+            )
+            .await
+            .unwrap();
+            let Some(last) = page.last_key else { break };
+            versions.extend(
+                page.versions
+                    .into_iter()
+                    .map(|version| (version.id, version.system_from)),
+            );
+            cursor = Some(last);
+        }
+        let mut expected = Vec::new();
+        for id in ids {
+            if id == "b:c" {
+                expected.push((id.to_owned(), 30));
+            } else {
+                expected.extend([(id.to_owned(), -10), (id.to_owned(), 10)]);
+            }
+        }
+        assert_eq!(versions, expected);
+        assert_eq!(
+            versioned_get_current(&storage, "a:b", "c")
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+            b"neighbor"
+        );
+        assert!(
+            super::super::read::versioned_get_as_of(&storage, "a", "a\0b", -5, None)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

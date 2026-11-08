@@ -13,6 +13,7 @@ use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::document::Document;
 use nodedb_types::value::Value;
 
+use nodedb_lite::engine::document::history::key::doc_prefix;
 use nodedb_lite::engine::document::history::ops::is_bitemporal;
 
 async fn open_db() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
@@ -392,7 +393,7 @@ async fn same_millisecond_writes_keep_distinct_versions() {
         .unwrap();
 
     // Both versions must survive in the history table.
-    let prefix = b"bt_samems:doc1\x00".to_vec();
+    let prefix = doc_prefix("bt_samems", "doc1");
     let rows = storage
         .scan_prefix(Namespace::DocumentHistory, &prefix)
         .await

@@ -66,6 +66,8 @@ NodeDB Lite is in **public beta** as of **v0.1.0 (2026-10-16)**. All engines lis
 
 Pre-1.0 versions may change internals between releases — that work is critical-path hardening (persistence layouts, sync coordination, platform packaging) that has to be exercised in real production conditions before we put a stability stamp on it. The public API, SQL surface, and sync wire frames won't break; everything underneath is fair game until 1.0.
 
+**Document history storage:** The corrected pre-1.0 key encoding separates collection and document identities, including names containing colons. Earlier development history keys are incompatible. Opening an incompatible store returns an error without modifying its records. Export existing data with the matching earlier build, then rebuild the store with the current build. This storage correction does not change package versions.
+
 > **Note:** This release track applies to **NodeDB Lite** only. [NodeDB Origin](https://github.com/NodeDB-Lab/nodedb), [`ndb` CLI](https://github.com/NodeDB-Lab/nodedb-cli), and [NodeDB Studio](https://github.com/NodeDB-Lab/nodedb-studio) are versioned independently on their own tracks.
 
 ## Why NodeDB Lite

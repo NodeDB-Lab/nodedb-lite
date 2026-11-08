@@ -8,7 +8,7 @@
 //! - [`flags`]    — the collection-level bitemporal flag in `Namespace::Meta`.
 //! - [`write`]    — appending live versions and tombstones.
 //! - [`read`]     — resolving the current version and point-in-time lookups.
-//! - [`backfill`] — rebuilding the `LatestVersion` index for legacy databases.
+//! - [`backfill`] — rebuilding current pointers from document history.
 
 pub mod backfill;
 mod current_page;

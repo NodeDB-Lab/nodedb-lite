@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::engine::document::history::key::coll_prefix;
 use loro::{Container, ContainerID, ContainerTrait, LoroDoc, ValueOrContainer};
 
 fn snapshot<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> LoroDoc {
@@ -238,9 +239,13 @@ async fn mixed_candidate_validation_preserves_every_authoritative_row() {
     let pending = engine.crdt.lock().expect("crdt").pending_deltas().len();
     let history = engine
         .storage
-        .scan_prefix(Namespace::DocumentHistory, b"docs:")
+        .scan_prefix(Namespace::DocumentHistory, &coll_prefix("docs"))
         .await
         .expect("history");
+    assert!(
+        !history.is_empty(),
+        "the baseline contains committed history"
+    );
     let guard = engine.fts_state.admit_mutation().await.unwrap();
     let mut write = HistoryWrite::begin(engine, guard.permit(), "docs")
         .await
@@ -269,7 +274,7 @@ async fn mixed_candidate_validation_preserves_every_authoritative_row() {
     assert_eq!(
         engine
             .storage
-            .scan_prefix(Namespace::DocumentHistory, b"docs:")
+            .scan_prefix(Namespace::DocumentHistory, &coll_prefix("docs"))
             .await
             .expect("history"),
         history

@@ -17,7 +17,7 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 use nodedb_types::{Namespace, SystemTimeScope};
 
-use crate::engine::document::history::key::{coll_prefix, parse_sys_from};
+use crate::engine::document::history::key::{coll_prefix, decode_versioned_key};
 use crate::engine::document::history::ops::{is_bitemporal, versioned_get_as_of};
 use crate::engine::document::history::value::{DecodedVersion, VersionTag, decode_value};
 use crate::error::LiteError;
@@ -223,10 +223,7 @@ pub(crate) async fn history_rows<S: StorageEngine>(
         .await?;
     let mut versions = Vec::with_capacity(entries.len());
     for (key, value) in &entries {
-        let id = history_doc_id(collection, &prefix, key)?;
-        let system_from = parse_sys_from(key).ok_or_else(|| LiteError::Serialization {
-            detail: format!("document history key of '{collection}' has no system time"),
-        })?;
+        let (_, id, system_from) = decode_versioned_key(key)?;
         versions.push((id, system_from, decode_value(value)?));
     }
     match cut.cut {
@@ -355,17 +352,6 @@ fn every_version(
 
 fn covers(valid_at_ms: Option<i64>, valid_from: i64, valid_until: i64) -> bool {
     valid_at_ms.is_none_or(|vt| vt >= valid_from && vt < valid_until)
-}
-
-/// The document id of a history key `{collection}:{id}\x00{system_from}`.
-fn history_doc_id(collection: &str, prefix: &[u8], key: &[u8]) -> Result<String, LiteError> {
-    let rest = key.get(prefix.len()..).unwrap_or_default();
-    let end = rest.iter().rposition(|&b| b == 0).unwrap_or(rest.len());
-    std::str::from_utf8(&rest[..end])
-        .map(str::to_owned)
-        .map_err(|e| LiteError::Serialization {
-            detail: format!("document history id of '{collection}' is not UTF-8: {e}"),
-        })
 }
 
 /// The fields of a stored native MessagePack document map.

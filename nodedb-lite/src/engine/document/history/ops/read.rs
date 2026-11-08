@@ -11,7 +11,7 @@ use crate::storage::engine::StorageEngine;
 use std::collections::HashMap;
 
 use super::super::key::{
-    coll_prefix, doc_prefix, latest_version_key, parse_sys_from, versioned_doc_key,
+    coll_prefix, decode_versioned_key, doc_prefix, latest_version_key, versioned_doc_key,
 };
 use super::super::value::{DecodedVersion, VersionTag, decode_value};
 
@@ -22,8 +22,7 @@ use super::super::value::{DecodedVersion, VersionTag, decode_value};
 /// (document never written, tombstoned, or GDPR-erased).
 ///
 /// Call [`backfill_latest_version`](super::backfill::backfill_latest_version)
-/// on collection open to populate the index for databases written before this
-/// index was introduced.
+/// on collection open to recompute missing or stale pointers.
 pub async fn versioned_get_current<S: StorageEngine>(
     storage: &S,
     collection: &str,
@@ -92,11 +91,9 @@ pub async fn versioned_get_as_of<S: StorageEngine>(
 
     // Walk entries in reverse (most-recent first). The first entry where
     // system_from <= system_as_of is the version visible at the cut.
-    for (_key, value) in entries.iter().rev() {
+    for (key, value) in entries.iter().rev() {
         let decoded = decode_value(value)?;
-        let sys_from = parse_sys_from(_key).ok_or_else(|| LiteError::Serialization {
-            detail: "document history key missing NUL separator".into(),
-        })?;
+        let (_, _, sys_from) = decode_versioned_key(key)?;
 
         if sys_from > system_as_of {
             // This version was written after the requested point — skip.
@@ -143,35 +140,11 @@ pub async fn scan_live_documents<S: StorageEngine>(
         .scan_prefix(Namespace::DocumentHistory, &prefix)
         .await?;
 
-    // Group rows by doc_id, keeping only the latest (highest system_from_ms).
-    // Key layout: `{coll}:{doc_id}\x00{system_from_ms:020}` — rows for the
-    // same doc_id are adjacent and sorted ascending by key, so the last row
-    // per doc_id is the current version.
+    // Ordered keys place each document's newest version last.
     let mut latest: HashMap<String, (VersionTag, Vec<u8>)> = HashMap::new();
-
     for (key, value) in &entries {
-        // Extract doc_id from the key by splitting at the NUL separator.
-        let after_prefix = match key.get(prefix.len()..) {
-            Some(s) => s,
-            None => continue,
-        };
-        let nul = match after_prefix.iter().position(|&b| b == 0) {
-            Some(p) => p,
-            None => continue,
-        };
-        let doc_id = match std::str::from_utf8(&after_prefix[..nul]) {
-            Ok(s) => s.to_owned(),
-            Err(_) => continue,
-        };
-
-        let decoded = match decode_value(value) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-
-        // Later keys overwrite earlier ones (ascending sort = ascending
-        // system_from_ms), so the final entry per doc_id is the current
-        // version.
+        let (_, doc_id, _) = decode_versioned_key(key)?;
+        let decoded = decode_value(value)?;
         latest.insert(doc_id, (decoded.tag, decoded.body));
     }
 
