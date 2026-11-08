@@ -84,6 +84,39 @@ fn near_query(code: u32) -> String {
     )
 }
 
+#[tokio::test]
+async fn core_epsg_codes_remain_available() {
+    let db = open_in_memory().await;
+    for code in [3857, 4326]
+        .into_iter()
+        .chain(32601..=32661)
+        .chain(32701..=32761)
+    {
+        db.spatial_insert(
+            SITES,
+            &format!("location_{code}"),
+            "site",
+            &at(code, 0.0, 0.0),
+        )
+        .unwrap_or_else(|error| panic!("core SRID {code}: {error}"));
+    }
+}
+
+#[tokio::test]
+async fn non_core_epsg_code_requires_the_epsg_feature() {
+    let db = open_in_memory().await;
+    let result = db.spatial_insert(SITES, FIELD, "site", &at(3375, 804_671.0, 0.0));
+
+    #[cfg(feature = "epsg")]
+    result.expect("EPSG 3375 resolves from the full table");
+
+    #[cfg(not(feature = "epsg"))]
+    {
+        let error = result.expect_err("EPSG 3375 is absent from the core table");
+        assert_eq!(error.code(), ErrorCode::DATA_EXCEPTION, "{error}");
+    }
+}
+
 /// A geometry in an undefined SRID is refused. Once the statement defines
 /// the code, the index takes it and a query in it finds the near site.
 #[tokio::test]

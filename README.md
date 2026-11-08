@@ -177,6 +177,23 @@ The `sync` Cargo feature gates the WebSocket client and is on by default. Build 
 nodedb-lite = { version = "0.1", default-features = false }
 ```
 
+## CRS Features
+
+The `epsg` Cargo feature includes the full built-in EPSG table and supplement. All three crates enable it by default. Core EPSG codes remain available without it: WGS 84 (4326), Web Mercator (3857), and WGS 84 UTM/UPS grids. NodeDB built-ins and custom CRS registration and persistence remain available.
+
+| Crate | Flags | Effect |
+| --- | --- | --- |
+| `nodedb-lite` | `--no-default-features` | Omits WebSocket sync and the full EPSG table. |
+| `nodedb-lite` | `--no-default-features --features sync` | Retains WebSocket sync and omits the full EPSG table. |
+| `nodedb-lite-wasm` | `--no-default-features --features opfs` | Retains browser OPFS and omits the full EPSG table. |
+| `nodedb-lite-ffi` | `--no-default-features` | Retains native WebSocket sync and omits the full EPSG table. |
+
+```bash
+cargo build -p nodedb-lite-wasm --target wasm32-unknown-unknown --release --no-default-features --features opfs
+```
+
+Cargo features are additive. Another dependency enabling `nodedb-crs/epsg` restores the full table. Select one package when checking a slim build, since workspace builds unify features across selected crates.
+
 ## Key Features
 
 - **Multi-model locally** -- Vector, graph, document, full-text, timeseries, key-value, and more, all in-process with no network

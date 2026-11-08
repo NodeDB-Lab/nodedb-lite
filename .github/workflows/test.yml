@@ -72,6 +72,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --profile ci -- -D warnings
       - name: Check wasm32 target
         run: cargo check -p nodedb-lite-wasm --target wasm32-unknown-unknown
+      - name: Check wasm32 target without the EPSG table
+        run: cargo check -p nodedb-lite-wasm --target wasm32-unknown-unknown --no-default-features --features opfs
       # An embedder that ships no network capability builds without the
       # `sync` feature. Lint that build so a gated item used from ungated
       # code, or an item only the transport uses, fails here.

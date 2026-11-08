@@ -10,7 +10,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["sync"]
+default = ["sync", "epsg"]
+epsg = ["nodedb-crs/epsg"]
 # WebSocket sync client and transport: `sync::client`, `sync::transport`,
 # `NodeDbLite::start_sync` / `stop_sync`. Off, the native build links no
 # WebSocket client and leaves tokio's `net` feature off. Local change capture (outbound

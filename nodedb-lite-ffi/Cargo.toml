@@ -12,6 +12,10 @@ homepage.workspace = true
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
 
+[features]
+default = ["epsg"]
+epsg = ["nodedb-lite/epsg"]
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `nodedb_start_sync` / `nodedb_stop_sync` call the WebSocket sync client.
 nodedb-lite = { workspace = true, features = ["sync"] }

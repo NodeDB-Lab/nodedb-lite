@@ -20,7 +20,7 @@ nodedb-codec = { version = "0.7.0-dev" }
 nodedb-crdt = { version = "0.7.0-dev" }
 nodedb-query = { version = "0.7.0-dev" }
 nodedb-spatial = { version = "0.7.0-dev" }
-nodedb-crs = { version = "0.7.0-dev" }
+nodedb-crs = { version = "0.7.0-dev", default-features = false }
 nodedb-srid = { version = "0.7.0-dev" }
 nodedb-graph = { version = "0.7.0-dev" }
 nodedb-vector = { version = "0.7.0-dev" }
