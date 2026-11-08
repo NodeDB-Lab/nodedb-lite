@@ -56,54 +56,7 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
 
         let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
 
-        // Detect duplicate keys (a key that appears in both a Put and a Delete, or appears multiple times). When duplicates exist we fall through to sequential per-op application to preserve original-order semantics. Uniqueness check: if all keys are distinct we can use the fast batch path.
-        let all_keys: Vec<Vec<u8>> = ops
-            .iter()
-            .map(|op| match op {
-                WriteOp::Put { ns, key, .. } => prefix_key(*ns, key),
-                WriteOp::Delete { ns, key } => prefix_key(*ns, key),
-            })
-            .collect();
-        let unique_count = all_keys.iter().collect::<HashSet<_>>().len();
-
-        if unique_count < all_keys.len() {
-            // Duplicate keys present — apply in order to preserve last-write semantics.
-            for (op, composite) in ops.iter().zip(all_keys) {
-                match op {
-                    WriteOp::Put { value, .. } => {
-                        txn.put(&composite, value).await.map_err(LiteError::from)?;
-                    }
-                    WriteOp::Delete { .. } => {
-                        txn.delete(&composite).await.map_err(LiteError::from)?;
-                    }
-                }
-            }
-        } else {
-            // All keys distinct — partition into sorted puts + sorted deletes, then call the batch APIs within the same WriteTxn (both commit atomically). `put_batch` takes `Bytes` so the tree can store the buffer without re-copying it; `delete_batch` still takes owned key vectors.
-            let mut puts: Vec<(Bytes, Bytes)> = Vec::new();
-            let mut deletes: Vec<Vec<u8>> = Vec::new();
-
-            for (op, composite) in ops.iter().zip(all_keys) {
-                match op {
-                    WriteOp::Put { value, .. } => {
-                        puts.push((Bytes::from(composite), Bytes::from(value.clone())));
-                    }
-                    WriteOp::Delete { .. } => {
-                        deletes.push(composite);
-                    }
-                }
-            }
-
-            puts.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-            deletes.sort_unstable();
-
-            if !puts.is_empty() {
-                txn.put_batch(puts).await.map_err(LiteError::from)?;
-            }
-            if !deletes.is_empty() {
-                txn.delete_batch(deletes).await.map_err(LiteError::from)?;
-            }
-        }
+        apply_write_ops(&mut txn, ops).await?;
 
         txn.commit().await.map(|_| ()).map_err(LiteError::from)
     }
@@ -128,6 +81,62 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
             segment_bytes_freed: gc.reclaimed_bytes,
         })
     }
+}
+
+/// Apply ordered logical writes inside an existing pagedb transaction.
+pub(crate) async fn apply_write_ops<V: Vfs + Clone>(
+    txn: &mut pagedb::WriteTxn<'_, V>,
+    ops: &[WriteOp],
+) -> Result<(), LiteError> {
+    // Duplicate keys require ordered writes to preserve last-write semantics.
+    let all_keys: Vec<Vec<u8>> = ops
+        .iter()
+        .map(|op| match op {
+            WriteOp::Put { ns, key, .. } => prefix_key(*ns, key),
+            WriteOp::Delete { ns, key } => prefix_key(*ns, key),
+        })
+        .collect();
+    let unique_count = all_keys.iter().collect::<HashSet<_>>().len();
+
+    if unique_count < all_keys.len() {
+        for (op, composite) in ops.iter().zip(all_keys) {
+            match op {
+                WriteOp::Put { value, .. } => {
+                    txn.put(&composite, value).await.map_err(LiteError::from)?;
+                }
+                WriteOp::Delete { .. } => {
+                    txn.delete(&composite).await.map_err(LiteError::from)?;
+                }
+            }
+        }
+    } else {
+        // Unique keys use sorted batch APIs within this transaction. Bytes avoids extra B-tree buffer copies.
+        let mut puts: Vec<(Bytes, Bytes)> = Vec::new();
+        let mut deletes: Vec<Vec<u8>> = Vec::new();
+
+        for (op, composite) in ops.iter().zip(all_keys) {
+            match op {
+                WriteOp::Put { value, .. } => {
+                    puts.push((Bytes::from(composite), Bytes::from(value.clone())));
+                }
+                WriteOp::Delete { .. } => {
+                    deletes.push(composite);
+                }
+            }
+        }
+
+        puts.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        deletes.sort_unstable();
+
+        if !puts.is_empty() {
+            txn.put_batch(puts).await.map_err(LiteError::from)?;
+        }
+        if !deletes.is_empty() {
+            txn.delete_batch(deletes).await.map_err(LiteError::from)?;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

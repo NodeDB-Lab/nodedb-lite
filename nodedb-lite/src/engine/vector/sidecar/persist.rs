@@ -1,134 +1,156 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sidecar persistence: store/restore codec sidecars from the KV store.
-//!
-//! Persisting on every insert is avoided (training-free codecs are fast, but
-//! storage writes add per-insert latency).  Instead, callers persist on
-//! `delete` — where a missing entry after restart would require full retraining
-//! rather than an incremental rebuild — and rely on lazy `ensure_sidecar`
-//! rebuild for crashes between inserts.
+//! Quantized cache records bind to the exact graph incarnation and generation.
 
+use crate::{
+    engine::vector::{VectorIndexKey, VectorState, checkpoint::GraphStamp},
+    error::LiteError,
+    nodedb::LockExt,
+    storage::engine::StorageEngine,
+};
 use nodedb_types::Namespace;
 
-use crate::engine::vector::VectorState;
-use crate::error::LiteError;
-use crate::nodedb::lock_ext::LockExt;
-use crate::storage::engine::StorageEngine;
-
-pub(super) fn sidecar_storage_key(index_key: &str) -> String {
-    format!("sidecar:{index_key}")
+#[derive(zerompk::ToMessagePack, zerompk::FromMessagePack)]
+struct StoredSidecar {
+    stamp: GraphStamp,
+    bytes: Vec<u8>,
 }
 
-/// Persist the current in-memory sidecar for `index_key` to the KV store.
-///
-/// Best-effort: when the sidecar is absent the call is a no-op.  Serialization
-/// or storage failures are logged as warnings — the in-memory sidecar remains
-/// the source of truth and the next restart will trigger an `ensure_sidecar`
-/// rebuild.
+#[cfg(test)]
+pub(super) fn sidecar_storage_key(key: &VectorIndexKey) -> Result<Vec<u8>, LiteError> {
+    key.sidecar_key()
+}
+
+pub(crate) fn mark_sidecar_current<S: StorageEngine>(state: &VectorState<S>, key: &VectorIndexKey) {
+    if state.codec_sidecars.lock_or_recover().contains_key(key)
+        && let Some(stamp) = state.graph_revisions.lock_or_recover().get(key).cloned()
+    {
+        state
+            .sidecar_revisions
+            .lock_or_recover()
+            .insert(key.clone(), stamp);
+    }
+}
+
 pub(crate) async fn persist_sidecar<S: StorageEngine>(
-    vector_state: &VectorState<S>,
-    index_key: &str,
+    state: &VectorState<S>,
+    key: &VectorIndexKey,
 ) -> Result<(), LiteError> {
     let bytes = {
-        let sidecars = vector_state.codec_sidecars.lock_or_recover();
-        match sidecars.get(index_key) {
-            None => return Ok(()),
-            Some(sidecar) => match sidecar.to_bytes() {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(
-                        index_key,
-                        error = %e,
-                        "sidecar serialize failed; skipping persist (will rebuild on restart)"
-                    );
-                    return Ok(());
-                }
-            },
-        }
+        let sidecars = state.codec_sidecars.lock_or_recover();
+        let Some(sidecar) = sidecars.get(key) else {
+            return Ok(());
+        };
+        sidecar
+            .to_bytes()
+            .map_err(|error| LiteError::Serialization {
+                detail: format!("encode vector sidecar for {key}: {error}"),
+            })?
     };
-
-    let key = sidecar_storage_key(index_key);
-    if let Err(e) = vector_state
-        .storage
-        .put(Namespace::Vector, key.as_bytes(), &bytes)
-        .await
-    {
-        tracing::warn!(
-            index_key,
-            error = %e,
-            "sidecar storage write failed; in-memory sidecar remains valid"
-        );
+    let stamp = state
+        .graph_revisions
+        .lock_or_recover()
+        .get(key)
+        .cloned()
+        .ok_or_else(|| LiteError::Corrupted {
+            detail: format!("sidecar {key} has no checked graph generation; retrain the sidecar"),
+        })?;
+    if state.sidecar_revisions.lock_or_recover().get(key) != Some(&stamp) {
+        return Err(LiteError::Corrupted {
+            detail: format!("sidecar {key} lags its graph generation; retrain the sidecar"),
+        });
     }
+    let encoded = zerompk::to_msgpack_vec(&StoredSidecar { stamp, bytes }).map_err(|error| {
+        LiteError::Serialization {
+            detail: format!("encode sidecar envelope for {key}: {error}"),
+        }
+    })?;
+    state
+        .storage
+        .put(
+            Namespace::Vector,
+            &key.sidecar_key()?,
+            &crate::storage::checksum::wrap(&encoded),
+        )
+        .await
+}
+
+pub(crate) async fn remove_sidecar<S: StorageEngine>(
+    state: &VectorState<S>,
+    key: &VectorIndexKey,
+) -> Result<(), LiteError> {
+    state
+        .storage
+        .delete(Namespace::Vector, &key.sidecar_key()?)
+        .await?;
+    state.codec_sidecars.lock_or_recover().remove(key);
+    state.sidecar_revisions.lock_or_recover().remove(key);
     Ok(())
 }
 
-/// Drop the in-memory sidecar for `index_key` and its persisted bytes. The
-/// next insert re-trains one from `per_index_config` when a codec is set.
-pub(crate) async fn remove_sidecar<S: StorageEngine>(
-    vector_state: &VectorState<S>,
-    index_key: &str,
-) -> Result<(), LiteError> {
-    vector_state
-        .codec_sidecars
-        .lock_or_recover()
-        .remove(index_key);
-    let key = sidecar_storage_key(index_key);
-    vector_state
-        .storage
-        .delete(Namespace::Vector, key.as_bytes())
-        .await
+pub(crate) fn validate_envelope(raw: &[u8], envelope: &[u8]) -> Result<(), LiteError> {
+    decode_record(raw, envelope).map(|_| ())
 }
 
-/// Try to restore a persisted sidecar for `index_key` from storage.
-///
-/// Returns:
-/// - `Ok(true)` — sidecar was already in memory (no I/O) or was successfully
-///   restored from persisted bytes.
-/// - `Ok(false)` — no persisted bytes exist; caller should fall through to
-///   `ensure_sidecar` for training.
-/// - `Err(LiteError::Storage)` — bytes were found but failed to deserialize
-///   (bad magic, unknown version, corrupt payload). Caller should attempt
-///   retraining via `ensure_sidecar`.
-pub(crate) async fn try_restore_sidecar<S: StorageEngine>(
-    vector_state: &VectorState<S>,
-    index_key: &str,
-) -> Result<bool, LiteError> {
-    // Fast path: already loaded into memory.
+fn decode_record(raw: &[u8], envelope: &[u8]) -> Result<StoredSidecar, LiteError> {
+    let bytes = crate::storage::checksum::unwrap(envelope).ok_or_else(|| {
+        crate::engine::vector::durable::validate::invalid_saved(raw, "sidecar checksum mismatch")
+    })?;
+    let record: StoredSidecar =
+        crate::engine::vector::durable::validate::decode_saved(raw, &bytes)?;
+    if !crate::engine::vector::durable::valid_token(&record.stamp.incarnation)
+        || !crate::engine::vector::durable::valid_token(&record.stamp.generation)
     {
-        let sidecars = vector_state.codec_sidecars.lock_or_recover();
-        if sidecars.contains_key(index_key) {
-            return Ok(true);
-        }
+        return Err(crate::engine::vector::durable::validate::invalid_saved(
+            raw,
+            "invalid sidecar graph generation",
+        ));
     }
+    Ok(record)
+}
 
-    let key = sidecar_storage_key(index_key);
-    let bytes = vector_state
-        .storage
-        .get(Namespace::Vector, key.as_bytes())
-        .await?;
-
-    let bytes = match bytes {
-        None => return Ok(false),
-        Some(b) => b,
+pub(crate) async fn try_restore_sidecar<S: StorageEngine>(
+    state: &VectorState<S>,
+    key: &VectorIndexKey,
+) -> Result<bool, LiteError> {
+    let Some(expected) = state.graph_revisions.lock_or_recover().get(key).cloned() else {
+        return Ok(false);
     };
-
+    if state.sidecar_revisions.lock_or_recover().get(key) == Some(&expected)
+        && state.codec_sidecars.lock_or_recover().contains_key(key)
+    {
+        return Ok(true);
+    }
+    state.codec_sidecars.lock_or_recover().remove(key);
+    state.sidecar_revisions.lock_or_recover().remove(key);
+    let raw = key.sidecar_key()?;
+    let Some(envelope) = state.storage.get(Namespace::Vector, &raw).await? else {
+        return Ok(false);
+    };
+    let record = decode_record(&raw, &envelope)?;
+    if record.stamp != expected {
+        return Ok(false);
+    }
     let sidecar =
-        nodedb_vector::rerank::CodecSidecar::from_bytes(&bytes, vector_state.memory.clone())
-            .map_err(|e| LiteError::Storage {
-                detail: format!("sidecar restore for '{index_key}': {e}"),
+        nodedb_vector::rerank::CodecSidecar::from_bytes(&record.bytes, state.memory.clone())
+            .map_err(|error| LiteError::Storage {
+                detail: format!("restore sidecar {key}: {error}"),
             })?;
-
-    vector_state
+    state
         .codec_sidecars
         .lock_or_recover()
-        .insert(index_key.to_string(), sidecar);
-
+        .insert(key.clone(), sidecar);
+    state
+        .sidecar_revisions
+        .lock_or_recover()
+        .insert(key.clone(), expected);
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::vector::{VectorIndexKey, test_support};
     use std::collections::HashMap as StdHashMap;
     use std::sync::{Arc, Mutex as StdMutex};
 
@@ -187,7 +209,18 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn batch_write(&self, _ops: &[WriteOp]) -> Result<(), LiteError> {
+        async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
+            let mut data = self.data.lock().map_err(|_| LiteError::LockPoisoned)?;
+            for op in ops {
+                match op {
+                    WriteOp::Put { key, value, .. } => {
+                        data.insert(key.clone(), value.clone());
+                    }
+                    WriteOp::Delete { key, .. } => {
+                        data.remove(key);
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -246,50 +279,59 @@ mod tests {
         VectorState::new(Arc::new(RealMemStore::new()), 50, memory)
     }
 
-    fn populate_index(state: &VectorState<RealMemStore>, index_key: &str, dim: usize, n: usize) {
-        let mut indices = state.hnsw_indices.lock_or_recover();
-        let index = indices
-            .entry(index_key.to_string())
-            .or_insert_with(|| HnswIndex::new(dim, Default::default()));
-        for i in 0..n {
-            let v: Vec<f32> = (0..dim).map(|j| (i * dim + j) as f32 * 0.01).collect();
-            index.insert(v).expect("insert ok");
+    async fn populate_index(
+        state: &VectorState<RealMemStore>,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        dim: usize,
+        n: usize,
+    ) {
+        {
+            let mut indices = state.hnsw_indices.lock_or_recover();
+            let index = indices
+                .entry(index_key.clone())
+                .or_insert_with(|| HnswIndex::new(dim, Default::default()));
+            for i in 0..n {
+                let v: Vec<f32> = (0..dim).map(|j| (i * dim + j) as f32 * 0.01).collect();
+                index.insert(v).expect("insert ok");
+            }
         }
+        test_support::configure_graph(state, index_key);
+        test_support::persist_graph(state, index_key).await;
     }
 
     #[tokio::test]
     async fn persist_then_restore_sq8() {
         let state = make_state();
-        let key = "col_persist_sq8";
+        let key = VectorIndexKey::new("col_persist_sq8", "");
         const DIM: usize = 16;
         const N: usize = 3;
 
-        populate_index(&state, key, DIM, N);
-        install_sidecar_for_index(&state, key, CodecName::Sq8).expect("install ok");
+        populate_index(&state, &key, DIM, N).await;
+        install_sidecar_for_index(&state, &key, CodecName::Sq8).expect("install ok");
 
         assert_eq!(
             state
                 .codec_sidecars
                 .lock_or_recover()
-                .get(key)
+                .get(&key)
                 .unwrap()
                 .len(),
             N
         );
 
-        persist_sidecar(&state, key).await.expect("persist ok");
+        persist_sidecar(&state, &key).await.expect("persist ok");
 
-        state.codec_sidecars.lock_or_recover().remove(key);
+        state.codec_sidecars.lock_or_recover().remove(&key);
         assert!(
-            !state.codec_sidecars.lock_or_recover().contains_key(key),
+            !state.codec_sidecars.lock_or_recover().contains_key(&key),
             "sidecar must be gone before restore"
         );
 
-        let restored = try_restore_sidecar(&state, key).await.expect("restore ok");
+        let restored = try_restore_sidecar(&state, &key).await.expect("restore ok");
         assert!(restored, "try_restore_sidecar must return Ok(true)");
 
         let sidecars = state.codec_sidecars.lock_or_recover();
-        let sidecar = sidecars.get(key).expect("sidecar present after restore");
+        let sidecar = sidecars.get(&key).expect("sidecar present after restore");
         assert_eq!(
             sidecar.len(),
             N,
@@ -301,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn try_restore_returns_false_when_no_persisted_bytes() {
         let state = make_state();
-        let result = try_restore_sidecar(&state, "nonexistent_col")
+        let result = try_restore_sidecar(&state, &VectorIndexKey::new("nonexistent_col", ""))
             .await
             .expect("should not error when no bytes stored");
         assert!(!result, "expected Ok(false) when nothing is persisted");
@@ -310,13 +352,14 @@ mod tests {
     #[tokio::test]
     async fn try_restore_returns_err_on_corrupt_bytes() {
         let state = make_state();
-        let key = "col_corrupt";
-        let storage_key = sidecar_storage_key(key);
+        let key = VectorIndexKey::new("col_corrupt", "");
+        populate_index(&state, &key, 4, 1).await;
+        let storage_key = sidecar_storage_key(&key).unwrap();
         state
             .storage
-            .write_raw(storage_key.as_bytes(), b"GARBAGE_NOT_A_SIDECAR".to_vec());
+            .write_raw(&storage_key, b"GARBAGE_NOT_A_SIDECAR".to_vec());
 
-        let result = try_restore_sidecar(&state, key).await;
+        let result = try_restore_sidecar(&state, &key).await;
         assert!(
             result.is_err(),
             "corrupt bytes must return Err, got: {result:?}"
@@ -326,7 +369,7 @@ mod tests {
     #[tokio::test]
     async fn persist_no_sidecar_is_noop() {
         let state = make_state();
-        let result = persist_sidecar(&state, "no_sidecar_key").await;
+        let result = persist_sidecar(&state, &VectorIndexKey::new("no_sidecar_key", "")).await;
         assert!(result.is_ok(), "persist with no sidecar must return Ok(())");
     }
 }

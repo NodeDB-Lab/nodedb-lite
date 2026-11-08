@@ -58,7 +58,7 @@ pub(crate) fn node_sources(index: &HnswIndex, ids: Option<&IndexIdMap>) -> Optio
 /// Empty sources return `None`. Missing rows and invalid widths return corruption errors.
 pub(crate) async fn segment_payload<S: StorageEngine>(
     storage: &S,
-    index_key: &str,
+    index_key: &crate::engine::vector::VectorIndexKey,
     sources: Vec<NodeSource>,
 ) -> Result<Option<(usize, Vec<Vec<f32>>, Vec<u64>)>, LiteError> {
     if sources.is_empty() {
@@ -151,6 +151,7 @@ pub(crate) fn attach_verified<B: VectorSegmentBacking + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::vector::VectorIndexKey;
 
     #[test]
     fn fingerprints_are_stable_and_never_zero() {
@@ -162,28 +163,32 @@ mod tests {
     async fn payload_requires_durable_bound_rows_and_consistent_widths() {
         use crate::storage::pagedb_storage::PagedbStorageMem;
         let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        let key = VectorIndexKey::new("vectors", "");
+        let config =
+            crate::engine::vector::durable::StoredVectorConfig::new(2, Default::default(), None)
+                .unwrap();
+        storage
+            .batch_write(&[config.put_op(&key).unwrap()])
+            .await
+            .unwrap();
         assert!(
-            segment_payload(&storage, "vectors", Vec::new())
+            segment_payload(&storage, &key, Vec::new())
                 .await
                 .unwrap()
                 .is_none()
         );
-        let missing = segment_payload(
-            &storage,
-            "vectors",
-            vec![NodeSource::Bound("missing".into())],
-        )
-        .await
-        .unwrap_err();
+        let missing = segment_payload(&storage, &key, vec![NodeSource::Bound("missing".into())])
+            .await
+            .unwrap_err();
         assert!(matches!(missing, LiteError::Corrupted { .. }));
         assert!(missing.to_string().contains("missing"));
-        let zero = segment_payload(&storage, "vectors", vec![NodeSource::Local(Vec::new())])
+        let zero = segment_payload(&storage, &key, vec![NodeSource::Local(Vec::new())])
             .await
             .unwrap_err();
         assert!(matches!(zero, LiteError::Corrupted { .. }));
         let mismatch = segment_payload(
             &storage,
-            "vectors",
+            &key,
             vec![
                 NodeSource::Local(vec![1.0, 2.0]),
                 NodeSource::Local(vec![3.0]),
@@ -193,16 +198,14 @@ mod tests {
         .unwrap_err();
         assert!(matches!(mismatch, LiteError::Corrupted { .. }));
         storage
-            .batch_write(&[crate::engine::vector::durable::put_op(
-                "vectors",
-                "bound",
-                &[4.0, 5.0],
-            )])
+            .batch_write(&[
+                crate::engine::vector::durable::put_op(&key, "bound", &[4.0, 5.0]).unwrap(),
+            ])
             .await
             .unwrap();
         let payload = segment_payload(
             &storage,
-            "vectors",
+            &key,
             vec![
                 NodeSource::Bound("bound".into()),
                 NodeSource::Local(vec![1.0, 2.0]),

@@ -7,6 +7,7 @@
 //! This keeps the trait surface in one place while the implementations
 //! stay split by concern.
 
+use crate::engine::vector::VectorIndexKey;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
@@ -38,8 +39,9 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         filter: Option<&MetadataFilter>,
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
+        let index_key = VectorIndexKey::new(collection, "");
         self.vector_search_internal(TraitVectorSearch {
-            index_key: collection,
+            index_key: &index_key,
             collection,
             query,
             k,
@@ -85,11 +87,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         k: usize,
         filter: Option<&MetadataFilter>,
     ) -> NodeDbResult<Vec<SearchResult>> {
-        let index_key = if field_name.is_empty() {
-            collection.to_string()
-        } else {
-            format!("{collection}:{field_name}")
-        };
+        let index_key = VectorIndexKey::new(collection, field_name);
         self.vector_search_internal(TraitVectorSearch {
             index_key: &index_key,
             collection,

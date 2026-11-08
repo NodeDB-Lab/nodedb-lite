@@ -77,9 +77,13 @@ mod tests {
         db.vector_insert("vectors", "v1", &[1.0, 0.0], None)
             .await
             .unwrap();
-        crate::engine::vector::durable::remove(&*db.storage, "vectors", "v1")
-            .await
-            .unwrap();
+        crate::engine::vector::durable::remove(
+            &*db.storage,
+            &crate::engine::vector::VectorIndexKey::new("vectors", ""),
+            "v1",
+        )
+        .await
+        .unwrap();
         let destination = dir.path().join("snapshot");
         assert!(db.snapshot_to(&destination).await.is_err());
         assert!(!destination.exists());

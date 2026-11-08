@@ -4,6 +4,5 @@
 
 pub(crate) mod execute;
 mod indexes;
-#[cfg(not(target_arch = "wasm32"))]
 mod segments;
 mod versions;

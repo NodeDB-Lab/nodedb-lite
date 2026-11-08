@@ -7,7 +7,6 @@ mod mutate;
 mod truncate;
 mod write;
 
-pub(super) use common::remove_live_node;
 pub(super) use mutate::{
     DirectUpdateArgs, vector_direct_delete, vector_direct_delete_coordinated, vector_direct_update,
     vector_direct_update_coordinated,

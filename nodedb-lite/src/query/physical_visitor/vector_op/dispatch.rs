@@ -7,6 +7,7 @@
 //! architectural-mismatch message.
 //! No `_ =>` catchall — match is exhaustive over every variant.
 
+use crate::engine::vector::VectorIndexKey;
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::VectorOp;
@@ -23,9 +24,11 @@ use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use crate::query::physical_visitor::adapter::LitePhysicalFut;
+use crate::query::physical_visitor::vector_index::{
+    vector_drop_index, vector_query_stats, vector_set_params,
+};
 use crate::query::physical_visitor::vector_write::{
-    vector_delete_by_id, vector_delete_by_surrogate, vector_drop_index, vector_insert,
-    vector_query_stats, vector_set_params,
+    vector_delete_by_id, vector_delete_by_surrogate, vector_insert,
 };
 /// Entry point called by `LiteDataPlaneVisitor::vector()`.
 pub(in crate::query::physical_visitor) fn execute_vector_op<'a, S>(
@@ -62,11 +65,7 @@ where
             ..
         } => {
             let system_time = *system_time;
-            let index_key = if field_name.is_empty() {
-                collection.as_str().to_string()
-            } else {
-                format!("{}:{field_name}", collection.as_str())
-            };
+            let index_key = VectorIndexKey::new(collection.as_str(), field_name);
             let collection = collection.clone();
             let query = query_vector.clone();
             let k = *top_k;
@@ -184,30 +183,31 @@ where
         VectorOp::SetParams {
             collection,
             field_name,
+            dim,
             m,
             ef_construction,
             metric,
             // index_type, pq_m, ivf_cells, ivf_nprobe: no Lite counterpart.
             ..
         } => {
-            let index_key = if field_name.is_empty() {
-                collection.as_str().to_string()
-            } else {
-                format!("{}:{field_name}", collection.as_str())
-            };
-            vector_set_params(engine, index_key, *m, *ef_construction, metric.clone())
+            let index_key = VectorIndexKey::new(collection.as_str(), field_name);
+            vector_set_params(
+                engine,
+                permit,
+                index_key,
+                *dim,
+                *m,
+                *ef_construction,
+                metric.clone(),
+            )
         }
 
         VectorOp::DropIndex {
             collection,
             field_name,
         } => {
-            let index_key = if field_name.is_empty() {
-                collection.as_str().to_string()
-            } else {
-                format!("{}:{field_name}", collection.as_str())
-            };
-            vector_drop_index(engine, index_key)
+            let index_key = VectorIndexKey::new(collection.as_str(), field_name);
+            vector_drop_index(engine, permit, index_key)
         }
 
         VectorOp::DirectUpsert { .. }
@@ -246,11 +246,7 @@ where
             collection,
             field_name,
         } => {
-            let index_key = if field_name.is_empty() {
-                collection.as_str().to_string()
-            } else {
-                format!("{}:{field_name}", collection.as_str())
-            };
+            let index_key = VectorIndexKey::new(collection.as_str(), field_name);
             Ok(vector_query_stats(engine, index_key))
         }
 

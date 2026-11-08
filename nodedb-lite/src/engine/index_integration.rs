@@ -30,9 +30,9 @@ use nodedb_types::value::Value;
 
 use crate::engine::fts::FtsCollectionManager;
 use crate::engine::spatial::SpatialIndexManager;
+use crate::engine::vector::VectorIndexKey;
 use crate::engine::vector::VectorState;
-use crate::engine::vector::nodes::{encode_sidecar, unbind_node, upsert_node};
-use crate::engine::vector::resident::lock_resident;
+use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
@@ -319,8 +319,7 @@ pub(crate) fn pk_row_id(pk: &Value) -> String {
     }
 }
 
-/// Index a row's VECTOR columns into their HNSW indexes, keyed
-/// `"{collection}:{column}"`, and bind each node to `row_id`, replacing the
+/// Index a row's VECTOR columns into their exact HNSW scopes and bind each node to `row_id`, replacing the
 /// node `row_id` held before, and encode it into the codec sidecar when the
 /// index config calls for one. The vector is made durable first, as every
 /// other vector insert does. A NULL value indexes nothing.
@@ -341,12 +340,19 @@ pub(crate) async fn index_row_vectors<S: StorageEngine>(
         let Some(vector) = vector_value(collection, &col.name, value, *dim as usize)? else {
             continue;
         };
-        let index_key = format!("{collection}:{}", col.name);
-        let op = crate::engine::vector::durable::put_op(&index_key, row_id, &vector);
-        vector_state
-            .storage
-            .batch_write(std::slice::from_ref(&op))
-            .await?;
+        let index_key = VectorIndexKey::new(collection, &col.name);
+        let config = crate::engine::vector::durable::config_for_write(
+            vector_state,
+            &index_key,
+            vector.len(),
+        )
+        .await?;
+        let ops = [
+            config.put_op(&index_key)?,
+            crate::engine::vector::durable::put_op(&index_key, row_id, &vector)?,
+        ];
+        vector_state.storage.batch_write(&ops).await?;
+        config.publish(vector_state, &index_key);
         let node = upsert_node(vector_state, &index_key, row_id, &vector).await?;
         encode_sidecar(vector_state, &index_key, node, &vector)?;
     }
@@ -366,15 +372,9 @@ pub(crate) async fn deindex_row_vectors<S: StorageEngine>(
         if !matches!(col.column_type, ColumnType::Vector(_)) {
             continue;
         }
-        let index_key = format!("{collection}:{}", col.name);
-        crate::engine::vector::durable::remove(&*vector_state.storage, &index_key, row_id).await?;
-        let mut indices = lock_resident(vector_state, &index_key).await?;
-        unbind_node(
-            vector_state,
-            indices.get_mut(&index_key),
-            &index_key,
-            row_id,
-        );
+        let index_key = VectorIndexKey::new(collection, &col.name);
+        crate::engine::vector::durable::remove_with_config(vector_state, &index_key, row_id)
+            .await?;
     }
     Ok(())
 }
@@ -429,241 +429,5 @@ fn vector_value(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use nodedb_mem::{EngineId, EngineLimits, GovernorConfig, MemoryGovernor};
-    use nodedb_types::columnar::ColumnDef;
-    use nodedb_types::geometry::{Geometry, Srid};
-    use nodedb_types::{DatabaseId, TenantId};
-
-    use super::*;
-    use crate::engine::fts::FtsCollectionManager;
-
-    fn crs() -> CrsContext<'static> {
-        CrsContext::builtin_only()
-    }
-
-    /// Build a real, uncapped governor for these index-integration tests.
-    fn test_governor() -> Arc<MemoryGovernor> {
-        let per_engine = usize::MAX / EngineId::ALL.len();
-        Arc::new(
-            MemoryGovernor::new(GovernorConfig {
-                global_ceiling: per_engine * EngineId::ALL.len(),
-                engine_limits: EngineLimits::uniform(per_engine),
-            })
-            .expect("test governor"),
-        )
-    }
-
-    /// Build a `ScopedMemory` bound to the spatial engine for these tests.
-    fn test_spatial_memory() -> nodedb_mem::ScopedMemory {
-        nodedb_mem::ScopedMemory::new(
-            test_governor(),
-            DatabaseId::DEFAULT,
-            TenantId::new(0),
-            EngineId::Spatial,
-        )
-    }
-
-    #[test]
-    fn index_row_routes_geometry() {
-        let columns = vec![
-            ColumnDef::required("id", ColumnType::Int64),
-            ColumnDef::nullable("geom", ColumnType::Geometry),
-        ];
-        let values = vec![
-            Value::Integer(1),
-            Value::Geometry(SridGeometry::wgs84(Geometry::Point {
-                coordinates: [10.0, 20.0],
-            })),
-        ];
-
-        let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
-        let text = Mutex::new(FtsCollectionManager::new(test_governor()));
-
-        index_row("test", "1", &columns, &values, &spatial, &text, &crs())
-            .expect("index update must succeed");
-
-        let spatial = spatial.lock().expect("lock");
-        assert!(!spatial.is_empty());
-    }
-
-    /// A row whose geometry is in another SRID than the column's index is
-    /// refused before any index changes, as Origin refuses it.
-    #[test]
-    fn a_row_in_another_srid_is_refused() {
-        let columns = vec![
-            ColumnDef::required("id", ColumnType::Int64),
-            ColumnDef::nullable("geom", ColumnType::Geometry),
-        ];
-        let wgs = vec![
-            Value::Integer(1),
-            Value::Geometry(SridGeometry::wgs84(Geometry::point(10.0, 20.0))),
-        ];
-        let utm = vec![
-            Value::Integer(2),
-            Value::Geometry(SridGeometry::new(
-                Srid::new(32650).expect("valid code"),
-                Geometry::point(500_000.0, 4_000_000.0),
-            )),
-        ];
-        let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
-        let text = Mutex::new(FtsCollectionManager::new(test_governor()));
-        index_row("test", "1", &columns, &wgs, &spatial, &text, &crs()).expect("first row");
-
-        let geometries = row_geometries(&columns, &utm, &crs()).expect("geometries");
-        let mut stored = false;
-        let err = store_with_geometries("test", "2", &geometries, &spatial, &crs(), || {
-            stored = true;
-            Ok(())
-        })
-        .expect_err("the check refuses the second SRID");
-        assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
-        assert!(!stored, "a refused row is never stored");
-        let err = index_row("test", "2", &columns, &utm, &spatial, &text, &crs())
-            .expect_err("indexing refuses the second SRID");
-        assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
-        assert_eq!(spatial.lock().expect("lock").total_entries(), 1);
-    }
-
-    /// A GeoJSON string with a `crs` member indexes in the SRID it names.
-    #[test]
-    fn a_geojson_string_keeps_its_srid() {
-        let columns = vec![
-            ColumnDef::required("id", ColumnType::Int64),
-            ColumnDef::nullable("geom", ColumnType::Geometry),
-        ];
-        let values = vec![
-            Value::Integer(1),
-            Value::String(
-                r#"{"type":"Point","coordinates":[500000.0,4000000.0],
-                    "crs":{"type":"name","properties":{"name":"EPSG:32650"}}}"#
-                    .into(),
-            ),
-        ];
-        let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
-        let text = Mutex::new(FtsCollectionManager::new(test_governor()));
-        index_row("test", "1", &columns, &values, &spatial, &text, &crs()).expect("indexes");
-        let guard = spatial.lock().expect("lock");
-        guard
-            .check_srid("test", "geom", Srid::new(32650).expect("valid code"))
-            .expect("the tree is in EPSG:32650");
-        assert!(guard.check_srid("test", "geom", Srid::WGS84).is_err());
-    }
-
-    async fn vector_state() -> Arc<VectorState<crate::storage::pagedb_storage::PagedbStorageMem>> {
-        let storage = Arc::new(
-            crate::storage::pagedb_storage::PagedbStorageMem::open_in_memory()
-                .await
-                .expect("in-memory pagedb"),
-        );
-        let memory = crate::query::engine::test_scoped_memory(
-            &crate::query::engine::test_governor(),
-            EngineId::Vector,
-        );
-        Arc::new(VectorState::new(storage, 64, memory))
-    }
-
-    fn vector_columns() -> Vec<ColumnDef> {
-        vec![
-            ColumnDef::required("id", ColumnType::Int64),
-            ColumnDef::nullable("emb", ColumnType::Vector(3)),
-        ]
-    }
-
-    #[tokio::test]
-    async fn index_row_vectors_indexes_binds_and_deindexes() {
-        let state = vector_state().await;
-        let values = vec![
-            Value::Integer(1),
-            Value::Array(vec![
-                Value::Float(1.0),
-                Value::Float(2.0),
-                Value::Float(3.0),
-            ]),
-        ];
-
-        index_row_vectors(&state, "test", "1", &vector_columns(), &values)
-            .await
-            .expect("index update must succeed");
-        {
-            let hnsw = state.hnsw_indices.lock().expect("lock");
-            assert_eq!(hnsw.get("test:emb").map(|i| i.live_count()), Some(1));
-        }
-        assert_eq!(
-            state
-                .vector_id_map
-                .lock()
-                .expect("lock")
-                .doc_id("test:emb", 0),
-            Some("1")
-        );
-
-        deindex_row_vectors(&state, "test", "1", &vector_columns())
-            .await
-            .expect("deindex must succeed");
-        let hnsw = state.hnsw_indices.lock().expect("lock");
-        assert_eq!(hnsw.get("test:emb").map(|i| i.live_count()), Some(0));
-    }
-
-    #[tokio::test]
-    async fn index_row_vectors_refuses_a_value_of_the_wrong_width() {
-        let state = vector_state().await;
-        let values = vec![
-            Value::Integer(1),
-            Value::Array(vec![Value::Float(1.0), Value::Float(2.0)]),
-        ];
-        let err = index_row_vectors(&state, "test", "1", &vector_columns(), &values)
-            .await
-            .expect_err("a 2-wide value in a 3-wide column must fail");
-        assert!(matches!(err, LiteError::DataException { .. }), "{err:?}");
-        assert!(state.hnsw_indices.lock().expect("lock").is_empty());
-    }
-
-    #[test]
-    fn index_row_routes_text() {
-        let columns = vec![
-            ColumnDef::required("id", ColumnType::Int64),
-            ColumnDef::required("body", ColumnType::String),
-        ];
-        let values = vec![
-            Value::Integer(1),
-            Value::String("hello world search test".into()),
-        ];
-
-        let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
-        let text = Mutex::new(FtsCollectionManager::new(test_governor()));
-
-        index_row("test", "1", &columns, &values, &spatial, &text, &crs())
-            .expect("index update must succeed");
-
-        let text = text.lock().expect("lock");
-        assert!(
-            !text.is_empty(),
-            "text FTS index should have entries after indexing a String column"
-        );
-    }
-
-    #[test]
-    fn index_row_skips_non_indexable() {
-        let columns = vec![
-            ColumnDef::required("id", ColumnType::Int64),
-            ColumnDef::required("count", ColumnType::Int64),
-        ];
-        let values = vec![Value::Integer(1), Value::Integer(42)];
-
-        let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
-        let text = Mutex::new(FtsCollectionManager::new(test_governor()));
-
-        index_row("test", "1", &columns, &values, &spatial, &text, &crs())
-            .expect("index update must succeed");
-
-        // No indexes should be populated for Int64 columns.
-        assert!(spatial.lock().expect("lock").is_empty());
-        assert!(
-            text.lock().expect("lock").is_empty(),
-            "no text index for Int64 columns"
-        );
-    }
-}
+#[path = "index_integration_tests.rs"]
+mod tests;

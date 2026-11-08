@@ -4,6 +4,7 @@
 //! BFS leg. One system-time scope reads every leg. At a cut, each leg reads
 //! its index at the cut and admits the document bodies visible there.
 
+use crate::engine::vector::VectorIndexKey;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -140,12 +141,8 @@ struct Legs {
 
 /// The vector index key of `field` in `collection`: the bare collection for
 /// the default index, else `"{collection}:{field}"`.
-fn vector_index_key(collection: &str, field: &str) -> String {
-    if field.is_empty() {
-        collection.to_owned()
-    } else {
-        format!("{collection}:{field}")
-    }
+fn vector_index_key(collection: &str, field: &str) -> VectorIndexKey {
+    VectorIndexKey::new(collection, field)
 }
 
 impl Legs {

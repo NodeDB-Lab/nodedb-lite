@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use crate::engine::vector::resident::lock_resident_or_create;
+use crate::engine::vector::resident::lock_after_source_write;
 use crate::engine::vector::{HnswIndex, VectorState};
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
@@ -28,7 +28,7 @@ use crate::storage::engine::StorageEngine;
 pub(crate) fn bind_node<S: StorageEngine>(
     state: &VectorState<S>,
     index: &mut HnswIndex,
-    index_key: &str,
+    index_key: &crate::engine::vector::VectorIndexKey,
     doc_id: &str,
     embedding: Vec<f32>,
 ) -> Result<u32, LiteError> {
@@ -51,6 +51,7 @@ pub(crate) fn bind_node<S: StorageEngine>(
         index.delete(old);
         drop_sidecar_code(state, index_key, old);
     }
+    crate::engine::vector::durable::mark_graph_current(state, index_key);
     Ok(node)
 }
 
@@ -61,7 +62,7 @@ pub(crate) fn bind_node<S: StorageEngine>(
 pub(crate) fn unbind_node<S: StorageEngine>(
     state: &VectorState<S>,
     index: Option<&mut HnswIndex>,
-    index_key: &str,
+    index_key: &crate::engine::vector::VectorIndexKey,
     doc_id: &str,
 ) -> Option<u32> {
     let node = state
@@ -77,6 +78,8 @@ pub(crate) fn unbind_node<S: StorageEngine>(
         index.delete(node);
     }
     drop_sidecar_code(state, index_key, node);
+    crate::engine::vector::durable::mark_graph_current(state, index_key);
+    crate::engine::vector::sidecar::mark_sidecar_current(state, index_key);
     Some(node)
 }
 
@@ -86,11 +89,11 @@ pub(crate) fn unbind_node<S: StorageEngine>(
 /// Fails when loading the index fails or the index refuses the vector.
 pub(crate) async fn upsert_node<S: StorageEngine>(
     state: &Arc<VectorState<S>>,
-    index_key: &str,
+    index_key: &crate::engine::vector::VectorIndexKey,
     doc_id: &str,
     embedding: &[f32],
 ) -> Result<u32, LiteError> {
-    let mut resident = lock_resident_or_create(state, index_key, embedding.len()).await?;
+    let mut resident = lock_after_source_write(state, index_key, embedding.len()).await?;
     bind_node(
         state,
         resident.index(),
@@ -108,7 +111,7 @@ pub(crate) async fn upsert_node<S: StorageEngine>(
 /// locked: installing a sidecar trains on the index.
 pub(crate) fn encode_sidecar<S: StorageEngine>(
     state: &VectorState<S>,
-    index_key: &str,
+    index_key: &crate::engine::vector::VectorIndexKey,
     node: u32,
     embedding: &[f32],
 ) -> Result<(), LiteError> {
@@ -120,17 +123,23 @@ pub(crate) fn encode_sidecar<S: StorageEngine>(
         && let Err(e) = sidecar.encode_and_insert(node, embedding)
     {
         tracing::warn!(
-            index_key,
+            index_key = %index_key,
             id = node,
             error = %e,
             "sidecar encode_and_insert failed; row falls back to FP32 rerank"
         );
     }
+    drop(sidecars);
+    crate::engine::vector::sidecar::mark_sidecar_current(state, index_key);
     Ok(())
 }
 
 /// Drop `node`'s code from `index_key`'s codec sidecar, when one is installed.
-fn drop_sidecar_code<S: StorageEngine>(state: &VectorState<S>, index_key: &str, node: u32) {
+fn drop_sidecar_code<S: StorageEngine>(
+    state: &VectorState<S>,
+    index_key: &crate::engine::vector::VectorIndexKey,
+    node: u32,
+) {
     if let Some(sidecar) = state.codec_sidecars.lock_or_recover().get_mut(index_key) {
         sidecar.remove(node);
     }

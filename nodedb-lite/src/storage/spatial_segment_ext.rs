@@ -8,17 +8,22 @@
 //! backing. A single segment per (collection, field) reduces B+ tree pressure from
 //! O(rtree_node_count) entries to O(1) per index.
 //!
-//! The following keys remain on the B+ tree (`Namespace::Spatial`):
-//! - `spatial:_collections` — `Vec<(String, String)>` catalog (collection, field)
-//! - `spatial:_next_id` — `u64` next entry ID
-//! - `spatial:{collection}:{field}:docmap` — doc_id → entry_id mapping
+//! Catalogs, exact document maps, and explicit native/inline tree pointers stay
+//! in `Namespace::Spatial`. Native checkpoint publication links every staged
+//! segment and applies those logical records in one transaction.
 //!
-//! Only the `spatial:{collection}:{field}:rtree` blob (CRC32C-wrapped R-tree
-//! checkpoint bytes) moves to pagedb segments.
-//!
-//! Only compiled on non-WASM targets. WASM stays on the KV blob path.
+//! Native object labels encode collection and field through the shared spatial
+//! identity codec. Public operations still take the two names separately.
 
 use crate::error::LiteError;
+use crate::storage::engine::WriteOp;
+
+/// One checkpoint envelope staged before its atomic catalog publication.
+pub struct SpatialSegmentWrite<'a> {
+    pub collection: &'a str,
+    pub field: &'a str,
+    pub bytes: &'a [u8],
+}
 
 /// Extension trait: write, open, and delete R-tree checkpoint segments backed
 /// by pagedb encrypted segment files.
@@ -33,10 +38,17 @@ use crate::error::LiteError;
 /// `Option<&dyn SpatialSegmentExt>` via `as_spatial_segment_ext()`.
 #[async_trait::async_trait]
 pub trait SpatialSegmentExt: Send + Sync {
+    /// Publish native trees and their logical checkpoint records in one transaction.
+    async fn write_spatial_checkpoint(
+        &self,
+        trees: &[SpatialSegmentWrite<'_>],
+        ops: &[WriteOp],
+    ) -> Result<(), LiteError>;
+
     /// Write the CRC32C-wrapped R-tree checkpoint blob for `(collection, field)`.
     ///
     /// Chunks the length-prefixed payload into 4 KiB pagedb pages, creates a new
-    /// encrypted segment, and links it under `spatial/rtree/{collection}/{field}`.
+    /// encrypted segment, and links it under the canonical spatial object name.
     /// If a segment already exists under that name it is atomically replaced (old
     /// segment is tombstoned and reaped by the next `Db::gc_now` call).
     async fn write_spatial_segment(
@@ -51,7 +63,7 @@ pub trait SpatialSegmentExt: Send + Sync {
     /// Returns the CRC32C-wrapped R-tree checkpoint bytes in a `Box<[u8]>`,
     /// identical to the bytes passed to `write_spatial_segment`.
     ///
-    /// Returns `None` if no segment exists under `spatial/rtree/{collection}/{field}`.
+    /// Returns `None` if the canonical spatial object is absent.
     async fn open_spatial_segment(
         &self,
         collection: &str,

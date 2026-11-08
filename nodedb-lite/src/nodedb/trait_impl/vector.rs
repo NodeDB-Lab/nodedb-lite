@@ -2,6 +2,7 @@
 
 //! Vector engine helpers for `NodeDbLite`.
 
+use crate::engine::vector::VectorIndexKey;
 use std::collections::HashSet;
 
 use loro::LoroValue;
@@ -11,8 +12,8 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::filter::MetadataFilter;
 use nodedb_types::result::SearchResult;
 
-use crate::engine::vector::nodes::{encode_sidecar, unbind_node, upsert_node};
-use crate::engine::vector::resident::{check_insert_widths, lock_resident};
+use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
+use crate::engine::vector::resident::check_insert_widths;
 use crate::engine::vector::row::{
     EMBEDDING_DIM_FIELD, VECTOR_FIELD_TAG, VECTOR_ROW_FIELDS, VectorSlot, detach_vector_row,
     is_vector_primary,
@@ -37,7 +38,7 @@ pub(super) const INTERNAL_FIELDS_NAMED: &[&str] = VECTOR_ROW_FIELDS;
 /// that holds the row metadata. `exclude_fields` lists the vector-internal row
 /// fields that never reach result metadata.
 pub(super) struct TraitVectorSearch<'a> {
-    pub index_key: &'a str,
+    pub index_key: &'a VectorIndexKey,
     pub collection: &'a str,
     pub query: &'a [f32],
     pub k: usize,
@@ -107,6 +108,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         embedding: &[f32],
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
+        let index_key = VectorIndexKey::new(collection, "");
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
@@ -120,7 +122,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // A vector of another width than the collection's index, loaded back
             // if it was evicted, is refused before its durable row is written.
-            check_insert_widths(&self.vector_state, collection, [embedding.len()])
+            check_insert_widths(&self.vector_state, &index_key, [embedding.len()])
                 .await
                 .map_err(NodeDbError::from)?;
 
@@ -130,19 +132,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // missing after a crash — and a flush that found no durable row would
             // write no segment at all.
             if !embedding.is_empty() {
-                let op = crate::engine::vector::durable::put_op(collection, id, embedding);
+                let config = crate::engine::vector::durable::config_for_write(
+                    &self.vector_state,
+                    &index_key,
+                    embedding.len(),
+                )
+                .await?;
+                let ops = [
+                    config.put_op(&index_key)?,
+                    crate::engine::vector::durable::put_op(&index_key, id, embedding)?,
+                ];
                 self.storage
-                    .batch_write(std::slice::from_ref(&op))
+                    .batch_write(&ops)
                     .await
                     .map_err(NodeDbError::storage)?;
+                config.publish(&self.vector_state, &index_key);
             }
 
             // Replaces the node `id` held before, so the id stays one node.
-            let internal_id = upsert_node(&self.vector_state, collection, id, embedding)
+            let internal_id = upsert_node(&self.vector_state, &index_key, id, embedding)
                 .await
                 .map_err(NodeDbError::from)?;
             // A sidecar install error is a bad request (e.g. unsupported codec).
-            encode_sidecar(&self.vector_state, collection, internal_id, embedding)
+            encode_sidecar(&self.vector_state, &index_key, internal_id, embedding)
                 .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
 
             {
@@ -211,44 +223,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let (index_key, slot) = if field_name.is_empty() {
-                (collection.to_string(), VectorSlot::Base)
+            let index_key = VectorIndexKey::new(collection, field_name);
+            let slot = if field_name.is_empty() {
+                VectorSlot::Base
             } else {
-                (
-                    format!("{collection}:{field_name}"),
-                    VectorSlot::Named(field_name),
-                )
+                VectorSlot::Named(field_name)
             };
 
-            // Drop the durable row FIRST. It is the source of truth the index is
-            // rebuilt from, so leaving it behind would resurrect a deleted vector
-            // on the next rebuild — the in-memory tombstone below does not survive
-            // one. Ordering also matters: if the process dies between the two, a
-            // surviving durable row would come back, whereas a removed row simply
-            // leaves the tombstoned slot to be rebuilt away.
-            crate::engine::vector::durable::remove(&*self.storage, &index_key, id)
-                .await
-                .map_err(NodeDbError::from)?;
-
-            // The index, loaded back if it was evicted, takes the tombstone:
-            // an evicted index that missed it would bring the vector back.
-            let (internal_id, remaining) = {
-                let mut indices = lock_resident(&self.vector_state, &index_key)
-                    .await
-                    .map_err(NodeDbError::from)?;
-                let node = unbind_node(
-                    &self.vector_state,
-                    indices.get_mut(&index_key),
-                    &index_key,
-                    id,
-                );
-                let remaining = self
-                    .vector_state
-                    .vector_id_map
-                    .lock_or_recover()
-                    .attached_vectors(collection, id);
-                (node, remaining)
-            };
+            let internal_id = crate::engine::vector::durable::remove_with_config(
+                &self.vector_state,
+                &index_key,
+                id,
+            )
+            .await
+            .map_err(NodeDbError::from)?;
+            let remaining = self
+                .vector_state
+                .vector_id_map
+                .lock_or_recover()
+                .attached_vectors(collection, id);
 
             if internal_id.is_some() {
                 // Persist the updated sidecar after every delete. Deletes change
@@ -262,7 +255,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 {
                     tracing::warn!(
                         error = %e,
-                        index_key,
+                        index_key = %index_key,
                         "sidecar persist after delete failed; in-memory sidecar still valid"
                     );
                 }
@@ -313,11 +306,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let index_key = if field_name.is_empty() {
-                collection.to_string()
-            } else {
-                format!("{collection}:{field_name}")
-            };
+            let index_key = VectorIndexKey::new(collection, field_name);
 
             check_insert_widths(&self.vector_state, &index_key, [embedding.len()])
                 .await
@@ -326,11 +315,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Durable row first — see `vector_insert_impl`. Keyed by `index_key` so
             // each named-vector sub-index rebuilds from its own rows.
             if !embedding.is_empty() {
-                let op = crate::engine::vector::durable::put_op(&index_key, id, embedding);
+                let config = crate::engine::vector::durable::config_for_write(
+                    &self.vector_state,
+                    &index_key,
+                    embedding.len(),
+                )
+                .await?;
+                let ops = [
+                    config.put_op(&index_key)?,
+                    crate::engine::vector::durable::put_op(&index_key, id, embedding)?,
+                ];
                 self.storage
-                    .batch_write(std::slice::from_ref(&op))
+                    .batch_write(&ops)
                     .await
                     .map_err(NodeDbError::storage)?;
+                config.publish(&self.vector_state, &index_key);
             }
 
             // Replaces the node `id` held before, so the id stays one node.

@@ -4,6 +4,7 @@
 //! surrogate bitmap, encodes `MetadataFilter`s from SQL filters + payload
 //! atoms, then dispatches to `crate::engine::vector::search::run_vector_search`.
 
+use crate::engine::vector::VectorIndexKey;
 use nodedb_array::query::slice::{DimRange, Slice};
 use nodedb_array::schema::dim_spec::DimType;
 use nodedb_array::types::domain::DomainBound;
@@ -110,7 +111,7 @@ async fn build_prefilter_bitmap<S: StorageEngine>(
 async fn index_prefilter_nodes<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
-    index_key: &str,
+    index_key: &VectorIndexKey,
     field: &str,
     probe: &nodedb_types::value::Value,
 ) -> Result<roaring::RoaringBitmap, LiteError> {
@@ -177,11 +178,7 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
     let ann_options = ann_options.to_runtime();
     Ok(Box::pin(async move {
         let cut = search_cut(engine, "vector search", &collection, system_time).await?;
-        let index_key = if field.is_empty() {
-            collection.clone()
-        } else {
-            format!("{collection}:{field}")
-        };
+        let index_key = VectorIndexKey::new(&collection, &field);
         let array_bitmap = build_prefilter_bitmap(engine, prefilter.as_ref()).await?;
         let index_bitmap = match &index_probe {
             Some((field, probe)) => {

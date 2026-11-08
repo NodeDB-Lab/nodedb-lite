@@ -175,7 +175,9 @@ pub(super) mod support {
     pub(crate) fn live_nodes(engine: &LiteQueryEngine<PagedbStorageMem>) -> usize {
         let indices = engine.vector_state.hnsw_indices.lock_or_recover();
         indices
-            .get(&format!("{COLLECTION}:{FIELD}"))
+            .get(&crate::engine::vector::VectorIndexKey::new(
+                COLLECTION, FIELD,
+            ))
             .map(|idx| idx.live_count())
             .unwrap_or(0)
     }

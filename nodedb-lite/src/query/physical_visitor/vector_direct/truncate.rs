@@ -9,6 +9,7 @@
 //! the same dimension and params, an empty id map, no codec sidecar, and
 //! no stale checkpoint. The collection's config stays registered.
 
+use crate::engine::vector::VectorIndexKey;
 use std::sync::Arc;
 
 use nodedb_types::Namespace;
@@ -22,7 +23,7 @@ use crate::query::truncate::truncated;
 use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
-use super::common::{delete_row, index_key, read_all_rows, remove_durable, remove_live_node};
+use super::common::{delete_row, index_key, read_all_rows, remove_durable};
 use crate::query::text_index::reindex_documents;
 
 /// Remove every row of the collection's primary index and reset the bucket.
@@ -58,7 +59,6 @@ where
         let result = async {
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*engine.storage).await?;
             for (doc_id, _) in read_all_rows(&crdt, &collection) {
-                remove_live_node(&vector_state, &key, &doc_id).await?;
                 remove_durable(&vector_state, &key, &doc_id, "DirectTruncate").await?;
                 delete_row(&crdt, &collection, &doc_id, "DirectTruncate")?;
                 reindex_documents(engine, &collection, [doc_id.as_str()])?;
@@ -78,30 +78,25 @@ where
 /// the bucket.
 pub(crate) async fn clear_index<S: StorageEngine>(
     vector_state: &Arc<VectorState<S>>,
-    index_key: &str,
+    index_key: &VectorIndexKey,
 ) -> Result<(), LiteError> {
     let rows =
         crate::engine::vector::durable::load_collection(&*vector_state.storage, index_key).await?;
     for (doc_id, _) in rows {
-        remove_live_node(vector_state, index_key, &doc_id).await?;
         remove_durable(vector_state, index_key, &doc_id, "Truncate").await?;
     }
     reset_index(vector_state, index_key).await
 }
 
-/// Clear every index bucket `collection` owns: its base key and each
-/// `collection:<field>` key that is live, evicted, configured, or holds
+/// Clear every index bucket `collection` owns that is live, evicted, configured, or holds
 /// durable rows. Each bucket's durable rows are keyed by that bucket alone,
 /// so a named bucket that is not in memory is found through its rows.
 pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
     vector_state: &Arc<VectorState<S>>,
     collection: &str,
 ) -> Result<(), LiteError> {
-    let owned = |key: &str| {
-        key.strip_prefix(collection)
-            .is_some_and(|rest| rest.starts_with(':'))
-    };
-    let mut keys: Vec<String> = vec![collection.to_string()];
+    let owned = |key: &VectorIndexKey| key.collection() == collection;
+    let mut keys = vec![VectorIndexKey::new(collection, "")];
     {
         let indices = vector_state.hnsw_indices.lock_or_recover();
         keys.extend(indices.keys().filter(|k| owned(k)).cloned());
@@ -109,8 +104,10 @@ pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
         keys.extend(evicted.iter().filter(|k| owned(k)).cloned());
     }
     {
-        let configs = vector_state.per_index_config.lock_or_recover();
+        let configs = vector_state.index_configs.lock_or_recover();
         keys.extend(configs.keys().filter(|k| owned(k)).cloned());
+        let primary = vector_state.per_index_config.lock_or_recover();
+        keys.extend(primary.keys().filter(|k| owned(k)).cloned());
     }
     let durable = crate::engine::vector::durable::list_collections(&*vector_state.storage).await?;
     keys.extend(durable.into_iter().filter(|k| owned(k)));
@@ -127,7 +124,7 @@ pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
 /// bucket is loaded back first, so its shape is kept too.
 async fn reset_index<S: StorageEngine>(
     vector_state: &Arc<VectorState<S>>,
-    index_key: &str,
+    index_key: &VectorIndexKey,
 ) -> Result<(), LiteError> {
     {
         let mut indices = lock_resident(vector_state, index_key).await?;
@@ -144,12 +141,13 @@ async fn reset_index<S: StorageEngine>(
         .lock_or_recover()
         .forget_index(index_key);
     vector_state.unloadable.lock_or_recover().remove(index_key);
+    crate::engine::vector::durable::mark_graph_changed(vector_state, index_key);
     crate::engine::vector::sidecar::remove_sidecar(vector_state, index_key).await?;
     // The checkpoint describes the old graph; the next flush writes the
     // empty index in its place.
     vector_state
         .storage
-        .delete(Namespace::Vector, format!("hnsw:{index_key}").as_bytes())
+        .delete(Namespace::Vector, &index_key.checkpoint_key()?)
         .await
 }
 
@@ -190,7 +188,7 @@ mod tests {
     fn live_nodes(engine: &LiteQueryEngine<PagedbStorageMem>) -> usize {
         let indices = engine.vector_state.hnsw_indices.lock_or_recover();
         indices
-            .get(&format!("{COLLECTION}:{FIELD}"))
+            .get(&VectorIndexKey::new(COLLECTION, FIELD))
             .map(|idx| idx.live_count())
             .unwrap_or(0)
     }
@@ -202,7 +200,7 @@ mod tests {
             insert(&engine, id, vec![i as f32, 1.0]).await;
         }
         assert_eq!(live_nodes(&engine), 3);
-        let key = format!("{COLLECTION}:{FIELD}");
+        let key = VectorIndexKey::new(COLLECTION, FIELD);
 
         let r = vector_direct_truncate(&engine, COLLECTION.into(), FIELD.into())
             .await
@@ -241,15 +239,43 @@ mod tests {
         use super::super::common::insert_node;
         let engine = test_engine().await;
         let state = &engine.vector_state;
-        insert_node(state, "docs", "a", &[1.0, 0.0], "test")
-            .await
-            .expect("base");
-        insert_node(state, "docs:emb", "a", &[0.0, 1.0], "test")
-            .await
-            .expect("named");
-        insert_node(state, "docs2", "z", &[1.0, 1.0], "test")
-            .await
-            .expect("other collection");
+        insert_node(
+            state,
+            &VectorIndexKey::new("docs", ""),
+            "a",
+            &[1.0, 0.0],
+            "test",
+        )
+        .await
+        .expect("base");
+        insert_node(
+            state,
+            &VectorIndexKey::new("docs", "emb"),
+            "a",
+            &[0.0, 1.0],
+            "test",
+        )
+        .await
+        .expect("named");
+        insert_node(
+            state,
+            &VectorIndexKey::new("docs2", ""),
+            "z",
+            &[1.0, 1.0],
+            "test",
+        )
+        .await
+        .expect("other collection");
+
+        insert_node(
+            state,
+            &VectorIndexKey::new("docs:emb", ""),
+            "neighbor",
+            &[1.0, 1.0],
+            "test",
+        )
+        .await
+        .expect("colon collection");
 
         clear_collection_indexes(state, "docs")
             .await
@@ -257,18 +283,43 @@ mod tests {
 
         {
             let indices = state.hnsw_indices.lock_or_recover();
-            assert_eq!(indices.get("docs").map(|i| i.live_count()), Some(0));
-            assert_eq!(indices.get("docs:emb").map(|i| i.live_count()), Some(0));
             assert_eq!(
-                indices.get("docs2").map(|i| i.live_count()),
+                indices
+                    .get(&VectorIndexKey::new("docs", ""))
+                    .map(|i| i.live_count()),
+                Some(0)
+            );
+            assert_eq!(
+                indices
+                    .get(&VectorIndexKey::new("docs", "emb"))
+                    .map(|i| i.live_count()),
+                Some(0)
+            );
+            assert_eq!(
+                indices
+                    .get(&VectorIndexKey::new("docs2", ""))
+                    .map(|i| i.live_count()),
                 Some(1),
                 "a collection sharing the prefix is untouched"
+            );
+            assert_eq!(
+                indices
+                    .get(&VectorIndexKey::new("docs:emb", ""))
+                    .map(|i| i.live_count()),
+                Some(1),
+                "the colon collection is untouched"
             );
         }
         let durable = crate::engine::vector::durable::list_collections(&*state.storage)
             .await
             .expect("list");
-        assert_eq!(durable, vec!["docs2".to_string()]);
+        assert_eq!(
+            durable,
+            vec![
+                VectorIndexKey::new("docs2", ""),
+                VectorIndexKey::new("docs:emb", "")
+            ]
+        );
     }
 
     #[tokio::test]

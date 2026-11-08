@@ -23,6 +23,7 @@
 //! FTS indexing, bitemporal history writes, and HNSW inserts run after
 //! the CRDT lock is released — matching the ordering of the single-item path.
 
+use crate::engine::vector::VectorIndexKey;
 use nodedb_fts::UNVERSIONED;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
@@ -94,23 +95,54 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Every embedding must fit its loaded index, or the first embedding
             // bound for the same index when none is loaded. A refusal writes
             // nothing: the check runs before the CRDT upsert and the durable rows.
-            let mut widths_by_index: std::collections::HashMap<&str, Vec<usize>> =
-                std::collections::HashMap::new();
+            let mut widths_by_index: std::collections::HashMap<
+                VectorIndexKey,
+                (usize, Vec<usize>),
+            > = std::collections::HashMap::new();
             for item in items {
                 if let Some(emb) = item.embedding
                     && !emb.is_empty()
                 {
                     widths_by_index
-                        .entry(item.vector_collection)
-                        .or_default()
+                        .entry(VectorIndexKey::new(item.vector_collection, ""))
+                        .or_insert_with(|| (emb.len(), Vec::new()))
+                        .1
                         .push(emb.len());
                 }
             }
-            for (index_key, widths) in &widths_by_index {
+            let mut vector_configs = std::collections::HashMap::new();
+            for (index_key, (dim, widths)) in &widths_by_index {
                 check_insert_widths(&self.vector_state, index_key, widths.iter().copied())
                     .await
                     .map_err(NodeDbError::from)?;
+                vector_configs.insert(
+                    index_key.clone(),
+                    crate::engine::vector::durable::config_for_write(
+                        &self.vector_state,
+                        index_key,
+                        *dim,
+                    )
+                    .await?,
+                );
             }
+            let prepared_vectors = items
+                .iter()
+                .map(|item| {
+                    let Some(embedding) = item.embedding.filter(|embedding| !embedding.is_empty())
+                    else {
+                        return Ok(None);
+                    };
+                    let key = VectorIndexKey::new(item.vector_collection, "");
+                    let config = vector_configs.get(&key).cloned().ok_or_else(|| {
+                        NodeDbError::storage(format!("prepared vector config is missing for {key}"))
+                    })?;
+                    let ops = [
+                        config.put_op(&key)?,
+                        crate::engine::vector::durable::put_op(&key, item.id, embedding)?,
+                    ];
+                    Ok::<_, NodeDbError>(Some((key, config, ops)))
+                })
+                .collect::<NodeDbResult<Vec<_>>>()?;
 
             // A batch may write bitemporal collections: hold off any index build
             // reading history until every item's history version is written.
@@ -200,7 +232,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Post-lock work: bitemporal history + FTS + HNSW (matches single-item ordering).
             let now_ms = now_millis_i64();
 
-            for ((item, (doc_id, _, _)), body) in items.iter().zip(&resolved).zip(&history_bodies) {
+            for (((item, (doc_id, _, _)), body), prepared_vector) in items
+                .iter()
+                .zip(&resolved)
+                .zip(&history_bodies)
+                .zip(prepared_vectors)
+            {
                 // The text index writes at the version's ordinal.
                 let text_ordinal = if let Some(body) = body {
                     // Each item takes its own ordinal: two items of one
@@ -225,19 +262,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 // vector is persisted in the same write that makes the document
                 // durable, so the in-memory HNSW below is a derived index rather
                 // than the only copy.
-                if let Some(embedding) = item.embedding
-                    && !embedding.is_empty()
-                {
-                    let op = crate::engine::vector::durable::put_op(
-                        item.vector_collection,
-                        item.id,
-                        embedding,
-                    );
+                let vector_key = if let Some((key, config, ops)) = prepared_vector {
                     self.storage
-                        .batch_write(std::slice::from_ref(&op))
+                        .batch_write(&ops)
                         .await
                         .map_err(NodeDbError::storage)?;
-                }
+                    config.publish(&self.vector_state, &key);
+                    Some(key)
+                } else {
+                    None
+                };
 
                 self.index_document_text_at(
                     item.doc_collection,
@@ -247,26 +281,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )?;
                 self.index_document_sparse(item.doc_collection, doc_id, &item.doc.fields);
 
-                if let Some(embedding) = item.embedding
-                    && !embedding.is_empty()
-                {
+                if let (Some(embedding), Some(vector_key)) = (item.embedding, vector_key) {
                     // Replaces the node the id held before, including one bound
                     // earlier in this batch, so the id stays one node.
-                    let internal_id = upsert_node(
-                        &self.vector_state,
-                        item.vector_collection,
-                        item.id,
-                        embedding,
-                    )
-                    .await
-                    .map_err(NodeDbError::from)?;
-                    encode_sidecar(
-                        &self.vector_state,
-                        item.vector_collection,
-                        internal_id,
-                        embedding,
-                    )
-                    .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
+                    let internal_id =
+                        upsert_node(&self.vector_state, &vector_key, item.id, embedding)
+                            .await
+                            .map_err(NodeDbError::from)?;
+                    encode_sidecar(&self.vector_state, &vector_key, internal_id, embedding)
+                        .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
 
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(q) = &self.vector_outbound {

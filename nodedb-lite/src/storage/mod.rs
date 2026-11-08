@@ -11,6 +11,7 @@ pub mod engine;
 pub mod fts_segment_ext;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod graph_segment_ext;
+pub(crate) mod index_identity;
 pub mod pagedb_storage;
 #[cfg(not(target_arch = "wasm32"))]
 mod pagedb_storage_columnar;

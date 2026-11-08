@@ -6,7 +6,7 @@
 //! Origin gives each refusal.
 
 use nodedb_client::NodeDb;
-use nodedb_lite::storage::engine::StorageEngine;
+use nodedb_lite::storage::engine::{StorageEngine, WriteOp};
 use nodedb_lite::{Encryption, NodeDbLite, PagedbStorageDefault, PagedbStorageMem};
 use nodedb_types::Namespace;
 use nodedb_types::document::Document;
@@ -160,10 +160,35 @@ async fn a_restart_keeps_the_set_and_the_index_rebuilds() {
         let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
             .await
             .expect("open storage to drop the spatial checkpoint");
-        storage
-            .delete(Namespace::Spatial, b"spatial:_collections")
-            .await
-            .expect("drop the spatial checkpoint list");
+        // Removing only the catalog corrupts the atomic checkpoint. Remove all KV
+        // records to model absence; unreferenced native objects remain inactive.
+        let mut cursor = None;
+        let mut removed = 0;
+        loop {
+            let keys = storage
+                .scan_keys_range(Namespace::Spatial, cursor.as_deref(), None, 128)
+                .await
+                .expect("read spatial checkpoint keys");
+            let Some(mut last) = keys.last().cloned() else {
+                break;
+            };
+            last.push(0);
+            cursor = Some(last);
+            let ops: Vec<_> = keys
+                .into_iter()
+                .map(|key| WriteOp::Delete {
+                    ns: Namespace::Spatial,
+                    key,
+                })
+                .collect();
+            removed += ops.len();
+            storage
+                .batch_write(&ops)
+                .await
+                .expect("remove complete spatial checkpoint");
+        }
+        assert!(removed > 0, "the flushed spatial checkpoint existed");
+        assert_eq!(storage.count(Namespace::Spatial).await.unwrap(), 0);
     }
 
     let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)

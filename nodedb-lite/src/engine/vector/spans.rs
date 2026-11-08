@@ -58,7 +58,7 @@ pub struct IndexSpans {
 pub type PersistedSpan = (u32, String, i64, Option<i64>);
 
 /// The persisted spans of every index: `(index_key, spans)`.
-pub type PersistedSpans = Vec<(String, Vec<PersistedSpan>)>;
+pub type PersistedSpans = Vec<(crate::engine::vector::VectorIndexKey, Vec<PersistedSpan>)>;
 
 impl IndexSpans {
     /// Record `node` as inserted for `doc_id` at `sys_from`.
@@ -139,7 +139,7 @@ impl IndexSpans {
         self.spans.is_empty()
     }
 
-    fn to_entries(&self) -> Vec<PersistedSpan> {
+    pub(crate) fn to_entries(&self) -> Vec<PersistedSpan> {
         let mut entries: Vec<PersistedSpan> = self
             .spans
             .iter()
@@ -149,7 +149,7 @@ impl IndexSpans {
         entries
     }
 
-    fn from_entries(entries: Vec<PersistedSpan>) -> Self {
+    pub(crate) fn from_entries(entries: Vec<PersistedSpan>) -> Self {
         let spans = entries
             .into_iter()
             .map(|(node, doc_id, sys_from, sys_to)| {
@@ -170,34 +170,52 @@ impl IndexSpans {
 /// The spans of every HNSW index, keyed by index key.
 #[derive(Debug, Default, Clone)]
 pub struct VectorSpans {
-    indexes: HashMap<String, IndexSpans>,
+    indexes: HashMap<crate::engine::vector::VectorIndexKey, IndexSpans>,
 }
 
 impl VectorSpans {
+    pub(crate) fn replace_index(
+        &mut self,
+        key: &crate::engine::vector::VectorIndexKey,
+        spans: IndexSpans,
+    ) {
+        if spans.is_empty() {
+            self.indexes.remove(key);
+        } else {
+            self.indexes.insert(key.clone(), spans);
+        }
+    }
     /// The spans of `index_key`, when it holds any.
-    pub fn index(&self, index_key: &str) -> Option<&IndexSpans> {
+    pub fn index(&self, index_key: &crate::engine::vector::VectorIndexKey) -> Option<&IndexSpans> {
         self.indexes.get(index_key)
     }
 
     /// The spans of `index_key`, created empty on first use.
-    pub fn index_entry(&mut self, index_key: &str) -> &mut IndexSpans {
+    pub fn index_entry(
+        &mut self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+    ) -> &mut IndexSpans {
         self.indexes.entry(index_key.to_owned()).or_default()
     }
 
     /// Drop every span of `index_key`. A dropped, truncated, or rebuilt
     /// index renumbers or loses its nodes, so its spans name no node.
-    pub fn forget_index(&mut self, index_key: &str) {
+    pub fn forget_index(&mut self, index_key: &crate::engine::vector::VectorIndexKey) {
         self.indexes.remove(index_key);
     }
 
     /// Every index key holding spans.
-    pub fn index_keys(&self) -> Vec<String> {
+    pub fn index_keys(&self) -> Vec<crate::engine::vector::VectorIndexKey> {
         self.indexes.keys().cloned().collect()
     }
 
     /// Purge `index_key` below `horizon`, as [`IndexSpans::purge_below`]
     /// does. An index left without spans leaves the map.
-    pub fn purge_below(&mut self, index_key: &str, horizon: i64) -> usize {
+    pub fn purge_below(
+        &mut self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        horizon: i64,
+    ) -> usize {
         let Some(spans) = self.indexes.get_mut(index_key) else {
             return 0;
         };
@@ -232,6 +250,7 @@ impl VectorSpans {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::vector::VectorIndexKey;
 
     #[test]
     fn a_span_is_visible_from_its_insert_until_its_end() {
@@ -277,14 +296,24 @@ mod tests {
     #[test]
     fn entries_round_trip() {
         let mut all = VectorSpans::default();
-        all.index_entry("c").record_live(1, "a", 10);
-        all.index_entry("c").end(1, "a", 20);
-        all.index_entry("c:f").record_live(0, "b", 5);
+        all.index_entry(&VectorIndexKey::new("c", ""))
+            .record_live(1, "a", 10);
+        all.index_entry(&VectorIndexKey::new("c", ""))
+            .end(1, "a", 20);
+        all.index_entry(&VectorIndexKey::new("c", "f"))
+            .record_live(0, "b", 5);
         let back = VectorSpans::from_entries(all.to_entries());
         assert_eq!(back.to_entries(), all.to_entries());
-        assert_eq!(back.index("c").and_then(|s| s.ended_doc(1)), Some("a"));
+        assert_eq!(
+            back.index(&VectorIndexKey::new("c", ""))
+                .and_then(|s| s.ended_doc(1)),
+            Some("a")
+        );
         let mut purged = back;
-        assert_eq!(purged.purge_below("c", 25), 1);
-        assert!(purged.index("c").is_none(), "an empty index leaves the map");
+        assert_eq!(purged.purge_below(&VectorIndexKey::new("c", ""), 25), 1);
+        assert!(
+            purged.index(&VectorIndexKey::new("c", "")).is_none(),
+            "an empty index leaves the map"
+        );
     }
 }

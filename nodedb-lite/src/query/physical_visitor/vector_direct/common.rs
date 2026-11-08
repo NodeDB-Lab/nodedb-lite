@@ -6,6 +6,7 @@
 //! through `vector_id_map`, and the payload row in the CRDT store, which is
 //! what `SELECT`, RETURNING, and predicate targeting read.
 
+use crate::engine::vector::VectorIndexKey;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -14,8 +15,8 @@ use nodedb_types::value::Value;
 
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::vector::VectorState;
-use crate::engine::vector::nodes::{encode_sidecar, unbind_node, upsert_node};
-use crate::engine::vector::resident::{check_insert_widths, lock_resident};
+use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
+use crate::engine::vector::resident::check_insert_widths;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::nodedb::convert::{loro_value_to_document, value_to_loro};
@@ -30,12 +31,8 @@ pub(super) type StoredRow = (String, HashMap<String, Value>);
 pub(super) use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
 
 /// The HNSW bucket a `(collection, field)` pair writes into.
-pub(super) fn index_key(collection: &str, field: &str) -> String {
-    if field.is_empty() {
-        collection.to_string()
-    } else {
-        format!("{collection}:{field}")
-    }
+pub(super) fn index_key(collection: &str, field: &str) -> VectorIndexKey {
+    VectorIndexKey::new(collection, field)
 }
 
 /// The row identity a direct write carries. Lite binds no surrogate to a
@@ -60,47 +57,83 @@ pub(super) fn decode_payload(payload: &[u8]) -> Result<HashMap<String, Value>, L
     })
 }
 
-/// Tombstone the live node bound to `doc_id`, drop its id-map entry and
-/// codec sidecar code. An evicted index is loaded back first: a tombstone it
-/// missed would bring the vector back. Returns whether a live node existed.
-/// Fails when loading the index fails.
-pub(in crate::query::physical_visitor) async fn remove_live_node<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    index_key: &str,
-    doc_id: &str,
-) -> Result<bool, LiteError> {
-    // Lock order matches the search path: indices, then the id map.
-    let mut indices = lock_resident(vector_state, index_key).await?;
-    let Some(index) = indices.get_mut(index_key) else {
-        return Ok(false);
-    };
-    Ok(unbind_node(vector_state, Some(index), index_key, doc_id).is_some())
-}
-
 /// Make `embedding` durable for `doc_id`, insert it into the HNSW index,
 /// bind the node in the id map, and encode it into the codec sidecar when
 /// one is installed. The node `doc_id` held before is tombstoned, so the id
 /// keeps one live node. Returns the internal node id.
 pub(super) async fn insert_node<S: StorageEngine>(
     vector_state: &Arc<VectorState<S>>,
-    index_key: &str,
+    index_key: &VectorIndexKey,
     doc_id: &str,
     embedding: &[f32],
     op_name: &str,
+) -> Result<u32, LiteError> {
+    insert_node_config(vector_state, index_key, doc_id, embedding, op_name, None).await
+}
+
+pub(super) async fn insert_node_with_primary<S: StorageEngine>(
+    vector_state: &Arc<VectorState<S>>,
+    index_key: &VectorIndexKey,
+    doc_id: &str,
+    embedding: &[f32],
+    op_name: &str,
+    primary: &nodedb_types::collection_config::VectorPrimaryConfig,
+) -> Result<u32, LiteError> {
+    insert_node_config(
+        vector_state,
+        index_key,
+        doc_id,
+        embedding,
+        op_name,
+        Some(primary),
+    )
+    .await
+}
+
+async fn insert_node_config<S: StorageEngine>(
+    vector_state: &Arc<VectorState<S>>,
+    index_key: &VectorIndexKey,
+    doc_id: &str,
+    embedding: &[f32],
+    op_name: &str,
+    primary: Option<&nodedb_types::collection_config::VectorPrimaryConfig>,
 ) -> Result<u32, LiteError> {
     // A vector of another width than the index, loaded back if it was
     // evicted, is refused before its durable row is written.
     check_insert_widths(vector_state, index_key, [embedding.len()]).await?;
     // Durable row first: it is the source of truth both the in-memory index
     // and the pagedb segment are rebuilt from.
-    let op = crate::engine::vector::durable::put_op(index_key, doc_id, embedding);
+    let config = match primary {
+        Some(primary) => {
+            crate::engine::vector::durable::config_for_write_with_primary(
+                vector_state,
+                index_key,
+                embedding.len(),
+                primary,
+            )
+            .await?
+        }
+        None => {
+            crate::engine::vector::durable::config_for_write(
+                vector_state,
+                index_key,
+                embedding.len(),
+            )
+            .await?
+        }
+    };
+    let ops = [
+        config.put_op(index_key)?,
+        crate::engine::vector::durable::put_op(index_key, doc_id, embedding)?,
+    ];
     vector_state
         .storage
-        .batch_write(std::slice::from_ref(&op))
+        .batch_write(&ops)
         .await
         .map_err(|e| LiteError::Storage {
             detail: format!("{op_name}: durable vector write failed: {e}"),
         })?;
+    config.publish(vector_state, index_key);
     let internal_id = upsert_node(vector_state, index_key, doc_id, embedding).await?;
     encode_sidecar(vector_state, index_key, internal_id, embedding).map_err(|e| {
         LiteError::BadRequest {
@@ -110,17 +143,17 @@ pub(super) async fn insert_node<S: StorageEngine>(
     Ok(internal_id)
 }
 
-/// Remove the durable vector of `doc_id`.
+/// Commit the source deletion, then tombstone its checked live node.
 pub(super) async fn remove_durable<S: StorageEngine>(
-    vector_state: &VectorState<S>,
-    index_key: &str,
+    vector_state: &Arc<VectorState<S>>,
+    index_key: &VectorIndexKey,
     doc_id: &str,
     op_name: &str,
-) -> Result<(), LiteError> {
-    crate::engine::vector::durable::remove(&*vector_state.storage, index_key, doc_id)
+) -> Result<Option<u32>, LiteError> {
+    crate::engine::vector::durable::remove_with_config(vector_state, index_key, doc_id)
         .await
-        .map_err(|e| LiteError::Storage {
-            detail: format!("{op_name}: durable vector remove failed: {e}"),
+        .map_err(|error| LiteError::Storage {
+            detail: format!("{op_name}: durable vector remove failed: {error}"),
         })
 }
 

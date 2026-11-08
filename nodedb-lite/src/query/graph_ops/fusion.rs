@@ -8,6 +8,7 @@
 //! - Two-source (vector + graph expansion): `bm25_query` is `None`.
 //! - Degenerate (pure vector top-k): `expansion_depth == 0` and no BM25.
 
+use crate::engine::vector::VectorIndexKey;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -85,11 +86,7 @@ pub async fn rag_fusion<S: StorageEngine>(
         .await;
     }
 
-    let index_key = if vector_field.is_empty() {
-        collection.to_string()
-    } else {
-        format!("{collection}:{vector_field}")
-    };
+    let index_key = VectorIndexKey::new(collection, vector_field);
 
     // Step 1: ANN vector search.
     let vector_results = run_vector_search(
@@ -240,11 +237,7 @@ async fn pure_vector_path<S: StorageEngine>(
     query_vector: &[f32],
     final_top_k: usize,
 ) -> Result<QueryResult, LiteError> {
-    let index_key = if vector_field.is_empty() {
-        collection.to_string()
-    } else {
-        format!("{collection}:{vector_field}")
-    };
+    let index_key = VectorIndexKey::new(collection, vector_field);
 
     let results = run_vector_search(
         vector_state,

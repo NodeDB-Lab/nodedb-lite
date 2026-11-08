@@ -7,6 +7,8 @@ mod constructors;
 mod fts_keys_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod history_keys_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod overlay_keys_support;
 // Sync outbound queue wiring is native-only — Lite's sync path is compiled
 // out entirely on wasm32, so this whole module would otherwise be dead code.
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,3 +20,7 @@ mod recovery;
 mod restore;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sparse_keys_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod spatial_keys_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod vector_keys_tests;

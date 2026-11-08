@@ -99,6 +99,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
             Self::restore_sparse_indices(&storage).await?;
         let (fts_manager, fts_checkpoint_complete) =
             Self::restore_fts_indices(&storage, &governor).await?;
+        let (hnsw_map, hnsw_id_map, hnsw_spans, hnsw_configs) =
+            Self::restore_hnsw_indices(&storage).await?;
+        let spatial_memory = nodedb_mem::ScopedMemory::new(
+            Arc::clone(&governor),
+            nodedb_types::DatabaseId::DEFAULT,
+            nodedb_types::TenantId::new(0),
+            nodedb_mem::EngineId::Spatial,
+        );
+        let (spatial_manager, spatial_checkpoint_present) =
+            Self::restore_spatial_indices(&storage, &spatial_memory).await?;
+        let spatial = Arc::new(Mutex::new(spatial_manager));
 
         // ── Restore Lite identity + CRDT state (snapshots, bitemporal
         // backfill, pending deltas, partial-flush safety, legacy CSR cleanup) ──
@@ -113,20 +124,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             nodedb_mem::EngineId::Graph,
         );
         let csr = Self::restore_csr_indices(&storage, &graph_memory).await?;
-
-        // ── Restore HNSW indices, id_map, and node spans ──
-        let (hnsw_map, hnsw_id_map, hnsw_spans) = Self::restore_hnsw_indices(&storage).await?;
-
-        // ── Restore spatial indices ──
-        let spatial_memory = nodedb_mem::ScopedMemory::new(
-            Arc::clone(&governor),
-            nodedb_types::DatabaseId::DEFAULT,
-            nodedb_types::TenantId::new(0),
-            nodedb_mem::EngineId::Spatial,
-        );
-        let spatial = Arc::new(Mutex::new(
-            Self::restore_spatial_indices(&storage, &spatial_memory).await,
-        ));
 
         // ── Restore strict document engine ──
         let strict = StrictEngine::restore(Arc::clone(&storage))
@@ -186,6 +183,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             indices: hnsw_map,
             id_map: hnsw_id_map,
             spans: hnsw_spans,
+            configs: hnsw_configs,
             memory: vector_memory,
         }));
         let fts_state = Arc::new(FtsState::from_restored(fts_manager));
@@ -365,11 +363,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             db.fts_state.mark_checkpoint_trusted();
         }
 
-        // Rebuild spatial indices if restore produced empty trees.
-        // The R-tree checkpoint only stores bounding boxes, not doc IDs.
-        // A full rebuild from CRDT documents ensures doc_to_entry is correct.
-        let spatial_empty = db.spatial.lock_or_recover().is_empty();
-        if spatial_empty {
+        if !spatial_checkpoint_present {
             db.rebuild_spatial_indices();
         }
 

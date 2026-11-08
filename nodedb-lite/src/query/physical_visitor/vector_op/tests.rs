@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::engine::vector::VectorIndexKey;
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::VectorOp;
@@ -154,7 +155,9 @@ async fn vector_op_insert_routes_to_vector_insert_impl() {
     let result = fut.await.expect("Insert should succeed");
     assert_eq!(result.rows_affected, 1);
     let indices = engine.vector_state.hnsw_indices.lock().unwrap();
-    let idx = indices.get("col").expect("index 'col' should exist");
+    let idx = indices
+        .get(&VectorIndexKey::new("col", ""))
+        .expect("index 'col' should exist");
     assert_eq!(idx.len(), 1, "HNSW index should have exactly one node");
 }
 
@@ -188,7 +191,9 @@ async fn vector_op_delete_by_vector_id_round_trip() {
     assert_eq!(result.rows_affected, 1);
 
     let indices = engine.vector_state.hnsw_indices.lock().unwrap();
-    let idx = indices.get("col").expect("index 'col' must still exist");
+    let idx = indices
+        .get(&VectorIndexKey::new("col", ""))
+        .expect("index 'col' must still exist");
     assert_eq!(
         idx.live_count(),
         0,

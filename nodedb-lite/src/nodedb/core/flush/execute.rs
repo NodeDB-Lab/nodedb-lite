@@ -53,6 +53,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // persist KV `put`s, contradicting "persist all in-memory state".
         self.kv_flush_inner().await?;
 
+        let vector_keys: Vec<_> = self
+            .vector_state
+            .index_configs
+            .lock_or_recover()
+            .keys()
+            .cloned()
+            .collect();
+        for key in vector_keys {
+            crate::engine::vector::durable::check_source_authority(&self.vector_state, &key)
+                .await?;
+        }
+
         // ── Vector and R-tree version purge ──────────────────────────────────
         // Runs before the index checkpoints below, so they persist the purged
         // history.
@@ -162,7 +174,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             (persisted, written_deltas, retired_deltas, index_flush)
         };
 
-        let jobs = self.stage_indexes(&mut ops)?;
+        let mut jobs = self.stage_indexes(&mut ops)?;
+        super::segments::write_vector_backings(self.storage.as_ref(), &mut jobs).await?;
         self.storage
             .batch_write(&ops)
             .await
@@ -179,6 +192,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             crdt.mark_pending_retirements_persisted(retired_deltas);
         }
         self.query_engine.indexes.mark_flushed(index_flush);
+        super::segments::publish_vectors(&self.vector_state, &mut jobs);
 
         #[cfg(not(target_arch = "wasm32"))]
         super::segments::write_segments(self.storage.as_ref(), jobs).await?;
@@ -187,7 +201,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // ── Persist spatial indices (separate batch — includes docmap) ────────
         let (spatial_checkpoints, spatial_doc_to_entry, spatial_next_id) =
-            self.spatial.lock_or_recover().checkpoint_data();
+            self.spatial.lock_or_recover().checkpoint_data()?;
         crate::engine::spatial::checkpoint::flush_spatial(
             self.storage.as_ref(),
             &spatial_checkpoints,

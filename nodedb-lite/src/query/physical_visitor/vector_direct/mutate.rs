@@ -20,7 +20,7 @@ use crate::storage::engine::StorageEngine;
 use super::super::adapter::LitePhysicalFut;
 use super::common::{
     EMBEDDING_DIM_FIELD, StoredRow, apply_patch, delete_row, index_key, insert_node, read_all_rows,
-    read_row, remove_durable, remove_live_node, write_row,
+    read_row, remove_durable, write_row,
 };
 
 /// The stored rows a write targets, as `(doc_id, row)`.
@@ -93,8 +93,8 @@ where
             let hits = resolve_targets(&crdt, &collection, &targets, &engine.crs_context())?;
             let mut removed = 0u64;
             for (doc_id, _) in hits {
-                remove_live_node(&vector_state, &key, &doc_id).await?;
                 remove_durable(&vector_state, &key, &doc_id, "DirectDelete").await?;
+
                 if delete_row(&crdt, &collection, &doc_id, "DirectDelete")? {
                     removed += 1;
                 }

@@ -50,7 +50,7 @@ pub(crate) struct AnnTuning<'a> {
 /// `"collection:field_name"`). `collection` is the CRDT collection name
 /// used to fetch metadata.
 pub(crate) struct VectorSearchRequest<'a> {
-    pub index_key: &'a str,
+    pub index_key: &'a crate::engine::vector::VectorIndexKey,
     pub collection: &'a str,
     pub query: &'a [f32],
     pub k: usize,

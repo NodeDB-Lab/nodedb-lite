@@ -3,25 +3,51 @@
 //! Persist vector payloads and graph adjacency segments.
 
 use super::indexes::IndexJobs;
-use crate::{engine::vector::segment::segment_payload, storage::engine::StorageEngine};
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::engine::vector::segment::segment_payload;
+use crate::storage::engine::StorageEngine;
+#[cfg(not(target_arch = "wasm32"))]
+use nodedb_types::error::NodeDbError;
+use nodedb_types::error::NodeDbResult;
 
+/// Backings become durable before any graph head can reference them.
+pub(super) async fn write_vector_backings<S: StorageEngine>(
+    storage: &S,
+    jobs: &mut IndexJobs,
+) -> NodeDbResult<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(ext) = storage.as_vector_segment_ext() {
+        for (key, prepared) in &mut jobs.vectors {
+            let Some(name) = &prepared.backing_name else {
+                continue;
+            };
+            let sources = std::mem::take(&mut prepared.sources);
+            if let Some((dim, vectors, surrogates)) = segment_payload(storage, key, sources).await?
+            {
+                ext.write_vector_segment(name, dim, &vectors, &surrogates)
+                    .await?;
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (storage, jobs);
+    Ok(())
+}
+
+pub(super) fn publish_vectors<S: StorageEngine>(
+    state: &crate::engine::vector::VectorState<S>,
+    jobs: &mut IndexJobs,
+) {
+    for (key, prepared) in std::mem::take(&mut jobs.vectors) {
+        prepared.publish(state, &key);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn write_segments<S: StorageEngine>(
     storage: &S,
     jobs: IndexJobs,
 ) -> NodeDbResult<()> {
-    if let Some(ext) = storage.as_vector_segment_ext() {
-        for (name, sources) in jobs.vectors {
-            if let Some((dim, vectors, surrogates)) = segment_payload(storage, &name, sources)
-                .await
-                .map_err(NodeDbError::from)?
-            {
-                ext.write_vector_segment(&name, dim, &vectors, &surrogates)
-                    .await
-                    .map_err(NodeDbError::from)?;
-            }
-        }
-    }
     if let Some(ext) = storage.as_graph_segment_ext() {
         for (name, checkpoint) in jobs.csr {
             ext.write_graph_segment(&name, &checkpoint)
@@ -32,9 +58,13 @@ pub(super) async fn write_segments<S: StorageEngine>(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::engine::vector::{
+        VectorIndexKey,
+        checkpoint::{backing_name, decode_checkpoint},
+    };
     use crate::{
         PagedbStorageMem,
         config::LiteConfig,
@@ -232,10 +262,20 @@ mod tests {
             assert!(db.flush().await.unwrap_err().to_string().contains(expected));
             mode.store(0, Ordering::Relaxed);
             db.flush().await.unwrap();
+            let key = VectorIndexKey::new("vectors", "");
+            let raw_key = key.checkpoint_key().unwrap();
+            let envelope = db
+                .storage
+                .get(Namespace::Vector, &raw_key)
+                .await
+                .unwrap()
+                .unwrap();
+            let checkpoint = decode_checkpoint(&raw_key, &envelope).unwrap();
+            let name = backing_name(&key, &checkpoint.stamp).unwrap();
             assert!(
                 db.storage
                     .inner
-                    .open_vector_segment("vectors")
+                    .open_vector_segment(&name)
                     .await
                     .unwrap()
                     .is_some()
@@ -257,9 +297,13 @@ mod tests {
         db.vector_insert("vectors", "a", &[1.0, 2.0], None)
             .await
             .unwrap();
-        crate::engine::vector::durable::remove(&db.storage.inner, "vectors", "a")
-            .await
-            .unwrap();
+        crate::engine::vector::durable::remove(
+            &db.storage.inner,
+            &VectorIndexKey::new("vectors", ""),
+            "a",
+        )
+        .await
+        .unwrap();
         let error = db.flush().await.unwrap_err();
         assert!(error.to_string().contains("no durable row"));
     }

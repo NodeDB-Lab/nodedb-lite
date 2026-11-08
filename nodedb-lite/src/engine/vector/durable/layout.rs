@@ -1,75 +1,56 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Key layout of the durable per-document vector rows.
-//!
-//! Key: `vr:` + the index key's byte length as 8 lowercase hex digits + the
-//! index key + the document id. The index key is `"{collection}"` for a base
-//! vector and `"{collection}:{field}"` for a named one. The length prefix
-//! fixes where the index key ends, so no index key is a key prefix of
-//! another: `chat`, `chat2` and `chat:emb` each scan only their own rows,
-//! whatever bytes the document ids contain.
-//!
-//! The `vr:` prefix is disjoint from the other keys in `Namespace::Vector`
-//! (`hnsw:<name>` checkpoints, `hnsw_id_map`, `sidecar:<name>`), and from the
-//! earlier `v:<index_key>:<doc_id>` layout that `migrate` rewrites.
+//! Durable vector rows use one canonical index label and one document identity.
 
-/// Key prefix of every row in the current layout.
+use crate::engine::vector::VectorIndexKey;
+use crate::error::LiteError;
+
 pub(crate) const ROW_PREFIX: &str = "vr:";
-
-/// Key prefix of every row in the earlier, ambiguous layout.
-pub(crate) const LEGACY_ROW_PREFIX: &str = "v:";
-
-/// Hex digits of the index-key length field.
 const LEN_DIGITS: usize = 8;
 
-/// Key-space prefix of one index's rows.
-pub(crate) fn index_prefix(index_key: &str) -> Vec<u8> {
-    format!("{ROW_PREFIX}{:08x}{index_key}", index_key.len()).into_bytes()
+pub(crate) fn index_prefix(index_key: &VectorIndexKey) -> Result<Vec<u8>, LiteError> {
+    let name = index_key.storage_name()?;
+    let length = u32::try_from(name.len()).map_err(|_| LiteError::BadRequest {
+        detail: "vector index label exceeds u32 bytes; choose shorter collection and field names"
+            .into(),
+    })?;
+    Ok(format!("{ROW_PREFIX}{length:08x}{name}").into_bytes())
 }
 
-/// Durable key of one document's vector in one index.
-pub(crate) fn key(index_key: &str, doc_id: &str) -> Vec<u8> {
-    let mut k = index_prefix(index_key);
-    k.extend_from_slice(doc_id.as_bytes());
-    k
+pub(crate) fn key(index_key: &VectorIndexKey, doc_id: &str) -> Result<Vec<u8>, LiteError> {
+    let mut key = index_prefix(index_key)?;
+    key.extend_from_slice(doc_id.as_bytes());
+    Ok(key)
 }
 
-/// Split a current-layout key into `(index_key, doc_id)`. `None` for a key
-/// of another layout or a malformed one.
-pub(crate) fn parse_key(row_key: &[u8]) -> Option<(&str, &str)> {
+pub(crate) fn parse_key(row_key: &[u8]) -> Option<(VectorIndexKey, &str)> {
     let rest = row_key.strip_prefix(ROW_PREFIX.as_bytes())?;
-    let len_field = std::str::from_utf8(rest.get(..LEN_DIGITS)?).ok()?;
-    let len = usize::from_str_radix(len_field, 16).ok()?;
+    let length_bytes = rest.get(..LEN_DIGITS)?;
+    if !length_bytes
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return None;
+    }
+    let length = usize::from_str_radix(std::str::from_utf8(length_bytes).ok()?, 16).ok()?;
     let body = rest.get(LEN_DIGITS..)?;
-    let index_key = std::str::from_utf8(body.get(..len)?).ok()?;
-    let doc_id = std::str::from_utf8(body.get(len..)?).ok()?;
-    Some((index_key, doc_id))
+    let name = std::str::from_utf8(body.get(..length)?).ok()?;
+    let identity = VectorIndexKey::from_storage_name(name).ok()?;
+    let doc_id = std::str::from_utf8(body.get(length..)?).ok()?;
+    Some((identity, doc_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn keys_round_trip_with_separators_in_ids() {
-        let k = key("chat:emb", "a:b");
-        assert_eq!(parse_key(&k), Some(("chat:emb", "a:b")));
-    }
-
-    #[test]
-    fn base_and_named_prefixes_do_not_alias() {
-        let base = index_prefix("chat");
-        assert!(!key("chat:emb", "b").starts_with(&base));
-        assert!(!key("chat2", "b").starts_with(&base));
-        assert!(key("chat", "emb:b").starts_with(&base));
-    }
-
-    #[test]
-    fn prefix_is_disjoint_from_other_vector_keys() {
-        let k = key("entries", "abc");
-        assert!(!k.starts_with(b"hnsw:"));
-        assert!(!k.starts_with(LEGACY_ROW_PREFIX.as_bytes()));
-        assert_ne!(k.as_slice(), b"hnsw_id_map");
-        assert_eq!(parse_key(b"v:entries:abc"), None);
+    fn component_pairs_and_document_ids_keep_exact_ownership() {
+        let field = VectorIndexKey::new("a", "b");
+        let collection = VectorIndexKey::new("a:b", "");
+        let key = key(&field, "x:y\0z").unwrap();
+        assert_eq!(parse_key(&key), Some((field.clone(), "x:y\0z")));
+        assert!(!key.starts_with(&index_prefix(&collection).unwrap()));
+        assert!(parse_key(b"vr:00000001ax").is_none());
+        assert!(parse_key(b"v:a:b:x").is_none());
     }
 }

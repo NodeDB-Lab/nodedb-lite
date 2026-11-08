@@ -2,6 +2,7 @@
 
 //! Combined document and vector source mutations.
 
+use crate::engine::vector::VectorIndexKey;
 use nodedb_fts::UNVERSIONED;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
@@ -34,10 +35,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
+            let vector_key = VectorIndexKey::new(vector_collection, "");
             use crate::engine::crdt::{CrdtRowOp, CrdtRowWrite};
             use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
             use crate::engine::vector::resident::check_insert_widths;
             use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
+
+            let prepared_vector = if embedding.is_empty() {
+                None
+            } else {
+                check_insert_widths(&self.vector_state, &vector_key, [embedding.len()]).await?;
+                let config = crate::engine::vector::durable::config_for_write(
+                    &self.vector_state,
+                    &vector_key,
+                    embedding.len(),
+                )
+                .await?;
+                let ops = [
+                    config.put_op(&vector_key)?,
+                    crate::engine::vector::durable::put_op(&vector_key, id, embedding)?,
+                ];
+                Some((config, ops))
+            };
 
             let doc_id = if doc.id.is_empty() {
                 nodedb_types::id_gen::uuid_v7()
@@ -126,17 +145,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // being the only copy meant an unreadable one was unrecoverable.
             // Written BEFORE the in-memory index below so the durable row can
             // never be the thing that is missing after a crash.
-            if !embedding.is_empty() {
-                // A vector of another width than the loaded index is refused
-                // before its durable row is written.
-                check_insert_widths(&self.vector_state, vector_collection, [embedding.len()])
-                    .await
-                    .map_err(NodeDbError::from)?;
-                let op = crate::engine::vector::durable::put_op(vector_collection, id, embedding);
+            if let Some((config, ops)) = prepared_vector {
                 self.storage
-                    .batch_write(std::slice::from_ref(&op))
+                    .batch_write(&ops)
                     .await
                     .map_err(NodeDbError::storage)?;
+                config.publish(&self.vector_state, &vector_key);
             }
 
             self.index_document_text_at(doc_collection, &doc_id, &doc.fields, text_ordinal)?;
@@ -145,16 +159,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // HNSW insert (no CRDT lock needed — vector_state uses its own locks).
             if !embedding.is_empty() {
                 // Replaces the node `id` held before, so the id stays one node.
-                let internal_id = upsert_node(&self.vector_state, vector_collection, id, embedding)
+                let internal_id = upsert_node(&self.vector_state, &vector_key, id, embedding)
                     .await
                     .map_err(NodeDbError::from)?;
-                encode_sidecar(
-                    &self.vector_state,
-                    vector_collection,
-                    internal_id,
-                    embedding,
-                )
-                .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
+                encode_sidecar(&self.vector_state, &vector_key, internal_id, embedding)
+                    .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
 
                 #[cfg(not(target_arch = "wasm32"))]
                 if sync_doc && let Some(q) = &self.vector_outbound {

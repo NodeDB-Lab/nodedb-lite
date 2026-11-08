@@ -35,7 +35,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut collections: HashMap<String, bool> = HashMap::new();
         let names = vector_keys
             .iter()
-            .map(|key| vector_collection(key.as_str()))
+            .map(|key| key.collection())
             .chain(tree_keys.iter().map(|(collection, _)| collection.as_str()))
             .chain(text_collections.iter().map(String::as_str));
         for name in names {
@@ -54,11 +54,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let horizon = system_ordinal_now();
         let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
         let mut vector_purged = 0;
+        let mut changed_vectors = Vec::new();
         {
             let mut spans = self.vector_state.node_spans.lock_or_recover();
-            for key in vector_keys.iter().filter(|k| purges(vector_collection(k))) {
-                vector_purged += spans.purge_below(key, horizon);
+            for key in vector_keys.iter().filter(|k| purges(k.collection())) {
+                let count = spans.purge_below(key, horizon);
+                vector_purged += count;
+                if count != 0 {
+                    changed_vectors.push(key.clone());
+                }
             }
+        }
+        for key in changed_vectors {
+            crate::engine::vector::durable::mark_graph_changed(&self.vector_state, &key);
         }
         let mut tree_purged = 0;
         {
@@ -104,12 +112,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         Ok(())
     }
-}
-
-/// The collection of an HNSW index key: `"{collection}"` for the base
-/// vector, `"{collection}:{field}"` for a named one.
-fn vector_collection(index_key: &str) -> &str {
-    index_key.split_once(':').map_or(index_key, |(c, _)| c)
 }
 
 #[cfg(test)]
@@ -198,7 +200,7 @@ mod tests {
             db.vector_state
                 .node_spans
                 .lock_or_recover()
-                .index(c)
+                .index(&crate::engine::vector::VectorIndexKey::new(c, ""))
                 .map_or(0, |s| s.len())
         };
         let ended = |c: &str| db.spatial.lock_or_recover().ended_len(c, "loc");

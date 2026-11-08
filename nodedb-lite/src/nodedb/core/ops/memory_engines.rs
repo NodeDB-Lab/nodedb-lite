@@ -79,7 +79,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// List currently loaded HNSW collections.
     pub fn loaded_collections(&self) -> NodeDbResult<Vec<String>> {
         let indices = self.vector_state.hnsw_indices.lock_or_recover();
-        Ok(indices.keys().cloned().collect())
+        Ok(indices
+            .keys()
+            .map(|key| key.collection())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
     }
 
     /// Access the memory governor.

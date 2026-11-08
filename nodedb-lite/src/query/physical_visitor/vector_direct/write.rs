@@ -18,7 +18,8 @@ use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
 use super::common::{
-    apply_patch, decode_payload, doc_id_for, index_key, insert_node, read_row, write_row,
+    apply_patch, decode_payload, doc_id_for, index_key, insert_node_with_primary, read_row,
+    write_row,
 };
 
 /// One row of the insert family, as the three ops carry it.
@@ -96,14 +97,18 @@ where
         };
         let result = async {
             let dim = vector.len();
+            let stored_dim = u32::try_from(dim).map_err(|_| LiteError::BadRequest {
+                detail: format!("vector dimension {dim} exceeds u32; choose a smaller dimension"),
+            })?;
             // First-insert config (quantization + storage dtype) when absent.
-            vector_state
+            let primary = vector_state
                 .per_index_config
                 .lock_or_recover()
-                .entry(key.clone())
-                .or_insert_with(|| VectorPrimaryConfig {
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| VectorPrimaryConfig {
                     vector_field: field.clone(),
-                    dim: dim as u32,
+                    dim: stored_dim,
                     quantization,
                     storage_dtype,
                     ..VectorPrimaryConfig::default()
@@ -146,7 +151,8 @@ where
 
             // A stored row keeps exactly one live node: binding the new vector
             // tombstones the old one under the same lock.
-            insert_node(&vector_state, &key, &doc_id, &vector, op_name).await?;
+            insert_node_with_primary(&vector_state, &key, &doc_id, &vector, op_name, &primary)
+                .await?;
             write_row(&crdt, &collection, &doc_id, dim, &row, op_name)?;
             reindex_documents(engine, &collection, [doc_id.as_str()])?;
 
