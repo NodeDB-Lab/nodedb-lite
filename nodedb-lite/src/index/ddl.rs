@@ -353,6 +353,16 @@ mod tests {
         ) -> Result<Vec<KvPair>, LiteError> {
             Ok(Vec::new())
         }
+        async fn scan_keys_range(
+            &self,
+            _ns: Namespace,
+            _start: Option<&[u8]>,
+            _end: Option<&[u8]>,
+            _limit: usize,
+        ) -> Result<Vec<Vec<u8>>, LiteError> {
+            Ok(Vec::new())
+        }
+
         async fn scan_range_bounded(
             &self,
             _: Namespace,

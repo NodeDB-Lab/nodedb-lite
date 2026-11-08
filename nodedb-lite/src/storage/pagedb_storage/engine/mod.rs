@@ -2,6 +2,7 @@
 
 //! `StorageEngine` implementations, one per target family.
 
+mod key_scans;
 mod rows;
 mod scans;
 

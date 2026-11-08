@@ -110,6 +110,36 @@ impl StorageEngine for MemStorage {
         Ok(results)
     }
 
+    async fn scan_keys_range(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let data = self.data.lock().await;
+        let mut keys = std::collections::BTreeSet::new();
+        for stored_key in data.keys() {
+            let Some((&namespace, key)) = stored_key.split_first() else {
+                continue;
+            };
+            if namespace != ns as u8
+                || start.is_some_and(|start| key < start)
+                || end.is_some_and(|end| key >= end)
+            {
+                continue;
+            }
+            keys.insert(key);
+            if keys.len() > limit {
+                keys.pop_last();
+            }
+        }
+        Ok(keys.into_iter().map(<[u8]>::to_vec).collect())
+    }
+
     async fn scan_range_bounded(
         &self,
         ns: Namespace,

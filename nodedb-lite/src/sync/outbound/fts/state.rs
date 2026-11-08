@@ -221,6 +221,30 @@ pub(super) mod injected {
             self.inner.scan_range(ns, start, limit).await
         }
 
+        async fn scan_keys_range(
+            &self,
+            ns: Namespace,
+            start: Option<&[u8]>,
+            end: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<Vec<Vec<u8>>, LiteError> {
+            let excluded = {
+                let mut target = self.scan_error.lock_or_recover();
+                if *target == Some(ns) {
+                    target.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if excluded {
+                return Err(LiteError::Storage {
+                    detail: "injected drain storage error".into(),
+                });
+            }
+            self.inner.scan_keys_range(ns, start, end, limit).await
+        }
+
         async fn scan_range_bounded(
             &self,
             ns: Namespace,

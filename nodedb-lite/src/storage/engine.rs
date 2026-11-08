@@ -127,6 +127,18 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// If `prefix` is empty, returns all entries in the namespace.
     async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError>;
 
+    /// Read at most `limit` keys where `start <= key < end`, without reading values.
+    ///
+    /// Open bounds span the namespace. Results use ascending byte order and omit the namespace prefix.
+    /// Zero returns no keys while preserving storage availability checks.
+    async fn scan_keys_range(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError>;
+
     /// Read at most `limit` prefix records, ordered by key.
     ///
     /// Implementations stop inside storage before materializing additional records.

@@ -65,6 +65,16 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         Ok(results)
     }
 
+    async fn scan_keys_range(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        self.inner.scan_keys_range(ns, start, end, limit).await
+    }
+
     async fn scan_prefix_bounded(
         &self,
         ns: Namespace,
@@ -282,6 +292,34 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].1, b"data1");
         assert_eq!(results[1].1, b"data2");
+    }
+
+    #[tokio::test]
+    async fn key_ranges_include_undecryptable_values_without_reading_them() {
+        let s = make_encrypted().await;
+        s.put(Namespace::Graph, b"a", b"first").await.unwrap();
+        s.put(Namespace::Graph, b"b", b"second").await.unwrap();
+        s.inner
+            .put(Namespace::Graph, b"b", b"invalid ciphertext")
+            .await
+            .unwrap();
+        assert_eq!(
+            s.scan_keys_range(Namespace::Graph, Some(b"a"), Some(b"c"), 2)
+                .await
+                .unwrap(),
+            vec![b"a".to_vec(), b"b".to_vec()]
+        );
+        assert_eq!(
+            s.scan_keys_range(Namespace::Graph, Some(b"b"), None, 1)
+                .await
+                .unwrap(),
+            vec![b"b".to_vec()]
+        );
+        let error = s.get(Namespace::Graph, b"b").await.unwrap_err();
+        assert!(matches!(
+            error,
+            LiteError::Storage { detail } if detail.contains("AES-GCM decrypt failed")
+        ));
     }
 
     #[tokio::test]

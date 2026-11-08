@@ -64,6 +64,16 @@ impl StorageEngine for HistoryFaultStorage {
     ) -> Result<Vec<KvPair>, LiteError> {
         self.inner.scan_range(ns, start, limit).await
     }
+    async fn scan_keys_range(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        self.inner.scan_keys_range(ns, start, end, limit).await
+    }
+
     async fn scan_range_bounded(
         &self,
         ns: Namespace,

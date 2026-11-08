@@ -33,6 +33,16 @@ impl<V: Vfs + Clone + 'static> StorageEngine for PagedbStorage<V> {
         self.scan_prefix_rows(ns, prefix).await
     }
 
+    async fn scan_keys_range(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        self.scan_range_keys(ns, start, end, limit).await
+    }
+
     async fn scan_prefix_bounded(
         &self,
         ns: Namespace,

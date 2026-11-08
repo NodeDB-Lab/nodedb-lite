@@ -204,6 +204,30 @@ mod tests {
             Ok(Vec::new())
         }
 
+        async fn scan_keys_range(
+            &self,
+            _ns: Namespace,
+            start: Option<&[u8]>,
+            end: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<Vec<Vec<u8>>, LiteError> {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let data = self.data.lock().map_err(|_| LiteError::LockPoisoned)?;
+            let mut keys = std::collections::BTreeSet::new();
+            for key in data.keys().map(Vec::as_slice) {
+                if start.is_some_and(|start| key < start) || end.is_some_and(|end| key >= end) {
+                    continue;
+                }
+                keys.insert(key);
+                if keys.len() > limit {
+                    keys.pop_last();
+                }
+            }
+            Ok(keys.into_iter().map(<[u8]>::to_vec).collect())
+        }
+
         async fn scan_range_bounded(
             &self,
             _ns: Namespace,
