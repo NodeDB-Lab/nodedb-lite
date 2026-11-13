@@ -112,6 +112,7 @@ async fn exact_prior_receipt_aborts_source_and_queue_candidates() {
     storage.interrupt(Interruption::Absent);
     assert!(commit.execute().await.is_err());
     assert_eq!(publication.load(Ordering::Acquire), 2);
+    assert!(registry.read_witness().is_ok());
     assert_eq!(storage.count(Namespace::ColumnarPending).await.unwrap(), 0);
     assert!(registry.check_available().is_ok());
 }
@@ -150,6 +151,10 @@ async fn cancelled_source_caller_cannot_release_owned_receipt_or_candidate() {
     let task = tokio::spawn(commit.execute());
     storage.entered.notified().await;
     task.abort();
+    assert!(matches!(
+        registry.read_witness(),
+        Err(LiteError::RetryableRefusal { .. })
+    ));
     assert_eq!(publication.load(Ordering::Acquire), 0);
     storage.resume.notify_one();
     tokio::time::timeout(Duration::from_secs(2), registry.drain())
@@ -206,4 +211,111 @@ async fn registry_fence_releases_receipt_waiters_before_unknown_owner_closes() {
             .is_err()
     );
     drop(receipt);
+}
+
+struct PausedPublication {
+    source: Arc<AtomicUsize>,
+    derived: Arc<AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<std::sync::Barrier>,
+}
+impl PreparedSourcePublication for PausedPublication {
+    fn publish(self) {
+        self.source.store(1, Ordering::Release);
+        self.entered.notify_one();
+        self.release.wait();
+        self.derived.store(1, Ordering::Release);
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+    fn abandon(self) {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compound_reads_reject_the_source_to_derived_publication_interval() {
+    let storage = Arc::new(InterruptedStorage::new().await);
+    let registry = Arc::new(CriticalCommits::default());
+    let before = registry.read_witness().unwrap();
+    let source = Arc::new(AtomicUsize::new(0));
+    let derived = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let commit = OwnedPreparedSource {
+        storage,
+        registry: Arc::clone(&registry),
+        writes: Vec::new(),
+        publication: PausedPublication {
+            source: Arc::clone(&source),
+            derived: Arc::clone(&derived),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+        queues: Vec::new(),
+        guards: Vec::new(),
+    };
+    let task = tokio::spawn(commit.execute());
+    entered.notified().await;
+    assert_eq!(source.load(Ordering::Acquire), 1);
+    assert_eq!(derived.load(Ordering::Acquire), 0);
+    let during = registry.read_witness();
+    let changed = registry.check_witness(before);
+    release.wait();
+    task.await.unwrap().unwrap();
+    assert!(matches!(during, Err(LiteError::RetryableRefusal { .. })));
+    assert!(matches!(changed, Err(LiteError::RetryableRefusal { .. })));
+    assert_eq!(derived.load(Ordering::Acquire), 1);
+    assert!(registry.read_witness().is_ok());
+    assert!(registry.check_witness(before).is_err());
+}
+
+#[tokio::test]
+async fn successive_receipt_reservations_keep_each_active_publication_odd() {
+    use std::{future::Future, task::Poll};
+
+    let storage = InterruptedStorage::new().await;
+    let registry = Arc::new(CriticalCommits::default());
+    let before_first = registry.read_witness().unwrap();
+    let first = SourceReceipt::prepare(&storage, &registry).await.unwrap();
+    let mut second = Box::pin(SourceReceipt::prepare(&storage, &registry));
+    std::future::poll_fn(|cx| match second.as_mut().poll(cx) {
+        Poll::Pending => Poll::Ready(()),
+        Poll::Ready(_) => panic!("second receipt bypassed the first receipt lease"),
+    })
+    .await;
+    assert!(registry.check_witness(before_first).is_err());
+    first.resolved();
+    let between = registry.read_witness().unwrap();
+    drop(first);
+
+    let second = second.await.unwrap();
+    assert!(matches!(
+        registry.read_witness(),
+        Err(LiteError::RetryableRefusal { .. })
+    ));
+    assert!(registry.check_witness(between).is_err());
+    let mut third = Box::pin(SourceReceipt::prepare(&storage, &registry));
+    std::future::poll_fn(|cx| match third.as_mut().poll(cx) {
+        Poll::Pending => Poll::Ready(()),
+        Poll::Ready(_) => panic!("third receipt bypassed the second receipt lease"),
+    })
+    .await;
+    assert!(matches!(
+        registry.read_witness(),
+        Err(LiteError::RetryableRefusal { .. })
+    ));
+    second.resolved();
+    let after_second = registry.read_witness().unwrap();
+    assert!(registry.check_witness(between).is_err());
+    drop(second);
+
+    let third = third.await.unwrap();
+    assert!(registry.check_witness(after_second).is_err());
+    assert!(matches!(
+        registry.read_witness(),
+        Err(LiteError::RetryableRefusal { .. })
+    ));
+    third.resolved();
+    drop(third);
+    assert!(registry.read_witness().is_ok());
 }

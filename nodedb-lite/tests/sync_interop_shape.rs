@@ -302,7 +302,11 @@ async fn sequence_gap_detection_and_resync_on_real_connection() {
 // ── §9.4 — Local query surface after shape-synced data import ─────────────────
 
 /// §9.4: Verify that shape-synced data is immediately queryable locally
-/// after the snapshot bytes are imported into a CrdtEngine.
+/// after a Loro snapshot is imported into a CrdtEngine.
+///
+/// Origin does not send Loro snapshot bytes in a ShapeSnapshot. It sends a
+/// MessagePack array of `{id, data}` row envelopes. This test covers only the
+/// CRDT import and query layer that backs the local query surface.
 ///
 /// Approach:
 ///   1. Create a "remote" CrdtEngine that simulates Origin's state.
@@ -368,41 +372,19 @@ async fn shape_snapshot_data_queryable_after_import() {
     );
 }
 
-// ── §9.5 — CollectionPurged: documented as out of scope for beta ──────────────
+// ── §9.5 — CollectionPurged ──────────────────────────────────────────────────
 //
-// Status: OUT OF SCOPE for 0.1.0.
+// Lite handles `CollectionPurged` online and ahead of the `HandshakeAck`: it
+// drops the collection's local state in every engine, its pending outbound
+// writes, its incarnation and its shapes, then runs the
+// `on_collection_purged` handlers. A `DatabaseResync` ahead of the ack drops
+// every held collection and re-subscribes the shapes.
 //
-// Origin's event plane DOES wire `CollectionPurged`:
-//   - `nodedb/nodedb/src/event/crdt_sync/delivery.rs` has
-//     `broadcast_collection_purged()` which encodes a
-//     `CollectionPurgedMsg` (0x14) and enqueues it into every
-//     matching session's control channel.
-//   - `SyncSession::track_collection()` records which collections a
-//     session has subscribed to, so the broadcast is filtered correctly.
-//   - The trigger is a hard collection DELETE, wired in
-//     `control/catalog_entry/post_apply/async_dispatch/collection.rs`.
-//
-// Lite's `dispatch_frame` does NOT handle `SyncMessageType::CollectionPurged`:
-//   - The frame falls through to the `_ =>` arm and is logged as
-//     "unexpected frame type from Origin".
-//   - There is no `SyncClient::handle_collection_purged` method.
-//   - There is no eviction of shape subscriptions or local state on purge.
-//
-// Why out of scope:
-//   - Triggering the purge broadcast requires issuing a DDL `DROP COLLECTION`
-//     against the Origin binary, which requires a pgwire or HTTP control
-//     connection — neither is exposed in the current interop test harness
-//     (the harness provides only the sync WebSocket on port 9090).
-//   - Lite receiving the 0x14 frame today would silently log a warning;
-//     asserting on that behavior would couple tests to log output.
-//   - The correct fix — adding `handle_collection_purged` to `dispatch_frame`
-//     and evicting the shape + local collection state — is a Lite-side change
-//     that has not been made for beta.
-//
-// When to promote to in-scope:
-//   - When Lite's `dispatch_frame` handles `CollectionPurged` by evicting
-//     the subscribed shape and notifying the application layer.
-//   - When the test harness exposes the pgwire or HTTP endpoint so tests
-//     can issue `DROP COLLECTION` to trigger the broadcast.
-//
-// This comment is the §9.5 deliverable per the §9 specification.
+// This interop harness exposes only the sync WebSocket, so it cannot issue
+// the `DROP COLLECTION ... PURGE` that makes Origin send one. The coverage
+// lives in:
+//   - `tests/sync_purge_catch_up.rs`: the transport against a mock Origin.
+//   - `src/nodedb/sync_delegate/purge.rs`: eviction, idempotence and the
+//     persisted watermark against real storage.
+//   - Origin's `sync_purge_catch_up` in-process suite: the replay a real
+//     Origin sends after a purge.

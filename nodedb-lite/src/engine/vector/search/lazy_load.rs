@@ -14,74 +14,102 @@ pub(crate) async fn ensure_index_loaded<S: StorageEngine>(
     state: &Arc<VectorState<S>>,
     key: &VectorIndexKey,
 ) -> Result<(), LiteError> {
-    if state.hnsw_indices.lock_or_recover().contains_key(key) {
-        crate::engine::vector::durable::check_source_authority(state, key).await?;
+    loop {
+        if state.hnsw_indices.lock_or_recover().contains_key(key) {
+            crate::engine::vector::durable::check_source_authority(state, key).await?;
+            let config = state.index_configs.lock_or_recover().get(key).cloned();
+            let actual = state.graph_revisions.lock_or_recover().get(key).cloned();
+            if config.is_some_and(|config| actual.as_ref() != Some(&config.stamp())) {
+                return Err(LiteError::Corrupted {
+                    detail: format!(
+                        "vector index {key} resident graph trails its source config; reopen to rebuild checked source rows"
+                    ),
+                });
+            }
+            return Ok(());
+        }
         let config = state.index_configs.lock_or_recover().get(key).cloned();
-        let actual = state.graph_revisions.lock_or_recover().get(key).cloned();
-        if config.is_some_and(|config| actual.as_ref() != Some(&config.stamp())) {
+        let memory_stamp = config.as_ref().map(|config| config.stamp());
+        let config = match config {
+            Some(config) => Some(config),
+            None => {
+                crate::engine::vector::durable::load_config(state.storage.as_ref(), key).await?
+            }
+        };
+        let Some(config) = config else {
+            return Ok(());
+        };
+        if state.unloadable.lock_or_recover().contains(key) {
             return Err(LiteError::Corrupted {
                 detail: format!(
-                    "vector index {key} resident graph trails its source config; reopen to rebuild checked source rows"
+                    "vector index {key} remains unloadable; restore checked source rows or reopen after repair"
                 ),
             });
         }
-        return Ok(());
-    }
-    let config = state.index_configs.lock_or_recover().get(key).cloned();
-    let config = match config {
-        Some(config) => Some(config),
-        None => crate::engine::vector::durable::load_config(state.storage.as_ref(), key).await?,
-    };
-    let Some(config) = config else {
-        return Ok(());
-    };
-    if state.unloadable.lock_or_recover().contains(key) {
-        return Err(LiteError::Corrupted {
-            detail: format!(
-                "vector index {key} remains unloadable; restore checked source rows or reopen after repair"
-            ),
-        });
-    }
-    let loaded =
-        match crate::engine::vector::load::restore_index(state.storage.as_ref(), key, config, true)
-            .await
+        let loaded = match crate::engine::vector::load::restore_index(
+            state.storage.as_ref(),
+            key,
+            config,
+            true,
+        )
+        .await
         {
             Ok(loaded) => loaded,
             Err(error) => {
+                let _indices = state.hnsw_indices.lock_or_recover();
+                if state
+                    .index_configs
+                    .lock_or_recover()
+                    .get(key)
+                    .map(|current| current.stamp())
+                    != memory_stamp
+                {
+                    continue;
+                }
                 if matches!(error, LiteError::Corrupted { .. }) {
                     state.unloadable.lock_or_recover().insert(key.clone());
                 }
                 return Err(error);
             }
         };
-    let Some(loaded) = loaded else {
-        return Ok(());
-    };
-    {
-        let mut indices = state.hnsw_indices.lock_or_recover();
-        if indices.contains_key(key) {
+        let Some(loaded) = loaded else {
             return Ok(());
+        };
+        {
+            let mut indices = state.hnsw_indices.lock_or_recover();
+            if state
+                .index_configs
+                .lock_or_recover()
+                .get(key)
+                .map(|current| current.stamp())
+                != memory_stamp
+            {
+                continue;
+            }
+            if indices.contains_key(key) {
+                return Ok(());
+            }
+            state
+                .vector_id_map
+                .lock_or_recover()
+                .replace_index(key, loaded.ids);
+            state
+                .node_spans
+                .lock_or_recover()
+                .replace_index(key, loaded.spans);
+            state.codec_sidecars.lock_or_recover().remove(key);
+            state.sidecar_revisions.lock_or_recover().remove(key);
+            loaded.config.publish(state, key);
+            indices.insert(key.clone(), loaded.index);
+            crate::engine::vector::durable::mark_graph_current(state, key);
+            state.unloadable.lock_or_recover().remove(key);
+            state.evicted.lock_or_recover().remove(key);
         }
-        state
-            .vector_id_map
-            .lock_or_recover()
-            .replace_index(key, loaded.ids);
-        state
-            .node_spans
-            .lock_or_recover()
-            .replace_index(key, loaded.spans);
-        state.codec_sidecars.lock_or_recover().remove(key);
-        state.sidecar_revisions.lock_or_recover().remove(key);
-        loaded.config.publish(state, key);
-        indices.insert(key.clone(), loaded.index);
-        crate::engine::vector::durable::mark_graph_current(state, key);
-        state.unloadable.lock_or_recover().remove(key);
-        state.evicted.lock_or_recover().remove(key);
+        if !crate::engine::vector::sidecar::try_restore_sidecar(state, key).await? {
+            crate::engine::vector::sidecar::ensure_sidecar(state, key)?;
+        }
+        return Ok(());
     }
-    if !crate::engine::vector::sidecar::try_restore_sidecar(state, key).await? {
-        crate::engine::vector::sidecar::ensure_sidecar(state, key)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

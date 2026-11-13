@@ -63,7 +63,7 @@ impl<S: StorageEngine> StrictEngine<S> {
         let mut keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         for values in rows {
             let tuple = state.encoder.encode(values).map_err(strict_err_to_lite)?;
-            let key = state.storage_key(collection, values);
+            let key = state.storage_key(collection, values)?;
             if !keys.insert(key.clone())
                 || self.storage.get(Namespace::Strict, &key).await?.is_some()
             {
@@ -77,7 +77,7 @@ impl<S: StorageEngine> StrictEngine<S> {
                     key: history_key(
                         collection,
                         extract_system_from_values(values),
-                        &key[collection.len() + 1..],
+                        super::key::key_tail(collection, &key),
                     ),
                     value: history_value(&tuple, i64::MAX),
                 });
@@ -99,7 +99,7 @@ impl<S: StorageEngine> StrictEngine<S> {
         values: &[Value],
     ) -> Result<(), LiteError> {
         let state = self.get_state(collection)?;
-        let key = state.storage_key(collection, values);
+        let key = state.storage_key(collection, values)?;
         match self.storage.get(Namespace::Strict, &key).await? {
             Some(_) => Err(duplicate_primary_key(collection)),
             None => Ok(()),
@@ -145,15 +145,17 @@ impl<S: StorageEngine> StrictEngine<S> {
         let state = self.get_state(collection)?;
         let mut ops = Vec::new();
         let mut updated = 0u64;
+        let mut destinations = HashMap::<Vec<u8>, Vec<u8>>::new();
         // One ordinal for the statement: it ends each old version and starts
         // each new one.
         let stamp = state.schema.bitemporal.then(next_system_ordinal);
         for (pk, updates) in changes {
-            let key = state.storage_key_from_pk(collection, pk);
+            let key = state.storage_key_from_pk(collection, pk)?;
             let Some(existing) = self.storage.get(Namespace::Strict, &key).await? else {
                 continue;
             };
-            let mut values = decode_tuple(&state, &existing)?;
+            let mut values =
+                super::key_validation::checked_row(&state, collection, &key, &existing)?;
             for (col_name, new_value) in updates {
                 let col_idx =
                     state
@@ -182,19 +184,38 @@ impl<S: StorageEngine> StrictEngine<S> {
             }
             let new_tuple = state.encoder.encode(&values).map_err(strict_err_to_lite)?;
             // An update that changes the PK moves the row to its new key.
-            let new_key = state.storage_key(collection, &values);
+            let new_key = state.storage_key(collection, &values)?;
+            if new_key != key
+                && self
+                    .storage
+                    .get(Namespace::Strict, &new_key)
+                    .await?
+                    .is_some()
+            {
+                return Err(duplicate_primary_key(collection));
+            }
+            if destinations
+                .insert(new_key.clone(), key.clone())
+                .is_some_and(|previous| previous != key)
+            {
+                return Err(duplicate_primary_key(collection));
+            }
             // A bitemporal update ends the old version and starts the new
             // one at the statement's ordinal, in the row's batch.
             if let Some(stamp) = stamp {
                 ops.push(self.history_supersession_op(
                     collection,
-                    &key[collection.len() + 1..],
+                    super::key::key_tail(collection, &key),
                     &existing,
                     stamp,
                 )?);
                 ops.push(WriteOp::Put {
                     ns: Namespace::StrictHistory,
-                    key: history_key(collection, stamp, &new_key[collection.len() + 1..]),
+                    key: history_key(
+                        collection,
+                        stamp,
+                        super::key::key_tail(collection, &new_key),
+                    ),
                     value: history_value(&new_tuple, i64::MAX),
                 });
             }
@@ -228,31 +249,52 @@ impl<S: StorageEngine> StrictEngine<S> {
         new_values: &[Value],
     ) -> Result<bool, LiteError> {
         let state = self.get_state(collection)?;
-        let key = state.storage_key_from_pk(collection, pk);
+        let key = state.storage_key_from_pk(collection, pk)?;
 
         let Some(existing) = self.storage.get(Namespace::Strict, &key).await? else {
             return Ok(false);
         };
 
+        super::key_validation::checked_row(&state, collection, &key, &existing)?;
         let stamp = state.schema.bitemporal.then(next_system_ordinal);
         let values = match stamp {
             Some(stamp) => stamp_system_from(new_values, stamp),
             None => new_values.to_vec(),
         };
         let new_tuple = state.encoder.encode(&values).map_err(strict_err_to_lite)?;
-        let mut ops = Vec::with_capacity(3);
+        let new_key = state.storage_key(collection, &values)?;
+        if new_key != key
+            && self
+                .storage
+                .get(Namespace::Strict, &new_key)
+                .await?
+                .is_some()
+        {
+            return Err(duplicate_primary_key(collection));
+        }
+        let mut ops = Vec::with_capacity(4);
         if let Some(stamp) = stamp {
-            let pk_bytes = &key[collection.len() + 1..];
+            let pk_bytes = super::key::key_tail(collection, &key);
             ops.push(self.history_supersession_op(collection, pk_bytes, &existing, stamp)?);
             ops.push(WriteOp::Put {
                 ns: Namespace::StrictHistory,
-                key: history_key(collection, stamp, pk_bytes),
+                key: history_key(
+                    collection,
+                    stamp,
+                    super::key::key_tail(collection, &new_key),
+                ),
                 value: history_value(&new_tuple, i64::MAX),
+            });
+        }
+        if new_key != key {
+            ops.push(WriteOp::Delete {
+                ns: Namespace::Strict,
+                key,
             });
         }
         ops.push(WriteOp::Put {
             ns: Namespace::Strict,
-            key,
+            key: new_key,
             value: new_tuple,
         });
         self.commit(collection, ops).await?;
@@ -266,17 +308,18 @@ impl<S: StorageEngine> StrictEngine<S> {
     /// History rows are retained for audit until an explicit `TemporalPurge`.
     pub async fn delete(&self, collection: &str, pk: &Value) -> Result<bool, LiteError> {
         let state = self.get_state(collection)?;
-        let key = state.storage_key_from_pk(collection, pk);
+        let key = state.storage_key_from_pk(collection, pk)?;
 
         let existing = self.storage.get(Namespace::Strict, &key).await?;
         match existing {
             None => return Ok(false),
             Some(old_tuple) => {
+                super::key_validation::checked_row(&state, collection, &key, &old_tuple)?;
                 let mut ops = Vec::with_capacity(2);
                 if state.schema.bitemporal {
                     ops.push(self.history_supersession_op(
                         collection,
-                        &key[collection.len() + 1..],
+                        super::key::key_tail(collection, &key),
                         &old_tuple,
                         next_system_ordinal(),
                     )?);
@@ -296,10 +339,12 @@ impl<S: StorageEngine> StrictEngine<S> {
     /// Point lookup by PK. Returns the row as a Vec<Value>, or None.
     pub async fn get(&self, collection: &str, pk: &Value) -> Result<Option<Vec<Value>>, LiteError> {
         let state = self.get_state(collection)?;
-        let key = state.storage_key_from_pk(collection, pk);
+        let key = state.storage_key_from_pk(collection, pk)?;
 
         match self.storage.get(Namespace::Strict, &key).await? {
-            Some(bytes) => decode_tuple(&state, &bytes).map(Some),
+            Some(bytes) => {
+                super::key_validation::checked_row(&state, collection, &key, &bytes).map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -312,10 +357,11 @@ impl<S: StorageEngine> StrictEngine<S> {
         columns: &[&str],
     ) -> Result<Option<Vec<Value>>, LiteError> {
         let state = self.get_state(collection)?;
-        let key = state.storage_key_from_pk(collection, pk);
+        let key = state.storage_key_from_pk(collection, pk)?;
 
         match self.storage.get(Namespace::Strict, &key).await? {
             Some(bytes) => {
+                super::key_validation::checked_row(&state, collection, &key, &bytes)?;
                 let mut values = Vec::with_capacity(columns.len());
                 for col_name in columns {
                     let val = state
@@ -332,13 +378,16 @@ impl<S: StorageEngine> StrictEngine<S> {
 
     /// Scan all rows in a collection. Returns raw tuple bytes for Arrow extraction.
     pub async fn scan_raw(&self, collection: &str) -> Result<Vec<Vec<u8>>, LiteError> {
-        let _state = self.get_state(collection)?;
-        let prefix = format!("{collection}:");
-        let entries = self
-            .storage
-            .scan_prefix(Namespace::Strict, prefix.as_bytes())
-            .await?;
-        Ok(entries.into_iter().map(|(_, v)| v).collect())
+        let state = self.get_state(collection)?;
+        let prefix = super::key::collection_prefix(collection);
+        let entries = self.storage.scan_prefix(Namespace::Strict, &prefix).await?;
+        entries
+            .into_iter()
+            .map(|(key, value)| {
+                super::key_validation::checked_row(&state, collection, &key, &value)?;
+                Ok(value)
+            })
+            .collect()
     }
 
     /// Scan all rows and extract a single column into an Arrow array.
@@ -383,23 +432,19 @@ impl<S: StorageEngine> StrictEngine<S> {
         let raw_tuples = self.scan_raw(collection).await?;
         let mut rows = Vec::with_capacity(raw_tuples.len());
         for bytes in &raw_tuples {
-            let values = state
-                .decoder
-                .extract_all(bytes)
-                .map_err(strict_err_to_lite)?;
-            rows.push(values);
+            rows.push(decode_tuple(&state, bytes)?);
         }
         Ok(rows)
     }
 
     /// Count the number of rows in a collection.
     pub async fn count(&self, collection: &str) -> Result<usize, LiteError> {
-        let _state = self.get_state(collection)?;
-        let prefix = format!("{collection}:");
-        let entries = self
-            .storage
-            .scan_prefix(Namespace::Strict, prefix.as_bytes())
-            .await?;
+        let state = self.get_state(collection)?;
+        let prefix = super::key::collection_prefix(collection);
+        let entries = self.storage.scan_prefix(Namespace::Strict, &prefix).await?;
+        for (key, value) in &entries {
+            super::key_validation::checked_row(&state, collection, key, value)?;
+        }
         Ok(entries.len())
     }
 }

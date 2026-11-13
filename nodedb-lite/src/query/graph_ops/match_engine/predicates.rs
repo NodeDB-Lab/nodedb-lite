@@ -9,7 +9,7 @@ use nodedb_types::SurrogateBitmap;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::document_ops::reads::loro_value_to_ndb_value;
+use crate::nodedb::convert::loro_value_to_value;
 
 use super::ast::{ComparisonOp, WherePredicate};
 use super::executor::{BindingRow, HydrationCtx, execute_clause};
@@ -45,7 +45,7 @@ fn hydrate_field(
     };
     drop(crdt);
 
-    let ndb_val = loro_value_to_ndb_value(&loro_val);
+    let ndb_val = loro_value_to_value(&loro_val)?;
     match ndb_val {
         Value::Object(mut map) => Ok(map.remove(field)),
         _ => Ok(None),

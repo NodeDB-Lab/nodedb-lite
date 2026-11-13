@@ -13,7 +13,6 @@ use nodedb_sql::{InsertVisitArgs, MergeVisitArgs, UpdateFromVisitArgs, UpsertVis
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::engine_read::continuous_aggregate_refusal;
-use crate::query::returning::refuse_returning;
 use crate::query::visitor::adapter::basic::{lower_delete, lower_insert, lower_update};
 use crate::query::visitor::dml::{
     lower_insert_select, lower_merge, lower_update_from, lower_upsert,
@@ -46,7 +45,7 @@ pub(super) struct UpdateRequest<'a> {
     pub assignments: &'a [(String, SqlExpr)],
     pub filters: &'a [Filter],
     pub target_keys: &'a [SqlValue],
-    pub returning: bool,
+    pub returning: Option<&'a nodedb_sql::types::ResolvedReturning>,
 }
 
 pub(super) fn update<'a, S: StorageEngine + 'a>(
@@ -62,11 +61,15 @@ pub(super) fn update<'a, S: StorageEngine + 'a>(
         target_keys,
         returning,
     } = request;
-    refuse_returning("UPDATE", returning)?;
     match engine_type {
-        EngineType::KeyValue => {
-            lower_kv_update(engine, collection, assignments, filters, target_keys)
-        }
+        EngineType::KeyValue => lower_kv_update(
+            engine,
+            collection,
+            assignments,
+            filters,
+            target_keys,
+            returning,
+        ),
         EngineType::DocumentSchemaless
         | EngineType::DocumentStrict
         | EngineType::Columnar
@@ -75,11 +78,14 @@ pub(super) fn update<'a, S: StorageEngine + 'a>(
         | EngineType::Array => lower_update(
             engine,
             permit,
-            collection,
-            engine_type,
-            assignments,
-            filters,
-            target_keys,
+            crate::query::visitor::adapter::basic::UpdateLowering {
+                collection,
+                engine_type,
+                assignments,
+                filters,
+                target_keys,
+                returning,
+            },
         ),
         EngineType::ContinuousAggregate => Err(continuous_aggregate_refusal("UPDATE")),
     }
@@ -92,9 +98,12 @@ pub(super) fn delete<'a, S: StorageEngine + 'a>(
     engine_type: EngineType,
     filters: &[Filter],
     target_keys: &[SqlValue],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
     match engine_type {
-        EngineType::KeyValue => lower_kv_delete(engine, collection, filters, target_keys),
+        EngineType::KeyValue => {
+            lower_kv_delete(engine, collection, filters, target_keys, returning)
+        }
         EngineType::DocumentSchemaless
         | EngineType::DocumentStrict
         | EngineType::Columnar
@@ -107,6 +116,7 @@ pub(super) fn delete<'a, S: StorageEngine + 'a>(
             engine_type,
             filters,
             target_keys,
+            returning,
         ),
         EngineType::ContinuousAggregate => Err(continuous_aggregate_refusal("DELETE")),
     }
@@ -119,8 +129,17 @@ pub(super) fn insert_select<'a, S: StorageEngine + 'a>(
     source: &nodedb_sql::types::SqlPlan,
     column_map: &[(String, SqlExpr)],
     source_columns: &[(String, String)],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_insert_select(engine, context, target, source, column_map, source_columns)
+    lower_insert_select(
+        engine,
+        context,
+        target,
+        source,
+        column_map,
+        source_columns,
+        returning,
+    )
 }
 
 pub(super) fn update_from<'a, S: StorageEngine + 'a>(
@@ -128,7 +147,6 @@ pub(super) fn update_from<'a, S: StorageEngine + 'a>(
     context: crate::query::statement_rows::ExecutionContext<'a>,
     args: UpdateFromVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    refuse_returning("UPDATE ... FROM", args.returning)?;
     lower_update_from(engine, context, args)
 }
 
@@ -137,7 +155,6 @@ pub(super) fn merge<'a, S: StorageEngine + 'a>(
     context: crate::query::statement_rows::ExecutionContext<'a>,
     args: MergeVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    refuse_returning("MERGE", args.returning)?;
     lower_merge(engine, context, args)
 }
 
@@ -146,6 +163,7 @@ pub(super) fn timeseries_ingest<'a, S: StorageEngine + 'a>(
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     collection: &str,
     rows: &[Vec<(String, SqlValue)>],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_timeseries_ingest(engine, permit, collection, rows)
+    lower_timeseries_ingest(engine, permit, collection, rows, returning)
 }

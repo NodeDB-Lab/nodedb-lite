@@ -81,7 +81,7 @@ impl CrdtEngine {
             let outcome = run_with_rollback(state, collection, image_row, body);
             Ok((outcome, from_counter, state.local_op_counter()))
         })();
-        self.sync_indexes(collection, [document_id]);
+        let synced = self.sync_indexes(collection, [document_id]);
         let (outcome, from_counter, to_counter) = result?;
         if outcome.is_ok() || to_counter != from_counter {
             self.deferred.push(DeferredOp {
@@ -91,6 +91,7 @@ impl CrdtEngine {
                 to_counter,
             });
         }
+        synced?;
         outcome
     }
 
@@ -298,7 +299,10 @@ mod tests {
 
         let mut engine = CrdtEngine::new(PEER).unwrap();
         engine.upsert("pages", "p", &[("a", text("x"))]).unwrap();
-        let block: sonic_rs::Value = sonic_rs::from_str(r#"{"t":"b0"}"#).unwrap();
+        let block = std::collections::HashMap::from([(
+            "t".to_string(),
+            nodedb_types::Value::String("b0".into()),
+        )]);
         engine
             .list_insert("pages", "p", "blocks", 0, &block)
             .unwrap();

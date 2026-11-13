@@ -153,6 +153,15 @@ pub struct SyncClient {
     /// Per-session array push state: the open delta window, schema
     /// announces, and ops held until the next session. Reset on connect.
     pub(super) array_push: Arc<Mutex<ArrayPushWindow>>,
+    /// The `server_watermark` the next handshake names: the persisted one at
+    /// connect, the new one once the handshake's purge frames applied.
+    pub(super) server_watermark: Arc<Mutex<u64>>,
+    /// The shape subscribes this session still owes Origin, with the
+    /// backoff of each refused one.
+    pub(super) shape_subscribes: Arc<Mutex<super::shape_subscribe::ShapeSubscribeQueue>>,
+    /// Whether the persisted shape set joined the shape manager in this
+    /// process.
+    pub(super) shapes_loaded: Arc<AtomicBool>,
 }
 
 impl SyncClient {
@@ -201,6 +210,11 @@ impl SyncClient {
             delta_targets: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_row_push_rejects: Arc::new(Mutex::new(Vec::new())),
             array_push: Arc::new(Mutex::new(ArrayPushWindow::default())),
+            server_watermark: Arc::new(Mutex::new(0)),
+            shape_subscribes: Arc::new(Mutex::new(
+                super::shape_subscribe::ShapeSubscribeQueue::default(),
+            )),
+            shapes_loaded: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -220,6 +234,10 @@ impl SyncClient {
     }
 
     /// Access the shape manager (for subscribing/unsubscribing).
+    ///
+    /// Every connect persists the shape set as it stands and subscribes
+    /// each shape at Origin after the handshake. A shape added between
+    /// connects is persisted and subscribed at the next one.
     pub fn shapes(&self) -> &Arc<Mutex<ShapeManager>> {
         &self.shapes
     }

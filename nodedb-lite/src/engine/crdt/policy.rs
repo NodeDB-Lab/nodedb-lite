@@ -191,8 +191,9 @@ impl CrdtEngine {
             },
             CompensationHint::IntegrityViolation => {
                 self.delete_local_row(&collection, &doc_id);
-                self.sync_indexes(&collection, [doc_id.as_str()]);
+                let synced = self.sync_indexes(&collection, [doc_id.as_str()]);
                 drop(self.remove_pending_at(pos));
+                synced?;
                 return Ok(Some(PolicyResolution::Escalate {
                     violations: violation_from_hint(hint),
                 }));
@@ -213,7 +214,7 @@ impl CrdtEngine {
             PolicyResolution::Deferred { .. } | PolicyResolution::WebhookRequired { .. } => {}
         }
         // A rename or a rollback changed the row; its index entries follow.
-        self.sync_indexes(&collection, [doc_id.as_str()]);
+        self.sync_indexes(&collection, [doc_id.as_str()])?;
 
         Ok(Some(resolution))
     }

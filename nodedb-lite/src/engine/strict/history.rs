@@ -5,7 +5,7 @@
 //! `Namespace::StrictHistory` table.
 //!
 //! History key layout:
-//!   `{collection}:{system_from_8be}:{pk_bytes}`
+//!   `{collection_prefix}{system_from_8be}:{pk_bytes}`
 //!
 //! History value layout:
 //!   `{tuple_bytes}{system_to_8be}`
@@ -83,6 +83,7 @@ impl<S: StorageEngine> StrictEngine<S> {
 
         let mut to_delete: Vec<Vec<u8>> = Vec::new();
         for (key, value) in &entries {
+            super::key_validation::checked_history(&state, collection, key, value)?;
             if let Some(system_to) = extract_system_to_from_value(value) {
                 // A birth record ends at i64::MAX and is never below a horizon.
                 if (system_to as i64) < horizon {
@@ -148,8 +149,8 @@ impl<S: StorageEngine> StrictEngine<S> {
         valid_at_ms: Option<i64>,
     ) -> Result<Option<Vec<Value>>, LiteError> {
         let state = self.get_state(collection)?;
-        let key = state.storage_key_from_pk(collection, pk);
-        let pk_bytes = &key[collection.len() + 1..];
+        let key = state.storage_key_from_pk(collection, pk)?;
+        let pk_bytes = &key[super::key::collection_prefix(collection).len()..];
         Ok(self
             .history_versions(collection, Some(pk_bytes))
             .await?
@@ -157,6 +158,25 @@ impl<S: StorageEngine> StrictEngine<S> {
             .find(|v| v.visible_at(ordinal))
             .filter(|v| v.covers(valid_at_ms))
             .map(|v| v.values))
+    }
+
+    /// Read a historical row through its explicit internal storage identity.
+    pub(crate) async fn get_at_by_doc_id(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        ordinal: i64,
+    ) -> Result<Option<Vec<Value>>, LiteError> {
+        let suffix =
+            crate::index::key::key_of_doc_id(doc_id).ok_or_else(|| LiteError::Corrupted {
+                detail: format!("strict index identity '{doc_id}' is malformed"),
+            })?;
+        Ok(self
+            .history_versions(collection, Some(&suffix))
+            .await?
+            .into_iter()
+            .find(|version| version.visible_at(ordinal))
+            .map(|version| version.values))
     }
 
     /// End every current row of `collection` and remove it, in one storage
@@ -169,6 +189,7 @@ impl<S: StorageEngine> StrictEngine<S> {
         let system_to = state.schema.bitemporal.then(next_system_ordinal);
         let mut ops = Vec::with_capacity(entries.len() * 2);
         for (key, tuple) in entries {
+            super::key_validation::checked_row(&state, collection, &key, &tuple)?;
             if let Some(system_to) = system_to {
                 ops.push(self.history_supersession_op(
                     collection,
@@ -200,6 +221,7 @@ impl<S: StorageEngine> StrictEngine<S> {
             .await?;
         let mut versions = Vec::new();
         for (key, value) in entries {
+            let values = super::key_validation::checked_history(&state, collection, &key, &value)?;
             let rest = &key[prefix.len()..];
             let (Some(from), Some(pk)) = (rest.get(..8), rest.get(9..)) else {
                 return Err(corrupt(collection, "key"));
@@ -210,12 +232,11 @@ impl<S: StorageEngine> StrictEngine<S> {
             let system_to =
                 extract_system_to_from_value(&value).ok_or_else(|| corrupt(collection, "value"))?;
             let from: [u8; 8] = from.try_into().map_err(|_| corrupt(collection, "key"))?;
-            let tuple = &value[..value.len() - HISTORY_TRAILER_LEN];
             versions.push(StrictVersion {
                 system_from: u64::from_be_bytes(from) as i64,
                 system_to: system_to as i64,
                 pk_bytes: pk.to_vec(),
-                values: super::crud::decode_tuple(&state, tuple)?,
+                values,
             });
         }
         Ok(versions)
@@ -257,21 +278,18 @@ fn corrupt(collection: &str, part: &str) -> LiteError {
     }
 }
 
-/// Compose the history table key: `{collection_bytes}:{system_from_8be}:{pk_bytes}`.
+/// Compose the history table key: `{collection_prefix}{system_from_8be}:{pk_bytes}`.
 pub(super) fn history_key(collection: &str, system_from: i64, pk_bytes: &[u8]) -> Vec<u8> {
-    let mut key = collection.as_bytes().to_vec();
-    key.push(b':');
+    let mut key = super::key::collection_prefix(collection);
     key.extend_from_slice(&(system_from as u64).to_be_bytes());
     key.push(b':');
     key.extend_from_slice(pk_bytes);
     key
 }
 
-/// Compose the scan prefix for a collection's history: `{collection_bytes}:`.
+/// Compose the scan prefix for a collection's history: `collection_prefix(collection)`.
 fn history_prefix(collection: &str) -> Vec<u8> {
-    let mut prefix = collection.as_bytes().to_vec();
-    prefix.push(b':');
-    prefix
+    super::key::collection_prefix(collection)
 }
 
 /// Compose the history value: tuple bytes concatenated with the 8-byte
@@ -298,12 +316,32 @@ mod tests {
 
     #[test]
     fn history_key_roundtrip() {
-        let key = history_key("orders", 1_700_000_000_000, b"pk42");
-        // Starts with collection + ':'
-        assert!(key.starts_with(b"orders:"));
-        // 8 bytes of system_from_ms follow the colon
-        let from_bytes: [u8; 8] = key[7..15].try_into().unwrap();
-        assert_eq!(u64::from_be_bytes(from_bytes), 1_700_000_000_000u64);
+        let collection = "orders:regional";
+        let prefix = super::super::key::collection_prefix(collection);
+        let pk = b"\xffSK\x04pk42\x00\x01";
+        let ordinal = 1_700_000_000_000;
+        let key = history_key(collection, ordinal, pk);
+        assert_eq!(
+            super::super::key::collection_of_key(&key).as_deref(),
+            Some(collection)
+        );
+        let suffix = key
+            .strip_prefix(prefix.as_slice())
+            .expect("exact authority prefix");
+        let from_bytes: [u8; 8] = suffix[..8].try_into().expect("ordinal bytes");
+        assert_eq!(i64::from_be_bytes(from_bytes), ordinal);
+        assert_eq!(suffix[8], b':');
+        assert_eq!(&suffix[9..], pk);
+        assert_eq!(
+            key,
+            [
+                prefix,
+                ordinal.to_be_bytes().to_vec(),
+                vec![b':'],
+                pk.to_vec()
+            ]
+            .concat()
+        );
     }
 
     #[test]

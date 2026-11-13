@@ -6,18 +6,16 @@ use std::collections::HashMap;
 
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types_expr::SqlExpr;
-use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::document_ops::is_strict;
-use crate::query::document_ops::writes::point_insert_admitted;
+use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
 use crate::query::visitor::adapter::LiteFut;
 
-use super::rows::{declared_primary_key, extract_id, row_to_msgpack, value_to_sql_value};
+use super::rows::{declared_primary_key, row_to_msgpack};
 
 /// `INSERT INTO target [(cols)] SELECT ... FROM source`.
 ///
@@ -27,7 +25,7 @@ use super::rows::{declared_primary_key, extract_id, row_to_msgpack, value_to_sql
 /// output row unchanged. `column_map` binds the same target columns as
 /// expressions over a stored source row. Lite reads every source as output
 /// rows, so `column_map` serves only the plan-time NULL primary-key check.
-/// Routing (strict vs schemaless CRDT) is detected via `is_strict`.
+/// One admitted unit materializes and commits every target row.
 pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     context: crate::query::statement_rows::ExecutionContext<'a>,
@@ -35,10 +33,12 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
     source: &SqlPlan,
     column_map: &[(String, SqlExpr)],
     source_columns: &[(String, String)],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let permit = context.permit.ok_or_else(|| LiteError::Unsupported {
         detail: "source mutation requires SQL admission".into(),
     })?;
+    let returning = returning.cloned();
     let target = target.to_string();
     let source = source.clone();
 
@@ -101,42 +101,25 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
             maps.push(shaped);
         }
 
-        let mut affected: u64 = 0;
-
-        if is_strict(engine, &target) {
-            // Strict path: convert Value rows to SqlValue rows and call strict_dml.
-            use crate::query::strict_dml;
-            use nodedb_sql::types::SqlValue;
-
-            let sql_rows: Vec<Vec<(String, SqlValue)>> = maps
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|(col, val)| (col, value_to_sql_value(val)))
-                        .collect()
+        let mutations = maps
+            .into_iter()
+            .map(|row| {
+                let id = crate::query::document_ops::unit::DocumentTarget::Row;
+                Ok(DocumentMutation::Insert {
+                    id,
+                    body: row_to_msgpack(row)?,
+                    if_absent: false,
                 })
-                .collect();
-
-            let res = strict_dml::insert_strict_admitted(engine, permit, &target, &sql_rows, false)
-                .await?;
-            affected = res.rows_affected;
-        } else {
-            // Schemaless CRDT path.
-            for row_map in maps {
-                let doc_id = extract_id(&row_map);
-                let value_bytes = row_to_msgpack(row_map)?;
-                point_insert_admitted(engine, permit, &target, &doc_id, &value_bytes, false)
-                    .await?;
-                affected += 1;
-            }
-        }
-
-        Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            rows_affected: affected,
-            command: Some("INSERT".into()),
-        })
+            })
+            .collect::<Result<Vec<_>, LiteError>>()?;
+        unit::execute_admitted(
+            engine,
+            permit,
+            &target,
+            mutations,
+            DocumentWriteOptions::sql("INSERT", returning.as_ref()),
+        )
+        .await
     }))
 }
 
@@ -245,6 +228,7 @@ mod tests {
             &scan("src"),
             &column_map,
             &source_columns,
+            None,
         )
         .expect("lower")
         .await;
@@ -278,6 +262,7 @@ mod tests {
             &scan("src"),
             &[],
             &source_columns,
+            None,
         )
         .expect("lower")
         .await;
@@ -310,6 +295,7 @@ mod tests {
             &scan("src"),
             &column_map,
             &source_columns,
+            None,
         ) {
             Ok(_) => panic!("a literal NULL into the pk must be rejected"),
             Err(e) => e,
@@ -335,6 +321,7 @@ mod tests {
             &scan("src"),
             &[],
             &[],
+            None,
         )
         .expect("lower")
         .await;

@@ -1,82 +1,61 @@
-//! Value conversion helpers between `noedb_types` and `loro` value types.
+//! Value conversion helpers between `nodedb_types` and `loro` value types.
+//!
+//! Every Loro value Lite writes or reads goes through
+//! `nodedb_crdt::loro_value`, the one encoding Origin and every sync peer
+//! share. A kind Loro holds natively keeps its Loro form. Every other kind
+//! (a UUID, a decimal, an instant, bytes) is a Loro binary holding the
+//! value's tagged MessagePack, so it keeps its exact type across sync. A
+//! Loro binary that is not a tagged value is an error, never read as bytes.
+
+use std::collections::HashMap;
 
 use loro::LoroValue;
 
 use nodedb_types::document::Document;
 use nodedb_types::value::Value;
 
-/// Convert `nodedb_types::Value` to `LoroValue`.
-pub(crate) fn value_to_loro(v: &Value) -> LoroValue {
-    match v {
-        Value::Null => LoroValue::Null,
-        Value::Bool(b) => LoroValue::Bool(*b),
-        Value::Integer(i) => LoroValue::I64(*i),
-        Value::Float(f) => LoroValue::Double(*f),
-        Value::String(s) => LoroValue::String(s.clone().into()),
-        Value::Bytes(b) => LoroValue::Binary(b.clone().into()),
-        // Arrays and objects keep their structure, so an array index, the
-        // SQL document functions and a sync peer all see elements and keys.
-        // A row written before this stored them as JSON text; that text
-        // reads back as the string it is, as it always did.
-        Value::Array(items) => LoroValue::List(
-            items
-                .iter()
-                .map(value_to_loro)
-                .collect::<Vec<LoroValue>>()
-                .into(),
-        ),
-        Value::Object(map) => LoroValue::Map(
-            map.iter()
-                .map(|(k, v)| (k.clone(), value_to_loro(v)))
-                .collect::<std::collections::HashMap<String, LoroValue>>()
-                .into(),
-        ),
-        Value::Set(_) => {
-            // A set has no Loro counterpart that reads back as a set.
-            let json = sonic_rs::to_string(v).unwrap_or_default();
-            LoroValue::String(json.into())
-        }
-        Value::Regex(p) => LoroValue::String(p.clone().into()),
-        Value::Range {
-            start,
-            end,
-            inclusive,
-        } => {
-            let s = start
-                .as_deref()
-                .map(|b| sonic_rs::to_string(b).unwrap_or_default())
-                .unwrap_or_default();
-            let e = end
-                .as_deref()
-                .map(|b| sonic_rs::to_string(b).unwrap_or_default())
-                .unwrap_or_default();
-            let display = if *inclusive {
-                format!("{s}..={e}")
-            } else {
-                format!("{s}..{e}")
-            };
-            LoroValue::String(display.into())
-        }
-        Value::Record { table, id } => LoroValue::String(format!("{table}:{id}").into()),
-        Value::Uuid(s) | Value::Ulid(s) => LoroValue::String(s.clone().into()),
-        Value::DateTime(dt) => LoroValue::String(dt.to_iso8601().into()),
-        Value::Duration(d) => LoroValue::String(d.to_human().into()),
-        Value::Decimal(d) => LoroValue::String(d.to_string().into()),
-        Value::Geometry(g) => LoroValue::String(sonic_rs::to_string(g).unwrap_or_default().into()),
-        Value::ArrayCell(_) => LoroValue::Null,
-        _ => LoroValue::Null,
-    }
+use crate::error::LiteError;
+
+/// The Loro form of `v`.
+pub(crate) fn value_to_loro(v: &Value) -> Result<LoroValue, LiteError> {
+    nodedb_crdt::loro_value::value_to_loro(v).map_err(LiteError::from)
 }
 
-/// Convert a `LoroValue` (row) into a `Document`.
-pub(crate) fn loro_value_to_document(id: &str, value: &LoroValue) -> Document {
+/// The Loro form of each `(name, value)` field, in iteration order.
+pub(crate) fn loro_fields<'a>(
+    fields: impl IntoIterator<Item = (&'a String, &'a Value)>,
+) -> Result<Vec<(&'a str, LoroValue)>, LiteError> {
+    fields
+        .into_iter()
+        .map(|(name, value)| Ok((name.as_str(), value_to_loro(value)?)))
+        .collect()
+}
+
+/// The Loro form of each field of `fields`, keyed by an owned name.
+pub(crate) fn owned_loro_fields(
+    fields: &HashMap<String, Value>,
+) -> Result<Vec<(String, LoroValue)>, LiteError> {
+    Ok(nodedb_crdt::loro_value::fields_to_loro_map(fields)
+        .map_err(LiteError::from)?
+        .into_iter()
+        .collect())
+}
+
+/// Convert a `LoroValue` (row) into a `Document`. A row that is not a map
+/// has no fields.
+pub(crate) fn loro_value_to_document(id: &str, value: &LoroValue) -> Result<Document, LiteError> {
     let mut doc = Document::new(id);
     if let LoroValue::Map(map) = value {
         for (k, v) in map.iter() {
-            doc.set(k.to_string(), loro_value_to_value(v));
+            doc.set(k.to_string(), loro_value_to_value(v)?);
         }
     }
-    doc
+    Ok(doc)
+}
+
+/// The fields of a Loro row. A row that is not a map has no fields.
+pub(crate) fn loro_row_fields(value: &LoroValue) -> Result<HashMap<String, Value>, LiteError> {
+    Ok(loro_value_to_document("", value)?.fields)
 }
 
 /// Encode document fields as a native MessagePack map without adding an ID.
@@ -99,11 +78,13 @@ pub(crate) fn encode_document_fields(
     })
 }
 
-/// Decode one fields-only native MessagePack map.
+/// Decode one fields-only document body: a plain MessagePack map, or a
+/// native tagged object `[7, {field: tagged value}]` as Origin stores and
+/// syncs a typed row. Either keeps every field's type.
 pub(crate) fn decode_document_fields(
     bytes: &[u8],
 ) -> Result<std::collections::HashMap<String, Value>, crate::error::LiteError> {
-    let value = nodedb_types::json_msgpack::value_from_msgpack(bytes).map_err(|error| {
+    let value = nodedb_types::decode_object(bytes).map_err(|error| {
         crate::error::LiteError::Serialization {
             detail: format!("decode document fields: {error}"),
         }
@@ -119,29 +100,42 @@ pub(crate) fn decode_document_fields(
     }
 }
 
-/// Convert `LoroValue` to `nodedb_types::Value`.
-pub(crate) fn loro_value_to_value(v: &LoroValue) -> Value {
-    match v {
-        LoroValue::Null => Value::Null,
-        LoroValue::Bool(b) => Value::Bool(*b),
-        LoroValue::I64(i) => Value::Integer(*i),
-        LoroValue::Double(f) => Value::Float(*f),
-        LoroValue::String(s) => Value::String(s.to_string()),
-        LoroValue::Binary(b) => Value::Bytes(b.to_vec()),
-        LoroValue::List(arr) => Value::Array(arr.iter().map(loro_value_to_value).collect()),
-        LoroValue::Map(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.to_string(), loro_value_to_value(v)))
-                .collect(),
-        ),
-        _ => Value::Null,
-    }
+/// The value `v` encodes. A nested container reference reads as `Null`.
+pub(crate) fn loro_value_to_value(v: &LoroValue) -> Result<Value, LiteError> {
+    nodedb_crdt::loro_value::loro_to_value(v).map_err(LiteError::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+
+    #[test]
+    fn typed_values_round_trip_through_loro_and_raw_binary_is_refused() {
+        for value in [
+            Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into()),
+            Value::Decimal("12.50".parse().expect("decimal")),
+            Value::Bytes(vec![0, 128, 255]),
+            Value::Object(HashMap::from([("n".into(), Value::Integer(1))])),
+        ] {
+            let loro = value_to_loro(&value).expect("encode");
+            assert_eq!(loro_value_to_value(&loro).expect("decode"), value);
+        }
+        let raw = LoroValue::Binary(vec![0xc1].into());
+        assert!(matches!(
+            loro_value_to_value(&raw),
+            Err(LiteError::DataException { .. })
+        ));
+    }
+
+    #[test]
+    fn a_native_document_body_decodes_with_its_types() {
+        let fields = HashMap::from([(
+            "price".to_string(),
+            Value::Decimal("12.50".parse().expect("decimal")),
+        )]);
+        let native = zerompk::to_msgpack_vec(&Value::Object(fields.clone())).expect("native");
+        assert_eq!(decode_document_fields(&native).expect("decode"), fields);
+    }
 
     #[test]
     fn document_bodies_keep_native_values_in_a_fields_only_map() {

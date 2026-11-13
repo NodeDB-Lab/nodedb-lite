@@ -60,15 +60,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             let crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             let ids = crdt.list_ids(collection);
             if !ids.is_empty() {
-                return Ok(ids
+                return ids
                     .iter()
                     .filter_map(|id| {
                         crdt.read(collection, id).map(|loro_val| {
-                            let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val);
-                            document_to_row(&doc.fields, target_columns)
+                            let doc =
+                                crate::nodedb::convert::loro_value_to_document(id, &loro_val)?;
+                            Ok(document_to_row(&doc.fields, target_columns))
                         })
                     })
-                    .collect());
+                    .collect();
             }
         }
 

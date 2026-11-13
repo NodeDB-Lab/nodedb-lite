@@ -78,6 +78,47 @@ impl<S: StorageEngine> FtsOutbound<S> {
     pub async fn clear_in_flight(&self) {
         self.shared.state.lock_or_recover().in_flight.clear();
     }
+    /// Drop every queued index and delete of `collection`, sent or not, and
+    /// their in-flight records: Origin purged it, so none can apply. Staged
+    /// operations spill first, so none of the collection's reaches Origin
+    /// later. Returns the number dropped.
+    pub async fn discard_collection(&self, collection: &str) -> Result<usize, LiteError> {
+        let _lifecycle = self.admit_ack().await?;
+        self.flush_staging().await?;
+        let _lease = self.shared.io.lock().await;
+        self.shared.state.lock_or_recover().check()?;
+        let mut dropped = 0;
+        for ns in [Namespace::FtsIndexPending, Namespace::FtsDeletePending] {
+            let doomed: Vec<PendingFtsOperation> = self
+                .read_kind(ns, usize::MAX)
+                .await?
+                .into_iter()
+                .filter(|op| op.collection() == collection)
+                .collect();
+            if doomed.is_empty() {
+                continue;
+            }
+            self.shared.state.lock_or_recover().dirty[super::state::index(ns)?] = true;
+            let writes = doomed
+                .iter()
+                .map(|op| crate::storage::engine::WriteOp::Delete {
+                    ns,
+                    key: op.durable_key().to_vec(),
+                })
+                .collect::<Vec<_>>();
+            self.storage.batch_write(&writes).await?;
+            self.shared
+                .state
+                .lock_or_recover()
+                .in_flight
+                .retain(|_, (kind, key)| {
+                    !(*kind == ns && doomed.iter().any(|op| op.durable_key() == key.as_slice()))
+                });
+            dropped += doomed.len();
+        }
+        self.refresh_dirty().await?;
+        Ok(dropped)
+    }
     pub async fn drain_indexes(
         &self,
         limit: usize,

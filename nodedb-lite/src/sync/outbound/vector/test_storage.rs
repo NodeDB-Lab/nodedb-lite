@@ -117,6 +117,20 @@ impl StorageEngine for InterruptedStorage {
         }
         self.inner.count(ns).await
     }
+    async fn scan_prefix_from_budgeted(
+        &self,
+        ns: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+        self.record_payload_scan(ns);
+        self.inner
+            .scan_prefix_from_budgeted(ns, prefix, after_key, max_records, max_bytes)
+            .await
+    }
+
     async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError> {
         self.record_payload_scan(ns);
         self.inner.scan_prefix(ns, prefix).await

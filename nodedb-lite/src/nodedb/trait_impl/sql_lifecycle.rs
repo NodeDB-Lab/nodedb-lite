@@ -55,6 +55,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         params: TextSearchParams,
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
+        let witness = self.fts_state.commits.read_witness()?;
         let indexed = self
             .fts_state
             .manager
@@ -63,18 +64,35 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if !indexed && !self.collection_known(collection).await? {
             return Err(NodeDbError::collection_not_found(collection));
         }
-        run_text_search(
-            &self.fts_state,
-            &self.crdt,
-            TextSearchRequest {
-                collection,
-                field,
-                query,
-                top_k,
-                params: &params,
-                allowed_ids,
-            },
+        let native_allowed = crate::query::text_index::native_text_allowed_ids(
+            &self.query_engine,
+            collection,
+            allowed_ids,
         )
-        .map_err(NodeDbError::from)
+        .await?;
+        let request = TextSearchRequest {
+            collection,
+            field,
+            query,
+            top_k,
+            params: &params,
+            allowed_ids: native_allowed.as_ref().or(allowed_ids),
+        };
+        let mut result = if self.strict.schema(collection).is_some()
+            || self.columnar.schema(collection)?.is_some()
+        {
+            crate::engine::fts::search::text_search_hits(&self.fts_state, &request)
+        } else {
+            run_text_search(&self.fts_state, &self.crdt, request)
+        }
+        .map_err(NodeDbError::from)?;
+        crate::query::text_index::hydrate_native_text_hits(
+            &self.query_engine,
+            collection,
+            &mut result,
+        )
+        .await?;
+        self.fts_state.commits.check_witness(witness)?;
+        Ok(result)
     }
 }

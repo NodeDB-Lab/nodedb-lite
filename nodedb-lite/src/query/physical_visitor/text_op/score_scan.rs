@@ -24,6 +24,7 @@ use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
+use super::public_ids::PublicIds;
 use super::rows::{TextRowGate, admitted_at, admitted_current, collection_ids};
 use super::scores::ScoreColumns;
 
@@ -95,29 +96,30 @@ pub(super) fn bm25_score_scan<'a, S: StorageEngine + 'a>(
     let fts_state = Arc::clone(&engine.fts_state);
     let crdt = Arc::clone(&engine.crdt);
     Ok(Box::pin(async move {
-        let (ordered, scores): (BTreeSet<String>, ScoreColumns) =
-            match search_cut(engine, "text score scan", &collection, system_time).await? {
-                None => {
-                    let admitted = admitted_current(engine, &collection, &gate).await?;
-                    let scores =
-                        ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
-                    let ordered = match admitted {
-                        Some(ids) => ids.into_iter().collect(),
-                        None => collection_ids(&crdt, &collection)
-                            .into_iter()
-                            .chain(scores.held_ids().cloned())
-                            .collect(),
-                    };
-                    (ordered, scores)
-                }
-                // The rows are the document bodies visible at the cut.
-                Some(at) => {
-                    let admitted = admitted_at(engine, &collection, &gate, at).await?;
-                    let scores =
-                        ScoreColumns::compute_at(&fts_state, &collection, &specs, &admitted, at)?;
-                    (admitted.into_iter().collect(), scores)
-                }
-            };
+        let cut = search_cut(engine, "text score scan", &collection, system_time).await?;
+        let public = PublicIds::of(engine, &collection, cut).await?;
+        let (ordered, scores): (BTreeSet<String>, ScoreColumns) = match cut {
+            None => {
+                let admitted = admitted_current(engine, &collection, &gate).await?;
+                let scores =
+                    ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
+                let ordered = match admitted {
+                    Some(ids) => ids.into_iter().collect(),
+                    None => collection_ids(&crdt, &collection)
+                        .into_iter()
+                        .chain(scores.held_ids().cloned())
+                        .collect(),
+                };
+                (ordered, scores)
+            }
+            // The rows are the document bodies visible at the cut.
+            Some(at) => {
+                let admitted = admitted_at(engine, &collection, &gate, at).await?;
+                let scores =
+                    ScoreColumns::compute_at(&fts_state, &collection, &specs, &admitted, at)?;
+                (admitted.into_iter().collect(), scores)
+            }
+        };
         let mut ids: Vec<String> = ordered.into_iter().collect();
         if let Some(bound) = &bound {
             ids = apply_bound(ids, &scores, bound)?;
@@ -135,7 +137,7 @@ pub(super) fn bm25_score_scan<'a, S: StorageEngine + 'a>(
                 row
             })
             .collect();
-        Ok(QueryResult {
+        public.publish(QueryResult {
             columns,
             rows,
             rows_affected: 0,

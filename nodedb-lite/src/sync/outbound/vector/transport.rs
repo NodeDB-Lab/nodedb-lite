@@ -12,7 +12,6 @@ use crate::{error::LiteError, storage::engine::StorageEngine};
 
 #[cfg(test)]
 use super::{PendingVectorDelete, PendingVectorInsert};
-#[cfg(test)]
 use crate::storage::engine::WriteOp;
 
 impl<S: StorageEngine> VectorOutbound<S> {
@@ -21,10 +20,11 @@ impl<S: StorageEngine> VectorOutbound<S> {
         &self,
         limit: usize,
     ) -> Result<Vec<PendingVectorOperation>, LiteError> {
+        self.check_source()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let admission = self.admission.lock().await;
+        let admission = self.enter_admission().await?;
         admission.check()?;
         let mut operations = self
             .read_kind(Namespace::VectorInsertPending, limit)
@@ -72,7 +72,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
         &self,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, PendingVectorInsert)>, LiteError> {
-        let admission = self.admission.lock().await;
+        let admission = self.enter_admission().await?;
         admission.check()?;
         let in_flight: HashSet<_> = self
             .in_flight_inserts
@@ -99,7 +99,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
         &self,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, PendingVectorDelete)>, LiteError> {
-        let admission = self.admission.lock().await;
+        let admission = self.enter_admission().await?;
         admission.check()?;
         let in_flight: HashSet<_> = self
             .in_flight_deletes
@@ -150,7 +150,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
         batch_id: u64,
         namespace: Namespace,
     ) -> Result<Option<PendingVectorOperation>, LiteError> {
-        let mut admission = self.admission.lock().await;
+        let mut admission = self.enter_admission().await?;
         admission.check()?;
         let key = self.in_flight_key(batch_id, namespace).await?;
         let Some(key) = key else {
@@ -174,6 +174,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
         namespace: Namespace,
         expected_key: &[u8],
     ) -> Result<(), LiteError> {
+        self.check_source()?;
         let mut in_flight = match namespace {
             Namespace::VectorInsertPending => self.in_flight_inserts.lock().await,
             Namespace::VectorDeletePending => self.in_flight_deletes.lock().await,
@@ -193,6 +194,57 @@ impl<S: StorageEngine> VectorOutbound<S> {
         self.in_flight_deletes.lock().await.clear();
     }
 
+    /// Drop every queued insert and delete of `collection`, sent or not, and
+    /// their in-flight records: Origin purged it, so none can apply.
+    /// Returns the number dropped.
+    pub async fn discard_collection(&self, collection: &str) -> Result<usize, LiteError> {
+        self.check_source()?;
+        let mut admission = self.enter_admission().await?;
+        admission.check()?;
+        let mut dropped = 0;
+        for namespace in [
+            Namespace::VectorInsertPending,
+            Namespace::VectorDeletePending,
+        ] {
+            let doomed: Vec<PendingVectorOperation> = self
+                .read_kind(namespace, usize::MAX)
+                .await?
+                .into_iter()
+                .filter(|operation| operation.collection() == collection)
+                .collect();
+            if doomed.is_empty() {
+                continue;
+            }
+            admission.count_mut(namespace)?.dirty = true;
+            let writes = doomed
+                .iter()
+                .map(|operation| WriteOp::Delete {
+                    ns: namespace,
+                    key: operation.durable_key().to_vec(),
+                })
+                .collect::<Vec<_>>();
+            // The fence stays when the write fails: its outcome is unknown.
+            admission.fence = Some(
+                "vector purge retirement stopped before its outcome resolved; reopen before \
+                 writing"
+                    .into(),
+            );
+            self.storage.batch_write(&writes).await?;
+            admission.fence = None;
+            let mut in_flight = match namespace {
+                Namespace::VectorInsertPending => self.in_flight_inserts.lock().await,
+                _ => self.in_flight_deletes.lock().await,
+            };
+            in_flight.retain(|_, key| {
+                !doomed
+                    .iter()
+                    .any(|operation| operation.durable_key() == key.as_slice())
+            });
+            dropped += doomed.len();
+        }
+        Ok(dropped)
+    }
+
     #[cfg(test)]
     pub async fn ack_insert_keys(&self, keys: &[Vec<u8>]) -> Result<(), LiteError> {
         self.ack_keys(Namespace::VectorInsertPending, keys).await
@@ -207,7 +259,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
         if keys.is_empty() {
             return Ok(());
         }
-        let mut admission = self.admission.lock().await;
+        let mut admission = self.enter_admission().await?;
         admission.check()?;
         admission.count_mut(namespace)?.dirty = true;
         let writes = keys

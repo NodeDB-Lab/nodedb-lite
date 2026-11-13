@@ -27,7 +27,6 @@ pub(crate) mod on_conflict;
 pub(crate) mod payload_filter;
 pub(crate) mod physical_visitor;
 pub mod query_ops;
-pub(crate) mod returning;
 pub(crate) mod scan_filter_convert;
 pub(crate) mod search_cut;
 pub mod spatial_ops;

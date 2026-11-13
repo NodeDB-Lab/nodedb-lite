@@ -24,7 +24,7 @@ use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::engine::document::history::value::DecodedVersion;
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
-use crate::nodedb::convert::{loro_value_to_document, value_to_loro};
+use crate::nodedb::convert::{loro_fields, loro_value_to_document};
 use crate::runtime::now_millis_i64;
 use crate::storage::engine::StorageEngine;
 
@@ -56,7 +56,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let Some(value) = crdt.read_document(collection, id) else {
             return Ok(None);
         };
-        Ok(Some(loro_value_to_document(id, &value)))
+        Ok(Some(loro_value_to_document(id, &value)?))
     }
 
     /// Upsert native state, history, text, and secondary indexes in one durable batch.
@@ -90,11 +90,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
                 .await
                 .map_err(NodeDbError::storage)?;
-            let fields: Vec<_> = doc
-                .fields
-                .iter()
-                .map(|(key, value)| (key.as_str(), value_to_loro(value)))
-                .collect();
+            let fields = loro_fields(&doc.fields)?;
             {
                 let mut crdt = self.crdt.lock_or_recover();
                 history
@@ -136,9 +132,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(NodeDbError::storage)?;
             {
                 let mut crdt = self.crdt.lock_or_recover();
-                let sync = crdt.read_document(collection, id).is_none_or(|stored| {
-                    self.should_sync_doc(collection, &loro_value_to_document(id, &stored).fields)
-                });
+                let sync = match crdt.read_document(collection, id) {
+                    Some(stored) => self
+                        .should_sync_doc(collection, &loro_value_to_document(id, &stored)?.fields),
+                    None => true,
+                };
                 history
                     .apply_with_sync(&mut crdt, collection, &[(id, CrdtUnitWrite::Delete)], sync)
                     .map_err(NodeDbError::storage)?;
@@ -224,8 +222,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
         let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
             .await.map_err(NodeDbError::storage)?;
-        let fields: Vec<_> = doc.fields.iter()
-            .map(|(key, value)| (key.as_str(), value_to_loro(value))).collect();
+        let fields = loro_fields(&doc.fields)?;
         {
             let mut crdt = self.crdt.lock_or_recover();
             history.apply_with_sync(

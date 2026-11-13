@@ -183,22 +183,15 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// Empty byte-limited batches return an error when `max_records` is positive.
     /// Zero records returns an empty batch and ignores the cursor.
     /// Budgets count serialized keys plus values.
+    /// Every backend must stop within storage before materializing records beyond these budgets.
     async fn scan_prefix_from_budgeted(
         &self,
-        _ns: Namespace,
+        ns: Namespace,
         prefix: &[u8],
         after_key: Option<&[u8]>,
         max_records: usize,
-        _max_bytes: usize,
-    ) -> Result<PrefixScan, LiteError> {
-        if max_records == 0 {
-            return Ok(PrefixScan::default());
-        }
-        check_prefix_cursor(prefix, after_key)?;
-        Err(LiteError::Unsupported {
-            detail: "budgeted prefix continuation requires backend support".into(),
-        })
-    }
+        max_bytes: usize,
+    ) -> Result<PrefixScan, LiteError>;
 
     /// Atomically apply a batch of writes.
     ///

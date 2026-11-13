@@ -85,6 +85,15 @@ impl SparseVectorManager {
         removed
     }
 
+    /// Remove every sparse index of `collection`, with all its postings.
+    /// Returns the number of indexes removed. A collection with none
+    /// changes nothing.
+    pub fn drop_collection(&mut self, collection: &str) -> usize {
+        let before = self.indices.len();
+        self.indices.retain(|key, _| key.collection() != collection);
+        before - self.indices.len()
+    }
+
     /// Reconcile every sparse index of `collection` against a document's fields.
     ///
     /// String fields that parse as a sparse-vector literal (`'{12: 0.5}'`) are
@@ -184,6 +193,19 @@ mod tests {
         mgr.index_document("b", "f", "d1", &sv(&[(1, 1.0)]));
 
         mgr.remove_document_all_fields("a", "d1");
+        assert!(mgr.search("a", "f", &sv(&[(1, 1.0)]), 10).is_empty());
+        assert_eq!(mgr.search("b", "f", &sv(&[(1, 1.0)]), 10).len(), 1);
+    }
+
+    #[test]
+    fn dropping_a_collection_removes_its_indexes_only() {
+        let mut mgr = SparseVectorManager::new();
+        mgr.index_document("a", "f", "d1", &sv(&[(1, 1.0)]));
+        mgr.index_document("a", "g", "d1", &sv(&[(2, 1.0)]));
+        mgr.index_document("b", "f", "d1", &sv(&[(1, 1.0)]));
+
+        assert_eq!(mgr.drop_collection("a"), 2);
+        assert_eq!(mgr.drop_collection("a"), 0);
         assert!(mgr.search("a", "f", &sv(&[(1, 1.0)]), 10).is_empty());
         assert_eq!(mgr.search("b", "f", &sv(&[(1, 1.0)]), 10).len(), 1);
     }

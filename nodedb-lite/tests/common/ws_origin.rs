@@ -87,10 +87,54 @@ impl MockOrigin {
             producer_id: 1,
             accepted_epoch: 1,
             delta_signing_key: [0u8; 32],
+            server_watermark: 0,
         };
         send_frame(&mut ws, SyncMessageType::HandshakeAck, &ack).await;
 
         ws
+    }
+}
+
+impl MockOrigin {
+    /// Accept one client, send `ahead` before its `HandshakeAck`, and accept
+    /// with `server_watermark`. Returns the socket and the client's
+    /// handshake.
+    pub async fn accept_with_catch_up(
+        &self,
+        ahead: &[SyncFrame],
+        server_watermark: u64,
+    ) -> (OriginSocket, nodedb_types::sync::wire::HandshakeMsg) {
+        let (stream, _) = tokio::time::timeout(WAIT_TIMEOUT, self.listener.accept())
+            .await
+            .expect("timed out waiting for the client to connect")
+            .expect("accept connection");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("websocket upgrade");
+        let frame = next_frame(&mut ws)
+            .await
+            .expect("client closed before sending its handshake");
+        assert_eq!(frame.msg_type, SyncMessageType::Handshake);
+        let handshake = frame.decode_body().expect("handshake decodes");
+        for catch_up in ahead {
+            ws.send(Message::Binary(catch_up.to_bytes().into()))
+                .await
+                .expect("send catch-up frame");
+        }
+        let ack = HandshakeAckMsg {
+            success: true,
+            session_id: "mock-session".to_string(),
+            server_clock: std::collections::HashMap::new(),
+            error: None,
+            fork_detected: false,
+            server_wire_version: SYNC_WIRE_VERSION,
+            producer_id: 1,
+            accepted_epoch: 1,
+            delta_signing_key: [0u8; 32],
+            server_watermark,
+        };
+        send_frame(&mut ws, SyncMessageType::HandshakeAck, &ack).await;
+        (ws, handshake)
     }
 }
 

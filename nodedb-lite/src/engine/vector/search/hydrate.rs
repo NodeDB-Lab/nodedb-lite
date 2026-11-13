@@ -11,6 +11,7 @@ use nodedb_vector::rerank::Ranked;
 
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::vector::IndexIdMap;
+use crate::error::LiteError;
 
 use super::filter::{fields_match, row_fields};
 
@@ -29,11 +30,18 @@ pub(super) struct Hydration<'a> {
 
 impl Hydration<'_> {
     /// The results for `ranked`, in rank order, without rows the filter drops.
-    pub(super) fn results(&self, ranked: Vec<Ranked>) -> Vec<SearchResult> {
-        ranked.into_iter().filter_map(|r| self.result(r)).collect()
+    /// A row that does not read as a document fails the search.
+    pub(super) fn results(&self, ranked: Vec<Ranked>) -> Result<Vec<SearchResult>, LiteError> {
+        let mut results = Vec::with_capacity(ranked.len());
+        for r in ranked {
+            if let Some(result) = self.result(r)? {
+                results.push(result);
+            }
+        }
+        Ok(results)
     }
 
-    fn result(&self, r: Ranked) -> Option<SearchResult> {
+    fn result(&self, r: Ranked) -> Result<Option<SearchResult>, LiteError> {
         let doc_id = self
             .ids
             .and_then(|ids| ids.doc_id(r.id))
@@ -41,7 +49,8 @@ impl Hydration<'_> {
 
         let needs_payload = !self.skip_payload_fetch || self.filter.is_some();
         let metadata = if needs_payload {
-            row_fields(self.crdt, self.collection, &doc_id, self.exclude_fields).unwrap_or_default()
+            row_fields(self.crdt, self.collection, &doc_id, self.exclude_fields)?
+                .unwrap_or_default()
         } else {
             HashMap::new()
         };
@@ -49,7 +58,7 @@ impl Hydration<'_> {
         if let Some(f) = self.filter
             && !fields_match(&metadata, f)
         {
-            return None;
+            return Ok(None);
         }
         // Honor skip_payload_fetch even when the filter forced a read: the
         // caller asked for no payload in the result.
@@ -59,11 +68,11 @@ impl Hydration<'_> {
             metadata
         };
 
-        Some(SearchResult {
+        Ok(Some(SearchResult {
             id: doc_id,
             node_id: None,
             distance: r.distance,
             metadata,
-        })
+        }))
     }
 }

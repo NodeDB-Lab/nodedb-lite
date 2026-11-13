@@ -47,7 +47,37 @@ async fn a_pushed_document_payload_that_is_not_a_row_map_is_refused() {
         .apply_remote_row("people", "p1", &scalar, false)
         .await
         .expect_err("a scalar is not a row");
-    assert!(err.message().contains("not a row map"), "{err}");
+    assert!(
+        err.message().contains("row push for 'people'/'p1'"),
+        "{err}"
+    );
+}
+
+/// Origin pushes a typed row as a native tagged object. Each field lands in
+/// Loro through the shared encoding and reads back with its type.
+#[tokio::test]
+async fn a_pushed_native_row_keeps_its_typed_fields() {
+    let db = open_db().await;
+    let price = Value::Decimal("12.50".parse().expect("decimal"));
+    let uid = Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into());
+    let fields = HashMap::from([
+        ("price".to_string(), price.clone()),
+        ("uid".to_string(), uid.clone()),
+    ]);
+    let row = zerompk::to_msgpack_vec(&Value::Object(fields)).expect("native row");
+
+    db.apply_remote_row("orders", "o1", &row, false)
+        .await
+        .expect("apply native row");
+
+    let stored = db
+        .crdt
+        .lock_or_recover()
+        .read("orders", "o1")
+        .expect("row o1");
+    let fields = crate::nodedb::convert::loro_row_fields(&stored).expect("typed fields");
+    assert_eq!(fields.get("price"), Some(&price));
+    assert_eq!(fields.get("uid"), Some(&uid));
 }
 fn remote_edge_snapshot() -> Vec<u8> {
     let mut source = crate::engine::crdt::CrdtEngine::new(37).expect("source engine");

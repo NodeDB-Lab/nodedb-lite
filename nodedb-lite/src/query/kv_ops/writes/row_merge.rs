@@ -7,25 +7,32 @@
 //!   field set or transfer against it is a `TypeMismatch`, as Redis refuses
 //!   `HSET` on a string key. It is never replaced by a map.
 //! - Field values arrive as standard MessagePack. Empty bytes set `NULL`.
-//! - The result is a map body in the canonical encoding.
+//! - The result re-encodes in the shape the row was read in, so a native
+//!   row keeps its typed columns. A fresh row is a map body.
 
 use std::collections::HashMap;
 
+use nodedb_query::msgpack_scan::KvBodyShape;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::kv_ops::body::{decode_kv_map, encode_kv_map};
+use crate::query::kv_ops::body::{encode_kv_body, kv_body_columns};
 
-/// The typed columns of `body`, refusing a raw body with `TypeMismatch`.
+/// The typed columns of `body` and its shape, refusing a raw body with
+/// `TypeMismatch`.
 fn typed_columns(
     collection: &str,
     body: &[u8],
     what: &str,
-) -> Result<HashMap<String, Value>, LiteError> {
-    decode_kv_map(body)?.ok_or_else(|| LiteError::TypeMismatch {
-        collection: collection.to_owned(),
-        detail: format!("{what} holds a bare value, not a hash; it requires typed columns"),
-    })
+) -> Result<(HashMap<String, Value>, KvBodyShape), LiteError> {
+    let (columns, shape) = kv_body_columns(body)?;
+    if shape == KvBodyShape::Raw {
+        return Err(LiteError::TypeMismatch {
+            collection: collection.to_owned(),
+            detail: format!("{what} holds a bare value, not a hash; it requires typed columns"),
+        });
+    }
+    Ok((columns, shape))
 }
 
 /// Merge `updates` into `current` (an absent key starts from no columns)
@@ -35,8 +42,8 @@ pub(crate) fn merge_field_updates(
     current: Option<&[u8]>,
     updates: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, LiteError> {
-    let mut row = match current {
-        None => HashMap::new(),
+    let (mut row, shape) = match current {
+        None => (HashMap::new(), KvBodyShape::Map),
         Some(body) => typed_columns(collection, body, "key")?,
     };
     for (field, bytes) in updates {
@@ -49,7 +56,7 @@ pub(crate) fn merge_field_updates(
         };
         row.insert(field.clone(), value);
     }
-    encode_kv_map(row)
+    encode_kv_body(row, shape)
 }
 
 /// The two rows a fungible transfer writes.
@@ -72,7 +79,7 @@ pub(crate) fn compute_transfer(
     field: &str,
     amount: f64,
 ) -> Result<TransferRows, LiteError> {
-    let mut source_row = typed_columns(collection, source, "source")?;
+    let (mut source_row, source_shape) = typed_columns(collection, source, "source")?;
     let have =
         numeric_field(collection, &source_row, field)?.ok_or_else(|| LiteError::TypeMismatch {
             collection: collection.to_owned(),
@@ -85,8 +92,8 @@ pub(crate) fn compute_transfer(
             ),
         });
     }
-    let mut dest_row = match dest.filter(|b| !b.is_empty()) {
-        None => HashMap::with_capacity(1),
+    let (mut dest_row, dest_shape) = match dest.filter(|b| !b.is_empty()) {
+        None => (HashMap::with_capacity(1), KvBodyShape::Map),
         Some(body) => typed_columns(collection, body, "destination")?,
     };
     let dest_balance = numeric_field(collection, &dest_row, field)?.unwrap_or(0.0);
@@ -94,8 +101,8 @@ pub(crate) fn compute_transfer(
     source_row.insert(field.to_owned(), numeric_value(have - amount));
     dest_row.insert(field.to_owned(), numeric_value(dest_balance + amount));
     Ok(TransferRows {
-        source: encode_kv_map(source_row)?,
-        dest: encode_kv_map(dest_row)?,
+        source: encode_kv_body(source_row, source_shape)?,
+        dest: encode_kv_body(dest_row, dest_shape)?,
     })
 }
 
@@ -128,6 +135,7 @@ fn numeric_value(v: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::kv_ops::body::{decode_kv_map, encode_kv_map};
 
     fn int(v: i64) -> Vec<u8> {
         nodedb_types::value_to_msgpack(&Value::Integer(v)).expect("encode")

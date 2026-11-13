@@ -10,15 +10,16 @@ async fn named<S: StorageEngine>(
 ) -> QueryResult {
     let spec = ReturningSpec {
         columns: ReturningColumns::Named(vec![
-            ReturningItem {
+            ReturningItem::Column {
                 name: "id".into(),
                 alias: Some("row_key".into()),
             },
-            ReturningItem {
+            ReturningItem::Column {
                 name: "absent".into(),
                 alias: Some("missing".into()),
             },
         ]),
+        precommit: None,
     };
     match route {
         Route::Direct => match fields {
@@ -26,7 +27,7 @@ async fn named<S: StorageEngine>(
                 engine,
                 "docs",
                 "d1",
-                fields,
+                &json_fields(fields),
                 true,
                 CrdtWriteVerb::Update,
                 Some(&spec),
@@ -42,7 +43,7 @@ async fn named<S: StorageEngine>(
                 Some(fields) => CrdtOp::DocUpsert {
                     collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
                     document_id: "d1".into(),
-                    fields_json: fields.into(),
+                    fields: fields_body(fields),
                     surrogate: Surrogate(1),
                     partial: true,
                     verb: CrdtWriteVerb::Update,
@@ -154,7 +155,11 @@ pub(super) fn seed_native<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> Hash
         .expect("metadata");
     metadata.insert("integer", i64::MAX).expect("integer");
     metadata
-        .insert("binary", LoroValue::Binary(vec![0, 128, 255].into()))
+        .insert(
+            "binary",
+            crate::nodedb::convert::value_to_loro(&Value::Bytes(vec![0, 128, 255]))
+                .expect("tagged bytes"),
+        )
         .expect("binary");
     metadata
         .insert("hidden", "nestedonlyterm")
@@ -231,27 +236,28 @@ async fn live_container_projections_materialize_native_maps_lists_and_text() {
                 );
                 let named = ReturningSpec {
                     columns: ReturningColumns::Named(vec![
-                        ReturningItem {
+                        ReturningItem::Column {
                             name: "metadata".into(),
                             alias: Some("meta".into()),
                         },
-                        ReturningItem {
+                        ReturningItem::Column {
                             name: "tags".into(),
                             alias: Some("list".into()),
                         },
-                        ReturningItem {
+                        ReturningItem::Column {
                             name: "body".into(),
                             alias: Some("text".into()),
                         },
-                        ReturningItem {
+                        ReturningItem::Column {
                             name: "absent".into(),
                             alias: Some("missing".into()),
                         },
-                        ReturningItem {
+                        ReturningItem::Column {
                             name: "id".into(),
                             alias: Some("row_key".into()),
                         },
                     ]),
+                    precommit: None,
                 };
                 let result = write_projected(
                     &engine,
@@ -283,7 +289,7 @@ async fn live_container_projections_materialize_native_maps_lists_and_text() {
                     .read_document("docs", "d1")
                     .expect("document");
                 assert_eq!(
-                    loro_value_to_ndb_value(&materialized),
+                    loro_value_to_value(&materialized).expect("typed row"),
                     Value::Object(expected.clone())
                 );
                 let history = versions(&engine).await;

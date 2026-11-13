@@ -15,6 +15,8 @@ mod prepared;
 #[cfg(test)]
 mod prepared_tests;
 mod recovery;
+#[cfg(test)]
+mod source_publication_tests;
 mod spill;
 mod staging;
 mod state;

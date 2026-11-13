@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! HashJoin implementation for Lite.
 //!
-//! Supports Inner/Left/Right/Full/Semi/Anti join types. Post-join filters
-//! and projection are applied after the join.
+//! Supports Inner/Left/Right/Full/Semi/Anti join types and the null-aware
+//! anti join of `NOT IN`. Post-join filters and projection are applied after
+//! the join.
 
 use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
@@ -143,5 +144,36 @@ mod tests {
         assert!(result[0].contains_key("id"));
         // Semi join must not include right-side columns.
         assert!(!result[0].contains_key("user_id"));
+    }
+
+    /// `id NOT IN (SELECT user_id ...)`: a NULL in the subquery keeps no
+    /// row, a NULL outer key is kept only over an empty subquery.
+    #[test]
+    fn null_aware_anti_join_follows_not_in() {
+        let left = vec![
+            row(&[("id", Value::Integer(1))]),
+            row(&[("id", Value::Integer(2))]),
+            row(&[("id", Value::Null)]),
+        ];
+        let run = |right: Vec<HashMap<String, Value>>| {
+            hash_join(
+                right,
+                left.clone(),
+                &["user_id".into()],
+                &["id".into()],
+                "anti_null_aware",
+                None,
+                usize::MAX,
+            )
+            .expect("join")
+        };
+        let kept = run(vec![row(&[("user_id", Value::Integer(1))])]);
+        assert_eq!(kept, vec![row(&[("id", Value::Integer(2))])]);
+        let with_null = run(vec![
+            row(&[("user_id", Value::Integer(1))]),
+            row(&[("user_id", Value::Null)]),
+        ]);
+        assert!(with_null.is_empty());
+        assert_eq!(run(Vec::new()).len(), 3);
     }
 }

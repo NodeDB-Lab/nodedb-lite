@@ -8,23 +8,31 @@
 
 use crate::engine::vector::VectorIndexKey;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 
 use nodedb_types::Surrogate;
 use nodedb_types::value::Value;
 
+#[cfg(test)]
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::vector::VectorState;
+#[cfg(test)]
 use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
+#[cfg(test)]
 use crate::engine::vector::resident::check_insert_widths;
 use crate::error::LiteError;
+#[cfg(test)]
 use crate::nodedb::LockExt;
-use crate::nodedb::convert::{loro_value_to_document, value_to_loro};
+#[cfg(test)]
+use crate::nodedb::convert::loro_value_to_document;
 use crate::storage::engine::StorageEngine;
 
 pub(super) use crate::query::on_conflict::apply_patch;
 
 /// A stored vector-primary row: its identity and payload fields.
+#[cfg(test)]
 pub(super) type StoredRow = (String, HashMap<String, Value>);
 
 /// The sidecar field that records the vector's dimension.
@@ -61,6 +69,7 @@ pub(super) fn decode_payload(payload: &[u8]) -> Result<HashMap<String, Value>, L
 /// bind the node in the id map, and encode it into the codec sidecar when
 /// one is installed. The node `doc_id` held before is tombstoned, so the id
 /// keeps one live node. Returns the internal node id.
+#[cfg(test)]
 pub(super) async fn insert_node<S: StorageEngine>(
     vector_state: &Arc<VectorState<S>>,
     index_key: &VectorIndexKey,
@@ -68,60 +77,15 @@ pub(super) async fn insert_node<S: StorageEngine>(
     embedding: &[f32],
     op_name: &str,
 ) -> Result<u32, LiteError> {
-    insert_node_config(vector_state, index_key, doc_id, embedding, op_name, None).await
-}
-
-pub(super) async fn insert_node_with_primary<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    index_key: &VectorIndexKey,
-    doc_id: &str,
-    embedding: &[f32],
-    op_name: &str,
-    primary: &nodedb_types::collection_config::VectorPrimaryConfig,
-) -> Result<u32, LiteError> {
-    insert_node_config(
-        vector_state,
-        index_key,
-        doc_id,
-        embedding,
-        op_name,
-        Some(primary),
-    )
-    .await
-}
-
-async fn insert_node_config<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    index_key: &VectorIndexKey,
-    doc_id: &str,
-    embedding: &[f32],
-    op_name: &str,
-    primary: Option<&nodedb_types::collection_config::VectorPrimaryConfig>,
-) -> Result<u32, LiteError> {
+    let _lease = vector_state.prepare_source_lease().await;
     // A vector of another width than the index, loaded back if it was
     // evicted, is refused before its durable row is written.
     check_insert_widths(vector_state, index_key, [embedding.len()]).await?;
     // Durable row first: it is the source of truth both the in-memory index
     // and the pagedb segment are rebuilt from.
-    let config = match primary {
-        Some(primary) => {
-            crate::engine::vector::durable::config_for_write_with_primary(
-                vector_state,
-                index_key,
-                embedding.len(),
-                primary,
-            )
-            .await?
-        }
-        None => {
-            crate::engine::vector::durable::config_for_write(
-                vector_state,
-                index_key,
-                embedding.len(),
-            )
-            .await?
-        }
-    };
+    let config =
+        crate::engine::vector::durable::config_for_write(vector_state, index_key, embedding.len())
+            .await?;
     let ops = [
         config.put_op(index_key)?,
         crate::engine::vector::durable::put_op(index_key, doc_id, embedding)?,
@@ -157,18 +121,8 @@ pub(super) async fn remove_durable<S: StorageEngine>(
         })
 }
 
-/// The stored payload row of `doc_id`, or `None` when no row exists.
-pub(super) fn read_row(
-    crdt: &Mutex<CrdtEngine>,
-    collection: &str,
-    doc_id: &str,
-) -> Option<HashMap<String, Value>> {
-    let guard = crdt.lock_or_recover();
-    let value = guard.read(collection, doc_id)?;
-    Some(loro_value_to_document(doc_id, &value).fields)
-}
-
 /// Every stored `(doc_id, row)` of `collection`.
+#[cfg(test)]
 pub(super) fn read_all_rows(crdt: &Mutex<CrdtEngine>, collection: &str) -> Vec<StoredRow> {
     let guard = crdt.lock_or_recover();
     guard
@@ -176,53 +130,10 @@ pub(super) fn read_all_rows(crdt: &Mutex<CrdtEngine>, collection: &str) -> Vec<S
         .into_iter()
         .filter_map(|id| {
             let value = guard.read(collection, &id)?;
-            let fields = loro_value_to_document(&id, &value).fields;
+            let fields = loro_value_to_document(&id, &value)
+                .expect("stored row reads as a document")
+                .fields;
             Some((id, fields))
         })
         .collect()
-}
-
-/// Write `fields` plus the embedding dimension as the whole payload row of
-/// `doc_id`, replacing any stored row.
-pub(super) fn write_row(
-    crdt: &Mutex<CrdtEngine>,
-    collection: &str,
-    doc_id: &str,
-    dim: usize,
-    fields: &HashMap<String, Value>,
-    op_name: &str,
-) -> Result<(), LiteError> {
-    let mut loro_fields: Vec<(&str, loro::LoroValue)> = fields
-        .iter()
-        .filter(|(k, _)| k.as_str() != EMBEDDING_DIM_FIELD)
-        .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-        .collect();
-    loro_fields.push((EMBEDDING_DIM_FIELD, loro::LoroValue::I64(dim as i64)));
-    let mut guard = crdt.lock_or_recover();
-    if guard.exists(collection, doc_id) {
-        guard
-            .delete(collection, doc_id)
-            .map_err(|e| e.within(&format!("{op_name}: CRDT row replace")))?;
-    }
-    guard
-        .upsert(collection, doc_id, &loro_fields)
-        .map_err(|e| e.within(&format!("{op_name}: CRDT upsert")))?;
-    Ok(())
-}
-
-/// Remove the payload row of `doc_id`. Returns whether a row existed.
-pub(super) fn delete_row(
-    crdt: &Mutex<CrdtEngine>,
-    collection: &str,
-    doc_id: &str,
-    op_name: &str,
-) -> Result<bool, LiteError> {
-    let mut guard = crdt.lock_or_recover();
-    if !guard.exists(collection, doc_id) {
-        return Ok(false);
-    }
-    guard
-        .delete(collection, doc_id)
-        .map_err(|e| e.within(&format!("{op_name}: CRDT delete")))?;
-    Ok(true)
 }

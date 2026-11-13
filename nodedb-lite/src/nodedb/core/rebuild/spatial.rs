@@ -22,7 +22,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// A document write never runs the index SRID check, so a stored value
     /// can name an undefined SRID or a second SRID in one field. No index
     /// ever held such a value. The rebuild skips it and logs the document.
-    pub(crate) fn rebuild_spatial_indices(&self) {
+    ///
+    /// A row that does not read as a document fails the rebuild.
+    pub(crate) fn rebuild_spatial_indices(&self) -> Result<(), LiteError> {
         let crs = self.query_engine.crs_context();
         let crdt = self.crdt.lock_or_recover();
         let collections = crdt.collection_names();
@@ -37,7 +39,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let Some(loro_val) = crdt.read(collection, id) else {
                     continue;
                 };
-                let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val);
+                let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val)?;
                 for (field, value) in &doc.fields {
                     let indexed = SridGeometry::from_value(value, &crs)
                         .map_err(LiteError::from)
@@ -59,5 +61,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
         }
+        Ok(())
     }
 }

@@ -32,6 +32,7 @@ impl OriginSession {
             lite_id: lite_id.into(),
             epoch,
             wire_version: SYNC_WIRE_VERSION,
+            last_server_watermark: 0,
         };
         send(&mut socket, SyncMessageType::Handshake, &hello).await;
         let ack: HandshakeAckMsg = next_of(&mut socket, SyncMessageType::HandshakeAck).await;

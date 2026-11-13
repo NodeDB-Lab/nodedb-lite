@@ -40,6 +40,7 @@ async fn live_handshake() {
         lite_id: String::new(),
         epoch: 0,
         wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::Handshake, &hs)

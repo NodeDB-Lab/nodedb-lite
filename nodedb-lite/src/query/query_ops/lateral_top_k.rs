@@ -143,7 +143,8 @@ pub(crate) async fn inner_rows_at<S: StorageEngine>(
         let Some(Value::Bytes(body)) = row.remove("data") else {
             continue;
         };
-        let fields: Value = zerompk::from_msgpack(&body).map_err(|e| LiteError::Serialization {
+        // A document body is a plain map or a native object.
+        let fields = nodedb_types::decode_object(&body).map_err(|e| LiteError::Serialization {
             detail: format!("decode LATERAL row of '{collection}': {e}"),
         })?;
         if let Value::Object(fields) = fields {

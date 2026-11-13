@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read operations for the Document engine physical visitor.
 
-use std::collections::HashMap;
-
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
+use crate::nodedb::convert::loro_value_to_value;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::value_utils::value_to_string;
 use crate::storage::engine::StorageEngine;
 
 use super::is_strict;
@@ -19,9 +17,30 @@ pub async fn point_get<S: StorageEngine>(
     collection: &str,
     document_id: &str,
 ) -> Result<QueryResult, LiteError> {
+    if let Some(result) =
+        super::reads_vector_primary::read(engine, collection, Some(document_id)).await?
+    {
+        return Ok(result);
+    }
     if is_strict(engine, collection) {
         let columns = strict_columns(engine, collection);
-        let pk = Value::String(document_id.to_string());
+        let schema = engine
+            .strict
+            .schema(collection)
+            .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
+        let keys: Vec<_> = schema
+            .columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .collect();
+        let [column] = keys.as_slice() else {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "strict collection '{collection}' requires a complete typed primary key; use the native Value::Array key API"
+                ),
+            });
+        };
+        let pk = crate::query::engine_read::parse_pk_value(document_id, &column.column_type);
         match engine.strict.get(collection, &pk).await? {
             Some(values) => Ok(QueryResult {
                 columns,
@@ -59,6 +78,10 @@ pub async fn scan<S: StorageEngine>(
     limit: usize,
     offset: usize,
 ) -> Result<QueryResult, LiteError> {
+    if let Some(mut result) = super::reads_vector_primary::read(engine, collection, None).await? {
+        result.rows = result.rows.into_iter().skip(offset).take(limit).collect();
+        return Ok(result);
+    }
     if is_strict(engine, collection) {
         let columns = strict_columns(engine, collection);
         let all_rows = engine.strict.list_rows(collection).await?;
@@ -89,94 +112,112 @@ pub async fn scan<S: StorageEngine>(
     }
 }
 
-/// RangeScan: scan documents whose primary key lies within `[lower, upper]`.
-///
-/// For the strict path, materializes via `list_rows` once and filters by the
-/// PK byte-range — avoiding the N+1 re-fetch that a `scan + get` composition
-/// would incur (the strict-storage value encoding is internal to the strict
-/// engine and not safe to decode here).
+/// RangeScan: current rows whose named field lies in `[lower, upper)`.
+/// Bounds use the native protocol's lexical scalar bytes. Sorting precedes LIMIT.
 pub async fn range_scan<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
+    field: &str,
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
     limit: usize,
 ) -> Result<QueryResult, LiteError> {
-    if is_strict(engine, collection) {
-        let schema = engine
-            .strict
-            .schema(collection)
-            .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
-        let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-        let pk_idx = schema
+    if let Some(mut result) = super::reads_vector_primary::read(engine, collection, None).await? {
+        let mut candidates = result
+            .rows
+            .into_iter()
+            .filter_map(|values| {
+                let row = Value::Object(
+                    result
+                        .columns
+                        .iter()
+                        .cloned()
+                        .zip(values.iter().cloned())
+                        .collect(),
+                );
+                range_value(&row, field, lower, upper).map(|value| (value, values))
+            })
+            .collect::<Vec<_>>();
+        candidates
+            .sort_by(|left, right| nodedb_query::value_ops::compare_values(&left.0, &right.0));
+        result.rows = candidates
+            .into_iter()
+            .take(limit)
+            .map(|(_, row)| row)
+            .collect();
+        return Ok(result);
+    }
+    let mut candidates = Vec::new();
+    let columns = if let Some(schema) = engine.strict.schema(collection) {
+        let columns: Vec<_> = schema
             .columns
             .iter()
-            .position(|c| c.primary_key)
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!("strict collection '{collection}' has no primary key"),
-            })?;
-        let all_rows = engine.strict.list_rows(collection).await?;
-        let mut rows = Vec::new();
-        for row in all_rows {
-            let pk = row.get(pk_idx).ok_or_else(|| LiteError::Storage {
-                detail: format!(
-                    "strict collection '{collection}' row omits primary key at column {pk_idx}"
-                ),
-            })?;
-            let pk_str = value_to_string(pk);
-            let pk_bytes = pk_str.as_bytes();
-            if let Some(lo) = lower
-                && pk_bytes < lo
-            {
-                continue;
-            }
-            if let Some(hi) = upper
-                && pk_bytes > hi
-            {
-                continue;
-            }
-            rows.push(row);
-            if rows.len() >= limit {
-                break;
+            .map(|column| column.name.clone())
+            .collect();
+        for values in engine.strict.list_rows(collection).await? {
+            let row = Value::Object(
+                columns
+                    .iter()
+                    .cloned()
+                    .zip(values.iter().cloned())
+                    .collect(),
+            );
+            if let Some(value) = range_value(&row, field, lower, upper) {
+                candidates.push((value, values));
             }
         }
-        Ok(QueryResult {
-            columns,
-            rows,
-            rows_affected: 0,
-            command: None,
-        })
+        columns
     } else {
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let all_ids = crdt.list_ids(collection);
-        let mut rows = Vec::new();
-        for id in all_ids.iter() {
-            if let Some(lo) = lower
-                && id.as_bytes() < lo
-            {
+        for id in crdt.list_ids(collection) {
+            let Some(document) = crdt.read_document(collection, &id) else {
                 continue;
-            }
-            if let Some(hi) = upper
-                && id.as_bytes() > hi
-            {
-                continue;
-            }
-            if let Some(val) = crdt.read_document(collection, id) {
-                let bytes = crdt_value_to_msgpack(&val)?;
-                rows.push(vec![Value::String(id.clone()), Value::Bytes(bytes)]);
-                if rows.len() >= limit {
-                    break;
-                }
+            };
+            let row = loro_value_to_value(&document)?;
+            if let Some(value) = range_value(&row, field, lower, upper) {
+                candidates.push((
+                    value,
+                    vec![
+                        Value::String(id),
+                        Value::Bytes(crdt_value_to_msgpack(&document)?),
+                    ],
+                ));
             }
         }
-        drop(crdt);
-        Ok(QueryResult {
-            columns: vec!["id".into(), "data".into()],
-            rows,
-            rows_affected: 0,
-            command: None,
-        })
+        vec!["id".into(), "data".into()]
+    };
+    candidates.sort_by(|left, right| nodedb_query::value_ops::compare_values(&left.0, &right.0));
+    Ok(QueryResult {
+        columns,
+        rows: candidates
+            .into_iter()
+            .take(limit)
+            .map(|(_, row)| row)
+            .collect(),
+        rows_affected: 0,
+        command: None,
+    })
+}
+
+fn range_value(
+    row: &Value,
+    field: &str,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+) -> Option<Value> {
+    let value = crate::index::document::field_at(row, field)?;
+    let json = serde_json::Value::from(value.clone());
+    let text = match json {
+        serde_json::Value::String(value) => value,
+        serde_json::Value::Number(value) => value.to_string(),
+        serde_json::Value::Bool(value) => value.to_string(),
+        _ => return None,
+    };
+    let bytes = text.as_bytes();
+    if lower.is_some_and(|bound| bytes < bound) || upper.is_some_and(|bound| bytes >= bound) {
+        return None;
     }
+    Some(value.clone())
 }
 
 /// EstimateCount: exact document count for the collection.
@@ -209,73 +250,11 @@ fn strict_columns<S: StorageEngine>(engine: &LiteQueryEngine<S>, collection: &st
 }
 
 fn crdt_value_to_msgpack(val: &loro::LoroValue) -> Result<Vec<u8>, LiteError> {
-    let ndb_val = loro_value_to_ndb_value(val);
+    let ndb_val = loro_value_to_value(val)?;
     let Value::Object(fields) = ndb_val else {
         return Err(LiteError::Serialization {
             detail: "materialized document must contain an object".into(),
         });
     };
     crate::nodedb::convert::encode_document_fields(&fields)
-}
-
-pub(crate) fn loro_value_to_ndb_value(v: &loro::LoroValue) -> Value {
-    match v {
-        loro::LoroValue::Null => Value::Null,
-        loro::LoroValue::Bool(b) => Value::Bool(*b),
-        loro::LoroValue::I64(n) => Value::Integer(*n),
-        loro::LoroValue::Double(f) => Value::Float(*f),
-        loro::LoroValue::String(s) => Value::String(s.to_string()),
-        loro::LoroValue::Binary(b) => Value::Bytes(b.to_vec()),
-        loro::LoroValue::Map(m) => {
-            let mut map = HashMap::new();
-            for (k, v) in m.iter() {
-                map.insert(k.to_string(), loro_value_to_ndb_value(v));
-            }
-            Value::Object(map)
-        }
-        loro::LoroValue::List(arr) => {
-            Value::Array(arr.iter().map(loro_value_to_ndb_value).collect())
-        }
-        _ => Value::Null,
-    }
-}
-
-pub(super) fn msgpack_bytes_to_crdt_fields(
-    bytes: &[u8],
-) -> Result<Vec<(String, loro::LoroValue)>, LiteError> {
-    let val: Value = zerompk::from_msgpack(bytes).map_err(|e| LiteError::Serialization {
-        detail: format!("decode document bytes: {e}"),
-    })?;
-    match val {
-        Value::Object(map) => Ok(map
-            .into_iter()
-            .map(|(k, v)| (k, ndb_value_to_loro(v)))
-            .collect()),
-        _ => Err(LiteError::BadRequest {
-            detail: "document payload must be a msgpack-encoded object".into(),
-        }),
-    }
-}
-
-pub(super) fn ndb_value_to_loro(v: Value) -> loro::LoroValue {
-    match v {
-        Value::Null => loro::LoroValue::Null,
-        Value::Bool(b) => loro::LoroValue::Bool(b),
-        Value::Integer(n) => loro::LoroValue::I64(n),
-        Value::Float(f) => loro::LoroValue::Double(f),
-        Value::String(s) => loro::LoroValue::String(s.into()),
-        Value::Bytes(b) => loro::LoroValue::Binary(b.into()),
-        Value::Object(map) => {
-            let loro_map: HashMap<String, loro::LoroValue> = map
-                .into_iter()
-                .map(|(k, v)| (k, ndb_value_to_loro(v)))
-                .collect();
-            loro::LoroValue::Map(loro_map.into())
-        }
-        Value::Array(arr) => {
-            let list: Vec<loro::LoroValue> = arr.into_iter().map(ndb_value_to_loro).collect();
-            loro::LoroValue::List(list.into())
-        }
-        _ => loro::LoroValue::Null,
-    }
 }

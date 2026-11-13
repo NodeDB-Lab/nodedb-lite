@@ -26,6 +26,20 @@ enum Route {
     Physical,
 }
 
+/// The typed fields the JSON object `json` spells.
+fn json_fields(json: &str) -> HashMap<String, Value> {
+    let parsed: serde_json::Value = sonic_rs::from_str(json).expect("fields JSON");
+    match Value::from(parsed) {
+        Value::Object(fields) => fields,
+        other => panic!("fields JSON is a {}, not an object", other.type_name()),
+    }
+}
+
+/// The CRDT fields body a write of the JSON object `json` carries.
+fn fields_body(json: &str) -> Vec<u8> {
+    nodedb_physical::physical_plan::encode_fields_body(&json_fields(json)).expect("fields body")
+}
+
 async fn write<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     route: Route,
@@ -34,6 +48,7 @@ async fn write<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let returning = ReturningSpec {
         columns: ReturningColumns::Star,
+        precommit: None,
     };
     write_projected(engine, route, id, fields, Some(&returning)).await
 }
@@ -52,7 +67,7 @@ async fn write_projected<S: StorageEngine>(
                     engine,
                     "docs",
                     id,
-                    fields,
+                    &json_fields(fields),
                     partial,
                     CrdtWriteVerb::Update,
                     returning,
@@ -66,7 +81,7 @@ async fn write_projected<S: StorageEngine>(
         Some((fields, partial)) => CrdtOp::DocUpsert {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
             document_id: id.into(),
-            fields_json: fields.into(),
+            fields: fields_body(fields),
             surrogate: Surrogate(1),
             partial,
             verb: CrdtWriteVerb::Update,

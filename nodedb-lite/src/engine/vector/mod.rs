@@ -14,6 +14,7 @@ pub mod id_map;
 pub mod key;
 pub(crate) mod load;
 pub mod nodes;
+pub(crate) mod prepared_source;
 mod reconfigure;
 pub mod resident;
 pub(crate) use reconfigure::prepare_reconfigured_index;

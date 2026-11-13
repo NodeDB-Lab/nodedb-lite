@@ -75,6 +75,30 @@ where
         );
     }
 
+    // Subscribe every shape the session still owes Origin: each one at
+    // connect, and a rate-limited one again once its backoff passed. A shape
+    // whose send fails stays owed.
+    let due = client
+        .due_shape_subscribes(crate::runtime::now_millis())
+        .await;
+    for (sent, shape) in due.iter().enumerate() {
+        let msg = nodedb_types::sync::wire::ShapeSubscribeMsg {
+            shape: shape.clone(),
+        };
+        let outcome = encode_and_send(
+            sink,
+            SyncMessageType::ShapeSubscribe,
+            &msg,
+            "ShapeSubscribe",
+        )
+        .await;
+        if outcome.is_break() {
+            client.reowe_shape_subscribes(&due[sent..]).await;
+            return ControlFlow::Break(());
+        }
+        tracing::debug!(shape_id = %shape.shape_id, "subscribed shape");
+    }
+
     let mut rejects = client.drain_row_push_rejects().await.into_iter();
     while let Some(reject) = rejects.next() {
         let Some(frame) = SyncFrame::try_encode(SyncMessageType::RowPushReject, &reject) else {

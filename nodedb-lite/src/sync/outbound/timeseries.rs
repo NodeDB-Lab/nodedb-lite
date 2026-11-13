@@ -136,6 +136,10 @@ impl<S: StorageEngine> TimeseriesOutbound<S> {
     pub async fn mark_in_flight(&self, batch: &PendingTimeseriesBatch) -> Result<(), LiteError> {
         self.queue.mark_in_flight(batch).await
     }
+    /// Drop every queued batch of `collection`: Origin purged it.
+    pub async fn discard_collection(&self, collection: &str) -> Result<usize, LiteError> {
+        self.queue.discard_collection(collection).await
+    }
     pub async fn clear_in_flight(&self) {
         self.queue.clear_in_flight().await
     }

@@ -23,7 +23,7 @@ use crate::engine::vector::search::{
 };
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
-use crate::nodedb::convert::value_to_loro;
+use crate::nodedb::convert::loro_fields;
 use crate::storage::engine::StorageEngine;
 
 /// Internal fields stripped from search-result metadata for a single-vector collection.
@@ -58,7 +58,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         search: TraitVectorSearch<'_>,
     ) -> NodeDbResult<Vec<SearchResult>> {
-        self.fts_state.commits.check_readable()?;
+        let witness = self.fts_state.commits.read_witness()?;
 
         let TraitVectorSearch {
             index_key,
@@ -77,7 +77,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
             bm
         });
-        run_vector_search(
+        let result = run_vector_search(
             &self.vector_state,
             &self.crdt,
             VectorSearchRequest {
@@ -94,7 +94,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 skip_payload_fetch: false,
             },
         )
-        .await
+        .await?;
+        self.fts_state.commits.check_witness(witness)?;
+        Ok(result)
     }
 
     /// Insert a single embedding into the collection's default HNSW index and
@@ -125,6 +127,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             check_insert_widths(&self.vector_state, &index_key, [embedding.len()])
                 .await
                 .map_err(NodeDbError::from)?;
+            // Metadata that does not encode is refused before any write.
+            let metadata_fields = match &metadata {
+                Some(meta) => loro_fields(&meta.fields)?,
+                None => Vec::new(),
+            };
 
             // Make the vector durable BEFORE it enters the in-memory index. The
             // durable row is the source of truth that the index and the pagedb
@@ -161,11 +168,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let mut crdt = self.crdt.lock_or_recover();
                 let mut fields =
                     vec![(EMBEDDING_DIM_FIELD, LoroValue::I64(embedding.len() as i64))];
-                if let Some(meta) = &metadata {
-                    for (k, v) in &meta.fields {
-                        fields.push((k.as_str(), value_to_loro(v)));
-                    }
-                }
+                fields.extend(metadata_fields);
                 // A merge: the vector attaches to the row and keeps its fields.
                 crdt.set_fields(collection, id, &fields)
                     .map_err(NodeDbError::from)?;
@@ -311,6 +314,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             check_insert_widths(&self.vector_state, &index_key, [embedding.len()])
                 .await
                 .map_err(NodeDbError::from)?;
+            // Metadata that does not encode is refused before any write.
+            let metadata_fields = match &metadata {
+                Some(meta) => loro_fields(&meta.fields)?,
+                None => Vec::new(),
+            };
 
             // Durable row first — see `vector_insert_impl`. Keyed by `index_key` so
             // each named-vector sub-index rebuilds from its own rows.
@@ -345,11 +353,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     (EMBEDDING_DIM_FIELD, LoroValue::I64(embedding.len() as i64)),
                     (VECTOR_FIELD_TAG, LoroValue::String(field_name.into())),
                 ];
-                if let Some(meta) = &metadata {
-                    for (k, v) in &meta.fields {
-                        fields.push((k.as_str(), value_to_loro(v)));
-                    }
-                }
+                fields.extend(metadata_fields);
                 // A merge: the vector attaches to the row and keeps its fields.
                 crdt.set_fields(collection, id, &fields)
                     .map_err(NodeDbError::from)?;

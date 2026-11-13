@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Direct document statements use the common prepared mutation unit.
+
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::error::LiteError;
+use crate::query::assignments::convert_typed_assignments;
+use crate::query::document_ops::unit::{
+    self, DocumentMutation, DocumentTarget, DocumentWriteOptions,
+};
+use crate::query::engine::LiteQueryEngine;
+use crate::storage::engine::StorageEngine;
+use nodedb_sql::types::{ResolvedReturning, SqlValue, filter::Filter};
+use nodedb_types::result::QueryResult;
+
+pub(crate) async fn selected_targets<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    filters: &[Filter],
+    keys: &[SqlValue],
+) -> Result<Vec<DocumentTarget>, LiteError> {
+    if let Some(schema) = engine.strict.schema(collection) {
+        let pk = schema
+            .columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .collect::<Vec<_>>();
+        let named = if pk.len() == 1 {
+            keys.iter()
+                .map(|value| crate::query::coerce::coerce_sql_value(value, &pk[0].column_type))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        return crate::query::dml_targets::strict_targets(engine, collection, filters, named)
+            .await
+            .map(|keys| keys.into_iter().map(DocumentTarget::StrictKey).collect());
+    }
+    crate::query::dml_targets::document_targets(engine, collection, filters, keys)
+        .map(|ids| ids.into_iter().map(Into::into).collect())
+}
+
+pub(crate) struct DirectUpdate<'a> {
+    pub collection: &'a str,
+    pub assignments: &'a [(String, nodedb_sql::types_expr::SqlExpr)],
+    pub filters: &'a [Filter],
+    pub keys: &'a [SqlValue],
+    pub returning: Option<&'a ResolvedReturning>,
+}
+
+pub(crate) async fn update<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    request: DirectUpdate<'_>,
+) -> Result<QueryResult, LiteError> {
+    let columns = engine
+        .strict
+        .schema(request.collection)
+        .map(|schema| schema.columns)
+        .unwrap_or_default();
+    let updates = convert_typed_assignments(request.assignments, &columns)?;
+    let mutations = selected_targets(engine, request.collection, request.filters, request.keys)
+        .await?
+        .into_iter()
+        .map(|id| DocumentMutation::Update {
+            id,
+            updates: updates.clone(),
+        })
+        .collect();
+    unit::execute_admitted(
+        engine,
+        permit,
+        request.collection,
+        mutations,
+        DocumentWriteOptions::sql("UPDATE", request.returning),
+    )
+    .await
+}
+
+pub(crate) async fn delete<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    collection: &str,
+    filters: &[Filter],
+    keys: &[SqlValue],
+    returning: Option<&ResolvedReturning>,
+) -> Result<QueryResult, LiteError> {
+    let mutations = selected_targets(engine, collection, filters, keys)
+        .await?
+        .into_iter()
+        .map(|id| DocumentMutation::Delete { id })
+        .collect();
+    unit::execute_admitted(
+        engine,
+        permit,
+        collection,
+        mutations,
+        DocumentWriteOptions::sql("DELETE", returning),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::query::engine::test_engine;
+    use nodedb_types::Value;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+
+    #[tokio::test]
+    async fn returning_observes_coercion_defaults_and_generated_values() {
+        let engine = test_engine().await;
+        let mut generated = ColumnDef::required("twice", ColumnType::Int64);
+        generated.generated_expr = Some("n * 2".into());
+        generated.generated_deps = vec!["n".into()];
+        engine
+            .strict
+            .create_collection(
+                "typed",
+                StrictSchema::new(vec![
+                    ColumnDef::required("key", ColumnType::Int64).with_primary_key(),
+                    ColumnDef::required("owner", ColumnType::String).with_default("'alice'"),
+                    ColumnDef::required("n", ColumnType::Int64).with_default("4"),
+                    generated,
+                ])
+                .expect("schema"),
+            )
+            .await
+            .expect("collection");
+        let inserted = engine.execute_sql(
+            "INSERT INTO typed (key, n) VALUES (1, '6'), (2, '8') RETURNING key, owner, twice + 1 AS next"
+        ).await.expect("prepared returning");
+        assert_eq!(inserted.columns, ["key", "owner", "next"]);
+        assert_eq!(
+            inserted.rows,
+            vec![
+                vec![
+                    Value::Integer(1),
+                    Value::String("alice".into()),
+                    Value::Integer(13)
+                ],
+                vec![
+                    Value::Integer(2),
+                    Value::String("alice".into()),
+                    Value::Integer(17)
+                ],
+            ]
+        );
+        let updated = engine
+            .execute_sql("UPDATE typed SET n = n + 1 RETURNING twice")
+            .await
+            .expect("update returning");
+        assert_eq!(
+            updated.rows,
+            vec![vec![Value::Integer(14)], vec![Value::Integer(18)]]
+        );
+    }
+
+    #[tokio::test]
+    async fn late_returning_expression_error_keeps_all_rows_absent() {
+        let engine = test_engine().await;
+        engine
+            .execute_sql("CREATE COLLECTION docs")
+            .await
+            .expect("collection");
+        let result = engine.execute_sql(
+            "INSERT INTO docs (id, denominator) VALUES ('a', 2), ('b', 0) RETURNING 10 / denominator AS ratio"
+        ).await;
+        assert!(result.is_err());
+        assert!(
+            engine
+                .crdt
+                .lock()
+                .expect("crdt")
+                .list_ids("docs")
+                .is_empty()
+        );
+    }
+}

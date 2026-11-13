@@ -6,7 +6,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::id::{EdgeId, NodeId};
 
 use crate::engine::vector::nodes::{bind_node, encode_sidecar};
-use crate::engine::vector::resident::{check_insert_widths, lock_resident_or_create};
+use crate::engine::vector::resident::{check_insert_widths, lock_after_source_write};
 use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
 
 use super::graph_edges::EdgeInsert;
@@ -89,7 +89,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let mut bound: std::collections::HashMap<&str, (u32, &[f32])> =
                 std::collections::HashMap::with_capacity(vectors.len());
             {
-                let mut resident = lock_resident_or_create(&self.vector_state, &index_key, dim)
+                // The source write above advanced the config past the resident
+                // graph's stamp; `bind_node` marks the graph current again.
+                // `check_insert_widths` already loaded and checked the index.
+                let mut resident = lock_after_source_write(&self.vector_state, &index_key, dim)
                     .await
                     .map_err(NodeDbError::from)?;
                 let index = resident.index();
@@ -260,6 +263,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .insert(key.clone());
                 self.vector_state.unloadable.lock_or_recover().remove(&key);
                 indices.remove(&key);
+                if let Some(memory) = self
+                    .vector_state
+                    .prepared_memory
+                    .lock_or_recover()
+                    .get_mut(&key)
+                {
+                    memory.graph.take();
+                }
             }
             tracing::info!(collection = %key, "HNSW index evicted from memory");
             evicted += 1;
@@ -268,12 +279,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(evicted)
     }
 
-    /// Check memory pressure and evict if needed.
+    /// Check memory pressure and evict collections by the worst engine level.
     ///
-    /// Matches the old thresholds: nodedb_mem's Critical (85-95%) is where
-    /// Lite's own Warning used to start, and Emergency (>95%) is where
-    /// Lite's own Critical used to start. The new Warning tier (70-85%) is
-    /// below both old thresholds, so it evicts nothing, same as Normal.
+    /// - Emergency (above 95%): evicts 2 collections.
+    /// - Critical (85-95%): evicts 1 collection.
+    /// - Warning (70-85%) and Normal: evict nothing.
     pub async fn check_and_evict(&self) -> NodeDbResult<usize> {
         use nodedb_mem::PressureLevel;
 

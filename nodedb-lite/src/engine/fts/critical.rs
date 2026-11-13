@@ -14,6 +14,7 @@ struct State {
     closed: bool,
     fence: Option<String>,
     owner: Weak<SourceCommitOwner>,
+    publication_epoch: u64,
 }
 
 pub(crate) struct CriticalCommits {
@@ -67,6 +68,53 @@ impl CriticalCommits {
             }),
             None => Ok(()),
         }
+    }
+
+    /// Capture a compound read before inspecting independently published components.
+    pub(crate) fn read_witness(&self) -> Result<u64, LiteError> {
+        let state = self.state.lock_or_recover();
+        if let Some(detail) = &state.fence {
+            return Err(LiteError::Storage {
+                detail: detail.clone(),
+            });
+        }
+        if state.publication_epoch % 2 != 0 {
+            return Err(publication_retry());
+        }
+        Ok(state.publication_epoch)
+    }
+
+    pub(crate) fn check_witness(&self, witness: u64) -> Result<(), LiteError> {
+        let current = self.read_witness()?;
+        if current != witness {
+            return Err(publication_retry());
+        }
+        Ok(())
+    }
+
+    /// The receipt lease serializes reservations. Check both increments before storage I/O.
+    pub(crate) fn begin_publication(&self) -> Result<u64, LiteError> {
+        let mut state = self.state.lock_or_recover();
+        if state.publication_epoch % 2 != 0 {
+            return Err(publication_retry());
+        }
+        let completed =
+            state
+                .publication_epoch
+                .checked_add(2)
+                .ok_or_else(|| LiteError::Storage {
+                    detail: "source publication epoch exhausted. Close and reopen the database"
+                        .into(),
+                })?;
+        state.publication_epoch = completed - 1;
+        self.changed.send_replace(state.active);
+        Ok(completed)
+    }
+
+    pub(crate) fn end_publication(&self, completed: u64) {
+        let mut state = self.state.lock_or_recover();
+        state.publication_epoch = completed;
+        self.changed.send_replace(state.active);
     }
 
     pub(crate) fn check_shutdown_available(&self) -> Result<(), LiteError> {
@@ -136,7 +184,9 @@ impl CriticalCommits {
 
     pub(crate) fn fence(&self, detail: String) {
         let mut state = self.state.lock_or_recover();
-        state.fence = Some(detail);
+        if state.fence.is_none() {
+            state.fence = Some(detail);
+        }
         self.changed.send_replace(state.active);
     }
 
@@ -170,6 +220,12 @@ impl CriticalCommits {
                 return;
             }
         }
+    }
+}
+
+fn publication_retry() -> LiteError {
+    LiteError::RetryableRefusal {
+        detail: "source publication changed during the read. Retry the statement".into(),
     }
 }
 
@@ -253,5 +309,51 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(component.upgrade().is_none());
+    }
+    #[test]
+    fn read_witness_rejects_in_progress_and_completed_publications() {
+        let commits = CriticalCommits::default();
+        let prior = commits.read_witness().unwrap();
+        let completed = commits.begin_publication().unwrap();
+        assert!(matches!(
+            commits.read_witness(),
+            Err(crate::error::LiteError::RetryableRefusal { .. })
+        ));
+        assert!(commits.check_witness(prior).is_err());
+        assert!(
+            commits.check_readable().is_ok(),
+            "the owning writer retains component access"
+        );
+        commits.end_publication(completed);
+        assert!(commits.check_witness(prior).is_err());
+        assert!(
+            commits
+                .check_witness(commits.read_witness().unwrap())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn publication_epoch_exhaustion_precedes_io_and_preserves_readability() {
+        let commits = CriticalCommits::default();
+        commits.state.lock().unwrap().publication_epoch = u64::MAX - 1;
+        assert!(commits.begin_publication().is_err());
+        assert_eq!(commits.read_witness().unwrap(), u64::MAX - 1);
+    }
+
+    #[test]
+    fn publication_cleanup_preserves_the_first_fence_reason() {
+        let commits = CriticalCommits::default();
+        let completed = commits.begin_publication().unwrap();
+        commits.fence("exact receipt error".into());
+        commits.fence("publication task ended".into());
+        commits.end_publication(completed);
+        assert!(
+            commits
+                .read_witness()
+                .unwrap_err()
+                .to_string()
+                .contains("exact receipt error")
+        );
     }
 }

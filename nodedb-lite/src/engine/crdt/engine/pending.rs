@@ -167,7 +167,7 @@ impl CrdtEngine {
             if let Some(state) = self.states.get(&delta.collection) {
                 let _ = state.delete(&delta.collection, &delta.document_id);
             }
-            self.sync_indexes(&delta.collection, [delta.document_id.as_str()]);
+            self.sync_indexes(&delta.collection, [delta.document_id.as_str()])?;
             Ok(Some(delta))
         } else {
             Ok(None)

@@ -60,19 +60,38 @@ pub(crate) async fn persist_sidecar<S: StorageEngine>(
             detail: format!("sidecar {key} lags its graph generation; retrain the sidecar"),
         });
     }
+    let op = prepare_sidecar_bytes(key, stamp, bytes)?;
+    state.storage.batch_write(&[op]).await
+}
+
+pub(crate) fn prepare_sidecar_write(
+    key: &VectorIndexKey,
+    stamp: GraphStamp,
+    sidecar: &nodedb_vector::rerank::CodecSidecar,
+) -> Result<crate::storage::engine::WriteOp, LiteError> {
+    let bytes = sidecar
+        .to_bytes()
+        .map_err(|error| LiteError::Serialization {
+            detail: format!("encode vector sidecar for {key}: {error}"),
+        })?;
+    prepare_sidecar_bytes(key, stamp, bytes)
+}
+
+fn prepare_sidecar_bytes(
+    key: &VectorIndexKey,
+    stamp: GraphStamp,
+    bytes: Vec<u8>,
+) -> Result<crate::storage::engine::WriteOp, LiteError> {
     let encoded = zerompk::to_msgpack_vec(&StoredSidecar { stamp, bytes }).map_err(|error| {
         LiteError::Serialization {
             detail: format!("encode sidecar envelope for {key}: {error}"),
         }
     })?;
-    state
-        .storage
-        .put(
-            Namespace::Vector,
-            &key.sidecar_key()?,
-            &crate::storage::checksum::wrap(&encoded),
-        )
-        .await
+    Ok(crate::storage::engine::WriteOp::Put {
+        ns: Namespace::Vector,
+        key: key.sidecar_key()?,
+        value: crate::storage::checksum::wrap(&encoded),
+    })
 }
 
 pub(crate) async fn remove_sidecar<S: StorageEngine>(
@@ -136,6 +155,10 @@ pub(crate) async fn try_restore_sidecar<S: StorageEngine>(
             .map_err(|error| LiteError::Storage {
                 detail: format!("restore sidecar {key}: {error}"),
             })?;
+    let _indices = state.hnsw_indices.lock_or_recover();
+    if state.graph_revisions.lock_or_recover().get(key) != Some(&expected) {
+        return Ok(false);
+    }
     state
         .codec_sidecars
         .lock_or_recover()
@@ -151,7 +174,7 @@ pub(crate) async fn try_restore_sidecar<S: StorageEngine>(
 mod tests {
     use super::*;
     use crate::engine::vector::{VectorIndexKey, test_support};
-    use std::collections::HashMap as StdHashMap;
+    use std::collections::BTreeMap as StdBTreeMap;
     use std::sync::{Arc, Mutex as StdMutex};
 
     use async_trait::async_trait;
@@ -164,16 +187,16 @@ mod tests {
     use crate::error::LiteError;
     use crate::storage::engine::{KvPair, StorageEngine, WriteOp};
 
-    /// A `StorageEngine` backed by an in-memory `HashMap` that actually stores
+    /// A `StorageEngine` backed by an in-memory `BTreeMap` that actually stores
     /// and retrieves bytes. Used for persist/restore tests.
     struct RealMemStore {
-        data: StdMutex<StdHashMap<Vec<u8>, Vec<u8>>>,
+        data: StdMutex<StdBTreeMap<Vec<u8>, Vec<u8>>>,
     }
 
     impl RealMemStore {
         fn new() -> Self {
             Self {
-                data: StdMutex::new(StdHashMap::new()),
+                data: StdMutex::new(StdBTreeMap::new()),
             }
         }
 
@@ -199,6 +222,55 @@ mod tests {
         async fn delete(&self, _ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
             self.data.lock().unwrap().remove(key);
             Ok(())
+        }
+
+        async fn scan_prefix_from_budgeted(
+            &self,
+            _ns: Namespace,
+            prefix: &[u8],
+            after_key: Option<&[u8]>,
+            max_records: usize,
+            max_bytes: usize,
+        ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+            use crate::storage::engine::{
+                PrefixScan, PrefixScanLimit, check_prefix_cursor, prefix_scan_budget_error,
+            };
+
+            if max_records == 0 {
+                return Ok(PrefixScan::default());
+            }
+            check_prefix_cursor(prefix, after_key)?;
+            let data = self.data.lock().map_err(|_| LiteError::LockPoisoned)?;
+            let start = after_key.unwrap_or(prefix).to_vec();
+            let mut result = PrefixScan::default();
+            let mut bytes = 0usize;
+            for (stored_key, value) in data.range(start..) {
+                let key = stored_key.as_slice();
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                if after_key.is_some_and(|after| key <= after) {
+                    continue;
+                }
+                if result.entries.len() == max_records {
+                    result.limit = Some(PrefixScanLimit::Records);
+                    break;
+                }
+                let next_bytes = key
+                    .len()
+                    .checked_add(value.len())
+                    .and_then(|size| bytes.checked_add(size));
+                let Some(next_bytes) = next_bytes.filter(|size| *size <= max_bytes) else {
+                    if result.entries.is_empty() {
+                        return Err(prefix_scan_budget_error(prefix, after_key, max_bytes));
+                    }
+                    result.limit = Some(PrefixScanLimit::Bytes);
+                    break;
+                };
+                bytes = next_bytes;
+                result.entries.push((key.to_vec(), value.clone()));
+            }
+            Ok(result)
         }
 
         async fn scan_prefix(

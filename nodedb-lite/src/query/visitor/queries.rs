@@ -191,8 +191,9 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
     let right = right.clone();
     let on = on.to_vec();
     let limit = limit.unwrap_or(usize::MAX);
-    // JoinType debug output: Inner, Left, Right, Full — lower to string for hash join.
-    let join_type_str = format!("{join_type:?}").to_lowercase();
+    // The physical join name the planner gives the type, as Origin's
+    // executors read it: `anti_null_aware` for `NOT IN`.
+    let join_type_str = join_type.as_str().to_owned();
     let proj = join_projections(projection, "JOIN")?;
 
     Ok(Box::pin(async move {
@@ -296,8 +297,14 @@ pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
     // The fetch returns every indexed match in full: residual filters,
     // ORDER BY, projection, OFFSET and LIMIT all run in post-processing.
     Ok(Box::pin(async move {
-        let shape = crate::query::statement_rows::RowShape::from_engine(producer_engine);
-        let raw = if temporal.is_temporal() {
+        let vector_primary =
+            crate::query::document_ops::reads_vector_primary::declared(engine, &collection).await?;
+        let shape = if vector_primary {
+            crate::query::statement_rows::RowShape::Relational
+        } else {
+            crate::query::statement_rows::RowShape::from_engine(producer_engine)
+        };
+        let raw = if temporal.is_temporal() || vector_primary {
             let mut historical = engine
                 .execute_scan_at(&collection, &producer_engine, &temporal)
                 .await?;

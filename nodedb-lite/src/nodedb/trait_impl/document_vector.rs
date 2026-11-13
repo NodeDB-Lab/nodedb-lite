@@ -10,7 +10,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use crate::engine::document::history::ops::{is_bitemporal, versioned_put};
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
-use crate::nodedb::convert::{document_to_msgpack, value_to_loro};
+use crate::nodedb::convert::{document_to_msgpack, loro_fields};
 use crate::runtime::{next_system_ordinal, now_millis_i64};
 use crate::storage::engine::StorageEngine;
 
@@ -65,11 +65,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             };
 
             // Build field slices for both ops before acquiring the lock.
-            let doc_fields: Vec<(&str, loro::LoroValue)> = doc
-                .fields
-                .iter()
-                .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-                .collect();
+            let doc_fields: Vec<(&str, loro::LoroValue)> = loro_fields(&doc.fields)?;
 
             let vec_meta_field = loro::LoroValue::I64(embedding.len() as i64);
             let vec_fields: Vec<(&str, loro::LoroValue)> = if !embedding.is_empty() {

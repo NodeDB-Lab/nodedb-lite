@@ -105,6 +105,20 @@ impl<'e> HistoryWrite<'e> {
             .cloned()
     }
 
+    pub(crate) fn ordinal(&self) -> i64 {
+        self.ordinal
+    }
+
+    /// Prepare native rows and derived candidates without starting storage I/O.
+    pub(crate) async fn prepare<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+    ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
+        self.prepare_with_valid_time(engine, collection, i64::MIN, i64::MAX)
+            .await
+    }
+
     pub(crate) fn keeps_history(&self) -> bool {
         self.ordinal != UNVERSIONED
     }
@@ -127,12 +141,28 @@ impl<'e> HistoryWrite<'e> {
         valid_from_ms: i64,
         valid_until_ms: i64,
     ) -> Result<(), LiteError> {
+        if let Some(source) = self
+            .prepare_with_valid_time(engine, collection, valid_from_ms, valid_until_ms)
+            .await?
+        {
+            source.execute().await?;
+        }
+        Ok(())
+    }
+
+    async fn prepare_with_valid_time<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        valid_from_ms: i64,
+        valid_until_ms: i64,
+    ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
         let Some(position) = self
             .units
             .iter()
             .position(|unit| unit.collection() == collection)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let unit = self.units.remove(position);
         let sync_enabled = unit.sync_enabled();
@@ -142,10 +172,10 @@ impl<'e> HistoryWrite<'e> {
         for id in &ids {
             let row = unit.read_deep(id);
             bodies.push(
-                row.map(|row| document_to_msgpack(&loro_value_to_document(id, row)))
+                row.map(|row| document_to_msgpack(&loro_value_to_document(id, row)?))
                     .transpose()?,
             );
-            rows.push((id.as_str(), row.map(row_value)));
+            rows.push((id.as_str(), row.map(row_value).transpose()?));
         }
         let mut versions = Vec::new();
         if self.keeps_history() {
@@ -186,6 +216,7 @@ impl<'e> HistoryWrite<'e> {
                     .lock_or_recover()
                     .read_document(collection, id)
                     .map(|row| row_value(&row))
+                    .transpose()
             },
         )
         .await?;
@@ -199,20 +230,23 @@ impl<'e> HistoryWrite<'e> {
             .into_iter()
             .chain(self.ddl.take())
             .collect();
-        OwnedSourceCommit {
+        Ok(Some(OwnedSourceCommit {
+            publication: Some(()),
+            retained_guards: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            native_queues: Vec::new(),
             storage: engine.storage.clone(),
             crdt: engine.crdt.clone(),
             fts: engine.fts_state.clone(),
             indexes: engine.indexes.clone(),
             sparse: engine.sparse_state.clone(),
             units: vec![commit],
+            prerequisite_memory: None,
             derived: vec![derived],
             writes,
             permit: self.permit.clone(),
             guards,
             finalizer: None,
-        }
-        .execute()
-        .await
+        }))
     }
 }

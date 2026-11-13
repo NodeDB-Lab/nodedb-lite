@@ -90,7 +90,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
     }
 
     async fn pending_count(&self, namespace: Namespace) -> Result<u64, LiteError> {
-        let mut admission = self.admission.lock().await;
+        let mut admission = self.enter_admission().await?;
         admission.check()?;
         self.current_count(&mut admission, namespace).await
     }

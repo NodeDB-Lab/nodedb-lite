@@ -30,7 +30,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 NodeDbError::storage(format!("strict collection '{collection}' not found"))
             })?;
             let crs = self.query_engine.crs_context();
-            let row_id = crate::engine::index_integration::row_id(&schema.columns, values);
+            let row_id = self
+                .strict
+                .storage_id_for_row(collection, values)
+                .map_err(NodeDbError::storage)?;
             let geometries =
                 crate::engine::index_integration::row_geometries(&schema.columns, values, &crs)?;
 
@@ -97,7 +100,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             })?;
 
             // The same row id the insert indexed the row under.
-            let row_id = crate::engine::index_integration::pk_row_id(pk);
+            let row_id = self
+                .strict
+                .storage_id_for_key(collection, pk)
+                .map_err(NodeDbError::storage)?;
 
             // Remove text and vector index entries before deleting the row.
             if !schema.bitemporal {
@@ -164,8 +170,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let schema = columnar.schema(&collection)?.ok_or_else(|| {
                     NodeDbError::storage(format!("columnar collection '{collection}' not found"))
                 })?;
-                let row_id = crate::engine::index_integration::row_id(&schema.columns, &values);
+                // The row id is keyed by the schema of the candidate the
+                // write lands in, read under the same collection lease.
                 let mut prepared = columnar.prepare_mutation(&collection).await?;
+                let row_id = prepared.storage_id_for_row(&collection, &values)?;
                 let mut before = None;
                 prepared
                     .upsert_with(storage.as_ref(), &collection, &values, None, |stored| {
@@ -267,7 +275,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // A changed geometry is indexed under the guard of its SRID check
             // before the row is stored, as a strict insert indexes its own.
-            let row_id = crate::engine::index_integration::row_id(&schema.columns, &new_values);
+            let row_id = self
+                .strict
+                .storage_id_for_row(collection, &new_values)
+                .map_err(NodeDbError::storage)?;
             let pending = crate::engine::spatial::row_patch::PendingGeometryPatch::index(
                 collection,
                 &row_id,
@@ -346,14 +357,18 @@ mod tests {
         db.strict_insert("places", &[Value::Integer(1), point(10.0, 20.0)])
             .await
             .expect("insert");
-        assert_eq!(hits(&db, 10.0, 20.0), vec!["1"]);
+        let storage_id = db
+            .strict
+            .storage_id_for_key("places", &Value::Integer(1))
+            .expect("canonical identity");
+        assert_eq!(hits(&db, 10.0, 20.0), vec![storage_id.clone()]);
 
         let moved = HashMap::from([("loc".to_string(), point(50.0, 60.0))]);
         db.strict_crdt_patch("places", &Value::Integer(1), &moved)
             .await
             .expect("patch");
         assert!(hits(&db, 10.0, 20.0).is_empty(), "the old entry is gone");
-        assert_eq!(hits(&db, 50.0, 60.0), vec!["1"]);
+        assert_eq!(hits(&db, 50.0, 60.0), vec![storage_id]);
 
         let cleared = HashMap::from([("loc".to_string(), Value::Null)]);
         db.strict_crdt_patch("places", &Value::Integer(1), &cleared)

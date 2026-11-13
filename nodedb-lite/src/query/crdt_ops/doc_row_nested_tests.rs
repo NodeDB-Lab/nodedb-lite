@@ -38,7 +38,13 @@ pub(super) fn attach_blocks<S: StorageEngine>(engine: &LiteQueryEngine<S>) {
         .crdt
         .lock()
         .expect("crdt")
-        .list_insert("docs", "d1", "blocks", 0, &sonic_rs::json!({"t":"block"}))
+        .list_insert(
+            "docs",
+            "d1",
+            "blocks",
+            0,
+            &HashMap::from([("t".to_string(), Value::String("block".into()))]),
+        )
         .expect("list insert");
 }
 
@@ -63,7 +69,9 @@ async fn discarded_native_candidates_preserve_ids_content_history_and_delayed_ed
                     .expect("crdt")
                     .read_document("docs", "d1");
                 assert_eq!(
-                    original.as_ref().map(loro_value_to_ndb_value),
+                    original
+                        .as_ref()
+                        .map(|row| loro_value_to_value(row).expect("typed row")),
                     Some(Value::Object(expected))
                 );
                 let source = snapshot(engine);

@@ -31,13 +31,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         fields: &std::collections::HashMap<String, nodedb_types::Value>,
     ) -> bool {
-        match self.sync_gate.read() {
-            Ok(slot) => slot
-                .as_ref()
-                .map(|g| g.should_sync(collection, fields))
-                .unwrap_or(true),
-            Err(_) => true,
-        }
+        let gate = self
+            .sync_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        gate.as_ref()
+            .map(|gate| gate.should_sync(collection, fields))
+            .unwrap_or(true)
     }
 
     /// Access pending CRDT deltas (for sync client).
@@ -156,7 +157,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         payload: &[u8],
         delete: bool,
     ) -> NodeDbResult<()> {
-        use crate::nodedb::convert::value_to_loro;
+        use crate::nodedb::convert::{decode_document_fields, loro_fields};
         use nodedb_types::value::Value;
 
         let mut crdt = self.crdt.lock_or_recover();
@@ -171,27 +172,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
             crdt.delete(collection, document_id)
                 .map_err(NodeDbError::storage)?
         } else {
-            // Origin writes a row post-image as standard msgpack, not the
-            // tagged zerompk `Value` encoding.
-            let value = nodedb_types::value_from_msgpack(payload).map_err(|e| {
+            // Origin writes a row post-image as a native tagged object, or as
+            // a plain msgpack map. Either keeps every field's type.
+            let fields = decode_document_fields(payload).map_err(|e| {
                 NodeDbError::serialization(
                     "msgpack",
-                    format!("row push for '{collection}'/'{document_id}' does not decode: {e}"),
+                    format!("row push for '{collection}'/'{document_id}': {e}"),
                 )
             })?;
-            let Value::Object(fields) = value else {
-                return Err(NodeDbError::serialization(
-                    "msgpack",
-                    format!(
-                        "row push for '{collection}'/'{document_id}' is a {}, not a row map",
-                        value.type_name()
-                    ),
-                ));
-            };
-            let loro_fields: Vec<(&str, loro::LoroValue)> = fields
-                .iter()
-                .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-                .collect();
+            let loro_fields: Vec<(&str, loro::LoroValue)> = loro_fields(&fields)?;
             if collection.starts_with("__edges__") {
                 let text = |name: &str| match fields.get(name) {
                     Some(Value::String(value)) => Some(value.clone()),

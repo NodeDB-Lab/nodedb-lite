@@ -29,9 +29,10 @@ impl CrdtEngine {
     }
 
     /// A document's current contents.
-    fn current_row(&self, collection: &str, doc_id: &str) -> Option<Value> {
+    fn current_row(&self, collection: &str, doc_id: &str) -> Result<Option<Value>, LiteError> {
         self.read_document(collection, doc_id)
             .map(|row| row_value(&row))
+            .transpose()
     }
 
     /// Refuse the row writes `rows`, before any is applied, when one would
@@ -48,11 +49,11 @@ impl CrdtEngine {
             if !catalog.is_indexed(collection) {
                 continue;
             }
-            let base = predicted
-                .get(&(collection, doc_id))
-                .cloned()
-                .or_else(|| self.current_row(collection, doc_id));
-            let row = predicted_row(base, mode, fields);
+            let base = match predicted.get(&(collection, doc_id)) {
+                Some(row) => Some(row.clone()),
+                None => self.current_row(collection, doc_id)?,
+            };
+            let row = predicted_row(base, mode, fields)?;
             predicted.insert((collection, doc_id), row.clone());
             match by_collection.iter_mut().find(|(c, _)| *c == collection) {
                 Some((_, list)) => list.push((doc_id, Some(row))),
@@ -66,17 +67,20 @@ impl CrdtEngine {
     }
 
     /// Bring the index entries of `doc_ids` in line with their current rows.
+    /// A row that does not read as a document is a `DataException`, and no
+    /// entry changes.
     pub(in crate::engine::crdt) fn sync_indexes<'a>(
         &mut self,
         collection: &str,
         doc_ids: impl IntoIterator<Item = &'a str>,
-    ) {
+    ) -> Result<(), LiteError> {
         let ids: Vec<&str> = doc_ids.into_iter().collect();
         for id in &ids {
             self.reconcile_live_id(collection, id);
         }
-        if let Some(catalog) = &self.indexes {
-            catalog.resync(collection, ids, |id| self.current_row(collection, id));
+        match &self.indexes {
+            Some(catalog) => catalog.resync(collection, ids, |id| self.current_row(collection, id)),
+            None => Ok(()),
         }
     }
 

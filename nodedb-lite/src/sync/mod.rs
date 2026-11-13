@@ -7,8 +7,10 @@ mod collection_schema_builder;
 pub mod compensation;
 pub mod constants;
 pub mod delegate;
+pub mod delegate_catch_up;
 pub mod flow_control;
 pub mod outbound;
+pub mod shape_snapshot;
 pub mod shapes;
 pub mod stream_seq;
 #[cfg(feature = "sync")]
@@ -22,6 +24,7 @@ pub use client::{SyncClient, SyncConfig, SyncFault, SyncState};
 pub use clock::VectorClock;
 pub use compensation::{CompensationEvent, CompensationHandler, CompensationRegistry};
 pub use delegate::SyncDelegate;
+pub use delegate_catch_up::SyncCatchUpDelegate;
 pub use flow_control::{FlowControlConfig, FlowController, SyncMetrics, SyncMetricsSnapshot};
 pub(crate) use outbound::reconcile_outbound_enqueue;
 pub use outbound::{

@@ -88,8 +88,11 @@ async fn disabled_auto_flush_does_not_persist() {
         let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
             .await
             .expect("open storage");
+        // A sync-enabled KV write commits with its outbound entry before it
+        // returns, so only a sync-disabled write is buffered for a flush.
         let config = LiteConfig {
             auto_flush_ms: 0,
+            sync_enabled: false,
             ..LiteConfig::default()
         };
         let db = Arc::new(
@@ -384,8 +387,11 @@ async fn open_with_config_auto_flush_ms_zero_leaves_writes_unflushed() {
         let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
             .await
             .expect("open storage");
+        // A sync-enabled KV write commits with its outbound entry before it
+        // returns, so only a sync-disabled write is buffered for a flush.
         let config = LiteConfig {
             auto_flush_ms: 0,
+            sync_enabled: false,
             ..LiteConfig::default()
         };
         let db = NodeDbLite::open_with_config(storage, config)

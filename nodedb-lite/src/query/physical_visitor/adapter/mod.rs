@@ -14,6 +14,7 @@ mod meta;
 pub(super) mod policy;
 mod query;
 mod query_unsupported;
+mod read_visibility;
 mod spatial;
 mod timeseries;
 

@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, watch};
 
 use super::{counts::QueueCount, recovery};
 use crate::{error::LiteError, storage::engine::StorageEngine};
@@ -41,6 +41,7 @@ pub struct VectorOutbound<S: StorageEngine> {
     pub(super) cap: usize,
     pub(super) sealed: AtomicBool,
     pub(super) admission: Arc<Mutex<Admission>>,
+    pub(super) source_fence: watch::Sender<Option<String>>,
     ack_lifecycle: Arc<RwLock<()>>,
     pub(super) in_flight_inserts: Mutex<HashMap<u64, Vec<u8>>>,
     pub(super) in_flight_deletes: Mutex<HashMap<u64, Vec<u8>>>,
@@ -62,6 +63,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
             cap,
             sealed: AtomicBool::new(false),
             admission: Arc::new(Mutex::new(admission)),
+            source_fence: watch::channel(None).0,
             ack_lifecycle: Arc::new(RwLock::new(())),
             in_flight_inserts: Mutex::new(HashMap::new()),
             in_flight_deletes: Mutex::new(HashMap::new()),
@@ -89,6 +91,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
     }
 
     pub(super) fn check_open(&self) -> Result<(), LiteError> {
+        self.check_source()?;
         if self.sealed.load(Ordering::Acquire) {
             return Err(LiteError::Backpressure {
                 detail: "vector outbound is closing; reopen the database before writing vectors"
@@ -96,5 +99,30 @@ impl<S: StorageEngine> VectorOutbound<S> {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn check_source(&self) -> Result<(), LiteError> {
+        match self.source_fence.borrow().as_ref() {
+            Some(detail) => Err(LiteError::Storage {
+                detail: detail.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Unknown source outcomes wake operations already waiting for admission.
+    pub(super) async fn enter_admission(&self) -> Result<OwnedMutexGuard<Admission>, LiteError> {
+        let mut changed = self.source_fence.subscribe();
+        loop {
+            self.check_source()?;
+            tokio::select! {
+                admission = Arc::clone(&self.admission).lock_owned() => {
+                    self.check_source()?;
+                    admission.check()?;
+                    return Ok(admission);
+                }
+                _ = changed.changed() => {}
+            }
+        }
     }
 }

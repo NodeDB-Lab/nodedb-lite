@@ -153,7 +153,7 @@ pub struct NodeDbLite<S: StorageEngine> {
     /// CRDT delta push, the FTS index sync, and the vector insert sync. Used by
     /// hosts (e.g. ma8e) to keep confidential entries from leaving the machine.
     /// Set-once-at-startup; read on every write, so `RwLock` keeps reads cheap.
-    pub(crate) sync_gate: std::sync::RwLock<Option<std::sync::Arc<dyn SyncGate>>>,
+    pub(crate) sync_gate: Arc<std::sync::RwLock<Option<Arc<dyn SyncGate>>>>,
     /// Background tasks started by this database: auto-flush, auto-compact,
     /// and the sync loop.
     ///
@@ -161,6 +161,10 @@ pub struct NodeDbLite<S: StorageEngine> {
     /// stop it before the host drops its async runtime. A task left detached
     /// keeps polling through that teardown.
     pub(crate) tasks: crate::tasks::TaskRegistry,
+    /// Handlers `NodeDb::on_collection_purged` registered. Each runs once the
+    /// local state of a collection Origin purged is gone.
+    pub(crate) purge_handlers:
+        std::sync::Mutex<Vec<nodedb_client::traits::document::CollectionPurgedHandler>>,
 }
 
 /// Per-document policy deciding whether a write may leave this node via sync.
@@ -433,52 +437,97 @@ mod tests {
         assert!(results.is_empty());
     }
 
-    /// Verify that a vector insert is rejected with Backpressure when the
-    /// memory governor reports Emergency pressure.
-    ///
-    /// Strategy: open a db with a tiny budget so that a first insert (which
-    /// calls `update_memory_stats` at the end) pushes reported usage over the
-    /// 95% threshold, then assert the second insert returns a Backpressure
-    /// error.
     #[tokio::test]
     async fn vector_insert_rejected_at_emergency_pressure() {
         use crate::config::LiteConfig;
-        use nodedb_mem::PressureLevel;
+        use crate::nodedb::LockExt;
+        use crate::storage::engine::StorageEngine;
+        use nodedb_mem::{EngineId, PressureLevel};
+        use nodedb_types::Namespace;
 
-        // Budget is tiny (1 byte) so any HNSW usage immediately reports Emergency.
         let config = LiteConfig {
-            memory_budget: 1,
+            auto_flush_ms: 0,
             ..LiteConfig::default()
         };
+        let ceiling = config.memory_budget;
         let storage = PagedbStorageMem::open_in_memory().await.unwrap();
         let db = NodeDbLite::open_with_config(storage, config).await.unwrap();
-
-        // First insert: succeeds and updates memory stats so the governor
-        // reports Emergency after this call returns.
-        db.vector_insert("embeddings", "v1", &[1.0, 0.0, 0.0], None)
+        let sources = db
+            .storage
+            .scan_prefix(Namespace::Vector, b"")
             .await
             .unwrap();
-
-        // Confirm the governor is now Emergency before the second insert.
+        let inserts = db
+            .storage
+            .scan_prefix(Namespace::VectorInsertPending, b"")
+            .await
+            .unwrap();
+        let deletes = db
+            .storage
+            .scan_prefix(Namespace::VectorDeletePending, b"")
+            .await
+            .unwrap();
+        let pending = db.pending_crdt_deltas().unwrap().len();
+        let budget = db.governor().budget(EngineId::Vector);
+        let emergency_usage = budget.limit() * 96 / 100;
+        let pressure = db
+            .memory_for(EngineId::Vector)
+            .reserve(emergency_usage.checked_sub(budget.allocated()).unwrap())
+            .unwrap();
+        assert_eq!(
+            db.governor().engine_pressure(EngineId::Vector),
+            PressureLevel::Emergency
+        );
         assert_eq!(
             db.governor().worst_engine_pressure(),
-            PressureLevel::Emergency,
-            "governor should be Emergency after first insert with 1-byte budget"
+            PressureLevel::Emergency
         );
+        assert!(budget.allocated() <= budget.limit());
+        assert!(db.governor().total_allocated() <= ceiling);
 
-        // Second insert must be rejected with a Backpressure error.
-        let result = db
-            .vector_insert("embeddings", "v2", &[0.0, 1.0, 0.0], None)
-            .await;
-
-        assert!(
-            result.is_err(),
-            "second vector insert should fail under Emergency pressure"
+        let error = db
+            .vector_insert("embeddings", "rejected", &[0.0, 1.0, 0.0], None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("backpressure"), "{error}");
+        assert!(error.to_string().contains("Emergency pressure"), "{error}");
+        assert_eq!(
+            db.storage
+                .scan_prefix(Namespace::Vector, b"")
+                .await
+                .unwrap(),
+            sources
         );
-        let err_str = result.unwrap_err().to_string();
-        assert!(
-            err_str.contains("backpressure") || err_str.contains("Backpressure"),
-            "error should mention backpressure, got: {err_str}"
+        assert_eq!(
+            db.storage
+                .scan_prefix(Namespace::VectorInsertPending, b"")
+                .await
+                .unwrap(),
+            inserts
         );
+        assert_eq!(
+            db.storage
+                .scan_prefix(Namespace::VectorDeletePending, b"")
+                .await
+                .unwrap(),
+            deletes
+        );
+        assert_eq!(db.pending_crdt_deltas().unwrap().len(), pending);
+        assert!(!db.crdt.lock_or_recover().exists("embeddings", "rejected"));
+        assert!(db.vector_state.hnsw_indices.lock_or_recover().is_empty());
+        assert!(db.vector_state.vector_id_map.lock_or_recover().is_empty());
+        assert!(db.vector_state.index_configs.lock_or_recover().is_empty());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let queue = db.vector_outbound.as_ref().unwrap();
+            assert_eq!(queue.pending_insert_count().await.unwrap(), 0);
+            assert_eq!(queue.pending_delete_count().await.unwrap(), 0);
+        }
+        drop(pressure);
+        assert_ne!(
+            db.governor().engine_pressure(EngineId::Vector),
+            PressureLevel::Emergency
+        );
+        db.shutdown().await;
     }
 }

@@ -161,6 +161,13 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
     }
     /// Publish after all source candidates publish. No storage or fallible work remains.
     pub fn publish(mut self) {
+        #[cfg(test)]
+        {
+            let hook = self.shared.publication_hook.lock_or_recover().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut state = self.shared.state.lock_or_recover();
         state.durable = self.next_counts;
         if self.high_water.as_slice() != [0; 8] {

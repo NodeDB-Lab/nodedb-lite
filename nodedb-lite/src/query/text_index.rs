@@ -2,28 +2,32 @@
 
 //! Text-index upkeep for SQL writes.
 //!
-//! Prepared schemaless writes build private text, sparse, and document-index candidates
-//! here, then publish them after the source batch commits. Other callers use
-//! `engine::fts::maintain` for schemaless text and `engine::index_integration`
-//! for strict rows.
+//! Prepared sources build private text and sparse candidates before storage.
+//! Schemaless sources also prepare document indexes here.
+//! Strict scalar indexes stay with their strict source candidate.
 
 use nodedb_fts::UNVERSIONED;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::maintain;
 use crate::engine::fts::maintain::FtsOutbound;
-use crate::engine::index_integration::{
-    deindex_row_text, index_geohash, index_row_text, pk_row_id, row_id,
-};
+use crate::engine::index_integration::{deindex_row_text, index_geohash, index_row_text};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+
+#[path = "text_index_columnar.rs"]
+mod columnar;
+#[path = "text_index_hydration.rs"]
+mod hydration;
+pub(crate) use columnar::prepare_columnar_derived_publication;
+pub(crate) use hydration::{hydrate_native_text_hits, native_text_allowed_ids};
 
 pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
     indexes: std::sync::Arc<crate::index::IndexCatalog>,
     text: Option<crate::engine::fts::manager::PreparedCollectionMutation>,
-    document: crate::index::prepared::PreparedDocumentIndexes,
+    document: Option<crate::index::prepared::PreparedDocumentIndexes>,
     sparse_state: std::sync::Arc<crate::engine::sparse_vector::SparseVectorState>,
     sparse: crate::engine::sparse_vector::prepared::PreparedSparseDocuments,
     #[cfg(not(target_arch = "wasm32"))]
@@ -48,7 +52,9 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
     pub(crate) fn publish(self) {
         use crate::nodedb::lock_ext::LockExt;
 
-        self.indexes.publish_document_changes(self.document);
+        if let Some(document) = self.document {
+            self.indexes.publish_document_changes(document);
+        }
         self.sparse_state
             .manager
             .lock_or_recover()
@@ -69,17 +75,50 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
     rows: &[(&str, Option<Value>)],
     ordinal: i64,
     sync_enabled: bool,
-    read_current: impl Fn(&str) -> Option<Value>,
+    read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    let document = engine
+        .indexes
+        .prepare_document_changes(collection, rows, read_current)?;
+    prepare_collection_publication(
+        engine,
+        collection,
+        rows,
+        ordinal,
+        sync_enabled,
+        Some(document),
+    )
+    .await
+}
+
+/// Prepare strict source overlays while its scalar candidate owns strict indexes.
+pub(crate) async fn prepare_strict_derived_publication<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    ordinal: i64,
+    sync_enabled: bool,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    prepare_collection_publication(engine, collection, rows, ordinal, sync_enabled, None).await
+}
+
+async fn prepare_collection_publication<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    ordinal: i64,
+    sync_enabled: bool,
+    mut document: Option<crate::index::prepared::PreparedDocumentIndexes>,
 ) -> Result<PreparedDerivedPublication<S>, LiteError> {
     use crate::nodedb::lock_ext::LockExt;
 
     #[cfg(target_arch = "wasm32")]
     let _ = sync_enabled;
 
-    let mut document = engine
-        .indexes
-        .prepare_document_changes(collection, rows, read_current)?;
-    let mut writes = document.take_writes();
+    let mut writes = document
+        .as_mut()
+        .map(crate::index::prepared::PreparedDocumentIndexes::take_writes)
+        .unwrap_or_default();
     let mut sparse = engine
         .sparse_state
         .manager
@@ -179,7 +218,7 @@ pub(crate) fn index_strict_rows<'a, S: StorageEngine>(
     for values in rows {
         index_row_text(
             collection,
-            &row_id(&schema.columns, values),
+            &engine.strict.storage_id_for_row(collection, values)?,
             &schema.columns,
             values,
             &engine.fts_state.manager,
@@ -201,7 +240,7 @@ pub(crate) fn index_columnar_rows<'a, S: StorageEngine>(
     let profile = engine.columnar.profile(collection)?;
     let crs = engine.crs_context();
     for values in rows {
-        let id = row_id(&schema.columns, values);
+        let id = engine.columnar.storage_id_for_row(collection, values)?;
         index_row_text(
             collection,
             &id,
@@ -229,36 +268,12 @@ pub(crate) fn remove_columnar_rows<S: StorageEngine>(
     pks: &[Value],
 ) -> Result<(), LiteError> {
     for pk in pks {
-        deindex_row_text(collection, &pk_row_id(pk), &engine.fts_state.manager)?;
-    }
-    Ok(())
-}
-
-/// Bring the text entries of strict rows in line with their stored state
-/// after a SQL update or delete: a row that exists is re-indexed, a key with
-/// no row is removed.
-pub(crate) async fn reindex_strict_rows<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    pks: &[Value],
-) -> Result<(), LiteError> {
-    let Some(schema) = engine.strict.schema(collection) else {
-        return Ok(());
-    };
-    if schema.bitemporal {
-        return Ok(());
-    }
-    for pk in pks {
-        match engine.strict.get(collection, pk).await? {
-            Some(values) => index_row_text(
-                collection,
-                &row_id(&schema.columns, &values),
-                &schema.columns,
-                &values,
-                &engine.fts_state.manager,
-            )?,
-            None => deindex_row_text(collection, &pk_row_id(pk), &engine.fts_state.manager)?,
-        }
+        let components = match pk {
+            Value::Array(values) => values.as_slice(),
+            value => std::slice::from_ref(value),
+        };
+        let id = engine.columnar.storage_id_for_key(collection, components)?;
+        deindex_row_text(collection, &id, &engine.fts_state.manager)?;
     }
     Ok(())
 }

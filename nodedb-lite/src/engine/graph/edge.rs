@@ -16,18 +16,21 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::id::{EdgeId, NodeId};
 use nodedb_types::value::Value;
 
-use crate::nodedb::convert::value_to_loro;
+use crate::error::LiteError;
+use crate::nodedb::convert::loro_fields;
 
 /// Returns the CRDT collection name for edges belonging to a graph collection.
 pub(crate) fn edge_crdt_collection(collection: &str) -> String {
     format!("__edges__{collection}")
 }
 
-/// Allocate the `EdgeId` for a `(from, to, edge_type)` insert.
+/// The `EdgeId` of a `(from, to, edge_type)` insert.
 ///
-/// `seq` is always `0`: parallel-edge disambiguation by sequence number is
-/// not yet wired into either the single-edge or batch insert path, so both
-/// use `EdgeId::try_first`.
+/// An edge is identified by `(from, to, edge_type)` alone, as on Origin. A
+/// second insert with the same triple writes a new version of the same edge
+/// and replaces its properties. It never adds a parallel edge. So `seq` is
+/// always `0`, and the single-edge and batch paths both use
+/// `EdgeId::try_first`.
 pub(crate) fn edge_id_for(from: &NodeId, to: &NodeId, edge_type: &str) -> NodeDbResult<EdgeId> {
     EdgeId::try_first(from.clone(), to.clone(), edge_type).map_err(|e| {
         NodeDbError::storage(format!("edge_store: invalid edge label '{edge_type}': {e}"))
@@ -35,24 +38,23 @@ pub(crate) fn edge_id_for(from: &NodeId, to: &NodeId, edge_type: &str) -> NodeDb
 }
 
 /// Build the CRDT field list for an edge row: `src`, `dst`, `label`, plus
-/// any user-supplied properties.
+/// any user-supplied properties. A property that does not encode is a
+/// `DataException`.
 pub(crate) fn edge_crdt_fields<'a>(
     from: &'a NodeId,
     to: &'a NodeId,
     edge_type: &'a str,
     properties: &'a Option<Document>,
-) -> Vec<(&'a str, LoroValue)> {
+) -> Result<Vec<(&'a str, LoroValue)>, LiteError> {
     let mut fields: Vec<(&str, LoroValue)> = vec![
         ("src", LoroValue::String(from.as_str().into())),
         ("dst", LoroValue::String(to.as_str().into())),
         ("label", LoroValue::String(edge_type.into())),
     ];
     if let Some(props) = properties {
-        for (k, v) in &props.fields {
-            fields.push((k.as_str(), value_to_loro(v)));
-        }
+        fields.extend(loro_fields(&props.fields)?);
     }
-    fields
+    Ok(fields)
 }
 
 /// Build the bitemporal history payload for an edge insert: `src`, `dst`,

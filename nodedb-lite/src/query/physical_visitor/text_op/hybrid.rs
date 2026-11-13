@@ -33,6 +33,7 @@ use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
+use super::public_ids::PublicIds;
 use super::rows::{TextRowGate, admitted_at, admitted_current, is_eligible};
 
 /// `TextOp::HybridSearch` inputs.
@@ -302,7 +303,9 @@ pub(super) fn hybrid_search<'a, S: StorageEngine + 'a>(
             &[vector_k, text_k],
             top_k,
         );
-        Ok(fused_result(score_alias, fused))
+        PublicIds::of(engine, &legs.collection, admission.at())
+            .await?
+            .publish(fused_result(score_alias, fused))
     }))
 }
 
@@ -393,6 +396,8 @@ pub(super) fn hybrid_search_triple<'a, S: StorageEngine + 'a>(
             &[kv, kt, kg],
             top_k,
         );
-        Ok(fused_result(score_alias, fused))
+        PublicIds::of(engine, &legs.collection, admission.at())
+            .await?
+            .publish(fused_result(score_alias, fused))
     }))
 }

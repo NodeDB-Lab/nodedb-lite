@@ -70,7 +70,7 @@ mod tests {
 
     fn column(write: &PendingKvWrite, name: &str) -> Option<Value> {
         match &write.op {
-            PendingKvOp::Put { row, .. } => match nodedb_types::value_from_msgpack(row) {
+            PendingKvOp::Put { row, .. } => match nodedb_types::decode_object(row) {
                 Ok(Value::Object(map)) => map.get(name).cloned(),
                 other => panic!("queued row is not a map: {other:?}"),
             },

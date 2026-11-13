@@ -23,6 +23,26 @@ pub(crate) async fn prepare_reconfigured_index<S: StorageEngine>(
     dim: usize,
     params: HnswParams,
 ) -> Result<PreparedReconfiguredIndex, LiteError> {
+    prepare_index(state, key, dim, params, None).await
+}
+
+pub(crate) async fn prepare_reconfigured_index_budgeted<S: StorageEngine>(
+    state: &Arc<VectorState<S>>,
+    key: &VectorIndexKey,
+    dim: usize,
+    params: HnswParams,
+    budget: usize,
+) -> Result<PreparedReconfiguredIndex, LiteError> {
+    prepare_index(state, key, dim, params, Some(budget)).await
+}
+
+async fn prepare_index<S: StorageEngine>(
+    state: &Arc<VectorState<S>>,
+    key: &VectorIndexKey,
+    dim: usize,
+    params: HnswParams,
+    budget: Option<usize>,
+) -> Result<PreparedReconfiguredIndex, LiteError> {
     if params.m == 0 || params.m0 == 0 || params.ef_construction == 0 {
         return Err(LiteError::BadRequest {
             detail: "vector parameters require positive m, m0 and ef_construction".into(),
@@ -66,9 +86,14 @@ pub(crate) async fn prepare_reconfigured_index<S: StorageEngine>(
     }
     let config = state.index_configs.lock_or_recover().get(key).cloned();
     if let Some(config) = config.clone()
-        && let Some(loaded) =
-            crate::engine::vector::load::restore_index(state.storage.as_ref(), key, config, true)
-                .await?
+        && let Some(loaded) = crate::engine::vector::load::restore_index_with_budget(
+            state.storage.as_ref(),
+            key,
+            config,
+            true,
+            budget,
+        )
+        .await?
     {
         return Ok(PreparedReconfiguredIndex {
             index: Some(rebuild(&loaded.index, key, dim, params)?),
@@ -85,7 +110,7 @@ pub(crate) async fn prepare_reconfigured_index<S: StorageEngine>(
     })
 }
 
-fn rebuild(
+pub(super) fn rebuild(
     existing: &HnswIndex,
     key: &VectorIndexKey,
     dim: usize,

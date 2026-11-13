@@ -208,3 +208,54 @@ fn prepared_publication_preserves_system_postings_policy_and_origin_mappings() {
     );
     assert_eq!(hits(&manager, "databse"), ["new"]);
 }
+
+#[test]
+fn prepared_versions_preserve_native_ordinals_and_geohash_history() {
+    use super::PreparedTextRow;
+    let mut manager = FtsCollectionManager::new(test_governor());
+    let first = row("alpha");
+    let second = row("beta");
+    // Spatial profiles generate eight-character geohashes through the shared encoder.
+    let (candidate, _) = manager
+        .prepare_collection_versions(
+            "docs",
+            &[
+                PreparedTextRow {
+                    id: "a",
+                    body: Some(&first),
+                    ordinal: 10,
+                    geohash: Some(Some("u4pruydq")),
+                },
+                PreparedTextRow {
+                    id: "a",
+                    body: Some(&second),
+                    ordinal: 30,
+                    geohash: Some(Some("u4pruydr")),
+                },
+                PreparedTextRow {
+                    id: "a",
+                    body: None,
+                    ordinal: 50,
+                    geohash: Some(None),
+                },
+            ],
+            true,
+        )
+        .unwrap();
+    assert!(manager.lookup_surrogate("a").is_none());
+    manager.publish_collection_documents(candidate);
+    assert!(hits(&manager, "beta").is_empty());
+    let surrogate = manager.lookup_surrogate("a").unwrap();
+    for (field, at, expected) in [
+        ("", 20, "alpha"),
+        ("", 40, "beta"),
+        ("_geohash", 20, "u4pruydq"),
+        ("_geohash", 40, "u4pruydr"),
+    ] {
+        let key = super::index_key("docs", field);
+        let view = super::versioned::cut_view_at("docs", &manager.indices[&key], &key, at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.doc(surrogate).unwrap().tokens, [expected]);
+    }
+}

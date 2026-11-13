@@ -113,21 +113,31 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             returning,
             rls_filters,
         } => {
-            deny_policy(
-                "TimeseriesOp::Ingest",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                rls_write_check,
-            )?;
+            let check = rls_write_check.clone();
+            let returning = returning.clone();
+            let filters = rls_filters.clone();
             let col = collection.clone();
             let pay = payload.clone();
             let fmt = format.clone();
             let lsn = *wal_lsn;
             let surr = surrogates.clone();
             Ok(Box::pin(async move {
-                let (result, _) =
-                    timeseries_ops::writes::ingest(engine, col.as_str(), &pay, &fmt, lsn, &surr)
-                        .await?;
+                let (result, _) = timeseries_ops::writes::ingest_with_options(
+                    engine,
+                    col.as_str(),
+                    &pay,
+                    &fmt,
+                    lsn,
+                    &surr,
+                    crate::query::document_ops::unit::DocumentWriteOptions {
+                        returning: returning.as_ref(),
+                        sql_returning: None,
+                        read_filters: &filters,
+                        write_check: &check,
+                        command: "INSERT",
+                    },
+                )
+                .await?;
                 Ok(result)
             }))
         }

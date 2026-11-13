@@ -21,7 +21,7 @@ pub(super) struct ControlledStorage {
     pub reject_backing: Arc<AtomicBool>,
     pub reject_config: Arc<AtomicBool>,
     pub reject_graph: Arc<AtomicBool>,
-    pub reject_checkpoint_delete: Arc<AtomicBool>,
+    pub reject_source_checkpoint: Arc<AtomicBool>,
 }
 
 impl ControlledStorage {
@@ -31,7 +31,7 @@ impl ControlledStorage {
             reject_backing: Arc::default(),
             reject_config: Arc::default(),
             reject_graph: Arc::default(),
-            reject_checkpoint_delete: Arc::default(),
+            reject_source_checkpoint: Arc::default(),
         }
     }
 }
@@ -45,14 +45,6 @@ impl StorageEngine for ControlledStorage {
         self.inner.put(ns, key, value).await
     }
     async fn delete(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
-        if ns == Namespace::Vector
-            && key.starts_with(b"hnsw:")
-            && self.reject_checkpoint_delete.swap(false, Ordering::SeqCst)
-        {
-            return Err(LiteError::Storage {
-                detail: "controlled vector checkpoint delete error".into(),
-            });
-        }
         self.inner.delete(ns, key).await
     }
     async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError> {
@@ -121,6 +113,12 @@ impl StorageEngine for ControlledStorage {
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
         let config = ops.iter().any(|op| matches!(op, WriteOp::Put { ns: Namespace::Vector, key, .. } if key.starts_with(b"vc:")));
         let graph = ops.iter().any(|op| matches!(op, WriteOp::Put { ns: Namespace::Vector, key, .. } if key.starts_with(b"hnsw:")));
+        let receipt = ops.iter().any(|op| matches!(op, WriteOp::Put { ns: Namespace::Meta, key, .. } if key == b"source_commit_receipt"));
+        if graph && receipt && self.reject_source_checkpoint.swap(false, Ordering::SeqCst) {
+            return Err(LiteError::Storage {
+                detail: "controlled vector source checkpoint write error".into(),
+            });
+        }
         if (config && self.reject_config.swap(false, Ordering::SeqCst))
             || (graph && self.reject_graph.swap(false, Ordering::SeqCst))
         {

@@ -1,7 +1,8 @@
 //! Strict document engine: Binary Tuple CRUD against the StorageEngine.
 //!
 //! Each strict collection stores rows as Binary Tuples in the `Strict`
-//! namespace, keyed by `{collection}:{pk_bytes}`. The schema is stored
+//! namespace, keyed by an exact collection prefix and complete typed primary key.
+//! The schema is stored
 //! in the `Meta` namespace as `strict_schema:{collection}`.
 //!
 //! Uses the `nodedb-strict` crate for encoding/decoding and Arrow extraction.
@@ -12,7 +13,6 @@ use std::sync::{Arc, RwLock};
 use nodedb_strict::{StrictError, TupleDecoder, TupleEncoder};
 use nodedb_types::Namespace;
 use nodedb_types::columnar::StrictSchema;
-use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -45,6 +45,12 @@ pub struct StrictEngine<S: StorageEngine> {
     pub(super) text: std::sync::OnceLock<Arc<crate::engine::fts::FtsState>>,
 }
 
+/// Read-only startup preflight retaining the exact checked storage authority.
+pub(crate) struct CheckedStrictStorage<S: StorageEngine> {
+    storage: Arc<S>,
+    collections: HashMap<String, Arc<CollectionState>>,
+}
+
 pub struct CollectionState {
     pub(super) schema: StrictSchema,
     pub(super) encoder: TupleEncoder,
@@ -54,6 +60,8 @@ pub struct CollectionState {
     /// Maps schema version → column count at that version.
     /// Used for multi-version reads after ALTER ADD COLUMN.
     pub(super) version_column_counts: HashMap<u16, usize>,
+    pub(super) key_encoder: TupleEncoder,
+    pub(super) key_decoder: TupleDecoder,
 }
 
 impl CollectionState {
@@ -70,59 +78,23 @@ impl CollectionState {
         // Initial version maps to current column count.
         let mut version_column_counts = HashMap::new();
         version_column_counts.insert(schema.version as u16, schema.columns.len());
+        let key_schema = StrictSchema {
+            columns: pk_indices
+                .iter()
+                .map(|&index| schema.columns[index].clone())
+                .collect(),
+            version: schema.version,
+            dropped_columns: Vec::new(),
+            bitemporal: false,
+        };
         Self {
+            key_encoder: TupleEncoder::new(&key_schema),
+            key_decoder: TupleDecoder::new(&key_schema),
             schema,
             encoder,
             decoder,
             pk_indices,
             version_column_counts,
-        }
-    }
-
-    /// Build a storage key from PK values: `{collection}:{pk_bytes}`.
-    pub(super) fn storage_key(&self, collection: &str, values: &[Value]) -> Vec<u8> {
-        let mut key = collection.as_bytes().to_vec();
-        key.push(b':');
-        for &pk_idx in &self.pk_indices {
-            encode_pk_component(&mut key, &values[pk_idx]);
-        }
-        key
-    }
-
-    /// Build a storage key from a single PK value (common case).
-    pub(super) fn storage_key_from_pk(&self, collection: &str, pk: &Value) -> Vec<u8> {
-        let mut key = collection.as_bytes().to_vec();
-        key.push(b':');
-        encode_pk_component(&mut key, pk);
-        key
-    }
-}
-
-/// Encode a PK value into sortable bytes for the storage key.
-///
-/// Uses big-endian for integers (preserves sort order in B+ tree scans),
-/// raw UTF-8 for strings, and raw bytes for UUIDs.
-fn encode_pk_component(key: &mut Vec<u8>, value: &Value) {
-    match value {
-        Value::Integer(v) => {
-            // XOR with sign bit to make signed integers sort correctly as unsigned bytes.
-            let sortable = (*v as u64) ^ (1u64 << 63);
-            key.extend_from_slice(&sortable.to_be_bytes());
-        }
-        Value::String(s) => {
-            key.extend_from_slice(s.as_bytes());
-        }
-        Value::Uuid(s) => {
-            // Store UUID as raw UTF-8 bytes for sortable key. UUID strings
-            // are already lexicographically sortable in hyphenated form.
-            key.extend_from_slice(s.as_bytes());
-        }
-        Value::Decimal(d) => {
-            key.extend_from_slice(&d.serialize());
-        }
-        _ => {
-            // Fallback: use debug representation. Should not happen for valid PK types.
-            key.extend_from_slice(format!("{value:?}").as_bytes());
         }
     }
 }
@@ -147,8 +119,14 @@ impl<S: StorageEngine> StrictEngine<S> {
 
     /// Restore strict collections from storage on startup.
     pub async fn restore(storage: Arc<S>) -> Result<Self, LiteError> {
-        let engine = Self::new(Arc::clone(&storage));
+        Ok(Self::restore_checked(
+            Self::check_stored_keys(storage).await?,
+        ))
+    }
 
+    pub(crate) async fn check_stored_keys(
+        storage: Arc<S>,
+    ) -> Result<CheckedStrictStorage<S>, LiteError> {
         // Load collection list from meta.
         let list_bytes = storage
             .get(Namespace::Meta, META_STRICT_COLLECTIONS)
@@ -165,19 +143,35 @@ impl<S: StorageEngine> StrictEngine<S> {
         let mut loaded: HashMap<String, Arc<CollectionState>> = HashMap::new();
         for name in names {
             let meta_key = format!("{META_STRICT_SCHEMA_PREFIX}{name}");
-            if let Some(schema_bytes) = storage.get(Namespace::Meta, meta_key.as_bytes()).await?
-                && let Ok(schema) = zerompk::from_msgpack::<StrictSchema>(&schema_bytes)
-            {
-                loaded.insert(name, Arc::new(CollectionState::new(schema)));
-            }
+            let schema_bytes = storage
+                .get(Namespace::Meta, meta_key.as_bytes())
+                .await?
+                .ok_or_else(|| LiteError::Corrupted {
+                    detail: format!("strict collection '{name}' has no stored schema"),
+                })?;
+            let schema = zerompk::from_msgpack::<StrictSchema>(&schema_bytes).map_err(|error| {
+                LiteError::Corrupted {
+                    detail: format!("strict schema '{name}' is malformed: {error}"),
+                }
+            })?;
+            let state = Arc::new(CollectionState::new(schema));
+            loaded.insert(name, state);
         }
 
-        *engine
-            .collections
-            .write()
-            .map_err(|_| LiteError::LockPoisoned)? = loaded;
+        super::key_validation::check_restored(&*storage, &loaded).await?;
+        Ok(CheckedStrictStorage {
+            storage,
+            collections: loaded,
+        })
+    }
 
-        Ok(engine)
+    pub(crate) fn restore_checked(checked: CheckedStrictStorage<S>) -> Self {
+        Self {
+            storage: checked.storage,
+            collections: RwLock::new(checked.collections),
+            indexes: std::sync::OnceLock::new(),
+            text: std::sync::OnceLock::new(),
+        }
     }
 
     // -- Internal helpers --

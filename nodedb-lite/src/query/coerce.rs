@@ -59,11 +59,12 @@ pub fn coerce_sql_value(v: &SqlValue, col_type: &ColumnType) -> Result<Value, Li
             other => sql_value_to_value(other),
         },
         ColumnType::String => match v {
-            SqlValue::String(s) => Ok(Value::String(s.clone())),
+            // A typed UUID lands in a text column as its canonical text.
+            SqlValue::String(s) | SqlValue::Uuid(s) => Ok(Value::String(s.clone())),
             other => sql_value_to_value(other),
         },
         ColumnType::Uuid => match v {
-            SqlValue::String(s) => Ok(Value::Uuid(s.clone())),
+            SqlValue::String(s) | SqlValue::Uuid(s) => Ok(Value::Uuid(s.clone())),
             other => sql_value_to_value(other),
         },
         ColumnType::Bool => match v {
@@ -94,9 +95,9 @@ pub fn coerce_sql_value(v: &SqlValue, col_type: &ColumnType) -> Result<Value, Li
 /// Coerce an evaluated `Value` to the target column type by the rules
 /// [`coerce_sql_value`] applies to a literal of the same value.
 ///
-/// A value no SQL literal spells (an array, object, vector, geometry, or
-/// identifier type) passes through. The strict engine checks it against the
-/// column type.
+/// A value no scalar SQL literal spells (an array, object, vector, geometry,
+/// or ULID) passes through. The strict engine checks it against the column
+/// type.
 pub fn coerce_value(v: Value, col_type: &ColumnType) -> Result<Value, LiteError> {
     let literal = match &v {
         Value::Null => return Ok(Value::Null),
@@ -106,6 +107,8 @@ pub fn coerce_value(v: Value, col_type: &ColumnType) -> Result<Value, LiteError>
         Value::String(s) => SqlValue::String(s.clone()),
         Value::Bool(b) => SqlValue::Bool(*b),
         Value::Bytes(b) => SqlValue::Bytes(b.clone()),
+        Value::Uuid(u) => SqlValue::Uuid(u.clone()),
+        Value::Duration(d) => SqlValue::Duration(*d),
         Value::NaiveDateTime(at) => SqlValue::Timestamp(*at),
         Value::DateTime(at) => SqlValue::Timestamptz(*at),
         _ => return Ok(v),
@@ -144,23 +147,29 @@ fn coerce_instant(v: &SqlValue, col_type: &ColumnType) -> Result<NdbDateTime, Li
         SqlValue::Null => Err(refused("NULL".to_string())),
         SqlValue::Bool(b) => Err(refused(b.to_string())),
         SqlValue::Bytes(_) => Err(refused("a byte string".to_string())),
+        SqlValue::Uuid(u) => Err(refused(format!("UUID '{u}'"))),
         SqlValue::Array(_) => Err(refused("an array".to_string())),
+        SqlValue::Object(_) => Err(refused("an object".to_string())),
         SqlValue::Geometry(_) => Err(refused("a geometry".to_string())),
+        SqlValue::Duration(d) => Err(refused(format!("the duration {d}"))),
     }
 }
 
 /// Render a `SqlValue` as the textual primary-key form used by `parse_pk_value`.
 pub fn sql_value_to_string(v: &SqlValue) -> String {
     match v {
-        SqlValue::String(s) => s.clone(),
+        SqlValue::String(s) | SqlValue::Uuid(s) => s.clone(),
         SqlValue::Int(i) => i.to_string(),
         SqlValue::Float(f) => f.to_string(),
         SqlValue::Bool(b) => b.to_string(),
         SqlValue::Decimal(d) => d.to_string(),
         SqlValue::Timestamp(at) | SqlValue::Timestamptz(at) => at.to_iso8601(),
-        SqlValue::Null | SqlValue::Bytes(_) | SqlValue::Array(_) => String::new(),
+        SqlValue::Null | SqlValue::Bytes(_) | SqlValue::Array(_) | SqlValue::Object(_) => {
+            String::new()
+        }
         // GeoJSON text, with a `crs` member for a non-WGS 84 SRID.
         SqlValue::Geometry(g) => nodedb_types::geometry::geojson_tree(g).to_string(),
+        SqlValue::Duration(d) => d.to_string(),
     }
 }
 

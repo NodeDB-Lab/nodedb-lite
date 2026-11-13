@@ -4,7 +4,7 @@
 
 use super::{PAGE_BYTES, PAGE_RECORDS};
 use crate::engine::fts::{FtsState, manager::CollectionReplacement};
-use crate::engine::index_integration::{row_id, row_text_fields};
+use crate::engine::index_integration::row_text_fields;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
@@ -30,7 +30,7 @@ pub(super) async fn replay_strict_versions<S: StorageEngine>(
             return Ok(());
         };
         for version in page.versions {
-            let id = row_id(&schema.columns, &version.values);
+            let id = strict.storage_id_for_row(collection, &version.values)?;
             let surrogate = fts
                 .manager
                 .lock_or_recover()

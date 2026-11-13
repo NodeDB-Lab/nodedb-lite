@@ -72,6 +72,9 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     /// Durable outbound queue for FTS sync — `None` when sync is disabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fts_outbound: Option<Arc<crate::sync::FtsOutbound<S>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>>,
+    pub(crate) sync_gate: Arc<std::sync::RwLock<Option<Arc<dyn crate::nodedb::SyncGate>>>>,
     /// Durable outbound queue for spatial sync — `None` when sync is disabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) spatial_outbound: Option<Arc<crate::sync::SpatialOutbound<S>>>,
@@ -151,6 +154,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             #[cfg(not(target_arch = "wasm32"))]
             fts_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
+            vector_outbound: None,
+            sync_gate: Arc::new(std::sync::RwLock::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
             spatial_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
             kv_outbound: None,
@@ -159,6 +165,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             #[cfg(not(target_arch = "wasm32"))]
             array_outbound: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_vector_outbound(&mut self, queue: Arc<crate::sync::VectorOutbound<S>>) {
+        self.vector_outbound = Some(queue);
     }
 
     /// Wire the durable FTS outbound queue so SQL-path spatial writes are sync-tracked.
@@ -217,9 +228,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Execute a SQL query with bound `$N` parameters and return results.
     ///
     /// Each `Value` in `params` is bound to the corresponding `$1`, `$2`, …
-    /// placeholder in `sql` at the AST level before planning. Supported
-    /// `Value` variants: `Null`, `Bool`, `Integer`, `Float`, `String`, `Uuid`.
-    /// Other variants are treated as `Null`.
+    /// placeholder in `sql` at the AST level before planning. A typed value
+    /// binds with its type. A value no SQL parameter spells is a
+    /// `BadRequest`.
     pub async fn execute_sql_with_params(
         &self,
         sql: &str,
@@ -228,7 +239,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if let Some(result) = self.try_handle_ddl(sql).await {
             return result;
         }
-        super::returning::refuse_unflagged_returning(sql)?;
 
         let metas =
             crate::nodedb::collection::ddl::load_persisted_collection_metas(self.storage.as_ref())
@@ -252,7 +262,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         .with_indexes(Arc::clone(&self.indexes))
         .with_crs(self.crs.snapshot());
 
-        let sql_params: Vec<nodedb_sql::ParamValue> = params.iter().map(value_to_param).collect();
+        let sql_params = params
+            .iter()
+            .map(value_to_param)
+            .collect::<Result<Vec<nodedb_sql::ParamValue>, LiteError>>()?;
 
         let plans = if sql_params.is_empty() {
             nodedb_sql::plan_sql(sql, &catalog)
@@ -275,7 +288,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         columns: &[String],
         values: &[nodedb_sql::types::SqlValue],
     ) -> Result<QueryResult, LiteError> {
-        let row = values.iter().map(sql_value_to_value).collect();
+        let row = values
+            .iter()
+            .map(crate::query::filter_convert::sql_value_to_value)
+            .collect::<Result<Vec<_>, LiteError>>()?;
         Ok(QueryResult {
             columns: columns.to_vec(),
             rows: vec![row],
@@ -285,38 +301,49 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 }
 
-pub(super) fn sql_value_to_string(v: &SqlValue) -> String {
-    match v {
-        SqlValue::String(s) => s.clone(),
-        SqlValue::Int(i) => i.to_string(),
-        SqlValue::Float(f) => f.to_string(),
-        SqlValue::Bool(b) => b.to_string(),
-        _ => String::new(),
+/// The `nodedb_sql::ParamValue` a bound `Value` takes for AST-level binding
+/// in `plan_sql_with_params`. Every typed value keeps its type: a UUID binds
+/// as `UUID '...'`, a decimal stays exact, an instant keeps its kind.
+///
+/// A value no SQL parameter spells (a geometry, vector, set, range, record
+/// or array cell) is a `BadRequest`, never a silent NULL. A UUID that is not
+/// UUID text is an invalid text representation.
+fn value_to_param(v: &Value) -> Result<nodedb_sql::ParamValue, LiteError> {
+    use nodedb_sql::ParamValue;
+    if let Some(typed) = ParamValue::typed_from_value(v) {
+        return Ok(typed);
     }
-}
-
-pub(super) fn sql_value_to_value(v: &nodedb_sql::types::SqlValue) -> Value {
     match v {
-        nodedb_sql::types::SqlValue::Int(i) => Value::Integer(*i),
-        nodedb_sql::types::SqlValue::Float(f) => Value::Float(*f),
-        nodedb_sql::types::SqlValue::String(s) => Value::String(s.clone()),
-        nodedb_sql::types::SqlValue::Bool(b) => Value::Bool(*b),
-        nodedb_sql::types::SqlValue::Null => Value::Null,
-        _ => Value::Null,
-    }
-}
-
-/// Convert a `nodedb_types::Value` to the `nodedb_sql::ParamValue` type used
-/// for AST-level parameter binding in `plan_sql_with_params`.
-fn value_to_param(v: &Value) -> nodedb_sql::ParamValue {
-    match v {
-        Value::Null => nodedb_sql::ParamValue::Null,
-        Value::Bool(b) => nodedb_sql::ParamValue::Bool(*b),
-        Value::Integer(n) => nodedb_sql::ParamValue::Int64(*n),
-        Value::Float(f) => nodedb_sql::ParamValue::Float64(*f),
-        Value::String(s) => nodedb_sql::ParamValue::Text(s.clone()),
-        Value::Uuid(s) => nodedb_sql::ParamValue::Text(s.clone()),
-        _ => nodedb_sql::ParamValue::Null,
+        Value::Null => Ok(ParamValue::Null),
+        Value::Bool(b) => Ok(ParamValue::Bool(*b)),
+        Value::Integer(n) => Ok(ParamValue::Int64(*n)),
+        Value::Float(f) => Ok(ParamValue::Float64(*f)),
+        Value::String(s) | Value::Ulid(s) | Value::Regex(s) => Ok(ParamValue::Text(s.clone())),
+        Value::Uuid(u) => Err(LiteError::InvalidTextRepresentation {
+            detail: format!("invalid input syntax for type uuid: \"{u}\""),
+        }),
+        Value::Array(items) => Ok(ParamValue::Array(
+            items
+                .iter()
+                .map(value_to_param)
+                .collect::<Result<_, LiteError>>()?,
+        )),
+        Value::Object(fields) => {
+            let mut fields: Vec<(&String, &Value)> = fields.iter().collect();
+            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            Ok(ParamValue::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| Ok((name.clone(), value_to_param(value)?)))
+                    .collect::<Result<_, LiteError>>()?,
+            ))
+        }
+        other => Err(LiteError::BadRequest {
+            detail: format!(
+                "a {} value does not bind as a SQL parameter",
+                other.type_name()
+            ),
+        }),
     }
 }
 

@@ -1,8 +1,8 @@
 //! Receive-path handlers: shape snapshot/delta, clock sync, sequence gap detection, resync.
 
 use nodedb_types::sync::wire::{
-    ArrayAckMsg, ArrayCatchupRequestMsg, ResyncReason, ResyncRequestMsg, ShapeDeltaMsg,
-    ShapeSnapshotMsg, VectorClockSyncMsg,
+    ArrayAckMsg, ArrayCatchupRequestMsg, CollectionResyncMsg, ResyncReason, ResyncRequestMsg,
+    ShapeDeltaMsg, ShapeSnapshotMsg, VectorClockSyncMsg,
 };
 
 use super::state::SyncClient;
@@ -35,6 +35,44 @@ impl SyncClient {
             lsn = msg.snapshot_lsn,
             doc_count = msg.doc_count,
             "shape snapshot received"
+        );
+    }
+
+    /// Process a collection resync from Origin.
+    ///
+    /// The resync is a snapshot of every shape it names, at one LSN. Each of
+    /// them is marked snapshot-loaded and re-based at that LSN, as a shape
+    /// snapshot does. A resync request still waiting for one of them is
+    /// answered by it, so it does not go out.
+    pub async fn handle_collection_resync(&self, msg: &CollectionResyncMsg) {
+        let mut shapes = self.shapes.lock().await;
+        for shape_id in &msg.shape_ids {
+            shapes.mark_snapshot_loaded(shape_id, msg.snapshot_lsn);
+        }
+        drop(shapes);
+
+        let mut last_seen = self.last_seen_lsn.lock().await;
+        for shape_id in &msg.shape_ids {
+            last_seen.insert(shape_id.clone(), msg.snapshot_lsn);
+        }
+        drop(last_seen);
+
+        let mut pending = self.pending_resync.lock().await;
+        if pending
+            .as_ref()
+            .is_some_and(|request| msg.shape_ids.contains(&request.shape_id))
+        {
+            *pending = None;
+            *self.resync_requested.lock().await = false;
+        }
+        drop(pending);
+
+        tracing::info!(
+            collection = %msg.collection,
+            shapes = msg.shape_ids.len(),
+            lsn = msg.snapshot_lsn,
+            doc_count = msg.doc_count,
+            "collection resync received"
         );
     }
 

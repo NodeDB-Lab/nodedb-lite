@@ -299,7 +299,7 @@ fn resolve_accessors(
         )?))),
         QExpr::Cast { expr, to_type } => Ok(QExpr::Cast {
             expr: Box::new(resolve_accessors(expr, doc, sequences, crs)?),
-            to_type: to_type.clone(),
+            to_type: *to_type,
         }),
         QExpr::Case {
             operand,

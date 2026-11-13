@@ -60,7 +60,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
 
     async fn enqueue(&self, mut operation: PendingVectorOperation) -> Result<(), LiteError> {
         self.check_open()?;
-        let mut admission = Arc::clone(&self.admission).lock_owned().await;
+        let mut admission = self.enter_admission().await?;
         self.check_open()?;
         admission.check()?;
         let namespace = operation.namespace();

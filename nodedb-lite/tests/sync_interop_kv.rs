@@ -187,6 +187,7 @@ async fn raw_session(lite_id: &str) -> (OriginWs, u64) {
         lite_id: lite_id.into(),
         epoch: 1,
         wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     };
     send(&mut ws, SyncMessageType::Handshake, &hello).await;
     let ack: HandshakeAckMsg = next_of(&mut ws, SyncMessageType::HandshakeAck).await;
@@ -233,7 +234,7 @@ fn put(collection: &str, key: &str, value: &str, producer_id: u64, seq: u64) -> 
         collection: collection.into(),
         key: key.as_bytes().to_vec(),
         op: KvPushOp::Put {
-            row: nodedb_query::msgpack_scan::kv_row_msgpack(key, value.as_bytes()),
+            row: nodedb_query::msgpack_scan::kv_row_msgpack(key, value.as_bytes()).expect("kv row"),
             expire_at_ms: 0,
         },
         batch_id: seq,

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::super::writes::{point_delete_admitted, point_insert_admitted, point_update_admitted};
 use super::UpdateValue;
 use crate::error::LiteError;
 use crate::query::assignments::{joined_row, literal_updates, resolve_updates};
-use crate::query::engine::LiteQueryEngine;
-use crate::storage::engine::StorageEngine;
 use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::document::merge_types::MergeActionOp;
 use nodedb_types::value::Value;
@@ -73,30 +70,24 @@ pub(in crate::query) fn plan_merge_write(
     })
 }
 
-/// Apply one planned MERGE write to the target document `doc_id`.
-pub(in crate::query) async fn apply_merge_write<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    permit: &crate::engine::fts::coordinator::TextMutationPermit,
-    collection: &str,
-    doc_id: &str,
+/// Convert one resolved arm into the statement's typed source intent.
+pub(in crate::query) fn merge_mutation(
+    id: crate::query::document_ops::unit::DocumentTarget,
     write: MergeWrite,
-) -> Result<(), LiteError> {
-    match write {
-        MergeWrite::Update(updates) => {
-            point_update_admitted(engine, permit, collection, doc_id, &updates).await?;
-        }
-        MergeWrite::Delete => {
-            point_delete_admitted(engine, permit, collection, doc_id).await?;
-        }
-        MergeWrite::Insert(map) => {
-            let bytes = zerompk::to_msgpack_vec(&Value::Object(map)).map_err(|e| {
+) -> Result<Option<crate::query::document_ops::unit::DocumentMutation>, LiteError> {
+    use crate::query::document_ops::unit::DocumentMutation;
+    Ok(match write {
+        MergeWrite::Update(updates) => Some(DocumentMutation::Update { id, updates }),
+        MergeWrite::Delete => Some(DocumentMutation::Delete { id }),
+        MergeWrite::Insert(fields) => Some(DocumentMutation::Insert {
+            id,
+            body: zerompk::to_msgpack_vec(&Value::Object(fields)).map_err(|error| {
                 LiteError::Serialization {
-                    detail: format!("merge action insert serialize: {e}"),
+                    detail: format!("encode MERGE insert: {error}"),
                 }
-            })?;
-            point_insert_admitted(engine, permit, collection, doc_id, &bytes, true).await?;
-        }
-        MergeWrite::Nothing => {}
-    }
-    Ok(())
+            })?,
+            if_absent: false,
+        }),
+        MergeWrite::Nothing => None,
+    })
 }

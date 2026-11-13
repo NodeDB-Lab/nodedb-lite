@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use nodedb_types::sync::wire::{CollectionSchemaRefusal, SyncWireVersionMismatch};
+use nodedb_types::sync::wire::{
+    CollectionSchemaRefusal, ShapeSnapshotRefusal, SyncWireVersionMismatch,
+};
 
 /// A sync condition no retry clears. The application must act on it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -20,6 +22,20 @@ pub enum SyncFault {
     CollectionRefused {
         collection: String,
         refusal: CollectionSchemaRefusal,
+        detail: String,
+    },
+    /// Origin refused a shape subscription with a refusal no retry in this
+    /// session clears. A `PolicyRefused` or `InvalidPredicate` shape is
+    /// dropped locally: a re-subscribe fails the same way. A
+    /// `MalformedRows` or `ShapeLimitReached` shape stays, and the next
+    /// connect subscribes it again.
+    #[error(
+        "Origin refused shape '{shape_id}' ({refusal:?}): {detail}; fix the cause, then \
+         subscribe the shape again"
+    )]
+    ShapeRefused {
+        shape_id: String,
+        refusal: ShapeSnapshotRefusal,
         detail: String,
     },
     /// Origin asked for a fresh token, and the sync config holds no token
@@ -40,6 +56,8 @@ pub enum SyncFault {
 pub(super) struct SyncFaults {
     /// Permanent announce refusals, by collection name.
     refused: BTreeMap<String, (CollectionSchemaRefusal, String)>,
+    /// Shape refusals no retry in this session clears, by shape ID.
+    refused_shapes: BTreeMap<String, (ShapeSnapshotRefusal, String)>,
     /// Seconds to expiry from the last refresh hint no provider could serve.
     token: Option<u64>,
     /// The version mismatch of the last refused handshake.
@@ -59,6 +77,20 @@ impl SyncFaults {
 
     pub(super) fn clear_collection(&mut self, collection: &str) {
         self.refused.remove(collection);
+    }
+
+    pub(super) fn refuse_shape(
+        &mut self,
+        shape_id: &str,
+        refusal: ShapeSnapshotRefusal,
+        detail: &str,
+    ) {
+        self.refused_shapes
+            .insert(shape_id.to_string(), (refusal, detail.to_string()));
+    }
+
+    pub(super) fn clear_shape(&mut self, shape_id: &str) {
+        self.refused_shapes.remove(shape_id);
     }
 
     pub(super) fn set_token(&mut self, expires_in_secs: u64) {
@@ -93,6 +125,15 @@ impl SyncFaults {
                 },
             )
             .collect();
+        faults.extend(
+            self.refused_shapes
+                .iter()
+                .map(|(shape_id, (refusal, detail))| SyncFault::ShapeRefused {
+                    shape_id: shape_id.clone(),
+                    refusal: *refusal,
+                    detail: detail.clone(),
+                }),
+        );
         if let Some(expires_in_secs) = self.token {
             faults.push(SyncFault::TokenRefreshUnavailable { expires_in_secs });
         }

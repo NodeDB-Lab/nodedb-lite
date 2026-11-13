@@ -146,6 +146,16 @@ impl<S: StorageEngine, T: PendingPayload> PayloadQueue<S, T> {
     pub async fn clear_in_flight(&self) {
         self.in_flight.lock().await.clear();
     }
+    /// Retire every queued entry of `collection` and its in-flight records.
+    /// Returns the number retired.
+    pub async fn discard_collection(&self, collection: &str) -> Result<usize, LiteError> {
+        let retired = self.queue.discard_collection::<T>(collection).await?;
+        let mut in_flight = self.in_flight.lock().await;
+        for batch_id in &retired {
+            in_flight.remove(batch_id);
+        }
+        Ok(retired.len())
+    }
 }
 fn protocol(detail: impl Into<String>) -> LiteError {
     LiteError::Sync {

@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Canonical native identities and exact point hydration across flush and reopen.
+
+use super::{segment_test_storage::SegmentFaultStorage, state::ColumnarEngine};
+use crate::query::engine::{test_governor, test_scoped_memory};
+use nodedb_types::{
+    Value,
+    columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema},
+};
+use std::sync::Arc;
+
+#[tokio::test]
+async fn canonical_keys_separate_display_collisions_and_hydrate_exact_native_cells() {
+    let storage = Arc::new(SegmentFaultStorage::open().await);
+    let governor = test_governor();
+    let engine = ColumnarEngine::new(
+        Arc::clone(&storage),
+        test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar),
+    );
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("a", ColumnType::String).with_primary_key(),
+        ColumnDef::required("b", ColumnType::String).with_primary_key(),
+        ColumnDef::required("n", ColumnType::Int64).with_primary_key(),
+        ColumnDef::required("d", ColumnType::Decimal(None)).with_primary_key(),
+    ])
+    .expect("schema");
+    engine
+        .create_collection("c", schema.clone(), ColumnarProfile::Plain, true)
+        .await
+        .expect("collection");
+    let row = |a: &str, b: &str, n: i64, decimal: &str| {
+        vec![
+            Value::String(a.into()),
+            Value::String(b.into()),
+            Value::Integer(n),
+            Value::Decimal(decimal.parse().expect("decimal")),
+        ]
+    };
+    let rows = vec![
+        row("a:b", "c", i64::MAX - 1, "1.00001"),
+        row("a", "b:c", i64::MAX - 1, "1.00001"),
+        row("a:b", "c", i64::MAX, "1.00001"),
+        row("a:b", "c", i64::MAX - 1, "1.00002"),
+    ];
+    assert_eq!(
+        crate::engine::index_integration::row_id(&schema.columns, &rows[0]),
+        crate::engine::index_integration::row_id(&schema.columns, &rows[1])
+    );
+    engine
+        .insert_durable_batch("c", rows.clone(), false, false, Some(100))
+        .await
+        .expect("rows");
+    let ids = rows
+        .iter()
+        .map(|row| engine.storage_id_for_row("c", row).expect("identity"))
+        .collect::<Vec<_>>();
+    let unique = ids.iter().collect::<std::collections::HashSet<_>>();
+    assert_eq!(unique.len(), rows.len());
+    for (id, row) in ids.iter().zip(&rows) {
+        assert_eq!(
+            engine.storage_id_for_key("c", row).expect("complete key"),
+            *id
+        );
+        assert_eq!(
+            engine
+                .get_by_storage_id("c", id)
+                .await
+                .expect("memtable hydrate"),
+            Some(row.clone())
+        );
+    }
+    assert!(engine.get_by_storage_id("c", "a:b:c").await.is_err());
+    engine.flush_collection("c").await.expect("flush");
+    let restored = ColumnarEngine::restore(
+        storage,
+        test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar),
+    )
+    .await
+    .expect("restore");
+    for (id, row) in ids.iter().zip(&rows) {
+        assert_eq!(
+            restored
+                .get_by_storage_id("c", id)
+                .await
+                .expect("flushed hydrate"),
+            Some(row.clone())
+        );
+    }
+}

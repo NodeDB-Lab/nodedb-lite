@@ -84,6 +84,7 @@ async fn handshake_trust_mode_succeeds() {
         lite_id: String::new(),
         epoch: 0,
         wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     };
 
     send_handshake(&mut ws, &hs).await;
@@ -121,6 +122,7 @@ async fn handshake_ack_contains_server_wire_version() {
         lite_id: String::new(),
         epoch: 0,
         wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     };
 
     send_handshake(&mut ws, &hs).await;
@@ -151,6 +153,7 @@ async fn handshake_rejects_wire_version_zero() {
         lite_id: String::new(),
         epoch: 0,
         wire_version: 0,
+        last_server_watermark: 0,
     };
 
     send_handshake(&mut ws, &hs).await;
@@ -198,6 +201,7 @@ async fn multiple_sequential_handshakes_all_succeed() {
             lite_id: String::new(),
             epoch: 0,
             wire_version: SYNC_WIRE_VERSION,
+            last_server_watermark: 0,
         };
         send_handshake(&mut ws, &hs).await;
         let ack = recv_handshake_ack(&mut ws).await;

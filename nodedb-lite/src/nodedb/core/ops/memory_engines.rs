@@ -30,9 +30,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Update memory governor with current engine usage.
     pub fn update_memory_stats(&self) {
         if let Ok(indices) = self.vector_state.hnsw_indices.lock() {
+            let prepared = self.vector_state.prepared_memory.lock_or_recover();
             let hnsw_bytes: usize = indices
-                .values()
-                .map(|idx| idx.len() * (idx.dim() * 4 + 128))
+                .iter()
+                .filter(|(key, _)| {
+                    !prepared
+                        .get(*key)
+                        .is_some_and(|memory| memory.graph.is_some())
+                })
+                .map(|(_, idx)| idx.len() * (idx.dim() * 4 + 128))
                 .sum();
             self.charge_engine_usage(&self.vector_mem_token, EngineId::Vector, hnsw_bytes);
         }

@@ -18,4 +18,4 @@ pub use queue::{BatchIdGen, PendingQueue};
 pub(crate) use reconcile::reconcile_outbound_enqueue;
 pub use spatial::{PendingSpatialDelete, PendingSpatialInsert, SpatialOutbound};
 pub use timeseries::{PendingTimeseriesBatch, TimeseriesOutbound};
-pub use vector::{PendingVectorDelete, PendingVectorInsert, VectorOutbound};
+pub use vector::{PendingVectorDelete, PendingVectorInsert, PreparedVectorBatch, VectorOutbound};

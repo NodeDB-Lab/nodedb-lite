@@ -23,6 +23,8 @@ pub(crate) struct SourceReceipt {
     expected: Vec<u8>,
     registry: Arc<CriticalCommits>,
     armed: AtomicBool,
+    completed_epoch: u64,
+    epoch_resolved: AtomicBool,
 }
 impl SourceReceipt {
     pub(crate) async fn prepare<S: StorageEngine>(
@@ -44,12 +46,15 @@ impl SourceReceipt {
                 break candidate;
             }
         };
+        let completed_epoch = registry.begin_publication()?;
         Ok(Self {
             _lease: lease,
             prior,
             expected,
             registry: Arc::clone(registry),
             armed: AtomicBool::new(false),
+            completed_epoch,
+            epoch_resolved: AtomicBool::new(false),
         })
     }
     pub(crate) fn write(&self) -> WriteOp {
@@ -83,12 +88,18 @@ impl SourceReceipt {
 impl SourceReceipt {
     pub(crate) fn resolved(&self) {
         self.armed.store(false, Ordering::Release);
+        if !self.epoch_resolved.swap(true, Ordering::AcqRel) {
+            self.registry.end_publication(self.completed_epoch);
+        }
     }
 }
 impl Drop for SourceReceipt {
     fn drop(&mut self) {
         if self.armed.load(Ordering::Acquire) {
             self.registry.fence("source task ended before durable publication resolved: close and reopen before writing".into());
+        }
+        if !self.epoch_resolved.swap(true, Ordering::AcqRel) {
+            self.registry.end_publication(self.completed_epoch);
         }
     }
 }

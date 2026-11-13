@@ -91,7 +91,7 @@ pub(super) fn execute(
 ) -> Result<QueryResult, LiteError> {
     let mut columns = common::columns_with_rows(spec.left_columns, &left);
     let right_columns = common::columns_with_rows(spec.right_columns, &right);
-    if !matches!(spec.join_type, "semi" | "anti") {
+    if !super::null_aware::emits_left_only(spec.join_type) {
         columns.extend(right_columns.into_iter().map(|key| match right_alias {
             Some(alias) if !alias.is_empty() => format!("{alias}.{key}"),
             _ => key,

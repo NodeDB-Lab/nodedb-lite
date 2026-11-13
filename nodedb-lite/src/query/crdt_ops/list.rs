@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CRDT LoroMovableList operation handlers: insert, delete, move.
 
+use std::collections::HashMap;
+
+use nodedb_types::Value;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
@@ -9,15 +12,15 @@ use crate::storage::engine::StorageEngine;
 
 /// Insert a block into a document's LoroMovableList at the given index.
 ///
-/// `fields_json` is a JSON object; each key-value pair becomes a field on
-/// a new LoroMap container inserted at `index`.
+/// Each of `fields` becomes a field on a new LoroMap container inserted at
+/// `index`, with its exact type.
 pub async fn handle_list_insert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     document_id: &str,
     list_path: &str,
     index: usize,
-    fields_json: &str,
+    fields: &HashMap<String, Value>,
 ) -> Result<QueryResult, LiteError> {
     handle_list_insert_coordinated(
         engine,
@@ -26,7 +29,7 @@ pub async fn handle_list_insert<S: StorageEngine>(
         document_id,
         list_path,
         index,
-        fields_json,
+        fields,
     )
     .await
 }
@@ -38,7 +41,7 @@ pub(crate) async fn handle_list_insert_coordinated<S: StorageEngine>(
     document_id: &str,
     list_path: &str,
     index: usize,
-    fields_json: &str,
+    fields: &HashMap<String, Value>,
 ) -> Result<QueryResult, LiteError> {
     if let Some(permit) = permit {
         return handle_list_insert_admitted(
@@ -48,7 +51,7 @@ pub(crate) async fn handle_list_insert_coordinated<S: StorageEngine>(
             document_id,
             list_path,
             index,
-            fields_json,
+            fields,
         )
         .await;
     }
@@ -60,7 +63,7 @@ pub(crate) async fn handle_list_insert_coordinated<S: StorageEngine>(
         document_id,
         list_path,
         index,
-        fields_json,
+        fields,
     )
     .await;
     guard.finish(result)
@@ -73,16 +76,11 @@ pub(crate) async fn handle_list_insert_admitted<S: StorageEngine>(
     document_id: &str,
     list_path: &str,
     index: usize,
-    fields_json: &str,
+    fields: &HashMap<String, Value>,
 ) -> Result<QueryResult, LiteError> {
     let _permit = permit;
-    let fields: sonic_rs::Value =
-        sonic_rs::from_str(fields_json).map_err(|e| LiteError::BadRequest {
-            detail: format!("ListInsert: invalid fields_json: {e}"),
-        })?;
-
     let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-    crdt.list_insert(collection, document_id, list_path, index, &fields)?;
+    crdt.list_insert(collection, document_id, list_path, index, fields)?;
 
     Ok(QueryResult {
         columns: vec![],

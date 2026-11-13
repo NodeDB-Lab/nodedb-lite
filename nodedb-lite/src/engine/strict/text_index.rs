@@ -8,7 +8,7 @@ use nodedb_types::Namespace;
 
 use super::{engine::StrictEngine, text_source::decode_text_version};
 use crate::engine::fts::FtsState;
-use crate::engine::index_integration::{row_id, row_text_fields};
+use crate::engine::index_integration::row_text_fields;
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -53,7 +53,7 @@ impl<S: StorageEngine> StrictEngine<S> {
         // API and SQL callers hold text mutation admission across this commit.
         let mut manager = text.manager.lock_or_recover();
         for version in versions {
-            let id = row_id(&state.schema.columns, &version.values);
+            let id = self.storage_id_for_row(collection, &version.values)?;
             if version.system_to == i64::MAX {
                 manager.index_document_fields_at(
                     collection,

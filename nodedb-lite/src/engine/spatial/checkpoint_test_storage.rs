@@ -54,6 +54,16 @@ impl StorageEngine for KvOnly {
         self.pages.fetch_add(1, Ordering::Relaxed);
         self.inner.scan_keys_range(ns, start, end, limit).await
     }
+    async fn scan_prefix_from_budgeted(
+        &self,
+        _: Namespace,
+        _: &[u8],
+        _: Option<&[u8]>,
+        _: usize,
+        _: usize,
+    ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+        panic!("checkpoint scans bounded keys only")
+    }
     async fn scan_prefix(&self, _: Namespace, _: &[u8]) -> Result<Vec<KvPair>, LiteError> {
         panic!("checkpoint scans bounded keys only")
     }

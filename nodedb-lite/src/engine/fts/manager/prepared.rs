@@ -21,6 +21,15 @@ pub(crate) struct PreparedCollectionMutation {
     reverse: HashMap<u32, String>,
     next_surrogate: u32,
     system_key: FtsIndexKey,
+    owns_system: bool,
+}
+
+pub(crate) struct PreparedTextRow<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) body: Option<&'a Value>,
+    pub(crate) ordinal: i64,
+    /// An explicit spatial contribution, including removal. None leaves ordinary field behavior.
+    pub(crate) geohash: Option<Option<&'a str>>,
 }
 
 impl FtsCollectionManager {
@@ -30,6 +39,24 @@ impl FtsCollectionManager {
         collection: &str,
         rows: &[(&str, Option<Value>)],
         ordinal: i64,
+    ) -> Result<(PreparedCollectionMutation, OutboundDocumentTexts), LiteError> {
+        let versions: Vec<_> = rows
+            .iter()
+            .map(|(id, body)| PreparedTextRow {
+                id,
+                body: body.as_ref(),
+                ordinal,
+                geohash: None,
+            })
+            .collect();
+        self.prepare_collection_versions(collection, &versions, false)
+    }
+
+    pub(crate) fn prepare_collection_versions(
+        &self,
+        collection: &str,
+        rows: &[PreparedTextRow<'_>],
+        owns_system: bool,
     ) -> Result<(PreparedCollectionMutation, OutboundDocumentTexts), LiteError> {
         let mut replacement = CollectionReplacement {
             collection: collection.to_owned(),
@@ -50,7 +77,7 @@ impl FtsCollectionManager {
         };
         let system = index_key(collection, "_geohash");
         for (key, index) in &self.indices {
-            if key_of_collection(key, collection) && key != &system {
+            if key_of_collection(key, collection) && (owns_system || key != &system) {
                 let retained = RetainedIndex::reserve_clone(
                     Arc::clone(&self.governor),
                     key,
@@ -68,12 +95,16 @@ impl FtsCollectionManager {
             reverse: HashMap::new(),
             next_surrogate: self.next_surrogate,
             system_key: system,
+            owns_system,
         };
         let mut outbound = Vec::with_capacity(rows.len());
-        for (id, row) in rows {
+        for version in rows {
+            let id = version.id;
+            let row = version.body;
+            let ordinal = version.ordinal;
             let surrogate = self
                 .lookup_surrogate(id)
-                .or_else(|| prepared.forward.get(*id).copied().map(Surrogate));
+                .or_else(|| prepared.forward.get(id).copied().map(Surrogate));
             let surrogate = match (surrogate, row.is_some()) {
                 (Some(surrogate), _) => Some(surrogate),
                 (None, false) => None,
@@ -82,8 +113,8 @@ impl FtsCollectionManager {
                     prepared.next_surrogate = surrogate.checked_add(1).ok_or_else(|| {
                         fts_err(collection, format!("no surrogate left for document '{id}': all u32 surrogates are assigned"))
                     })?;
-                    prepared.forward.insert((*id).to_owned(), surrogate);
-                    prepared.reverse.insert(surrogate, (*id).to_owned());
+                    prepared.forward.insert(id.to_owned(), surrogate);
+                    prepared.reverse.insert(surrogate, id.to_owned());
                     Some(Surrogate(surrogate))
                 }
             };
@@ -116,7 +147,15 @@ impl FtsCollectionManager {
                     Vec::new()
                 }
             };
-            outbound.push(((*id).to_owned(), pairs));
+            if let (Some(surrogate), Some(geohash)) = (surrogate, version.geohash) {
+                prepared.replacement.index_text(
+                    "_geohash",
+                    surrogate,
+                    geohash.unwrap_or_default(),
+                    ordinal,
+                )?;
+            }
+            outbound.push((id.to_owned(), pairs));
         }
         Ok((prepared, outbound))
     }
@@ -131,10 +170,14 @@ impl FtsCollectionManager {
             retained,
             ..
         } = prepared.replacement;
-        self.indices
-            .retain(|key, _| !key_of_collection(key, &collection) || key == &prepared.system_key);
-        self.retained
-            .retain(|key, _| !key_of_collection(key, &collection) || key == &prepared.system_key);
+        self.indices.retain(|key, _| {
+            !key_of_collection(key, &collection)
+                || (!prepared.owns_system && key == &prepared.system_key)
+        });
+        self.retained.retain(|key, _| {
+            !key_of_collection(key, &collection)
+                || (!prepared.owns_system && key == &prepared.system_key)
+        });
         self.indices.extend(indices);
         self.retained.extend(retained);
     }

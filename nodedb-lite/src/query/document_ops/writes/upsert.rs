@@ -1,24 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::super::history_writes::HistoryWrite;
-use super::super::is_strict;
-use super::super::reads::{
-    loro_value_to_ndb_value, msgpack_bytes_to_crdt_fields, ndb_value_to_loro,
-};
-use super::super::write_helpers::affected;
-use super::super::write_helpers::{decode_strict_fields, fields_to_values, strict_schema};
-use super::UpdateValue;
-use crate::engine::crdt::engine::CrdtUnitWrite;
+
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
-use crate::query::assignments::{coerce_to_columns, resolve_updates_with_excluded, row_object};
+use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::reindex_strict_rows;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
-use nodedb_types::value::Value;
-use std::collections::HashMap;
 
-/// Upsert: insert or update. When `on_conflict_updates` is non-empty, applies
-/// those assignments on conflict instead of merging the new value.
+use super::UpdateValue;
+
+/// Resolve insert/update conflicts inside the statement's private candidate.
 pub async fn upsert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -39,224 +30,32 @@ pub async fn upsert<S: StorageEngine>(
 
 pub(crate) async fn upsert_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
+    permit: Option<&TextMutationPermit>,
     collection: &str,
     document_id: &str,
     value_bytes: &[u8],
     on_conflict_updates: &[(String, UpdateValue)],
 ) -> Result<QueryResult, LiteError> {
-    if let Some(permit) = permit {
-        return upsert_admitted(
-            engine,
-            permit,
-            collection,
-            document_id,
-            value_bytes,
-            on_conflict_updates,
-        )
-        .await;
-    }
-    let guard = engine.fts_state.admit_mutation().await?;
-    let result = upsert_admitted(
+    unit::execute_coordinated(
         engine,
-        guard.permit(),
+        permit,
         collection,
-        document_id,
-        value_bytes,
-        on_conflict_updates,
+        vec![DocumentMutation::Upsert {
+            id: document_id.to_owned().into(),
+            body: value_bytes.to_vec(),
+            on_conflict_updates: on_conflict_updates.to_vec(),
+        }],
+        DocumentWriteOptions::local("UPSERT"),
     )
-    .await;
-    guard.finish(result)
-}
-
-pub(crate) async fn upsert_admitted<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    permit: &crate::engine::fts::coordinator::TextMutationPermit,
-    collection: &str,
-    document_id: &str,
-    value_bytes: &[u8],
-    on_conflict_updates: &[(String, UpdateValue)],
-) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
-    if is_strict(engine, collection) {
-        let schema = strict_schema(engine, collection)?;
-        let pk_column = schema
-            .columns
-            .iter()
-            .find(|column| column.primary_key)
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!("strict collection '{collection}' has no primary key column"),
-            })?;
-        let mut incoming = coerce_to_columns(
-            decode_strict_fields(value_bytes)?.into_iter().collect(),
-            &schema.columns,
-        )?;
-        let pk = incoming.get(&pk_column.name).cloned().unwrap_or_else(|| {
-            crate::query::engine_read::parse_pk_value(document_id, &pk_column.column_type)
-        });
-        if crate::query::value_utils::value_to_string(&pk) != document_id {
-            return Err(LiteError::Unsupported {
-                detail: format!(
-                    "UPSERT payload primary key '{}' differs from identity '{document_id}'",
-                    pk_column.name
-                ),
-            });
-        }
-        if matches!(pk, Value::Null) || !pk_column.column_type.accepts(&pk) {
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "primary key '{document_id}' does not match {}",
-                    pk_column.column_type
-                ),
-            });
-        }
-        refuse_primary_key_change(&incoming, &pk_column.name, &pk)?;
-        incoming
-            .entry(pk_column.name.clone())
-            .or_insert_with(|| pk.clone());
-        let stored = engine.strict.get(collection, &pk).await?;
-        if stored.is_none() || !on_conflict_updates.is_empty() {
-            let defaults =
-                crate::query::columnar_defaults::ColumnarDefaults::new(engine, &schema.columns)?;
-            for column in &schema.columns {
-                if !incoming.contains_key(&column.name)
-                    && let Some(value) = defaults.value(&column.name)?
-                {
-                    incoming.insert(column.name.clone(), value);
-                }
-            }
-        }
-        match stored {
-            Some(row) if !on_conflict_updates.is_empty() => {
-                // Each assignment reads the stored row, with `EXCLUDED.col`
-                // bound to the incoming row.
-                let resolved = resolve_updates_with_excluded(
-                    on_conflict_updates,
-                    &row_object(&schema.columns, &row),
-                    &Value::Object(incoming),
-                    &engine.crs_context(),
-                )?;
-                let field_updates = coerce_to_columns(resolved, &schema.columns)?;
-                refuse_primary_key_change(&field_updates, &pk_column.name, &pk)?;
-                engine
-                    .strict
-                    .update(collection, &pk, &field_updates)
-                    .await?;
-            }
-            Some(_) => {
-                engine.strict.update(collection, &pk, &incoming).await?;
-            }
-            None => {
-                let values = fields_to_values(&incoming.into_iter().collect::<Vec<_>>(), &schema);
-                engine.strict.insert(collection, &values).await?;
-            }
-        }
-        reindex_strict_rows(engine, collection, &[pk]).await?;
-    } else {
-        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
-        {
-            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            let stored = crdt.read_document(collection, document_id);
-            match stored {
-                Some(stored) if !on_conflict_updates.is_empty() => {
-                    // Each assignment reads the stored row, with `EXCLUDED.col`
-                    // bound to the incoming row. Unassigned fields keep their values.
-                    let mut incoming: HashMap<String, Value> =
-                        decode_strict_fields(value_bytes)?.into_iter().collect();
-                    if let Some(id) = incoming.get("id")
-                        && crate::query::value_utils::value_to_string(id) != document_id
-                    {
-                        return Err(LiteError::Unsupported {
-                            detail: "UPSERT payload id differs from document identity".into(),
-                        });
-                    }
-                    incoming
-                        .entry("id".into())
-                        .or_insert_with(|| Value::String(document_id.into()));
-                    let mut current = loro_value_to_ndb_value(&stored);
-                    if let Value::Object(fields) = &mut current {
-                        fields
-                            .entry("id".into())
-                            .or_insert_with(|| Value::String(document_id.into()));
-                    }
-                    let resolved = resolve_updates_with_excluded(
-                        on_conflict_updates,
-                        &current,
-                        &Value::Object(incoming),
-                        &engine.crs_context(),
-                    )?;
-                    let pk = match &current {
-                        Value::Object(fields) => fields.get("id").cloned(),
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| Value::String(document_id.into()));
-                    refuse_primary_key_change(&resolved, "id", &pk)?;
-                    let assigned: Vec<(String, loro::LoroValue)> = resolved
-                        .into_iter()
-                        .map(|(k, v)| (k, ndb_value_to_loro(v)))
-                        .collect();
-                    let fields: Vec<(&str, loro::LoroValue)> = assigned
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.clone()))
-                        .collect();
-                    history.apply(
-                        &mut crdt,
-                        collection,
-                        &[(document_id, CrdtUnitWrite::SetFields(&fields))],
-                    )?;
-                }
-                stored => {
-                    let incoming: HashMap<String, Value> =
-                        decode_strict_fields(value_bytes)?.into_iter().collect();
-                    if let Some(id) = incoming.get("id")
-                        && crate::query::value_utils::value_to_string(id) != document_id
-                    {
-                        return Err(LiteError::Unsupported {
-                            detail: "UPSERT payload id differs from document identity".into(),
-                        });
-                    }
-                    let crdt_fields = msgpack_bytes_to_crdt_fields(value_bytes)?;
-                    let loro_fields: Vec<(&str, loro::LoroValue)> = crdt_fields
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.clone()))
-                        .collect();
-                    history.apply(
-                        &mut crdt,
-                        collection,
-                        &[(
-                            document_id,
-                            if stored.is_some() {
-                                CrdtUnitWrite::SetFields(&loro_fields)
-                            } else {
-                                CrdtUnitWrite::Upsert(&loro_fields)
-                            },
-                        )],
-                    )?;
-                }
-            }
-        }
-        history.record(engine, collection, [document_id]).await?;
-    }
-    Ok(affected(1, "UPSERT"))
-}
-
-fn refuse_primary_key_change(
-    updates: &HashMap<String, Value>,
-    field: &str,
-    current: &Value,
-) -> Result<(), LiteError> {
-    if updates.get(field).is_some_and(|value| value != current) {
-        return Err(LiteError::Unsupported {
-            detail: format!("UPSERT cannot change primary key '{field}'"),
-        });
-    }
-    Ok(())
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nodedb_types::Value;
     use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn physical_strict_merge_preserves_omitted_defaults_and_insert_materializes_them() {
@@ -402,7 +201,11 @@ mod tests {
             let error = upsert(&engine, collection, document_id, &bad_payload, &[])
                 .await
                 .expect_err("identity mismatch");
-            assert!(matches!(error, LiteError::Unsupported { .. }));
+            assert!(
+                matches!(error, LiteError::BadRequest { ref detail }
+                if detail == "payload primary-key column 'key' differs from the strict target"),
+                "{error:?}"
+            );
             assert_eq!(
                 engine
                     .strict

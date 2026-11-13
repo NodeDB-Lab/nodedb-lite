@@ -23,7 +23,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
         collection: &str,
         applied_seq: u64,
     ) -> Result<(), LiteError> {
-        let mut admission = self.admission.lock().await;
+        let mut admission = self.enter_admission().await?;
         admission.check()?;
         let Some(key) = self.in_flight_key(batch_id, namespace).await? else {
             return Ok(());

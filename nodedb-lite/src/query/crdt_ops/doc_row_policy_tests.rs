@@ -22,12 +22,13 @@ async fn physical_row_rls_refuses_before_row_history_and_delta_changes() {
     let history = versions(&engine).await;
     let returning = Some(ReturningSpec {
         columns: ReturningColumns::Star,
+        precommit: None,
     });
     for op in [
         CrdtOp::DocUpsert {
             collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
             document_id: "d1".into(),
-            fields_json: r#"{"v":"changed"}"#.into(),
+            fields: fields_body(r#"{"v":"changed"}"#),
             surrogate: Surrogate(1),
             partial: false,
             verb: CrdtWriteVerb::Upsert,

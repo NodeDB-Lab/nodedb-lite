@@ -8,6 +8,7 @@
 
 mod dispatch;
 mod hybrid;
+mod public_ids;
 mod rows;
 mod score_scan;
 mod scores;

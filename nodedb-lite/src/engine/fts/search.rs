@@ -50,34 +50,42 @@ pub(crate) fn run_text_search(
     crdt: &Arc<Mutex<CrdtEngine>>,
     req: TextSearchRequest<'_>,
 ) -> Result<Vec<SearchResult>, LiteError> {
-    let raw = {
-        let mgr = fts_state.manager.lock_or_recover();
-        match req.allowed_ids {
-            Some(ids) => mgr.search_with_allowed(
-                req.collection,
-                req.field,
-                req.query,
-                req.top_k,
-                req.params,
-                ids,
-            )?,
-            None => mgr.search(req.collection, req.field, req.query, req.top_k, req.params)?,
-        }
-    };
+    let mut hits = text_search_hits(fts_state, &req)?;
     let crdt_guard = crdt.lock_or_recover();
+    for hit in &mut hits {
+        hit.metadata = crdt_guard
+            .read(req.collection, &hit.id)
+            .map(|value| loro_value_to_document(&hit.id, &value).map(|doc| doc.fields))
+            .transpose()?
+            .unwrap_or_default();
+    }
+    Ok(hits)
+}
+
+/// Fetch postings without guessing the source engine that owns their bodies.
+pub(crate) fn text_search_hits(
+    fts_state: &FtsState,
+    req: &TextSearchRequest<'_>,
+) -> Result<Vec<SearchResult>, LiteError> {
+    let mgr = fts_state.manager.lock_or_recover();
+    let raw = match req.allowed_ids {
+        Some(ids) => mgr.search_with_allowed(
+            req.collection,
+            req.field,
+            req.query,
+            req.top_k,
+            req.params,
+            ids,
+        )?,
+        None => mgr.search(req.collection, req.field, req.query, req.top_k, req.params)?,
+    };
     Ok(raw
         .into_iter()
-        .map(|r| {
-            let metadata = match crdt_guard.read(req.collection, &r.doc_id) {
-                Some(loro_val) => loro_value_to_document(&r.doc_id, &loro_val).fields,
-                None => HashMap::new(),
-            };
-            SearchResult {
-                id: r.doc_id,
-                node_id: None,
-                distance: score_distance(r.score),
-                metadata,
-            }
+        .map(|hit| SearchResult {
+            id: hit.doc_id,
+            node_id: None,
+            distance: score_distance(hit.score),
+            metadata: HashMap::new(),
         })
         .collect())
 }

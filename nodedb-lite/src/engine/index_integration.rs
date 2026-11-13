@@ -248,19 +248,28 @@ pub fn index_geohash(
     fts: &Mutex<FtsCollectionManager>,
     crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
-    let Some(profile) = profile else {
-        return Ok(());
-    };
-    let Some((_, geom)) =
-        crate::engine::columnar::spatial_profile::extract_geometry(schema, profile, values, crs)?
-    else {
-        return Ok(());
-    };
-    let Some(hash) = crate::engine::columnar::spatial_profile::compute_geohash(&geom, crs)? else {
+    let Some(hash) = geohash_text(schema, profile, values, crs)? else {
         return Ok(());
     };
     fts.lock_or_recover()
         .index_field(collection, "_geohash", row_id, &hash)
+}
+
+pub(crate) fn geohash_text(
+    schema: &nodedb_types::columnar::ColumnarSchema,
+    profile: Option<&nodedb_types::columnar::ColumnarProfile>,
+    values: &[Value],
+    crs: &CrsContext<'_>,
+) -> Result<Option<String>, LiteError> {
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    let Some((_, geom)) =
+        crate::engine::columnar::spatial_profile::extract_geometry(schema, profile, values, crs)?
+    else {
+        return Ok(None);
+    };
+    crate::engine::columnar::spatial_profile::compute_geohash(&geom, crs)
 }
 
 /// Remove a row from every text index of its collection.
@@ -298,8 +307,8 @@ pub(crate) fn deindex_row_geometries(
     }
 }
 
-/// The text-index id of a strict or columnar row: its primary-key values,
-/// in schema order, joined by `:`.
+/// A public display label from primary-key values in schema order.
+/// Native index identities use the engine's complete encoded key instead.
 pub(crate) fn row_id(columns: &[nodedb_types::columnar::ColumnDef], values: &[Value]) -> String {
     columns
         .iter()

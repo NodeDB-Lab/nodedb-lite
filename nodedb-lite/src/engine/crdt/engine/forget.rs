@@ -64,7 +64,7 @@ impl CrdtEngine {
             self.flushed_versions.remove(collection);
             // A write planned against the old document is stale.
             self.advance_state_epoch(collection);
-            self.reconcile_live_collection(collection);
+            self.reconcile_live_collection(collection)?;
         }
         Ok(forgotten)
     }

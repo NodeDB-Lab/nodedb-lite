@@ -65,7 +65,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
                 for id in &ids {
                     if let Some(loro_val) = crdt.read(crdt_coll, id) {
-                        let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val);
+                        let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val)?;
                         let src = doc.fields.get("src").and_then(|v| match v {
                             nodedb_types::Value::String(s) => Some(s.clone()),
                             _ => None,

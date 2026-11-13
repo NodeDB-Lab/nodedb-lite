@@ -2,7 +2,9 @@
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use super::super::convert::value_to_loro;
 use super::super::{LockExt, NodeDbLite};
+use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -36,7 +38,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         if k == "id" {
                             continue;
                         }
-                        fields.push((k.clone(), json_to_loro(v)));
+                        fields.push((k.clone(), json_to_loro(v)?));
                     }
                 }
                 docs.push((id, fields));
@@ -160,34 +162,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-/// Convert serde_json::Value to LoroValue for COPY FROM import.
-///
-/// Also used by the CRDT document-row ops, which receive their fields as a
-/// Control-Plane-built JSON object.
-pub(crate) fn json_to_loro(v: &serde_json::Value) -> loro::LoroValue {
-    match v {
-        serde_json::Value::Null => loro::LoroValue::Null,
-        serde_json::Value::Bool(b) => loro::LoroValue::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                loro::LoroValue::I64(i)
-            } else if let Some(f) = n.as_f64() {
-                loro::LoroValue::Double(f)
-            } else {
-                loro::LoroValue::String(n.to_string().into())
-            }
-        }
-        serde_json::Value::String(s) => loro::LoroValue::String(s.clone().into()),
-        serde_json::Value::Array(arr) => {
-            loro::LoroValue::List(arr.iter().map(json_to_loro).collect::<Vec<_>>().into())
-        }
-        serde_json::Value::Object(map) => loro::LoroValue::Map(
-            map.iter()
-                .map(|(k, v)| (k.to_string(), json_to_loro(v)))
-                .collect::<std::collections::HashMap<_, _>>()
-                .into(),
-        ),
-    }
+/// The Loro form of a COPY FROM JSON value. The JSON value reads as a
+/// `nodedb_types::Value` first, so an integer past `i64` stays an exact
+/// number, and it enters Loro through the shared encoding.
+fn json_to_loro(v: &serde_json::Value) -> Result<loro::LoroValue, LiteError> {
+    value_to_loro(&nodedb_types::Value::from(v.clone()))
 }
 
 #[cfg(test)]
@@ -203,7 +182,7 @@ mod tests {
             "score": 99.5,
             "tags": ["a", "b"]
         });
-        let loro = json_to_loro(&json);
+        let loro = json_to_loro(&json).expect("encode");
         assert!(matches!(loro, loro::LoroValue::Map(_)));
     }
 }

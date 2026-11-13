@@ -34,7 +34,8 @@ pub(super) fn build_ordinary(
             let fields = crdt
                 .lock_or_recover()
                 .read_document(collection, &id)
-                .map(|value| loro_value_to_document(&id, &value).fields);
+                .map(|value| loro_value_to_document(&id, &value).map(|doc| doc.fields))
+                .transpose()?;
             if let Some(fields) = fields {
                 check_row_budget(collection, &id, &fields, PAGE_BYTES)?;
                 let surrogate = fts

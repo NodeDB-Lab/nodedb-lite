@@ -288,6 +288,111 @@ async fn dispatch_shape_delta_imports() {
     );
 }
 
+/// A `ShapeSnapshot` for a held document shape reaches the delegate as the
+/// rows it carries, to replace the shape's rows. A snapshot for a shape with
+/// no row set of a collection (a vector shape) applies no row.
+#[tokio::test]
+async fn dispatch_shape_snapshot_applies_its_rows() {
+    let origin = MockOrigin::bind().await;
+    let client = make_client(&origin);
+    let mock = Arc::new(MockDelegate::new());
+    {
+        let mut shapes = client.shapes().lock().await;
+        shapes.subscribe(nodedb_types::sync::shape::ShapeDefinition {
+            shape_id: "docs".into(),
+            tenant_id: 1,
+            shape_type: nodedb_types::sync::shape::ShapeType::Document {
+                collection: "orders".into(),
+                predicate: Vec::new(),
+            },
+            description: "test".into(),
+            field_filter: vec![],
+        });
+        shapes.subscribe(nodedb_types::sync::shape::ShapeDefinition {
+            shape_id: "vectors".into(),
+            tenant_id: 1,
+            shape_type: nodedb_types::sync::shape::ShapeType::Vector {
+                collection: "orders".into(),
+                field_name: None,
+            },
+            description: "test".into(),
+            field_filter: vec![],
+        });
+    }
+    let _guard = spawn_loop(&client, &mock);
+    let mut ws = origin.accept_handshaked().await;
+
+    let rows = nodedb_types::json_to_msgpack(&serde_json::json!([
+        {"id": "o1", "data": {"status": "open"}},
+        {"id": "o2", "data": {"status": "open"}},
+    ]))
+    .expect("encode snapshot rows");
+    for (shape_id, data) in [("vectors", b"orders".to_vec()), ("docs", rows)] {
+        let snapshot = nodedb_types::sync::wire::ShapeSnapshotMsg {
+            shape_id: shape_id.into(),
+            data,
+            snapshot_lsn: 10,
+            doc_count: 2,
+        };
+        send_frame(&mut ws, SyncMessageType::ShapeSnapshot, &snapshot).await;
+    }
+
+    let recorded = mock.as_ref();
+    await_until(
+        move || async move { !recorded.snapshots().is_empty() },
+        "a ShapeSnapshot to be applied",
+    )
+    .await;
+    assert_eq!(
+        mock.snapshots(),
+        vec![(
+            "orders".to_string(),
+            vec!["o1".to_string(), "o2".to_string()]
+        )],
+        "only the document shape's snapshot applies rows"
+    );
+}
+
+/// A `CollectionResync` replaces the whole collection: its rows reach the
+/// delegate with a scope that speaks for every row of the collection.
+#[tokio::test]
+async fn dispatch_collection_resync_replaces_the_collection() {
+    let origin = MockOrigin::bind().await;
+    let client = make_client(&origin);
+    let mock = Arc::new(MockDelegate::new());
+    let _guard = spawn_loop(&client, &mock);
+    let mut ws = origin.accept_handshaked().await;
+
+    let rows = nodedb_types::json_to_msgpack(&serde_json::json!([
+        {"id": "o1", "data": {"status": "open"}},
+    ]))
+    .expect("encode resync rows");
+    let resync = nodedb_types::sync::wire::CollectionResyncMsg {
+        collection: "orders".into(),
+        shape_ids: vec!["open".into(), "all".into()],
+        data: rows,
+        snapshot_lsn: 42,
+        doc_count: 1,
+    };
+    send_frame(&mut ws, SyncMessageType::CollectionResync, &resync).await;
+
+    let recorded = mock.as_ref();
+    await_until(
+        move || async move { !recorded.snapshots().is_empty() },
+        "a CollectionResync to be applied",
+    )
+    .await;
+    assert_eq!(
+        mock.snapshots(),
+        vec![("orders".to_string(), vec!["o1".to_string()])]
+    );
+    assert_eq!(
+        mock.snapshot_scopes(),
+        vec![nodedb_lite::sync::shape_snapshot::ShapeRowScope::whole_collection()],
+        "a collection resync speaks for every row of the collection"
+    );
+}
+
 #[tokio::test]
 async fn dispatch_clock_sync() {
     let origin = MockOrigin::bind().await;

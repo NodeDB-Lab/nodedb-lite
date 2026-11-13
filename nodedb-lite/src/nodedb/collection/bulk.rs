@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
-use super::super::convert::value_to_loro;
+use super::super::convert::loro_fields;
 use super::super::{LockExt, NodeDbLite};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -39,23 +39,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             let mut matching_ids = Vec::new();
             for id in ids {
-                if let Some(loro_val) = crdt.read(collection, &id) {
-                    let doc = crate::nodedb::convert::loro_value_to_document(&id, &loro_val);
-                    let json = serde_json::to_value(&doc.fields).unwrap_or_default();
-                    let msgpack = nodedb_types::json_msgpack::json_to_msgpack_or_empty(&json);
-                    if filters.is_empty()
-                        || nodedb_query::ScanFilter::all_match_binary(filters, &msgpack, &crs)
-                            .map_err(|e| NodeDbError::from(LiteError::from(e)))?
-                    {
-                        matching_ids.push(id);
-                    }
+                if let Some(loro_val) = crdt.read(collection, &id)
+                    && matches_filters(filters, &id, &loro_val, &crs)?
+                {
+                    matching_ids.push(id);
                 }
             }
 
-            let update_fields: Vec<(&str, loro::LoroValue)> = updates
-                .iter()
-                .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-                .collect();
+            let update_fields: Vec<(&str, loro::LoroValue)> = loro_fields(updates)?;
 
             let mut count = 0u64;
             for id in &matching_ids {
@@ -70,7 +61,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             for id in &matching_ids {
                 let crdt = self.crdt.lock_or_recover();
                 if let Some(loro_val) = crdt.read(collection, id) {
-                    let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val);
+                    let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val)?;
                     drop(crdt);
                     self.index_document_text(collection, id, &doc.fields)?;
                     self.index_document_sparse(collection, id, &doc.fields);
@@ -102,16 +93,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             let mut matching_ids = Vec::new();
             for id in ids {
-                if let Some(loro_val) = crdt.read(collection, &id) {
-                    let doc = crate::nodedb::convert::loro_value_to_document(&id, &loro_val);
-                    let json = serde_json::to_value(&doc.fields).unwrap_or_default();
-                    let msgpack = nodedb_types::json_msgpack::json_to_msgpack_or_empty(&json);
-                    if filters.is_empty()
-                        || nodedb_query::ScanFilter::all_match_binary(filters, &msgpack, &crs)
-                            .map_err(|e| NodeDbError::from(LiteError::from(e)))?
-                    {
-                        matching_ids.push(id);
-                    }
+                if let Some(loro_val) = crdt.read(collection, &id)
+                    && matches_filters(filters, &id, &loro_val, &crs)?
+                {
+                    matching_ids.push(id);
                 }
             }
 
@@ -131,6 +116,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
         })();
         guard.finish(result)
     }
+}
+
+/// Whether the Loro row `row` of `id` passes every filter of `filters`. The
+/// row is filtered as its typed MessagePack fields, so a decimal or a UUID
+/// compares with its type.
+fn matches_filters(
+    filters: &[nodedb_query::ScanFilter],
+    id: &str,
+    row: &loro::LoroValue,
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> Result<bool, LiteError> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    let doc = crate::nodedb::convert::loro_value_to_document(id, row)?;
+    let msgpack = crate::nodedb::convert::document_to_msgpack(&doc)?;
+    Ok(nodedb_query::ScanFilter::all_match_binary(
+        filters, &msgpack, crs,
+    )?)
 }
 
 #[cfg(test)]

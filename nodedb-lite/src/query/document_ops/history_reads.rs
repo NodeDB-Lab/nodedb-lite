@@ -24,7 +24,6 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::decode_filters;
 use crate::query::system_cut::read_cut;
-use crate::query::value_utils::value_to_string;
 use crate::storage::engine::StorageEngine;
 
 use super::reads;
@@ -235,8 +234,8 @@ pub(crate) async fn history_rows<S: StorageEngine>(
 
 /// The documents of `collection` the history cut `cut` selects, as
 /// `(id, fields)`. A schemaless collection answers [`history_rows`]. A
-/// strict collection answers its row history, each row keyed by its primary
-/// key and holding its schema columns.
+/// strict collection answers its row history, keyed by canonical internal storage identity.
+/// Its fields retain every schema column.
 pub(crate) async fn documents_at<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -245,27 +244,13 @@ pub(crate) async fn documents_at<S: StorageEngine>(
     let Some(schema) = engine.strict.schema(collection) else {
         return history_rows(&*engine.storage, collection, cut).await;
     };
-    let pk_idx = schema
-        .columns
-        .iter()
-        .position(|c| c.primary_key)
-        .ok_or_else(|| LiteError::BadRequest {
-            detail: format!("strict collection '{collection}' has no primary key"),
-        })?;
     let rows = engine
         .strict
         .rows_at(collection, cut.cut, cut.valid_at_ms)
         .await?;
     let mut documents = Vec::with_capacity(rows.len());
     for row in rows {
-        let id = row
-            .get(pk_idx)
-            .map(value_to_string)
-            .ok_or_else(|| LiteError::Storage {
-                detail: format!(
-                    "strict collection '{collection}' row omits primary key at column {pk_idx}"
-                ),
-            })?;
+        let id = engine.strict.storage_id_for_row(collection, &row)?;
         let fields = schema.columns.iter().map(|c| c.name.clone()).zip(row);
         documents.push((id, fields.collect()));
     }

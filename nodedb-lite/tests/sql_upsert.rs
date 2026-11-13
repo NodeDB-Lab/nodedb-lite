@@ -218,7 +218,7 @@ async fn primary_key_assignments_preserve_identity() {
 }
 
 #[tokio::test]
-async fn multirow_upsert_refuses_before_inserts_or_updates() {
+async fn multirow_upsert_commits_mixed_inserts_and_updates() {
     let db = open().await;
     for create in [
         "CREATE COLLECTION docs",
@@ -233,29 +233,29 @@ async fn multirow_upsert_refuses_before_inserts_or_updates() {
             &format!("INSERT INTO {collection} (id, n) VALUES ('existing', 1)"),
         )
         .await;
-        for statement in [
-            format!("UPSERT INTO {collection} (id, n) VALUES ('new', 2), ('existing', 3)"),
-            format!(
-                "INSERT INTO {collection} (id, n) VALUES ('existing', 3), ('new', 2) ON CONFLICT (id) DO UPDATE SET n = EXCLUDED.n"
-            ),
-        ] {
-            let error = db
-                .execute_sql(&statement, &[])
+        let result = sql(
+            &db,
+            &format!("UPSERT INTO {collection} (id, n) VALUES ('new', 2), ('existing', 3)"),
+        )
+        .await;
+        assert_eq!(result.rows_affected, 2);
+        let result = sql(&db, &format!("INSERT INTO {collection} (id, n) VALUES ('existing', 4), ('next', 5) ON CONFLICT (id) DO UPDATE SET n = n + EXCLUDED.n")).await;
+        assert_eq!(result.rows_affected, 2);
+        assert_eq!(
+            sql(&db, &format!("SELECT id, n FROM {collection} ORDER BY id"))
                 .await
-                .expect_err("atomic batch unavailable");
-            assert_eq!(error.code(), ErrorCode::SQL_NOT_ENABLED, "{error}");
-            assert_eq!(
-                sql(&db, &format!("SELECT id, n FROM {collection}"))
-                    .await
-                    .rows,
-                vec![vec![text("existing"), Value::Integer(1)]]
-            );
-        }
+                .rows,
+            vec![
+                vec![text("existing"), Value::Integer(7)],
+                vec![text("new"), Value::Integer(2)],
+                vec![text("next"), Value::Integer(5)]
+            ]
+        );
     }
 }
 
 #[tokio::test]
-async fn declared_crdt_upsert_replaces_and_refuses_conflict_assignments() {
+async fn declared_crdt_upsert_replaces_and_applies_conflict_assignments() {
     use nodedb_lite::WriteOp;
     use nodedb_types::Namespace;
 
@@ -292,13 +292,19 @@ async fn declared_crdt_upsert_replaces_and_refuses_conflict_assignments() {
             .rows,
         vec![vec![Value::Integer(2), Value::Null]]
     );
-    let error = db.execute_sql("INSERT INTO replicated (id, n) VALUES ('a', 3) ON CONFLICT (id) DO UPDATE SET n = EXCLUDED.n", &[]).await.expect_err("declared CRDT assignments");
-    assert_eq!(error.code(), ErrorCode::SQL_NOT_ENABLED, "{error}");
+    // Conflict assignments apply on a declared CRDT collection as on any
+    // document collection: the stored row takes the assigned fields.
+    let updated = sql(
+        &db,
+        "INSERT INTO replicated (id, n) VALUES ('a', 3) ON CONFLICT (id) DO UPDATE SET n = EXCLUDED.n + 10",
+    )
+    .await;
+    assert_eq!(updated.rows_affected, 1);
     assert_eq!(
-        sql(&db, "SELECT n FROM replicated WHERE id = 'a'")
+        sql(&db, "SELECT n, kept FROM replicated WHERE id = 'a'")
             .await
             .rows,
-        vec![vec![Value::Integer(2)]]
+        vec![vec![Value::Integer(13), Value::Null]]
     );
 }
 
@@ -310,6 +316,12 @@ async fn unreadable_collection_metadata_refuses_upsert_before_mutation() {
     let db = open().await;
     db.create_collection("docs", &[]).await.expect("create");
     sql(&db, "INSERT INTO docs (id, n) VALUES ('a', 1)").await;
+    let readable = db
+        .storage()
+        .get(Namespace::Meta, b"collection:docs")
+        .await
+        .expect("read metadata")
+        .expect("metadata");
     db.storage()
         .batch_write(&[WriteOp::Put {
             ns: Namespace::Meta,
@@ -321,6 +333,16 @@ async fn unreadable_collection_metadata_refuses_upsert_before_mutation() {
     db.execute_sql("UPSERT INTO docs (id, n) VALUES ('a', 2)", &[])
         .await
         .expect_err("metadata decode error");
+    // A read refuses unreadable metadata too, so the row is checked once the
+    // metadata reads again.
+    db.storage()
+        .batch_write(&[WriteOp::Put {
+            ns: Namespace::Meta,
+            key: b"collection:docs".to_vec(),
+            value: readable,
+        }])
+        .await
+        .expect("restore metadata");
     assert_eq!(
         sql(&db, "SELECT n FROM docs WHERE id = 'a'").await.rows,
         vec![vec![Value::Integer(1)]]

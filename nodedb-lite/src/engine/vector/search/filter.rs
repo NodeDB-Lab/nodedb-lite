@@ -9,6 +9,7 @@ use nodedb_types::value::Value;
 
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::vector::IndexIdMap;
+use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
 
 /// The user-visible fields of `doc_id`'s row in `collection`: every field
@@ -19,15 +20,17 @@ pub(super) fn row_fields(
     collection: &str,
     doc_id: &str,
     exclude_fields: &[&str],
-) -> Option<HashMap<String, Value>> {
-    let loro_val = crdt.read(collection, doc_id)?;
-    let doc = loro_value_to_document(doc_id, &loro_val);
-    Some(
+) -> Result<Option<HashMap<String, Value>>, LiteError> {
+    let Some(loro_val) = crdt.read(collection, doc_id) else {
+        return Ok(None);
+    };
+    let doc = loro_value_to_document(doc_id, &loro_val)?;
+    Ok(Some(
         doc.fields
             .into_iter()
             .filter(|(k, _)| !exclude_fields.contains(&k.as_str()))
             .collect(),
-    )
+    ))
 }
 
 /// Whether `fields` satisfy `filter`.
@@ -44,17 +47,17 @@ pub(super) fn allowed_nodes(
     collection: &str,
     filter: &MetadataFilter,
     exclude_fields: &[&str],
-) -> roaring::RoaringBitmap {
+) -> Result<roaring::RoaringBitmap, LiteError> {
     let mut allowed = roaring::RoaringBitmap::new();
     let Some(ids) = ids else {
-        return allowed;
+        return Ok(allowed);
     };
     for (doc_id, node) in ids.iter() {
-        if let Some(fields) = row_fields(crdt, collection, doc_id, exclude_fields)
+        if let Some(fields) = row_fields(crdt, collection, doc_id, exclude_fields)?
             && fields_match(&fields, filter)
         {
             allowed.insert(node);
         }
     }
-    allowed
+    Ok(allowed)
 }

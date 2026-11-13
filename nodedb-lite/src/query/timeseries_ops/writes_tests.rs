@@ -264,3 +264,86 @@ async fn source_ingest_persists_samples_and_lsn_without_outbound_capture() {
         0
     );
 }
+
+#[tokio::test]
+async fn native_returning_exposes_normalized_samples_before_commit() {
+    use crate::query::document_ops::unit::DocumentWriteOptions;
+    use nodedb_physical::physical_plan::document::{ReturningColumns, ReturningSpec};
+    let engine = crate::query::engine::test_engine().await;
+    let returning = ReturningSpec {
+        columns: ReturningColumns::Star,
+        precommit: None,
+    };
+    let options = DocumentWriteOptions {
+        returning: Some(&returning),
+        ..DocumentWriteOptions::local("INSERT")
+    };
+    let (result, _) = ingest_with_options(
+        &engine,
+        "metrics",
+        b"cpu,host=a usage=7.5 100000000",
+        "ilp",
+        Some(42),
+        &[],
+        options,
+    )
+    .await
+    .expect("ingest");
+    assert_eq!(result.columns, ["ts", "value", "metric", "tags"]);
+    assert_eq!(result.rows[0][0], Value::Integer(100));
+    assert_eq!(result.rows[0][1], Value::Float(7.5));
+    let (replayed, _) = ingest_with_options(
+        &engine,
+        "metrics",
+        b"cpu usage=9 100000000",
+        "ilp",
+        Some(42),
+        &[],
+        options,
+    )
+    .await
+    .expect("replay");
+    assert_eq!(replayed.columns, result.columns);
+    assert!(replayed.rows.is_empty());
+    assert_eq!(replayed.rows_affected, 0);
+}
+
+#[tokio::test]
+async fn native_returning_expression_errors_keep_samples_and_lsn_private() {
+    use crate::query::document_ops::unit::DocumentWriteOptions;
+    use nodedb_physical::physical_plan::document::{
+        ReturningColumns, ReturningItem, ReturningSpec,
+    };
+    use nodedb_types::timeseries::TimeRange;
+    let engine = crate::query::engine::test_engine().await;
+    let returning = ReturningSpec {
+        columns: ReturningColumns::Named(vec![ReturningItem::Computed {
+            expression: vec![0xc1],
+            name: "computed".into(),
+        }]),
+        precommit: None,
+    };
+    let error = ingest_with_options(
+        &engine,
+        "metrics",
+        b"cpu usage=7.5 100000000",
+        "ilp",
+        Some(42),
+        &[],
+        DocumentWriteOptions {
+            returning: Some(&returning),
+            ..DocumentWriteOptions::local("INSERT")
+        },
+    )
+    .await
+    .expect_err("expression");
+    assert!(matches!(error, LiteError::Serialization { .. }));
+    let state = engine.timeseries.lock().expect("state");
+    assert!(!state.contains_lsn("metrics", 42));
+    assert!(
+        state
+            .scan("metrics", &TimeRange::new(0, 1000))
+            .expect("samples")
+            .is_empty()
+    );
+}

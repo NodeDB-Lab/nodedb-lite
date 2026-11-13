@@ -32,7 +32,7 @@ async fn multiple_graph_candidates_have_no_text_contributions() {
                 &[("edge", Some(Value::String("label".into())))],
                 UNVERSIONED,
                 true,
-                |_| None,
+                |_| Ok(None),
             )
             .await
             .unwrap(),
@@ -66,7 +66,7 @@ async fn a_local_candidate_keeps_text_without_an_outbound_contribution() {
         &[("d", Some(row))],
         UNVERSIONED,
         false,
-        |_| None,
+        |_| Ok(None),
     )
     .await
     .unwrap();
@@ -79,6 +79,64 @@ async fn a_local_candidate_keeps_text_without_an_outbound_contribution() {
         .lock()
         .unwrap()
         .search("docs", "", "private", 10, &Default::default())
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[tokio::test]
+async fn strict_text_publication_preserves_document_engine_unique_claims() {
+    use crate::index::{IndexDef, IndexEngine, canonical_field};
+    use std::collections::HashMap;
+
+    let engine = crate::query::engine::test_engine().await;
+    let (path, is_array) = canonical_field("email");
+    let definition = Arc::new(IndexDef {
+        name: "email".into(),
+        collection: "rows".into(),
+        path,
+        unique: true,
+        case_insensitive: false,
+        is_array,
+        predicate: None,
+        engine: IndexEngine::Document,
+    });
+    let fields = |body: &str| {
+        Value::Object(HashMap::from([
+            ("email".into(), Value::String("shared".into())),
+            ("body".into(), Value::String(body.into())),
+        ]))
+    };
+    engine
+        .indexes
+        .install(
+            Arc::clone(&definition),
+            [("document".into(), fields("old"))],
+        )
+        .unwrap();
+
+    let strict = prepare_strict_derived_publication(
+        &engine,
+        "rows",
+        &[("strict", Some(fields("strictfresh")))],
+        UNVERSIONED,
+        false,
+    )
+    .await
+    .unwrap();
+    strict.publish();
+
+    assert_eq!(
+        engine
+            .indexes
+            .lookup_eq(&definition, &Value::String("shared".into())),
+        ["document"],
+    );
+    let hits = engine
+        .fts_state
+        .manager
+        .lock()
+        .unwrap()
+        .search("rows", "", "strictfresh", 10, &Default::default())
         .unwrap();
     assert_eq!(hits.len(), 1);
 }

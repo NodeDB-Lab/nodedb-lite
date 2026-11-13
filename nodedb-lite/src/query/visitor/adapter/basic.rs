@@ -60,7 +60,10 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         // A bounded indexed field lets the index list the candidate rows;
         // every filter below still applies to them.
+        let vector_primary =
+            crate::query::document_ops::reads_vector_primary::declared(engine, &collection).await?;
         let indexed = match &range {
+            _ if vector_primary => None,
             Some(r) => {
                 index_range_fetch(engine, &r.def, r.lower.as_ref(), r.upper.as_ref()).await?
             }
@@ -88,7 +91,11 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
                 distinct,
                 crs: &crs,
             },
-            crate::query::statement_rows::RowShape::from_engine(engine_type),
+            if vector_primary {
+                crate::query::statement_rows::RowShape::Relational
+            } else {
+                crate::query::statement_rows::RowShape::from_engine(engine_type)
+            },
         )
     }))
 }
@@ -123,7 +130,9 @@ pub(super) fn lower_insert<'a, S: StorageEngine + 'a>(
         if_absent,
         primary_key,
         column_schema: _,
+        returning,
     } = args;
+    let returning = returning.cloned();
     let collection = collection.to_string();
     let rows = rows.to_vec();
     let primary_key = primary_key.map(str::to_string);
@@ -139,34 +148,69 @@ pub(super) fn lower_insert<'a, S: StorageEngine + 'a>(
                     if_absent,
                     primary_key: primary_key.as_deref(),
                     column_schema: &[],
+                    returning: returning.as_ref(),
                 },
             )
             .await
     }))
 }
 
+pub(super) struct UpdateLowering<'a> {
+    pub collection: &'a str,
+    pub engine_type: EngineType,
+    pub assignments: &'a [(String, SqlExpr)],
+    pub filters: &'a [Filter],
+    pub target_keys: &'a [SqlValue],
+    pub returning: Option<&'a nodedb_sql::types::ResolvedReturning>,
+}
+
 pub(super) fn lower_update<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
-    collection: &str,
-    engine_type: EngineType,
-    assignments: &[(String, SqlExpr)],
-    filters: &[Filter],
-    target_keys: &[SqlValue],
+    request: UpdateLowering<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let UpdateLowering {
+        collection,
+        engine_type,
+        assignments,
+        filters,
+        target_keys,
+        returning,
+    } = request;
+    let returning = returning.cloned();
     let collection = collection.to_string();
     let assignments = assignments.to_vec();
     let filters = filters.to_vec();
     let target_keys = target_keys.to_vec();
     Ok(Box::pin(async move {
+        if matches!(
+            engine_type,
+            EngineType::DocumentSchemaless | EngineType::DocumentStrict
+        ) {
+            return crate::query::visitor::dml::direct::update(
+                engine,
+                permit,
+                crate::query::visitor::dml::direct::DirectUpdate {
+                    collection: &collection,
+                    assignments: &assignments,
+                    filters: &filters,
+                    keys: &target_keys,
+                    returning: returning.as_ref(),
+                },
+            )
+            .await;
+        }
         engine
             .execute_update(
                 permit,
-                &collection,
                 &engine_type,
-                &assignments,
-                &filters,
-                &target_keys,
+                crate::query::visitor::dml::direct::DirectUpdate {
+                    collection: &collection,
+                    assignments: &assignments,
+                    filters: &filters,
+                    keys: &target_keys,
+                    returning: returning.as_ref(),
+                },
             )
             .await
     }))
@@ -179,13 +223,36 @@ pub(super) fn lower_delete<'a, S: StorageEngine + 'a>(
     engine_type: EngineType,
     filters: &[Filter],
     target_keys: &[SqlValue],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let returning = returning.cloned();
     let collection = collection.to_string();
     let filters = filters.to_vec();
     let target_keys = target_keys.to_vec();
     Ok(Box::pin(async move {
+        if matches!(
+            engine_type,
+            EngineType::DocumentSchemaless | EngineType::DocumentStrict
+        ) {
+            return crate::query::visitor::dml::direct::delete(
+                engine,
+                permit,
+                &collection,
+                &filters,
+                &target_keys,
+                returning.as_ref(),
+            )
+            .await;
+        }
         engine
-            .execute_delete(permit, &collection, &engine_type, &filters, &target_keys)
+            .execute_delete(
+                permit,
+                &collection,
+                &engine_type,
+                &filters,
+                &target_keys,
+                returning.as_ref(),
+            )
             .await
     }))
 }

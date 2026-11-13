@@ -13,7 +13,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             };
             let profile = self.columnar.profile(&collection)?;
             for values in self.columnar.list_rows(&collection).await? {
-                let row_id = crate::engine::index_integration::row_id(&schema.columns, &values);
+                let row_id = self.columnar.storage_id_for_row(&collection, &values)?;
                 crate::engine::index_integration::index_row_text(
                     &collection,
                     &row_id,

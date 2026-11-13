@@ -192,7 +192,7 @@ where
     let searched = if let Some(f) = filter
         && collection_size <= 10_000
     {
-        let mut allowed = allowed_nodes(ids, &crdt_guard, collection, f, exclude_fields);
+        let mut allowed = allowed_nodes(ids, &crdt_guard, collection, f, exclude_fields)?;
         if let Some(pre) = prefilter_bitmap {
             allowed &= pre;
         }
@@ -243,7 +243,7 @@ where
         exclude_fields,
         skip_payload_fetch,
     };
-    Ok(hydration.results(ranked))
+    Ok(hydration.results(ranked)?)
 }
 
 #[cfg(test)]

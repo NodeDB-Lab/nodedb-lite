@@ -9,6 +9,7 @@
 //! by an embedder-provided transport. Only the WebSocket transport that
 //! drives it is feature-gated.
 
+use super::delegate_catch_up::SyncCatchUpDelegate;
 use crate::engine::crdt::engine::PendingDelta;
 use crate::sync::array::PendingArrayOp;
 use crate::sync::outbound::columnar::PendingColumnarBatch;
@@ -30,7 +31,10 @@ use crate::sync::outbound::vector::PendingVectorOperation;
 /// is `async fn` for that reason. Sync methods that touch only in-memory
 /// state may stay sync.
 #[async_trait::async_trait]
-pub trait SyncDelegate: Send + Sync + 'static {
+///
+/// The purge catch-up, the sync watermark and the persisted shape set live
+/// on the supertrait [`SyncCatchUpDelegate`].
+pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
     /// This instance's durable identity: `lite_id`, `epoch`, and the Loro peer
     /// id local operations are authored under.
     ///
@@ -75,6 +79,20 @@ pub trait SyncDelegate: Send + Sync + 'static {
     /// The collection travels with the update because each collection has its
     /// own Loro document; the update bytes alone do not identify the target.
     async fn import_remote(&self, collection: &str, data: &[u8]);
+
+    /// Replace one document shape's rows on `collection` with a complete
+    /// Origin snapshot.
+    ///
+    /// Every row of `rows` lands as Origin's post-image, as a row push does.
+    /// A local row the snapshot lacks is removed when `scope` says it leaves,
+    /// and no local write of it waits to reach Origin. See
+    /// [`crate::sync::shape_snapshot`] for the rule.
+    async fn apply_shape_snapshot(
+        &self,
+        collection: &str,
+        rows: Vec<crate::sync::shape_snapshot::SnapshotRow>,
+        scope: &crate::sync::shape_snapshot::ShapeRowScope,
+    ) -> Result<crate::sync::shape_snapshot::ShapeSnapshotApplied, nodedb_types::error::NodeDbError>;
 
     /// Apply a server-originated row post-image (opcode `0x15`).
     ///

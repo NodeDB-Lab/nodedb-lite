@@ -9,7 +9,7 @@
 //! column evaluated against the stored payload row.
 
 use crate::error::LiteError;
-use crate::query::engine::sql_value_to_string;
+use crate::query::coerce::sql_value_to_string;
 use crate::query::filter_convert::sql_value_to_value;
 use nodedb_sql::types::plan::VectorPrimaryRow;
 use nodedb_sql::types_expr::SqlValue;
@@ -108,6 +108,7 @@ pub(super) mod support {
             engine,
             guard.permit(),
             VectorPrimaryInsertVisitArgs {
+                returning: None,
                 collection: COLLECTION,
                 field: FIELD,
                 quantization: VectorQuantization::None,
@@ -133,6 +134,7 @@ pub(super) mod support {
             engine,
             guard.permit(),
             VectorPrimaryDeleteVisitArgs {
+                returning: None,
                 collection: COLLECTION,
                 field: FIELD,
                 filters,
@@ -164,7 +166,7 @@ pub(super) mod support {
                 assignments,
                 filters: &[],
                 target_keys,
-                returning: false,
+                returning: None,
                 primary_key: Some("id"),
             },
         )?
@@ -190,6 +192,7 @@ pub(super) mod support {
         let crdt = engine.crdt.lock_or_recover();
         let value = crdt.read(COLLECTION, id)?;
         crate::nodedb::convert::loro_value_to_document(id, &value)
+            .expect("stored row reads as a document")
             .fields
             .remove(field)
     }

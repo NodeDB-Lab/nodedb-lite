@@ -67,6 +67,13 @@ impl IndexIdMap {
         self.by_doc.is_empty()
     }
 
+    pub(crate) fn memory_usage_bytes(&self) -> usize {
+        self.by_node.capacity() * (std::mem::size_of::<(u32, String)>() + 1)
+            + self.by_doc.capacity() * (std::mem::size_of::<(String, u32)>() + 1)
+            + self.by_node.values().map(String::capacity).sum::<usize>()
+            + self.by_doc.keys().map(String::capacity).sum::<usize>()
+    }
+
     /// Every `(doc_id, node)` binding, in no fixed order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> {
         self.by_doc.iter().map(|(doc, node)| (doc.as_str(), *node))

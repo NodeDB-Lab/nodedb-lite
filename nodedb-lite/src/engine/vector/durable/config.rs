@@ -148,29 +148,13 @@ pub(crate) async fn config_for_write<S: StorageEngine>(
     key: &VectorIndexKey,
     dim: usize,
 ) -> Result<StoredVectorConfig, LiteError> {
-    capture_config(state, key, dim, None).await
-}
-
-pub(crate) async fn config_for_write_with_primary<S: StorageEngine>(
-    state: &Arc<VectorState<S>>,
-    key: &VectorIndexKey,
-    dim: usize,
-    primary: &VectorPrimaryConfig,
-) -> Result<StoredVectorConfig, LiteError> {
-    capture_config(state, key, dim, Some(primary)).await
-}
-
-async fn capture_config<S: StorageEngine>(
-    state: &Arc<VectorState<S>>,
-    key: &VectorIndexKey,
-    dim: usize,
-    primary_override: Option<&VectorPrimaryConfig>,
-) -> Result<StoredVectorConfig, LiteError> {
     let saved = current_config(state, key).await?;
     let indices = crate::engine::vector::resident::lock_resident(state, key).await?;
-    let mut primary = primary_override
+    let mut primary = state
+        .per_index_config
+        .lock_or_recover()
+        .get(key)
         .cloned()
-        .or_else(|| state.per_index_config.lock_or_recover().get(key).cloned())
         .or_else(|| saved.as_ref().and_then(|config| config.primary.clone()));
     let params = if let Some(index) = indices.get(key) {
         nodedb_vector::error::check_dim(index.dim(), dim)?;

@@ -2,7 +2,7 @@
 mod adapter;
 mod text_config;
 mod text_op;
-mod vector_direct;
+pub(crate) mod vector_direct;
 mod vector_index;
 mod vector_op;
 mod vector_sparse;

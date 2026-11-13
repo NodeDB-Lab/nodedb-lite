@@ -13,8 +13,10 @@
 //! - `connect`   — single-attempt connect + handshake
 //! - `dispatch`  — inbound frame receive loop and message dispatch table
 //! - `dispatch_kv` — `KvPushAck` handling
+//! - `dispatch_purge` — `CollectionPurged` and `DatabaseResync` handling
 //! - `dispatch_array` — `ArrayReject` and array push-window `PingPong` handling
 //! - `dispatch_schema` — collection schema answers, incarnation rejects, token hint
+//! - `dispatch_snapshot` — shape snapshots and collection resyncs, applied to rows
 //! - `push`      — outbound delta + per-engine push loops, plus ping keepalive
 //! - `run`       — the reconnecting sync loop
 
@@ -23,7 +25,9 @@ mod dispatch;
 mod dispatch_acks;
 mod dispatch_array;
 mod dispatch_kv;
+mod dispatch_purge;
 mod dispatch_schema;
+mod dispatch_snapshot;
 mod push;
 mod run;
 

@@ -17,7 +17,31 @@ use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::sync::outbound::durable_queue::PreparedQueueBatch;
+
+pub(crate) struct PreparedColumnarSource<S: StorageEngine> {
+    pub(crate) storage: Arc<S>,
+    pub(crate) writes: Vec<WriteOp>,
+    pub(crate) publication: PreparedColumnarMutation,
+    pub(crate) effects: Vec<ColumnarRowEffect>,
+    pub(crate) schema: nodedb_types::columnar::ColumnarSchema,
+    pub(crate) profile: nodedb_types::columnar::ColumnarProfile,
+    pub(crate) registry: Arc<crate::engine::fts::critical::CriticalCommits>,
+    pub(crate) lease: Arc<OwnedMutexGuard<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queues: Vec<PreparedQueueBatch<S>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnarRowEffect {
+    pub(crate) ordinal: i64,
+    pub(crate) encoded_key: Vec<u8>,
+    pub(crate) values: Option<Vec<Value>>,
+}
+
 pub(crate) struct PreparedColumnarMutation {
+    pub(super) effects: Vec<ColumnarRowEffect>,
     pub(in crate::engine::columnar) candidate: CollectionState,
     live: Arc<Mutex<CollectionState>>,
     _lease: Arc<OwnedMutexGuard<()>>,
@@ -71,6 +95,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             }
         };
         Ok(PreparedColumnarMutation {
+            effects: Vec::new(),
             candidate,
             live,
             _lease: Arc::new(lease),
@@ -105,10 +130,41 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     pub(super) async fn commit_prepared_with_writes(
         &self,
         collection: &str,
+        prepared: PreparedColumnarMutation,
+        rows: &[Vec<Value>],
+        extra: Vec<WriteOp>,
+    ) -> Result<(), LiteError> {
+        let source = self
+            .prepare_source_commit(collection, prepared, rows, extra)
+            .await?;
+        OwnedPreparedSource {
+            storage: Arc::clone(&self.storage),
+            registry: source.registry,
+            writes: source.writes,
+            publication: source.publication,
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: source.queues,
+            guards: vec![Box::new(source.lease)],
+        }
+        .execute()
+        .await
+    }
+
+    pub(crate) async fn prepare_source_commit(
+        &self,
+        collection: &str,
         mut prepared: PreparedColumnarMutation,
         rows: &[Vec<Value>],
         mut extra: Vec<WriteOp>,
-    ) -> Result<(), LiteError> {
+    ) -> Result<PreparedColumnarSource<S>, LiteError> {
+        self.commits.check_available()?;
+        if !Arc::ptr_eq(&prepared.live, &self.lookup(collection)?) {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "columnar candidate for '{collection}' belongs to another collection owner"
+                ),
+            });
+        }
         let mut writes = state_ops(collection, &prepared.candidate)?;
         writes.append(&mut extra);
         #[cfg(not(target_arch = "wasm32"))]
@@ -165,17 +221,18 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             }
         }
         prepared.candidate.dirty = false;
-        OwnedPreparedSource {
+        Ok(PreparedColumnarSource {
             storage: Arc::clone(&self.storage),
-            registry: Arc::clone(&self.commits),
             writes,
+            registry: Arc::clone(&self.commits),
+            lease: prepared.retain_lease(),
+            effects: std::mem::take(&mut prepared.effects),
+            schema: prepared.candidate.mutation.schema().clone(),
+            profile: prepared.candidate.profile.clone(),
             publication: prepared,
             #[cfg(not(target_arch = "wasm32"))]
             queues,
-            guards: Vec::new(),
-        }
-        .execute()
-        .await
+        })
     }
 }
 
@@ -196,14 +253,16 @@ impl PreparedColumnarMutation {
         if_absent: bool,
         system_from: Option<i64>,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
-        insert_rows(
+        let (rows, effects) = insert_rows(
             &mut self.candidate,
             collection,
             rows,
             check_duplicates,
             if_absent,
             system_from,
-        )
+        )?;
+        self.effects.extend(effects);
+        Ok(rows)
     }
 }
 

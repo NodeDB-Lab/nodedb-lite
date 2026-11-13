@@ -24,11 +24,29 @@ pub(crate) async fn restore_index<S: StorageEngine>(
     config: StoredVectorConfig,
     allow_primary_without_head: bool,
 ) -> Result<Option<LoadedVectorIndex>, LiteError> {
+    restore_index_with_budget(storage, key, config, allow_primary_without_head, None).await
+}
+
+pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
+    storage: &S,
+    key: &VectorIndexKey,
+    config: StoredVectorConfig,
+    allow_primary_without_head: bool,
+    budget: Option<usize>,
+) -> Result<Option<LoadedVectorIndex>, LiteError> {
     if config.dim == 0 {
         return Ok(None);
     }
     let raw = key.checkpoint_key()?;
-    let cached = storage.get(Namespace::Vector, &raw).await?;
+    let cached = match budget {
+        Some(budget) => storage
+            .scan_prefix_budgeted(Namespace::Vector, &raw, 1, budget)
+            .await?
+            .entries
+            .into_iter()
+            .find_map(|(key, value)| (key == raw).then_some(value)),
+        None => storage.get(Namespace::Vector, &raw).await?,
+    };
     if cached.is_none() && !allow_primary_without_head {
         return Ok(None);
     }
@@ -45,7 +63,7 @@ pub(crate) async fn restore_index<S: StorageEngine>(
             && graph.stamp == config.stamp()
         {
             match HnswIndex::from_checkpoint(&graph.bytes) {
-                Ok(Some(index)) if config.matches_index(&index) => {
+                Ok(Some(index)) if checkpoint_matches(&config, &index) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     let mut index = index;
                     let (ids, spans) = checked_metadata(&raw, &index, graph.bindings, graph.spans)?;
@@ -79,6 +97,16 @@ pub(crate) async fn restore_index<S: StorageEngine>(
                         }
                     }
                     if ready {
+                        let index = if index.dtype() != config.params.dtype {
+                            crate::engine::vector::reconfigure::rebuild(
+                                &index,
+                                key,
+                                config.dim,
+                                config.params.clone(),
+                            )?
+                        } else {
+                            index
+                        };
                         return Ok(Some(LoadedVectorIndex {
                             index,
                             ids,
@@ -92,12 +120,22 @@ pub(crate) async fn restore_index<S: StorageEngine>(
             }
         }
     }
-    let mut rebuilt = crate::engine::vector::durable::rebuild_index(
-        storage,
-        key,
-        Some((config.dim, config.params.clone())),
-    )
-    .await?;
+    let mut rebuilt = match budget {
+        Some(budget) => {
+            crate::engine::vector::prepared_source::restore::rebuild_budgeted(
+                storage, key, &config, budget,
+            )
+            .await?
+        }
+        None => {
+            crate::engine::vector::durable::rebuild_index(
+                storage,
+                key,
+                Some((config.dim, config.params.clone())),
+            )
+            .await?
+        }
+    };
     if rebuilt.is_none() {
         if cached.is_some() {
             return Err(cache_error.unwrap_or_else(|| {
@@ -123,6 +161,13 @@ pub(crate) async fn restore_index<S: StorageEngine>(
         spans: IndexSpans::default(),
         config,
     }))
+}
+
+fn checkpoint_matches(config: &StoredVectorConfig, index: &HnswIndex) -> bool {
+    // Checkpoints materialize every dtype as f32 while retaining exact node identities.
+    let mut checkpoint_config = config.clone();
+    checkpoint_config.params.dtype = index.dtype();
+    checkpoint_config.matches_index(index)
 }
 
 fn checked_metadata(

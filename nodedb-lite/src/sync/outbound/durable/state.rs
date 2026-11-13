@@ -255,6 +255,33 @@ impl<S: StorageEngine> DurableOutboundQueue<S> {
         Ok(entries)
     }
 
+    /// Every queued payload, sent or not, in queue order. Bounded by the
+    /// queue's capacity.
+    pub async fn payloads(&self) -> Result<Vec<Vec<u8>>, LiteError> {
+        let _lease = self.enter().await?;
+        let keys = self
+            .storage
+            .scan_keys_range(self.namespace, None, None, self.cap)
+            .await?;
+        let mut payloads = Vec::with_capacity(keys.len());
+        for key in keys {
+            let payload = self
+                .storage
+                .get(self.namespace, &key)
+                .await?
+                .ok_or_else(|| self.corruption("outbound key has no payload"))?;
+            let entry = match codec::check(self.namespace, key, payload) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.fence(error.to_string());
+                    return Err(error);
+                }
+            };
+            payloads.push(entry.payload);
+        }
+        Ok(payloads)
+    }
+
     fn corruption(&self, detail: &str) -> LiteError {
         let error = invalid(detail);
         self.fence(error.to_string());

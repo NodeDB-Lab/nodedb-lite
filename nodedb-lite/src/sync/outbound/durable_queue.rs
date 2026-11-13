@@ -2,6 +2,8 @@
 
 #[path = "durable/codec.rs"]
 mod codec;
+#[path = "durable/discard.rs"]
+mod discard;
 #[path = "durable/operations.rs"]
 mod operations;
 #[path = "durable/prepared.rs"]

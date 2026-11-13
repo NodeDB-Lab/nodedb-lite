@@ -25,13 +25,14 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-/// The key bytes a SQL value names: strings and bytes as they are, integers
-/// as decimal text, anything else as its debug text. A SQL insert stores
-/// its key by the same rule. A geometry is not a scalar and is refused with
+/// The key bytes a SQL value names: strings, UUIDs and bytes as they are,
+/// integers as decimal text, an object as its JSON text, anything else as
+/// its debug text. A SQL insert stores its key by the same rule. A geometry
+/// or a duration is not a scalar and is refused with
 /// [`LiteError::BadRequest`], as Origin refuses it.
 pub(crate) fn kv_key_bytes(v: &SqlValue) -> Result<Vec<u8>, LiteError> {
     match v {
-        SqlValue::String(s) => Ok(s.as_bytes().to_vec()),
+        SqlValue::String(s) | SqlValue::Uuid(s) => Ok(s.as_bytes().to_vec()),
         SqlValue::Bytes(b) => Ok(b.clone()),
         SqlValue::Int(i) => Ok(i.to_string().into_bytes()),
         SqlValue::Float(_)
@@ -41,9 +42,17 @@ pub(crate) fn kv_key_bytes(v: &SqlValue) -> Result<Vec<u8>, LiteError> {
         | SqlValue::Timestamp(_)
         | SqlValue::Timestamptz(_)
         | SqlValue::Array(_) => Ok(format!("{v:?}").into_bytes()),
-        SqlValue::Geometry(g) => Ok(nodedb_types::scalar_to_raw_bytes(&Value::Geometry(
-            g.clone(),
-        ))?),
+        SqlValue::Object(_) => {
+            let json = serde_json::Value::from(crate::query::coerce::sql_value_to_value(v)?);
+            sonic_rs::to_string(&json)
+                .map(String::into_bytes)
+                .map_err(|e| LiteError::Serialization {
+                    detail: format!("object key JSON text: {e}"),
+                })
+        }
+        SqlValue::Geometry(_) | SqlValue::Duration(_) => Ok(nodedb_types::scalar_to_raw_bytes(
+            &crate::query::coerce::sql_value_to_value(v)?,
+        )?),
     }
 }
 

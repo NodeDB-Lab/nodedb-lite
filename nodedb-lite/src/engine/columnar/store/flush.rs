@@ -33,6 +33,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         state.segments.push(SegmentMeta {
             segment_id,
             blob_id,
+            written_schema: schema,
             row_count: row_count as u64,
         });
         state.memtable_changed();

@@ -121,14 +121,12 @@ async fn candidate_rows<S: StorageEngine>(
     match (indexed, cut) {
         (Some(ids), None) => {
             let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            Ok(ids
-                .into_iter()
+            ids.into_iter()
                 .filter_map(|id| {
                     let row = crdt.read(collection, &id)?;
-                    let fields = loro_value_to_document(&id, &row).fields;
-                    Some((id, fields))
+                    Some(loro_value_to_document(&id, &row).map(|doc| (id, doc.fields)))
                 })
-                .collect())
+                .collect()
         }
         (Some(ids), Some(at)) => {
             let mut rows = Vec::with_capacity(ids.len());
@@ -143,15 +141,13 @@ async fn candidate_rows<S: StorageEngine>(
         }
         (None, None) => {
             let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            Ok(crdt
-                .list_ids(collection)
+            crdt.list_ids(collection)
                 .into_iter()
                 .filter_map(|id| {
                     let row = crdt.read(collection, &id)?;
-                    let fields = loro_value_to_document(&id, &row).fields;
-                    Some((id, fields))
+                    Some(loro_value_to_document(&id, &row).map(|doc| (id, doc.fields)))
                 })
-                .collect())
+                .collect()
         }
         (None, Some(at)) => {
             let cut = HistoryCut {

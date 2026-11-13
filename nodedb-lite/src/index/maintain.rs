@@ -170,12 +170,32 @@ impl IndexCatalog {
     /// Bring the entries of `ids` in `collection` in line with their current
     /// rows. `read_row` returns a document's current contents, or `None` when
     /// it no longer exists. Call under the lock that guards the row write.
+    ///
+    /// Every row is read before any entry changes, so a row that does not
+    /// read leaves every entry as it was.
     pub(crate) fn resync<'a>(
         &self,
         collection: &str,
         ids: impl IntoIterator<Item = &'a str>,
-        read_row: impl Fn(&str) -> Option<Value>,
-    ) {
+        read_row: impl Fn(&str) -> Result<Option<Value>, LiteError>,
+    ) -> Result<(), LiteError> {
+        if self
+            .lock()
+            .defs_on(collection, IndexEngine::Document)
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let rows = ids
+            .into_iter()
+            .map(|id| Ok((id, read_row(id)?)))
+            .collect::<Result<Vec<_>, LiteError>>()?;
+        self.resync_rows(collection, rows);
+        Ok(())
+    }
+
+    /// Bring the entries of each `(id, row)` in line with `row`.
+    fn resync_rows(&self, collection: &str, rows: Vec<(&str, Option<Value>)>) {
         let mut state = self.lock();
         let defs = state.defs_on(collection, IndexEngine::Document);
         if defs.is_empty() {
@@ -183,13 +203,13 @@ impl IndexCatalog {
         }
         let empty = BTreeSet::new();
         let crs = self.crs_context();
-        for id in ids {
+        for (id, row) in rows {
             let posting_key = (collection.to_string(), id.to_string());
             // A tombstoned bitemporal row keeps its CRDT copy but is gone.
             let row = if state.tombstoned.contains(&posting_key) {
                 None
             } else {
-                read_row(id)
+                row
             };
             let old = state.postings.get(&posting_key).unwrap_or(&empty);
             let ops = plan_index_ops(&defs, id, old, row.as_ref(), &crs);
@@ -212,7 +232,7 @@ impl IndexCatalog {
                     .insert((collection.to_string(), (*id).to_string()));
             }
         }
-        self.resync(collection, ids, |_| None);
+        self.resync_rows(collection, ids.into_iter().map(|id| (id, None)).collect());
     }
 
     /// Clear the tombstone of a row a document write is about to make live.
@@ -232,13 +252,13 @@ impl IndexCatalog {
         &self,
         collection: &str,
         rows: &[(&str, Option<Value>)],
-        read_row: impl Fn(&str) -> Option<Value>,
+        read_row: impl Fn(&str) -> Result<Option<Value>, LiteError>,
     ) -> Result<(), LiteError> {
         let crs = self.crs_context();
         let candidates =
             unique_candidates(&self.lock(), collection, IndexEngine::Document, rows, &crs)?;
         for c in candidates {
-            if read_row(&c.other).is_some_and(|stored| c.held_by(&stored, &crs)) {
+            if read_row(&c.other)?.is_some_and(|stored| c.held_by(&stored, &crs)) {
                 return Err(c.violation());
             }
         }
@@ -341,7 +361,7 @@ mod tests {
         catalog
             .install(Arc::clone(&d), [("d1".to_string(), stored.clone())])
             .expect("install");
-        let read = |id: &str| (id == "d1").then(|| stored.clone());
+        let read = |id: &str| Ok((id == "d1").then(|| stored.clone()));
 
         let dup = row("email", Value::String("a@x".into()));
         let err = catalog
@@ -367,7 +387,7 @@ mod tests {
         catalog
             .install(def("tags[]", true), [("d1".to_string(), stored.clone())])
             .expect("one document repeating an element");
-        let read = |id: &str| (id == "d1").then(|| stored.clone());
+        let read = |id: &str| Ok((id == "d1").then(|| stored.clone()));
         catalog
             .check_unique("c", &[("d2", Some(tags(&["b", "b"])))], read)
             .expect("repeats within the written document");

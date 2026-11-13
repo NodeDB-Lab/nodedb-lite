@@ -146,6 +146,7 @@ async fn run_client(
         lite_id: String::new(),
         epoch: 0,
         wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     };
     if ws
         .send(Message::Binary(

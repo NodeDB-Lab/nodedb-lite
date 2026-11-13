@@ -372,7 +372,13 @@ fn total_error(spec: &AggregateSpec, e: EvalError) -> LiteError {
         | EvalError::MixedSrid { .. }
         | EvalError::Transform { .. }
         | EvalError::Geometry { .. }
-        | EvalError::ArgumentValue { .. }) => LiteError::from(other),
+        | EvalError::ArgumentValue { .. }
+        | EvalError::InvalidTextRepresentation { .. }
+        | EvalError::InvalidDatetimeFormat { .. }
+        | EvalError::NumericFieldOverflow { .. }
+        | EvalError::OutOfRange(_)
+        | EvalError::NumericSpecialValue { .. }
+        | EvalError::MathDomain(_)) => LiteError::from(other),
     }
 }
 

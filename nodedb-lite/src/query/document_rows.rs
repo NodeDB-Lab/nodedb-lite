@@ -14,7 +14,7 @@ pub(crate) fn columns() -> Vec<String> {
 
 /// One materialized CRDT document in the native envelope.
 pub(crate) fn crdt_row(id: &str, doc: &loro::LoroValue) -> Result<Vec<Value>, LiteError> {
-    value_row(id, loro_value_to_value(doc))
+    value_row(id, loro_value_to_value(doc)?)
 }
 
 /// One document value in the native envelope.
@@ -30,11 +30,14 @@ pub(crate) fn value_row(id: &str, doc: Value) -> Result<Vec<Value>, LiteError> {
     ])
 }
 
-/// One stored native document body in the envelope.
+/// One stored document body in the envelope. A plain map body passes as
+/// stored. A native tagged body, as Origin syncs a typed row, enters the
+/// envelope as the plain map every envelope reader scans.
 pub(crate) fn body_row(id: &str, body: &[u8]) -> Result<Vec<Value>, LiteError> {
-    decode_document_fields(body)?;
-    Ok(vec![
-        Value::String(id.to_string()),
-        Value::Bytes(body.to_vec()),
-    ])
+    let fields = decode_document_fields(body)?;
+    let body = match nodedb_types::ObjectView::new(body).map(nodedb_types::ObjectView::format) {
+        Ok(nodedb_types::ObjectFormat::Native) => encode_document_fields(&fields)?,
+        _ => body.to_vec(),
+    };
+    Ok(vec![Value::String(id.to_string()), Value::Bytes(body)])
 }

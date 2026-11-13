@@ -14,6 +14,7 @@ async fn self_contained_cte_plan_keeps_its_outer_result() {
         outer: Box::new(SqlPlan::ConstantResult {
             columns: vec!["answer".into()],
             values: vec![SqlValue::Int(42)],
+            cast_types: vec![None],
             volatile: false,
         }),
     });
@@ -27,10 +28,13 @@ async fn self_contained_cte_plan_keeps_its_outer_result() {
 
 #[tokio::test]
 async fn timeseries_user_identity_fields_preserve_repeated_values_and_name_collisions() {
-    #[allow(unused_mut)]
-    let mut engine = test_engine().await;
+    // Only the native build installs an outbound queue, so only it needs the
+    // engine mutable.
+    #[cfg(target_arch = "wasm32")]
+    let engine = test_engine().await;
     #[cfg(not(target_arch = "wasm32"))]
-    let outbound = {
+    let (engine, outbound) = {
+        let mut engine = test_engine().await;
         let outbound = std::sync::Arc::new(
             crate::sync::TimeseriesOutbound::open(std::sync::Arc::clone(&engine.storage))
                 .await
@@ -39,7 +43,7 @@ async fn timeseries_user_identity_fields_preserve_repeated_values_and_name_colli
         std::sync::Arc::get_mut(&mut engine.columnar)
             .expect("exclusive engine")
             .set_timeseries_outbound(std::sync::Arc::clone(&outbound));
-        outbound
+        (engine, outbound)
     };
     engine.execute_sql("CREATE TIMESERIES COLLECTION samples (time TIMESTAMP NOT NULL, id TEXT, _rowid TEXT, _rowid_1 TEXT, value BIGINT)")
         .await.expect("create");

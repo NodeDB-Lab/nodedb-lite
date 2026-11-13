@@ -78,7 +78,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         assignments: &[(String, SqlExpr)],
         filters: &[Filter],
         target_keys: &[SqlValue],
-        returning: bool,
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
         dml::update(
             self.engine,
@@ -100,6 +100,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         engine_type: EngineType,
         filters: &[Filter],
         target_keys: &[SqlValue],
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
         dml::delete(
             self.engine,
@@ -108,6 +109,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
             engine_type,
             filters,
             target_keys,
+            returning,
         )
     }
 
@@ -158,6 +160,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         source: &nodedb_sql::types::SqlPlan,
         column_map: &[(String, SqlExpr)],
         source_columns: &[(String, String)],
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
         dml::insert_select(
             self.engine,
@@ -166,6 +169,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
             source,
             column_map,
             source_columns,
+            returning,
         )
     }
 
@@ -289,8 +293,15 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         &mut self,
         collection: &str,
         rows: &[Vec<(String, SqlValue)>],
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        dml::timeseries_ingest(self.engine, self.mutation_permit()?, collection, rows)
+        dml::timeseries_ingest(
+            self.engine,
+            self.mutation_permit()?,
+            collection,
+            rows,
+            returning,
+        )
     }
 
     fn vector_primary_insert(
@@ -358,6 +369,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         ttl_secs: u64,
         intent: nodedb_sql::types::plan::KvInsertIntent,
         on_conflict_updates: &[(String, SqlExpr)],
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
         kv::kv_insert(
             self.engine,
@@ -366,6 +378,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
             ttl_secs,
             intent,
             on_conflict_updates,
+            returning,
         )
     }
 

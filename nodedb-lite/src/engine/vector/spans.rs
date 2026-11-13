@@ -129,6 +129,23 @@ impl IndexSpans {
         dropped
     }
 
+    pub(crate) fn memory_usage_bytes(&self) -> usize {
+        self.spans.capacity() * (std::mem::size_of::<(u32, NodeSpan)>() + 1)
+            + self
+                .spans
+                .values()
+                .map(|span| span.doc_id.capacity())
+                .sum::<usize>()
+    }
+
+    pub(crate) fn node_capacity(&self) -> usize {
+        self.spans
+            .keys()
+            .map(|node| *node as usize + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Number of spans held.
     pub fn len(&self) -> usize {
         self.spans.len()

@@ -86,16 +86,11 @@ pub fn merge_tuples_lww(
     encoder.encode(&merged).map_err(strict_err_to_lite)
 }
 
-/// Convert a loro LoroValue to a nodedb Value for tuple patching.
-pub fn loro_to_value(loro_val: &loro::LoroValue) -> Value {
-    match loro_val {
-        loro::LoroValue::Null => Value::Null,
-        loro::LoroValue::Bool(b) => Value::Bool(*b),
-        loro::LoroValue::I64(n) => Value::Integer(*n),
-        loro::LoroValue::Double(f) => Value::Float(*f),
-        loro::LoroValue::String(s) => Value::String(s.to_string()),
-        _ => Value::String(format!("{loro_val:?}")),
-    }
+/// Convert a loro LoroValue to a nodedb Value for tuple patching, by the
+/// one Loro encoding every NodeDB peer shares. A Loro binary that is not a
+/// tagged value is a `DataException`.
+pub fn loro_to_value(loro_val: &loro::LoroValue) -> Result<Value, LiteError> {
+    crate::nodedb::convert::loro_value_to_value(loro_val)
 }
 
 #[cfg(test)]

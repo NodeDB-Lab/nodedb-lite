@@ -47,8 +47,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         context: ExecutionContext<'_>,
     ) -> Result<StatementResult, LiteError> {
         self.fts_state.commits.check_readable()?;
+        let witness = if plan_mutates_source(plan) {
+            None
+        } else {
+            Some(self.fts_state.commits.read_witness()?)
+        };
 
         if let Some(result) = super::statement_scan::bound_read(self, plan, &context)? {
+            if let Some(witness) = witness {
+                self.fts_state.commits.check_witness(witness)?;
+            }
             return Ok(StatementResult {
                 result,
                 shape: RowShape::Relational,
@@ -60,17 +68,43 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             context,
         };
         let mut result = nodedb_sql::dispatch(&mut visitor, plan)?.await?;
-        let mut shape = RowShape::for_plan(plan);
+        let vector_collection = match plan {
+            SqlPlan::Scan { collection, .. } | SqlPlan::PointGet { collection, .. } => {
+                Some(collection.as_str())
+            }
+            SqlPlan::RangeScan(plan) => Some(plan.collection.as_str()),
+            SqlPlan::DocumentIndexLookup(plan) => Some(plan.collection.as_str()),
+            _ => None,
+        };
+        let vector_primary = match vector_collection {
+            Some(collection) => {
+                super::document_ops::reads_vector_primary::declared(self, collection).await?
+            }
+            None => false,
+        };
+        let mut shape = if vector_primary {
+            RowShape::Relational
+        } else {
+            RowShape::for_plan(plan)
+        };
         let projected_source = match plan {
             SqlPlan::PointGet {
                 projection, engine, ..
-            } => Some((projection.as_slice(), RowShape::from_engine(*engine))),
-            SqlPlan::RangeScan(plan) => {
-                let source_shape = if super::document_ops::is_strict(self, &plan.collection) {
+            } => Some((
+                projection.as_slice(),
+                if vector_primary {
                     RowShape::Relational
                 } else {
-                    RowShape::NativeDocumentEnvelope
-                };
+                    RowShape::from_engine(*engine)
+                },
+            )),
+            SqlPlan::RangeScan(plan) => {
+                let source_shape =
+                    if vector_primary || super::document_ops::is_strict(self, &plan.collection) {
+                        RowShape::Relational
+                    } else {
+                        RowShape::NativeDocumentEnvelope
+                    };
                 shape = source_shape.projected(&plan.projection);
                 Some((plan.projection.as_slice(), source_shape))
             }
@@ -85,6 +119,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 &self.crs_context(),
                 source_shape,
             )?;
+        }
+        if let Some(witness) = witness {
+            self.fts_state.commits.check_witness(witness)?;
         }
         Ok(StatementResult { result, shape })
     }

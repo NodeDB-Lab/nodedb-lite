@@ -253,7 +253,10 @@ impl CrdtEngine {
                 .map_err(|e| LiteError::crdt(&format!("{op_name} delta export"), e))?;
             Ok((outcome, delta_bytes))
         })();
-        self.reconcile_affected(collection, affected);
+        // The authored delta is queued even when the index upkeep fails, so
+        // the queue always matches the document. The upkeep error returns
+        // after it.
+        let reconciled = self.reconcile_affected(collection, affected);
         let (outcome, delta_bytes) = result?;
 
         let mutation_id = if delta_bytes.is_empty() {
@@ -261,6 +264,7 @@ impl CrdtEngine {
         } else {
             self.enqueue_delta(collection, document_id, delta_bytes)
         };
+        reconciled?;
         Ok((outcome?, mutation_id))
     }
 
@@ -326,7 +330,10 @@ mod tests {
     fn engine_with_block_page() -> CrdtEngine {
         let mut engine = CrdtEngine::new(1).unwrap();
         engine.upsert("pages", "p", &[("a", string("x"))]).unwrap();
-        let block: sonic_rs::Value = sonic_rs::from_str(r#"{"t":"b0"}"#).unwrap();
+        let block = std::collections::HashMap::from([(
+            "t".to_string(),
+            nodedb_types::Value::String("b0".into()),
+        )]);
         engine
             .list_insert("pages", "p", "blocks", 0, &block)
             .unwrap();

@@ -8,9 +8,10 @@
 //!
 //! - [`lock_resident`] locks the index map with the index loaded when storage
 //!   holds one.
-//! - [`lock_resident_or_create`] does the same, then creates an empty index
-//!   only when neither memory nor storage holds one. Creating one over an
-//!   evicted index would hide every vector it held.
+//! - [`lock_after_source_write`] locks it for a writer whose source write
+//!   already loaded and checked the index, and creates an empty index only
+//!   when neither memory nor storage holds one. Creating one over an evicted
+//!   index would hide every vector it held.
 //!
 //! A load awaits storage, so eviction can run between the load and the lock.
 //! The eviction mark (`VectorState::evicted`) catches that: an index absent
@@ -67,7 +68,10 @@ impl ResidentIndex<'_> {
 /// Lock the index map with `index_key`'s index loaded, or ready to be
 /// created at `dim` with the storage dtype configured for `index_key`
 /// (F32 when none is). An existing index keeps its own dimension and dtype.
-/// Fails as [`lock_resident`] does.
+/// Fails as [`lock_resident`] does. Writers lock through
+/// [`lock_after_source_write`] once their source write commits; tests seed
+/// indexes through this function.
+#[cfg(test)]
 pub(crate) async fn lock_resident_or_create<'a, S: StorageEngine>(
     state: &'a Arc<VectorState<S>>,
     index_key: &crate::engine::vector::VectorIndexKey,

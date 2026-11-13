@@ -13,7 +13,7 @@ use crate::query::value_utils::value_to_string;
 use crate::storage::engine::StorageEngine;
 
 /// Encode the typed document object that `point_insert` decodes.
-pub(super) fn row_to_msgpack(row: HashMap<String, Value>) -> Result<Vec<u8>, LiteError> {
+pub(in crate::query) fn row_to_msgpack(row: HashMap<String, Value>) -> Result<Vec<u8>, LiteError> {
     zerompk::to_msgpack_vec(&Value::Object(row)).map_err(|e| LiteError::Serialization {
         detail: format!("encode row msgpack: {e}"),
     })
@@ -28,7 +28,7 @@ static GEN_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// process-wide monotonic counter so two inserts in the same millisecond
 /// produce distinct keys. `crate::runtime::now_millis()` is used instead of
 /// `SystemTime::now()` because the latter panics on wasm32.
-pub(super) fn extract_id(row: &HashMap<String, Value>) -> String {
+pub(in crate::query) fn extract_id(row: &HashMap<String, Value>) -> String {
     row.get("id").map(value_to_string).unwrap_or_else(|| {
         let ms = crate::runtime::now_millis();
         let seq = GEN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -51,19 +51,6 @@ pub(super) fn declared_primary_key<S: StorageEngine>(
         .iter()
         .find(|c| c.primary_key)
         .map(|c| c.name.clone())
-}
-
-/// Convert a `nodedb_types::Value` to the nearest `SqlValue` equivalent.
-pub(super) fn value_to_sql_value(v: Value) -> nodedb_sql::types::SqlValue {
-    use nodedb_sql::types::SqlValue;
-    match v {
-        Value::String(s) => SqlValue::String(s),
-        Value::Integer(i) => SqlValue::Int(i),
-        Value::Float(f) => SqlValue::Float(f),
-        Value::Bool(b) => SqlValue::Bool(b),
-        Value::Null => SqlValue::Null,
-        _ => SqlValue::Null,
-    }
 }
 
 #[cfg(test)]

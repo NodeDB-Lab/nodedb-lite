@@ -11,6 +11,9 @@ use tokio_tungstenite::tungstenite::Message;
 use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
 use super::dispatch::receive_loop;
+
+/// How long the handshake waits for each frame Origin sends before its ack.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 use super::push::{delta_push_loop, ping_loop};
 use crate::error::LiteError;
 use crate::sync::client::{SyncClient, SyncState};
@@ -33,6 +36,25 @@ pub(super) async fn connect_and_run(
     client
         .load_producer_state(persisted_producer_id, persisted_accepted_epoch)
         .await;
+
+    // The handshake names the last watermark whose purges this replica
+    // applied, so Origin replays every purge past it.
+    client
+        .set_server_watermark(delegate.load_server_watermark().await)
+        .await;
+
+    // The persisted shape set joins the shape manager once per process, and
+    // the set as it stands is persisted again: every connect re-subscribes
+    // it, so a restart loses no subscription.
+    client
+        .adopt_persisted_shapes(delegate.load_shapes().await)
+        .await;
+    if let Err(error) = delegate
+        .persist_shapes(&client.shape_definitions().await)
+        .await
+    {
+        tracing::error!(%error, "shape set not persisted; a restart re-subscribes the earlier set");
+    }
 
     // The stored incarnations let this session tell a collection Origin
     // dropped and created again from one it still holds.
@@ -86,40 +108,37 @@ pub(super) async fn connect_and_run(
             detail: format!("handshake send failed: {e}"),
         })?;
 
-    let ack_msg = tokio::time::timeout(Duration::from_secs(10), stream.next())
-        .await
-        .map_err(|_| LiteError::Sync {
-            detail: "handshake timeout".to_string(),
-        })?
-        .ok_or_else(|| LiteError::Sync {
-            detail: "connection closed before handshake ack".to_string(),
-        })?
-        .map_err(|e| LiteError::Sync {
-            detail: format!("handshake read error: {e}"),
-        })?;
-
-    let ack_bytes = match &ack_msg {
-        Message::Binary(b) => b.as_ref(),
-        Message::Text(_)
-        | Message::Ping(_)
-        | Message::Pong(_)
-        | Message::Close(_)
-        | Message::Frame(_) => {
-            return Err(LiteError::Sync {
-                detail: "expected binary handshake ack".to_string(),
-            });
+    // Origin sends the purge catch-up ahead of the ack. Each frame is
+    // applied durably as it arrives. The ack's watermark is persisted only
+    // after all of them, so a crash in between replays them.
+    let ack_frame = loop {
+        let frame = read_handshake_frame(&mut stream).await?;
+        match frame.msg_type {
+            SyncMessageType::HandshakeAck => break frame,
+            SyncMessageType::CollectionPurged => {
+                let purge = frame
+                    .decode_body::<nodedb_types::sync::wire::CollectionPurgedMsg>()
+                    .ok_or_else(|| LiteError::Sync {
+                        detail: "failed to decode CollectionPurged ahead of HandshakeAck"
+                            .to_string(),
+                    })?;
+                super::dispatch_purge::apply_collection_purged(client, delegate, &purge).await?;
+            }
+            SyncMessageType::DatabaseResync => {
+                let resync = frame
+                    .decode_body::<nodedb_types::sync::wire::DatabaseResyncMsg>()
+                    .ok_or_else(|| LiteError::Sync {
+                        detail: "failed to decode DatabaseResync ahead of HandshakeAck".to_string(),
+                    })?;
+                super::dispatch_purge::apply_database_resync(client, delegate, &resync).await?;
+            }
+            other => {
+                return Err(LiteError::Sync {
+                    detail: format!("expected HandshakeAck, got {other:?}"),
+                });
+            }
         }
     };
-
-    let ack_frame = SyncFrame::from_bytes(ack_bytes).ok_or_else(|| LiteError::Sync {
-        detail: "invalid handshake ack frame".to_string(),
-    })?;
-
-    if ack_frame.msg_type != SyncMessageType::HandshakeAck {
-        return Err(LiteError::Sync {
-            detail: format!("expected HandshakeAck, got {:?}", ack_frame.msg_type),
-        });
-    }
 
     let ack: nodedb_types::sync::wire::HandshakeAckMsg =
         ack_frame.decode_body().ok_or_else(|| LiteError::Sync {
@@ -158,6 +177,25 @@ pub(super) async fn connect_and_run(
     delegate
         .persist_producer_state(ack.producer_id, ack.accepted_epoch)
         .await;
+
+    // Every purge frame ahead of the ack is applied, so the ack's watermark
+    // is the position the next handshake names. A failed write leaves the
+    // earlier one, and the next handshake replays the same purges.
+    match delegate
+        .persist_server_watermark(ack.server_watermark)
+        .await
+    {
+        Ok(()) => client.set_server_watermark(ack.server_watermark).await,
+        Err(error) => tracing::error!(
+            %error,
+            watermark = ack.server_watermark,
+            "sync watermark not persisted; the next handshake replays its purges"
+        ),
+    }
+
+    // A new session holds no shape at Origin: the push loop subscribes every
+    // shape, after the purge frames dropped what they named.
+    client.owe_every_shape_subscribe().await;
 
     // Origin keeps no per-replica array cursor across sessions: each session
     // asks for every array it holds from its catch-up high-water mark, and
@@ -218,6 +256,40 @@ pub(super) async fn connect_and_run(
 
     client.set_state(SyncState::Disconnected).await;
     result
+}
+
+/// Read the next binary sync frame of the handshake, within the handshake
+/// timeout.
+async fn read_handshake_frame<S>(stream: &mut S) -> Result<SyncFrame, LiteError>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| LiteError::Sync {
+            detail: "handshake timeout".to_string(),
+        })?
+        .ok_or_else(|| LiteError::Sync {
+            detail: "connection closed before handshake ack".to_string(),
+        })?
+        .map_err(|e| LiteError::Sync {
+            detail: format!("handshake read error: {e}"),
+        })?;
+    let bytes = match &msg {
+        Message::Binary(b) => b.as_ref(),
+        Message::Text(_)
+        | Message::Ping(_)
+        | Message::Pong(_)
+        | Message::Close(_)
+        | Message::Frame(_) => {
+            return Err(LiteError::Sync {
+                detail: "expected binary handshake ack".to_string(),
+            });
+        }
+    };
+    SyncFrame::from_bytes(bytes).ok_or_else(|| LiteError::Sync {
+        detail: "invalid handshake ack frame".to_string(),
+    })
 }
 
 /// Aborts every child task when dropped — including when the parent future is

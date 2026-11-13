@@ -18,15 +18,18 @@ use crate::engine::vector::resident::lock_resident;
 use crate::engine::vector::{HnswIndex, VectorState};
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
+#[cfg(test)]
 use crate::query::engine::LiteQueryEngine;
-use crate::query::truncate::truncated;
 use crate::storage::engine::StorageEngine;
 
+#[cfg(test)]
 use super::super::adapter::LitePhysicalFut;
-use super::common::{delete_row, index_key, read_all_rows, remove_durable};
-use crate::query::text_index::reindex_documents;
+#[cfg(test)]
+use super::common::read_all_rows;
+use super::common::remove_durable;
 
 /// Remove every row of the collection's primary index and reset the bucket.
+#[cfg(test)]
 pub(in crate::query::physical_visitor) fn vector_direct_truncate<'a, S>(
     engine: &'a LiteQueryEngine<S>,
     collection: String,
@@ -38,6 +41,7 @@ where
     vector_direct_truncate_coordinated(engine, None, collection, field)
 }
 
+#[cfg(test)]
 pub(in crate::query::physical_visitor) fn vector_direct_truncate_coordinated<'a, S>(
     engine: &'a LiteQueryEngine<S>,
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
@@ -47,31 +51,14 @@ pub(in crate::query::physical_visitor) fn vector_direct_truncate_coordinated<'a,
 where
     S: StorageEngine + 'a,
 {
-    let key = index_key(&collection, &field);
-    let vector_state = Arc::clone(&engine.vector_state);
-    let crdt = Arc::clone(&engine.crdt);
-    Box::pin(async move {
-        let guard = if permit.is_none() {
-            Some(engine.fts_state.admit_mutation().await?)
-        } else {
-            None
-        };
-        let result = async {
-            crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*engine.storage).await?;
-            for (doc_id, _) in read_all_rows(&crdt, &collection) {
-                remove_durable(&vector_state, &key, &doc_id, "DirectTruncate").await?;
-                delete_row(&crdt, &collection, &doc_id, "DirectTruncate")?;
-                reindex_documents(engine, &collection, [doc_id.as_str()])?;
-            }
-            clear_index(&vector_state, &key).await?;
-            Ok(truncated())
-        }
-        .await;
-        match guard {
-            Some(guard) => guard.finish(result),
-            None => result,
-        }
-    })
+    super::mutate::vector_direct_mutation(
+        engine,
+        permit,
+        collection,
+        field,
+        super::statement::VectorStatement::Truncate,
+        crate::query::document_ops::unit::DocumentWriteOptions::local("TRUNCATE"),
+    )
 }
 
 /// Remove every durable vector and live node under `index_key`, then reset
@@ -95,6 +82,7 @@ pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
     vector_state: &Arc<VectorState<S>>,
     collection: &str,
 ) -> Result<(), LiteError> {
+    let _lease = vector_state.prepare_source_lease().await;
     let owned = |key: &VectorIndexKey| key.collection() == collection;
     let mut keys = vec![VectorIndexKey::new(collection, "")];
     {

@@ -25,20 +25,26 @@ pub(super) fn put<'a, S: StorageEngine + 'a>(
     returning: &Option<ReturningSpec>,
     rls_filters: &[u8],
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
-    // Put has no rls_write_check slot: SET semantics carry no write gate.
-    deny_policy(
-        "KvOp::Put",
-        returning.as_ref(),
-        &[rls_filters],
-        &RlsWriteCheck::NoPolicyApplies,
-    )?;
-    let col = collection.clone();
-    let k = key.to_vec();
-    let v = value.to_vec();
+    let collection = collection.as_str().to_owned();
+    let entries = vec![(key.to_vec(), value.to_vec())];
+    let returning = returning.clone();
+    let filters = rls_filters.to_vec();
     Ok(Box::pin(async move {
-        let touched = one(&col, &k);
-        let write = kv_ops::writes::kv_put(engine, col.as_str(), &k, &v, ttl_ms);
-        record_kv_write(engine, touched, write).await
+        kv_ops::writes::statement::insert(
+            engine,
+            &collection,
+            &entries,
+            ttl_ms,
+            &nodedb_physical::physical_plan::KvBatchIntent::Put,
+            crate::query::document_ops::unit::DocumentWriteOptions {
+                returning: returning.as_ref(),
+                sql_returning: None,
+                read_filters: &filters,
+                write_check: &RlsWriteCheck::NoPolicyApplies,
+                command: "UPSERT",
+            },
+        )
+        .await
     }))
 }
 
@@ -51,21 +57,26 @@ pub(super) fn insert<'a, S: StorageEngine + 'a>(
     returning: &Option<ReturningSpec>,
     rls_filters: &[u8],
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
-    // Insert has no rls_write_check slot: an unconditional first write
-    // carries no write gate.
-    deny_policy(
-        "KvOp::Insert",
-        returning.as_ref(),
-        &[rls_filters],
-        &RlsWriteCheck::NoPolicyApplies,
-    )?;
-    let col = collection.clone();
-    let k = key.to_vec();
-    let v = value.to_vec();
+    let collection = collection.as_str().to_owned();
+    let entries = vec![(key.to_vec(), value.to_vec())];
+    let returning = returning.clone();
+    let filters = rls_filters.to_vec();
     Ok(Box::pin(async move {
-        let touched = one(&col, &k);
-        let write = kv_ops::writes::kv_insert(engine, col.as_str(), &k, &v, ttl_ms);
-        record_kv_write(engine, touched, write).await
+        kv_ops::writes::statement::insert(
+            engine,
+            &collection,
+            &entries,
+            ttl_ms,
+            &nodedb_physical::physical_plan::KvBatchIntent::Insert,
+            crate::query::document_ops::unit::DocumentWriteOptions {
+                returning: returning.as_ref(),
+                sql_returning: None,
+                read_filters: &filters,
+                write_check: &RlsWriteCheck::NoPolicyApplies,
+                command: "INSERT",
+            },
+        )
+        .await
     }))
 }
 
@@ -78,21 +89,26 @@ pub(super) fn insert_if_absent<'a, S: StorageEngine + 'a>(
     returning: &Option<ReturningSpec>,
     rls_filters: &[u8],
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
-    // InsertIfAbsent has no rls_write_check slot: an unconditional
-    // first write carries no write gate.
-    deny_policy(
-        "KvOp::InsertIfAbsent",
-        returning.as_ref(),
-        &[rls_filters],
-        &RlsWriteCheck::NoPolicyApplies,
-    )?;
-    let col = collection.clone();
-    let k = key.to_vec();
-    let v = value.to_vec();
+    let collection = collection.as_str().to_owned();
+    let entries = vec![(key.to_vec(), value.to_vec())];
+    let returning = returning.clone();
+    let filters = rls_filters.to_vec();
     Ok(Box::pin(async move {
-        let touched = one(&col, &k);
-        let write = kv_ops::writes::kv_insert_if_absent(engine, col.as_str(), &k, &v, ttl_ms);
-        record_kv_write(engine, touched, write).await
+        kv_ops::writes::statement::insert(
+            engine,
+            &collection,
+            &entries,
+            ttl_ms,
+            &nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent,
+            crate::query::document_ops::unit::DocumentWriteOptions {
+                returning: returning.as_ref(),
+                sql_returning: None,
+                read_filters: &filters,
+                write_check: &RlsWriteCheck::NoPolicyApplies,
+                command: "INSERT",
+            },
+        )
+        .await
     }))
 }
 
@@ -113,28 +129,32 @@ pub(super) fn insert_on_conflict_update<'a, S: StorageEngine + 'a>(
     key: &[u8],
     args: ConflictUpdateArgs<'_>,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
-    deny_policy(
-        "KvOp::InsertOnConflictUpdate",
-        args.returning.as_ref(),
-        &[args.rls_filters],
-        args.rls_write_check,
-    )?;
-    let col = collection.clone();
-    let k = key.to_vec();
-    let v = args.value.to_vec();
+    let collection = collection.as_str().to_owned();
+    let entries = vec![(key.to_vec(), args.value.to_vec())];
+    let intent = nodedb_physical::physical_plan::KvBatchIntent::Merge {
+        updates: args.updates.to_vec(),
+        rls_write_check: args.rls_write_check.clone(),
+    };
+    let check = args.rls_write_check.clone();
+    let returning = args.returning.clone();
+    let filters = args.rls_filters.to_vec();
     let ttl_ms = args.ttl_ms;
-    let upd = args.updates.to_vec();
     Ok(Box::pin(async move {
-        let touched = one(&col, &k);
-        let write = kv_ops::writes::kv_insert_on_conflict_update(
+        kv_ops::writes::statement::insert(
             engine,
-            col.as_str(),
-            &k,
-            &v,
+            &collection,
+            &entries,
             ttl_ms,
-            &upd,
-        );
-        record_kv_write(engine, touched, write).await
+            &intent,
+            crate::query::document_ops::unit::DocumentWriteOptions {
+                returning: returning.as_ref(),
+                sql_returning: None,
+                read_filters: &filters,
+                write_check: &check,
+                command: "UPDATE",
+            },
+        )
+        .await
     }))
 }
 
@@ -146,21 +166,27 @@ pub(super) fn delete<'a, S: StorageEngine + 'a>(
     returning: &Option<ReturningSpec>,
     rls_filters: &[u8],
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
-    deny_policy(
-        "KvOp::Delete",
-        returning.as_ref(),
-        &[rls_filters],
-        rls_write_check,
-    )?;
-    let col = collection.clone();
-    let ks = keys.to_vec();
+    let collection = collection.as_str().to_owned();
+    let keys = keys.to_vec();
+    let check = rls_write_check.clone();
+    let returning = returning.clone();
+    let filters = rls_filters.to_vec();
     Ok(Box::pin(async move {
-        let touched = ks
-            .iter()
-            .map(|k| (col.as_str().to_owned(), k.clone()))
-            .collect();
-        let write = kv_ops::writes::kv_delete(engine, col.as_str(), &ks);
-        record_kv_write(engine, touched, write).await
+        kv_ops::writes::statement::modify(
+            engine,
+            &collection,
+            kv_ops::writes::statement::Targets::Keys(keys),
+            None,
+            true,
+            crate::query::document_ops::unit::DocumentWriteOptions {
+                returning: returning.as_ref(),
+                sql_returning: None,
+                read_filters: &filters,
+                write_check: &check,
+                command: "DELETE",
+            },
+        )
+        .await
     }))
 }
 
@@ -173,34 +199,38 @@ pub(super) fn batch_put<'a, S: StorageEngine + 'a>(
     returning: &Option<ReturningSpec>,
     rls_filters: &[u8],
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
-    // Only a merge carries a write gate. Every other intent writes the
-    // entries as given.
-    let no_policy = RlsWriteCheck::NoPolicyApplies;
-    let write_check = match intent {
-        KvBatchIntent::Merge {
-            rls_write_check, ..
-        } => rls_write_check,
-        KvBatchIntent::Put
-        | KvBatchIntent::Upsert
-        | KvBatchIntent::Insert
-        | KvBatchIntent::InsertIfAbsent => &no_policy,
-    };
-    deny_policy(
-        "KvOp::BatchPut",
-        returning.as_ref(),
-        &[rls_filters],
-        write_check,
-    )?;
-    let col = collection.clone();
-    let ents = entries.to_vec();
+    let collection = collection.as_str().to_owned();
+    let entries = entries.to_vec();
     let intent = intent.clone();
+    let returning = returning.clone();
+    let filters = rls_filters.to_vec();
     Ok(Box::pin(async move {
-        let touched = ents
-            .iter()
-            .map(|(k, _)| (col.as_str().to_owned(), k.clone()))
-            .collect();
-        let write = kv_ops::writes::kv_batch_write(engine, col.as_str(), &ents, ttl_ms, &intent);
-        record_kv_write(engine, touched, write).await
+        let command = if matches!(intent, KvBatchIntent::Put | KvBatchIntent::Upsert) {
+            "UPSERT"
+        } else {
+            "INSERT"
+        };
+        let check = match &intent {
+            KvBatchIntent::Merge {
+                rls_write_check, ..
+            } => rls_write_check,
+            _ => &RlsWriteCheck::NoPolicyApplies,
+        };
+        kv_ops::writes::statement::insert(
+            engine,
+            &collection,
+            &entries,
+            ttl_ms,
+            &intent,
+            crate::query::document_ops::unit::DocumentWriteOptions {
+                returning: returning.as_ref(),
+                sql_returning: None,
+                read_filters: &filters,
+                write_check: check,
+                command,
+            },
+        )
+        .await
     }))
 }
 
@@ -349,28 +379,29 @@ pub(super) fn field_set<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     args: FieldSetArgs<'_>,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
-    let FieldSetArgs {
-        collection,
-        key,
-        updates,
-        if_present,
-        rls_write_check,
-        returning,
-        rls_filters,
-    } = args;
-    deny_policy(
-        "KvOp::FieldSet",
-        returning.as_ref(),
-        &[rls_filters],
-        rls_write_check,
-    )?;
-    let col = collection.clone();
-    let k = key.to_vec();
-    let upd = updates.to_vec();
+    let collection = args.collection.as_str().to_owned();
+    let keys = vec![args.key.to_vec()];
+    let updates = args.updates.to_vec();
+    let if_present = args.if_present;
+    let check = args.rls_write_check.clone();
+    let returning = args.returning.clone();
+    let filters = args.rls_filters.to_vec();
     Ok(Box::pin(async move {
-        let touched = one(&col, &k);
-        let write = kv_ops::writes::kv_field_set(engine, col.as_str(), &k, &upd, if_present);
-        record_kv_write(engine, touched, write).await
+        kv_ops::writes::statement::modify(
+            engine,
+            &collection,
+            kv_ops::writes::statement::Targets::Keys(keys),
+            Some(&updates),
+            if_present,
+            crate::query::document_ops::unit::DocumentWriteOptions {
+                returning: returning.as_ref(),
+                sql_returning: None,
+                read_filters: &filters,
+                write_check: &check,
+                command: "UPDATE",
+            },
+        )
+        .await
     }))
 }
 

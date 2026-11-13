@@ -20,7 +20,6 @@ use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::query::document_ops::history_reads::body_object;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::engine_read::parse_pk_value;
 use crate::storage::engine::StorageEngine;
 
 /// The system time a search of `collection` reads at, checked at plan time
@@ -112,7 +111,7 @@ pub(crate) async fn collection_is_bitemporal<S: StorageEngine>(
 /// `None` when no live version is visible there.
 ///
 /// A strict collection of `strict` reads its row history, with `doc_id`
-/// parsed as its primary key. The fields are the schema columns. With no
+/// addressed by its internal storage identity. The fields are the schema columns. With no
 /// strict engine, every collection reads as schemaless.
 pub(crate) async fn body_at<S: StorageEngine>(
     storage: &S,
@@ -124,15 +123,7 @@ pub(crate) async fn body_at<S: StorageEngine>(
     if let Some((strict, schema)) =
         strict.and_then(|engine| engine.schema(collection).map(|schema| (engine, schema)))
     {
-        let pk_column = schema
-            .columns
-            .iter()
-            .find(|c| c.primary_key)
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!("strict collection '{collection}' has no primary key column"),
-            })?;
-        let pk = parse_pk_value(doc_id, &pk_column.column_type);
-        let row = strict.get_at(collection, &pk, at, None).await?;
+        let row = strict.get_at_by_doc_id(collection, doc_id, at).await?;
         return Ok(row.map(|values| {
             schema
                 .columns

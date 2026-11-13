@@ -86,7 +86,6 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         prepared: &mut PreparedColumnarMutation,
     ) -> Result<Vec<u32>, LiteError> {
         let state = &mut prepared.candidate;
-        let schema = state.mutation.schema().clone();
         let mut retired = Vec::new();
         for meta in state.segments.clone() {
             let segment_id = u64::from(meta.segment_id);
@@ -114,11 +113,19 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                         meta.segment_id
                     ),
                 })?;
+            let reader = nodedb_columnar::reader::SegmentReader::open(&bytes)
+                .map_err(columnar_err_to_lite)?;
+            super::schema_witness::check_segment_witness(
+                collection,
+                &meta,
+                &reader,
+                state.profile_tag(),
+            )?;
             let result = nodedb_columnar::compaction::compact_segment(
                 &bytes,
                 &deletes,
                 &versions,
-                &schema,
+                &meta.written_schema,
                 state.profile_tag(),
                 &self.memory,
                 None,
@@ -142,6 +149,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                     for current in &mut state.segments {
                         if current.segment_id == meta.segment_id {
                             current.blob_id = blob_id;
+                            current.written_schema = meta.written_schema.clone();
                             current.row_count = result.live_rows as u64;
                         }
                     }

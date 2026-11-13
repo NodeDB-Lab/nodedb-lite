@@ -45,7 +45,7 @@ pub(crate) async fn build_collection_replacement<S: StorageEngine>(
                 break;
             }
             for (key, values) in page.entries {
-                let id = crate::engine::index_integration::row_id(&schema.columns, &values);
+                let id = strict.storage_id_for_row(collection, &values)?;
                 let fields: HashMap<String, Value> = schema
                     .columns
                     .iter()

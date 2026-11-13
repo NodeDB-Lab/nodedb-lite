@@ -44,6 +44,23 @@ fn warn_if_fully_trimmed(collection: &str, kind: &str, admission: &ImportAdmissi
 }
 
 impl CrdtEngine {
+    /// Bring indexes and live IDs in line with the rows a failed import
+    /// still changed. The import error is the one the caller gets. An upkeep
+    /// error here is a second fault on the same import, so it is logged with
+    /// the collection it left stale.
+    fn upkeep_after_failed_import(&mut self, collection: &str, changed_rows: &BTreeSet<String>) {
+        let synced = self.sync_indexes(collection, changed_rows.iter().map(String::as_str));
+        let reconciled = self.reconcile_live_collection(collection);
+        if let Err(error) = synced.and(reconciled) {
+            tracing::error!(
+                collection,
+                %error,
+                "index upkeep after a failed CRDT import did not complete; \
+                 the collection's document indexes are stale until its next rebuild"
+            );
+        }
+    }
+
     /// Create a new empty CRDT engine with the given peer ID.
     pub fn new(peer_id: u64) -> Result<Self, LiteError> {
         Ok(Self {
@@ -159,8 +176,7 @@ impl CrdtEngine {
         let admission = match tracked.outcome {
             Ok(admission) => admission,
             Err(e) => {
-                self.sync_indexes(collection, changed_rows.iter().map(String::as_str));
-                self.reconcile_live_collection(collection);
+                self.upkeep_after_failed_import(collection, &changed_rows);
                 return Err(LiteError::crdt(
                     &format!("remote delta import for '{collection}'"),
                     e,
@@ -168,7 +184,7 @@ impl CrdtEngine {
             }
         };
         warn_if_fully_trimmed(collection, "remote delta", &admission);
-        self.sync_indexes(collection, changed_rows.iter().map(String::as_str));
+        self.sync_indexes(collection, changed_rows.iter().map(String::as_str))?;
         Ok(TrackedImport {
             admission,
             changed_rows,
@@ -203,8 +219,9 @@ impl CrdtEngine {
             .state_mut(collection)?
             .import_local(snapshot)
             .map_err(|e| LiteError::crdt(&format!("snapshot import for '{collection}'"), e));
-        self.reconcile_live_collection(collection);
+        let reconciled = self.reconcile_live_collection(collection);
         let admission = result?;
+        reconciled?;
         warn_if_fully_trimmed(collection, "snapshot", &admission);
         Ok(admission)
     }
@@ -226,8 +243,7 @@ impl CrdtEngine {
         let admission = match tracked.outcome {
             Ok(admission) => admission,
             Err(e) => {
-                self.sync_indexes(collection, changed_rows.iter().map(String::as_str));
-                self.reconcile_live_collection(collection);
+                self.upkeep_after_failed_import(collection, &changed_rows);
                 return Err(LiteError::crdt(
                     &format!("update import for '{collection}'"),
                     e,
@@ -235,7 +251,7 @@ impl CrdtEngine {
             }
         };
         warn_if_fully_trimmed(collection, "update", &admission);
-        self.sync_indexes(collection, changed_rows.iter().map(String::as_str));
+        self.sync_indexes(collection, changed_rows.iter().map(String::as_str))?;
         Ok(TrackedImport {
             admission,
             changed_rows,

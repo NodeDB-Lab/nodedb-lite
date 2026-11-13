@@ -122,6 +122,25 @@ mod tests {
         async fn delete(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
             self.inner.delete(ns, key).await
         }
+        async fn scan_prefix_from_budgeted(
+            &self,
+            ns: Namespace,
+            prefix: &[u8],
+            after_key: Option<&[u8]>,
+            max_records: usize,
+            max_bytes: usize,
+        ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+            if self.mode.load(Ordering::Relaxed) == VECTOR_READ
+                && ns == Namespace::Vector
+                && prefix.starts_with(b"vr:")
+            {
+                return Err(injected("durable vector read"));
+            }
+            self.inner
+                .scan_prefix_from_budgeted(ns, prefix, after_key, max_records, max_bytes)
+                .await
+        }
+
         async fn scan_prefix(
             &self,
             ns: Namespace,
@@ -135,7 +154,23 @@ mod tests {
             }
             self.inner.scan_prefix(ns, prefix).await
         }
+        /// Outbound queues stage their entries through one batch write, so
+        /// the fault lands on a batch that writes a pending namespace.
         async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
+            let mode = self.mode.load(Ordering::Relaxed);
+            for op in ops {
+                if let WriteOp::Put { ns, .. } = op {
+                    match (mode, *ns) {
+                        (FTS_WRITE, Namespace::FtsDeletePending) => {
+                            return Err(injected("fts outbound write"));
+                        }
+                        (SPATIAL_WRITE, Namespace::SpatialDeletePending) => {
+                            return Err(injected("spatial outbound write"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             self.inner.batch_write(ops).await
         }
         async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {

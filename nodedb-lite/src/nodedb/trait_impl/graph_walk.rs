@@ -212,12 +212,15 @@ fn materialize(
     let properties: Properties = crdt
         .read(&edge_crdt_collection(params.collection), &row_id)
         .map(|row| {
-            loro_value_to_document(&row_id, &row)
-                .fields
-                .into_iter()
-                .filter(|(name, _)| !matches!(name.as_str(), "src" | "dst" | "label"))
-                .collect()
+            Ok::<Properties, NodeDbError>(
+                loro_value_to_document(&row_id, &row)?
+                    .fields
+                    .into_iter()
+                    .filter(|(name, _)| !matches!(name.as_str(), "src" | "dst" | "label"))
+                    .collect(),
+            )
         })
+        .transpose()?
         .unwrap_or_default();
     let bytes = zerompk::to_msgpack_vec(&properties)
         .map_err(NodeDbError::storage)?

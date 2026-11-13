@@ -101,7 +101,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             total_edges += edge_ids.len() as u64;
             for key in &edge_ids {
                 if let Some(loro_val) = crdt.read(ec, key) {
-                    let doc = loro_value_to_document(key, &loro_val);
+                    let doc = loro_value_to_document(key, &loro_val)?;
                     if let Some(label) = doc.get_str("label") {
                         *label_counts.entry(label.to_string()).or_insert(0) += 1;
                     }

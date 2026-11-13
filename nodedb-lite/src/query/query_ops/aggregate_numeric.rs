@@ -63,9 +63,10 @@ impl Numeric {
         self.exact.sum()
     }
 
-    /// NULL when empty, else the mean as a float.
+    /// NULL when empty. With a float input the mean is a `Float`, else an
+    /// exact `Decimal` at PostgreSQL's division scale, as on Origin.
     pub(super) fn avg(&self) -> Result<Value, EvalError> {
-        self.exact.avg()
+        self.exact.avg_value()
     }
 
     /// NULL when empty, else the smallest input.
@@ -111,7 +112,10 @@ mod tests {
         let values = [Value::Integer(5), Value::Integer(1)];
         let numeric = Numeric::collect(values.iter());
         assert_eq!(numeric.sum().unwrap(), Value::Integer(6));
-        assert_eq!(numeric.avg().unwrap(), Value::Float(3.0));
+        assert!(
+            matches!(numeric.avg().unwrap(), Value::Decimal(d) if d == Decimal::from(3)),
+            "an integer AVG is an exact numeric"
+        );
         assert_eq!(numeric.min(), Value::Integer(1));
         let empty = Numeric::collect(std::iter::empty());
         assert_eq!(empty.sum().unwrap(), Value::Null);

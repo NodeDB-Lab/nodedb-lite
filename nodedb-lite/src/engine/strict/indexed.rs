@@ -4,8 +4,8 @@
 //!
 //! Every strict row write commits through [`StrictEngine::commit`], which
 //! adds the index entries the written rows imply to the same storage batch.
-//! An index entry names a row by the hex of its storage key after
-//! `{collection}:`, which reads the row back whatever its primary key type.
+//! An index entry names a row by its complete encoded primary-key suffix.
+//! Its lowercase hex representation reads every primary-key type exactly.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,7 +20,6 @@ use crate::index::durable::RowImage;
 use crate::index::key::{doc_id_of_key, key_of_doc_id};
 use crate::storage::engine::{StorageEngine, WriteOp};
 
-use super::crud::decode_tuple;
 use super::engine::{CollectionState, StrictEngine};
 
 /// A strict row as a document value: column name to value.
@@ -45,9 +44,8 @@ impl<S: StorageEngine> StrictEngine<S> {
     }
 
     /// The document id an index entry names the row stored at `key` by.
-    fn doc_id_of(collection: &str, key: &[u8]) -> Option<String> {
-        key.strip_prefix(collection.as_bytes())
-            .and_then(|rest| rest.strip_prefix(b":"))
+    pub(crate) fn doc_id_of(collection: &str, key: &[u8]) -> Option<String> {
+        key.strip_prefix(super::key::collection_prefix(collection).as_slice())
             .map(doc_id_of_key)
     }
 
@@ -58,14 +56,15 @@ impl<S: StorageEngine> StrictEngine<S> {
         doc_id: &str,
     ) -> Result<Option<Vec<Value>>, LiteError> {
         let state = self.get_state(collection)?;
-        let Some(suffix) = key_of_doc_id(doc_id) else {
-            return Ok(None);
-        };
-        let mut key = collection.as_bytes().to_vec();
-        key.push(b':');
+        let suffix = key_of_doc_id(doc_id).ok_or_else(|| LiteError::Corrupted {
+            detail: format!("strict index identity '{doc_id}' is malformed"),
+        })?;
+        let mut key = super::key::collection_prefix(collection);
         key.extend_from_slice(&suffix);
         match self.storage.get(Namespace::Strict, &key).await? {
-            Some(bytes) => decode_tuple(&state, &bytes).map(Some),
+            Some(bytes) => {
+                super::key_validation::checked_row(&state, collection, &key, &bytes).map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -76,15 +75,11 @@ impl<S: StorageEngine> StrictEngine<S> {
         collection: &str,
     ) -> Result<Vec<(String, Value)>, LiteError> {
         let state = self.get_state(collection)?;
-        let prefix = format!("{collection}:");
+        let prefix = super::key::collection_prefix(collection);
         let mut rows = Vec::new();
-        for (key, bytes) in self
-            .storage
-            .scan_prefix(Namespace::Strict, prefix.as_bytes())
-            .await?
-        {
+        for (key, bytes) in self.storage.scan_prefix(Namespace::Strict, &prefix).await? {
             if let Some(id) = Self::doc_id_of(collection, &key) {
-                let values = decode_tuple(&state, &bytes)?;
+                let values = super::key_validation::checked_row(&state, collection, &key, &bytes)?;
                 rows.push((id, row_object(&state, &values)));
             }
         }
@@ -107,7 +102,8 @@ impl<S: StorageEngine> StrictEngine<S> {
         for op in &ops {
             let (key, row) = match op {
                 WriteOp::Put { ns, key, value } if *ns == Namespace::Strict => {
-                    let values = decode_tuple(&state, value)?;
+                    let values =
+                        super::key_validation::checked_row(&state, collection, key, value)?;
                     (key, Some(row_object(&state, &values)))
                 }
                 WriteOp::Delete { ns, key } if *ns == Namespace::Strict => (key, None),

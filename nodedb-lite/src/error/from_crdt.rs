@@ -40,6 +40,7 @@ impl From<CrdtError> for LiteError {
             | CrdtError::PreviewPostImageTooLarge { .. }
             | CrdtError::NonMapRootContainer { .. }
             | CrdtError::NonMapRowValue { .. }
+            | CrdtError::TypedValueMalformed { .. }
             | CrdtError::BlockListPathUnresolved { .. }
             | CrdtError::BlockListIndexOutOfBounds { .. }) => Self::DataException {
                 detail: client.to_string(),
@@ -159,6 +160,9 @@ mod tests {
                 list_path: "blocks".into(),
                 index: 9,
                 len: 1,
+            },
+            CrdtError::TypedValueMalformed {
+                detail: "a 1-byte Loro binary is not a tagged value".into(),
             },
         ] {
             assert_eq!(public(e).code(), ErrorCode::DATA_EXCEPTION);

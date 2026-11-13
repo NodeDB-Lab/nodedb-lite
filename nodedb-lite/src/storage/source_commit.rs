@@ -18,6 +18,13 @@ pub(crate) trait PreparedSourcePublication: Send + 'static {
     fn abort(self, error: LiteError) -> LiteError;
     fn abandon(self);
 }
+impl PreparedSourcePublication for () {
+    fn publish(self) {}
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+    fn abandon(self) {}
+}
 impl<P: PreparedSourcePublication, Q: PreparedSourcePublication> PreparedSourcePublication
     for (P, Q)
 {

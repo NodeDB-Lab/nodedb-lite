@@ -25,6 +25,7 @@ use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
+use super::public_ids::PublicIds;
 use super::rows::{TextRowGate, admitted_at, admitted_current, is_eligible};
 use super::scores::ScoreColumns;
 
@@ -102,41 +103,42 @@ pub(super) fn text_search<'a, S: StorageEngine + 'a>(
     let fts_state = Arc::clone(&engine.fts_state);
     let crdt = Arc::clone(&engine.crdt);
     Ok(Box::pin(async move {
-        let (results, scores) =
-            match search_cut(engine, TEXT_SEARCH, &collection, system_time).await? {
-                None => {
-                    let admitted = admitted_current(engine, &collection, &gate).await?;
-                    let results = run_text_search(
-                        &fts_state,
-                        &crdt,
-                        TextSearchRequest {
-                            collection: &collection,
-                            field: &field,
-                            query: &query,
-                            top_k,
-                            params: &params,
-                            allowed_ids: admitted.as_ref(),
-                        },
-                    )?;
-                    let scores =
-                        ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
-                    (results, scores)
-                }
-                Some(at) => {
-                    let admitted = admitted_at(engine, &collection, &gate, at).await?;
-                    let cut = CutScope {
+        let cut = search_cut(engine, TEXT_SEARCH, &collection, system_time).await?;
+        let public = PublicIds::of(engine, &collection, cut).await?;
+        let (results, scores) = match cut {
+            None => {
+                let admitted = admitted_current(engine, &collection, &gate).await?;
+                let results = run_text_search(
+                    &fts_state,
+                    &crdt,
+                    TextSearchRequest {
+                        collection: &collection,
+                        field: &field,
+                        query: &query,
+                        top_k,
                         params: &params,
-                        allowed: &admitted,
-                        at,
-                    };
-                    let results =
-                        run_text_search_at(&fts_state, &collection, &field, &query, top_k, cut)?;
-                    let scores =
-                        ScoreColumns::compute_at(&fts_state, &collection, &specs, &admitted, at)?;
-                    (results, scores)
-                }
-            };
-        Ok(hit_result(
+                        allowed_ids: admitted.as_ref(),
+                    },
+                )?;
+                let scores =
+                    ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
+                (results, scores)
+            }
+            Some(at) => {
+                let admitted = admitted_at(engine, &collection, &gate, at).await?;
+                let cut = CutScope {
+                    params: &params,
+                    allowed: &admitted,
+                    at,
+                };
+                let results =
+                    run_text_search_at(&fts_state, &collection, &field, &query, top_k, cut)?;
+                let scores =
+                    ScoreColumns::compute_at(&fts_state, &collection, &specs, &admitted, at)?;
+                (results, scores)
+            }
+        };
+        public.publish(hit_result(
             results
                 .into_iter()
                 .map(|r| (r.id, f64::from(1.0 - r.distance)))
@@ -163,7 +165,9 @@ pub(super) fn phrase_search<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         let params = TextSearchParams::default();
         let hit = |r: crate::engine::fts::manager::FtsResult| (r.doc_id, f64::from(r.score));
-        match search_cut(engine, PHRASE_SEARCH, &collection, system_time).await? {
+        let cut = search_cut(engine, PHRASE_SEARCH, &collection, system_time).await?;
+        let public = PublicIds::of(engine, &collection, cut).await?;
+        match cut {
             None => {
                 let admitted = admitted_current(engine, &collection, &gate).await?;
                 // Every phrase match is ranked, so the admitted ones are kept
@@ -179,7 +183,7 @@ pub(super) fn phrase_search<'a, S: StorageEngine + 'a>(
                 hits.truncate(top_k);
                 let scores =
                     ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
-                Ok(hit_result(hits, &scores))
+                public.publish(hit_result(hits, &scores))
             }
             Some(at) => {
                 let admitted = admitted_at(engine, &collection, &gate, at).await?;
@@ -197,7 +201,7 @@ pub(super) fn phrase_search<'a, S: StorageEngine + 'a>(
                     .collect();
                 let scores =
                     ScoreColumns::compute_at(&fts_state, &collection, &specs, &admitted, at)?;
-                Ok(hit_result(hits, &scores))
+                public.publish(hit_result(hits, &scores))
             }
         }
     }))

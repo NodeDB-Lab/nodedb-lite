@@ -6,19 +6,16 @@ use std::collections::HashMap;
 use nodedb_sql::UpsertVisitArgs;
 use nodedb_sql::types::{SqlValue, WriteRoute};
 use nodedb_sql::types_expr::SqlExpr;
-use nodedb_types::Namespace;
 use nodedb_types::columnar::ColumnDef;
 use nodedb_types::result::QueryResult;
 
-use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::query::assignments::{
-    coerce_to_columns, convert_typed_assignments, resolve_updates_with_excluded, row_object,
+    convert_typed_assignments, resolve_updates_with_excluded, row_object,
 };
-use crate::query::coerce::{build_row, coerce_sql_value, sql_value_to_string};
-use crate::query::document_ops::history_writes::HistoryWrite;
+use crate::query::coerce::coerce_sql_value;
+use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::index_columnar_rows;
 use crate::query::visitor::adapter::LiteFut;
 use crate::storage::engine::StorageEngine;
 
@@ -27,22 +24,13 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     args: UpsertVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    if args.rows.len() > 1 {
-        return Err(LiteError::Unsupported {
-            detail:
-                "multirow SQL UPSERT requires an atomic mixed insert/update batch; submit one row"
-                    .into(),
-        });
-    }
+    let returning = args.returning.cloned();
     let collection = args.collection.to_string();
     let rows = args.rows.to_vec();
     let route = args.route;
     let assignments = args.on_conflict_updates.to_vec();
     let primary_key = args.primary_key.unwrap_or("id").to_string();
     Ok(Box::pin(async move {
-        let Some(row) = rows.first() else {
-            return Ok(result(0));
-        };
         let columns = match route {
             WriteRoute::ColumnarFamily => engine
                 .columnar
@@ -54,20 +42,23 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
                 .map(|schema| schema.columns),
         }
         .unwrap_or_default();
-        let row = row
+        let rows = rows
             .iter()
-            .map(|(field, value)| {
-                let value = match columns
-                    .iter()
-                    .find(|column| column.primary_key && column.name == *field)
-                {
-                    Some(column) => typed_key_literal(value, column)?,
-                    None => value.clone(),
-                };
-                Ok((field.clone(), value))
+            .map(|row| {
+                row.iter()
+                    .map(|(field, value)| {
+                        let value = match columns
+                            .iter()
+                            .find(|column| column.primary_key && column.name == *field)
+                        {
+                            Some(column) => typed_key_literal(value, column)?,
+                            None => value.clone(),
+                        };
+                        Ok((field.clone(), value))
+                    })
+                    .collect::<Result<Vec<_>, LiteError>>()
             })
             .collect::<Result<Vec<_>, LiteError>>()?;
-        let row = row.as_slice();
         let mut assignments = assignments;
         for (field, expr) in &mut assignments {
             if let SqlExpr::Literal(value) = expr
@@ -80,84 +71,47 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
         }
         match route {
             WriteRoute::ColumnarFamily => {
-                columnar_upsert(engine, &collection, row, &assignments, &primary_key).await
+                columnar_upsert(
+                    engine,
+                    permit,
+                    &collection,
+                    &rows,
+                    &assignments,
+                    &primary_key,
+                    returning.as_ref(),
+                )
+                .await
             }
             WriteRoute::Document => {
-                check_primary_key_assignment(row, &assignments, &primary_key, &columns)?;
                 let updates = convert_typed_assignments(&assignments, &columns)?;
-                let incoming = row
-                    .iter()
-                    .map(|(field, value)| {
-                        let value = match columns.iter().find(|column| column.name == *field) {
-                            Some(column) => coerce_sql_value(value, &column.column_type)?,
-                            None => crate::query::filter_convert::sql_value_to_value(value)?,
-                        };
-                        Ok((field.clone(), value))
-                    })
-                    .collect::<Result<HashMap<_, _>, LiteError>>()?;
-                let id = row
-                    .iter()
-                    .find(|(field, _)| field == &primary_key)
-                    .map(|(_, value)| sql_value_to_string(value))
-                    .unwrap_or_default();
-                let meta = engine
-                    .storage
-                    .get(
-                        Namespace::Meta,
-                        format!("collection:{collection}").as_bytes(),
-                    )
-                    .await?;
-                let declared_crdt = meta
-                    .map(|bytes| {
-                        sonic_rs::from_slice::<crate::nodedb::collection::CollectionMeta>(&bytes)
-                            .map(|meta| meta.crdt)
-                            .map_err(|error| LiteError::Serialization {
-                                detail: format!(
-                                    "decode collection '{collection}' metadata: {error}"
-                                ),
-                            })
-                    })
-                    .transpose()?
-                    .unwrap_or(false);
-                if declared_crdt {
-                    if !updates.is_empty() {
-                        return Err(LiteError::Unsupported {
-                            detail: "ON CONFLICT assignments on a declared CRDT collection are unsupported".into(),
-                        });
-                    }
-                    let owned: Vec<_> = incoming
-                        .into_iter()
-                        .map(|(field, value)| {
-                            (field, crate::nodedb::convert::value_to_loro(&value))
-                        })
-                        .collect();
-                    let fields: Vec<_> = owned
+                let mut mutations = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    check_primary_key_assignment(row, &assignments, &primary_key, &columns)?;
+                    let incoming = row
                         .iter()
-                        .map(|(field, value)| (field.as_str(), value.clone()))
-                        .collect();
-                    let mut history = HistoryWrite::begin(engine, permit, &collection).await?;
-                    {
-                        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-                        history.apply(
-                            &mut crdt,
-                            &collection,
-                            &[(id.as_str(), CrdtUnitWrite::Upsert(&fields))],
-                        )?;
-                    }
-                    history.record(engine, &collection, [id.as_str()]).await?;
-                    Ok(result(1))
-                } else {
-                    let payload = super::rows::row_to_msgpack(incoming)?;
-                    crate::query::document_ops::writes::upsert_coordinated(
-                        engine,
-                        Some(permit),
-                        &collection,
-                        &id,
-                        &payload,
-                        &updates,
-                    )
-                    .await
+                        .map(|(field, value)| {
+                            let value = match columns.iter().find(|column| column.name == *field) {
+                                Some(column) => coerce_sql_value(value, &column.column_type)?,
+                                None => crate::query::filter_convert::sql_value_to_value(value)?,
+                            };
+                            Ok((field.clone(), value))
+                        })
+                        .collect::<Result<HashMap<_, _>, LiteError>>()?;
+                    let id = crate::query::document_ops::unit::DocumentTarget::Row;
+                    mutations.push(DocumentMutation::Upsert {
+                        id,
+                        body: super::rows::row_to_msgpack(incoming)?,
+                        on_conflict_updates: updates.clone(),
+                    });
                 }
+                unit::execute_admitted(
+                    engine,
+                    permit,
+                    &collection,
+                    mutations,
+                    DocumentWriteOptions::sql("UPSERT", returning.as_ref()),
+                )
+                .await
             }
         }
     }))
@@ -202,16 +156,18 @@ fn check_primary_key_assignment(
 
 async fn columnar_upsert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: &crate::engine::fts::coordinator::TextMutationPermit,
     collection: &str,
-    row: &[(String, SqlValue)],
+    rows: &[Vec<(String, SqlValue)>],
     assignments: &[(String, SqlExpr)],
     primary_key: &str,
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<QueryResult, LiteError> {
-    let schema = engine
-        .columnar
-        .schema(collection)?
-        .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
-    check_primary_key_assignment(row, assignments, primary_key, &schema.columns)?;
+    let mut prepared = engine.columnar.prepare_mutation(collection).await?;
+    let schema = prepared.schema().clone();
+    for row in rows {
+        check_primary_key_assignment(row, assignments, primary_key, &schema.columns)?;
+    }
     for (field, _) in assignments {
         if !schema.columns.iter().any(|column| column.name == *field) {
             return Err(LiteError::BadRequest {
@@ -220,46 +176,74 @@ async fn columnar_upsert<S: StorageEngine>(
         }
     }
     let updates = convert_typed_assignments(assignments, &schema.columns)?;
-    let mut values = build_row(row, &schema.columns)?;
     let identity = crate::query::columnar_identity::IdentityPolicy::load(
         engine.storage.as_ref(),
         collection,
         &schema,
     )
     .await?;
-    identity.materialize(&mut values);
-    let values = engine
-        .columnar
-        .upsert_with(collection, &values, None, |stored| {
-            let Some(stored) = stored.filter(|_| !updates.is_empty()) else {
-                return Ok(values.clone());
-            };
-            let resolved = resolve_updates_with_excluded(
-                &updates,
-                &row_object(&schema.columns, stored),
-                &row_object(&schema.columns, &values),
-                &engine.crs_context(),
-            )?;
-            let resolved = coerce_to_columns(resolved, &schema.columns)?;
-            let mut values = stored.to_vec();
-            for (column, value) in schema.columns.iter().zip(&mut values) {
-                if let Some(assigned) = resolved.get(&column.name) {
-                    *value = assigned.clone();
-                }
-            }
+    let materializer = unit::DeclaredRowMaterializer::new(engine, &schema.columns)?;
+    let incoming = rows
+        .iter()
+        .map(|row| {
+            let fields = row
+                .iter()
+                .map(|(name, value)| {
+                    Ok((
+                        name.clone(),
+                        crate::query::filter_convert::sql_value_to_value(value)?,
+                    ))
+                })
+                .collect::<Result<HashMap<_, _>, LiteError>>()?;
+            let mut values = materializer.insert_base(fields)?;
+            identity.materialize(&mut values);
             Ok(values)
         })
-        .await?;
-    index_columnar_rows(engine, collection, [values.as_slice()])?;
-    Ok(result(1))
-}
+        .collect::<Result<Vec<_>, LiteError>>()?;
 
-fn result(rows_affected: u64) -> QueryResult {
-    QueryResult {
-        rows_affected,
-        command: Some("UPSERT".into()),
-        ..QueryResult::empty()
-    }
+    let values = prepared
+        .upsert_fresh_batch_with(
+            engine.storage.as_ref(),
+            collection,
+            &incoming,
+            |_, incoming, stamp| {
+                let mut values = incoming.to_vec();
+                super::columnar::stamp_row(&schema, &mut values, stamp)?;
+                materializer.finish_generated(values, &engine.crs_context())
+            },
+            |_, incoming, stored, stamp| {
+                let Some(stored) = stored.filter(|_| !updates.is_empty()) else {
+                    return Ok(incoming.to_vec());
+                };
+                let mut resolved = resolve_updates_with_excluded(
+                    &updates,
+                    &row_object(&schema.columns, stored),
+                    &row_object(&schema.columns, incoming),
+                    &engine.crs_context(),
+                )?;
+                if let Some(index) = schema.ts_system_idx() {
+                    resolved.insert(
+                        schema.columns[index].name.clone(),
+                        nodedb_types::Value::Integer(stamp),
+                    );
+                }
+                materializer.update(stored, resolved, &engine.crs_context())
+            },
+        )
+        .await?;
+    super::columnar::finish(
+        engine,
+        permit,
+        super::columnar::ColumnarFinish {
+            collection,
+            prepared,
+            written: &values,
+            removed: &[],
+            returning,
+            command: "UPSERT",
+        },
+    )
+    .await
 }
 
 fn typed_key_literal(value: &SqlValue, column: &ColumnDef) -> Result<SqlValue, LiteError> {
@@ -270,4 +254,73 @@ fn typed_key_literal(value: &SqlValue, column: &ColumnDef) -> Result<SqlValue, L
     })?;
     info.is_primary_key = false;
     Ok(nodedb_sql::planner::declared_type_coerce::coerce_write_literal(info, value.clone())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::query::document_ops::sets::fetch_document_value_pub;
+    use crate::query::engine::test_engine;
+    use nodedb_types::Value;
+
+    #[tokio::test]
+    async fn mixed_upsert_resolves_excluded_against_each_actual_preimage() {
+        let engine = test_engine().await;
+        engine
+            .execute_sql("CREATE COLLECTION inventory")
+            .await
+            .expect("collection");
+        engine
+            .execute_sql("INSERT INTO inventory (id, n) VALUES ('a', 3)")
+            .await
+            .expect("seed");
+        let result = engine.execute_sql(
+            "INSERT INTO inventory (id, n) VALUES ('a', 4), ('b', 8), ('a', 2) ON CONFLICT (id) DO UPDATE SET n = n + EXCLUDED.n"
+        ).await.expect("mixed upsert");
+        assert_eq!(result.rows_affected, 3);
+        assert_eq!(
+            fetch_document_value_pub(&engine, "inventory", "a")
+                .await
+                .expect("a")
+                .get("n"),
+            Some(&Value::Integer(9))
+        );
+        assert_eq!(
+            fetch_document_value_pub(&engine, "inventory", "b")
+                .await
+                .expect("b")
+                .get("n"),
+            Some(&Value::Integer(8))
+        );
+    }
+
+    #[tokio::test]
+    async fn late_upsert_expression_error_keeps_earlier_rows_unchanged() {
+        let engine = test_engine().await;
+        engine
+            .execute_sql("CREATE COLLECTION inventory")
+            .await
+            .expect("collection");
+        engine
+            .execute_sql("INSERT INTO inventory (id, n) VALUES ('a', 3), ('b', 5)")
+            .await
+            .expect("seed");
+        let result = engine.execute_sql(
+            "INSERT INTO inventory (id, n) VALUES ('a', 4), ('b', 0) ON CONFLICT (id) DO UPDATE SET n = n / EXCLUDED.n"
+        ).await;
+        assert!(result.is_err(), "the second row divides by zero");
+        assert_eq!(
+            fetch_document_value_pub(&engine, "inventory", "a")
+                .await
+                .expect("a")
+                .get("n"),
+            Some(&Value::Integer(3))
+        );
+        assert_eq!(
+            fetch_document_value_pub(&engine, "inventory", "b")
+                .await
+                .expect("b")
+                .get("n"),
+            Some(&Value::Integer(5))
+        );
+    }
 }

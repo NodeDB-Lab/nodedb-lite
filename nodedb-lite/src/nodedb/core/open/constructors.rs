@@ -92,6 +92,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let outbound_queue_cap = config.outbound_queue_cap;
 
         let storage = Arc::new(storage);
+        let checked_strict = StrictEngine::check_stored_keys(Arc::clone(&storage))
+            .await
+            .map_err(NodeDbError::storage)?;
         #[cfg(not(target_arch = "wasm32"))]
         let vector_outbound = {
             let queue = Arc::new(
@@ -178,9 +181,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let csr = Self::restore_csr_indices(&storage, &graph_memory).await?;
 
         // ── Restore strict document engine ──
-        let strict = StrictEngine::restore(Arc::clone(&storage))
-            .await
-            .map_err(NodeDbError::storage)?;
+        let strict = StrictEngine::restore_checked(checked_strict);
 
         // ── Restore columnar engine ──
         let columnar_memory = nodedb_mem::ScopedMemory::new(
@@ -293,6 +294,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         #[cfg(not(target_arch = "wasm32"))]
         let query_engine = {
             let mut query_engine = query_engine;
+            if let Some(ref q) = vector_outbound {
+                query_engine.set_vector_outbound(Arc::clone(q));
+            }
             if let Some(ref q) = fts_outbound_init {
                 query_engine.set_fts_outbound(Arc::clone(q));
             }
@@ -311,6 +315,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             query_engine
         };
 
+        let sync_gate = Arc::clone(&query_engine.sync_gate);
         let db = Self {
             storage,
             vector_state,
@@ -353,8 +358,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             identity_change: tokio::sync::Mutex::new(()),
             flush_lock: tokio::sync::Mutex::new(()),
             kv_local,
-            sync_gate: std::sync::RwLock::new(None),
+            sync_gate,
             tasks: crate::tasks::TaskRegistry::default(),
+            purge_handlers: std::sync::Mutex::new(Vec::new()),
         };
 
         // Remove index entries of the pre-catalog layout, load the secondary
@@ -421,7 +427,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
 
         if !spatial_checkpoint_present {
-            db.rebuild_spatial_indices();
+            db.rebuild_spatial_indices()?;
         }
 
         // Rewrite any edges left over from the legacy pre-EdgeId batch-insert

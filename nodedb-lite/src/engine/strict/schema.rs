@@ -108,11 +108,8 @@ impl<S: StorageEngine> StrictEngine<S> {
         };
 
         // Delete every row (lock dropped).
-        let prefix = format!("{name}:");
-        let rows = self
-            .storage
-            .scan_prefix(Namespace::Strict, prefix.as_bytes())
-            .await?;
+        let prefix = super::key::collection_prefix(name);
+        let rows = self.storage.scan_prefix(Namespace::Strict, &prefix).await?;
         let mut ops: Vec<WriteOp> = rows
             .into_iter()
             .map(|(key, _)| WriteOp::Delete {
@@ -120,6 +117,17 @@ impl<S: StorageEngine> StrictEngine<S> {
                 key,
             })
             .collect();
+
+        for (key, _) in self
+            .storage
+            .scan_prefix(Namespace::StrictHistory, &prefix)
+            .await?
+        {
+            ops.push(WriteOp::Delete {
+                ns: Namespace::StrictHistory,
+                key,
+            });
+        }
 
         // Delete schema meta.
         let meta_key = format!("{META_STRICT_SCHEMA_PREFIX}{name}");
@@ -266,10 +274,10 @@ impl<S: StorageEngine> StrictEngine<S> {
             return Ok(0); // No schema evolution — nothing to compact.
         }
 
-        let prefix = format!("{name}:");
+        let prefix = super::key::collection_prefix(name);
         let entries = self
             .storage
-            .scan_prefix(nodedb_types::Namespace::Strict, prefix.as_bytes())
+            .scan_prefix(nodedb_types::Namespace::Strict, &prefix)
             .await?;
 
         let mut rewritten = 0usize;

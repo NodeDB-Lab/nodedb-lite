@@ -29,6 +29,8 @@ pub(in crate::engine::columnar) struct SegmentMeta {
     /// under a fresh blob id, so one batch switches the segment list and the
     /// engine state to the new bytes together.
     pub(in crate::engine::columnar) blob_id: u32,
+    /// The schema that produced this blob.
+    pub(in crate::engine::columnar) written_schema: nodedb_types::columnar::ColumnarSchema,
     /// Rows the segment holds: open rows and ended rows kept as history.
     pub(in crate::engine::columnar) row_count: u64,
 }

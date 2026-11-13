@@ -13,6 +13,9 @@ mod identity;
 mod identity_tests;
 pub mod kv;
 pub mod parser;
+// Purges arrive through the sync client, which wasm32 builds do not have.
+#[cfg(not(target_arch = "wasm32"))]
+mod purge;
 pub(crate) mod search_index;
 pub(crate) mod sorted_index;
 mod spatial_ref_sys;

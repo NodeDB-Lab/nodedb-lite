@@ -327,7 +327,7 @@ async fn an_inbound_sync_put_is_ranked() {
     let engine = &db.query_engine;
     register_asc(engine, "players").await;
 
-    let row = kv_row_msgpack("a", &scored(3));
+    let row = kv_row_msgpack("a", &scored(3)).expect("row");
     db.kv_apply_remote_row("players", "a", &row, false)
         .await
         .expect("apply");

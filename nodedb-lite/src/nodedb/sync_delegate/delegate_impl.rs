@@ -2,7 +2,7 @@
 //! lives here whole. The bodies call the sibling handler modules.
 
 #[cfg(not(target_arch = "wasm32"))]
-use nodedb_types::{error::NodeDbError, hlc::Hlc};
+use nodedb_types::{error::NodeDbError, hlc::Hlc, sync::wire};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::storage::engine::StorageEngine;
@@ -88,19 +88,23 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         }
     }
 
-    async fn apply_remote_row(
+    async fn apply_shape_snapshot(
         &self,
-        msg: &nodedb_types::sync::wire::RowPushMsg,
-    ) -> Result<(), nodedb_types::error::NodeDbError> {
+        collection: &str,
+        rows: Vec<crate::sync::shape_snapshot::SnapshotRow>,
+        scope: &crate::sync::shape_snapshot::ShapeRowScope,
+    ) -> Result<crate::sync::shape_snapshot::ShapeSnapshotApplied, NodeDbError> {
+        self.apply_shape_snapshot_rows(collection, rows, scope)
+            .await
+    }
+
+    async fn apply_remote_row(&self, msg: &wire::RowPushMsg) -> Result<(), NodeDbError> {
         let delete = matches!(msg.op, nodedb_types::sync::wire::RowOp::Delete);
         self.apply_remote_row(&msg.collection, &msg.document_id, &msg.payload, delete)
             .await
     }
 
-    async fn handle_array_delta(
-        &self,
-        msg: &nodedb_types::sync::wire::ArrayDeltaMsg,
-    ) -> Option<nodedb_types::sync::wire::ArrayAckMsg> {
+    async fn handle_array_delta(&self, msg: &wire::ArrayDeltaMsg) -> Option<wire::ArrayAckMsg> {
         super::array::handle_array_delta_impl(self, msg).await
     }
 

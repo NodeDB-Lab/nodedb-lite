@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use nodedb_mem::ScopedMemory;
 use nodedb_types::Namespace;
 use tokio::sync::OwnedRwLockReadGuard;
 
@@ -17,6 +18,7 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::text_index::PreparedDerivedPublication;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::source_commit::PreparedSourcePublication;
 use crate::storage::source_receipt::{SourceOutcome, SourceReceipt};
 
 /// Owned secondary state that resolves with the source batch.
@@ -30,13 +32,19 @@ pub(crate) trait SourceCommitFinalizer: Send + 'static {
 }
 
 /// Every payload and lock needed from storage handoff through publication.
-pub(crate) struct OwnedSourceCommit<S: StorageEngine> {
+pub(crate) struct OwnedSourceCommit<S: StorageEngine, P: PreparedSourcePublication = ()> {
     pub(crate) storage: Arc<S>,
+    pub(crate) publication: Option<P>,
+    pub(crate) retained_guards: Vec<Box<dyn Send>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) native_queues: Vec<crate::storage::prepared_outbound::PreparedOutboundBatch<S>>,
     pub(crate) crdt: Arc<Mutex<CrdtEngine>>,
     pub(crate) fts: Arc<FtsState>,
     pub(crate) indexes: Arc<crate::index::IndexCatalog>,
     pub(crate) sparse: Arc<crate::engine::sparse_vector::SparseVectorState>,
     pub(crate) units: Vec<PreparedCrdtCommit>,
+    /// Use the owning query engine's CRDT scope when no native candidate supplies one.
+    pub(crate) prerequisite_memory: Option<ScopedMemory>,
     pub(crate) derived: Vec<PreparedDerivedPublication<S>>,
     pub(crate) writes: Vec<WriteOp>,
     pub(crate) permit: TextMutationPermit,
@@ -45,6 +53,33 @@ pub(crate) struct OwnedSourceCommit<S: StorageEngine> {
 }
 
 impl<S: StorageEngine> OwnedSourceCommit<S> {
+    /// Attach another prepared source to the same receipt and publication lifetime.
+    pub(crate) fn with_publication<P: PreparedSourcePublication>(
+        self,
+        publication: P,
+    ) -> OwnedSourceCommit<S, P> {
+        OwnedSourceCommit {
+            storage: self.storage,
+            publication: Some(publication),
+            retained_guards: self.retained_guards,
+            #[cfg(not(target_arch = "wasm32"))]
+            native_queues: self.native_queues,
+            crdt: self.crdt,
+            fts: self.fts,
+            indexes: self.indexes,
+            sparse: self.sparse,
+            units: self.units,
+            prerequisite_memory: self.prerequisite_memory,
+            derived: self.derived,
+            writes: self.writes,
+            permit: self.permit,
+            guards: self.guards,
+            finalizer: self.finalizer,
+        }
+    }
+}
+
+impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
     /// Hand off only after all fallible preparation finishes.
     pub(crate) async fn execute(mut self) -> Result<(), LiteError> {
         let registration = match self.fts.commits.register() {
@@ -60,9 +95,13 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
             }
         }
         let captured = (|| -> Result<_, LiteError> {
-            let crdt = self.crdt.lock_or_recover();
-            let durability = crdt.plan_prepared_durability(&units)?;
+            let (crdt, durability) = CrdtEngine::lock_source_durability(
+                &self.crdt,
+                &units,
+                self.prerequisite_memory.as_ref(),
+            )?;
             let Some(durability) = durability else {
+                drop(crdt);
                 return Ok(None);
             };
             let prerequisite_collections = durability.prerequisite_collections();
@@ -96,6 +135,7 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
                 &mut self.writes,
                 durability.max_mutation_id(),
             );
+            drop(crdt);
             Ok(Some((durability, index_flush)))
         })();
         let mut captured = match captured {
@@ -127,6 +167,10 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
         if let Some(participant) = &mut outbound {
             self.writes.extend(participant.take_writes());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        for queue in &mut self.native_queues {
+            self.writes.extend(queue.take_writes());
+        }
         let receipt = match SourceReceipt::prepare(&*self.storage, &self.fts.commits).await {
             Ok(receipt) => receipt,
             Err(error) => return Err(self.abort(error)),
@@ -135,6 +179,10 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
         let (send, receive) = tokio::sync::oneshot::channel();
         crate::runtime::spawn(async move {
             let _registration = registration;
+            #[cfg(not(target_arch = "wasm32"))]
+            for queue in &mut self.native_queues {
+                queue.before_io();
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(participant) = &mut outbound {
                 participant.before_io();
@@ -145,11 +193,22 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
                 SourceOutcome::Unknown(error) => {
                     self.fts.commits.fence(error.to_string());
                     #[cfg(not(target_arch = "wasm32"))]
+                    for queue in &mut self.native_queues {
+                        queue.fence_unknown();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some(participant) = &mut outbound {
                         participant.fence_unknown();
                     }
                     let _ = send.send(Err(error));
                     self.fts.commits.closed().await;
+                    if let Some(publication) = self.publication.take() {
+                        publication.abandon();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    for queue in self.native_queues.drain(..) {
+                        queue.abandon();
+                    }
                     if let Some(finalizer) = self.finalizer.take() {
                         finalizer.abandon();
                     }
@@ -165,6 +224,9 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
             };
             let mut publications: Vec<PublishedCrdtLease> = Vec::new();
             if committed.is_ok() {
+                if let Some(publication) = self.publication.take() {
+                    publication.publish();
+                }
                 for unit in units.drain(..) {
                     publications.push(unit.publish());
                 }
@@ -178,6 +240,10 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
             }
             let committed = match committed {
                 Ok(()) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    for queue in self.native_queues.drain(..) {
+                        queue.publish();
+                    }
                     if let Some(finalizer) = self.finalizer.take() {
                         finalizer.commit();
                     }
@@ -202,6 +268,7 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
             drop(self.units);
             drop(self.derived);
             drop(self.guards);
+            drop(self.retained_guards);
             drop(self.permit);
         });
         receive.await.map_err(|_| LiteError::Storage {
@@ -210,11 +277,79 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
     }
 
     fn abort(&mut self, error: LiteError) -> LiteError {
+        #[cfg(not(target_arch = "wasm32"))]
+        for queue in self.native_queues.drain(..) {
+            queue.abort();
+        }
+        let error = match self.publication.take() {
+            Some(publication) => publication.abort(error),
+            None => error,
+        };
         match self.finalizer.take() {
             Some(finalizer) => finalizer.abort(error),
             None => error,
         }
     }
+}
+
+/// Commit the native columnar candidate and its exact derived effects through one receipt.
+pub(crate) async fn commit_prepared_columnar<S: StorageEngine>(
+    engine: &crate::query::engine::LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    collection: &str,
+    prepared: crate::engine::columnar::store::PreparedColumnarMutation,
+    written_rows: &[Vec<nodedb_types::Value>],
+    _changes: &[(String, Option<nodedb_types::Value>)],
+) -> Result<(), LiteError> {
+    let ddl = Arc::clone(&engine.indexes.durable_ddl).read_owned().await;
+    let source = engine
+        .columnar
+        .prepare_source_commit(collection, prepared, written_rows, Vec::new())
+        .await?;
+    if !Arc::ptr_eq(&source.storage, &engine.storage)
+        || !Arc::ptr_eq(&source.registry, &engine.fts_state.commits)
+    {
+        return Err(LiteError::BadRequest {
+            detail: format!("columnar source '{collection}' belongs to another query owner"),
+        });
+    }
+    let derived = crate::query::text_index::prepare_columnar_derived_publication(
+        engine,
+        collection,
+        &source.schema,
+        &source.profile,
+        &source.effects,
+    )
+    .await?;
+    OwnedSourceCommit {
+        storage: source.storage,
+        publication: Some(source.publication),
+        retained_guards: vec![Box::new(source.lease)],
+        #[cfg(not(target_arch = "wasm32"))]
+        native_queues: source
+            .queues
+            .into_iter()
+            .map(crate::storage::prepared_outbound::PreparedOutboundBatch::Native)
+            .collect(),
+        crdt: Arc::clone(&engine.crdt),
+        fts: Arc::clone(&engine.fts_state),
+        indexes: Arc::clone(&engine.indexes),
+        sparse: Arc::clone(&engine.sparse_state),
+        units: Vec::new(),
+        prerequisite_memory: Some(ScopedMemory::new(
+            Arc::clone(&engine.governor),
+            nodedb_types::DatabaseId::DEFAULT,
+            nodedb_types::TenantId::new(0),
+            nodedb_mem::EngineId::Crdt,
+        )),
+        derived: vec![derived],
+        writes: source.writes,
+        permit: permit.clone(),
+        guards: vec![ddl],
+        finalizer: None,
+    }
+    .execute()
+    .await
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -228,3 +363,11 @@ mod queue_io_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "source_fts_tests.rs"]
 mod fts_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "source_commit_columnar_tests.rs"]
+mod columnar_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "source_commit_lifecycle_tests.rs"]
+mod lifecycle_tests;

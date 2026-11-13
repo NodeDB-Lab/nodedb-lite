@@ -15,7 +15,7 @@ use nodedb_vector::segment_backing::VectorSegmentBacking;
 use std::sync::atomic::Ordering;
 
 #[tokio::test]
-async fn resetting_retained_tombstones_rotates_backing_after_checkpoint_delete_error() {
+async fn resetting_retained_tombstones_preserves_source_until_checkpoint_commit() {
     let storage = ControlledStorage::new().await;
     let config = LiteConfig {
         auto_flush_ms: 0,
@@ -33,12 +33,16 @@ async fn resetting_retained_tombstones_rotates_backing_after_checkpoint_delete_e
         .await
         .unwrap();
     db.vector_delete("kept", "old").await.unwrap();
+    db.vector_insert("kept", "live", &[5.0, 6.0], None)
+        .await
+        .unwrap();
     db.flush().await.unwrap();
     {
         let indices = db.vector_state.hnsw_indices.lock_or_recover();
         let index = indices.get(&key).unwrap();
-        assert_eq!(index.len(), 1);
+        assert_eq!(index.len(), 2);
         assert!(index.is_deleted(0));
+        assert!(!index.is_deleted(1));
     }
     let previous = db
         .vector_state
@@ -62,8 +66,22 @@ async fn resetting_retained_tombstones_rotates_backing_after_checkpoint_delete_e
         Some([2.0, 3.0].as_slice())
     );
 
+    let old_rows = storage.scan_prefix(Namespace::Vector, b"").await.unwrap();
+    let old_receipt = storage
+        .get(Namespace::Meta, b"source_commit_receipt")
+        .await
+        .unwrap();
+    let old_bindings = db.vector_state.vector_id_map.lock_or_recover().to_entries();
+    let old_spans = db.vector_state.node_spans.lock_or_recover().to_entries();
+    assert_eq!(
+        db.vector_state
+            .vector_id_map
+            .lock_or_recover()
+            .node(&key, "live"),
+        Some(1)
+    );
     storage
-        .reject_checkpoint_delete
+        .reject_source_checkpoint
         .store(true, Ordering::SeqCst);
     let op = VectorOp::DirectTruncate {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, "kept"),
@@ -75,7 +93,32 @@ async fn resetting_retained_tombstones_rotates_backing_after_checkpoint_delete_e
         .unwrap()
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("checkpoint delete error"));
+    assert!(error.to_string().contains("source checkpoint write error"));
+    assert!(
+        !storage.reject_source_checkpoint.load(Ordering::SeqCst),
+        "the receipt-bearing checkpoint batch reaches the fault"
+    );
+    assert_eq!(
+        storage.scan_prefix(Namespace::Vector, b"").await.unwrap(),
+        old_rows
+    );
+    assert_eq!(
+        storage
+            .get(Namespace::Meta, b"source_commit_receipt")
+            .await
+            .unwrap(),
+        old_receipt
+    );
+    assert_eq!(
+        db.vector_state.vector_id_map.lock_or_recover().to_entries(),
+        old_bindings
+    );
+    assert_eq!(
+        db.vector_state.node_spans.lock_or_recover().to_entries(),
+        old_spans
+    );
+    assert!(db.crdt.lock_or_recover().exists("kept", "live"));
+    db.fts_state.commits.check_available().unwrap();
     assert_eq!(
         storage
             .get(Namespace::Vector, &key.checkpoint_key().unwrap())
@@ -83,6 +126,28 @@ async fn resetting_retained_tombstones_rotates_backing_after_checkpoint_delete_e
             .unwrap(),
         old_head
     );
+    let unchanged = db
+        .vector_state
+        .index_configs
+        .lock_or_recover()
+        .get(&key)
+        .cloned()
+        .unwrap();
+    assert_eq!(unchanged.stamp(), previous.stamp());
+    assert_eq!(backing_name(&key, &unchanged.stamp()).unwrap(), old_backing);
+    {
+        let indices = db.vector_state.hnsw_indices.lock_or_recover();
+        let index = indices.get(&key).unwrap();
+        assert_eq!(index.len(), 2);
+        assert!(index.is_deleted(0));
+        assert!(!index.is_deleted(1));
+    }
+    let result = LiteDataPlaneVisitor::new(&db.query_engine)
+        .vector(&op)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(result.command.as_deref(), Some("TRUNCATE"));
     let reset = db
         .vector_state
         .index_configs
@@ -91,7 +156,7 @@ async fn resetting_retained_tombstones_rotates_backing_after_checkpoint_delete_e
         .cloned()
         .unwrap();
     assert_eq!(reset.incarnation, previous.incarnation);
-    assert_eq!(reset.revision, previous.revision);
+    assert_eq!(reset.revision, previous.revision + 1);
     assert_ne!(reset.graph_generation, previous.graph_generation);
     assert_ne!(backing_name(&key, &reset.stamp()).unwrap(), old_backing);
     assert_eq!(
@@ -103,8 +168,44 @@ async fn resetting_retained_tombstones_rotates_backing_after_checkpoint_delete_e
             .len(),
         0
     );
+    assert!(
+        db.vector_state
+            .vector_id_map
+            .lock_or_recover()
+            .index(&key)
+            .is_none()
+    );
+    assert!(
+        db.vector_state
+            .node_spans
+            .lock_or_recover()
+            .index(&key)
+            .is_none()
+    );
+    assert!(!db.crdt.lock_or_recover().exists("kept", "live"));
+    assert!(
+        crate::engine::vector::durable::load_collection(&storage, &key)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let durable = crate::engine::vector::durable::load_config(&storage, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(durable.stamp(), reset.stamp());
+    let checkpoint_key = key.checkpoint_key().unwrap();
+    let head = storage
+        .get(Namespace::Vector, &checkpoint_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let checkpoint =
+        crate::engine::vector::checkpoint::decode_checkpoint(&checkpoint_key, &head).unwrap();
+    assert_eq!(checkpoint.stamp, reset.stamp());
+    assert!(checkpoint.bindings.is_empty());
+    assert!(checkpoint.spans.is_empty());
 
-    db.flush().await.unwrap();
     assert_eq!(
         storage
             .open_vector_segment(&old_backing)
@@ -118,6 +219,32 @@ async fn resetting_retained_tombstones_rotates_backing_after_checkpoint_delete_e
     let db = NodeDbLite::open_with_config(storage.clone(), config.clone())
         .await
         .unwrap();
+    assert_eq!(
+        db.vector_state
+            .index_configs
+            .lock_or_recover()
+            .get(&key)
+            .unwrap()
+            .stamp(),
+        reset.stamp()
+    );
+    assert_eq!(
+        db.vector_state
+            .hnsw_indices
+            .lock_or_recover()
+            .get(&key)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        db.vector_state
+            .vector_id_map
+            .lock_or_recover()
+            .index(&key)
+            .is_none()
+    );
+    assert!(!db.crdt.lock_or_recover().exists("kept", "live"));
     assert!(
         db.vector_search("kept", &[2.0, 3.0], 10, None, None)
             .await

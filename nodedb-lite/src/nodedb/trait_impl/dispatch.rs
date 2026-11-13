@@ -220,6 +220,14 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         Ok(Vec::new())
     }
 
+    async fn on_collection_purged(
+        &self,
+        handler: nodedb_client::traits::document::CollectionPurgedHandler,
+    ) -> NodeDbResult<()> {
+        crate::nodedb::LockExt::lock_or_recover(&self.purge_handlers).push(handler);
+        Ok(())
+    }
+
     // ─── Array Bulk Load ──────────────────────────────────────────────
 
     async fn array_put_cells(

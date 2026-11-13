@@ -59,15 +59,17 @@ pub(super) fn collection_ids(crdt: &Mutex<CrdtEngine>, collection: &str) -> Vec<
 }
 
 /// Every stored row of `collection`.
-pub(super) fn collection_rows(crdt: &Mutex<CrdtEngine>, collection: &str) -> Vec<TextRow> {
+pub(super) fn collection_rows(
+    crdt: &Mutex<CrdtEngine>,
+    collection: &str,
+) -> Result<Vec<TextRow>, LiteError> {
     let guard = crdt.lock_or_recover();
     guard
         .list_ids(collection)
         .into_iter()
         .filter_map(|id| {
             let value = guard.read(collection, &id)?;
-            let fields = loro_value_to_document(&id, &value).fields;
-            Some((id, fields))
+            Some(loro_value_to_document(&id, &value).map(|doc| (id, doc.fields)))
         })
         .collect()
 }
@@ -84,7 +86,7 @@ pub(super) fn admitted_ids(
         return Ok(None);
     }
     let mut admitted = HashSet::new();
-    for (id, fields) in collection_rows(crdt, collection) {
+    for (id, fields) in collection_rows(crdt, collection)? {
         if gate.admits(&Value::Object(fields), crs)? {
             admitted.insert(id);
         }
@@ -99,6 +101,27 @@ pub(super) async fn admitted_current<S: StorageEngine>(
     gate: &TextRowGate,
 ) -> Result<Option<HashSet<String>>, LiteError> {
     let Some(schema) = engine.strict.schema(collection) else {
+        if let Some(schema) = engine.columnar.schema(collection)? {
+            let mut admitted = HashSet::new();
+            let crs = engine.crs_context();
+            for values in engine.columnar.list_rows(collection).await? {
+                let id = engine.columnar.storage_id_for_row(collection, &values)?;
+                if gate.is_open() {
+                    admitted.insert(id);
+                } else {
+                    let fields = schema
+                        .columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .zip(values)
+                        .collect();
+                    if gate.admits(&Value::Object(fields), &crs)? {
+                        admitted.insert(id);
+                    }
+                }
+            }
+            return Ok(Some(admitted));
+        }
         return admitted_ids(&engine.crdt, collection, gate, &engine.crs_context());
     };
     let crs = engine.crs_context();
@@ -113,7 +136,7 @@ pub(super) async fn admitted_current<S: StorageEngine>(
             break;
         }
         for (key, values) in page.entries {
-            let id = crate::engine::index_integration::row_id(&schema.columns, &values);
+            let id = engine.strict.storage_id_for_row(collection, &values)?;
             if gate.is_open() {
                 admitted.insert(id);
             } else {

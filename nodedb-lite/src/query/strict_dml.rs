@@ -1,11 +1,7 @@
 //! Strict-engine DML dispatch for the Lite query layer.
 //!
-//! INSERT, UPDATE, and DELETE for strict collections convert SQL values to
-//! `nodedb_types::Value` according to the collection schema, then delegate
-//! to `StrictEngine` which validates types and encodes as Binary Tuples.
-//! Every write then brings the rows' text-index entries up to date.
-
-use std::collections::HashMap;
+//! Strict SQL mutations retain complete typed keys and prepare one source unit.
+//! Defaults, coercion, generated cells, derived indexes, and RETURNING share that unit.
 
 use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::{SqlExpr, SqlValue};
@@ -13,16 +9,13 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::assignments::{
-    coerce_to_columns, convert_typed_assignments, has_expr, resolve_updates, row_object,
-};
+use crate::query::assignments::convert_typed_assignments;
 use crate::query::dml_targets::strict_targets;
+use crate::query::document_ops::unit::{
+    DocumentMutation, DocumentTarget, DocumentWriteOptions, execute_coordinated,
+};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{index_strict_rows, reindex_strict_rows};
 use crate::storage::engine::StorageEngine;
-
-use super::coerce::{build_row, sql_value_to_string};
-use super::engine_read::parse_pk_value;
 
 /// Insert rows into a strict collection.
 ///
@@ -59,57 +52,33 @@ pub(crate) async fn insert_strict_admitted<S: StorageEngine>(
     rows: &[Vec<(String, SqlValue)>],
     if_absent: bool,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
-    let strict = &engine.strict;
-    let schema = strict
-        .schema(collection)
-        .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
-
-    // Cache the PK column position — `if_absent` requires a real PK; without one
-    // we'd silently treat column 0 as the key and corrupt rows.
-    let pk_idx = if if_absent {
-        Some(
-            schema
-                .columns
-                .iter()
-                .position(|c| c.primary_key)
-                .ok_or_else(|| LiteError::BadRequest {
-                    detail: format!(
-                        "strict collection '{collection}' has no primary key column; \
-                         INSERT … ON CONFLICT DO NOTHING requires one"
-                    ),
-                })?,
-        )
-    } else {
-        None
-    };
-
-    // Every row is checked before any is written, so a statement that fails
-    // writes nothing.
-    let mut planned: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    for row_pairs in rows {
-        let mut values = build_row(row_pairs, &schema.columns)?;
-        super::document_ops::default_temporal_slots(&schema, &mut values);
-        if let Some(idx) = pk_idx {
-            let pk_val = &values[idx];
-            // ON CONFLICT DO NOTHING skips a key stored or already inserted.
-            if planned.iter().any(|p| p[idx] == *pk_val)
-                || strict.get(collection, pk_val).await?.is_some()
-            {
-                continue;
+    let mut mutations = Vec::with_capacity(rows.len());
+    for pairs in rows {
+        let fields = pairs
+            .iter()
+            .map(|(name, value)| {
+                super::coerce::sql_value_to_value(value).map(|value| (name.clone(), value))
+            })
+            .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+        let body = zerompk::to_msgpack_vec(&Value::Object(fields)).map_err(|error| {
+            LiteError::Serialization {
+                detail: format!("encode strict INSERT row: {error}"),
             }
-        }
-        planned.push(values);
+        })?;
+        mutations.push(DocumentMutation::Insert {
+            id: DocumentTarget::Row,
+            body,
+            if_absent,
+        });
     }
-    strict.insert_rows(collection, &planned).await?;
-    index_strict_rows(engine, collection, planned.iter().map(Vec::as_slice))?;
-    let affected = planned.len() as u64;
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: affected,
-        command: Some("INSERT".into()),
-    })
+    execute_coordinated(
+        engine,
+        Some(permit),
+        collection,
+        mutations,
+        DocumentWriteOptions::local("INSERT"),
+    )
+    .await
 }
 
 /// Update the rows of a strict collection the WHERE targets: the named
@@ -164,65 +133,28 @@ pub(crate) async fn update_strict_admitted<S: StorageEngine>(
     filters: &[Filter],
     target_keys: &[SqlValue],
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
-    let strict = &engine.strict;
-    let schema = strict
+    let schema = engine
+        .strict
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
-    let (pk_idx, pk_col) = schema
-        .columns
-        .iter()
-        .enumerate()
-        .find(|(_, c)| c.primary_key)
-        .ok_or_else(|| LiteError::BadRequest {
-            detail: format!("strict collection '{collection}' has no primary key column"),
-        })?;
-
+    let named = named_keys(&schema, target_keys)?;
+    let keys = strict_targets(engine, collection, filters, named).await?;
     let updates = convert_typed_assignments(assignments, &schema.columns)?;
-
-    let named: Vec<Value> = target_keys
-        .iter()
-        .map(|key| parse_pk_value(&sql_value_to_string(key), &pk_col.column_type))
+    let mutations = keys
+        .into_iter()
+        .map(|key| DocumentMutation::Update {
+            id: DocumentTarget::StrictKey(key),
+            updates: updates.clone(),
+        })
         .collect();
-    let pks = strict_targets(engine, collection, filters, named, pk_idx).await?;
-    // Each assignment resolves against its row's pre-image, and every
-    // post-image is built before the first write: an assignment that fails
-    // leaves every row unchanged. A literal-only update resolves once.
-    let shared = if has_expr(&updates) {
-        None
-    } else {
-        let resolved = resolve_updates(
-            &updates,
-            &Value::Object(HashMap::new()),
-            &engine.crs_context(),
-        )?;
-        Some(coerce_to_columns(resolved, &schema.columns)?)
-    };
-    let mut changes: Vec<(Value, HashMap<String, Value>)> = Vec::with_capacity(pks.len());
-    for pk in &pks {
-        let row_updates = match &shared {
-            Some(resolved) => resolved.clone(),
-            None => {
-                let Some(row) = strict.get(collection, pk).await? else {
-                    continue;
-                };
-                let current = row_object(&schema.columns, &row);
-                let resolved = resolve_updates(&updates, &current, &engine.crs_context())?;
-                coerce_to_columns(resolved, &schema.columns)?
-            }
-        };
-        changes.push((pk.clone(), row_updates));
-    }
-    // One batch for the statement: a unique index it would break refuses
-    // every row.
-    let affected = strict.update_many(collection, &changes).await?;
-    reindex_strict_rows(engine, collection, &pks).await?;
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: affected,
-        command: Some("UPDATE".into()),
-    })
+    execute_coordinated(
+        engine,
+        Some(permit),
+        collection,
+        mutations,
+        DocumentWriteOptions::local("UPDATE"),
+    )
+    .await
 }
 
 /// Delete the rows of a strict collection the WHERE targets: the named
@@ -259,36 +191,43 @@ pub(crate) async fn delete_strict_admitted<S: StorageEngine>(
     filters: &[Filter],
     target_keys: &[SqlValue],
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
-    let strict = &engine.strict;
-    let schema = strict
+    let schema = engine
+        .strict
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
-    let (pk_idx, pk_col) = schema
+    let named = named_keys(&schema, target_keys)?;
+    let keys = strict_targets(engine, collection, filters, named).await?;
+    let mutations = keys
+        .into_iter()
+        .map(|key| DocumentMutation::Delete {
+            id: DocumentTarget::StrictKey(key),
+        })
+        .collect();
+    execute_coordinated(
+        engine,
+        Some(permit),
+        collection,
+        mutations,
+        DocumentWriteOptions::local("DELETE"),
+    )
+    .await
+}
+
+fn named_keys(
+    schema: &nodedb_types::columnar::StrictSchema,
+    keys: &[SqlValue],
+) -> Result<Vec<Value>, LiteError> {
+    let columns: Vec<_> = schema
         .columns
         .iter()
-        .enumerate()
-        .find(|(_, c)| c.primary_key)
-        .ok_or_else(|| LiteError::BadRequest {
-            detail: format!("strict collection '{collection}' has no primary key column"),
-        })?;
-
-    let named: Vec<Value> = target_keys
-        .iter()
-        .map(|key| parse_pk_value(&sql_value_to_string(key), &pk_col.column_type))
+        .filter(|column| column.primary_key)
         .collect();
-    let pks = strict_targets(engine, collection, filters, named, pk_idx).await?;
-    let mut affected: u64 = 0;
-    for pk_value in &pks {
-        if strict.delete(collection, pk_value).await? {
-            affected += 1;
-        }
-    }
-    reindex_strict_rows(engine, collection, &pks).await?;
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: affected,
-        command: Some("DELETE".into()),
-    })
+    let [column] = columns.as_slice() else {
+        // The planner's scalar key optimization does not retain composite key cells.
+        // The complete WHERE still selects the rows through strict_targets.
+        return Ok(Vec::new());
+    };
+    keys.iter()
+        .map(|key| super::coerce::coerce_sql_value(key, &column.column_type))
+        .collect()
 }

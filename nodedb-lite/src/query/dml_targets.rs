@@ -17,7 +17,8 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
-use crate::query::engine::{LiteQueryEngine, sql_value_to_string};
+use crate::query::coerce::sql_value_to_string;
+use crate::query::engine::LiteQueryEngine;
 use crate::query::visitor::scan_post::filter_mask;
 use crate::storage::engine::StorageEngine;
 
@@ -38,10 +39,9 @@ pub(crate) fn document_targets<S: StorageEngine>(
             .into_iter()
             .filter_map(|id| {
                 let value = crdt.read_document(collection, &id)?;
-                let fields = loro_value_to_document(&id, &value).fields;
-                Some((id, fields))
+                Some(loro_value_to_document(&id, &value).map(|doc| (id, doc.fields)))
             })
-            .collect()
+            .collect::<Result<_, LiteError>>()?
     };
     // One result shaped as the documents' SQL read: a column per field any
     // document holds, NULL where a document lacks it.
@@ -84,14 +84,24 @@ pub(crate) async fn strict_targets<S: StorageEngine>(
     collection: &str,
     filters: &[Filter],
     named_keys: Vec<Value>,
-    pk_idx: usize,
-) -> Result<Vec<Value>, LiteError> {
-    if !named_keys.is_empty() {
-        return Ok(named_keys);
-    }
+) -> Result<Vec<crate::engine::strict::key::StrictKey>, LiteError> {
     let Some(schema) = engine.strict.schema(collection) else {
-        return Ok(Vec::new());
+        return Err(LiteError::collection_not_found("strict", collection));
     };
+    let composite = schema
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .count()
+        > 1;
+    if !named_keys.is_empty()
+        && (!composite || named_keys.iter().all(|key| matches!(key, Value::Array(_))))
+    {
+        return named_keys
+            .iter()
+            .map(|value| engine.strict.key_from_value(collection, value))
+            .collect();
+    }
     let rows = engine.strict.list_rows(collection).await?;
     let keep = filter_mask(
         &QueryResult {
@@ -103,9 +113,9 @@ pub(crate) async fn strict_targets<S: StorageEngine>(
         filters,
         &engine.crs_context(),
     )?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .zip(keep)
-        .filter_map(|(row, keep)| if keep { row.get(pk_idx).cloned() } else { None })
-        .collect())
+        .filter_map(|(row, keep)| keep.then_some(row))
+        .map(|row| engine.strict.key_from_row(collection, &row))
+        .collect::<Result<Vec<_>, _>>()
 }

@@ -220,6 +220,7 @@ pub(super) fn lower_timeseries_ingest<'a, S: StorageEngine + 'a>(
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     collection: &str,
     rows: &[Vec<(String, SqlValue)>],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
     use nodedb_types::value::Value;
     use std::collections::HashMap;
@@ -240,31 +241,25 @@ pub(super) fn lower_timeseries_ingest<'a, S: StorageEngine + 'a>(
         detail: format!("encode timeseries ingest payload: {e}"),
     })?;
 
-    let op = TimeseriesOp::Ingest {
-        // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
-        collection: nodedb_types::QualifiedCollection::new(
-            nodedb_types::DatabaseId::DEFAULT,
-            collection,
-        ),
-        payload,
-        format: "samples".to_string(),
-        wal_lsn: None,
-        surrogates: Vec::new(),
-        provenance: None,
-        // Lite's planner produces no RLS program and no RETURNING projection;
-        // the adapter rejects either if one ever appears.
-        // Lite has no RLS policy engine: no write policy applies.
-        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
-        returning: None,
-        rls_filters: Vec::new(),
-    };
-
-    let mut phys = LiteDataPlaneVisitor {
-        engine,
-        permit: Some(permit),
-    };
-    let fut = phys.timeseries(&op)?;
-    Ok(Box::pin(fut))
+    let _ = permit;
+    let collection = collection.to_owned();
+    let returning = returning.cloned();
+    Ok(Box::pin(async move {
+        let (result, _) = timeseries_ops::writes::ingest_with_options(
+            engine,
+            &collection,
+            &payload,
+            "samples",
+            None,
+            &[],
+            crate::query::document_ops::unit::DocumentWriteOptions::sql(
+                "INSERT",
+                returning.as_ref(),
+            ),
+        )
+        .await?;
+        Ok(result)
+    }))
 }
 
 #[cfg(test)]
@@ -400,7 +395,8 @@ mod tests {
             ("value".to_string(), SqlValue::Float(42.0)),
         ]];
         let guard = engine.fts_state.admit_mutation().await.unwrap();
-        let result = super::lower_timeseries_ingest(&engine, guard.permit(), "metrics", &rows);
+        let result =
+            super::lower_timeseries_ingest(&engine, guard.permit(), "metrics", &rows, None);
         assert!(result.is_ok());
     }
 }

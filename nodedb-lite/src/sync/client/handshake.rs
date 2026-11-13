@@ -15,13 +15,25 @@ impl SyncClient {
     /// peer-id collision rotates part of it. A handshake built from a cached
     /// copy would re-present the identity Origin just rejected.
     pub async fn build_handshake(&self, identity: &crate::identity::LiteIdentity) -> HandshakeMsg {
+        let last_server_watermark = self.server_watermark().await;
+        // Each held collection is a vector clock key, so Origin replays the
+        // purges of it this replica missed. A replica with no watermark never
+        // finished a handshake, so it holds no Origin state and names none:
+        // its local-only collections are not Origin's to purge.
+        let held = if last_server_watermark == 0 {
+            std::collections::BTreeSet::new()
+        } else {
+            self.held_collections().await
+        };
         let clock = self.clock.lock().await;
         let shapes = self.shapes.lock().await;
 
         let wire_clock = clock.to_wire();
-        let mut vector_clock = std::collections::HashMap::new();
-        // Origin expects: { collection: { doc_id: lamport_ts } }
-        // We send a simplified version: { "_global": { peer_hex: counter } }
+        let mut vector_clock: std::collections::HashMap<_, _> = held
+            .into_iter()
+            .map(|collection| (collection, std::collections::HashMap::new()))
+            .collect();
+        // The peer clock travels under `_global`: `{ peer_hex: counter }`.
         vector_clock.insert("_global".to_string(), wire_clock);
 
         HandshakeMsg {
@@ -32,6 +44,7 @@ impl SyncClient {
             lite_id: identity.lite_id.clone(),
             epoch: identity.epoch,
             wire_version: SYNC_WIRE_VERSION,
+            last_server_watermark,
         }
     }
 
@@ -140,6 +153,34 @@ mod tests {
         assert_eq!(hs.subscribed_shapes, vec!["s1"]);
     }
 
+    /// The handshake names the stored watermark and, once there is one,
+    /// every held collection as a vector clock key.
+    #[tokio::test]
+    async fn a_handshake_carries_the_watermark_and_the_held_collections() {
+        let client = SyncClient::new(make_config());
+        client
+            .adopt_incarnation("orders", nodedb_types::hlc::Hlc::new(5, 0))
+            .await;
+        let identity = crate::identity::LiteIdentity {
+            lite_id: "lite-1".into(),
+            epoch: 1,
+            peer_id: 7,
+        };
+
+        let fresh = client.build_handshake(&identity).await;
+        assert_eq!(fresh.last_server_watermark, 0);
+        assert!(
+            !fresh.vector_clock.contains_key("orders"),
+            "a replica with no watermark names no held collection"
+        );
+
+        client.set_server_watermark(77).await;
+        let resumed = client.build_handshake(&identity).await;
+        assert_eq!(resumed.last_server_watermark, 77);
+        assert!(resumed.vector_clock.contains_key("orders"));
+        assert!(resumed.vector_clock.contains_key("_global"));
+    }
+
     #[tokio::test]
     async fn handle_handshake_ack_success() {
         let client = SyncClient::new(make_config());
@@ -154,6 +195,7 @@ mod tests {
             accepted_epoch: 0,
             // All zeros = signing unavailable for this session.
             delta_signing_key: [0u8; 32],
+            server_watermark: 0,
         };
 
         assert!(client.handle_handshake_ack(&ack).await);
@@ -174,6 +216,7 @@ mod tests {
             accepted_epoch: 0,
             // All zeros = signing unavailable for this session.
             delta_signing_key: [0u8; 32],
+            server_watermark: 0,
         };
 
         assert!(!client.handle_handshake_ack(&ack).await);
@@ -209,6 +252,7 @@ mod tests {
                 producer_id: 0,
                 accepted_epoch: 0,
                 delta_signing_key: [0u8; 32],
+                server_watermark: 0,
             };
             assert!(!client.handle_handshake_ack(&ack).await);
             let mismatch = SyncWireVersionMismatch {

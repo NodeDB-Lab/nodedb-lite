@@ -149,7 +149,7 @@ where
                 let Some(row) = crdt.read(collection, &hit.doc_id) else {
                     continue;
                 };
-                let mut fields = loro_value_to_document(&hit.doc_id, &row).fields;
+                let mut fields = loro_value_to_document(&hit.doc_id, &row)?.fields;
                 fields
                     .entry("id".to_string())
                     .or_insert_with(|| Value::String(hit.doc_id.clone()));

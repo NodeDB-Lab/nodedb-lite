@@ -151,6 +151,24 @@ pub enum LiteError {
     #[error("{detail}")]
     NumericValueOutOfRange { detail: String },
 
+    /// `ln` or `log` of zero or a negative number. SQLSTATE `2201E`.
+    #[error("{detail}")]
+    InvalidArgumentForLogarithm { detail: String },
+
+    /// `sqrt` of a negative number, or `power` outside its domain.
+    /// SQLSTATE `2201F`.
+    #[error("{detail}")]
+    InvalidArgumentForPowerFunction { detail: String },
+
+    /// Text that spells no value of its target type, such as `'x'::uuid`.
+    /// SQLSTATE `22P02`.
+    #[error("{detail}")]
+    InvalidTextRepresentation { detail: String },
+
+    /// Text that spells no value of a date or time type. SQLSTATE `22007`.
+    #[error("{detail}")]
+    InvalidDatetimeFormat { detail: String },
+
     /// A request needs more than a fixed engine budget allows, such as an
     /// exact median over more distinct values than its budget holds.
     /// SQLSTATE `54000`.
@@ -229,6 +247,17 @@ impl LiteError {
         Self::from(e).within(op)
     }
 
+    /// The class of an argument outside the domain of `sqrt`, a logarithm or
+    /// `power`: `2201E` for a logarithm, `2201F` otherwise.
+    pub(crate) fn math_domain(fault: nodedb_query::expr::MathDomain) -> Self {
+        use nodedb_query::expr::MathDomainClass;
+        let detail = fault.to_string();
+        match fault.class() {
+            MathDomainClass::Logarithm => Self::InvalidArgumentForLogarithm { detail },
+            MathDomainClass::PowerFunction => Self::InvalidArgumentForPowerFunction { detail },
+        }
+    }
+
     /// `self` with `op` named in a storage-class detail. Every other class
     /// keeps its variant and message.
     pub(crate) fn within(self, op: &str) -> Self {
@@ -277,12 +306,23 @@ pub(crate) fn is_corruption(e: &LiteError) -> bool {
 /// filtering rows out. An exact aggregate total out of range is
 /// [`LiteError::NumericValueOutOfRange`], the class Origin gives it. A CRS,
 /// SRID, transform, geometry or argument-value fault is
-/// [`LiteError::DataException`], SQLSTATE `22000`, as on Origin.
+/// [`LiteError::DataException`], SQLSTATE `22000`, as on Origin. A `CAST`
+/// of text that spells no value keeps its own class, as on Origin.
 impl From<nodedb_query::EvalError> for LiteError {
     fn from(e: nodedb_query::EvalError) -> Self {
         use nodedb_query::EvalError as Ee;
         match e {
-            e @ Ee::NumericOverflow { .. } => Self::NumericValueOutOfRange {
+            e @ (Ee::NumericOverflow { .. }
+            | Ee::NumericFieldOverflow { .. }
+            | Ee::OutOfRange(_)
+            | Ee::NumericSpecialValue { .. }) => Self::NumericValueOutOfRange {
+                detail: e.to_string(),
+            },
+            Ee::MathDomain(fault) => Self::math_domain(fault),
+            e @ Ee::InvalidTextRepresentation { .. } => Self::InvalidTextRepresentation {
+                detail: e.to_string(),
+            },
+            e @ Ee::InvalidDatetimeFormat { .. } => Self::InvalidDatetimeFormat {
                 detail: e.to_string(),
             },
             e @ (Ee::DivisionByZero
@@ -347,6 +387,18 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
             e @ LiteError::MixedSrid { .. } => NodeDbError::data_exception(e.to_string()),
             LiteError::NumericValueOutOfRange { detail } => {
                 NodeDbError::numeric_value_out_of_range(detail)
+            }
+            LiteError::InvalidArgumentForLogarithm { detail } => {
+                NodeDbError::invalid_argument_for_logarithm(detail)
+            }
+            LiteError::InvalidArgumentForPowerFunction { detail } => {
+                NodeDbError::invalid_argument_for_power_function(detail)
+            }
+            LiteError::InvalidTextRepresentation { detail } => {
+                NodeDbError::invalid_text_representation(detail)
+            }
+            LiteError::InvalidDatetimeFormat { detail } => {
+                NodeDbError::invalid_datetime_format(detail)
             }
             LiteError::ProgramLimitExceeded { detail } => {
                 NodeDbError::program_limit_exceeded(detail)

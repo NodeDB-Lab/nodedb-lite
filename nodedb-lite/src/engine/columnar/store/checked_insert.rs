@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use nodedb_columnar::mutation::{BatchConflict, BatchRow};
 use nodedb_types::Value;
 
+use super::prepared::ColumnarRowEffect;
 use super::segments::columnar_err_to_lite;
 use super::state::CollectionState;
 use crate::error::LiteError;
@@ -16,7 +17,7 @@ pub(super) fn insert_rows(
     check_duplicates: bool,
     if_absent: bool,
     system_from: Option<i64>,
-) -> Result<Vec<Vec<Value>>, LiteError> {
+) -> Result<(Vec<Vec<Value>>, Vec<ColumnarRowEffect>), LiteError> {
     let requested_rows = rows.len();
     let mut keys = HashSet::with_capacity(requested_rows);
     let mut row_indices = Vec::with_capacity(requested_rows);
@@ -60,14 +61,19 @@ pub(super) fn insert_rows(
     }
     let first =
         system_from.unwrap_or_else(|| crate::runtime::reserve_system_ordinals(requested_rows));
-    let batch = written
+    if requested_rows > 0 {
+        super::upsert_batch::row_stamp(first, requested_rows - 1)?;
+    }
+    let stamps = row_indices
         .iter()
-        .zip(row_indices)
-        .map(|(row, index)| BatchRow {
-            values: row,
-            surrogate: None,
-            stamp: first.saturating_add(index as i64),
-        });
+        .map(|&index| super::upsert_batch::row_stamp(first, index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let before = state.mutation.memtable().row_count();
+    let batch = written.iter().zip(stamps).map(|(row, stamp)| BatchRow {
+        values: row,
+        surrogate: None,
+        stamp,
+    });
     let conflict = if if_absent {
         BatchConflict::Skip
     } else {
@@ -77,8 +83,38 @@ pub(super) fn insert_rows(
         .mutation
         .insert_batch(batch, conflict)
         .map_err(columnar_err_to_lite)?;
-    if !written.is_empty() {
+    let after = state.mutation.memtable().row_count();
+    let mut actual = Vec::with_capacity(after - before);
+    let mut effects = Vec::with_capacity(after - before);
+    for index in before..after {
+        let row = state
+            .mutation
+            .memtable()
+            .get_row(index)
+            .map_err(columnar_err_to_lite)?
+            .ok_or_else(|| LiteError::Storage {
+                detail: format!("columnar insert on '{collection}' lost appended row {index}"),
+            })?;
+        let row_index = u32::try_from(index).map_err(|_| LiteError::ProgramLimitExceeded {
+            detail: format!("columnar inserted row offset {index} exceeds u32"),
+        })?;
+        let location = nodedb_columnar::pk_index::RowLocation {
+            segment_id: state.mutation.memtable_segment_id(),
+            row_index,
+        };
+        let ordinal = state
+            .mutation
+            .sys_from_at(location)
+            .ok_or_else(|| LiteError::Storage {
+                detail: format!("columnar insert on '{collection}' appended an unstamped row"),
+            })?;
+        effects.push(super::prepared_rows::row_effect(
+            state, &row, ordinal, false,
+        )?);
+        actual.push(row);
+    }
+    if !actual.is_empty() {
         state.memtable_changed();
     }
-    Ok(written)
+    Ok((actual, effects))
 }

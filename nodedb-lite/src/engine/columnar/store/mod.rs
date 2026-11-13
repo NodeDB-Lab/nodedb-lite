@@ -22,22 +22,39 @@ mod checked_insert;
 mod compact;
 mod decode;
 mod flush;
+mod identity;
+#[cfg(test)]
+mod identity_tests;
 mod lifecycle;
 mod mutate;
 mod persist;
 mod prepared;
+mod prepared_rows;
+#[cfg(test)]
+mod prepared_rows_tests;
 #[cfg(test)]
 mod prepared_tests;
 mod read;
 mod schema;
+mod schema_witness;
+#[cfg(test)]
+mod schema_witness_tests;
 #[cfg(test)]
 mod segment_test_storage;
 mod segments;
 mod state;
 mod upsert;
+mod upsert_batch;
+#[cfg(test)]
+mod upsert_batch_tests;
+mod upsert_lookup;
+#[cfg(test)]
+mod upsert_temporal_tests;
 
 pub use compact::MaintenanceOutcome;
-pub(crate) use prepared::PreparedColumnarMutation;
+pub(crate) use prepared::{ColumnarRowEffect, PreparedColumnarMutation};
 pub use read::VersionedRow;
 pub(super) use segments::remove_segment_bytes;
 pub use state::ColumnarEngine;
+
+pub(crate) use identity::storage_id_for_encoded_key;

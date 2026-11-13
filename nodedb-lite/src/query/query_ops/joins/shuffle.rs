@@ -46,7 +46,7 @@ pub async fn execute_shuffle_join<S: StorageEngine>(
         None,
         effective_limit,
     )?;
-    if !matches!(join_type, "semi" | "anti") {
+    if !super::null_aware::emits_left_only(join_type) {
         columns.extend(right_columns);
     }
     Ok(maps_to_result_with_columns(joined, columns))

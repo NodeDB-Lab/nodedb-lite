@@ -39,7 +39,10 @@ fn source() -> CrdtEngine {
             "a",
             "blocks",
             0,
-            &sonic_rs::json!({"text":"first"}),
+            &std::collections::HashMap::from([(
+                "text".to_string(),
+                nodedb_types::Value::String("first".into()),
+            )]),
         )
         .unwrap();
     engine

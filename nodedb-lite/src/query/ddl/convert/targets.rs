@@ -67,7 +67,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                         crate::nodedb::convert::loro_value_to_document(id, &loro_val)
                     })
                 })
-                .collect()
+                .collect::<Result<_, LiteError>>()?
         };
 
         if docs.is_empty() {
@@ -297,12 +297,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 let mut result = Ok(());
                 for values in &rows {
                     let doc_id = nodedb_types::id_gen::uuid_v7();
-                    let fields: Vec<(&str, loro::LoroValue)> = schema
+                    let fields = schema
                         .columns
                         .iter()
                         .zip(values.iter())
-                        .map(|(col, val)| (col.name.as_str(), value_to_loro(val)))
-                        .collect();
+                        .map(|(col, val)| Ok((col.name.as_str(), value_to_loro(val)?)))
+                        .collect::<Result<Vec<(&str, loro::LoroValue)>, LiteError>>();
+                    let fields = match fields {
+                        Ok(fields) => fields,
+                        Err(e) => {
+                            result = Err(e);
+                            break;
+                        }
+                    };
                     if let Err(e) = crdt.upsert(source_name, &doc_id, &fields) {
                         result = Err(conversion_refused(source_name, "document", &doc_id, e));
                         break;

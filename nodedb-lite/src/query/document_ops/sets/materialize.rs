@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::super::is_strict;
-use super::super::reads::loro_value_to_ndb_value;
 use crate::error::LiteError;
+use crate::nodedb::convert::loro_value_to_value;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::msgpack_helpers::{write_array_header, write_bin, write_str, write_u32};
 use crate::query::value_utils::value_to_string;
@@ -100,7 +100,7 @@ pub async fn materialize_scan<S: StorageEngine>(
                 break;
             }
             if let Some(val) = crdt.read(collection, &id) {
-                let ndb_val = loro_value_to_ndb_value(&val);
+                let ndb_val = loro_value_to_value(&val)?;
                 let bytes =
                     zerompk::to_msgpack_vec(&ndb_val).map_err(|e| LiteError::Serialization {
                         detail: format!("materialize_scan serialize crdt row: {e}"),

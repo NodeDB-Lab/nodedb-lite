@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
-use super::super::convert::value_to_loro;
+use super::super::convert::loro_fields;
 use super::super::{LockExt, NodeDbLite};
 use crate::engine::crdt::engine::{CrdtBatchOp, CrdtField};
 use crate::storage::engine::StorageEngine;
@@ -101,10 +101,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         doc_id,
                         fields,
                     } => {
-                        let loro_fields: Vec<CrdtField<'_>> = fields
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-                            .collect();
+                        let loro_fields: Vec<CrdtField<'_>> = loro_fields(fields)?;
                         put_ops.push((collection.as_str(), doc_id.as_str(), loro_fields));
                     }
                     TransactionOp::Delete { collection, doc_id } => {
@@ -141,7 +138,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             for (collection, doc_id, _) in &put_ops {
                 let crdt = self.crdt.lock_or_recover();
                 if let Some(loro_val) = crdt.read(collection, doc_id) {
-                    let doc = crate::nodedb::convert::loro_value_to_document(doc_id, &loro_val);
+                    let doc = crate::nodedb::convert::loro_value_to_document(doc_id, &loro_val)?;
                     drop(crdt);
                     self.index_document_text(collection, doc_id, &doc.fields)?;
                     self.index_document_sparse(collection, doc_id, &doc.fields);

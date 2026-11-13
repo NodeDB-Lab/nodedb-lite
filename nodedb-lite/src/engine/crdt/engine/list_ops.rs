@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! LoroMovableList block operations and JSON-to-Loro value conversion.
+//! LoroMovableList block operations.
 
-use sonic_rs::JsonValueTrait as _;
+use std::collections::HashMap;
+
+use nodedb_types::Value;
 
 use crate::error::LiteError;
+use crate::nodedb::convert::owned_loro_fields;
 
 use super::rollback::Rollback;
 use super::types::CrdtEngine;
@@ -12,32 +15,25 @@ use super::types::CrdtEngine;
 impl CrdtEngine {
     /// Insert a new LoroMap block into a document's movable list at `index`.
     ///
-    /// `fields` is a `sonic_rs::Value` object; each top-level key is
-    /// recursively converted via [`sonic_value_to_loro`] so nested objects /
-    /// arrays survive the round-trip as `LoroValue::Map` / `LoroValue::List`.
+    /// Each of `fields` enters Loro through `nodedb_crdt::loro_value`, so a
+    /// nested object or array stays a `LoroValue::Map` / `LoroValue::List`
+    /// and every other kind keeps its exact type.
     ///
-    /// Every refusal (absent row, unresolved path, plain list) comes before
-    /// the first operation. Only a Loro fault fails after the block is
-    /// inserted. A row image holds no nested containers, so that partial
-    /// block stays and reaches the sync queue with the error.
+    /// Every refusal (a field that does not encode, absent row, unresolved
+    /// path, plain list) comes before the first operation. Only a Loro fault
+    /// fails after the block is inserted. A row image holds no nested
+    /// containers, so that partial block stays and reaches the sync queue
+    /// with the error.
     pub fn list_insert(
         &mut self,
         collection: &str,
         document_id: &str,
         list_path: &str,
         index: usize,
-        fields: &sonic_rs::Value,
+        fields: &HashMap<String, Value>,
     ) -> Result<(), LiteError> {
-        use sonic_rs::JsonContainerTrait as _;
-
-        // Convert the JSON object to the scalar-field slice CrdtState expects.
         // The raw LoroDoc handle stays encapsulated inside CrdtState.
-        let mut field_values: Vec<(String, loro::LoroValue)> = Vec::new();
-        if let Some(obj) = fields.as_object() {
-            for (k, v) in obj {
-                field_values.push((k.to_string(), sonic_value_to_loro(v)));
-            }
-        }
+        let field_values = owned_loro_fields(fields)?;
 
         self.with_delta_capture(
             collection,
@@ -99,41 +95,6 @@ impl CrdtEngine {
     }
 }
 
-/// Convert a `sonic_rs::Value` to a `loro::LoroValue`, recursing into
-/// objects and arrays so nested data is preserved as `LoroValue::Map` /
-/// `LoroValue::List` rather than collapsed to an opaque JSON string.
-///
-/// Plain `LoroValue` containers (as opposed to `LoroMap` / `LoroList`
-/// containers attached to the document) are value-only and have no CRDT
-/// identity — that is the right shape for a field inserted onto a block
-/// map: it round-trips through `read()` as a `LoroValue::Map`/`List`.
-fn sonic_value_to_loro(v: &sonic_rs::Value) -> loro::LoroValue {
-    use sonic_rs::JsonContainerTrait as _;
-
-    if v.is_null() {
-        loro::LoroValue::Null
-    } else if let Some(b) = v.as_bool() {
-        loro::LoroValue::Bool(b)
-    } else if let Some(n) = v.as_i64() {
-        loro::LoroValue::I64(n)
-    } else if let Some(f) = v.as_f64() {
-        loro::LoroValue::Double(f)
-    } else if v.is_str() {
-        loro::LoroValue::String(v.as_str().unwrap_or("").to_string().into())
-    } else if let Some(arr) = v.as_array() {
-        let items: Vec<loro::LoroValue> = arr.iter().map(sonic_value_to_loro).collect();
-        loro::LoroValue::List(items.into())
-    } else if let Some(obj) = v.as_object() {
-        let map: std::collections::HashMap<String, loro::LoroValue> = obj
-            .iter()
-            .map(|(k, vv)| (k.to_string(), sonic_value_to_loro(vv)))
-            .collect();
-        loro::LoroValue::Map(map.into())
-    } else {
-        loro::LoroValue::Null
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use nodedb_types::error::{ErrorCode, NodeDbError};
@@ -145,7 +106,7 @@ mod tests {
         engine
             .upsert("pages", "p", &[("a", loro::LoroValue::I64(1))])
             .unwrap();
-        let block: sonic_rs::Value = sonic_rs::from_str(r#"{"t":"b0"}"#).unwrap();
+        let block = HashMap::from([("t".to_string(), Value::String("b0".into()))]);
         engine
             .list_insert("pages", "p", "blocks", 0, &block)
             .unwrap();

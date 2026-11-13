@@ -29,6 +29,7 @@ async fn exact_wire_version_1_is_accepted() {
 
     let hs = HandshakeMsg {
         wire_version: 1,
+        last_server_watermark: 0,
         ..minimal_hs()
     };
     send_hs(&mut ws, &hs).await;
@@ -56,6 +57,7 @@ async fn wire_version_zero_is_rejected() {
 
     let hs = HandshakeMsg {
         wire_version: 0,
+        last_server_watermark: 0,
         ..minimal_hs()
     };
     send_hs(&mut ws, &hs).await;
@@ -90,6 +92,7 @@ async fn wire_version_6_is_rejected() {
 
     let hs = HandshakeMsg {
         wire_version: 6,
+        last_server_watermark: 0,
         ..minimal_hs()
     };
     send_hs(&mut ws, &hs).await;
@@ -145,6 +148,7 @@ async fn ack_shape_on_rejection() {
 
     let hs = HandshakeMsg {
         wire_version: 0,
+        last_server_watermark: 0,
         ..minimal_hs()
     };
     send_hs(&mut ws, &hs).await;

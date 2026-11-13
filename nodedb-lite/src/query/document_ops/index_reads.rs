@@ -129,7 +129,7 @@ async fn candidate_rows<S: StorageEngine>(
             let doc = if version.body.is_empty() {
                 Value::Object(Default::default())
             } else {
-                nodedb_types::json_msgpack::value_from_msgpack(&version.body).map_err(|e| {
+                nodedb_types::decode_object(&version.body).map_err(|e| {
                     LiteError::Serialization {
                         detail: format!(
                             "live version of '{collection}'/'{id}' does not decode: {e}"
@@ -149,7 +149,7 @@ async fn candidate_rows<S: StorageEngine>(
         let Some(doc) = crdt.read_document(collection, &id) else {
             continue;
         };
-        if keep(&row_value(&doc)) {
+        if keep(&row_value(&doc)?) {
             let row = document_rows::crdt_row(&id, &doc)?;
             rows.push((id, row));
         }

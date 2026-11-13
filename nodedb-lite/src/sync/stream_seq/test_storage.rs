@@ -62,6 +62,19 @@ impl StorageEngine for ControlledStorage {
         self.inner.delete(ns, key).await
     }
 
+    async fn scan_prefix_from_budgeted(
+        &self,
+        ns: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+        self.inner
+            .scan_prefix_from_budgeted(ns, prefix, after_key, max_records, max_bytes)
+            .await
+    }
+
     async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError> {
         self.inner.scan_prefix(ns, prefix).await
     }

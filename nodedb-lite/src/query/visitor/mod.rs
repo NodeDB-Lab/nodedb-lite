@@ -2,7 +2,7 @@
 mod adapter;
 mod array;
 mod cte;
-mod dml;
+pub(in crate::query) mod dml;
 mod having_eval;
 mod index_range;
 mod join_input;

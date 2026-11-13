@@ -26,9 +26,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         params: &GraphRagParams<'_>,
     ) -> NodeDbResult<Vec<SearchResult>> {
-        self.fts_state.commits.check_readable()?;
+        let witness = self.fts_state.commits.read_witness()?;
 
         if params.top_k == 0 || params.allowed_ids.is_some_and(HashSet::is_empty) {
+            self.fts_state.commits.check_witness(witness)?;
             return Ok(Vec::new());
         }
         if !params.rrf_k.is_finite() || params.rrf_k < 0.0 {
@@ -99,7 +100,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let vector_map: HashMap<&str, &SearchResult> =
             vector_results.iter().map(|r| (r.id.as_str(), r)).collect();
         let crdt = self.crdt.lock_or_recover();
-        Ok(fused
+        let results = fused
             .into_iter()
             .map(|f| {
                 let (distance, metadata) = match vector_map.get(f.document_id.as_str()) {
@@ -107,22 +108,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     None => {
                         let metadata = crdt
                             .read(params.collection, &f.document_id)
-                            .map(|val| {
-                                crate::nodedb::convert::loro_value_to_document(&f.document_id, &val)
-                                    .fields
-                            })
+                            .map(|val| crate::nodedb::convert::loro_row_fields(&val))
+                            .transpose()?
                             .unwrap_or_default();
                         (f.rrf_score as f32, metadata)
                     }
                 };
-                SearchResult {
+                Ok(SearchResult {
                     node_id: Some(NodeId::from_validated(f.document_id.clone())),
                     id: f.document_id,
                     distance,
                     metadata,
-                }
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>, crate::error::LiteError>>()?;
+        self.fts_state.commits.check_witness(witness)?;
+        Ok(results)
     }
 
     fn expand_rag_nodes(

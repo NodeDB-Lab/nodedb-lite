@@ -16,6 +16,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use super::read_visibility::read_operation;
 use super::{array, columnar, crdt, document, graph, kv, meta, query, spatial, timeseries};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,12 +48,25 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     fn vector(&mut self, op: &VectorOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         self.engine.fts_state.commits.check_readable()?;
 
-        match self.permit {
-            Some(permit) => {
-                super::super::vector_op::execute_vector_op_admitted(self.engine, Some(permit), op)
-            }
-            None => super::super::vector_op::execute_vector_op(self.engine, op),
-        }
+        read_operation(
+            self.engine,
+            matches!(
+                op,
+                VectorOp::Search { .. }
+                    | VectorOp::MultiSearch { .. }
+                    | VectorOp::SparseSearch { .. }
+                    | VectorOp::MultiVectorScoreSearch { .. }
+                    | VectorOp::QueryStats { .. }
+            ),
+            || match self.permit {
+                Some(permit) => super::super::vector_op::execute_vector_op_admitted(
+                    self.engine,
+                    Some(permit),
+                    op,
+                ),
+                None => super::super::vector_op::execute_vector_op(self.engine, op),
+            },
+        )
     }
 
     fn array(&mut self, op: &ArrayOp) -> Result<LitePhysicalFut<'a>, LiteError> {
@@ -62,18 +76,42 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     fn text(&mut self, op: &TextOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         self.engine.fts_state.commits.check_readable()?;
 
-        match self.permit {
-            Some(permit) => {
-                super::super::text_op::execute_text_op_admitted(self.engine, Some(permit), op)
-            }
-            None => super::super::text_op::execute_text_op(self.engine, op),
-        }
+        read_operation(
+            self.engine,
+            matches!(
+                op,
+                TextOp::Search { .. }
+                    | TextOp::BM25ScoreScan { .. }
+                    | TextOp::PhraseSearch { .. }
+                    | TextOp::HybridSearch { .. }
+                    | TextOp::HybridSearchTriple { .. }
+            ),
+            || match self.permit {
+                Some(permit) => {
+                    super::super::text_op::execute_text_op_admitted(self.engine, Some(permit), op)
+                }
+                None => super::super::text_op::execute_text_op(self.engine, op),
+            },
+        )
     }
 
     fn document(&mut self, op: &DocumentOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         self.engine.fts_state.commits.check_readable()?;
 
-        document::dispatch(self.engine, self.permit, op)
+        read_operation(
+            self.engine,
+            matches!(
+                op,
+                DocumentOp::PointGet { .. }
+                    | DocumentOp::Scan { .. }
+                    | DocumentOp::RangeScan { .. }
+                    | DocumentOp::IndexLookup { .. }
+                    | DocumentOp::IndexedFetch { .. }
+                    | DocumentOp::EstimateCount { .. }
+                    | DocumentOp::MaterializeScan { .. }
+            ),
+            || document::dispatch(self.engine, self.permit, op),
+        )
     }
 
     fn kv(&mut self, op: &KvOp) -> Result<LitePhysicalFut<'a>, LiteError> {
@@ -91,7 +129,14 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn columnar(&mut self, op: &ColumnarOp) -> Result<LitePhysicalFut<'a>, LiteError> {
-        columnar::dispatch(self.engine, self.permit, op)
+        read_operation(
+            self.engine,
+            matches!(
+                op,
+                ColumnarOp::Scan { .. } | ColumnarOp::MaterializeScan { .. }
+            ),
+            || columnar::dispatch(self.engine, self.permit, op),
+        )
     }
 
     fn timeseries(&mut self, op: &TimeseriesOp) -> Result<LitePhysicalFut<'a>, LiteError> {
@@ -99,19 +144,40 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn spatial(&mut self, op: &SpatialOp) -> Result<LitePhysicalFut<'a>, LiteError> {
-        spatial::dispatch(self.engine, op)
+        read_operation(self.engine, matches!(op, SpatialOp::Scan { .. }), || {
+            spatial::dispatch(self.engine, op)
+        })
     }
 
     fn graph(&mut self, op: &GraphOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         self.engine.fts_state.commits.check_readable()?;
 
-        graph::dispatch_admitted(self.engine, self.permit, op)
+        read_operation(
+            self.engine,
+            matches!(
+                op,
+                GraphOp::Hop { .. }
+                    | GraphOp::Neighbors { .. }
+                    | GraphOp::NeighborsMulti { .. }
+                    | GraphOp::Path { .. }
+                    | GraphOp::Subgraph { .. }
+                    | GraphOp::RagFusion { .. }
+                    | GraphOp::Algo { .. }
+                    | GraphOp::Match { .. }
+                    | GraphOp::MatchContinuation { .. }
+                    | GraphOp::MatchVarLenResume { .. }
+                    | GraphOp::TemporalNeighbors { .. }
+                    | GraphOp::Stats { .. }
+                    | GraphOp::NodePresenceRead { .. }
+            ),
+            || graph::dispatch_admitted(self.engine, self.permit, op),
+        )
     }
 
     fn query(&mut self, op: &QueryOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         self.engine.fts_state.commits.check_readable()?;
 
-        query::dispatch(self.engine, op)
+        read_operation(self.engine, true, || query::dispatch(self.engine, op))
     }
 
     fn cluster_array(

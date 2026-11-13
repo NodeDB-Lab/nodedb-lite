@@ -1,18 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SQL-visitor lowering for KV SqlPlan variants: KvInsert.
 
-use nodedb_physical::PhysicalTaskVisitor;
-use nodedb_physical::physical_plan::KvOp;
-use nodedb_physical::physical_plan::document::UpdateValue;
 use nodedb_sql::types::KvInsertIntent;
 use nodedb_sql::types_expr::{SqlExpr, SqlValue};
-use nodedb_types::Surrogate;
 
 use crate::error::LiteError;
 use crate::query::assignments::convert_assignments;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::kv_ops::sql_read::kv_key_bytes;
-use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::storage::engine::StorageEngine;
 
 use super::encoding::encode_kv_value;
@@ -28,114 +23,46 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
     ttl_secs: u64,
     intent: KvInsertIntent,
     on_conflict_updates: &[(String, SqlExpr)],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    if entries.is_empty() {
-        let verb = match intent {
-            KvInsertIntent::Insert | KvInsertIntent::InsertIfAbsent => "INSERT",
-            KvInsertIntent::Put if !on_conflict_updates.is_empty() => "INSERT",
-            KvInsertIntent::Put => "UPSERT",
-        };
-        return Ok(Box::pin(async move {
-            Ok(nodedb_types::result::QueryResult {
-                columns: vec![],
-                rows: vec![],
-                rows_affected: 0,
-                command: Some(verb.into()),
-            })
-        }));
-    }
-
-    let ttl_ms = ttl_secs * 1000;
-    // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
-    let collection =
-        nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, collection);
-
-    // Convert `ON CONFLICT DO UPDATE SET` assignments once for the whole
-    // statement, mirroring Origin's `assignments_to_update_values`: a
-    // literal RHS pre-encodes to msgpack, anything else carries the
-    // expression for `kv_insert_on_conflict_update` to evaluate against
-    // the existing row (`col`) and the incoming row (`EXCLUDED.col`).
-    let updates: Vec<(String, UpdateValue)> = convert_assignments(on_conflict_updates)?;
-
-    // Pre-encode all entries so errors surface before the future is spawned.
-    let mut ops: Vec<KvOp> = Vec::with_capacity(entries.len());
-
-    for (key_val, value_cols) in entries {
-        let key = kv_key_bytes(key_val)?;
-        let value = encode_kv_value(value_cols)?;
-
-        let op = match intent {
-            KvInsertIntent::Insert => KvOp::Insert {
-                collection: collection.clone(),
-                key,
-                value,
-                ttl_ms,
-                surrogate: Surrogate::ZERO,
-                returning: None,
-                rls_filters: Vec::new(),
-            },
-            KvInsertIntent::InsertIfAbsent => KvOp::InsertIfAbsent {
-                collection: collection.clone(),
-                key,
-                value,
-                ttl_ms,
-                surrogate: Surrogate::ZERO,
-                returning: None,
-                rls_filters: Vec::new(),
-            },
-            KvInsertIntent::Put if !updates.is_empty() => KvOp::InsertOnConflictUpdate {
-                collection: collection.clone(),
-                key,
-                value,
-                ttl_ms,
-                updates: updates.clone(),
-                surrogate: Surrogate::ZERO,
-                // Lite has no RLS policy engine: no write policy applies.
+    let entries = entries
+        .iter()
+        .map(|(key, columns)| Ok((kv_key_bytes(key)?, encode_kv_value(columns)?)))
+        .collect::<Result<Vec<_>, LiteError>>()?;
+    let updates = convert_assignments(on_conflict_updates)?;
+    let intent = match intent {
+        KvInsertIntent::Insert => nodedb_physical::physical_plan::KvBatchIntent::Insert,
+        KvInsertIntent::InsertIfAbsent => {
+            nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent
+        }
+        KvInsertIntent::Put if !updates.is_empty() => {
+            nodedb_physical::physical_plan::KvBatchIntent::Merge {
+                updates,
                 rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
-                returning: None,
-                rls_filters: Vec::new(),
-            },
-            KvInsertIntent::Put => KvOp::Put {
-                collection: collection.clone(),
-                key,
-                value,
-                ttl_ms,
-                surrogate: Surrogate::ZERO,
-                returning: None,
-                rls_filters: Vec::new(),
-                provenance: None,
-            },
-        };
-        ops.push(op);
-    }
-
-    // Execute all ops sequentially, accumulating rows_affected. Fold each
-    // op's reported verb the same way Postgres folds a multi-row
-    // `INSERT ... ON CONFLICT DO UPDATE`: `INSERT`/`UPDATE` mix collapses to
-    // `INSERT`, any other verb is uniform across every op in one statement.
-    Ok(Box::pin(async move {
-        let mut total: u64 = 0;
-        let mut verb: Option<&'static str> = None;
-        for op in ops {
-            let mut phys = LiteDataPlaneVisitor::new(engine);
-            let result = phys.kv(&op)?.await?;
-            total += result.rows_affected;
-            if let Some(op_verb) = result.command.as_deref() {
-                verb = Some(match (verb, op_verb) {
-                    (None, "UPDATE") => "UPDATE",
-                    (None, "UPSERT") => "UPSERT",
-                    (None, _) => "INSERT",
-                    (Some("INSERT"), "UPDATE") | (Some("UPDATE"), "INSERT") => "INSERT",
-                    (Some(prev), _) => prev,
-                });
             }
         }
-        Ok(nodedb_types::result::QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: total,
-            command: Some(verb.unwrap_or("INSERT").into()),
-        })
+        KvInsertIntent::Put => nodedb_physical::physical_plan::KvBatchIntent::Upsert,
+    };
+    let command = match &intent {
+        nodedb_physical::physical_plan::KvBatchIntent::Upsert => "UPSERT",
+        nodedb_physical::physical_plan::KvBatchIntent::Merge { .. } => "UPDATE",
+        _ => "INSERT",
+    };
+    let collection = collection.to_owned();
+    let returning = returning.cloned();
+    Ok(Box::pin(async move {
+        crate::query::kv_ops::writes::statement::insert(
+            engine,
+            &collection,
+            &entries,
+            ttl_secs.saturating_mul(1000),
+            &intent,
+            crate::query::document_ops::unit::DocumentWriteOptions::sql(
+                command,
+                returning.as_ref(),
+            ),
+        )
+        .await
     }))
 }
 
@@ -214,8 +141,9 @@ mod tests {
             SqlValue::String("key1".to_string()),
             vec![("value".to_string(), SqlValue::String("hello".to_string()))],
         )];
-        let fut = super::lower_kv_insert(&engine, "mykv", &entries, 0, KvInsertIntent::Put, &[])
-            .expect("lower");
+        let fut =
+            super::lower_kv_insert(&engine, "mykv", &entries, 0, KvInsertIntent::Put, &[], None)
+                .expect("lower");
         let r = fut.await.expect("execute");
         assert_eq!(r.rows_affected, 1);
     }
@@ -227,15 +155,30 @@ mod tests {
             SqlValue::String("dup_key".to_string()),
             vec![("value".to_string(), SqlValue::Int(42))],
         )];
-        super::lower_kv_insert(&engine, "mykv2", &entries, 0, KvInsertIntent::Put, &[])
-            .unwrap()
-            .await
-            .unwrap();
+        super::lower_kv_insert(
+            &engine,
+            "mykv2",
+            &entries,
+            0,
+            KvInsertIntent::Put,
+            &[],
+            None,
+        )
+        .unwrap()
+        .await
+        .unwrap();
         // Second INSERT (not PUT) on same key should error.
-        let err =
-            super::lower_kv_insert(&engine, "mykv2", &entries, 0, KvInsertIntent::Insert, &[])
-                .unwrap()
-                .await;
+        let err = super::lower_kv_insert(
+            &engine,
+            "mykv2",
+            &entries,
+            0,
+            KvInsertIntent::Insert,
+            &[],
+            None,
+        )
+        .unwrap()
+        .await;
         assert!(err.is_err());
     }
 
@@ -246,10 +189,18 @@ mod tests {
             SqlValue::String("absent_key".to_string()),
             vec![("value".to_string(), SqlValue::Int(1))],
         )];
-        super::lower_kv_insert(&engine, "mykv3", &entries, 0, KvInsertIntent::Put, &[])
-            .unwrap()
-            .await
-            .unwrap();
+        super::lower_kv_insert(
+            &engine,
+            "mykv3",
+            &entries,
+            0,
+            KvInsertIntent::Put,
+            &[],
+            None,
+        )
+        .unwrap()
+        .await
+        .unwrap();
         // InsertIfAbsent should succeed silently (0 rows affected).
         let r = super::lower_kv_insert(
             &engine,
@@ -258,6 +209,7 @@ mod tests {
             0,
             KvInsertIntent::InsertIfAbsent,
             &[],
+            None,
         )
         .unwrap()
         .await
@@ -275,8 +227,16 @@ mod tests {
                 ("field_b".to_string(), SqlValue::String("foo".to_string())),
             ],
         )];
-        let fut = super::lower_kv_insert(&engine, "mykv4", &entries, 0, KvInsertIntent::Put, &[])
-            .expect("lower");
+        let fut = super::lower_kv_insert(
+            &engine,
+            "mykv4",
+            &entries,
+            0,
+            KvInsertIntent::Put,
+            &[],
+            None,
+        )
+        .expect("lower");
         let r = fut.await.expect("execute");
         assert_eq!(r.rows_affected, 1);
     }
@@ -296,7 +256,7 @@ mod tests {
                 ("label".to_string(), SqlValue::String("x".to_string())),
             ],
         )];
-        super::lower_kv_insert(&engine, "ctr", &entries, 0, KvInsertIntent::Put, &[])
+        super::lower_kv_insert(&engine, "ctr", &entries, 0, KvInsertIntent::Put, &[], None)
             .expect("lower insert")
             .await
             .expect("insert");
@@ -330,7 +290,7 @@ mod tests {
             SqlValue::String("k".to_string()),
             vec![("n".to_string(), SqlValue::Int(1))],
         )];
-        super::lower_kv_insert(&engine, "mykv5", &seed, 0, KvInsertIntent::Put, &[])
+        super::lower_kv_insert(&engine, "mykv5", &seed, 0, KvInsertIntent::Put, &[], None)
             .expect("lower seed")
             .await
             .expect("seed");
@@ -357,6 +317,7 @@ mod tests {
             0,
             KvInsertIntent::Put,
             &on_conflict,
+            None,
         )
         .expect("lower")
         .await

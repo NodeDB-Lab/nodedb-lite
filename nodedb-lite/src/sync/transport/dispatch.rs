@@ -10,7 +10,8 @@
 //! Engine-level ack dispatch (with AckStatus handling) lives in
 //! `dispatch_acks`. Array reject and push-window pong handling lives in
 //! `dispatch_array`. Collection schema answers, stale-incarnation rejects,
-//! and the token refresh hint live in `dispatch_schema`.
+//! and the token refresh hint live in `dispatch_schema`. Shape snapshots and
+//! collection resyncs apply their rows in `dispatch_snapshot`.
 
 use std::sync::Arc;
 
@@ -20,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message;
 use nodedb_types::sync::wire::{AckStatus, SyncFrame, SyncMessageType};
 
 use super::dispatch_acks;
+use super::dispatch_snapshot;
 use crate::error::LiteError;
 use crate::sync::client::SyncClient;
 use crate::sync::delegate::SyncDelegate;
@@ -230,30 +232,31 @@ pub(super) async fn dispatch_frame(
             if let Some(snapshot) =
                 frame.decode_body::<nodedb_types::sync::wire::ShapeSnapshotMsg>()
             {
-                // `ShapeSnapshotMsg` carries no collection of its own, so it is
-                // resolved from the subscription the snapshot answers. A shape
-                // with no collection (graph, array) or an unknown shape_id
-                // cannot be routed to a document — importing it anywhere would
-                // merge foreign state into an unrelated collection.
-                if !snapshot.data.is_empty() {
-                    let collection = {
-                        let shapes = client.shapes().lock().await;
-                        shapes
-                            .get(&snapshot.shape_id)
-                            .and_then(|sub| sub.definition.collection().map(str::to_string))
-                    };
-                    match collection {
-                        Some(collection) => {
-                            delegate.import_remote(&collection, &snapshot.data).await
-                        }
-                        None => tracing::error!(
-                            shape_id = %snapshot.shape_id,
-                            "ShapeSnapshot has no resolvable collection — discarding payload \
-                             rather than importing it into an unrelated document"
-                        ),
-                    }
-                }
+                dispatch_snapshot::apply_shape_snapshot(client, delegate, &snapshot).await;
                 client.handle_shape_snapshot(&snapshot).await;
+                client.shape_subscribe_answered(&snapshot.shape_id).await;
+            }
+        }
+        SyncMessageType::ShapeSnapshotReject => {
+            if let Some(reject) =
+                frame.decode_body::<nodedb_types::sync::wire::ShapeSnapshotRejectMsg>()
+            {
+                let outcome = client
+                    .handle_shape_snapshot_reject(&reject, crate::runtime::now_millis())
+                    .await;
+                if outcome == crate::sync::client::ShapeRejectOutcome::Dropped {
+                    super::dispatch_purge::persist_shape_set(client, delegate).await;
+                }
+            } else {
+                tracing::warn!("ShapeSnapshotReject: failed to decode frame body");
+            }
+        }
+        SyncMessageType::CollectionResync => {
+            if let Some(resync) =
+                frame.decode_body::<nodedb_types::sync::wire::CollectionResyncMsg>()
+            {
+                dispatch_snapshot::apply_collection_resync(delegate, &resync).await;
+                client.handle_collection_resync(&resync).await;
             }
         }
         SyncMessageType::ShapeDelta => {
@@ -290,6 +293,33 @@ pub(super) async fn dispatch_frame(
         }
         SyncMessageType::CollectionSchema => {
             super::dispatch_schema::handle_collection_schema(client, delegate, frame).await;
+        }
+        SyncMessageType::CollectionPurged => {
+            if let Some(purge) =
+                frame.decode_body::<nodedb_types::sync::wire::CollectionPurgedMsg>()
+            {
+                // A failed purge is replayed from Origin's purge log at the
+                // next handshake: the persisted watermark is below it.
+                if let Err(error) =
+                    super::dispatch_purge::apply_collection_purged(client, delegate, &purge).await
+                {
+                    tracing::error!(%error, "CollectionPurged not applied");
+                }
+            } else {
+                tracing::warn!("CollectionPurged: failed to decode frame body");
+            }
+        }
+        SyncMessageType::DatabaseResync => {
+            if let Some(resync) = frame.decode_body::<nodedb_types::sync::wire::DatabaseResyncMsg>()
+            {
+                if let Err(error) =
+                    super::dispatch_purge::apply_database_resync(client, delegate, &resync).await
+                {
+                    tracing::error!(%error, "DatabaseResync not applied");
+                }
+            } else {
+                tracing::warn!("DatabaseResync: failed to decode frame body");
+            }
         }
         SyncMessageType::CollectionSchemaReject => {
             super::dispatch_schema::handle_collection_schema_reject(client, frame).await;
@@ -379,7 +409,6 @@ pub(super) async fn dispatch_frame(
         SyncMessageType::Handshake
         | SyncMessageType::HandshakeAck
         | SyncMessageType::DeltaPush
-        | SyncMessageType::CollectionPurged
         | SyncMessageType::RowPushReject
         | SyncMessageType::ShapeSubscribe
         | SyncMessageType::ShapeUnsubscribe

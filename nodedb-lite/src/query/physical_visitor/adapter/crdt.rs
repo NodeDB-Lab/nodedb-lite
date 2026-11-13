@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CrdtOp dispatch for the Lite physical visitor.
 
+use std::collections::HashMap;
+
 use nodedb_physical::physical_plan::CrdtOp;
-use nodedb_types::RlsWriteCheck;
+use nodedb_types::{RlsWriteCheck, Value};
 
 use crate::error::LiteError;
 use crate::query::crdt_ops;
@@ -195,14 +197,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             document_id,
             list_path,
             index,
-            fields_json,
+            fields,
             ..
         } => {
             let col = collection.clone();
             let doc_id = document_id.clone();
             let path = list_path.clone();
             let idx = *index;
-            let fields = fields_json.clone();
+            let fields = decode_fields(fields, "list insert", collection.as_str(), document_id)?;
             Ok(Box::pin(async move {
                 crdt_ops::list::handle_list_insert_coordinated(
                     engine,
@@ -271,7 +273,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         CrdtOp::DocUpsert {
             collection,
             document_id,
-            fields_json,
+            fields,
             partial,
             verb,
             returning,
@@ -287,7 +289,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             )?;
             let col = collection.clone();
             let doc_id = document_id.clone();
-            let fields = fields_json.clone();
+            let fields = decode_fields(fields, "doc upsert", collection.as_str(), document_id)?;
             let partial = *partial;
             let verb = *verb;
             let returning = returning.clone();
@@ -298,7 +300,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     crdt_ops::doc_row::DocUpsertRequest {
                         collection: col.as_str(),
                         document_id: &doc_id,
-                        fields_json: &fields,
+                        fields: &fields,
                         partial,
                         verb,
                         returning: returning.as_ref(),
@@ -348,4 +350,19 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 .into(),
         }),
     }
+}
+
+/// The typed fields of a CRDT write's fields body. A body that is not a
+/// native object is a `DataException` naming the write, as on Origin.
+fn decode_fields(
+    body: &[u8],
+    write: &str,
+    collection: &str,
+    document_id: &str,
+) -> Result<HashMap<String, Value>, LiteError> {
+    nodedb_physical::physical_plan::decode_fields_body(body).map_err(|detail| {
+        LiteError::DataException {
+            detail: format!("crdt {write} into '{collection}'/'{document_id}': {detail}"),
+        }
+    })
 }

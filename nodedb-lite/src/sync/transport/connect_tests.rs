@@ -64,6 +64,7 @@ async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {
         producer_id: 1,
         accepted_epoch: 1,
         delta_signing_key: [0; 32],
+        server_watermark: 0,
     };
     let frame = SyncFrame::try_encode(SyncMessageType::HandshakeAck, &ack).unwrap();
     socket

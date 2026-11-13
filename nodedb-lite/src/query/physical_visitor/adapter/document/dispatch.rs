@@ -101,6 +101,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
 
         DocumentOp::RangeScan {
             collection,
+            field,
             lower,
             upper,
             limit,
@@ -115,6 +116,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
                 &RlsWriteCheck::NoPolicyApplies,
             )?;
             let col = collection.clone();
+            let field = field.clone();
             let lower = lower.clone();
             let upper = upper.clone();
             let limit = *limit;
@@ -122,6 +124,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
                 document_ops::reads::range_scan(
                     engine,
                     col.as_str(),
+                    &field,
                     lower.as_deref(),
                     upper.as_deref(),
                     limit,

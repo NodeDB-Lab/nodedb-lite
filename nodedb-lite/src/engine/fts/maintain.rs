@@ -118,7 +118,8 @@ pub(crate) fn reindex_crdt_documents<'a, S: StorageEngine>(
         let current = crdt
             .lock_or_recover()
             .read_document(collection, doc_id)
-            .map(|loro_val| loro_value_to_document(doc_id, &loro_val).fields);
+            .map(|loro_val| loro_value_to_document(doc_id, &loro_val).map(|doc| doc.fields))
+            .transpose()?;
         match current {
             Some(fields) => index_document(fts, outbound, collection, doc_id, &fields, ordinal)?,
             None => remove_document(fts, outbound, collection, doc_id, ordinal)?,

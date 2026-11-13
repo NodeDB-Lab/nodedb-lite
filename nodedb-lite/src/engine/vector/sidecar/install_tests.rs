@@ -33,6 +33,19 @@ impl StorageEngine for MemStore {
         Ok(())
     }
 
+    async fn scan_prefix_from_budgeted(
+        &self,
+        _: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        _: usize,
+    ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+        if max_records > 0 {
+            crate::storage::engine::check_prefix_cursor(prefix, after_key)?;
+        }
+        Ok(crate::storage::engine::PrefixScan::default())
+    }
     async fn scan_prefix(&self, _ns: Namespace, _prefix: &[u8]) -> Result<Vec<KvPair>, LiteError> {
         Ok(Vec::new())
     }

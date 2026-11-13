@@ -169,7 +169,7 @@ impl CollectionReplacement {
 
     /// Replace the text of `surrogate` in the `field` index with `text`, at
     /// system-time ordinal `ordinal`. Empty text removes the document.
-    fn index_text(
+    pub(super) fn index_text(
         &mut self,
         field: &str,
         surrogate: Surrogate,

@@ -12,7 +12,8 @@ use nodedb_types::{
 
 use crate::{
     engine::graph::traversal::DEFAULT_MAX_VISITED,
-    nodedb::{LockExt, NodeDbLite, convert::loro_value_to_document},
+    error::LiteError,
+    nodedb::{LockExt, NodeDbLite, convert::loro_row_fields},
     storage::engine::StorageEngine,
 };
 
@@ -60,7 +61,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let crdt = self.crdt.lock_or_recover();
             let properties = crdt
                 .read("__nodes", start.as_str())
-                .map(|row| loro_value_to_document(start.as_str(), &row).fields)
+                .map(|row| loro_row_fields(&row))
+                .transpose()?
                 .unwrap_or_default();
             return Ok(SubGraph {
                 nodes: vec![SubGraphNode {
@@ -96,15 +98,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let nodes = result
                 .nodes
                 .iter()
-                .map(|(name, depth)| SubGraphNode {
-                    id: NodeId::from_validated(name.clone()),
-                    depth: *depth,
-                    properties: crdt
-                        .read("__nodes", name)
-                        .map(|row| loro_value_to_document(name, &row).fields)
-                        .unwrap_or_default(),
+                .map(|(name, depth)| {
+                    Ok(SubGraphNode {
+                        id: NodeId::from_validated(name.clone()),
+                        depth: *depth,
+                        properties: crdt
+                            .read("__nodes", name)
+                            .map(|row| loro_row_fields(&row))
+                            .transpose()?
+                            .unwrap_or_default(),
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, LiteError>>()?;
             (result, nodes)
         };
         Ok(SubGraph {

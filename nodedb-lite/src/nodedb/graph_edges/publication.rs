@@ -35,10 +35,10 @@ pub(super) async fn publish<S: StorageEngine>(
         let collection = unit.collection().to_owned();
         let sync_enabled = unit.sync_enabled();
         let ids: Vec<String> = unit.changed_ids().map(str::to_owned).collect();
-        let rows: Vec<_> = ids
+        let rows = ids
             .iter()
-            .map(|id| (id.as_str(), unit.read_deep(id).map(row_value)))
-            .collect();
+            .map(|id| Ok((id.as_str(), unit.read_deep(id).map(row_value).transpose()?)))
+            .collect::<Result<Vec<_>, LiteError>>()?;
         derived.push(
             crate::query::text_index::prepare_derived_publication(
                 handles.engine,
@@ -52,6 +52,7 @@ pub(super) async fn publish<S: StorageEngine>(
                         .lock_or_recover()
                         .read_document(&collection, id)
                         .map(|row| row_value(&row))
+                        .transpose()
                 },
             )
             .await?,
@@ -64,12 +65,17 @@ pub(super) async fn publish<S: StorageEngine>(
         );
     }
     OwnedSourceCommit {
+        publication: Some(()),
+        retained_guards: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        native_queues: Vec::new(),
         storage: handles.storage.clone(),
         crdt: handles.crdt.clone(),
         fts: handles.admission.clone(),
         indexes: handles.engine.indexes.clone(),
         sparse: handles.engine.sparse_state.clone(),
         units: commits,
+        prerequisite_memory: None,
         derived,
         writes,
         permit: permit.clone(),

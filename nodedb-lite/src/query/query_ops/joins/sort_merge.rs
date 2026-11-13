@@ -60,18 +60,28 @@ pub async fn execute_sort_merge_join<S: StorageEngine>(
 
     let effective_limit = if limit == 0 { usize::MAX } else { limit };
     columns = columns_with_rows(&columns, &left_rows);
-    if !matches!(join_type, "semi" | "anti") {
+    if !super::null_aware::emits_left_only(join_type) {
         columns.extend(right_columns);
         columns.extend(columns_with_rows(&[], &right_rows));
     }
-    let output = merge_sorted(
-        left_rows,
-        right_rows,
-        &left_keys,
-        &right_keys,
-        join_type,
-        effective_limit,
-    );
+    let output = if join_type == super::null_aware::NULL_AWARE_ANTI {
+        super::null_aware::not_in_rows(
+            &left_rows,
+            &right_rows,
+            &left_keys,
+            &right_keys,
+            effective_limit,
+        )?
+    } else {
+        merge_sorted(
+            left_rows,
+            right_rows,
+            &left_keys,
+            &right_keys,
+            join_type,
+            effective_limit,
+        )
+    };
     Ok(maps_to_result_with_columns(output, columns))
 }
 

@@ -443,9 +443,13 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             "RollbackToSavepoint",
             "replays Data Plane per-core overlay undo journals",
         )),
-        MetaOp::ResolveTxn { .. } => Err(cluster_only(
-            "ResolveTxn",
-            "folds staged Data Plane write plans into one redo record",
+        MetaOp::ResolveTxnPart { .. } => Err(cluster_only(
+            "ResolveTxnPart",
+            "folds staged Data Plane write plans into one redo record, one part at a time",
+        )),
+        MetaOp::ReadRedoStreamPage { .. } => Err(cluster_only(
+            "ReadRedoStreamPage",
+            "reads a committed chunked redo back from the node's WAL",
         )),
         MetaOp::ApplyTransactionRedo { .. } => Err(cluster_only(
             "ApplyTransactionRedo",

@@ -57,5 +57,6 @@ pub fn minimal_hs() -> HandshakeMsg {
         lite_id: String::new(),
         epoch: 0,
         wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     }
 }

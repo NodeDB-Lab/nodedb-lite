@@ -1,130 +1,74 @@
 // SPDX-License-Identifier: Apache-2.0
-use nodedb_physical::PhysicalTaskVisitor;
-use nodedb_physical::physical_plan::VectorOp;
-use nodedb_sql::VectorPrimaryInsertVisitArgs;
-use nodedb_sql::types::plan::VectorPrimaryInsertIntent;
-use nodedb_types::{RlsWriteCheck, Surrogate};
+//! SQL vector-primary insert statement lowering.
 
 use super::identity::{key_column, row_identity, rows_affected};
 use crate::error::LiteError;
+use crate::query::document_ops::unit::DocumentWriteOptions;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::physical_visitor::LiteDataPlaneVisitor;
+use crate::query::physical_visitor::vector_direct::statement::VectorStatement;
+use crate::query::physical_visitor::vector_direct::{DirectWriteArgs, vector_direct_mutation};
 use crate::query::visitor::adapter::LiteFut;
 use crate::query::visitor::dml::convert_assignments;
 use crate::storage::engine::StorageEngine;
+use nodedb_physical::physical_plan::VectorDirectWriteIntent;
+use nodedb_sql::{VectorPrimaryInsertVisitArgs, types::plan::VectorPrimaryInsertIntent};
+use nodedb_types::Surrogate;
 
-/// Lower `SqlPlan::VectorPrimaryInsert` to one direct write per row, picked
-/// by `intent`: `DirectInsert`, `DirectInsertIfAbsent`, or `DirectUpsert`.
 pub(in crate::query::visitor) fn lower_vector_primary_insert<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     args: VectorPrimaryInsertVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    let VectorPrimaryInsertVisitArgs {
-        collection,
-        field,
-        quantization,
-        storage_dtype,
-        payload_indexes,
-        rows,
-        intent,
-        on_conflict_updates,
-        primary_key,
-    } = args;
-    let key_column = key_column(primary_key);
-    let on_conflict_updates = convert_assignments(on_conflict_updates)?;
-    // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
-    let qualified =
-        nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, collection);
-    let field = field.to_string();
-    let payload_indexes = payload_indexes.to_vec();
-
-    let mut ops = Vec::with_capacity(rows.len());
-    for row in rows {
-        let (pk_bytes, payload) = row_identity(row, key_column)?;
-        // Lite's planner produces no RLS program and no RETURNING projection;
-        // the adapter rejects either if one ever appears.
-        // Lite binds no surrogate to a primary key. Identity is the pk bytes.
-        let op = match intent {
-            VectorPrimaryInsertIntent::Insert => VectorOp::DirectInsert {
-                collection: qualified.clone(),
-                field: field.clone(),
-                surrogate: Surrogate::ZERO,
-                pk_bytes,
-                vector: row.vector.clone(),
-                payload,
-                quantization,
-                storage_dtype,
-                payload_indexes: payload_indexes.clone(),
-                returning: None,
-                rls_filters: Vec::new(),
-            },
-            VectorPrimaryInsertIntent::InsertIfAbsent => VectorOp::DirectInsertIfAbsent {
-                collection: qualified.clone(),
-                field: field.clone(),
-                surrogate: Surrogate::ZERO,
-                pk_bytes,
-                vector: row.vector.clone(),
-                payload,
-                quantization,
-                storage_dtype,
-                payload_indexes: payload_indexes.clone(),
-                returning: None,
-                rls_filters: Vec::new(),
-            },
-            VectorPrimaryInsertIntent::Upsert => VectorOp::DirectUpsert {
-                collection: qualified.clone(),
-                field: field.clone(),
-                surrogate: Surrogate::ZERO,
-                pk_bytes,
-                vector: row.vector.clone(),
-                payload,
-                quantization,
-                storage_dtype,
-                payload_indexes: payload_indexes.clone(),
-                returning: None,
-                rls_filters: Vec::new(),
-                on_conflict_updates: on_conflict_updates.clone(),
-                rls_write_check: RlsWriteCheck::NoPolicyApplies,
-            },
+    let returning = args.returning.cloned();
+    let on_conflict_updates = convert_assignments(args.on_conflict_updates)?;
+    let intent = match args.intent {
+        VectorPrimaryInsertIntent::Insert => VectorDirectWriteIntent::Insert,
+        VectorPrimaryInsertIntent::InsertIfAbsent => VectorDirectWriteIntent::InsertIfAbsent,
+        VectorPrimaryInsertIntent::Upsert => VectorDirectWriteIntent::Upsert,
+    };
+    let command =
+        if matches!(intent, VectorDirectWriteIntent::Upsert) && on_conflict_updates.is_empty() {
+            "UPSERT"
+        } else {
+            "INSERT"
         };
-        ops.push(op);
-    }
-
+    let collection = args.collection.to_owned();
+    let field = args.field.to_owned();
+    let writes = args
+        .rows
+        .iter()
+        .map(|row| {
+            let (pk_bytes, payload) = row_identity(row, key_column(args.primary_key))?;
+            Ok(DirectWriteArgs {
+                collection: args.collection.into(),
+                field: args.field.into(),
+                surrogate: Surrogate::ZERO,
+                pk_bytes,
+                vector: row.vector.clone(),
+                payload,
+                quantization: args.quantization,
+                storage_dtype: args.storage_dtype,
+                intent,
+                on_conflict_updates: on_conflict_updates.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, LiteError>>()?;
     Ok(Box::pin(async move {
-        let mut affected = 0u64;
-        let mut verb: Option<&'static str> = None;
-        for op in ops {
-            let mut phys = LiteDataPlaneVisitor {
-                engine,
-                permit: Some(permit),
-            };
-            let result = phys.vector(&op)?.await?;
-            affected += result.rows_affected;
-            // `UPSERT` (no ON CONFLICT UPDATE arm) is the same verb on every
-            // row; `INSERT`/`UPDATE` (per-row ON CONFLICT outcome) fold to
-            // `INSERT` on a mix, matching Postgres's `INSERT 0 n` tag.
-            if let Some(op_verb) = result.command.as_deref() {
-                verb = Some(match (verb, op_verb) {
-                    (None, v) => static_verb(v),
-                    (Some("INSERT"), "UPDATE") | (Some("UPDATE"), "INSERT") => "INSERT",
-                    (Some(prev), _) => prev,
-                });
-            }
+        let result = vector_direct_mutation(
+            engine,
+            Some(permit),
+            collection,
+            field,
+            VectorStatement::Write(writes),
+            DocumentWriteOptions::sql(command, returning.as_ref()),
+        )
+        .await?;
+        if returning.is_some() {
+            Ok(result)
+        } else {
+            Ok(rows_affected(result.rows_affected, command))
         }
-        Ok(rows_affected(affected, verb.unwrap_or("INSERT")))
     }))
-}
-
-/// `result.command` is a heap `String`; the fold only ever compares it
-/// against a handful of static verb literals, so this maps to a `'static`
-/// copy instead of cloning the string each row.
-fn static_verb(v: &str) -> &'static str {
-    match v {
-        "UPSERT" => "UPSERT",
-        "UPDATE" => "UPDATE",
-        _ => "INSERT",
-    }
 }
 
 #[cfg(test)]

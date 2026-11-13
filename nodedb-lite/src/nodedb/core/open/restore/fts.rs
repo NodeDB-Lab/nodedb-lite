@@ -57,6 +57,7 @@ mod tests {
     use nodedb_types::text_search::TextSearchParams;
     use nodedb_types::{Namespace, Value};
 
+    use crate::nodedb::LockExt;
     use crate::storage::engine::StorageEngine;
     use crate::{Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault};
 
@@ -105,7 +106,23 @@ mod tests {
         .await
         .unwrap();
         db.flush().await.unwrap();
-        assert_eq!(hits(&db, "articles", "retiredtoken").await.len(), 1);
+        assert_eq!(hits(&db, "articles", "retiredtoken").await, vec!["1"]);
+        let live = db
+            .text_search(
+                "articles",
+                "",
+                "retiredtoken",
+                10,
+                TextSearchParams::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(live[0].metadata.get("id"), Some(&Value::Integer(1)));
+        assert_eq!(
+            live[0].metadata.get("body"),
+            Some(&Value::String("retiredtoken".into()))
+        );
         let strict = db.strict_engine();
         strict.delete("articles", &Value::Integer(1)).await.unwrap();
         strict
@@ -120,7 +137,89 @@ mod tests {
 
         let reopened = open(&path).await;
         assert!(hits(&reopened, "articles", "retiredtoken").await.is_empty());
-        assert_eq!(hits(&reopened, "articles", "durabletoken").await.len(), 1);
+        assert_eq!(hits(&reopened, "articles", "durabletoken").await, vec!["2"]);
+        let durable = reopened
+            .text_search(
+                "articles",
+                "",
+                "durabletoken",
+                10,
+                TextSearchParams::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(durable[0].metadata.get("id"), Some(&Value::Integer(2)));
+        assert_eq!(
+            durable[0].metadata.get("body"),
+            Some(&Value::String("durabletoken".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_api_mutations_keep_complete_text_bindings_across_reopen() {
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+        use std::collections::HashMap;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("strict_mutations.db");
+        let db = open(&path).await;
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("a", ColumnType::String).with_primary_key(),
+            ColumnDef::required("b", ColumnType::String).with_primary_key(),
+            ColumnDef::required("body", ColumnType::String),
+        ])
+        .unwrap();
+        db.strict_engine()
+            .create_collection("rows", schema)
+            .await
+            .unwrap();
+        let text = |value: &str| Value::String(value.into());
+        let first_key = Value::Array(vec![text("ab"), text("c")]);
+        let second_key = Value::Array(vec![text("a"), text("bc")]);
+        db.strict_insert("rows", &[text("ab"), text("c"), text("originaltoken")])
+            .await
+            .unwrap();
+        db.strict_insert("rows", &[text("a"), text("bc"), text("retainedtoken")])
+            .await
+            .unwrap();
+        db.strict_crdt_patch(
+            "rows",
+            &first_key,
+            &HashMap::from([("body".into(), text("patchedtoken"))]),
+        )
+        .await
+        .unwrap();
+        assert!(hits(&db, "rows", "originaltoken").await.is_empty());
+        assert_eq!(hits(&db, "rows", "patchedtoken").await, vec!["ab:c"]);
+        assert!(db.strict_delete("rows", &first_key).await.unwrap());
+        assert!(hits(&db, "rows", "patchedtoken").await.is_empty());
+        let expected = db
+            .strict_engine()
+            .get("rows", &second_key)
+            .await
+            .unwrap()
+            .unwrap();
+        db.shutdown().await;
+        drop(db);
+
+        let reopened = open(&path).await;
+        let rows = reopened
+            .text_search(
+                "rows",
+                "",
+                "retainedtoken",
+                10,
+                TextSearchParams::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "a:bc");
+        assert_eq!(rows[0].metadata.get("a"), expected.first());
+        assert_eq!(rows[0].metadata.get("b"), expected.get(1));
+        assert!(hits(&reopened, "rows", "patchedtoken").await.is_empty());
     }
 
     #[tokio::test]
@@ -289,6 +388,11 @@ mod tests {
         }
         let (live, _) = fts_usage(&db);
         assert!(live < limit);
+        let live_surrogates = {
+            let manager = db.fts_state.manager.lock_or_recover();
+            let (_, ids, next) = manager.checkpoint_data();
+            (ids.clone(), next)
+        };
         db.flush().await.unwrap();
         db.shutdown().await;
         drop(db);
@@ -297,6 +401,11 @@ mod tests {
             .await
             .expect("a store that accepted every write must reopen");
         let (restored, _) = fts_usage(&reopened);
+        {
+            let manager = reopened.fts_state.manager.lock_or_recover();
+            let (_, ids, next) = manager.checkpoint_data();
+            assert_eq!((ids, next), (&live_surrogates.0, live_surrogates.1));
+        }
         assert!(
             restored <= live,
             "open charged {restored} bytes, live admitted {live}"

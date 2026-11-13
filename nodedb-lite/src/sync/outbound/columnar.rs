@@ -118,6 +118,10 @@ impl<S: StorageEngine> ColumnarOutbound<S> {
             )
             .await
     }
+    /// Drop every queued batch of `collection`: Origin purged it.
+    pub async fn discard_collection(&self, collection: &str) -> Result<usize, LiteError> {
+        self.queue.discard_collection(collection).await
+    }
     pub async fn clear_in_flight(&self) {
         self.queue.clear_in_flight().await
     }

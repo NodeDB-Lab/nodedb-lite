@@ -109,23 +109,28 @@ impl CrdtEngine {
 
     /// Cold restore and exceptional partial imports enumerate once.
     /// Startup retains O(collection size) transient row-ID allocation.
-    pub(super) fn reconcile_live_collection(&mut self, collection: &str) {
+    /// A row that does not read as a document leaves the index entries as
+    /// they were, and the live-ID set still matches the rows. The error
+    /// returns once both are done.
+    pub(super) fn reconcile_live_collection(&mut self, collection: &str) -> Result<(), LiteError> {
         let ids = self
             .states
             .get(collection)
             .map(|state| state.row_ids(collection))
             .unwrap_or_default();
         let previous = self.remove_live_collection(collection).unwrap_or_default();
-        if let Some(catalog) = &self.indexes {
-            catalog.resync(
+        let indexed = match &self.indexes {
+            Some(catalog) => catalog.resync(
                 collection,
                 previous.iter().chain(ids.iter()).map(String::as_str),
                 |id| {
                     self.read_document(collection, id)
                         .map(|row| crate::index::document::row_value(&row))
+                        .transpose()
                 },
-            );
-        }
+            ),
+            None => Ok(()),
+        };
         for id in ids {
             // Consume the existing enumeration instead of cloning it again.
             if self
@@ -150,9 +155,14 @@ impl CrdtEngine {
                 }
             }
         }
+        indexed
     }
 
-    pub(super) fn reconcile_affected(&mut self, collection: &str, affected: AffectedRows<'_>) {
+    pub(super) fn reconcile_affected(
+        &mut self,
+        collection: &str,
+        affected: AffectedRows<'_>,
+    ) -> Result<(), LiteError> {
         match affected {
             AffectedRows::One(id) => self.sync_indexes(collection, [id]),
             AffectedRows::Collection => self.reconcile_live_collection(collection),
@@ -307,11 +317,17 @@ mod tests {
     fn live_ids_follow_list_edits_and_policy_rejection() {
         let mut engine = CrdtEngine::new(1).unwrap();
         engine.upsert("docs", "*", &fields()).unwrap();
+        let block = |text: &str| {
+            std::collections::HashMap::from([(
+                "text".to_string(),
+                nodedb_types::Value::String(text.into()),
+            )])
+        };
         engine
-            .list_insert("docs", "*", "blocks", 0, &sonic_rs::json!({"text": "a"}))
+            .list_insert("docs", "*", "blocks", 0, &block("a"))
             .unwrap();
         engine
-            .list_insert("docs", "*", "blocks", 1, &sonic_rs::json!({"text": "b"}))
+            .list_insert("docs", "*", "blocks", 1, &block("b"))
             .unwrap();
         engine.list_move("docs", "*", "blocks", 0, 1).unwrap();
         engine.list_delete("docs", "*", "blocks", 0).unwrap();

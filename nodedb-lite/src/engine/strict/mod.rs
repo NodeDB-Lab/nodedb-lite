@@ -4,6 +4,11 @@ pub mod crud;
 pub mod engine;
 pub mod history;
 pub mod indexed;
+pub(crate) mod key;
+#[cfg(test)]
+mod key_tests;
+mod key_validation;
+pub(crate) mod prepared;
 pub mod schema;
 #[cfg(test)]
 mod tests;

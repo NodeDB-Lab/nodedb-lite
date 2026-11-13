@@ -18,7 +18,7 @@ async fn assert_current<S: StorageEngine>(db: &NodeDbLite<S>, expected: &HashMap
         crate::query::document_ops::reads::scan(engine, "docs", 10, 0)
             .await
             .expect("scan"),
-        crate::query::document_ops::reads::range_scan(engine, "docs", Some(b"d1"), Some(b"d1"), 10)
+        crate::query::document_ops::reads::range_scan(engine, "docs", "body", None, None, 10)
             .await
             .expect("range"),
     ] {
@@ -53,7 +53,7 @@ async fn assert_current<S: StorageEngine>(db: &NodeDbLite<S>, expected: &HashMap
     let crdt = engine.crdt.lock().expect("crdt");
     assert_eq!(crdt.scan_documents("docs").len(), 1);
     assert_eq!(
-        crate::index::rebuild::crdt_rows(&crdt, "docs"),
+        crate::index::rebuild::crdt_rows(&crdt, "docs").expect("rows"),
         vec![("d1".into(), Value::Object(expected.clone()))]
     );
 }
@@ -300,7 +300,7 @@ async fn native_text_predicates_target_updates_and_deletes_without_replacing_una
                 .expect("crdt")
                 .read_document("docs", "d1")
                 .as_ref()
-                .map(loro_value_to_ndb_value),
+                .map(|row| loro_value_to_value(row).expect("typed row")),
             Some(Value::Object(expected))
         );
         assert_eq!(native_row_ids(&engine), ids);

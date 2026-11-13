@@ -68,12 +68,12 @@ impl<S: StorageEngine> StrictEngine<S> {
         max_bytes: usize,
     ) -> Result<StrictTextVersionPage, LiteError> {
         let state = self.get_state(collection)?;
-        let prefix = format!("{collection}:");
+        let prefix = super::key::collection_prefix(collection);
         let page = self
             .storage
             .scan_prefix_from_budgeted(
                 Namespace::StrictHistory,
-                prefix.as_bytes(),
+                &prefix,
                 after_key,
                 max_records,
                 max_bytes,
@@ -83,7 +83,10 @@ impl<S: StorageEngine> StrictEngine<S> {
         let versions = page
             .entries
             .into_iter()
-            .map(|(_, bytes)| decode_text_version(&state, collection, &bytes))
+            .map(|(key, bytes)| {
+                super::key_validation::checked_history(&state, collection, &key, &bytes)?;
+                decode_text_version(&state, collection, &bytes)
+            })
             .collect::<Result<_, _>>()?;
         Ok(StrictTextVersionPage { versions, last_key })
     }
@@ -96,12 +99,12 @@ impl<S: StorageEngine> StrictEngine<S> {
         max_bytes: usize,
     ) -> Result<StrictTextPage, LiteError> {
         let state = self.get_state(collection)?;
-        let prefix = format!("{collection}:");
+        let prefix = super::key::collection_prefix(collection);
         let page = self
             .storage
             .scan_prefix_from_budgeted(
                 Namespace::Strict,
-                prefix.as_bytes(),
+                &prefix,
                 after_key,
                 max_records,
                 max_bytes,
@@ -109,7 +112,8 @@ impl<S: StorageEngine> StrictEngine<S> {
             .await?;
         let mut entries = Vec::with_capacity(page.entries.len());
         for (key, bytes) in page.entries {
-            entries.push((key, decode_tuple(&state, &bytes)?));
+            let values = super::key_validation::checked_row(&state, collection, &key, &bytes)?;
+            entries.push((key, values));
         }
         Ok(StrictTextPage { entries })
     }

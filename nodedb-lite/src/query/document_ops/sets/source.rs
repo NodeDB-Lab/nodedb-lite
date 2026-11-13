@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::super::history_reads::{documents_at, history_cut};
 use super::super::is_strict;
-use super::super::reads::loro_value_to_ndb_value;
 use crate::error::LiteError;
+use crate::nodedb::convert::loro_value_to_value;
+use crate::query::document_ops::unit::DocumentTarget;
 use crate::query::engine::LiteQueryEngine;
+#[cfg(test)]
 use crate::query::value_utils::value_to_string;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::SystemTimeScope;
@@ -19,6 +21,7 @@ pub(crate) struct DocumentJoin<'a> {
     pub source_join_col: &'a str,
     /// The system time the source rows are read at.
     pub source_time: SystemTimeScope,
+    pub target_time: SystemTimeScope,
 }
 
 /// Every document of `collection` at `scope`, as `(id, fields)`.
@@ -26,26 +29,96 @@ pub(crate) struct DocumentJoin<'a> {
 /// A current read takes the CRDT or strict store. A read at a cut takes the
 /// collection's history, through [`history_cut`]: a collection that is not
 /// bitemporal answers `LiteError::Unsupported` for one.
-pub(super) async fn documents_at_scope<S: StorageEngine>(
+pub(in crate::query) async fn documents_at_scope<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     scope: SystemTimeScope,
-) -> Result<Vec<(String, HashMap<String, Value>)>, LiteError> {
+) -> Result<Vec<(DocumentTarget, HashMap<String, Value>)>, LiteError> {
     match history_cut(engine, collection, scope, None).await? {
-        Some(cut) => documents_at(engine, collection, cut).await,
-        None => {
-            let ids = collect_ids(engine, collection).await?;
-            let mut documents = Vec::with_capacity(ids.len());
-            for id in ids {
-                let fields = fetch_document_value(engine, collection, &id).await?;
-                documents.push((id, fields));
-            }
-            Ok(documents)
-        }
+        Some(cut) => documents_at(engine, collection, cut)
+            .await?
+            .into_iter()
+            .map(|(id, fields)| {
+                let target = selected_target(engine, collection, id, &fields)?;
+                Ok((target, fields))
+            })
+            .collect(),
+        None => current_documents(engine, collection).await,
     }
 }
 
+/// Read each visible row once, preserving the public document identity projection.
+async fn current_documents<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+) -> Result<Vec<(DocumentTarget, HashMap<String, Value>)>, LiteError> {
+    if is_strict(engine, collection) {
+        let schema = engine
+            .strict
+            .schema(collection)
+            .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
+        return engine
+            .strict
+            .list_rows(collection)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let id = DocumentTarget::StrictKey(engine.strict.key_from_row(collection, &row)?);
+                Ok((
+                    id,
+                    schema
+                        .columns
+                        .iter()
+                        .zip(row)
+                        .map(|(column, value)| (column.name.clone(), value))
+                        .collect(),
+                ))
+            })
+            .collect();
+    }
+    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    crdt.list_ids(collection)
+        .into_iter()
+        .map(|id| {
+            let row = crdt
+                .read_document(collection, &id)
+                .ok_or_else(|| LiteError::Corrupted {
+                    detail: format!("visible document '{collection}/{id}' has no stored body"),
+                })?;
+            let Value::Object(mut fields) = loro_value_to_value(&row)? else {
+                return Err(LiteError::Corrupted {
+                    detail: format!("document '{collection}/{id}' is not an object"),
+                });
+            };
+            fields
+                .entry("id".into())
+                .or_insert_with(|| Value::String(id.clone()));
+            Ok((id.into(), fields))
+        })
+        .collect()
+}
+
+fn selected_target<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    id: String,
+    fields: &HashMap<String, Value>,
+) -> Result<DocumentTarget, LiteError> {
+    let Some(schema) = engine.strict.schema(collection) else {
+        return Ok(id.into());
+    };
+    let row = schema
+        .columns
+        .iter()
+        .map(|column| fields.get(&column.name).cloned().unwrap_or(Value::Null))
+        .collect::<Vec<_>>();
+    Ok(DocumentTarget::StrictKey(
+        engine.strict.key_from_row(collection, &row)?,
+    ))
+}
+
 /// Scan a collection and return all document IDs.
+#[cfg(test)]
 pub(in crate::query) async fn collect_ids_pub<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -54,6 +127,7 @@ pub(in crate::query) async fn collect_ids_pub<S: StorageEngine>(
 }
 
 /// Fetch a document as a field map — public for query-layer callers.
+#[cfg(test)]
 pub(in crate::query) async fn fetch_document_value_pub<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -62,6 +136,7 @@ pub(in crate::query) async fn fetch_document_value_pub<S: StorageEngine>(
     fetch_document_value(engine, collection, doc_id).await
 }
 
+#[cfg(test)]
 pub(super) async fn collect_ids<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -94,6 +169,7 @@ pub(super) async fn collect_ids<S: StorageEngine>(
 }
 
 /// Fetch a document as a field map (String → Value).
+#[cfg(test)]
 pub(super) async fn fetch_document_value<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -104,7 +180,22 @@ pub(super) async fn fetch_document_value<S: StorageEngine>(
             .strict
             .schema(collection)
             .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
-        let pk = Value::String(doc_id.to_string());
+        let column = schema
+            .columns
+            .iter()
+            .find(|column| column.primary_key)
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("strict collection '{collection}' has no primary key"),
+            })?;
+        let pk = crate::query::engine_read::parse_pk_value(doc_id, &column.column_type);
+        if matches!(pk, Value::Null) || !column.column_type.accepts(&pk) {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "identity '{doc_id}' does not match primary key '{}'",
+                    column.name
+                ),
+            });
+        }
         match engine.strict.get(collection, &pk).await? {
             Some(row) => {
                 let map = schema
@@ -119,36 +210,18 @@ pub(super) async fn fetch_document_value<S: StorageEngine>(
         }
     } else {
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        match crdt.read(collection, doc_id) {
-            Some(val) => match loro_value_to_ndb_value(&val) {
-                Value::Object(map) => Ok(map),
-                _ => Ok(HashMap::new()),
+        match crdt.read_document(collection, doc_id) {
+            Some(val) => match loro_value_to_value(&val)? {
+                Value::Object(mut map) => {
+                    map.entry("id".into())
+                        .or_insert_with(|| Value::String(doc_id.to_owned()));
+                    Ok(map)
+                }
+                _ => Err(LiteError::Corrupted {
+                    detail: format!("document '{collection}/{doc_id}' is not an object"),
+                }),
             },
             None => Ok(HashMap::new()),
         }
     }
-}
-
-/// Build a join map of `collection` read at `scope`: join_col_value →
-/// document field map.
-pub(super) async fn build_join_map<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    join_col: &str,
-    scope: SystemTimeScope,
-) -> Result<HashMap<String, HashMap<String, Value>>, LiteError> {
-    let documents = documents_at_scope(engine, collection, scope).await?;
-    let mut map: HashMap<String, HashMap<String, Value>> = HashMap::with_capacity(documents.len());
-    for (_, doc) in documents {
-        if let Some(key_val) = doc.get(join_col) {
-            let key = value_to_string(key_val);
-            map.insert(key, doc);
-        }
-    }
-    Ok(map)
-}
-
-/// Extract a field value from a document map as a String, returning None if absent.
-pub(super) fn extract_field_str(doc: &HashMap<String, Value>, field: &str) -> Option<String> {
-    doc.get(field).map(value_to_string)
 }

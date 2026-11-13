@@ -139,6 +139,49 @@ impl StorageEngine for InterruptedStorage {
     async fn delete(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
         self.inner.delete(ns, key).await
     }
+    async fn scan_prefix_from_budgeted(
+        &self,
+        ns: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+        self.payload_scans.fetch_add(1, Ordering::SeqCst);
+        let excluded = {
+            let mut target = self.scan_error.lock_or_recover();
+            if *target == Some(ns) {
+                target.take();
+                true
+            } else {
+                false
+            }
+        };
+        if excluded {
+            return Err(LiteError::Storage {
+                detail: "injected drain storage error".into(),
+            });
+        }
+        let result = self
+            .inner
+            .scan_prefix_from_budgeted(ns, prefix, after_key, max_records, max_bytes)
+            .await;
+        let pause = {
+            let mut target = self.pause_scan_after.lock_or_recover();
+            if *target == Some(ns) {
+                target.take();
+                true
+            } else {
+                false
+            }
+        };
+        if pause {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        result
+    }
+
     async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError> {
         self.payload_scans.fetch_add(1, Ordering::SeqCst);
         self.inner.scan_prefix(ns, prefix).await
@@ -230,4 +273,46 @@ impl StorageEngine for InterruptedStorage {
         self.payload_scans.fetch_add(1, Ordering::SeqCst);
         self.inner.scan_range_bounded(ns, start, end, limit).await
     }
+}
+
+#[tokio::test]
+async fn bounded_continuation_preserves_scan_interruptions_and_counts() {
+    use crate::storage::engine::PrefixScanLimit;
+
+    let storage = InterruptedStorage::new().await;
+    let ns = Namespace::FtsIndexPending;
+    for key in [b"p1", b"p2", b"p3"] {
+        storage.inner.put(ns, key, b"v").await.unwrap();
+    }
+    *storage.scan_error.lock_or_recover() = Some(ns);
+    assert!(matches!(
+        storage.scan_prefix_from_budgeted(ns, b"p", None, 1, 3).await,
+        Err(LiteError::Storage { detail }) if detail == "injected drain storage error"
+    ));
+    assert!(storage.scan_error.lock_or_recover().is_none());
+    assert_eq!(storage.payload_scans.load(Ordering::SeqCst), 1);
+
+    *storage.pause_scan_after.lock_or_recover() = Some(ns);
+    let scan = storage.scan_prefix_from_budgeted(ns, b"p", Some(b"p1"), 1, 3);
+    let release = async {
+        storage.entered.notified().await;
+        assert!(storage.pause_scan_after.lock_or_recover().is_none());
+        assert_eq!(storage.payload_scans.load(Ordering::SeqCst), 2);
+        storage.resume.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(scan, release)
+    })
+    .await
+    .unwrap();
+    let batch = result.unwrap();
+    assert_eq!(batch.entries, vec![(b"p2".to_vec(), b"v".to_vec())]);
+    assert_eq!(batch.limit, Some(PrefixScanLimit::Records));
+    assert!(matches!(
+        storage
+            .scan_prefix_from_budgeted(ns, b"p", Some(b"p1"), 1, 2)
+            .await,
+        Err(LiteError::Backpressure { .. })
+    ));
+    assert_eq!(storage.payload_scans.load(Ordering::SeqCst), 3);
 }

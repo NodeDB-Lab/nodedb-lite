@@ -10,6 +10,7 @@ use nodedb_crs::CrsContext;
 use nodedb_types::value::Value;
 
 use crate::engine::crdt::CrdtRowWrite;
+use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_value;
 
 use super::catalog::IndexDef;
@@ -119,8 +120,9 @@ fn folded_probe_value(value: &Value) -> Cow<'_, Value> {
     }
 }
 
-/// A CRDT row as a document value.
-pub(crate) fn row_value(row: &LoroValue) -> Value {
+/// A CRDT row as a document value. A Loro binary that is not a tagged value
+/// is a `DataException`.
+pub(crate) fn row_value(row: &LoroValue) -> Result<Value, LiteError> {
     loro_value_to_value(row)
 }
 
@@ -130,15 +132,15 @@ pub(crate) fn predicted_row(
     base: Option<Value>,
     mode: CrdtRowWrite,
     fields: &[(&str, LoroValue)],
-) -> Value {
+) -> Result<Value, LiteError> {
     let mut map = match (mode, base) {
         (CrdtRowWrite::SetFields, Some(Value::Object(map))) => map,
         _ => std::collections::HashMap::with_capacity(fields.len()),
     };
     for (name, value) in fields {
-        map.insert((*name).to_string(), loro_value_to_value(value));
+        map.insert((*name).to_string(), loro_value_to_value(value)?);
     }
-    Value::Object(map)
+    Ok(Value::Object(map))
 }
 
 #[cfg(test)]

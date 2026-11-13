@@ -21,6 +21,13 @@ use crate::engine::vector::spans::VectorSpans;
 use crate::storage::engine::StorageEngine;
 
 pub struct VectorState<S: StorageEngine> {
+    pub(crate) preparation: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) prepared_memory: Mutex<
+        HashMap<
+            crate::engine::vector::VectorIndexKey,
+            crate::engine::vector::prepared_source::RetainedVectorMemory,
+        >,
+    >,
     pub(crate) sidecar_revisions: Mutex<
         HashMap<
             crate::engine::vector::VectorIndexKey,
@@ -70,7 +77,7 @@ pub struct VectorState<S: StorageEngine> {
     ///
     /// This is a NEGATIVE cache for the load path only. It is not consulted once
     /// the collection is present in `hnsw_indices`, so a later insert (which
-    /// creates the index through `resident::lock_resident_or_create`) resolves
+    /// creates the index through `resident::lock_after_source_write`) resolves
     /// the collection normally without anything here needing to be cleared.
     pub(crate) unloadable: Mutex<HashSet<crate::engine::vector::VectorIndexKey>>,
     /// Index keys eviction dropped from `hnsw_indices` after writing their
@@ -106,6 +113,8 @@ pub struct RestoredVectorState<S: StorageEngine> {
 impl<S: StorageEngine> VectorState<S> {
     pub fn new(storage: Arc<S>, search_ef: usize, memory: ScopedMemory) -> Self {
         Self {
+            preparation: Arc::new(tokio::sync::Mutex::new(())),
+            prepared_memory: Mutex::new(HashMap::new()),
             sidecar_revisions: Mutex::new(HashMap::new()),
             graph_revisions: Mutex::new(HashMap::new()),
             index_configs: Mutex::new(HashMap::new()),
@@ -148,6 +157,8 @@ impl<S: StorageEngine> VectorState<S> {
             })
             .collect();
         Self {
+            preparation: Arc::new(tokio::sync::Mutex::new(())),
+            prepared_memory: Mutex::new(HashMap::new()),
             sidecar_revisions: Mutex::new(HashMap::new()),
             graph_revisions: Mutex::new(graph_revisions),
             index_configs: Mutex::new(restored.configs),

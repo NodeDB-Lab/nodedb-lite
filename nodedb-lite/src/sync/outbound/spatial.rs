@@ -381,6 +381,35 @@ impl<S: StorageEngine> SpatialOutbound<S> {
         self.in_flight_deletes_map.lock().await.remove(&batch_id)
     }
 
+    /// Drop every staged and queued insert and delete of `collection`, and
+    /// their in-flight records: Origin purged it. Returns the number dropped
+    /// from the durable queues.
+    pub async fn discard_collection(&self, collection: &str) -> Result<usize, LiteError> {
+        self.staging_inserts
+            .retain(|entry| entry.collection != collection);
+        self.staging_deletes
+            .retain(|entry| entry.collection != collection);
+        let inserts = self
+            .durable_inserts
+            .discard_collection::<PendingSpatialInsert>(collection)
+            .await?;
+        let deletes = self
+            .durable_deletes
+            .discard_collection::<PendingSpatialDelete>(collection)
+            .await?;
+        {
+            let mut in_flight = self.in_flight_inserts.lock().await;
+            for batch_id in &inserts {
+                in_flight.remove(batch_id);
+            }
+        }
+        let mut in_flight = self.in_flight_deletes_map.lock().await;
+        for batch_id in &deletes {
+            in_flight.remove(batch_id);
+        }
+        Ok(inserts.len() + deletes.len())
+    }
+
     /// Clear all in-flight records on reconnect so entries are re-drained.
     pub async fn clear_in_flight(&self) {
         self.in_flight_inserts.lock().await.clear();

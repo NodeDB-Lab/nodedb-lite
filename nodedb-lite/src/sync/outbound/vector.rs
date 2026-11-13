@@ -8,6 +8,8 @@ mod ack;
 mod admission;
 #[path = "vector/counts.rs"]
 mod counts;
+#[path = "vector/prepared.rs"]
+mod prepared;
 #[path = "vector/recovery.rs"]
 mod recovery;
 #[path = "vector/state.rs"]
@@ -17,6 +19,7 @@ mod transport;
 #[path = "vector/types.rs"]
 mod types;
 
+pub use prepared::PreparedVectorBatch;
 pub use state::VectorOutbound;
 pub use types::{PendingVectorDelete, PendingVectorInsert, PendingVectorOperation};
 
@@ -38,3 +41,7 @@ mod lifecycle_tests;
 #[cfg(test)]
 #[path = "vector/counts_tests.rs"]
 mod counts_tests;
+
+#[cfg(test)]
+#[path = "vector/prepared_tests.rs"]
+mod prepared_tests;

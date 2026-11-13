@@ -53,7 +53,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         .crdt
                         .lock_or_recover()
                         .read_document(&collection, &id)
-                        .map(|value| loro_value_to_document(&id, &value).fields);
+                        .map(|value| loro_value_to_document(&id, &value).map(|doc| doc.fields))
+                        .transpose()?;
                     if let Some(fields) = fields {
                         self.sparse_state
                             .manager

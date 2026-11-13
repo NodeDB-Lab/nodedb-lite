@@ -30,7 +30,32 @@ pub async fn ingest<S: StorageEngine>(
     wal_lsn: Option<u64>,
     surrogates: &[nodedb_types::Surrogate],
 ) -> Result<(QueryResult, Vec<ParsedSample>), LiteError> {
+    ingest_with_options(
+        engine,
+        collection,
+        payload,
+        format,
+        wal_lsn,
+        surrogates,
+        crate::query::document_ops::unit::DocumentWriteOptions::local("INSERT"),
+    )
+    .await
+}
+
+pub(crate) async fn ingest_with_options<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    payload: &[u8],
+    format: &str,
+    wal_lsn: Option<u64>,
+    surrogates: &[nodedb_types::Surrogate],
+    options: crate::query::document_ops::unit::DocumentWriteOptions<'_>,
+) -> Result<(QueryResult, Vec<ParsedSample>), LiteError> {
     engine.fts_state.commits.check_available()?;
+    let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+        collection,
+        options.write_check,
+    )?;
     let time_key = declared_time_key(engine, collection)?;
     let samples = decode_payload(payload, format, time_key.as_deref())?;
     let _ = surrogates;
@@ -40,22 +65,8 @@ pub async fn ingest<S: StorageEngine>(
         &engine.fts_state.commits,
     )
     .await?;
-    if wal_lsn.is_some_and(|lsn| prepared.candidate.contains_lsn(collection, lsn)) {
-        return Ok((insert_result(0), Vec::new()));
-    }
-    for (metric, tags, sample) in &samples {
-        prepared
-            .candidate
-            .ingest_metric(collection, metric, tags.clone(), *sample);
-    }
-    if let Some(lsn) = wal_lsn {
-        prepared.candidate.record_lsn(collection, lsn);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut queues = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(outbound) = &engine.timeseries_outbound {
-        let (columns, rows) = match engine.columnar.schema(collection)? {
+    let (columns, rows): (Vec<String>, Vec<Vec<Value>>) =
+        match engine.columnar.schema(collection)? {
             Some(schema) => (
                 schema
                     .columns
@@ -83,9 +94,48 @@ pub async fn ingest<S: StorageEngine>(
                     .collect(),
             ),
         };
-        if !rows.is_empty() {
-            queues.push(outbound.prepare_rows(collection, columns, rows).await?);
-        }
+    let images = rows
+        .iter()
+        .map(|row| Value::Object(columns.iter().cloned().zip(row.iter().cloned()).collect()))
+        .collect::<Vec<_>>();
+    let crs = engine.crs_context();
+    if wal_lsn.is_some_and(|lsn| prepared.candidate.contains_lsn(collection, lsn)) {
+        let result = crate::query::document_ops::returning::prepare_result_ordered(
+            engine,
+            &[],
+            options,
+            0,
+            &crs,
+            &columns,
+        )?;
+        return Ok((result, Vec::new()));
+    }
+    for image in &images {
+        policy.admit(image, &crs)?;
+    }
+    let result = crate::query::document_ops::returning::prepare_result_ordered(
+        engine,
+        &images,
+        options,
+        samples.len() as u64,
+        &crs,
+        &columns,
+    )?;
+    for (metric, tags, sample) in &samples {
+        prepared
+            .candidate
+            .ingest_metric(collection, metric, tags.clone(), *sample);
+    }
+    if let Some(lsn) = wal_lsn {
+        prepared.candidate.record_lsn(collection, lsn);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut queues = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(outbound) = &engine.timeseries_outbound
+        && !rows.is_empty()
+    {
+        queues.push(outbound.prepare_rows(collection, columns, rows).await?);
     }
     prepared
         .commit(
@@ -96,16 +146,7 @@ pub async fn ingest<S: StorageEngine>(
             Arc::clone(&engine.governor),
         )
         .await?;
-    Ok((insert_result(samples.len() as u64), samples))
-}
-
-fn insert_result(rows_affected: u64) -> QueryResult {
-    QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected,
-        command: Some("INSERT".into()),
-    }
+    Ok((result, samples))
 }
 
 /// The `TIME_KEY` a timeseries-profile collection declares. `None` for a

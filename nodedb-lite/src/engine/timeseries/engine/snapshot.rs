@@ -76,11 +76,14 @@ impl TimeseriesEngine {
         Ok(())
     }
 
+    /// Charge the resident buffers and catalog of a restored engine. The
+    /// checkpoint encoding is not resident after restore, so it is not
+    /// charged: an empty engine holds no memory.
     pub(crate) fn account_restored(
         &mut self,
         governor: Arc<nodedb_mem::MemoryGovernor>,
     ) -> Result<(), LiteError> {
-        self.reserve_source_memory(governor, self.checkpoint()?.len())
+        self.reserve_source_memory(governor, 0)
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -100,7 +100,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     let Some(loro_val) = crdt.read(crdt_coll, &id) else {
                         continue;
                     };
-                    let doc = loro_value_to_document(&id, &loro_val);
+                    let doc = loro_value_to_document(&id, &loro_val)?;
                     let (Some(src), Some(dst), Some(label)) = (
                         doc.get_str("src").map(str::to_owned),
                         doc.get_str("dst").map(str::to_owned),
@@ -135,7 +135,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     // them) don't outlive this loop iteration, but the
                     // rewrite must survive into the mutation passes below.
                     let fields: Vec<(String, loro::LoroValue)> =
-                        edge_crdt_fields(&from, &to, &label, &properties)
+                        edge_crdt_fields(&from, &to, &label, &properties)?
                             .into_iter()
                             .map(|(k, v)| (k.to_owned(), v))
                             .collect();

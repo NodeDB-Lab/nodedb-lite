@@ -251,6 +251,17 @@ pub(super) fn hash_join_into(
     stage: &mut super::emission::JoinEmission<'_, '_>,
     emit: &mut impl FnMut(HashMap<String, Value>) -> bool,
 ) -> Result<(), LiteError> {
+    if stage.join_type() == super::null_aware::NULL_AWARE_ANTI {
+        return super::null_aware::hash_join_into(
+            build,
+            probe,
+            build_keys,
+            probe_keys,
+            right_alias,
+            stage,
+            emit,
+        );
+    }
     let mut buckets: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
     for (index, row) in build.iter().enumerate() {
         if let Some(key) = encoded_join_key(row, build_keys)? {
@@ -305,7 +316,7 @@ pub(super) fn hash_join_into(
     Ok(())
 }
 
-fn encoded_join_key(
+pub(in crate::query) fn encoded_join_key(
     row: &HashMap<String, Value>,
     keys: &[String],
 ) -> Result<Option<Vec<u8>>, LiteError> {

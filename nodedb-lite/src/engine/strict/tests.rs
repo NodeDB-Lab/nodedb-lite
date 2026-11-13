@@ -1,6 +1,6 @@
 //! Tests for the strict document engine.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use nodedb_types::Namespace;
@@ -14,13 +14,13 @@ use super::engine::StrictEngine;
 
 /// In-memory storage for tests.
 struct MemStorage {
-    data: tokio::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+    data: tokio::sync::Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl MemStorage {
     fn new() -> Self {
         Self {
-            data: tokio::sync::Mutex::new(HashMap::new()),
+            data: tokio::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -49,6 +49,58 @@ impl StorageEngine for MemStorage {
         let mut data = self.data.lock().await;
         data.remove(&Self::make_key(ns, key));
         Ok(())
+    }
+
+    async fn scan_prefix_from_budgeted(
+        &self,
+        ns: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+        use crate::storage::engine::{
+            PrefixScan, PrefixScanLimit, check_prefix_cursor, prefix_scan_budget_error,
+        };
+
+        if max_records == 0 {
+            return Ok(PrefixScan::default());
+        }
+        check_prefix_cursor(prefix, after_key)?;
+        let data = self.data.lock().await;
+        let start = Self::make_key(ns, after_key.unwrap_or(prefix));
+        let mut result = PrefixScan::default();
+        let mut bytes = 0usize;
+        for (stored_key, value) in data.range(start..) {
+            if stored_key.first().copied() != Some(ns as u8) {
+                break;
+            }
+            let key = &stored_key[1..];
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if after_key.is_some_and(|after| key <= after) {
+                continue;
+            }
+            if result.entries.len() == max_records {
+                result.limit = Some(PrefixScanLimit::Records);
+                break;
+            }
+            let next_bytes = key
+                .len()
+                .checked_add(value.len())
+                .and_then(|size| bytes.checked_add(size));
+            let Some(next_bytes) = next_bytes.filter(|size| *size <= max_bytes) else {
+                if result.entries.is_empty() {
+                    return Err(prefix_scan_budget_error(prefix, after_key, max_bytes));
+                }
+                result.limit = Some(PrefixScanLimit::Bytes);
+                break;
+            };
+            bytes = next_bytes;
+            result.entries.push((key.to_vec(), value.clone()));
+        }
+        Ok(result)
     }
 
     async fn scan_prefix(
@@ -508,9 +560,9 @@ async fn batch_insert() {
 /// The history entries of `collection`: each key's primary-key suffix and
 /// whether the entry is a birth entry of a current row.
 async fn history_entries(storage: &MemStorage, collection: &str) -> Vec<(Vec<u8>, bool)> {
-    let prefix = format!("{collection}:");
+    let prefix = super::key::collection_prefix(collection);
     let mut entries: Vec<(Vec<u8>, bool)> = storage
-        .scan_prefix(Namespace::StrictHistory, prefix.as_bytes())
+        .scan_prefix(Namespace::StrictHistory, &prefix)
         .await
         .expect("scan history")
         .into_iter()

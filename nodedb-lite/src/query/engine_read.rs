@@ -14,9 +14,10 @@ use nodedb_types::value::Value;
 
 use nodedb_sql::temporal::{TemporalScope, ValidTime};
 
+use super::coerce::{sql_value_to_string, sql_value_to_value};
 use super::document_ops::history_reads;
 use super::document_rows;
-use super::engine::{LiteQueryEngine, sql_value_to_string, sql_value_to_value};
+use super::engine::LiteQueryEngine;
 use super::kv_ops::sql_read::{kv_key_bytes, kv_select_all, kv_select_key};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -144,6 +145,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         collection: &str,
         engine: &EngineType,
     ) -> Result<QueryResult, LiteError> {
+        if let Some(result) =
+            super::document_ops::reads_vector_primary::read(self, collection, None).await?
+        {
+            return Ok(result);
+        }
         match engine {
             EngineType::DocumentSchemaless => {
                 // For bitemporal collections the Loro snapshot may lag storage
@@ -239,6 +245,25 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         key_column: &str,
         key: &SqlValue,
     ) -> Result<QueryResult, LiteError> {
+        if let Some(mut result) =
+            super::document_ops::reads_vector_primary::read(self, collection, None).await?
+        {
+            let column = result
+                .columns
+                .iter()
+                .position(|column| column == key_column)
+                .ok_or_else(|| LiteError::BadRequest {
+                    detail: format!(
+                        "vector-primary collection '{collection}' has no key column '{key_column}'"
+                    ),
+                })?;
+            let wanted = sql_value_to_value(key)?;
+            result.rows.retain(|row| {
+                row.get(column)
+                    .is_some_and(|value| compare_values(value, &wanted) == Ordering::Equal)
+            });
+            return Ok(result);
+        }
         let key_str = sql_value_to_string(key);
         match engine {
             EngineType::DocumentSchemaless => {
@@ -287,17 +312,38 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     .schema(collection)
                     .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
                 let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-                // The PK column type determines how to parse the key string.
-                let pk_col = schema
+                let column_index = schema
                     .columns
                     .iter()
-                    .find(|c| c.primary_key)
+                    .position(|column| column.name == key_column)
                     .ok_or_else(|| LiteError::BadRequest {
                         detail: format!(
-                            "strict collection '{collection}' has no primary key column"
+                            "collection '{collection}' has no key column '{key_column}'"
                         ),
                     })?;
-                let pk_value = parse_pk_value(&key_str, &pk_col.column_type);
+                let column = &schema.columns[column_index];
+                let pk_value = super::coerce::coerce_sql_value(key, &column.column_type)?;
+                if schema
+                    .columns
+                    .iter()
+                    .filter(|column| column.primary_key)
+                    .count()
+                    != 1
+                    || !column.primary_key
+                {
+                    let mut rows = self.strict.list_rows(collection).await?;
+                    rows.retain(|row| {
+                        row.get(column_index).is_some_and(|value| {
+                            compare_values(value, &pk_value) == Ordering::Equal
+                        })
+                    });
+                    return Ok(QueryResult {
+                        columns,
+                        rows,
+                        rows_affected: 0,
+                        command: None,
+                    });
+                }
                 match self.strict.get(collection, &pk_value).await? {
                     Some(values) => Ok(QueryResult {
                         columns,
@@ -326,7 +372,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                             "collection '{collection}' has no key column '{key_column}'"
                         ),
                     })?;
-                let wanted = sql_value_to_value(key);
+                let wanted = sql_value_to_value(key)?;
                 result.rows.retain(|row| {
                     row.get(column)
                         .is_some_and(|v| compare_values(v, &wanted) == Ordering::Equal)

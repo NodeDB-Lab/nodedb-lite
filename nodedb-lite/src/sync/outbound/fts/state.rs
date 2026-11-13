@@ -90,6 +90,8 @@ pub(super) struct Shared {
     pub io: Arc<AsyncMutex<()>>,
     pub changed: Notify,
     pub lifecycle: Arc<RwLock<()>>,
+    #[cfg(test)]
+    pub publication_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// FTS admission preserves one index/delete order while source writes await IO.
@@ -115,9 +117,16 @@ impl<S: StorageEngine> FtsOutbound<S> {
                 io: Arc::new(AsyncMutex::new(())),
                 changed: Notify::new(),
                 lifecycle: Arc::new(RwLock::new(())),
+                #[cfg(test)]
+                publication_hook: Mutex::new(None),
             }),
         })
     }
+    #[cfg(test)]
+    pub(super) fn set_publication_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.shared.publication_hook.lock_or_recover() = Some(Box::new(hook));
+    }
+
     pub fn seal(&self) {
         self.shared.state.lock_or_recover().sealed = true;
         self.shared.changed.notify_waiters();

@@ -103,32 +103,30 @@ pub async fn insert<S: StorageEngine>(
     let _ = surrogates;
     let mut prepared = engine.columnar.prepare_mutation(collection).await?;
     let inserted_rows = if matches!(intent, ColumnarInsertIntent::Put) {
-        let mut written = Vec::with_capacity(rows.len());
-        for (index, row_values) in rows.into_iter().enumerate() {
-            let merged = prepared
-                .upsert_with(
-                    engine.storage.as_ref(),
-                    collection,
-                    &row_values,
-                    Some(first_stamp.saturating_add(index as i64)),
-                    |stored| match stored.filter(|_| !on_conflict_updates.is_empty()) {
-                        Some(existing) => {
-                            let incoming_obj = row_to_object(&col_names, &row_values);
-                            apply_conflict_updates(
-                                existing.to_vec(),
-                                &incoming_obj,
-                                on_conflict_updates,
-                                &effective_schema.columns,
-                                &engine.crs_context(),
-                            )
-                        }
-                        None => Ok(row_values.clone()),
-                    },
-                )
-                .await?;
-            written.push(merged);
-        }
-        written
+        // One candidate resolves the batch: a later row sees an earlier one,
+        // row `i` stamps `first_stamp + i`, and a stamp past i64 is refused
+        // before any row changes.
+        prepared
+            .upsert_batch_with(
+                engine.storage.as_ref(),
+                collection,
+                &rows,
+                Some(first_stamp),
+                |_, row_values, stored| match stored.filter(|_| !on_conflict_updates.is_empty()) {
+                    Some(existing) => {
+                        let incoming_obj = row_to_object(&col_names, row_values);
+                        apply_conflict_updates(
+                            existing.to_vec(),
+                            &incoming_obj,
+                            on_conflict_updates,
+                            &effective_schema.columns,
+                            &engine.crs_context(),
+                        )
+                    }
+                    None => Ok(row_values.to_vec()),
+                },
+            )
+            .await?
     } else {
         prepared.insert_rows(
             collection,

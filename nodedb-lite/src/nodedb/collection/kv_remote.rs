@@ -138,7 +138,7 @@ mod tests {
         let db = open_db_with_kv("cfg").await;
         db.kv_put("cfg", "local", b"v1").await.expect("local put");
 
-        let row = kv_row_msgpack("remote", b"v1");
+        let row = kv_row_msgpack("remote", b"v1").expect("row");
         db.apply_remote_row("cfg", "remote", &row, false)
             .await
             .expect("apply row");
@@ -152,7 +152,7 @@ mod tests {
     #[tokio::test]
     async fn a_pushed_kv_row_is_durable_without_a_flush() {
         let db = open_db_with_kv("cfg").await;
-        let row = kv_row_msgpack("k", b"v1");
+        let row = kv_row_msgpack("k", b"v1").expect("row");
         db.apply_remote_row("cfg", "k", &row, false)
             .await
             .expect("apply row");
@@ -203,7 +203,8 @@ mod tests {
             nodedb_query::msgpack_scan::KvBodyShape::Map,
         )
         .expect("origin body");
-        db.apply_remote_row("cfg", "t", &kv_row_msgpack("t", &origin_body), false)
+        let row = kv_row_msgpack("t", &origin_body).expect("row");
+        db.apply_remote_row("cfg", "t", &row, false)
             .await
             .expect("apply row");
 
@@ -222,7 +223,7 @@ mod tests {
     #[tokio::test]
     async fn a_pushed_row_for_a_kv_collection_stays_out_of_the_crdt_log() {
         let db = open_db_with_kv("cfg").await;
-        let row = kv_row_msgpack("k", b"v1");
+        let row = kv_row_msgpack("k", b"v1").expect("row");
         db.apply_remote_row("cfg", "k", &row, false)
             .await
             .expect("apply row");

@@ -40,10 +40,13 @@ use super::document::row_value;
 use super::store::IndexCatalog;
 
 /// Every current row of a collection held in the CRDT store.
-pub(crate) fn crdt_rows(crdt: &CrdtEngine, collection: &str) -> Vec<(String, Value)> {
+pub(crate) fn crdt_rows(
+    crdt: &CrdtEngine,
+    collection: &str,
+) -> Result<Vec<(String, Value)>, LiteError> {
     crdt.scan_documents(collection)
         .into_iter()
-        .map(|(id, row)| (id, row_value(&row)))
+        .map(|(id, row)| Ok((id, row_value(&row)?)))
         .collect()
 }
 
@@ -57,10 +60,8 @@ async fn history_rows<S: StorageEngine>(
         let row = if body.is_empty() {
             Value::Object(Default::default())
         } else {
-            nodedb_types::json_msgpack::value_from_msgpack(&body).map_err(|e| {
-                LiteError::Serialization {
-                    detail: format!("live version of '{collection}'/'{id}' does not decode: {e}"),
-                }
+            nodedb_types::decode_object(&body).map_err(|e| LiteError::Serialization {
+                detail: format!("live version of '{collection}'/'{id}' does not decode: {e}"),
             })?
         };
         rows.push((id, row));
@@ -147,7 +148,7 @@ async fn build_document_index<S: StorageEngine>(
     registry.check_available()?;
     let crdt = crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
     registry.check_available()?;
-    let rows = crdt_rows(&crdt, &def.collection);
+    let rows = crdt_rows(&crdt, &def.collection)?;
     let (built, _flushed_later) = catalog.install(def, rows)?;
     Ok(built)
 }

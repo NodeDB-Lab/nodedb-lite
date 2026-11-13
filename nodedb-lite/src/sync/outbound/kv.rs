@@ -30,9 +30,10 @@ use super::durable_queue::{
     encode_payload,
 };
 use crate::error::LiteError;
-use crate::query::kv_ops::body::decode_kv_map;
+use crate::query::kv_ops::body::kv_row_bytes;
 use crate::storage::engine::StorageEngine;
 use crate::sync::stream_seq::{PendingStamp, StreamSeqTracker};
+use nodedb_query::msgpack_scan::{KvBodyShape, kv_body_shape};
 use nodedb_types::sync::wire::EngineKind;
 
 /// The write a [`PendingKvWrite`] carries.
@@ -71,13 +72,16 @@ impl PendingKvOp {
 
     /// A put of the stored body `body` at `key`.
     ///
-    /// A map body is a typed row, sent as its columns with the key added. A
-    /// raw body is a raw value. A map-shaped body that does not decode is a
-    /// `Serialization` error.
+    /// A map or native body is a typed row, sent as the `{key, value…}` row
+    /// Origin presents for it: a native body stays native, so every typed
+    /// column reaches Origin with its type. A raw body is a raw value.
     pub fn put_stored(key: &[u8], body: &[u8], expire_at_ms: u64) -> Result<Self, LiteError> {
-        match decode_kv_map(body)? {
-            Some(columns) => Self::put_row(key, columns, expire_at_ms),
-            None => Self::put_raw(key, body, expire_at_ms),
+        match kv_body_shape(body) {
+            KvBodyShape::Raw => Self::put_raw(key, body, expire_at_ms),
+            KvBodyShape::Map | KvBodyShape::Native => Ok(Self::Put {
+                row: kv_row_bytes(key, body)?,
+                expire_at_ms,
+            }),
         }
     }
 
@@ -213,8 +217,28 @@ impl<S: StorageEngine> KvOutbound<S> {
             .retire_applied(tracker, EngineKind::Kv, batch_id, collection, applied_seq)
             .await
     }
+    /// Drop every queued write of `collection`: Origin purged it.
+    pub async fn discard_collection(&self, collection: &str) -> Result<usize, LiteError> {
+        self.durable.discard_collection(collection).await
+    }
     pub async fn clear_in_flight(&self) {
         self.durable.clear_in_flight().await
+    }
+    /// The keys of `collection` with a write still queued for Origin, sent
+    /// or not. A replace from Origin keeps these rows: Origin has not seen
+    /// the write yet.
+    pub async fn pending_keys(
+        &self,
+        collection: &str,
+    ) -> Result<std::collections::HashSet<Vec<u8>>, LiteError> {
+        let mut keys = std::collections::HashSet::new();
+        for payload in self.durable.queue.payloads().await? {
+            let write = PendingKvWrite::decode(&payload)?;
+            if write.collection == collection {
+                keys.insert(write.key);
+            }
+        }
+        Ok(keys)
     }
     pub async fn pending_count(&self) -> Result<u64, LiteError> {
         self.durable.queue.len().await
@@ -258,7 +282,7 @@ mod tests {
     use super::*;
     fn row_of(op: &PendingKvOp) -> Value {
         match op {
-            PendingKvOp::Put { row, .. } => nodedb_types::value_from_msgpack(row).expect("row"),
+            PendingKvOp::Put { row, .. } => nodedb_types::decode_object(row).expect("row"),
             PendingKvOp::Delete => panic!("expected a put"),
         }
     }
@@ -269,11 +293,29 @@ mod tests {
         let row = row_of(&op);
         assert_eq!(row.get("key"), Some(&Value::String("k1".into())));
         assert_eq!(row.get("value"), Some(&Value::String("v1".into())));
-        let expected = nodedb_query::msgpack_scan::kv_row_msgpack("k1", b"v1");
+        let expected = nodedb_query::msgpack_scan::kv_row_msgpack("k1", b"v1").expect("row");
+        assert_eq!(nodedb_types::decode_object(&expected).expect("row"), row);
+    }
+
+    #[test]
+    fn a_native_body_crosses_as_a_native_row() {
+        let columns = HashMap::from([(
+            "amount".to_string(),
+            Value::Decimal("5.25".parse().expect("decimal")),
+        )]);
+        let body = zerompk::to_msgpack_vec(&Value::Object(columns)).expect("native body");
+        let op = PendingKvOp::put_stored(b"k5", &body, 0).expect("row");
+        let PendingKvOp::Put { row, .. } = &op else {
+            panic!("expected a put");
+        };
+        let view = nodedb_types::ObjectView::new(row).expect("object row");
+        assert_eq!(view.format(), nodedb_types::ObjectFormat::Native);
+        let row = row_of(&op);
         assert_eq!(
-            nodedb_types::value_from_msgpack(&expected).expect("row"),
-            row
+            row.get("amount"),
+            Some(&Value::Decimal("5.25".parse().expect("decimal")))
         );
+        assert_eq!(row.get("key"), Some(&Value::String("k5".into())));
     }
 
     #[test]

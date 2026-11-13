@@ -70,7 +70,6 @@ impl LiteFilter {
 ///
 /// The only remaining `Err` paths are genuine client input errors:
 /// - `Range` payload atom with no bounds (malformed request)
-/// - Decimal literals that do not fit in `f64` (malformed request)
 /// - `SqlExpr` shapes with no evaluator form: a subquery or a wildcard.
 ///   The planner hands `IN`, `BETWEEN` and `LIKE` over as `Expr`
 ///   predicates, and `convert_sql_expr` lowers them.
@@ -403,30 +402,10 @@ fn convert_payload_atom(atom: &SqlPayloadAtom) -> Result<MetadataFilter, LiteErr
     }
 }
 
+/// The value a SQL literal denotes, by the conversion Origin's evaluator
+/// uses: a decimal stays exact, a UUID, duration or object keeps its type.
 pub(crate) fn sql_value_to_value(v: &SqlValue) -> Result<Value, LiteError> {
-    match v {
-        SqlValue::Int(i) => Ok(Value::Integer(*i)),
-        SqlValue::Float(f) => Ok(Value::Float(*f)),
-        SqlValue::Decimal(d) => {
-            d.to_string()
-                .parse::<f64>()
-                .map(Value::Float)
-                .map_err(|_| LiteError::BadRequest {
-                    detail: format!("decimal value {d} could not be converted to f64"),
-                })
-        }
-        SqlValue::String(s) => Ok(Value::String(s.clone())),
-        SqlValue::Bool(b) => Ok(Value::Bool(*b)),
-        SqlValue::Null => Ok(Value::Null),
-        SqlValue::Bytes(b) => Ok(Value::Bytes(b.clone())),
-        SqlValue::Array(elems) => {
-            let vs: Result<Vec<Value>, LiteError> = elems.iter().map(sql_value_to_value).collect();
-            Ok(Value::Array(vs?))
-        }
-        SqlValue::Timestamp(ts) => Ok(Value::NaiveDateTime(*ts)),
-        SqlValue::Timestamptz(ts) => Ok(Value::DateTime(*ts)),
-        SqlValue::Geometry(g) => Ok(Value::Geometry(g.clone())),
-    }
+    nodedb_sql::query_expr::sql_value_to_value(v).map_err(LiteError::from)
 }
 
 #[cfg(test)]

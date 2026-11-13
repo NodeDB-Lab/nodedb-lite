@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
-use nodedb_physical::physical_plan::document::types::UpdateValue;
 use nodedb_sql::UpdateFromVisitArgs;
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::filter::Filter;
@@ -16,10 +15,10 @@ use crate::error::LiteError;
 use crate::query::assignments::{
     convert_assignments_with_source, joined_row, literal_updates, resolve_updates,
 };
-use crate::query::document_ops::sets::{collect_ids_pub, fetch_document_value_pub};
-use crate::query::document_ops::writes::point_update_admitted;
+use crate::query::document_ops::sets::read_documents;
+use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::value_utils::value_to_string;
+use crate::query::query_ops::joins::common::encoded_join_key;
 use crate::storage::engine::StorageEngine;
 
 use crate::query::visitor::adapter::LiteFut;
@@ -38,6 +37,7 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
     context: crate::query::statement_rows::ExecutionContext<'a>,
     args: UpdateFromVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let returning = args.returning.cloned();
     let permit = context.permit.ok_or_else(|| LiteError::Unsupported {
         detail: "source mutation requires SQL admission".into(),
     })?;
@@ -65,41 +65,44 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
         let source_result = engine.execute_rows(&source, context).await?.relational()?;
         let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
 
-        let mut source_index: HashMap<String, HashMap<String, Value>> = HashMap::new();
-        for row in source_maps {
-            if let Some(key_val) = row.get(&s_join) {
-                source_index.insert(value_to_string(key_val), row);
+        let targets =
+            read_documents(engine, &target, nodedb_types::SystemTimeScope::Current).await?;
+        let mutations = {
+            let source_keys = [s_join];
+            let target_keys = [t_join];
+            let mut source_index = HashMap::new();
+            for source in source_maps {
+                if let Some(key) = encoded_join_key(&source, &source_keys)? {
+                    source_index.insert(key, source);
+                }
             }
-        }
-
-        let target_ids = collect_ids_pub(engine, &target).await?;
-        let mut planned: Vec<(String, Vec<(String, UpdateValue)>)> = Vec::new();
-        for doc_id in &target_ids {
-            let target_val = fetch_document_value_pub(engine, &target, doc_id).await?;
-            if !target_matches(&target_val, &target_filters, &engine.crs_context())? {
-                continue;
+            let crs = engine.crs_context();
+            let mut mutations = Vec::new();
+            for (id, target_row) in targets {
+                if !target_matches(&target_row, &target_filters, &crs)? {
+                    continue;
+                }
+                let Some(key) = encoded_join_key(&target_row, &target_keys)? else {
+                    continue;
+                };
+                let Some(source_row) = source_index.get(&key) else {
+                    continue;
+                };
+                let row = update_from_row(&target_row, source_row, &source_alias);
+                let updates =
+                    literal_updates(resolve_updates(&updates, &Value::Object(row), &crs)?)?;
+                mutations.push(DocumentMutation::Update { id, updates });
             }
-            let Some(join_key) = target_val.get(&t_join).map(value_to_string) else {
-                continue;
-            };
-            let Some(source_val) = source_index.get(&join_key) else {
-                continue;
-            };
-            let row = update_from_row(&target_val, source_val, &source_alias);
-            let resolved = resolve_updates(&updates, &Value::Object(row), &engine.crs_context())?;
-            planned.push((doc_id.clone(), literal_updates(resolved)?));
-        }
-
-        for (doc_id, resolved) in &planned {
-            point_update_admitted(engine, permit, &target, doc_id, resolved).await?;
-        }
-
-        Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            rows_affected: planned.len() as u64,
-            command: Some("UPDATE".into()),
-        })
+            mutations
+        };
+        unit::execute_admitted(
+            engine,
+            permit,
+            &target,
+            mutations,
+            DocumentWriteOptions::sql("UPDATE", returning.as_ref()),
+        )
+        .await
     }))
 }
 

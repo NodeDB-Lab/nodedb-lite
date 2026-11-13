@@ -31,6 +31,16 @@ impl From<SqlError> for LiteError {
                     detail: data.to_string(),
                 }
             }
+            // A constant math call outside its domain. `2201E` or `2201F`.
+            SqlError::MathDomain(fault) => Self::math_domain(fault),
+            // A typed literal whose text spells no value. `22P02`.
+            text @ SqlError::InvalidTextRepresentation { .. } => Self::InvalidTextRepresentation {
+                detail: text.to_string(),
+            },
+            // A timestamp literal whose text spells no instant. `22007`.
+            datetime @ SqlError::InvalidDatetimeFormat { .. } => Self::InvalidDatetimeFormat {
+                detail: datetime.to_string(),
+            },
             SqlError::UndefinedObject { kind, name } => Self::UndefinedObject {
                 object: format!("{kind} \"{name}\""),
             },
@@ -129,6 +139,28 @@ mod tests {
     fn a_failed_constant_is_a_data_exception() {
         let mapped = public(SqlError::DataException { detail: "x".into() });
         assert_eq!(mapped.code(), ErrorCode::DATA_EXCEPTION);
+    }
+
+    #[test]
+    fn a_bad_literal_or_math_domain_keeps_its_class() {
+        let text = public(SqlError::InvalidTextRepresentation {
+            type_name: "uuid",
+            text: "x".into(),
+        });
+        assert_eq!(text.code(), ErrorCode::INVALID_TEXT_REPRESENTATION);
+        let datetime = public(SqlError::InvalidDatetimeFormat {
+            type_name: "timestamp",
+            text: "x".into(),
+        });
+        assert_eq!(datetime.code(), ErrorCode::INVALID_DATETIME_FORMAT);
+        let log = public(SqlError::MathDomain(
+            nodedb_query::expr::MathDomain::LogOfZero,
+        ));
+        assert_eq!(log.code(), ErrorCode::INVALID_ARGUMENT_FOR_LOGARITHM);
+        let sqrt = public(SqlError::MathDomain(
+            nodedb_query::expr::MathDomain::SqrtOfNegative,
+        ));
+        assert_eq!(sqrt.code(), ErrorCode::INVALID_ARGUMENT_FOR_POWER_FUNCTION);
     }
 
     #[test]

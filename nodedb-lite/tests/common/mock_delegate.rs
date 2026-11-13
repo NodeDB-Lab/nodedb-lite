@@ -12,13 +12,15 @@ use nodedb_lite::nodedb::CollectionMeta;
 use nodedb_lite::sync::array::PendingArrayOp;
 use nodedb_lite::sync::{
     PendingColumnarBatch, PendingKvWrite, PendingSpatialDelete, PendingSpatialInsert,
-    PendingTimeseriesBatch, SyncDelegate,
+    PendingTimeseriesBatch, SyncCatchUpDelegate, SyncDelegate,
 };
 
 pub struct MockDelegate {
     acked_up_to: AtomicU64,
     rejected: std::sync::Mutex<Vec<u64>>,
     imported: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    snapshots: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    snapshot_scopes: std::sync::Mutex<Vec<nodedb_lite::sync::shape_snapshot::ShapeRowScope>>,
     applied_rows: std::sync::Mutex<Vec<(String, String, nodedb_types::sync::wire::RowOp)>>,
     imported_schemas: std::sync::Mutex<Vec<String>>,
     pending: std::sync::Mutex<Vec<PendingDelta>>,
@@ -38,6 +40,14 @@ pub struct MockDelegate {
     /// Collections passed to `drop_collection_sync_state`, in order.
     dropped_collections: std::sync::Mutex<Vec<String>>,
     reannouncements: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Collections passed to `purge_collection`, in order.
+    purged: std::sync::Mutex<Vec<String>>,
+    /// Collections passed to `drop_collection_local_state`, in order.
+    local_state_drops: std::sync::Mutex<Vec<String>>,
+    /// The persisted sync watermark.
+    server_watermark: AtomicU64,
+    /// The persisted shape set.
+    persisted_shapes: std::sync::Mutex<Vec<nodedb_types::sync::shape::ShapeDefinition>>,
     /// Array catch-up, snapshot, and push-queue state.
     pub array: super::mock_array::MockArrayState,
     pub vector: super::mock_vector::MockVectorState,
@@ -56,6 +66,8 @@ impl MockDelegate {
             acked_up_to: AtomicU64::new(0),
             rejected: std::sync::Mutex::new(Vec::new()),
             imported: std::sync::Mutex::new(Vec::new()),
+            snapshots: std::sync::Mutex::new(Vec::new()),
+            snapshot_scopes: std::sync::Mutex::new(Vec::new()),
             applied_rows: std::sync::Mutex::new(Vec::new()),
             imported_schemas: std::sync::Mutex::new(Vec::new()),
             pending: std::sync::Mutex::new(Vec::new()),
@@ -76,10 +88,50 @@ impl MockDelegate {
             incarnations: std::sync::Mutex::new(std::collections::HashMap::new()),
             dropped_collections: std::sync::Mutex::new(Vec::new()),
             reannouncements: std::sync::Mutex::new(std::collections::HashSet::new()),
+            purged: std::sync::Mutex::new(Vec::new()),
+            local_state_drops: std::sync::Mutex::new(Vec::new()),
+            server_watermark: AtomicU64::new(0),
+            persisted_shapes: std::sync::Mutex::new(Vec::new()),
             array: super::mock_array::MockArrayState::default(),
             vector: super::mock_vector::MockVectorState::default(),
             fts: super::mock_fts::MockFtsState::default(),
         }
+    }
+
+    /// Collections purged, in order.
+    pub fn purged(&self) -> Vec<String> {
+        self.purged.lock().expect("purged lock").clone()
+    }
+
+    /// Collections whose local state a database resync dropped, in order.
+    pub fn local_state_drops(&self) -> Vec<String> {
+        self.local_state_drops
+            .lock()
+            .expect("local_state_drops lock")
+            .clone()
+    }
+
+    /// The persisted sync watermark.
+    pub fn server_watermark(&self) -> u64 {
+        self.server_watermark.load(Ordering::SeqCst)
+    }
+
+    /// The persisted shape set.
+    pub fn persisted_shapes(&self) -> Vec<nodedb_types::sync::shape::ShapeDefinition> {
+        self.persisted_shapes
+            .lock()
+            .expect("persisted_shapes lock")
+            .clone()
+    }
+
+    /// Store `shapes` as if a prior session persisted them.
+    pub fn set_persisted_shapes(&self, shapes: Vec<nodedb_types::sync::shape::ShapeDefinition>) {
+        *self.persisted_shapes.lock().expect("persisted_shapes lock") = shapes;
+    }
+
+    /// Store `watermark` as if a prior session persisted it.
+    pub fn set_server_watermark(&self, watermark: u64) {
+        self.server_watermark.store(watermark, Ordering::SeqCst);
     }
 
     /// The stored incarnation of `collection`, if any.
@@ -155,6 +207,19 @@ impl MockDelegate {
     /// `(collection, bytes)` pairs passed to `import_remote`, in order.
     pub fn imported(&self) -> Vec<(String, Vec<u8>)> {
         self.imported.lock().expect("imported lock").clone()
+    }
+
+    /// `(collection, row ids)` of each shape snapshot applied, in order.
+    pub fn snapshots(&self) -> Vec<(String, Vec<String>)> {
+        self.snapshots.lock().expect("snapshots lock").clone()
+    }
+
+    /// The row scope of each snapshot applied so far, in application order.
+    pub fn snapshot_scopes(&self) -> Vec<nodedb_lite::sync::shape_snapshot::ShapeRowScope> {
+        self.snapshot_scopes
+            .lock()
+            .expect("snapshot scopes lock")
+            .clone()
     }
 
     /// Snapshot of rows applied so far, in application order.
@@ -245,6 +310,29 @@ impl SyncDelegate for MockDelegate {
             .lock()
             .expect("imported lock")
             .push((collection.to_string(), data.to_vec()));
+    }
+    async fn apply_shape_snapshot(
+        &self,
+        collection: &str,
+        rows: Vec<nodedb_lite::sync::shape_snapshot::SnapshotRow>,
+        scope: &nodedb_lite::sync::shape_snapshot::ShapeRowScope,
+    ) -> Result<
+        nodedb_lite::sync::shape_snapshot::ShapeSnapshotApplied,
+        nodedb_types::error::NodeDbError,
+    > {
+        let applied = rows.len();
+        self.snapshot_scopes
+            .lock()
+            .expect("snapshot scopes lock")
+            .push(scope.clone());
+        self.snapshots.lock().expect("snapshots lock").push((
+            collection.to_string(),
+            rows.into_iter().map(|(id, _)| id).collect(),
+        ));
+        Ok(nodedb_lite::sync::shape_snapshot::ShapeSnapshotApplied {
+            applied,
+            removed: 0,
+        })
     }
     async fn import_definition(&self, _msg: &nodedb_types::sync::wire::DefinitionSyncMsg) {}
     async fn import_collection_schema(
@@ -584,6 +672,65 @@ impl SyncDelegate for MockDelegate {
         _key: &[u8],
         _delete: &PendingSpatialDelete,
     ) -> Result<(), LiteError> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl SyncCatchUpDelegate for MockDelegate {
+    async fn purge_collection(
+        &self,
+        purge: &nodedb_types::sync::wire::CollectionPurgedMsg,
+    ) -> Result<(), nodedb_types::error::NodeDbError> {
+        self.purged
+            .lock()
+            .expect("purged lock")
+            .push(purge.name.clone());
+        self.incarnations
+            .lock()
+            .expect("incarnations lock")
+            .remove(&purge.name);
+        self.pending
+            .lock()
+            .expect("pending lock")
+            .retain(|delta| delta.collection != purge.name);
+        Ok(())
+    }
+    async fn drop_collection_local_state(
+        &self,
+        collection: &str,
+    ) -> Result<(), nodedb_types::error::NodeDbError> {
+        self.local_state_drops
+            .lock()
+            .expect("local_state_drops lock")
+            .push(collection.to_string());
+        self.incarnations
+            .lock()
+            .expect("incarnations lock")
+            .remove(collection);
+        Ok(())
+    }
+    async fn load_server_watermark(&self) -> u64 {
+        self.server_watermark.load(Ordering::SeqCst)
+    }
+    async fn persist_server_watermark(
+        &self,
+        watermark: u64,
+    ) -> Result<(), nodedb_types::error::NodeDbError> {
+        self.server_watermark.store(watermark, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn load_shapes(&self) -> Vec<nodedb_types::sync::shape::ShapeDefinition> {
+        self.persisted_shapes
+            .lock()
+            .expect("persisted_shapes lock")
+            .clone()
+    }
+    async fn persist_shapes(
+        &self,
+        shapes: &[nodedb_types::sync::shape::ShapeDefinition],
+    ) -> Result<(), nodedb_types::error::NodeDbError> {
+        *self.persisted_shapes.lock().expect("persisted_shapes lock") = shapes.to_vec();
         Ok(())
     }
 }

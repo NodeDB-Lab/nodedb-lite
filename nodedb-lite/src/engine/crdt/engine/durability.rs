@@ -3,9 +3,9 @@
 //! Capture native prerequisites and changed outbox entries without reading the clean backlog.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use nodedb_mem::ReservationToken;
+use nodedb_mem::{EngineId, ReservationToken, ScopedMemory};
 
 use super::bound::BoundPreparedCrdtCommit;
 use super::checkpoint::CrdtWrite;
@@ -67,8 +67,79 @@ impl CrdtEngine {
         let Some(first) = units.first() else {
             return Ok(None);
         };
+        self.plan_source_durability(first.owner(), units, None)
+    }
+
+    /// Hold the actual source owner while capturing native and dependent index prerequisites.
+    /// Retain the returned guard through index staging, then drop it before storage awaits.
+    /// Non-native sources provide the owning query engine's explicit CRDT memory scope.
+    pub(crate) fn lock_source_durability<'a>(
+        owner: &'a Arc<Mutex<Self>>,
+        units: &[BoundPreparedCrdtCommit],
+        fallback: Option<&ScopedMemory>,
+    ) -> Result<(MutexGuard<'a, Self>, Option<PreparedCrdtDurability>), LiteError> {
+        let engine = owner.lock_or_recover();
+        if let Some(first) = units.first()
+            && !Arc::ptr_eq(owner, &first.owner())
+        {
+            return Err(LiteError::BadRequest {
+                detail: "CRDT source candidates belong to another owner. Use their bound engine"
+                    .into(),
+            });
+        }
+        let durability = match fallback {
+            Some(memory) => {
+                engine.plan_source_durability(Arc::clone(owner), units, Some(memory))?
+            }
+            None => engine.plan_prepared_durability(units)?,
+        };
+        Ok((engine, durability))
+    }
+
+    fn plan_source_durability(
+        &self,
+        owner: Arc<Mutex<Self>>,
+        units: &[BoundPreparedCrdtCommit],
+        fallback: Option<&ScopedMemory>,
+    ) -> Result<Option<PreparedCrdtDurability>, LiteError> {
+        if let Some(memory) = fallback {
+            if memory.engine() != EngineId::Crdt {
+                return Err(LiteError::BadRequest {
+                    detail: format!(
+                        "CRDT source prerequisites received {:?} memory. Pass CRDT-scoped memory",
+                        memory.engine(),
+                    ),
+                });
+            }
+            if let Some(first) = units.first() {
+                let prepared_memory = &first.prepared().unit().memory;
+                if !Arc::ptr_eq(memory.governor(), prepared_memory.governor())
+                    || memory.database_id() != prepared_memory.database_id()
+                    || memory.tenant_id() != prepared_memory.tenant_id()
+                {
+                    return Err(LiteError::BadRequest {
+                        detail: "CRDT prerequisite memory differs from its native candidate scope. Pass the preparing scope".into(),
+                    });
+                }
+            }
+        }
+        let Some(memory) = units
+            .first()
+            .map(|first| &first.prepared().unit().memory)
+            .or(fallback)
+        else {
+            return Ok(None);
+        };
         let mut candidates = BTreeSet::new();
         for unit in units {
+            if !Arc::ptr_eq(&owner, &unit.owner()) {
+                return Err(LiteError::BadRequest {
+                    detail: format!(
+                        "CRDT candidate '{}' belongs to another source owner. Use its bound engine",
+                        unit.prepared().unit().collection(),
+                    ),
+                });
+            }
             self.check_unit_owner(unit.prepared().unit())?;
             if !candidates.insert(unit.prepared().unit().collection()) {
                 return Err(LiteError::BadRequest {
@@ -79,7 +150,6 @@ impl CrdtEngine {
                 });
             }
         }
-        let memory = &first.prepared().unit().memory;
         let pending_bytes = self
             .pending_deltas_needing_write()
             .map(|(delta, _)| delta)
@@ -174,7 +244,7 @@ impl CrdtEngine {
             })?);
         }
         Ok(Some(PreparedCrdtDurability {
-            owner: first.owner(),
+            owner,
             prerequisite_collections,
             state_writes,
             serialized_pending,

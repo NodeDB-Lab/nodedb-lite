@@ -44,7 +44,10 @@ fn source() -> Arc<Mutex<CrdtEngine>> {
                 "a",
                 "blocks",
                 0,
-                &sonic_rs::json!({"text":"first"}),
+                &std::collections::HashMap::from([(
+                    "text".to_string(),
+                    nodedb_types::Value::String("first".into()),
+                )]),
             )
             .unwrap();
     }
@@ -394,3 +397,6 @@ fn clean_backlog_payloads_do_not_consume_the_next_source_statements_capture_budg
         );
     }
 }
+
+#[path = "durability_source_tests.rs"]
+mod source_capture;

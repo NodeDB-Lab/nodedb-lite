@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+pub(crate) mod build;
 pub(crate) mod install;
 pub(crate) mod persist;
 

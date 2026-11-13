@@ -57,7 +57,7 @@ impl IndexCatalog {
         &self,
         collection: &str,
         rows: &[(&str, Option<Value>)],
-        read_current: impl Fn(&str) -> Option<Value>,
+        read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
     ) -> Result<PreparedDocumentIndexes, LiteError> {
         let crs = self.crs_context();
         let state = self.lock();
@@ -108,7 +108,7 @@ impl IndexCatalog {
         }
         drop(state);
         for candidate in candidates {
-            if read_current(&candidate.other).is_some_and(|row| candidate.held_by(&row, &crs)) {
+            if read_current(&candidate.other)?.is_some_and(|row| candidate.held_by(&row, &crs)) {
                 return Err(candidate.violation());
             }
         }
@@ -200,7 +200,7 @@ mod tests {
         catalog.stage_flush(&mut dirty);
         assert!(matches!(
             catalog.prepare_document_changes("docs", &[("b", Some(row("a@x")))], |id| {
-                (id == "a").then(|| row("a@x"))
+                Ok((id == "a").then(|| row("a@x")))
             }),
             Err(LiteError::UniqueViolation { .. })
         ));
@@ -218,13 +218,13 @@ mod tests {
         let before = catalog.lock().entries.clone();
         let rows = [("a", Some(row("new@x")))];
         let candidate = catalog
-            .prepare_document_changes("docs", &rows, |_| None)
+            .prepare_document_changes("docs", &rows, |_| Ok(None))
             .unwrap();
         assert_eq!(catalog.lock().entries, before);
         drop(candidate);
         assert_eq!(catalog.lock().entries, before);
         let mut candidate = catalog
-            .prepare_document_changes("docs", &rows, |_| None)
+            .prepare_document_changes("docs", &rows, |_| Ok(None))
             .unwrap();
         assert!(!candidate.take_writes().is_empty());
         catalog.publish_document_changes(candidate);
@@ -239,7 +239,7 @@ mod tests {
         let catalog = catalog();
         let rows = [("a", Some(row("b@x"))), ("b", Some(row("a@x")))];
         let candidate = catalog
-            .prepare_document_changes("docs", &rows, |_| None)
+            .prepare_document_changes("docs", &rows, |_| Ok(None))
             .unwrap();
         catalog.publish_document_changes(candidate);
         assert!(!catalog.lock().entries.is_empty());
@@ -249,7 +249,7 @@ mod tests {
     fn unrelated_catalog_changes_survive_prepared_publication() {
         let catalog = catalog();
         let mut candidate = catalog
-            .prepare_document_changes("docs", &[("a", Some(row("new@x")))], |_| None)
+            .prepare_document_changes("docs", &[("a", Some(row("new@x")))], |_| Ok(None))
             .unwrap();
         candidate.take_writes();
         let (path, is_array) = canonical_field("email");
@@ -268,7 +268,9 @@ mod tests {
                 [("other".into(), row("other@x"))],
             )
             .unwrap();
-        catalog.resync("docs", ["b"], |_| Some(row("changed@x")));
+        catalog
+            .resync("docs", ["b"], |_| Ok(Some(row("changed@x"))))
+            .expect("resync");
         let unrelated = catalog.lock().postings[&("kv".into(), "other".into())].clone();
         catalog.publish_document_changes(candidate);
         assert_eq!(
@@ -326,7 +328,7 @@ mod tests {
                 .is_some()
         );
         let mut candidate = catalog
-            .prepare_document_changes("docs", &[("a", Some(row("changed@x")))], |_| None)
+            .prepare_document_changes("docs", &[("a", Some(row("changed@x")))], |_| Ok(None))
             .unwrap();
         storage.batch_write(&candidate.take_writes()).await.unwrap();
         catalog.publish_document_changes(candidate);
@@ -381,7 +383,7 @@ mod tests {
         let neighbor_definition = key::def_key("docs:other", "neighbor");
         let neighbor_entries = key::collection_prefix("docs:other");
         let mut candidate = catalog
-            .prepare_document_changes("docs", &[("a", Some(row("changed@x")))], |_| None)
+            .prepare_document_changes("docs", &[("a", Some(row("changed@x")))], |_| Ok(None))
             .unwrap();
         let writes = candidate.take_writes();
         assert!(!writes.is_empty());

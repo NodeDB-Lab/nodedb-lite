@@ -3,37 +3,44 @@
 use crate::error::LiteError;
 use crate::query::filter_convert::sql_value_to_value;
 use nodedb_sql::types_expr::SqlValue;
-use nodedb_types::value::Value;
 
 // ── Value encoding ────────────────────────────────────────────────────────────
 
 /// Raw bytes for a lone `value` column, by Origin's rule: a scalar encodes
-/// as `nodedb_types::scalar_to_raw_bytes` writes it, and an array is
-/// PostgreSQL array text. A geometry is not a scalar and is refused with
-/// [`LiteError::BadRequest`].
+/// as `nodedb_types::scalar_to_raw_bytes` writes it, an array is
+/// PostgreSQL array text, and an object is its JSON text. A geometry or a
+/// duration is not a scalar and is refused with [`LiteError::BadRequest`].
 fn sql_value_raw_bytes(v: &SqlValue) -> Result<Vec<u8>, LiteError> {
     match v {
-        SqlValue::Bytes(b) => Ok(b.clone()),
-        SqlValue::Array(values) => Ok(pg_array_text(values).into_bytes()),
+        SqlValue::Array(_) | SqlValue::Object(_) => Ok(pg_text(v)?.into_bytes()),
         SqlValue::Int(_)
         | SqlValue::Float(_)
         | SqlValue::Decimal(_)
         | SqlValue::String(_)
         | SqlValue::Bool(_)
         | SqlValue::Null
+        | SqlValue::Bytes(_)
+        | SqlValue::Uuid(_)
         | SqlValue::Timestamp(_)
-        | SqlValue::Timestamptz(_) => Ok(pg_text(v).into_bytes()),
-        SqlValue::Geometry(g) => Ok(nodedb_types::scalar_to_raw_bytes(&Value::Geometry(
-            g.clone(),
-        ))?),
+        | SqlValue::Timestamptz(_)
+        | SqlValue::Geometry(_)
+        | SqlValue::Duration(_) => Ok(nodedb_types::scalar_to_raw_bytes(&sql_value_to_value(v)?)?),
     }
+}
+
+/// The JSON text of a SQL object literal, as a client reads it.
+fn object_json_text(v: &SqlValue) -> Result<String, LiteError> {
+    let json = serde_json::Value::from(sql_value_to_value(v)?);
+    sonic_rs::to_string(&json).map_err(|e| LiteError::Serialization {
+        detail: format!("object literal JSON text: {e}"),
+    })
 }
 
 /// The text form of one SQL value, as Origin's `sql_value_to_string` writes
 /// it.
-fn pg_text(v: &SqlValue) -> String {
-    match v {
-        SqlValue::String(s) => s.clone(),
+fn pg_text(v: &SqlValue) -> Result<String, LiteError> {
+    Ok(match v {
+        SqlValue::String(s) | SqlValue::Uuid(s) => s.clone(),
         SqlValue::Int(i) => i.to_string(),
         SqlValue::Float(f) => f.to_string(),
         SqlValue::Decimal(d) => d.to_string(),
@@ -43,26 +50,29 @@ fn pg_text(v: &SqlValue) -> String {
             let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
             format!("\\x{hex}")
         }
-        SqlValue::Array(values) => pg_array_text(values),
+        SqlValue::Array(values) => pg_array_text(values)?,
+        SqlValue::Object(_) => object_json_text(v)?,
         SqlValue::Null => String::new(),
         // GeoJSON text, with a `crs` member for a non-WGS 84 SRID.
         SqlValue::Geometry(g) => nodedb_types::geometry::geojson_tree(g).to_string(),
-    }
+        SqlValue::Duration(d) => d.to_string(),
+    })
 }
 
 /// PostgreSQL array text: `{a,"two words",NULL}`.
-fn pg_array_text(values: &[SqlValue]) -> String {
-    let elements: Vec<String> = values
+fn pg_array_text(values: &[SqlValue]) -> Result<String, LiteError> {
+    let elements = values
         .iter()
         .map(|value| match value {
-            SqlValue::Null => "NULL".to_string(),
-            SqlValue::String(s) if pg_array_string_needs_quotes(s) => {
-                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-            }
+            SqlValue::Null => Ok("NULL".to_string()),
+            SqlValue::String(s) if pg_array_string_needs_quotes(s) => Ok(format!(
+                "\"{}\"",
+                s.replace('\\', "\\\\").replace('"', "\\\"")
+            )),
             other => pg_text(other),
         })
-        .collect();
-    format!("{{{}}}", elements.join(","))
+        .collect::<Result<Vec<String>, LiteError>>()?;
+    Ok(format!("{{{}}}", elements.join(",")))
 }
 
 fn pg_array_string_needs_quotes(value: &str) -> bool {

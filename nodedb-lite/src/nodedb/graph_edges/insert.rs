@@ -159,10 +159,14 @@ async fn insert_edges_admitted<S: StorageEngine>(
         }
 
         let edge_coll = edge_crdt_collection(collection);
-        let field_lists: Vec<Vec<(&str, loro::LoroValue)>> = edges
+        let field_lists = match edges
             .iter()
             .map(|e| edge_crdt_fields(e.from, e.to, e.label, &e.properties))
-            .collect();
+            .collect::<Result<Vec<Vec<(&str, loro::LoroValue)>>, LiteError>>()
+        {
+            Ok(field_lists) => field_lists,
+            Err(error) => return Err(steps.revert(error)),
+        };
         let rows: Vec<(&str, CrdtUnitWrite<'_>)> = keys
             .iter()
             .zip(&field_lists)
