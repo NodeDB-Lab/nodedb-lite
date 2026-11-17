@@ -220,5 +220,16 @@ pub(crate) fn execute_text_op_admitted<'a, S: StorageEngine + 'a>(
             analyzer_name.clone(),
             *fuzzy_default,
         ),
+
+        // An embedded store maintains its search index on every write and
+        // rebuilds it through its own SEARCH INDEX DDL. The op drives a
+        // server's per-core rebuild and names nothing here.
+        TextOp::RebuildIndex { collection, .. } => Err(LiteError::Unsupported {
+            detail: format!(
+                "the full-text rebuild op of '{}' runs on a server only; rebuild a search index \
+                 with DROP SEARCH INDEX and CREATE SEARCH INDEX",
+                collection.as_str()
+            ),
+        }),
     }
 }
