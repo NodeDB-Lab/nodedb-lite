@@ -102,6 +102,8 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::Put {
             collection,
+            // The Origin declared-column rule. Lite reads none of it.
+            declared_columns: _,
             key,
             value,
             ttl_ms,
@@ -123,6 +125,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::Insert {
             collection,
+            declared_columns: _,
             key,
             value,
             ttl_ms,
@@ -141,6 +144,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::InsertIfAbsent {
             collection,
+            declared_columns: _,
             key,
             value,
             ttl_ms,
@@ -159,6 +163,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::InsertOnConflictUpdate {
             collection,
+            declared_columns: _,
             key,
             value,
             ttl_ms,
@@ -199,6 +204,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::BatchPut {
             collection,
+            declared_columns: _,
             entries,
             ttl_ms,
             intent,
@@ -235,6 +241,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::Incr {
             collection,
+            declared_columns: _,
             key,
             delta,
             ttl_ms,
@@ -253,6 +260,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::IncrFloat {
             collection,
+            declared_columns: _,
             key,
             delta,
             surrogate: _,
@@ -262,6 +270,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::Cas {
             collection,
+            declared_columns: _,
             key,
             expected,
             new_value,
@@ -278,6 +287,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::GetSet {
             collection,
+            declared_columns: _,
             key,
             new_value,
             surrogate: _,
@@ -294,6 +304,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::FieldSet {
             collection,
+            declared_columns: _,
             key,
             updates,
             surrogate: _,
@@ -316,6 +327,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
 
         KvOp::Transfer {
             collection,
+            declared_columns: _,
             source_key,
             dest_key,
             field,
@@ -337,6 +349,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
         KvOp::TransferItem {
             source_collection,
             dest_collection,
+            declared_columns: _,
             item_key,
             dest_key,
             surrogate: _,
