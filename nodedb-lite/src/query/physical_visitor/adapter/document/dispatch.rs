@@ -188,7 +188,12 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             }))
         }
 
-        DocumentOp::DropIndex { collection, field } => {
+        DocumentOp::DropIndex {
+            collection,
+            field,
+            owner: _,
+            fence: _,
+        } => {
             document_index::drop_index(engine, collection.as_str(), field)
         }
 
@@ -199,6 +204,8 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             unique,
             case_insensitive,
             predicate,
+            owner: _,
+            fence: _,
         } => document_index::backfill_index(
             engine,
             collection.as_str(),
