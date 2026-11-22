@@ -30,6 +30,7 @@ mod prepared;
 mod prepared_persist;
 mod queue_tracking;
 mod read;
+mod reserved_fields;
 mod rollback;
 mod rotate;
 mod row_write;

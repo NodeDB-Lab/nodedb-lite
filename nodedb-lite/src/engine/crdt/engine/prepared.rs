@@ -179,6 +179,16 @@ impl CrdtEngine {
     ) -> Result<(), LiteError> {
         self.check_unit_owner(unit)?;
         unit.check_valid()?;
+        // A reserved field refuses the group before the fork changes, so the
+        // candidate stays valid.
+        for &(_, write) in rows {
+            match write {
+                CrdtUnitWrite::Upsert(fields) | CrdtUnitWrite::SetFields(fields) => {
+                    super::reserved_fields::refuse_reserved_fields(&unit.collection, fields)?;
+                }
+                CrdtUnitWrite::Delete => {}
+            }
+        }
         unit.valid = false;
         for &(id, write) in rows {
             let input_bytes = match write {

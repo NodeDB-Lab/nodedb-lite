@@ -193,9 +193,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             field,
             owner: _,
             fence: _,
-        } => {
-            document_index::drop_index(engine, collection.as_str(), field)
-        }
+        } => document_index::drop_index(engine, collection.as_str(), field),
 
         DocumentOp::BackfillIndex {
             collection,

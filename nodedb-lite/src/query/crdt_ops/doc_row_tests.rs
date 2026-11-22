@@ -492,6 +492,59 @@ async fn row_history_and_text_survive_durable_reopen() {
     db.shutdown().await;
 }
 
+/// A reserved temporal field refuses every row write, on a bitemporal and a
+/// plain collection. The row, its history and the pending deltas stay as
+/// they were.
+#[tokio::test]
+async fn a_reserved_field_refuses_every_crdt_row_write() {
+    for options in ["crdt=true, bitemporal=true", "crdt=true"] {
+        for route in [Route::Direct, Route::Physical] {
+            let engine = crate::query::engine::test_engine().await;
+            engine
+                .execute_sql(&format!("CREATE COLLECTION docs WITH ({options})"))
+                .await
+                .expect("collection");
+            let pending = engine.crdt.lock().expect("crdt").pending_deltas().len();
+            for field in ["_ts_system", "_ts_valid_from", "_ts_valid_until"] {
+                let body = format!(r#"{{"v":"alpha","{field}":1000}}"#);
+                for partial in [false, true] {
+                    let err = write(&engine, route, "d1", Some((&body, partial)))
+                        .await
+                        .expect_err("a reserved field refuses the write");
+                    assert!(
+                        matches!(&err, LiteError::ConstraintViolation { detail, .. }
+                            if detail.contains(field)),
+                        "{options} {route:?} {field}: {err:?}"
+                    );
+                }
+            }
+            let native = engine
+                .crdt
+                .lock()
+                .expect("crdt")
+                .upsert(
+                    "docs",
+                    "d1",
+                    &[
+                        ("v", LoroValue::String("alpha".into())),
+                        ("_ts_valid_until", LoroValue::I64(1_000)),
+                    ],
+                )
+                .expect_err("a native write naming a reserved field is refused");
+            assert!(
+                matches!(&native, LiteError::ConstraintViolation { .. }),
+                "{options}: {native:?}"
+            );
+            {
+                let crdt = engine.crdt.lock().expect("crdt");
+                assert!(crdt.read("docs", "d1").is_none(), "{options} {route:?}");
+                assert_eq!(crdt.pending_deltas().len(), pending, "{options} {route:?}");
+            }
+            assert!(versions(&engine).await.is_empty(), "{options} {route:?}");
+        }
+    }
+}
+
 #[path = "doc_row_nested_tests.rs"]
 mod nested;
 

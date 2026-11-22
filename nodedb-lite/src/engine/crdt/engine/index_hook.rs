@@ -17,6 +17,7 @@ use crate::error::LiteError;
 use crate::index::IndexCatalog;
 use crate::index::document::{predicted_row, row_value};
 
+use super::reserved_fields::refuse_reserved_fields;
 use super::types::{CrdtEngine, CrdtRowOp};
 
 /// Predicted rows of one collection: `(doc_id, row after the write)`.
@@ -35,11 +36,14 @@ impl CrdtEngine {
             .transpose()
     }
 
-    /// Refuse the row writes `rows`, before any is applied, when one would
-    /// give a unique index a value another document holds. Rows are predicted
-    /// in order, so a merge onto a row written earlier in the same batch sees
-    /// that write.
+    /// Refuse the row writes `rows`, before any is applied, when one names a
+    /// reserved field or would give a unique index a value another document
+    /// holds. Rows are predicted in order, so a merge onto a row written
+    /// earlier in the same batch sees that write.
     pub fn check_unique_writes(&self, rows: &[CrdtRowOp<'_>]) -> Result<(), LiteError> {
+        for &(_, collection, _, fields) in rows {
+            refuse_reserved_fields(collection, fields)?;
+        }
         let Some(catalog) = &self.indexes else {
             return Ok(());
         };
