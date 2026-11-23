@@ -3,6 +3,7 @@
 
 mod dispatch;
 mod row_source;
+mod valid_time_refusal;
 mod writes;
 
 pub(super) use dispatch::dispatch;

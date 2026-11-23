@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! DocumentOp dispatch for the Lite physical visitor.
 
-use nodedb_physical::physical_plan::DocumentOp;
+use nodedb_physical::physical_plan::{DocumentOp, ValidTimeBounds};
 
 use crate::error::LiteError;
 use crate::query::document_ops;
@@ -15,6 +15,7 @@ use crate::query::document_ops::writes::{
 use crate::query::physical_visitor::adapter::LitePhysicalFut;
 
 use super::row_source::read_source;
+use super::valid_time_refusal::refuse_valid_time;
 
 pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
@@ -74,8 +75,14 @@ async fn execute<S: StorageEngine>(
             returning,
             rls_filters,
             rls_write_check,
+            valid_time,
             ..
         } => {
+            refuse_valid_time(
+                "DocumentOp::PointInsert",
+                collection.as_str(),
+                valid_time != ValidTimeBounds::ALL_TIME,
+            )?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -102,8 +109,14 @@ async fn execute<S: StorageEngine>(
             returning,
             rls_filters,
             rls_write_check,
+            valid_time,
             ..
         } => {
+            refuse_valid_time(
+                "DocumentOp::PointUpdate",
+                collection.as_str(),
+                !valid_time.is_unchanged(),
+            )?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -155,8 +168,15 @@ async fn execute<S: StorageEngine>(
             returning,
             rls_filters,
             rls_write_check,
+            valid_time,
+            on_conflict_valid_time,
             ..
         } => {
+            refuse_valid_time(
+                "DocumentOp::Upsert",
+                collection.as_str(),
+                valid_time.is_some() || !on_conflict_valid_time.is_unchanged(),
+            )?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -183,8 +203,16 @@ async fn execute<S: StorageEngine>(
             returning,
             rls_filters,
             rls_write_check,
+            valid_times,
             ..
         } => {
+            refuse_valid_time(
+                "DocumentOp::BatchInsert",
+                collection.as_str(),
+                valid_times
+                    .iter()
+                    .any(|bounds| *bounds != ValidTimeBounds::ALL_TIME),
+            )?;
             let mutations = documents
                 .into_iter()
                 .map(|(id, body)| DocumentMutation::Insert {
@@ -215,8 +243,15 @@ async fn execute<S: StorageEngine>(
             returning,
             rls_filters,
             rls_write_check,
+            valid_times,
+            on_conflict_valid_time,
             ..
         } => {
+            refuse_valid_time(
+                "DocumentOp::BatchUpsert",
+                collection.as_str(),
+                valid_times.iter().any(Option::is_some) || !on_conflict_valid_time.is_unchanged(),
+            )?;
             let mutations = documents
                 .into_iter()
                 .map(|(id, body)| DocumentMutation::Upsert {
@@ -248,8 +283,14 @@ async fn execute<S: StorageEngine>(
             returning,
             rls_filters,
             rls_write_check,
+            valid_time,
             ..
         } => {
+            refuse_valid_time(
+                "DocumentOp::BulkUpdate",
+                collection.as_str(),
+                !valid_time.is_unchanged(),
+            )?;
             execute_predicate_coordinated(
                 engine,
                 permit,
@@ -486,6 +527,7 @@ mod tests {
             rls_write_check: check,
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
+            valid_times: vec![ValidTimeBounds::ALL_TIME; 2],
         }
     }
 

@@ -81,8 +81,15 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
             target_keys,
             returning,
         } = args;
-        // A columnar update reads valid time from its assignments. Only a
-        // columnar plan carries a change: the planner refuses one elsewhere.
+        // A columnar update reads valid time from its assignments. A
+        // document update has no place for one in Lite.
+        dml::refuse_document_valid_time(
+            collection,
+            matches!(
+                engine_type,
+                EngineType::DocumentSchemaless | EngineType::DocumentStrict
+            ) && !valid_time.is_unchanged(),
+        )?;
         let assignments =
             nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time);
         dml::update(

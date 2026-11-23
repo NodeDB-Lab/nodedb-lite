@@ -4,9 +4,9 @@
 //! timeseries_ingest: destructures each `*VisitArgs` struct and forwards to
 //! the matching `lower_*` function.
 
-use nodedb_sql::types::SqlValue;
 use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::query::EngineType;
+use nodedb_sql::types::{SqlValue, WriteRoute};
 use nodedb_sql::types_expr::SqlExpr;
 use nodedb_sql::{InsertVisitArgs, MergeVisitArgs, UpdateFromVisitArgs, UpsertVisitArgs};
 
@@ -28,6 +28,10 @@ pub(super) fn insert<'a, S: StorageEngine + 'a>(
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     args: InsertVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    refuse_document_valid_time(
+        args.collection,
+        args.route == WriteRoute::Document && args.valid_time.iter().any(Option::is_some),
+    )?;
     lower_insert(engine, permit, args)
 }
 
@@ -36,7 +40,28 @@ pub(super) fn upsert<'a, S: StorageEngine + 'a>(
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     args: UpsertVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    refuse_document_valid_time(
+        args.collection,
+        args.route == WriteRoute::Document
+            && (args.valid_time.iter().any(Option::is_some)
+                || !args.on_conflict_valid_time.is_unchanged()),
+    )?;
     lower_upsert(engine, permit, args)
+}
+
+/// Refuse a SQL document write to `collection` that `carries` a valid time.
+/// Only a columnar-family write in Lite stores one: a document write would
+/// keep `_ts_valid_from` / `_ts_valid_until` as ordinary fields.
+pub(super) fn refuse_document_valid_time(collection: &str, carries: bool) -> Result<(), LiteError> {
+    if !carries {
+        return Ok(());
+    }
+    Err(LiteError::Unsupported {
+        detail: format!(
+            "a write to document collection '{collection}' sets _ts_valid_from or \
+             _ts_valid_until: Lite does not support valid time on a document write"
+        ),
+    })
 }
 
 pub(super) struct UpdateRequest<'a> {
