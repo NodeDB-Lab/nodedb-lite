@@ -17,9 +17,9 @@ use nodedb_sql::{
     HybridSearchTripleVisitArgs, HybridSearchVisitArgs, InsertVisitArgs, JoinVisitArgs,
     LateralLoopVisitArgs, LateralTopKVisitArgs, MergeVisitArgs, RecursiveScanVisitArgs,
     RecursiveValueVisitArgs, ScanVisitArgs, SpatialScanVisitArgs, SubqueryVisitArgs,
-    TextSearchVisitArgs, TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpsertVisitArgs,
-    VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
-    VectorSearchVisitArgs,
+    TextSearchVisitArgs, TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpdateVisitArgs,
+    UpsertVisitArgs, VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs,
+    VectorPrimaryUpdateVisitArgs, VectorSearchVisitArgs,
 };
 
 use crate::error::LiteError;
@@ -71,22 +71,27 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         dml::upsert(self.engine, self.mutation_permit()?, args)
     }
 
-    fn update(
-        &mut self,
-        collection: &str,
-        engine_type: EngineType,
-        assignments: &[(String, SqlExpr)],
-        filters: &[Filter],
-        target_keys: &[SqlValue],
-        returning: Option<&nodedb_sql::types::ResolvedReturning>,
-    ) -> Result<LiteFut<'a>, LiteError> {
+    fn update(&mut self, args: UpdateVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
+        let UpdateVisitArgs {
+            collection,
+            engine: engine_type,
+            assignments,
+            valid_time,
+            filters,
+            target_keys,
+            returning,
+        } = args;
+        // A columnar update reads valid time from its assignments. Only a
+        // columnar plan carries a change: the planner refuses one elsewhere.
+        let assignments =
+            nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time);
         dml::update(
             self.engine,
             self.mutation_permit()?,
             dml::UpdateRequest {
                 collection,
                 engine_type,
-                assignments,
+                assignments: &assignments,
                 filters,
                 target_keys,
                 returning,
@@ -293,13 +298,16 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         &mut self,
         collection: &str,
         rows: &[Vec<(String, SqlValue)>],
+        valid_time: &[Option<nodedb_sql::types::ValidInterval>],
         returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
+        // The timeseries ingest reads valid time from the row's own cells.
+        let rows = nodedb_sql::valid_time::rows_with_valid_time(collection, rows, valid_time)?;
         dml::timeseries_ingest(
             self.engine,
             self.mutation_permit()?,
             collection,
-            rows,
+            &rows,
             returning,
         )
     }

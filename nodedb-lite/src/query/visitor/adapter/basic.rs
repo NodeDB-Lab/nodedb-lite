@@ -127,6 +127,7 @@ pub(super) fn lower_insert<'a, S: StorageEngine + 'a>(
         engine: engine_type,
         route,
         rows,
+        valid_time,
         if_absent,
         primary_key,
         column_schema: _,
@@ -135,6 +136,7 @@ pub(super) fn lower_insert<'a, S: StorageEngine + 'a>(
     let returning = returning.cloned();
     let collection = collection.to_string();
     let rows = rows.to_vec();
+    let valid_time = valid_time.to_vec();
     let primary_key = primary_key.map(str::to_string);
     Ok(Box::pin(async move {
         engine
@@ -145,6 +147,7 @@ pub(super) fn lower_insert<'a, S: StorageEngine + 'a>(
                     engine: engine_type,
                     route,
                     rows: &rows,
+                    valid_time: &valid_time,
                     if_absent,
                     primary_key: primary_key.as_deref(),
                     column_schema: &[],

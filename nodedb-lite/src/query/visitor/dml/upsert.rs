@@ -26,9 +26,17 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
 ) -> Result<LiteFut<'a>, LiteError> {
     let returning = args.returning.cloned();
     let collection = args.collection.to_string();
-    let rows = args.rows.to_vec();
+    // A columnar row reads valid time from its own cells. Only a columnar
+    // plan carries an interval: the planner refuses one on a document write.
+    let rows =
+        nodedb_sql::valid_time::rows_with_valid_time(args.collection, args.rows, args.valid_time)?
+            .into_owned();
     let route = args.route;
-    let assignments = args.on_conflict_updates.to_vec();
+    let assignments = nodedb_sql::valid_time::assignments_with_valid_time(
+        args.on_conflict_updates,
+        &args.on_conflict_valid_time,
+    )
+    .into_owned();
     let primary_key = args.primary_key.unwrap_or("id").to_string();
     Ok(Box::pin(async move {
         let columns = match route {

@@ -64,6 +64,7 @@ impl From<SqlError> for LiteError {
             retry @ SqlError::RetryableSchemaChanged { .. } => Self::RetryableRefusal {
                 detail: retry.to_string(),
             },
+            SqlError::ValidTimeWrite(fault) => Self::from_valid_time_write(fault),
             // Statement errors the caller must fix.
             plan @ (SqlError::Parse { .. }
             | SqlError::UnknownTable { .. }
@@ -89,6 +90,32 @@ impl From<SqlError> for LiteError {
             | SqlError::DuplicateRecursiveColumn { .. }
             | SqlError::RecursionDepthExceeded { .. }
             | SqlError::CollectionDeactivated { .. }) => Self::Query(plan.to_string()),
+        }
+    }
+}
+
+impl LiteError {
+    /// The class of a refused valid-time write, the class Origin gives it.
+    fn from_valid_time_write(fault: nodedb_sql::valid_time::ValidTimeWriteError) -> Self {
+        use nodedb_sql::valid_time::ValidTimeWriteError as Fault;
+        let detail = fault.to_string();
+        match fault {
+            // A value of a kind that is not a time. `42804`.
+            Fault::NotATime { collection, .. } => Self::TypeMismatch { collection, detail },
+            // A string that spells no instant. `22007`.
+            Fault::BadTimeString { .. } => Self::InvalidDatetimeFormat { detail },
+            // Bounds that leave no instant inside the interval. `22000`.
+            Fault::EmptyInterval { .. } => Self::DataException { detail },
+            // A target or statement form that writes no valid time. `0A000`.
+            Fault::UnsupportedTarget { .. } | Fault::TemporalClause { .. } => {
+                Self::Unsupported { detail }
+            }
+            // A column the statement must not name, or a bound it must pair.
+            Fault::SystemColumn { .. }
+            | Fault::NotBitemporal { .. }
+            | Fault::UntilWithoutFrom { .. } => Self::BadRequest { detail },
+            // A plan whose intervals do not line up with its rows.
+            Fault::IntervalCountMismatch { .. } => Self::Query(detail),
         }
     }
 }

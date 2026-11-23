@@ -29,9 +29,11 @@ pub(crate) async fn insert<S: StorageEngine>(
     )
     .await?;
     let materializer = DeclaredRowMaterializer::new(engine, &schema.columns)?;
-    let stamps = prepared.reserve_fresh_stamps(args.rows.len())?;
-    let rows = args
-        .rows
+    // The columnar store reads valid time from the row's own cells.
+    let source_rows =
+        nodedb_sql::valid_time::rows_with_valid_time(args.collection, args.rows, args.valid_time)?;
+    let stamps = prepared.reserve_fresh_stamps(source_rows.len())?;
+    let rows = source_rows
         .iter()
         .zip(&stamps)
         .map(|(row, stamp)| {
