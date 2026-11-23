@@ -91,6 +91,31 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
     .await
 }
 
+/// [`prepare_derived_publication`] for rows Origin already judged.
+///
+/// Secondary, unique and sparse-vector entries follow the merged rows, and no
+/// unique refusal runs.
+pub(crate) async fn prepare_authoritative_derived_publication<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    ordinal: i64,
+    sync_enabled: bool,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    let document = engine
+        .indexes
+        .prepare_authoritative_document_changes(collection, rows);
+    prepare_collection_publication(
+        engine,
+        collection,
+        rows,
+        ordinal,
+        sync_enabled,
+        Some(document),
+    )
+    .await
+}
+
 /// Prepare strict source overlays while its scalar candidate owns strict indexes.
 pub(crate) async fn prepare_strict_derived_publication<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,

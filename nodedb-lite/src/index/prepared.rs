@@ -4,12 +4,13 @@
 
 use std::collections::BTreeSet;
 
+use nodedb_crs::CrsContext;
 use nodedb_types::{Namespace, Value};
 
 use super::catalog::IndexEngine;
 use super::key;
 use super::maintain::{IndexWriteOp, plan_index_ops, unique_candidates};
-use super::store::{IndexCatalog, IndexFlush};
+use super::store::{IndexCatalog, IndexFlush, IndexState};
 use crate::error::LiteError;
 use crate::storage::engine::WriteOp;
 
@@ -60,63 +61,33 @@ impl IndexCatalog {
         read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
     ) -> Result<PreparedDocumentIndexes, LiteError> {
         let crs = self.crs_context();
-        let state = self.lock();
-        let candidates = unique_candidates(&state, collection, IndexEngine::Document, rows, &crs)?;
-        let defs = state.defs_on(collection, IndexEngine::Document);
-        let definitions_prefix = key::collection_defs_prefix(collection);
-        let entries_prefix = key::collection_prefix(collection);
-        let mut writes = Vec::new();
-        // Dropped definitions and entries must persist despite their absence from `defs`.
-        let flushed = state.stage_dirty(&mut writes, |key| {
-            key.starts_with(&definitions_prefix) || key.starts_with(&entries_prefix)
-        });
-        let mut prepared = Vec::with_capacity(rows.len());
-        for (id, row) in rows {
-            let posting_key = (collection.to_owned(), (*id).to_owned());
-            let mut entries = state
-                .postings
-                .get(&posting_key)
-                .cloned()
-                .unwrap_or_default();
-            let operations = plan_index_ops(&defs, id, &entries, row.as_ref(), &crs);
-            for operation in &operations {
-                match operation {
-                    IndexWriteOp::Put(key) => {
-                        entries.insert(key.clone());
-                        writes.push(WriteOp::Put {
-                            ns: Namespace::Meta,
-                            key: key.clone(),
-                            value: Vec::new(),
-                        });
-                    }
-                    IndexWriteOp::Delete(key) => {
-                        entries.remove(key);
-                        writes.push(WriteOp::Delete {
-                            ns: Namespace::Meta,
-                            key: key.clone(),
-                        });
-                    }
-                }
-            }
-            prepared.push(PreparedRowEntries {
-                tombstone_key: posting_key.clone(),
-                posting_key,
-                entries,
-                operations,
-                tombstoned: row.is_none(),
-            });
-        }
-        drop(state);
+        let (prepared, candidates) = {
+            let state = self.lock();
+            let candidates =
+                unique_candidates(&state, collection, IndexEngine::Document, rows, &crs)?;
+            (stage_rows(&state, collection, rows, &crs), candidates)
+        };
         for candidate in candidates {
             if read_current(&candidate.other)?.is_some_and(|row| candidate.held_by(&row, &crs)) {
                 return Err(candidate.violation());
             }
         }
-        Ok(PreparedDocumentIndexes {
-            rows: prepared,
-            writes,
-            flushed,
-        })
+        Ok(prepared)
+    }
+
+    /// Stage the entries of rows Origin already judged against every constraint.
+    ///
+    /// No unique check runs, so each entry follows its merged row. A local
+    /// row that holds the same value keeps its own entry until Origin's
+    /// rejection of its delta removes the row.
+    pub(crate) fn prepare_authoritative_document_changes(
+        &self,
+        collection: &str,
+        rows: &[(&str, Option<Value>)],
+    ) -> PreparedDocumentIndexes {
+        let crs = self.crs_context();
+        let state = self.lock();
+        stage_rows(&state, collection, rows, &crs)
     }
 
     pub(crate) fn publish_document_changes(&self, prepared: PreparedDocumentIndexes) {
@@ -146,6 +117,64 @@ impl IndexCatalog {
             }
         }
         self.mark_flushed(prepared.flushed);
+    }
+}
+
+/// The entry changes and durable writes that move `rows` to their new contents.
+fn stage_rows(
+    state: &IndexState,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    crs: &CrsContext<'_>,
+) -> PreparedDocumentIndexes {
+    let defs = state.defs_on(collection, IndexEngine::Document);
+    let definitions_prefix = key::collection_defs_prefix(collection);
+    let entries_prefix = key::collection_prefix(collection);
+    let mut writes = Vec::new();
+    // Dropped definitions and entries must persist despite their absence from `defs`.
+    let flushed = state.stage_dirty(&mut writes, |key| {
+        key.starts_with(&definitions_prefix) || key.starts_with(&entries_prefix)
+    });
+    let mut prepared = Vec::with_capacity(rows.len());
+    for (id, row) in rows {
+        let posting_key = (collection.to_owned(), (*id).to_owned());
+        let mut entries = state
+            .postings
+            .get(&posting_key)
+            .cloned()
+            .unwrap_or_default();
+        let operations = plan_index_ops(&defs, id, &entries, row.as_ref(), crs);
+        for operation in &operations {
+            match operation {
+                IndexWriteOp::Put(key) => {
+                    entries.insert(key.clone());
+                    writes.push(WriteOp::Put {
+                        ns: Namespace::Meta,
+                        key: key.clone(),
+                        value: Vec::new(),
+                    });
+                }
+                IndexWriteOp::Delete(key) => {
+                    entries.remove(key);
+                    writes.push(WriteOp::Delete {
+                        ns: Namespace::Meta,
+                        key: key.clone(),
+                    });
+                }
+            }
+        }
+        prepared.push(PreparedRowEntries {
+            tombstone_key: posting_key.clone(),
+            posting_key,
+            entries,
+            operations,
+            tombstoned: row.is_none(),
+        });
+    }
+    PreparedDocumentIndexes {
+        rows: prepared,
+        writes,
+        flushed,
     }
 }
 

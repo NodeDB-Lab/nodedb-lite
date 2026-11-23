@@ -30,7 +30,7 @@ pub struct TrackedImport {
 /// idempotent resync of a replayed prefix, but it is also exactly what a
 /// peer-id collision looks like when it silently discards a healthy client's
 /// writes — so it must at least be visible.
-fn warn_if_fully_trimmed(collection: &str, kind: &str, admission: &ImportAdmission) {
+pub(super) fn warn_if_fully_trimmed(collection: &str, kind: &str, admission: &ImportAdmission) {
     if admission.encoded_operations > 0 && admission.new_operations == 0 {
         tracing::warn!(
             collection,

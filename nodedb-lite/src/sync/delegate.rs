@@ -66,10 +66,10 @@ pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
     /// Acknowledge deltas up to the given mutation_id.
     fn acknowledge(&self, mutation_id: u64);
     /// Reject a specific delta (rollback optimistic state).
-    fn reject(&self, mutation_id: u64);
+    async fn reject(&self, mutation_id: u64);
     /// Reject a delta with policy-aware resolution.
     /// Consults the PolicyRegistry before deciding how to handle the rejection.
-    fn reject_with_policy(
+    async fn reject_with_policy(
         &self,
         mutation_id: u64,
         hint: &nodedb_types::sync::compensation::CompensationHint,

@@ -4,14 +4,16 @@
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
 /// Apply a remote CRDT delta from another peer into `collection`'s document.
 ///
-/// Imports the raw Loro delta bytes, re-indexes the text of the rows it
-/// changed, then acknowledges the mutation on success or rejects it on
-/// import failure.
+/// Stages the raw Loro delta bytes, commits them with the history versions
+/// and text entries of the rows they changed, then acknowledges the mutation.
+/// An import failure rejects the mutation. A failed commit leaves the live
+/// document unchanged and returns its error.
 pub async fn handle_apply<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -44,27 +46,23 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
     delta: &[u8],
     mutation_id: u64,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
+    // The delta is staged in a private fork. The fork, its history versions
+    // and its text entries commit in one storage batch, as a local write does.
+    // Nothing is staged back to the peer.
+    let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     let result = {
         let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        crdt.import_remote(collection, delta)
+        history.import_remote(&mut crdt, collection, delta)
     };
 
     match result {
         // The admission is already logged when it contributed nothing; the
         // delta is still acknowledged, since a fully-trimmed import is a
         // successful (idempotent) apply, not a failure to replicate.
-        Ok(imported) => {
-            // Re-index the rows the delta changed. It came from a peer, so
-            // nothing is staged back. A peer delta stores no document version.
-            crate::engine::fts::maintain::reindex_crdt_documents(
-                &engine.fts_state,
-                &engine.crdt,
-                None::<&crate::engine::fts::maintain::FtsOutbound<S>>,
-                collection,
-                imported.changed_rows.iter().map(String::as_str),
-                nodedb_fts::UNVERSIONED,
-            )?;
+        Ok(changed) => {
+            history
+                .record(engine, collection, changed.iter().map(String::as_str))
+                .await?;
             let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             crdt.acknowledge(mutation_id);
             Ok(QueryResult {
@@ -75,8 +73,15 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
             })
         }
         Err(import_err) => {
-            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            crdt.reject_delta(mutation_id)?;
+            // The import staged nothing. Its guards are released before the
+            // rollback takes its own.
+            drop(history);
+            crate::query::document_ops::reject_rollback::roll_back_rejected(
+                engine,
+                permit,
+                mutation_id,
+            )
+            .await?;
             Err(import_err)
         }
     }

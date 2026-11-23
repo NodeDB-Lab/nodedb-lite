@@ -62,24 +62,26 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         }
     }
 
-    fn reject(&self, mutation_id: u64) {
-        if let Err(e) = self.reject_delta(mutation_id) {
+    async fn reject(&self, mutation_id: u64) {
+        if let Err(e) = self.reject_delta(mutation_id).await {
             tracing::warn!(mutation_id, error = %e, "SyncDelegate: reject failed");
         }
     }
 
-    fn reject_with_policy(
+    async fn reject_with_policy(
         &self,
         mutation_id: u64,
         hint: &nodedb_types::sync::compensation::CompensationHint,
     ) {
-        if let Err(error) = super::reject::handle_reject_with_policy_impl(self, mutation_id, hint) {
+        if let Err(error) =
+            super::reject::handle_reject_with_policy_impl(self, mutation_id, hint).await
+        {
             tracing::error!(mutation_id, %error, "delta rejection maintenance returned an error");
         }
     }
 
     async fn import_remote(&self, collection: &str, data: &[u8]) {
-        if let Err(e) = self.import_remote_deltas_async(collection, data).await {
+        if let Err(e) = self.import_remote_deltas(collection, data).await {
             tracing::warn!(
                 collection = %collection,
                 error = %e,

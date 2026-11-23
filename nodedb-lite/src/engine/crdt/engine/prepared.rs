@@ -67,6 +67,20 @@ impl PreparedCrdtUnit {
         Ok(())
     }
 
+    /// Record row `id` as touched, with its fork postimage and live-id membership.
+    pub(super) fn track_row(&mut self, id: String) -> Result<(), LiteError> {
+        let body = self.state.read_row_deep(&self.collection, &id);
+        let bytes = body.as_ref().map_or(0, encoded_value_estimate);
+        self.reserve(bytes.saturating_add(id.len()).saturating_add(256))?;
+        if body.is_some() {
+            self.live_ids.insert(id.clone());
+        } else {
+            self.live_ids.remove(&id);
+        }
+        self.rows.insert(id, body);
+        Ok(())
+    }
+
     pub(super) fn check_valid(&self) -> Result<(), LiteError> {
         if self.valid {
             Ok(())

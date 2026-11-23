@@ -96,33 +96,11 @@ fn remote_edge_snapshot() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_synchronous_edge_import_returns_backpressure_while_the_gate_is_held() {
-    let db = open_db().await;
-    let held = db.query_engine.edge_write_gates.lock("g").await;
-    let error = db
-        .import_remote_deltas("__edges__g", &remote_edge_snapshot())
-        .expect_err("the graph write gate is held");
-    assert!(
-        error.message().contains("edge mutation admission busy"),
-        "{error}"
-    );
-    assert!(
-        !db.crdt
-            .lock_or_recover()
-            .exists("__edges__g", "1:a|1:E|1:b|0")
-    );
-    drop(held);
-    db.import_remote_deltas("__edges__g", &remote_edge_snapshot())
-        .expect("import edge");
-    assert!(db.csr.lock_or_recover()["g"].node_id_raw("a").is_some());
-}
-
-#[tokio::test]
-async fn an_async_edge_import_waits_for_the_graph_write_gate() {
+async fn an_edge_import_waits_for_the_graph_write_gate() {
     let db = open_db().await;
     let held = db.query_engine.edge_write_gates.lock("g").await;
     let snapshot = remote_edge_snapshot();
-    let mut import = Box::pin(db.import_remote_deltas_async("__edges__g", &snapshot));
+    let mut import = Box::pin(db.import_remote_deltas("__edges__g", &snapshot));
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), &mut import)
             .await
@@ -203,9 +181,11 @@ async fn canonical_remote_edge_deltas_remove_deleted_adjacency() {
         )
         .expect("edge");
     db.import_remote_deltas("__edges__g", &source.pending_deltas()[0].delta_bytes)
+        .await
         .expect("import");
     source.delete("__edges__g", id).expect("delete");
     db.import_remote_deltas("__edges__g", &source.pending_deltas()[1].delta_bytes)
+        .await
         .expect("import delete");
     assert_eq!(db.csr.lock_or_recover()["g"].edge_count(), 0);
 }
@@ -227,6 +207,7 @@ async fn a_remote_edge_delta_with_changed_key_endpoints_clears_adjacency_and_ret
         )
         .expect("edge");
     db.import_remote_deltas("__edges__g", &source.pending_deltas()[0].delta_bytes)
+        .await
         .expect("import");
     source
         .set_fields(
@@ -237,6 +218,7 @@ async fn a_remote_edge_delta_with_changed_key_endpoints_clears_adjacency_and_ret
         .expect("change");
     let error = db
         .import_remote_deltas("__edges__g", &source.pending_deltas()[1].delta_bytes)
+        .await
         .expect_err("key endpoints differ");
     assert!(error.message().contains("disagrees with its edge key"));
     assert_eq!(db.csr.lock_or_recover()["g"].edge_count(), 0);

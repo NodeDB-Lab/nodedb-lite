@@ -3,12 +3,16 @@
 //! CRDT sync gate, pending-delta bookkeeping, remote-delta import/apply, and
 //! background sync startup.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::core::types::{NodeDbLite, SyncGate};
 use crate::nodedb::lock_ext::LockExt;
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
 use super::remote_edges::{check_remote_edge_key, remote_edge_tuple};
@@ -70,44 +74,47 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// The collection must be supplied by the caller: each collection has its
     /// own document, and the update bytes alone do not identify which one.
-    pub fn import_remote_deltas(&self, collection: &str, data: &[u8]) -> NodeDbResult<()> {
-        let guard = self
-            .fts_state
-            .try_admit_mutation("import_remote_deltas")
-            .map_err(NodeDbError::from)?;
-        let _edge_guard = collection
-            .strip_prefix("__edges__")
-            .map(|graph| self.query_engine.edge_write_gates.try_lock(graph))
-            .transpose()
-            .map_err(NodeDbError::from)?;
-        let result = self.import_remote_deltas_admitted(collection, data);
-        guard.finish(result)
-    }
-
-    /// Import remote deltas after asynchronous mutation admission.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) async fn import_remote_deltas_async(
-        &self,
-        collection: &str,
-        data: &[u8],
-    ) -> NodeDbResult<()> {
+    ///
+    /// The update is staged in a private fork of the collection. The fork,
+    /// its history versions and its derived indexes commit in one storage
+    /// batch, and the fork replaces the live document only after that commit.
+    /// A failed commit leaves the live document unchanged.
+    ///
+    /// Each row the import changed gains a history version when the
+    /// collection keeps history. A re-delivered delta changes no row and
+    /// adds no version.
+    pub async fn import_remote_deltas(&self, collection: &str, data: &[u8]) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let _edge_guard = match collection.strip_prefix("__edges__") {
             Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
             None => None,
         };
-        guard.finish(self.import_remote_deltas_admitted(collection, data))
+        let result = self
+            .import_remote_deltas_admitted(guard.permit(), collection, data)
+            .await;
+        guard.finish(result)
     }
 
-    fn import_remote_deltas_admitted(&self, collection: &str, data: &[u8]) -> NodeDbResult<()> {
-        let imported = self
-            .crdt
-            .lock_or_recover()
-            .import_remote(collection, data)
-            .map_err(NodeDbError::storage)?;
-        self.refresh_remote_edge_delta(collection, &imported.changed_rows)?;
-        self.reindex_documents_local(collection, imported.changed_rows.iter().map(String::as_str))?;
-        Ok(())
+    async fn import_remote_deltas_admitted(
+        &self,
+        permit: &TextMutationPermit,
+        collection: &str,
+        data: &[u8],
+    ) -> NodeDbResult<()> {
+        let mut history = HistoryWrite::begin(&self.query_engine, permit, collection).await?;
+        let changed = {
+            let mut crdt = self.crdt.lock_or_recover();
+            history.import_remote(&mut crdt, collection, data)?
+        };
+        history
+            .record(
+                &self.query_engine,
+                collection,
+                changed.iter().map(String::as_str),
+            )
+            .await?;
+        let changed: BTreeSet<String> = changed.into_iter().collect();
+        self.refresh_remote_edge_delta(collection, &changed)
     }
 
     /// Apply a server-originated row post-image from Origin.
@@ -143,15 +150,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .kv_apply_remote_row(collection, document_id, payload, delete)
                     .await;
             }
-            self.apply_remote_document_row(collection, document_id, payload, delete)
+            self.apply_remote_document_row(guard.permit(), collection, document_id, payload, delete)
+                .await
         }
         .await;
         guard.finish(result)
     }
 
     /// Apply a remote row post-image to `collection`'s Loro document.
-    fn apply_remote_document_row(
+    ///
+    /// The row is staged in a private fork and commits with its history
+    /// version and derived indexes in one storage batch, as a local write
+    /// does. A failed commit leaves the live document unchanged. The row
+    /// gains a version only when the post-image differs from the live row.
+    /// Origin already judged the row, so no local unique index refuses it.
+    async fn apply_remote_document_row(
         &self,
+        permit: &TextMutationPermit,
         collection: &str,
         document_id: &str,
         payload: &[u8],
@@ -160,27 +175,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
         use crate::nodedb::convert::{decode_document_fields, loro_fields};
         use nodedb_types::value::Value;
 
-        let mut crdt = self.crdt.lock_or_recover();
-        let prior_edge = collection
-            .starts_with("__edges__")
-            .then(|| {
-                crdt.read(collection, document_id)
-                    .and_then(remote_edge_tuple)
-            })
-            .flatten();
-        let mutation_id = if delete {
-            crdt.delete(collection, document_id)
-                .map_err(NodeDbError::storage)?
+        // Origin writes a row post-image as a native tagged object, or as a
+        // plain msgpack map. Either keeps every field's type.
+        let fields = if delete {
+            None
         } else {
-            // Origin writes a row post-image as a native tagged object, or as
-            // a plain msgpack map. Either keeps every field's type.
             let fields = decode_document_fields(payload).map_err(|e| {
                 NodeDbError::serialization(
                     "msgpack",
                     format!("row push for '{collection}'/'{document_id}': {e}"),
                 )
             })?;
-            let loro_fields: Vec<(&str, loro::LoroValue)> = loro_fields(&fields)?;
             if collection.starts_with("__edges__") {
                 let text = |name: &str| match fields.get(name) {
                     Some(Value::String(value)) => Some(value.clone()),
@@ -192,35 +197,53 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     check_remote_edge_key(collection, document_id, &(src, label, dst))?;
                 }
             }
-            crdt.upsert(collection, document_id, &loro_fields)
-                .map_err(NodeDbError::from)?
+            Some(fields)
         };
-        crdt.drop_pending(mutation_id);
+        let loro_fields = fields
+            .as_ref()
+            .map(|fields| loro_fields(fields.iter()))
+            .transpose()?;
+        let write = match &loro_fields {
+            Some(fields) => CrdtUnitWrite::Upsert(fields),
+            None => CrdtUnitWrite::Delete,
+        };
 
-        drop(crdt);
-
-        // Keep the text index on the row as it now stands. The row came from
-        // Origin, so nothing is staged back to it.
-        self.refresh_remote_edge_rows(collection, [document_id], prior_edge.into_iter().collect())?;
-        self.reindex_documents_local(collection, [document_id])?;
-        Ok(())
+        let mut history = HistoryWrite::begin(&self.query_engine, permit, collection).await?;
+        let prior_edge = {
+            let mut crdt = self.crdt.lock_or_recover();
+            let prior_edge = collection
+                .starts_with("__edges__")
+                .then(|| {
+                    crdt.read(collection, document_id)
+                        .and_then(remote_edge_tuple)
+                })
+                .flatten();
+            history.apply_remote(&mut crdt, collection, &[(document_id, write)])?;
+            prior_edge
+        };
+        history
+            .record(&self.query_engine, collection, [document_id])
+            .await?;
+        // The row came from Origin, so nothing is staged back to it.
+        self.refresh_remote_edge_rows(collection, [document_id], prior_edge.into_iter().collect())
     }
 
-    /// Reject a specific delta (rollback optimistic local state).
-    pub fn reject_delta(&self, mutation_id: u64) -> NodeDbResult<()> {
-        let guard = self
-            .fts_state
-            .try_admit_mutation("reject_delta")
-            .map_err(NodeDbError::from)?;
-        let result = (|| {
-            let mut crdt = self.crdt.lock_or_recover();
-            let rejected = crdt.reject_delta(mutation_id).map_err(NodeDbError::from)?;
-            drop(crdt);
-            if let Some(delta) = rejected {
-                self.reindex_documents_local(&delta.collection, [delta.document_id.as_str()])?;
-            }
-            Ok(())
-        })();
+    /// Reject a specific delta, rolling its row back to the state before it.
+    ///
+    /// The rollback, the row's history version and its derived index entries
+    /// commit in one storage batch, and the delta then leaves the pending
+    /// queue. A failed commit leaves the row and the queue unchanged. An id
+    /// no pending delta has changes nothing.
+    pub async fn reject_delta(&self, mutation_id: u64) -> NodeDbResult<()> {
+        let guard = self.fts_state.admit_mutation().await?;
+        let result = crate::query::document_ops::reject_rollback::roll_back_rejected(
+            &self.query_engine,
+            guard.permit(),
+            mutation_id,
+        )
+        .await
+        .map(|_| ())
+        .map_err(NodeDbError::from);
         guard.finish(result)
     }
 

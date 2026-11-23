@@ -85,10 +85,12 @@ async fn e2e_two_lite_instances_crdt_convergence() {
     // Cross-import: db1 gets db2's deltas and vice versa.
     for d in &deltas2 {
         db1.import_remote_deltas(&d.collection, &d.delta_bytes)
+            .await
             .unwrap();
     }
     for d in &deltas1 {
         db2.import_remote_deltas(&d.collection, &d.delta_bytes)
+            .await
             .unwrap();
     }
 
@@ -127,7 +129,7 @@ async fn e2e_compensation_reject_rollback() {
     let mutation_id = deltas[0].mutation_id;
 
     // Simulate Origin rejection (UNIQUE violation).
-    db.reject_delta(mutation_id).unwrap();
+    db.reject_delta(mutation_id).await.unwrap();
 
     // After rejection, the document should be rolled back.
     let doc = db.document_get("users", "user-1").await.unwrap();

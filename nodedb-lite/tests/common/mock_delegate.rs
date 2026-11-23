@@ -271,13 +271,13 @@ impl SyncDelegate for MockDelegate {
         self.acked_up_to.store(mutation_id, Ordering::Relaxed);
     }
     async fn set_pending_delta_seq(&self, _mutation_id: u64, _seq: u64) {}
-    fn reject(&self, mutation_id: u64) {
+    async fn reject(&self, mutation_id: u64) {
         self.rejected
             .lock()
             .expect("rejected lock")
             .push(mutation_id);
     }
-    fn reject_with_policy(
+    async fn reject_with_policy(
         &self,
         mutation_id: u64,
         _hint: &nodedb_types::sync::compensation::CompensationHint,

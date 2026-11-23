@@ -34,9 +34,10 @@ fn make_doc(id: &str, title: &str) -> Document {
 }
 
 /// Import every delta `from` has not had acknowledged into `to`.
-fn ship(from: &NodeDbLite<PagedbStorageMem>, to: &NodeDbLite<PagedbStorageMem>) {
+async fn ship(from: &NodeDbLite<PagedbStorageMem>, to: &NodeDbLite<PagedbStorageMem>) {
     for delta in from.pending_crdt_deltas().expect("pending deltas") {
         to.import_remote_deltas(&delta.collection, &delta.delta_bytes)
+            .await
             .expect("import delta");
     }
 }
@@ -73,7 +74,7 @@ async fn imported_deltas_reindex_the_rows_they_change() {
         .document_put(COLLECTION, make_doc("n2", "python tips"))
         .await
         .expect("put n2");
-    ship(&writer, &reader);
+    ship(&writer, &reader).await;
 
     assert_eq!(search_ids(&reader, "title", "rust").await, vec!["n1"]);
     assert_eq!(search_ids(&reader, "", "python").await, vec!["n2"]);
@@ -86,7 +87,7 @@ async fn imported_deltas_reindex_the_rows_they_change() {
         .document_delete(COLLECTION, "n2")
         .await
         .expect("delete n2");
-    ship(&writer, &reader);
+    ship(&writer, &reader).await;
 
     assert!(
         search_ids(&reader, "title", "rust").await.is_empty(),

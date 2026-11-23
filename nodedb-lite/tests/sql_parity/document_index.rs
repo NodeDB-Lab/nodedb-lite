@@ -417,9 +417,10 @@ async fn index_survives_reopen() {
 }
 
 /// Import every delta `from` has not had acknowledged into `to`.
-fn ship(from: &Db, to: &Db) {
+async fn ship(from: &Db, to: &Db) {
     for delta in from.pending_crdt_deltas().expect("pending deltas") {
         to.import_remote_deltas(&delta.collection, &delta.delta_bytes)
+            .await
             .expect("import delta");
     }
 }
@@ -433,7 +434,7 @@ async fn sync_applied_row_is_index_reachable() {
 
     put(&writer, "notes", doc("n1", &[("tag", text("red"))])).await;
     put(&writer, "notes", doc("n2", &[("tag", text("blue"))])).await;
-    ship(&writer, &reader);
+    ship(&writer, &reader).await;
 
     let q = |tag: &str| format!("SELECT id FROM notes WHERE tag = '{tag}'");
     assert_eq!(ids(&reader, &q("red")).await, vec!["n1"]);
@@ -441,7 +442,7 @@ async fn sync_applied_row_is_index_reachable() {
 
     put(&writer, "notes", doc("n1", &[("tag", text("green"))])).await;
     writer.document_delete("notes", "n2").await.expect("delete");
-    ship(&writer, &reader);
+    ship(&writer, &reader).await;
 
     assert!(ids(&reader, &q("red")).await.is_empty());
     assert_eq!(ids(&reader, &q("green")).await, vec!["n1"]);

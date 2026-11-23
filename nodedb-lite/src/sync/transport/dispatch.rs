@@ -216,9 +216,9 @@ pub(super) async fn dispatch_frame(
                 if collision {
                     delegate.rotate_peer_id().await;
                 } else if let Some(hint) = &reject.compensation {
-                    delegate.reject_with_policy(reject.mutation_id, hint);
+                    delegate.reject_with_policy(reject.mutation_id, hint).await;
                 } else {
-                    delegate.reject(reject.mutation_id);
+                    delegate.reject(reject.mutation_id).await;
                 }
                 client.handle_delta_reject(&reject).await;
             }

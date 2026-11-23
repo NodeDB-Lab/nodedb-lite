@@ -66,6 +66,7 @@ impl EdgeWriteGates {
     }
 
     /// Take the gate without waiting. Contention leaves the collection unchanged.
+    #[cfg(test)]
     pub(crate) fn try_lock(
         &self,
         collection: &str,

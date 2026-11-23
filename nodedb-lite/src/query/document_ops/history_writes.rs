@@ -12,6 +12,7 @@ use crate::engine::document::history::key::latest_version_key;
 use crate::engine::document::history::ops::write::version_write_ops;
 use crate::engine::document::history::ops::{VersionWrite, is_bitemporal};
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::index::document::row_value;
 use crate::nodedb::LockExt;
@@ -22,6 +23,55 @@ use crate::storage::engine::StorageEngine;
 
 use super::source_commit::OwnedSourceCommit;
 
+/// Whether a write to `collection` appends native history versions.
+///
+/// A schemaless collection flagged bitemporal keeps them. A strict collection keeps its own.
+pub(crate) async fn keeps_history<S: StorageEngine>(
+    storage: &S,
+    strict: &StrictEngine<S>,
+    collection: &str,
+) -> Result<bool, LiteError> {
+    Ok(strict.schema(collection).is_none() && is_bitemporal(storage, collection).await?)
+}
+
+/// The history versions for rows `ids`, with `bodies` their encoded postimages.
+///
+/// A present body appends a live version. An absent body appends a tombstone
+/// only when the row has a current version to end.
+pub(crate) async fn row_versions<'a, S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+    ids: &'a [String],
+    bodies: &'a [Option<Vec<u8>>],
+    valid_from_ms: i64,
+    valid_until_ms: i64,
+) -> Result<Vec<VersionWrite<'a>>, LiteError> {
+    let mut versions = Vec::with_capacity(ids.len());
+    for (id, body) in ids.iter().zip(bodies) {
+        if let Some(body) = body {
+            versions.push(VersionWrite::Live {
+                doc_id: id,
+                body,
+                valid_from_ms,
+                valid_until_ms,
+            });
+        } else if storage
+            .get(
+                Namespace::LatestVersion,
+                &latest_version_key(collection, id),
+            )
+            .await?
+            .is_some()
+        {
+            versions.push(VersionWrite::Tombstone {
+                doc_id: id,
+                valid_from_ms,
+            });
+        }
+    }
+    Ok(versions)
+}
+
 /// One collection statement owns one native candidate until its atomic publication.
 pub(crate) struct HistoryWrite<'e> {
     build: Option<OwnedRwLockReadGuard<()>>,
@@ -30,6 +80,10 @@ pub(crate) struct HistoryWrite<'e> {
     units: Vec<PreparedCrdtUnit>,
     memory: ScopedMemory,
     permit: &'e TextMutationPermit,
+    /// A remote change is authoritative: Origin already judged its constraints.
+    /// It versions only rows whose postimage differs from the live row, and
+    /// its index entries follow the merged rows with no unique refusal.
+    authoritative: bool,
 }
 
 impl<'e> HistoryWrite<'e> {
@@ -39,8 +93,7 @@ impl<'e> HistoryWrite<'e> {
         collection: &str,
     ) -> Result<Self, LiteError> {
         engine.fts_state.commits.check_available()?;
-        let keeps_history = engine.strict.schema(collection).is_none()
-            && is_bitemporal(&*engine.storage, collection).await?;
+        let keeps_history = keeps_history(&*engine.storage, &engine.strict, collection).await?;
         let build = if keeps_history {
             Some(engine.indexes.bitemporal_build.clone().read_owned().await)
         } else {
@@ -63,7 +116,84 @@ impl<'e> HistoryWrite<'e> {
                 EngineId::Crdt,
             ),
             permit,
+            authoritative: false,
         })
+    }
+
+    /// Stage a remote Loro update of `collection` in a fresh candidate.
+    ///
+    /// Nothing is queued for Origin. Returns the ids of the rows the update wrote.
+    pub(crate) fn import_remote(
+        &mut self,
+        crdt: &mut CrdtEngine,
+        collection: &str,
+        data: &[u8],
+    ) -> Result<Vec<String>, LiteError> {
+        if self
+            .units
+            .iter()
+            .any(|unit| unit.collection() == collection)
+        {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "a remote import into '{collection}' needs a fresh candidate. Record the staged write first"
+                ),
+            });
+        }
+        let unit = crdt.prepare_remote_import(collection, data, self.memory.clone())?;
+        let changed = unit.changed_ids().map(str::to_owned).collect();
+        self.units.push(unit);
+        self.authoritative = true;
+        Ok(changed)
+    }
+
+    /// Stage the rollback of pending delta `mutation_id` of `collection` in a
+    /// fresh candidate. The row returns to its state before the delta.
+    ///
+    /// The rollback is authoritative, because Origin's refusal decided it.
+    /// Returns `false` when no pending delta has the id.
+    pub(crate) fn reject_local(
+        &mut self,
+        crdt: &mut CrdtEngine,
+        collection: &str,
+        mutation_id: u64,
+    ) -> Result<bool, LiteError> {
+        if self
+            .units
+            .iter()
+            .any(|unit| unit.collection() == collection)
+        {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "a rejected delta rollback in '{collection}' needs a fresh candidate. Record the staged write first"
+                ),
+            });
+        }
+        let Some(unit) = crdt.prepare_reject_rollback(mutation_id, self.memory.clone())? else {
+            return Ok(false);
+        };
+        if unit.collection() != collection {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "rejected delta {mutation_id} belongs to '{}', not '{collection}'. Begin the rollback on its own collection",
+                    unit.collection()
+                ),
+            });
+        }
+        self.units.push(unit);
+        self.authoritative = true;
+        Ok(true)
+    }
+
+    /// Stage a remote row post-image. Nothing is queued for Origin.
+    pub(crate) fn apply_remote(
+        &mut self,
+        crdt: &mut CrdtEngine,
+        collection: &str,
+        rows: &[(&str, CrdtUnitWrite<'_>)],
+    ) -> Result<(), LiteError> {
+        self.authoritative = true;
+        self.apply_with_sync(crdt, collection, rows, false)
     }
 
     /// Apply assignments to private native state, preserving authoritative container identities.
@@ -166,7 +296,12 @@ impl<'e> HistoryWrite<'e> {
         };
         let unit = self.units.remove(position);
         let sync_enabled = unit.sync_enabled();
-        let ids: Vec<String> = unit.changed_ids().map(str::to_owned).collect();
+        let mut ids: Vec<String> = unit.changed_ids().map(str::to_owned).collect();
+        if self.authoritative {
+            // The live row is the preimage until this candidate publishes.
+            let crdt = engine.crdt.lock_or_recover();
+            ids.retain(|id| crdt.read_document(collection, id).as_ref() != unit.read_deep(id));
+        }
         let mut bodies = Vec::with_capacity(ids.len());
         let mut rows = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -177,49 +312,47 @@ impl<'e> HistoryWrite<'e> {
             );
             rows.push((id.as_str(), row.map(row_value).transpose()?));
         }
-        let mut versions = Vec::new();
-        if self.keeps_history() {
-            for (id, body) in ids.iter().zip(&bodies) {
-                if let Some(body) = body {
-                    versions.push(VersionWrite::Live {
-                        doc_id: id,
-                        body,
-                        valid_from_ms,
-                        valid_until_ms,
-                    });
-                } else if engine
-                    .storage
-                    .get(
-                        Namespace::LatestVersion,
-                        &latest_version_key(collection, id),
-                    )
-                    .await?
-                    .is_some()
-                {
-                    versions.push(VersionWrite::Tombstone {
-                        doc_id: id,
-                        valid_from_ms,
-                    });
-                }
-            }
-        }
+        let versions = if self.keeps_history() {
+            row_versions(
+                &*engine.storage,
+                collection,
+                &ids,
+                &bodies,
+                valid_from_ms,
+                valid_until_ms,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
         let writes = version_write_ops(collection, self.ordinal, &versions)?;
-        let derived = crate::query::text_index::prepare_derived_publication(
-            engine,
-            collection,
-            &rows,
-            self.ordinal,
-            sync_enabled,
-            |id| {
-                engine
-                    .crdt
-                    .lock_or_recover()
-                    .read_document(collection, id)
-                    .map(|row| row_value(&row))
-                    .transpose()
-            },
-        )
-        .await?;
+        let derived = if self.authoritative {
+            crate::query::text_index::prepare_authoritative_derived_publication(
+                engine,
+                collection,
+                &rows,
+                self.ordinal,
+                sync_enabled,
+            )
+            .await?
+        } else {
+            crate::query::text_index::prepare_derived_publication(
+                engine,
+                collection,
+                &rows,
+                self.ordinal,
+                sync_enabled,
+                |id| {
+                    engine
+                        .crdt
+                        .lock_or_recover()
+                        .read_document(collection, id)
+                        .map(|row| row_value(&row))
+                        .transpose()
+                },
+            )
+            .await?
+        };
         let commit = engine
             .crdt
             .lock_or_recover()

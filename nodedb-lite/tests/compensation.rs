@@ -54,7 +54,7 @@ async fn reject_unique_violation_rolls_back_document() {
     let mid = deltas[0].mutation_id;
 
     // Simulate Origin rejection.
-    db.reject_delta(mid).unwrap();
+    db.reject_delta(mid).await.unwrap();
 
     // Document should be rolled back.
     assert!(
@@ -142,7 +142,7 @@ async fn peer_id_collision_is_not_resolved_by_conflict_policy() {
     db.document_put("users", doc).await.unwrap();
     let mid = db.pending_crdt_deltas().unwrap()[0].mutation_id;
 
-    SyncDelegate::reject_with_policy(&*db, mid, &peer_id_collision_hint());
+    SyncDelegate::reject_with_policy(&*db, mid, &peer_id_collision_hint()).await;
 
     // Nothing about the row was refused — only the identity it travelled
     // under. Resolving it as a constraint violation deletes the row and drops
