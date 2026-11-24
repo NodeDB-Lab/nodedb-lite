@@ -12,6 +12,9 @@
 //! bitemporal collections the history table is authoritative for reads and
 //! `document_delete` appends a tombstone and removes the current CRDT row.
 
+use nodedb_sql::types::ValidInterval;
+use nodedb_sql::valid_time::ValidTimeWriteError;
+use nodedb_types::columnar::schema::TS_VALID_FROM;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
@@ -189,10 +192,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map_err(NodeDbError::storage)
     }
 
-    /// Put a document with explicit valid-time bounds into a bitemporal collection.
+    /// Put a document valid over `[valid_from_ms, valid_until_ms)`.
     ///
-    /// Only valid on collections created `WITH (bitemporal=true)`. Returns an
-    /// error when called on a plain document collection.
+    /// The bounds follow the rule an INSERT naming `_ts_valid_from` and
+    /// `_ts_valid_until` follows. Neither bound makes this `document_put`.
+    /// `valid_until_ms` alone is refused, and so is an empty interval. A
+    /// bound on a collection without `bitemporal=true` is refused.
     pub(super) async fn document_put_with_valid_time_impl(
         &self,
         collection: &str,
@@ -200,45 +205,57 @@ impl<S: StorageEngine> NodeDbLite<S> {
         valid_from_ms: Option<i64>,
         valid_until_ms: Option<i64>,
     ) -> NodeDbResult<()> {
+        let interval =
+            nodedb_sql::valid_time::row_interval(collection, valid_from_ms, valid_until_ms)
+                .map_err(valid_time_refusal)?;
+        let Some(interval) = interval else {
+            return self.document_put_impl(collection, doc).await;
+        };
+        let (from_ms, until_ms) = ValidInterval::stored_bounds(Some(interval));
         let guard = self
             .fts_state
             .admit_mutation()
             .await
             .map_err(NodeDbError::storage)?;
         let result = async {
-        if !is_bitemporal(&*self.storage, collection)
-            .await
-            .map_err(NodeDbError::storage)?
-        {
-            return Err(NodeDbError::storage(
-                "document_put_with_valid_time requires a collection created WITH (bitemporal=true)",
-            ));
+            if !is_bitemporal(&*self.storage, collection)
+                .await
+                .map_err(NodeDbError::storage)?
+            {
+                return Err(valid_time_refusal(ValidTimeWriteError::NotBitemporal {
+                    collection: collection.to_string(),
+                    column: TS_VALID_FROM.to_string(),
+                }));
+            }
+
+            let doc_id = if doc.id.is_empty() {
+                nodedb_types::id_gen::uuid_v7()
+            } else {
+                doc.id.clone()
+            };
+            let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
+                .await
+                .map_err(NodeDbError::storage)?;
+            let fields = loro_fields(&doc.fields)?;
+            {
+                let mut crdt = self.crdt.lock_or_recover();
+                history
+                    .apply_with_sync(
+                        &mut crdt,
+                        collection,
+                        &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
+                        self.should_sync_doc(collection, &doc.fields),
+                    )
+                    .map_err(NodeDbError::storage)?;
+            }
+            history
+                .record_with_valid_time(&self.query_engine, collection, from_ms, until_ms)
+                .await
+                .map_err(NodeDbError::storage)?;
+
+            Ok(())
         }
-
-        let doc_id = if doc.id.is_empty() {
-            nodedb_types::id_gen::uuid_v7()
-        } else {
-            doc.id.clone()
-        };
-        let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
-            .await.map_err(NodeDbError::storage)?;
-        let fields = loro_fields(&doc.fields)?;
-        {
-            let mut crdt = self.crdt.lock_or_recover();
-            history.apply_with_sync(
-                &mut crdt, collection, &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
-                self.should_sync_doc(collection, &doc.fields),
-            ).map_err(NodeDbError::storage)?;
-        }
-        history.record_with_valid_time(
-            &self.query_engine, collection,
-            valid_from_ms.unwrap_or_else(now_millis_i64),
-            valid_until_ms.unwrap_or(i64::MAX),
-        ).await.map_err(NodeDbError::storage)?;
-
-        Ok(())
-
-        }.await;
+        .await;
         guard.finish(result)
     }
 }
@@ -262,6 +279,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
+
+/// The public error of a refused valid-time write, in the class Origin gives
+/// it.
+fn valid_time_refusal(fault: ValidTimeWriteError) -> NodeDbError {
+    NodeDbError::from(crate::error::LiteError::from(nodedb_sql::SqlError::from(
+        fault,
+    )))
+}
 
 /// Decode the fields of a live document version without changing native types.
 fn decoded_version_to_document(
@@ -318,5 +343,30 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(result.rows_affected, 1);
+    }
+
+    /// `[from, until)` with `from >= until` holds no instant. The put is
+    /// refused as a data exception and writes no version.
+    #[tokio::test]
+    async fn an_empty_valid_interval_is_refused() {
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        let db = NodeDbLite::open(storage).await.unwrap();
+        db.execute_sql("CREATE COLLECTION docs WITH (bitemporal=true)", &[])
+            .await
+            .unwrap();
+        for (from_ms, until_ms) in [(200, 200), (200, 100)] {
+            let mut doc = Document::new("a");
+            doc.set("body", Value::String("empty".into()));
+            let err = db
+                .document_put_with_valid_time("docs", doc, Some(from_ms), Some(until_ms))
+                .await
+                .expect_err("an empty interval is refused");
+            assert_eq!(
+                err.code(),
+                nodedb_types::error::ErrorCode::DATA_EXCEPTION,
+                "{err}"
+            );
+        }
+        assert!(db.document_get("docs", "a").await.unwrap().is_none());
     }
 }
