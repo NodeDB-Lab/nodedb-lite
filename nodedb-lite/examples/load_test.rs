@@ -183,6 +183,7 @@ async fn run_client(
             checksum: crc32c::crc32c(&delta.delta_bytes),
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
             device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,

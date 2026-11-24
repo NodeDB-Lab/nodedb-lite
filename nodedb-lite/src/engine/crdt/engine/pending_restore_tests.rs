@@ -48,6 +48,8 @@ fn saved_delta(mutation_id: u64) -> PendingDelta {
         seq: 8,
         valid_from_ms: None,
         valid_until_ms: None,
+        interval_only: false,
+        history_ordinal: None,
     }
 }
 

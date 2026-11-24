@@ -197,6 +197,10 @@ impl<'e> HistoryWrite<'e> {
     /// [`Self::apply_with_sync`] for a write that names the valid interval
     /// `interval`. Each outbound delta the write stages carries it, so Origin
     /// stores the interval this candidate records in history.
+    ///
+    /// A live row whose write staged no Loro operation gets an interval-only
+    /// delta instead. Loro skips a value already set, so a write that only
+    /// moves the interval reaches Origin this way.
     pub(crate) fn apply_with_valid_time(
         &mut self,
         crdt: &mut CrdtEngine,
@@ -217,6 +221,13 @@ impl<'e> HistoryWrite<'e> {
             .find(|unit| unit.collection() == collection)
         {
             unit.name_valid_time_from(start, interval.from_ms, interval.until_ms);
+            crdt.stage_interval_only(
+                unit,
+                start,
+                rows.iter().map(|&(id, _)| id),
+                interval.from_ms,
+                interval.until_ms,
+            )?;
         }
         Ok(())
     }
@@ -340,7 +351,10 @@ impl<'e> HistoryWrite<'e> {
         else {
             return Ok(None);
         };
-        let unit = self.units.remove(position);
+        let mut unit = self.units.remove(position);
+        if self.keeps_history() {
+            unit.name_history_ordinal(self.ordinal);
+        }
         let sync_enabled = unit.sync_enabled();
         let mut ids: Vec<String> = unit.changed_ids().map(str::to_owned).collect();
         if self.authoritative {

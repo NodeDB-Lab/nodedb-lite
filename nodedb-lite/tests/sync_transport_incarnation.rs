@@ -75,6 +75,8 @@ fn mock_with_pending() -> Arc<MockDelegate> {
         seq: 0,
         valid_from_ms: None,
         valid_until_ms: None,
+        interval_only: false,
+        history_ordinal: None,
     }]);
     mock
 }

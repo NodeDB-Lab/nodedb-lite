@@ -382,7 +382,22 @@ async fn execute<S: StorageEngine>(
             super::join_writes::update_from_join(engine, admission, op).await
         }
         DocumentOp::Merge { .. } => super::join_writes::merge(engine, admission, op).await,
-        _ => Err(LiteError::BadRequest {
+        // The document dispatcher routes reads, index maintenance and the
+        // governed-write wire shapes elsewhere. Each one is named, so a new
+        // variant needs a routing decision here.
+        DocumentOp::PointGet { .. }
+        | DocumentOp::Scan { .. }
+        | DocumentOp::RangeScan { .. }
+        | DocumentOp::Register { .. }
+        | DocumentOp::IndexLookup { .. }
+        | DocumentOp::IndexedFetch { .. }
+        | DocumentOp::DropIndex { .. }
+        | DocumentOp::BackfillIndex { .. }
+        | DocumentOp::EstimateCount { .. }
+        | DocumentOp::MaterializeScan { .. }
+        | DocumentOp::ApplyBalanceDelta { .. }
+        | DocumentOp::ResolveWrite(_)
+        | DocumentOp::ResolvedWrite { .. } => Err(LiteError::BadRequest {
             detail: "document write dispatch received a non-write operation".into(),
         }),
     }

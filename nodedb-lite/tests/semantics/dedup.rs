@@ -106,6 +106,7 @@ async fn fenced_resend_same_seq_is_deduped_by_gate() {
         checksum,
         valid_from_ms: None,
         valid_until_ms: None,
+        interval_only: false,
         device_sent_ms: 0,
         producer_id: ack.producer_id,
         epoch: ack.accepted_epoch,

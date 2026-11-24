@@ -28,6 +28,7 @@ mod pending;
 mod persist;
 mod prepared;
 mod prepared_import;
+mod prepared_interval;
 mod prepared_persist;
 mod prepared_reject;
 mod queue_tracking;

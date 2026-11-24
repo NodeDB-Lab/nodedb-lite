@@ -33,6 +33,13 @@ impl CrdtEngine {
         };
         let collection = delta.collection.clone();
         let document_id = delta.document_id.clone();
+        if delta.interval_only {
+            // The delta carries no operation, so the row body stays. The
+            // caller restores the row's prior interval from history.
+            let mut unit = self.prepare_unit(&collection, &[], false, memory)?;
+            unit.track_row(document_id)?;
+            return Ok(Some(unit));
+        }
         let start = loro::LoroDoc::decode_import_blob_meta(&delta.delta_bytes, true)
             .map_err(|error| {
                 LiteError::crdt(

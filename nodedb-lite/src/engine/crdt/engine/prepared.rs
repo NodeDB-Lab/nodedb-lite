@@ -76,6 +76,14 @@ impl PreparedCrdtUnit {
         }
     }
 
+    /// Name `ordinal` as the history version every staged outbound delta
+    /// recorded. A rollback of one of them reads the version before it.
+    pub(crate) fn name_history_ordinal(&mut self, ordinal: i64) {
+        for delta in &mut self.pending {
+            delta.history_ordinal = Some(ordinal);
+        }
+    }
+
     pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), LiteError> {
         let token = self.memory.reserve(bytes).map_err(|error| LiteError::Backpressure {
             detail: format!(
@@ -260,6 +268,8 @@ impl CrdtEngine {
                     seq: 0,
                     valid_from_ms: None,
                     valid_until_ms: None,
+                    interval_only: false,
+                    history_ordinal: None,
                 });
             }
             let body = unit.state.read_row_deep(&unit.collection, id);

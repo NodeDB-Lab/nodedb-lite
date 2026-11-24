@@ -213,4 +213,13 @@ pub struct PendingDelta {
     /// End of validity the write named, exclusive. `None` with a
     /// `valid_from_ms` is open-ended.
     pub valid_until_ms: Option<i64>,
+    /// The write changed the row's valid interval only. Loro skips a value
+    /// that is already set, so such a write stages no operation.
+    /// `delta_bytes` is then empty and the bounds name the new interval.
+    /// Origin writes a new version of the row with its current body.
+    pub interval_only: bool,
+    /// System ordinal of the history version the write recorded. `None`
+    /// when the write recorded no history version. A rollback of this delta
+    /// restores the interval of the row's version just before it.
+    pub history_ordinal: Option<i64>,
 }

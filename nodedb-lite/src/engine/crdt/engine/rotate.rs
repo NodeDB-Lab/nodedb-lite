@@ -105,6 +105,12 @@ impl CrdtEngine {
                     seq: 0,
                     valid_from_ms,
                     valid_until_ms,
+                    // The re-pushed row carries its operations, and the
+                    // latest named interval rides beside them.
+                    interval_only: false,
+                    // The rebuilt delta stands for every earlier write of the
+                    // row, so it names no single history version.
+                    history_ordinal: None,
                 });
                 next_mutation_id += 1;
             }

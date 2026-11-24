@@ -111,6 +111,7 @@ async fn origin_rejects_crc_mismatch_with_integrity_violation() {
         checksum: wrong_crc,
         valid_from_ms: None,
         valid_until_ms: None,
+        interval_only: false,
         device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,

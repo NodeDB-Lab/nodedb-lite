@@ -86,6 +86,9 @@ impl SyncClient {
                 // row write, so deltas with different intervals never merge.
                 valid_from_ms: delta.valid_from_ms,
                 valid_until_ms: delta.valid_until_ms,
+                // An interval-only delta carries no bytes. The flag tells
+                // Origin to move the row's interval and keep its body.
+                interval_only: delta.interval_only,
                 device_sent_ms,
                 // producer_id, epoch, and seq are overwritten with real producer/epoch/stable-seq in push_crdt_deltas.
                 producer_id: 0,
@@ -226,6 +229,8 @@ mod tests {
                 seq: 0,
                 valid_from_ms: None,
                 valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -235,6 +240,8 @@ mod tests {
                 seq: 0,
                 valid_from_ms: None,
                 valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
         ];
         let incarnations = HashMap::from([("orders".to_string(), Hlc::new(7_000, 3))]);
@@ -262,6 +269,8 @@ mod tests {
                 seq: 0,
                 valid_from_ms: Some(100),
                 valid_until_ms: Some(200),
+                interval_only: false,
+                history_ordinal: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -271,6 +280,8 @@ mod tests {
                 seq: 0,
                 valid_from_ms: None,
                 valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
         ];
 
@@ -288,6 +299,35 @@ mod tests {
         assert_eq!(
             (msgs[1].valid_from_ms, msgs[1].valid_until_ms),
             (None, None)
+        );
+        assert!(!msgs[0].interval_only);
+    }
+
+    /// An interval-only pending delta pushes with no bytes, its bounds, and
+    /// the interval-only flag.
+    #[tokio::test]
+    async fn an_interval_only_delta_pushes_its_flag() {
+        let client = SyncClient::new(make_config());
+        let pending = vec![PendingDelta {
+            mutation_id: 3,
+            collection: "orders".into(),
+            document_id: "o1".into(),
+            delta_bytes: Vec::new(),
+            seq: 0,
+            valid_from_ms: Some(100),
+            valid_until_ms: Some(300),
+            interval_only: true,
+            history_ordinal: Some(7),
+        }];
+
+        let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].interval_only);
+        assert!(msgs[0].delta.is_empty());
+        assert_eq!(msgs[0].checksum, crc32c::crc32c(&[]));
+        assert_eq!(
+            (msgs[0].valid_from_ms, msgs[0].valid_until_ms),
+            (Some(100), Some(300))
         );
     }
 
@@ -347,6 +387,8 @@ mod tests {
             seq: 0,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
+            history_ordinal: None,
         }];
         let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
         assert_eq!(msgs[0].checksum, expected_crc);
@@ -372,6 +414,8 @@ mod tests {
                 seq: 0,
                 valid_from_ms: None,
                 valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -381,6 +425,8 @@ mod tests {
                 seq: 0,
                 valid_from_ms: None,
                 valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
             PendingDelta {
                 mutation_id: 3,
@@ -390,6 +436,8 @@ mod tests {
                 seq: 0,
                 valid_from_ms: None,
                 valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
         ];
 

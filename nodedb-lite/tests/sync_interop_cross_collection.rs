@@ -17,6 +17,8 @@
 //!
 //! A third test writes a `probe` row with a valid interval on one device. It
 //! checks that Origin and a second device both read the row at that interval.
+//! A fourth test moves a row's interval with no field change. It checks that
+//! Origin reads the row at the new interval.
 //!
 //! ## How to run
 //!
@@ -253,6 +255,54 @@ async fn a_written_interval_reaches_a_second_device() {
             .is_empty(),
         "an inbound row queued a delta back to Origin"
     );
+
+    pg.execute("DROP COLLECTION probe").await;
+}
+
+/// A device moves a row's interval with an UPDATE that changes no field.
+/// Loro stages no operation for it, so the device pushes an interval-only
+/// delta. Origin then reads the row at the new interval.
+#[tokio::test]
+async fn an_interval_only_update_reaches_origin() {
+    let Some((_origin, pg, lite, _sync)) = setup_probe().await else {
+        eprintln!("SKIP: Origin binary unavailable (set NODEDB_BIN or run via `cargo nextest`)");
+        return;
+    };
+
+    lite.execute_sql(
+        "INSERT INTO probe (id, body, _ts_valid_from, _ts_valid_until) \
+         VALUES ('p-iv', 'moved', 100, 200)",
+        &[],
+    )
+    .await
+    .expect("Lite INSERT with an interval");
+    let origin_at = |at: i64| format!("SELECT id FROM probe AS OF VALID TIME {at}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pg.poll_query(&origin_at(150)).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the bounded row never reached Origin"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(pg.query(&origin_at(250)).await.is_empty());
+
+    lite.execute_sql(
+        "UPDATE probe SET _ts_valid_until = 300 WHERE id = 'p-iv'",
+        &[],
+    )
+    .await
+    .expect("Lite UPDATE of the interval alone");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pg.poll_query(&origin_at(250)).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Origin never read the moved interval"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(pg.query(&origin_at(350)).await.is_empty());
 
     pg.execute("DROP COLLECTION probe").await;
 }

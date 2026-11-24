@@ -23,6 +23,8 @@ fn invalid_blobs() -> Vec<Vec<u8>> {
             seq: 0,
             valid_from_ms: None,
             valid_until_ms: None,
+            interval_only: false,
+            history_ordinal: None,
         }])
         .unwrap(),
     ]
