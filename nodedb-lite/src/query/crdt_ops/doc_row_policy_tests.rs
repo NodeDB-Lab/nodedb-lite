@@ -32,6 +32,7 @@ async fn physical_row_rls_refuses_before_row_history_and_delta_changes() {
             surrogate: Surrogate(1),
             partial: false,
             verb: CrdtWriteVerb::Upsert,
+            valid_time: Default::default(),
             returning: returning.clone(),
             rls_filters: vec![1],
         },
@@ -56,6 +57,54 @@ async fn physical_row_rls_refuses_before_row_history_and_delta_changes() {
         );
         assert_eq!(versions(&engine).await, history);
     }
+}
+
+/// A physical CRDT row write that names a valid time is refused before it
+/// changes the row, its history or the outbound deltas.
+#[tokio::test]
+async fn physical_row_write_naming_a_valid_time_is_refused() {
+    let engine = crate::query::engine::test_engine().await;
+    engine
+        .execute_sql("CREATE COLLECTION docs WITH (crdt=true, bitemporal=true)")
+        .await
+        .expect("collection");
+    write(
+        &engine,
+        Route::Direct,
+        "d1",
+        Some((r#"{"v":"original"}"#, false)),
+    )
+    .await
+    .expect("seed");
+    let before = engine.crdt.lock().expect("crdt").read("docs", "d1");
+    let pending = engine.crdt.lock().expect("crdt").pending_deltas().len();
+    let history = versions(&engine).await;
+    let op = CrdtOp::DocUpsert {
+        collection: QualifiedCollection::new(DatabaseId::DEFAULT, "docs"),
+        document_id: "d1".into(),
+        fields: fields_body(r#"{"v":"changed"}"#),
+        surrogate: Surrogate(1),
+        partial: false,
+        verb: CrdtWriteVerb::Upsert,
+        valid_time: nodedb_physical::physical_plan::ValidTimeChange {
+            from_ms: None,
+            until_ms: Some(300),
+        },
+        returning: None,
+        rls_filters: Vec::new(),
+    };
+    let error = match LiteDataPlaneVisitor::new(&engine).crdt(&op) {
+        Err(error) => error,
+        Ok(_) => panic!("a Lite CRDT row write accepts a valid time"),
+    };
+    assert!(matches!(error, LiteError::Unsupported { .. }), "{error}");
+    assert!(error.to_string().contains("valid time"), "{error}");
+    assert_eq!(engine.crdt.lock().expect("crdt").read("docs", "d1"), before);
+    assert_eq!(
+        engine.crdt.lock().expect("crdt").pending_deltas().len(),
+        pending
+    );
+    assert_eq!(versions(&engine).await, history);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

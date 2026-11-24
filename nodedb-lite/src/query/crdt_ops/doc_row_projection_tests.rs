@@ -47,6 +47,7 @@ async fn named<S: StorageEngine>(
                     surrogate: Surrogate(1),
                     partial: true,
                     verb: CrdtWriteVerb::Update,
+                    valid_time: Default::default(),
                     returning: Some(spec),
                     rls_filters: Vec::new(),
                 },

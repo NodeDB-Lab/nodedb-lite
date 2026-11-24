@@ -85,6 +85,7 @@ async fn write_projected<S: StorageEngine>(
             surrogate: Surrogate(1),
             partial,
             verb: CrdtWriteVerb::Update,
+            valid_time: Default::default(),
             returning: returning.cloned(),
             rls_filters: Vec::new(),
         },
