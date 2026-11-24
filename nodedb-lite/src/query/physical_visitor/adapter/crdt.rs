@@ -361,6 +361,28 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             }))
         }
 
+        // Every document row of a Lite collection lives in its Loro document.
+        // The document truncate deletes each row through the CRDT delete
+        // path, so a CRDT truncate runs it too.
+        CrdtOp::DocTruncate {
+            collection,
+            restart_identity,
+            ..
+        } => {
+            let col = collection.clone();
+            let restart_identity = *restart_identity;
+            Ok(Box::pin(async move {
+                let result = crate::query::document_ops::writes::truncate_coordinated(
+                    engine,
+                    permit,
+                    col.as_str(),
+                )
+                .await?;
+                crate::query::truncate::restart_identity(engine, col.as_str(), restart_identity);
+                Ok(result)
+            }))
+        }
+
         // Speculative preview-apply (apply a delta to a fork for preview,
         // committed or discarded later) is an Origin-plane concept: it needs
         // the fork/pending-check machinery Lite does not run locally. Applying
