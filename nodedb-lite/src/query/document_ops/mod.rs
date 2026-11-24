@@ -7,6 +7,7 @@ pub(crate) mod policy;
 pub mod reads;
 pub(crate) mod reads_vector_primary;
 pub(crate) mod reject_rollback;
+pub(crate) mod remote_intervals;
 pub(crate) mod returning;
 pub mod sets;
 pub(crate) mod source_commit;

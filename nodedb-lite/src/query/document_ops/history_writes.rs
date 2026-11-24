@@ -3,14 +3,13 @@
 
 use nodedb_fts::UNVERSIONED;
 use nodedb_mem::{EngineId, ScopedMemory};
-use nodedb_types::{DatabaseId, Namespace, TenantId};
+use nodedb_types::{DatabaseId, TenantId};
 use tokio::sync::OwnedRwLockReadGuard;
 
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
-use crate::engine::document::history::key::latest_version_key;
+use crate::engine::document::history::ops::is_bitemporal;
 use crate::engine::document::history::ops::write::version_write_ops;
-use crate::engine::document::history::ops::{VersionWrite, is_bitemporal};
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
@@ -21,7 +20,14 @@ use crate::query::engine::LiteQueryEngine;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
+use super::remote_intervals::{RowIntervals, VersionIntervals, row_versions};
 use super::source_commit::OwnedSourceCommit;
+
+/// Every version valid for all time.
+const ALL_TIME: VersionIntervals<'static> = VersionIntervals::Uniform {
+    from_ms: i64::MIN,
+    until_ms: i64::MAX,
+};
 
 /// Whether a write to `collection` appends native history versions.
 ///
@@ -32,44 +38,6 @@ pub(crate) async fn keeps_history<S: StorageEngine>(
     collection: &str,
 ) -> Result<bool, LiteError> {
     Ok(strict.schema(collection).is_none() && is_bitemporal(storage, collection).await?)
-}
-
-/// The history versions for rows `ids`, with `bodies` their encoded postimages.
-///
-/// A present body appends a live version. An absent body appends a tombstone
-/// only when the row has a current version to end.
-pub(crate) async fn row_versions<'a, S: StorageEngine>(
-    storage: &S,
-    collection: &str,
-    ids: &'a [String],
-    bodies: &'a [Option<Vec<u8>>],
-    valid_from_ms: i64,
-    valid_until_ms: i64,
-) -> Result<Vec<VersionWrite<'a>>, LiteError> {
-    let mut versions = Vec::with_capacity(ids.len());
-    for (id, body) in ids.iter().zip(bodies) {
-        if let Some(body) = body {
-            versions.push(VersionWrite::Live {
-                doc_id: id,
-                body,
-                valid_from_ms,
-                valid_until_ms,
-            });
-        } else if storage
-            .get(
-                Namespace::LatestVersion,
-                &latest_version_key(collection, id),
-            )
-            .await?
-            .is_some()
-        {
-            versions.push(VersionWrite::Tombstone {
-                doc_id: id,
-                valid_from_ms,
-            });
-        }
-    }
-    Ok(versions)
 }
 
 /// One collection statement owns one native candidate until its atomic publication.
@@ -272,7 +240,7 @@ impl<'e> HistoryWrite<'e> {
         engine: &LiteQueryEngine<S>,
         collection: &str,
     ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
-        self.prepare_with_valid_time(engine, collection, i64::MIN, i64::MAX)
+        self.prepare_with_intervals(engine, collection, ALL_TIME)
             .await
     }
 
@@ -286,8 +254,7 @@ impl<'e> HistoryWrite<'e> {
         collection: &str,
         _doc_ids: impl IntoIterator<Item = &'i str>,
     ) -> Result<(), LiteError> {
-        self.record_with_valid_time(engine, collection, i64::MIN, i64::MAX)
-            .await
+        self.record_intervals(engine, collection, ALL_TIME).await
     }
 
     /// API callers retain their wall-clock valid-time contract.
@@ -298,8 +265,34 @@ impl<'e> HistoryWrite<'e> {
         valid_from_ms: i64,
         valid_until_ms: i64,
     ) -> Result<(), LiteError> {
+        let intervals = VersionIntervals::Uniform {
+            from_ms: valid_from_ms,
+            until_ms: valid_until_ms,
+        };
+        self.record_intervals(engine, collection, intervals).await
+    }
+
+    /// Record a remote change from Origin. Each live row's version takes the
+    /// stored interval `named` gives it. A row whose body stays as it is
+    /// still takes a version when Origin moved its interval.
+    pub(crate) async fn record_remote<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        named: &RowIntervals,
+    ) -> Result<(), LiteError> {
+        self.record_intervals(engine, collection, VersionIntervals::PerRow(named))
+            .await
+    }
+
+    async fn record_intervals<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        intervals: VersionIntervals<'_>,
+    ) -> Result<(), LiteError> {
         if let Some(source) = self
-            .prepare_with_valid_time(engine, collection, valid_from_ms, valid_until_ms)
+            .prepare_with_intervals(engine, collection, intervals)
             .await?
         {
             source.execute().await?;
@@ -307,12 +300,11 @@ impl<'e> HistoryWrite<'e> {
         Ok(())
     }
 
-    async fn prepare_with_valid_time<S: StorageEngine>(
+    async fn prepare_with_intervals<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
         collection: &str,
-        valid_from_ms: i64,
-        valid_until_ms: i64,
+        intervals: VersionIntervals<'_>,
     ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
         let Some(position) = self
             .units
@@ -326,8 +318,26 @@ impl<'e> HistoryWrite<'e> {
         let mut ids: Vec<String> = unit.changed_ids().map(str::to_owned).collect();
         if self.authoritative {
             // The live row is the preimage until this candidate publishes.
-            let crdt = engine.crdt.lock_or_recover();
-            ids.retain(|id| crdt.read_document(collection, id).as_ref() != unit.read_deep(id));
+            let unchanged: Vec<String> = {
+                let crdt = engine.crdt.lock_or_recover();
+                let (changed, unchanged): (Vec<String>, Vec<String>) =
+                    ids.into_iter().partition(|id| {
+                        crdt.read_document(collection, id).as_ref() != unit.read_deep(id)
+                    });
+                ids = changed;
+                unchanged
+            };
+            if self.keeps_history() {
+                // Only a row the change keeps live takes a moved interval.
+                let unchanged_live: Vec<String> = unchanged
+                    .into_iter()
+                    .filter(|id| unit.read_deep(id).is_some())
+                    .collect();
+                let moved = intervals
+                    .moved_intervals(&*engine.storage, collection, unchanged_live)
+                    .await?;
+                ids.extend(moved);
+            }
         }
         let mut bodies = Vec::with_capacity(ids.len());
         let mut rows = Vec::with_capacity(ids.len());
@@ -340,15 +350,7 @@ impl<'e> HistoryWrite<'e> {
             rows.push((id.as_str(), row.map(row_value).transpose()?));
         }
         let versions = if self.keeps_history() {
-            row_versions(
-                &*engine.storage,
-                collection,
-                &ids,
-                &bodies,
-                valid_from_ms,
-                valid_until_ms,
-            )
-            .await?
+            row_versions(&*engine.storage, collection, &ids, &bodies, intervals).await?
         } else {
             Vec::new()
         };

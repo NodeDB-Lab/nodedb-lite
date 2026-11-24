@@ -18,3 +18,5 @@ pub(crate) mod remote_edges;
 mod remote_history_tests;
 #[cfg(test)]
 mod remote_import_tests;
+#[cfg(test)]
+mod remote_valid_time_tests;

@@ -88,6 +88,7 @@ async fn incremental_delta_advances_lsn() {
             document_id: "e1".into(),
             operation: "INSERT".into(),
             delta: vec![10, 20],
+            row_intervals: Vec::new(),
             lsn: 75,
         })
         .await;
@@ -99,6 +100,7 @@ async fn incremental_delta_advances_lsn() {
             document_id: "e2".into(),
             operation: "INSERT".into(),
             delta: vec![30, 40],
+            row_intervals: Vec::new(),
             lsn: 80,
         })
         .await;
@@ -201,6 +203,7 @@ async fn non_matching_shape_receives_nothing() {
             document_id: "u1".into(),
             operation: "INSERT".into(),
             delta: vec![1, 2, 3],
+            row_intervals: Vec::new(),
             lsn: 999,
         })
         .await;

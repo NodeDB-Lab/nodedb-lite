@@ -36,7 +36,13 @@ fn make_doc(id: &str, title: &str) -> Document {
 /// Import every delta `from` has not had acknowledged into `to`.
 async fn ship(from: &NodeDbLite<PagedbStorageMem>, to: &NodeDbLite<PagedbStorageMem>) {
     for delta in from.pending_crdt_deltas().expect("pending deltas") {
-        to.import_remote_deltas(&delta.collection, &delta.delta_bytes)
+        // The delta names its row's interval as its push to Origin does.
+        let named = [nodedb_types::sync::wire::RowValidInterval {
+            document_id: delta.document_id.clone(),
+            valid_from_ms: delta.valid_from_ms.unwrap_or(i64::MIN),
+            valid_until_ms: delta.valid_until_ms.unwrap_or(i64::MAX),
+        }];
+        to.import_remote_deltas(&delta.collection, &delta.delta_bytes, &named)
             .await
             .expect("import delta");
     }

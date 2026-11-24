@@ -193,6 +193,8 @@ async fn a_refused_row_push_goes_back_as_a_row_push_reject() {
         document_id: "k1".into(),
         payload: vec![0xc0],
         op: RowOp::Upsert,
+        valid_from_ms: i64::MIN,
+        valid_until_ms: i64::MAX,
         lsn: 5,
         peer_id: 2,
         sequence: 1,

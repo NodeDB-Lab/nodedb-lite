@@ -89,6 +89,8 @@ mod tests {
             document_id: "k1".into(),
             payload: vec![0xc0],
             op: RowOp::Upsert,
+            valid_from_ms: i64::MIN,
+            valid_until_ms: i64::MAX,
             lsn: 9,
             peer_id: 4,
             sequence: 12,

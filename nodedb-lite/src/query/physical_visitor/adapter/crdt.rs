@@ -33,20 +33,28 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
 
         CrdtOp::Apply {
             collection,
+            document_id,
             delta,
             mutation_id,
+            valid_time,
             ..
         } => {
             let col = collection.clone();
+            let doc_id = document_id.clone();
             let delta_bytes = delta.clone();
             let mid = *mutation_id;
+            let valid_time = *valid_time;
             Ok(Box::pin(async move {
                 crdt_ops::write::handle_apply_coordinated(
                     engine,
                     permit,
-                    col.as_str(),
-                    &delta_bytes,
-                    mid,
+                    crdt_ops::write::PeerDelta {
+                        collection: col.as_str(),
+                        document_id: &doc_id,
+                        delta: &delta_bytes,
+                        mutation_id: mid,
+                        valid_time,
+                    },
                 )
                 .await
             }))

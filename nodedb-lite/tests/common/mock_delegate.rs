@@ -305,7 +305,12 @@ impl SyncDelegate for MockDelegate {
         Ok(())
     }
 
-    async fn import_remote(&self, collection: &str, data: &[u8]) {
+    async fn import_remote(
+        &self,
+        collection: &str,
+        data: &[u8],
+        _row_intervals: &[nodedb_types::sync::wire::RowValidInterval],
+    ) {
         self.imported
             .lock()
             .expect("imported lock")
@@ -327,7 +332,7 @@ impl SyncDelegate for MockDelegate {
             .push(scope.clone());
         self.snapshots.lock().expect("snapshots lock").push((
             collection.to_string(),
-            rows.into_iter().map(|(id, _)| id).collect(),
+            rows.into_iter().map(|row| row.id).collect(),
         ));
         Ok(nodedb_lite::sync::shape_snapshot::ShapeSnapshotApplied {
             applied,

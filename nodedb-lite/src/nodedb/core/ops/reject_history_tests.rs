@@ -81,7 +81,7 @@ async fn synced_row<S: StorageEngine>(db: &NodeDbLite<S>) {
         .expect("origin delta")
         .delta_bytes
         .clone();
-    db.import_remote_deltas("docs", &delta)
+    db.import_remote_deltas("docs", &delta, &super::remote_history_tests::all_time("d1"))
         .await
         .expect("import synced row");
 }

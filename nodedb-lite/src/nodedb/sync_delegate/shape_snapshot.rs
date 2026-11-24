@@ -22,6 +22,7 @@ use crate::nodedb::convert::loro_value_to_value;
 use crate::nodedb::core::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
+use crate::sync::RemoteRow;
 use crate::sync::shape_snapshot::{ShapeRowScope, ShapeSnapshotApplied, SnapshotRow};
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -33,12 +34,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         scope: &ShapeRowScope,
     ) -> NodeDbResult<ShapeSnapshotApplied> {
         let mut outcome = ShapeSnapshotApplied::default();
-        for (document_id, body) in &rows {
-            self.apply_remote_row(collection, document_id, body, false)
+        for row in &rows {
+            // Each row's history version takes its stored Origin interval.
+            self.apply_remote_row(collection, &row.id, row.as_remote_row())
                 .await?;
             outcome.applied += 1;
         }
-        let in_snapshot: HashSet<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+        let in_snapshot: HashSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         let leaving = if self.is_kv_collection(collection).await? {
             self.kv_rows_leaving_shape(collection, &in_snapshot, scope)
                 .await?
@@ -46,7 +48,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.rows_leaving_shape(collection, &in_snapshot, scope)?
         };
         for document_id in &leaving {
-            self.apply_remote_row(collection, document_id, &[], true)
+            self.apply_remote_row(collection, document_id, RemoteRow::Delete)
                 .await?;
             outcome.removed += 1;
         }
@@ -157,7 +159,14 @@ mod tests {
     fn snapshot(rows: &[(&str, &str)]) -> Vec<SnapshotRow> {
         let rows: Vec<serde_json::Value> = rows
             .iter()
-            .map(|(id, status)| serde_json::json!({"id": id, "data": {"status": status}}))
+            .map(|(id, status)| {
+                serde_json::json!({
+                    "id": id,
+                    "data": {"status": status},
+                    "valid_from_ms": i64::MIN,
+                    "valid_until_ms": i64::MAX,
+                })
+            })
             .collect();
         let bytes =
             nodedb_types::json_to_msgpack(&serde_json::Value::Array(rows)).expect("encode rows");
@@ -199,7 +208,7 @@ mod tests {
     async fn snapshot_replaces_the_rows_of_a_held_shape() {
         let db = open_db().await;
         for (id, status) in [("kept", "open"), ("gone", "open")] {
-            db.apply_remote_row("orders", id, &body(status), false)
+            db.apply_remote_row("orders", id, RemoteRow::all_time(&body(status)))
                 .await
                 .expect("seed synced row");
         }
@@ -237,7 +246,7 @@ mod tests {
     async fn snapshot_keeps_rows_it_does_not_speak_for() {
         let db = open_db().await;
         for (id, status) in [("closed", "closed"), ("shared", "open")] {
-            db.apply_remote_row("orders", id, &body(status), false)
+            db.apply_remote_row("orders", id, RemoteRow::all_time(&body(status)))
                 .await
                 .expect("seed synced row");
         }
@@ -311,7 +320,7 @@ mod tests {
         .await
         .expect("create kv collection");
         for key in ["kept", "gone"] {
-            db.apply_remote_row("prefs", key, &kv_row(key, "synced"), false)
+            db.apply_remote_row("prefs", key, RemoteRow::all_time(&kv_row(key, "synced")))
                 .await
                 .expect("seed synced row");
         }
@@ -322,7 +331,12 @@ mod tests {
         let applied = SyncDelegate::apply_shape_snapshot(
             db.as_ref(),
             "prefs",
-            vec![("kept".to_string(), kv_row("kept", "synced"))],
+            vec![SnapshotRow {
+                id: "kept".to_string(),
+                body: kv_row("kept", "synced"),
+                valid_from_ms: i64::MIN,
+                valid_until_ms: i64::MAX,
+            }],
             &ShapeRowScope::whole_collection(),
         )
         .await
@@ -347,7 +361,7 @@ mod tests {
     async fn collection_resync_removes_a_row_several_shapes_cover() {
         let db = open_db().await;
         for (id, status) in [("kept", "open"), ("gone", "open")] {
-            db.apply_remote_row("orders", id, &body(status), false)
+            db.apply_remote_row("orders", id, RemoteRow::all_time(&body(status)))
                 .await
                 .expect("seed synced row");
         }

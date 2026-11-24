@@ -139,7 +139,7 @@ mod tests {
         db.kv_put("cfg", "local", b"v1").await.expect("local put");
 
         let row = kv_row_msgpack("remote", b"v1").expect("row");
-        db.apply_remote_row("cfg", "remote", &row, false)
+        db.apply_remote_row("cfg", "remote", crate::sync::RemoteRow::all_time(&row))
             .await
             .expect("apply row");
 
@@ -153,7 +153,7 @@ mod tests {
     async fn a_pushed_kv_row_is_durable_without_a_flush() {
         let db = open_db_with_kv("cfg").await;
         let row = kv_row_msgpack("k", b"v1").expect("row");
-        db.apply_remote_row("cfg", "k", &row, false)
+        db.apply_remote_row("cfg", "k", crate::sync::RemoteRow::all_time(&row))
             .await
             .expect("apply row");
 
@@ -170,7 +170,7 @@ mod tests {
         let db = open_db_with_kv("cfg").await;
         db.kv_put("cfg", "k", b"v1").await.expect("local put");
 
-        db.apply_remote_row("cfg", "k", &[], true)
+        db.apply_remote_row("cfg", "k", crate::sync::RemoteRow::Delete)
             .await
             .expect("apply delete");
 
@@ -182,7 +182,7 @@ mod tests {
         let db = open_db_with_kv("cfg").await;
 
         let err = db
-            .apply_remote_row("cfg", "k", b"v1", false)
+            .apply_remote_row("cfg", "k", crate::sync::RemoteRow::all_time(b"v1"))
             .await
             .expect_err("raw bytes are not a row");
         assert!(err.message().contains("KV row push for 'cfg'"), "{err}");
@@ -204,7 +204,7 @@ mod tests {
         )
         .expect("origin body");
         let row = kv_row_msgpack("t", &origin_body).expect("row");
-        db.apply_remote_row("cfg", "t", &row, false)
+        db.apply_remote_row("cfg", "t", crate::sync::RemoteRow::all_time(&row))
             .await
             .expect("apply row");
 
@@ -224,7 +224,7 @@ mod tests {
     async fn a_pushed_row_for_a_kv_collection_stays_out_of_the_crdt_log() {
         let db = open_db_with_kv("cfg").await;
         let row = kv_row_msgpack("k", b"v1").expect("row");
-        db.apply_remote_row("cfg", "k", &row, false)
+        db.apply_remote_row("cfg", "k", crate::sync::RemoteRow::all_time(&row))
             .await
             .expect("apply row");
 

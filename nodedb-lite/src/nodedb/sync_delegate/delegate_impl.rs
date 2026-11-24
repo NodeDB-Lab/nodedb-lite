@@ -80,8 +80,16 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         }
     }
 
-    async fn import_remote(&self, collection: &str, data: &[u8]) {
-        if let Err(e) = self.import_remote_deltas(collection, data).await {
+    async fn import_remote(
+        &self,
+        collection: &str,
+        data: &[u8],
+        row_intervals: &[wire::RowValidInterval],
+    ) {
+        if let Err(e) = self
+            .import_remote_deltas(collection, data, row_intervals)
+            .await
+        {
             tracing::warn!(
                 collection = %collection,
                 error = %e,
@@ -101,9 +109,12 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
     }
 
     async fn apply_remote_row(&self, msg: &wire::RowPushMsg) -> Result<(), NodeDbError> {
-        let delete = matches!(msg.op, nodedb_types::sync::wire::RowOp::Delete);
-        self.apply_remote_row(&msg.collection, &msg.document_id, &msg.payload, delete)
-            .await
+        self.apply_remote_row(
+            &msg.collection,
+            &msg.document_id,
+            crate::sync::RemoteRow::of_push(msg),
+        )
+        .await
     }
 
     async fn handle_array_delta(&self, msg: &wire::ArrayDeltaMsg) -> Option<wire::ArrayAckMsg> {

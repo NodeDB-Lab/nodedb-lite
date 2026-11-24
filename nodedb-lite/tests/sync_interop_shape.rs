@@ -184,6 +184,7 @@ async fn shape_delta_advances_lsn_after_snapshot() {
         document_id: "doc-delta".into(),
         operation: "INSERT".into(),
         delta: vec![0xDE, 0xAD], // payload bytes; content irrelevant for LSN tracking
+        row_intervals: Vec::new(),
         lsn: delta_lsn,
     };
 

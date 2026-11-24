@@ -273,7 +273,7 @@ pub(super) async fn dispatch_frame(
                 }
                 if !delta.delta.is_empty() {
                     delegate
-                        .import_remote(&delta.collection, &delta.delta)
+                        .import_remote(&delta.collection, &delta.delta, &delta.row_intervals)
                         .await;
                 }
                 client.handle_shape_delta(&delta).await;

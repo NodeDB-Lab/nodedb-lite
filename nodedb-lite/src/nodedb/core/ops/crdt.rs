@@ -13,7 +13,10 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::core::types::{NodeDbLite, SyncGate};
 use crate::nodedb::lock_ext::LockExt;
 use crate::query::document_ops::history_writes::HistoryWrite;
+use crate::query::document_ops::remote_intervals;
 use crate::storage::engine::StorageEngine;
+use crate::sync::RemoteRow;
+use nodedb_types::sync::wire::RowValidInterval;
 
 use super::remote_edges::{check_remote_edge_key, remote_edge_tuple};
 
@@ -81,16 +84,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// A failed commit leaves the live document unchanged.
     ///
     /// Each row the import changed gains a history version when the
-    /// collection keeps history. A re-delivered delta changes no row and
-    /// adds no version.
-    pub async fn import_remote_deltas(&self, collection: &str, data: &[u8]) -> NodeDbResult<()> {
+    /// collection keeps history. The version takes the stored interval
+    /// `row_intervals` names for its row. A row the import writes live with
+    /// no named interval fails the import. A re-delivered delta changes no
+    /// row and adds no version.
+    pub async fn import_remote_deltas(
+        &self,
+        collection: &str,
+        data: &[u8],
+        row_intervals: &[RowValidInterval],
+    ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let _edge_guard = match collection.strip_prefix("__edges__") {
             Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
             None => None,
         };
         let result = self
-            .import_remote_deltas_admitted(guard.permit(), collection, data)
+            .import_remote_deltas_admitted(guard.permit(), collection, data, row_intervals)
             .await;
         guard.finish(result)
     }
@@ -100,6 +110,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         permit: &TextMutationPermit,
         collection: &str,
         data: &[u8],
+        row_intervals: &[RowValidInterval],
     ) -> NodeDbResult<()> {
         let mut history = HistoryWrite::begin(&self.query_engine, permit, collection).await?;
         let changed = {
@@ -107,10 +118,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             history.import_remote(&mut crdt, collection, data)?
         };
         history
-            .record(
+            .record_remote(
                 &self.query_engine,
                 collection,
-                changed.iter().map(String::as_str),
+                &remote_intervals::row_intervals(row_intervals),
             )
             .await?;
         let changed: BTreeSet<String> = changed.into_iter().collect();
@@ -122,13 +133,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Unlike [`Self::import_remote_deltas`], the payload here is a
     /// MessagePack row image rather than Loro update bytes. Origin sends it
     /// for writes that have no client-authored CRDT operation to replicate
-    /// (SQL DML, DDL-managed system rows). An empty payload with `delete` set
-    /// removes the row.
+    /// (SQL DML, DDL-managed system rows). [`RemoteRow::Delete`] removes the
+    /// row.
     ///
     /// A KV collection's row is the `{key, value…}` row every KV read
     /// returns. It lands in the KV store as the body a local write of the
-    /// same row stores. Any other collection's row lands in its Loro
-    /// document.
+    /// same row stores. A KV row keeps no history, so its interval is unread.
+    /// Any other collection's row lands in its Loro document, and its
+    /// history version takes the interval the upsert names.
     ///
     /// Neither write reaches the outbound queue: the write came FROM Origin,
     /// so pushing it back would echo it into a loop.
@@ -136,8 +148,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         collection: &str,
         document_id: &str,
-        payload: &[u8],
-        delete: bool,
+        row: RemoteRow<'_>,
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let _edge_guard = match collection.strip_prefix("__edges__") {
@@ -146,11 +157,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
         let result = async {
             if self.is_kv_collection(collection).await? {
+                let (payload, delete) = match row {
+                    RemoteRow::Upsert { payload, .. } => (payload, false),
+                    RemoteRow::Delete => (&[][..], true),
+                };
                 return self
                     .kv_apply_remote_row(collection, document_id, payload, delete)
                     .await;
             }
-            self.apply_remote_document_row(guard.permit(), collection, document_id, payload, delete)
+            self.apply_remote_document_row(guard.permit(), collection, document_id, row)
                 .await
         }
         .await;
@@ -162,24 +177,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// The row is staged in a private fork and commits with its history
     /// version and derived indexes in one storage batch, as a local write
     /// does. A failed commit leaves the live document unchanged. The row
-    /// gains a version only when the post-image differs from the live row.
-    /// Origin already judged the row, so no local unique index refuses it.
+    /// gains a version when the post-image differs from the live row, or
+    /// when Origin moved its interval. Origin already judged the row, so no
+    /// local unique index refuses it.
     async fn apply_remote_document_row(
         &self,
         permit: &TextMutationPermit,
         collection: &str,
         document_id: &str,
-        payload: &[u8],
-        delete: bool,
+        row: RemoteRow<'_>,
     ) -> NodeDbResult<()> {
         use crate::nodedb::convert::{decode_document_fields, loro_fields};
         use nodedb_types::value::Value;
 
         // Origin writes a row post-image as a native tagged object, or as a
         // plain msgpack map. Either keeps every field's type.
-        let fields = if delete {
-            None
-        } else {
+        let mut named = remote_intervals::RowIntervals::new();
+        let fields = if let RemoteRow::Upsert {
+            payload,
+            valid_from_ms,
+            valid_until_ms,
+        } = row
+        {
+            named.insert(document_id.to_owned(), (valid_from_ms, valid_until_ms));
             let fields = decode_document_fields(payload).map_err(|e| {
                 NodeDbError::serialization(
                     "msgpack",
@@ -198,6 +218,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
             Some(fields)
+        } else {
+            None
         };
         let loro_fields = fields
             .as_ref()
@@ -222,7 +244,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             prior_edge
         };
         history
-            .record(&self.query_engine, collection, [document_id])
+            .record_remote(&self.query_engine, collection, &named)
             .await?;
         // The row came from Origin, so nothing is staged back to it.
         self.refresh_remote_edge_rows(collection, [document_id], prior_edge.into_iter().collect())

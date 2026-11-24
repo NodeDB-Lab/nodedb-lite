@@ -8,6 +8,7 @@ use nodedb_types::value::Value;
 use crate::storage::pagedb_storage::PagedbStorageMem;
 
 use crate::nodedb::{LockExt, NodeDbLite};
+use crate::sync::RemoteRow;
 
 async fn open_db() -> Arc<NodeDbLite<PagedbStorageMem>> {
     let storage = PagedbStorageMem::open_in_memory()
@@ -23,7 +24,7 @@ async fn a_pushed_document_row_lands_in_its_loro_document() {
     fields.insert("name".to_string(), Value::String("ada".into()));
     let row = nodedb_types::value_to_msgpack(&Value::Object(fields)).expect("encode");
 
-    db.apply_remote_row("people", "p1", &row, false)
+    db.apply_remote_row("people", "p1", RemoteRow::all_time(&row))
         .await
         .expect("apply row");
 
@@ -44,7 +45,7 @@ async fn a_pushed_document_payload_that_is_not_a_row_map_is_refused() {
     let scalar = nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("encode");
 
     let err = db
-        .apply_remote_row("people", "p1", &scalar, false)
+        .apply_remote_row("people", "p1", RemoteRow::all_time(&scalar))
         .await
         .expect_err("a scalar is not a row");
     assert!(
@@ -66,7 +67,7 @@ async fn a_pushed_native_row_keeps_its_typed_fields() {
     ]);
     let row = zerompk::to_msgpack_vec(&Value::Object(fields)).expect("native row");
 
-    db.apply_remote_row("orders", "o1", &row, false)
+    db.apply_remote_row("orders", "o1", RemoteRow::all_time(&row))
         .await
         .expect("apply native row");
 
@@ -79,6 +80,15 @@ async fn a_pushed_native_row_keeps_its_typed_fields() {
     assert_eq!(fields.get("price"), Some(&price));
     assert_eq!(fields.get("uid"), Some(&uid));
 }
+/// The interval list a remote delta names for row `id`: all time.
+fn all_time(id: &str) -> Vec<nodedb_types::sync::wire::RowValidInterval> {
+    vec![nodedb_types::sync::wire::RowValidInterval {
+        document_id: id.to_owned(),
+        valid_from_ms: i64::MIN,
+        valid_until_ms: i64::MAX,
+    }]
+}
+
 fn remote_edge_snapshot() -> Vec<u8> {
     let mut source = crate::engine::crdt::CrdtEngine::new(37).expect("source engine");
     source
@@ -100,7 +110,8 @@ async fn an_edge_import_waits_for_the_graph_write_gate() {
     let db = open_db().await;
     let held = db.query_engine.edge_write_gates.lock("g").await;
     let snapshot = remote_edge_snapshot();
-    let mut import = Box::pin(db.import_remote_deltas("__edges__g", &snapshot));
+    let intervals = all_time("1:a|1:E|1:b|0");
+    let mut import = Box::pin(db.import_remote_deltas("__edges__g", &snapshot, &intervals));
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), &mut import)
             .await
@@ -135,7 +146,7 @@ async fn remote_edge_rows_refresh_graph_traversal_after_insert_and_delete() {
     )
     .expect("edge")
     .to_string();
-    let mut apply = Box::pin(db.apply_remote_row("__edges__g", &id, &payload, false));
+    let mut apply = Box::pin(db.apply_remote_row("__edges__g", &id, RemoteRow::all_time(&payload)));
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(20), &mut apply)
             .await
@@ -152,7 +163,7 @@ async fn remote_edge_rows_refresh_graph_traversal_after_insert_and_delete() {
             .len(),
         1
     );
-    db.apply_remote_row("__edges__g", &id, &[], true)
+    db.apply_remote_row("__edges__g", &id, RemoteRow::Delete)
         .await
         .expect("delete edge");
     assert!(
@@ -180,11 +191,15 @@ async fn canonical_remote_edge_deltas_remove_deleted_adjacency() {
             ],
         )
         .expect("edge");
-    db.import_remote_deltas("__edges__g", &source.pending_deltas()[0].delta_bytes)
-        .await
-        .expect("import");
+    db.import_remote_deltas(
+        "__edges__g",
+        &source.pending_deltas()[0].delta_bytes,
+        &all_time(id),
+    )
+    .await
+    .expect("import");
     source.delete("__edges__g", id).expect("delete");
-    db.import_remote_deltas("__edges__g", &source.pending_deltas()[1].delta_bytes)
+    db.import_remote_deltas("__edges__g", &source.pending_deltas()[1].delta_bytes, &[])
         .await
         .expect("import delete");
     assert_eq!(db.csr.lock_or_recover()["g"].edge_count(), 0);
@@ -206,9 +221,13 @@ async fn a_remote_edge_delta_with_changed_key_endpoints_clears_adjacency_and_ret
             ],
         )
         .expect("edge");
-    db.import_remote_deltas("__edges__g", &source.pending_deltas()[0].delta_bytes)
-        .await
-        .expect("import");
+    db.import_remote_deltas(
+        "__edges__g",
+        &source.pending_deltas()[0].delta_bytes,
+        &all_time(id),
+    )
+    .await
+    .expect("import");
     source
         .set_fields(
             "__edges__g",
@@ -217,7 +236,11 @@ async fn a_remote_edge_delta_with_changed_key_endpoints_clears_adjacency_and_ret
         )
         .expect("change");
     let error = db
-        .import_remote_deltas("__edges__g", &source.pending_deltas()[1].delta_bytes)
+        .import_remote_deltas(
+            "__edges__g",
+            &source.pending_deltas()[1].delta_bytes,
+            &all_time(id),
+        )
         .await
         .expect_err("key endpoints differ");
     assert!(error.message().contains("disagrees with its edge key"));

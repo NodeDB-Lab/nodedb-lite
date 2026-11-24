@@ -1,55 +1,105 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CRDT write, policy-set, and delta-apply handlers.
 
+use nodedb_physical::physical_plan::{ValidTimeBounds, ValidTimeChange};
 use nodedb_types::result::QueryResult;
 
+use crate::engine::document::history::ops::versioned_get_current;
 use crate::error::LiteError;
 use crate::query::document_ops::history_writes::HistoryWrite;
+use crate::query::document_ops::remote_intervals::RowIntervals;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+
+/// The interval the peer's write gives the new version of `document_id`.
+///
+/// Each bound the change leaves unnamed keeps the row's current version's
+/// bound. A row with no current version is valid for all time there. An
+/// empty interval is refused.
+async fn peer_interval<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    document_id: &str,
+    valid_time: ValidTimeChange,
+) -> Result<RowIntervals, LiteError> {
+    let prior = versioned_get_current(&*engine.storage, collection, document_id)
+        .await?
+        .map_or(ValidTimeBounds::ALL_TIME, |version| {
+            ValidTimeBounds::from((version.valid_from_ms, version.valid_until_ms))
+        });
+    let bounds = valid_time
+        .apply_to(prior)
+        .map_err(|error| LiteError::DataException {
+            detail: format!("CRDT apply of '{collection}'/'{document_id}': {error}"),
+        })?;
+    Ok(RowIntervals::from([(
+        document_id.to_owned(),
+        (bounds.from_ms, bounds.until_ms),
+    )]))
+}
+
+/// One peer delta a CRDT apply stages.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerDelta<'a> {
+    pub collection: &'a str,
+    /// The row the delta writes.
+    pub document_id: &'a str,
+    /// The Loro delta bytes.
+    pub delta: &'a [u8],
+    pub mutation_id: u64,
+    /// The valid-time change the peer's write names. A bound it leaves
+    /// unnamed keeps the row's stored bound. A new row takes all time there.
+    pub valid_time: ValidTimeChange,
+}
 
 /// Apply a remote CRDT delta from another peer into `collection`'s document.
 ///
 /// Stages the raw Loro delta bytes, commits them with the history versions
 /// and text entries of the rows they changed, then acknowledges the mutation.
-/// An import failure rejects the mutation. A failed commit leaves the live
+/// The row's history version takes the interval the peer's write names. An
+/// import failure rejects the mutation. A failed commit leaves the live
 /// document unchanged and returns its error.
 pub async fn handle_apply<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    collection: &str,
-    delta: &[u8],
-    mutation_id: u64,
+    delta: PeerDelta<'_>,
 ) -> Result<QueryResult, LiteError> {
-    handle_apply_coordinated(engine, None, collection, delta, mutation_id).await
+    handle_apply_coordinated(engine, None, delta).await
 }
 
 pub(crate) async fn handle_apply_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
-    collection: &str,
-    delta: &[u8],
-    mutation_id: u64,
+    delta: PeerDelta<'_>,
 ) -> Result<QueryResult, LiteError> {
     if let Some(permit) = permit {
-        return handle_apply_admitted(engine, permit, collection, delta, mutation_id).await;
+        return handle_apply_admitted(engine, permit, delta).await;
     }
     let guard = engine.fts_state.admit_mutation().await?;
-    let result =
-        handle_apply_admitted(engine, guard.permit(), collection, delta, mutation_id).await;
+    let result = handle_apply_admitted(engine, guard.permit(), delta).await;
     guard.finish(result)
 }
 
 pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &crate::engine::fts::coordinator::TextMutationPermit,
-    collection: &str,
-    delta: &[u8],
-    mutation_id: u64,
+    peer: PeerDelta<'_>,
 ) -> Result<QueryResult, LiteError> {
+    let PeerDelta {
+        collection,
+        document_id,
+        delta,
+        mutation_id,
+        valid_time,
+    } = peer;
     // The delta is staged in a private fork. The fork, its history versions
     // and its text entries commit in one storage batch, as a local write does.
     // Nothing is staged back to the peer.
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    let named = if history.keeps_history() {
+        peer_interval(engine, collection, document_id, valid_time).await?
+    } else {
+        RowIntervals::new()
+    };
     let result = {
         let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         history.import_remote(&mut crdt, collection, delta)
@@ -59,10 +109,8 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
         // The admission is already logged when it contributed nothing; the
         // delta is still acknowledged, since a fully-trimmed import is a
         // successful (idempotent) apply, not a failure to replicate.
-        Ok(changed) => {
-            history
-                .record(engine, collection, changed.iter().map(String::as_str))
-                .await?;
+        Ok(_changed) => {
+            history.record_remote(engine, collection, &named).await?;
             let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             crdt.acknowledge(mutation_id);
             Ok(QueryResult {

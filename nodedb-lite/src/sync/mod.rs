@@ -10,6 +10,7 @@ pub mod delegate;
 pub mod delegate_catch_up;
 pub mod flow_control;
 pub mod outbound;
+pub mod remote_row;
 pub mod shape_snapshot;
 pub mod shapes;
 pub mod stream_seq;
@@ -33,6 +34,7 @@ pub use outbound::{
     PendingKvWrite, PendingSpatialDelete, PendingSpatialInsert, PendingTimeseriesBatch,
     PendingVectorDelete, PendingVectorInsert, SpatialOutbound, TimeseriesOutbound, VectorOutbound,
 };
+pub use remote_row::RemoteRow;
 pub use shapes::ShapeManager;
 pub use stream_seq::StreamSeqTracker;
 #[cfg(feature = "sync")]

@@ -21,24 +21,49 @@
 //! write of it still waits to reach Origin. A KV collection's rows are
 //! included, keyed by their key.
 //!
-//! The payload is a MessagePack array of `{id, data}` envelopes, where
-//! `data` is the stored row map. Zero or more such arrays can stand back to
+//! The payload is a MessagePack array of
+//! `{id, data, valid_from_ms, valid_until_ms}` envelopes. `data` is the
+//! stored row map, and the two bounds are the stored valid interval of the
+//! row's current Origin version. Zero or more such arrays can stand back to
 //! back, as Origin's scan gathers them.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
 use nodedb_query::metadata_filter::matches_metadata_filter_with;
-use nodedb_query::msgpack_scan::{array_header, extract_field, read_str, skip_value};
+use nodedb_query::msgpack_scan::{array_header, extract_field, read_i64, read_str, skip_value};
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::filter::MetadataFilter;
 use nodedb_types::sync::shape::{ShapeDefinition, ShapeType};
 use nodedb_types::value::Value;
 
-/// One snapshot row: its document id and its stored row map, as MessagePack.
-pub type SnapshotRow = (String, Vec<u8>);
+use super::remote_row::RemoteRow;
+
+/// One snapshot row: its document id, its stored row map as MessagePack,
+/// and the stored valid interval of its current Origin version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRow {
+    pub id: String,
+    pub body: Vec<u8>,
+    pub valid_from_ms: i64,
+    pub valid_until_ms: i64,
+}
+
+impl SnapshotRow {
+    /// The row as the upsert it applies.
+    pub fn as_remote_row(&self) -> RemoteRow<'_> {
+        RemoteRow::Upsert {
+            payload: &self.body,
+            valid_from_ms: self.valid_from_ms,
+            valid_until_ms: self.valid_until_ms,
+        }
+    }
+}
 
 /// Split a snapshot payload into its rows. An empty payload holds no row.
+///
+/// An envelope that names no integer bound is refused: a row's interval is
+/// never read as all time.
 pub fn decode_snapshot_rows(bytes: &[u8]) -> NodeDbResult<Vec<SnapshotRow>> {
     let shape_error = |offset: usize, what: &str| {
         NodeDbError::serialization(
@@ -67,7 +92,17 @@ pub fn decode_snapshot_rows(bytes: &[u8]) -> NodeDbResult<Vec<SnapshotRow>> {
             let body = row
                 .get(start..data_end)
                 .ok_or_else(|| shape_error(at, "a truncated envelope"))?;
-            rows.push((id.to_owned(), body.to_vec()));
+            let bound = |name: &str| {
+                extract_field(row, 0, name)
+                    .and_then(|(start, _)| read_i64(row, start))
+                    .ok_or_else(|| shape_error(at, "an envelope with no integer valid bound"))
+            };
+            rows.push(SnapshotRow {
+                id: id.to_owned(),
+                body: body.to_vec(),
+                valid_from_ms: bound("valid_from_ms")?,
+                valid_until_ms: bound("valid_until_ms")?,
+            });
             at = end;
         }
         pos = at;
@@ -196,7 +231,14 @@ mod tests {
     fn envelope_array(rows: &[(&str, serde_json::Value)]) -> Vec<u8> {
         let rows: Vec<serde_json::Value> = rows
             .iter()
-            .map(|(id, data)| serde_json::json!({"id": id, "data": data}))
+            .map(|(id, data)| {
+                serde_json::json!({
+                    "id": id,
+                    "data": data,
+                    "valid_from_ms": 100,
+                    "valid_until_ms": 200,
+                })
+            })
             .collect();
         nodedb_types::json_to_msgpack(&serde_json::Value::Array(rows)).expect("encode rows")
     }
@@ -231,10 +273,11 @@ mod tests {
         let mut bytes = envelope_array(&[("a", serde_json::json!({"v": 1}))]);
         bytes.extend(envelope_array(&[("b", serde_json::json!({"v": 2}))]));
         let rows = decode_snapshot_rows(&bytes).expect("decode rows");
-        let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["a", "b"]);
-        let body = nodedb_types::json_from_msgpack(&rows[1].1).expect("decode body");
+        let body = nodedb_types::json_from_msgpack(&rows[1].body).expect("decode body");
         assert_eq!(body["v"], 2);
+        assert_eq!((rows[1].valid_from_ms, rows[1].valid_until_ms), (100, 200));
     }
 
     #[test]
@@ -244,6 +287,11 @@ mod tests {
         let no_id = nodedb_types::json_to_msgpack(&serde_json::json!([{"data": {}}]))
             .expect("encode envelope");
         assert!(decode_snapshot_rows(&no_id).is_err());
+        // A row with no named interval is refused, never read as all time.
+        let no_bounds =
+            nodedb_types::json_to_msgpack(&serde_json::json!([{"id": "a", "data": {}}]))
+                .expect("encode envelope");
+        assert!(decode_snapshot_rows(&no_bounds).is_err());
     }
 
     #[test]

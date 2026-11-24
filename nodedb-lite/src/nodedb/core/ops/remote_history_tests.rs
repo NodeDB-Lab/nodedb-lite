@@ -15,7 +15,17 @@ use crate::query::test_storage::{HistoryFaultControl, HistoryFaultStorage};
 use crate::runtime::{now_millis_i64, system_ordinal_now};
 use crate::storage::engine::StorageEngine;
 use crate::storage::pagedb_storage::PagedbStorageMem;
+use crate::sync::RemoteRow;
 use crate::sync::shape_snapshot::{ShapeRowScope, decode_snapshot_rows};
+
+/// The interval list a remote delta names for row `id`: all time.
+pub(super) fn all_time(id: &str) -> Vec<nodedb_types::sync::wire::RowValidInterval> {
+    vec![nodedb_types::sync::wire::RowValidInterval {
+        document_id: id.to_owned(),
+        valid_from_ms: i64::MIN,
+        valid_until_ms: i64::MAX,
+    }]
+}
 
 const BITEMPORAL: &str = "CREATE COLLECTION docs WITH (crdt=true, bitemporal=true)";
 const PLAIN: &str = "CREATE COLLECTION docs WITH (crdt=true)";
@@ -88,7 +98,7 @@ async fn a_synced_delta_row_and_its_delete_are_visible() {
     for definition in [BITEMPORAL, PLAIN] {
         let db = open_db(definition).await;
         let mut origin = origin();
-        db.import_remote_deltas("docs", &upsert(&mut origin, "d1", "one"))
+        db.import_remote_deltas("docs", &upsert(&mut origin, "d1", "one"), &all_time("d1"))
             .await
             .expect("import upsert");
         assert_eq!(
@@ -98,7 +108,7 @@ async fn a_synced_delta_row_and_its_delete_are_visible() {
         );
 
         origin.delete("docs", "d1").expect("origin delete");
-        db.import_remote_deltas("docs", &last_delta(&origin))
+        db.import_remote_deltas("docs", &last_delta(&origin), &[])
             .await
             .expect("import delete");
         assert!(
@@ -115,13 +125,13 @@ async fn a_synced_delta_row_joins_history_at_its_import() {
     let db = open_db(BITEMPORAL).await;
     let mut origin = origin();
     let before = now_millis_i64() - 1;
-    db.import_remote_deltas("docs", &upsert(&mut origin, "d1", "one"))
+    db.import_remote_deltas("docs", &upsert(&mut origin, "d1", "one"), &all_time("d1"))
         .await
         .expect("import upsert");
     let imported = nodedb_types::ordinal_to_ms(system_ordinal_now());
     tokio::time::sleep(Duration::from_millis(5)).await;
     origin.delete("docs", "d1").expect("origin delete");
-    db.import_remote_deltas("docs", &last_delta(&origin))
+    db.import_remote_deltas("docs", &last_delta(&origin), &[])
         .await
         .expect("import delete");
 
@@ -137,7 +147,7 @@ async fn a_synced_delta_row_joins_history_at_its_import() {
 async fn a_pushed_row_and_its_delete_are_visible() {
     for definition in [BITEMPORAL, PLAIN] {
         let db = open_db(definition).await;
-        db.apply_remote_row("docs", "p1", &row("pushed"), false)
+        db.apply_remote_row("docs", "p1", RemoteRow::all_time(&row("pushed")))
             .await
             .expect("apply row");
         assert_eq!(
@@ -145,7 +155,7 @@ async fn a_pushed_row_and_its_delete_are_visible() {
             text("pushed"),
             "{definition}"
         );
-        db.apply_remote_row("docs", "p1", &[], true)
+        db.apply_remote_row("docs", "p1", RemoteRow::Delete)
             .await
             .expect("apply delete");
         assert!(
@@ -163,9 +173,13 @@ async fn a_peer_delta_apply_reaches_history() {
     let mut origin = origin();
     crate::query::crdt_ops::write::handle_apply(
         &db.query_engine,
-        "docs",
-        &upsert(&mut origin, "d1", "one"),
-        0,
+        crate::query::crdt_ops::write::PeerDelta {
+            collection: "docs",
+            document_id: "d1",
+            delta: &upsert(&mut origin, "d1", "one"),
+            mutation_id: 0,
+            valid_time: Default::default(),
+        },
     )
     .await
     .expect("apply peer delta");
@@ -180,17 +194,17 @@ async fn a_redelivered_change_adds_no_row_version() {
     let mut origin = origin();
     let delta = upsert(&mut origin, "d1", "one");
     for _ in 0..2 {
-        db.import_remote_deltas("docs", &delta)
+        db.import_remote_deltas("docs", &delta, &all_time("d1"))
             .await
             .expect("import delta");
-        db.apply_remote_row("docs", "p1", &row("pushed"), false)
+        db.apply_remote_row("docs", "p1", RemoteRow::all_time(&row("pushed")))
             .await
             .expect("apply row");
     }
     let versions = "SELECT v FROM docs AS OF SYSTEM TIME NULL";
     assert_eq!(values(&db, versions).await.len(), 2);
 
-    db.import_remote_deltas("docs", &upsert(&mut origin, "d1", "two"))
+    db.import_remote_deltas("docs", &upsert(&mut origin, "d1", "two"), &all_time("d1"))
         .await
         .expect("import change");
     assert_eq!(values(&db, versions).await.len(), 3);
@@ -201,12 +215,17 @@ async fn a_redelivered_change_adds_no_row_version() {
 #[tokio::test]
 async fn a_shape_snapshot_lands_and_removes_rows_in_history() {
     let db = open_db(BITEMPORAL).await;
-    db.apply_remote_row("docs", "gone", &row("gone"), false)
+    db.apply_remote_row("docs", "gone", RemoteRow::all_time(&row("gone")))
         .await
         .expect("seed synced row");
     let rows = decode_snapshot_rows(
         &nodedb_types::json_to_msgpack(&serde_json::json!([
-            { "id": "kept", "data": { "v": "kept" } }
+            {
+                "id": "kept",
+                "data": { "v": "kept" },
+                "valid_from_ms": i64::MIN,
+                "valid_until_ms": i64::MAX,
+            }
         ]))
         .expect("encode snapshot"),
     )
@@ -278,7 +297,7 @@ async fn an_origin_delta_wins_a_local_unique_collision() {
             &[("email", loro::LoroValue::String("a@x".into()))],
         )
         .expect("origin upsert");
-    db.import_remote_deltas("users", &last_delta(&origin))
+    db.import_remote_deltas("users", &last_delta(&origin), &all_time("remote"))
         .await
         .expect("an authoritative delta is not refused");
 
@@ -314,7 +333,7 @@ async fn an_origin_row_push_wins_a_local_unique_collision() {
     let (db, _) = users_with_pending_local_email().await;
     let pushed =
         nodedb_types::json_to_msgpack(&serde_json::json!({ "email": "a@x" })).expect("encode row");
-    db.apply_remote_row("users", "pushed", &pushed, false)
+    db.apply_remote_row("users", "pushed", RemoteRow::all_time(&pushed))
         .await
         .expect("an authoritative row push is not refused");
 
@@ -335,14 +354,14 @@ async fn a_failed_history_write_leaves_a_synced_delta_unapplied() {
     let delta = upsert(&mut origin, "d1", "one");
 
     control.store(FAIL_HISTORY, Ordering::SeqCst);
-    db.import_remote_deltas("docs", &delta)
+    db.import_remote_deltas("docs", &delta, &all_time("d1"))
         .await
         .expect_err("the history write is refused");
     assert!(!db.crdt.lock_or_recover().exists("docs", "d1"));
     assert!(values(&db, "SELECT v FROM docs").await.is_empty());
 
     control.store(0, Ordering::SeqCst);
-    db.import_remote_deltas("docs", &delta)
+    db.import_remote_deltas("docs", &delta, &all_time("d1"))
         .await
         .expect("import after recovery");
     assert!(db.crdt.lock_or_recover().exists("docs", "d1"));
@@ -356,18 +375,18 @@ async fn a_failed_history_write_leaves_a_pushed_row_unapplied() {
     let (db, control) = open_fault_db().await;
 
     control.store(FAIL_HISTORY, Ordering::SeqCst);
-    db.apply_remote_row("docs", "p1", &row("pushed"), false)
+    db.apply_remote_row("docs", "p1", RemoteRow::all_time(&row("pushed")))
         .await
         .expect_err("the history write is refused");
     assert!(!db.crdt.lock_or_recover().exists("docs", "p1"));
     assert!(values(&db, "SELECT v FROM docs").await.is_empty());
 
     control.store(0, Ordering::SeqCst);
-    db.apply_remote_row("docs", "p1", &row("pushed"), false)
+    db.apply_remote_row("docs", "p1", RemoteRow::all_time(&row("pushed")))
         .await
         .expect("apply after recovery");
     control.store(FAIL_HISTORY, Ordering::SeqCst);
-    db.apply_remote_row("docs", "p1", &[], true)
+    db.apply_remote_row("docs", "p1", RemoteRow::Delete)
         .await
         .expect_err("the tombstone write is refused");
     assert!(db.crdt.lock_or_recover().exists("docs", "p1"));

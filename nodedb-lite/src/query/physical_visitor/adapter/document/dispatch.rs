@@ -106,8 +106,17 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             upper,
             limit,
             rls_filters,
-            ..
+            with_valid_time,
         } => {
+            if *with_valid_time {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "DocumentOp::RangeScan of '{}' with stored valid intervals is not \
+                         supported in Lite",
+                        collection.as_str()
+                    ),
+                });
+            }
             // RangeScan carries no write-check slot: it never writes.
             deny_policy(
                 "DocumentOp::RangeScan",

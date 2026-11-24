@@ -265,6 +265,7 @@ async fn dispatch_shape_delta_imports() {
         document_id: "o1".into(),
         operation: "INSERT".into(),
         delta: vec![1, 2, 3],
+        row_intervals: Vec::new(),
         lsn: 50,
     };
     send_frame(&mut ws, SyncMessageType::ShapeDelta, &delta).await;
@@ -323,8 +324,8 @@ async fn dispatch_shape_snapshot_applies_its_rows() {
     let mut ws = origin.accept_handshaked().await;
 
     let rows = nodedb_types::json_to_msgpack(&serde_json::json!([
-        {"id": "o1", "data": {"status": "open"}},
-        {"id": "o2", "data": {"status": "open"}},
+        {"id": "o1", "data": {"status": "open"}, "valid_from_ms": 100, "valid_until_ms": 200},
+        {"id": "o2", "data": {"status": "open"}, "valid_from_ms": 100, "valid_until_ms": 200},
     ]))
     .expect("encode snapshot rows");
     for (shape_id, data) in [("vectors", b"orders".to_vec()), ("docs", rows)] {
@@ -364,7 +365,7 @@ async fn dispatch_collection_resync_replaces_the_collection() {
     let mut ws = origin.accept_handshaked().await;
 
     let rows = nodedb_types::json_to_msgpack(&serde_json::json!([
-        {"id": "o1", "data": {"status": "open"}},
+        {"id": "o1", "data": {"status": "open"}, "valid_from_ms": 100, "valid_until_ms": 200},
     ]))
     .expect("encode resync rows");
     let resync = nodedb_types::sync::wire::CollectionResyncMsg {
@@ -472,6 +473,8 @@ async fn dispatch_row_push_applies_the_row() {
         document_id: "o-1".into(),
         payload: vec![0x80], // empty msgpack map
         op: nodedb_types::sync::wire::RowOp::Upsert,
+        valid_from_ms: i64::MIN,
+        valid_until_ms: i64::MAX,
         lsn: 7,
         peer_id: 1,
         sequence: 3,
@@ -511,6 +514,8 @@ async fn dispatch_row_push_carries_delete_explicitly() {
         document_id: "o-2".into(),
         payload: Vec::new(),
         op: nodedb_types::sync::wire::RowOp::Delete,
+        valid_from_ms: i64::MIN,
+        valid_until_ms: i64::MAX,
         lsn: 8,
         peer_id: 1,
         sequence: 4,

@@ -78,7 +78,14 @@ pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
     ///
     /// The collection travels with the update because each collection has its
     /// own Loro document; the update bytes alone do not identify the target.
-    async fn import_remote(&self, collection: &str, data: &[u8]);
+    /// `row_intervals` names the stored valid interval of each row the
+    /// update writes live. Each row's history version takes it.
+    async fn import_remote(
+        &self,
+        collection: &str,
+        data: &[u8],
+        row_intervals: &[nodedb_types::sync::wire::RowValidInterval],
+    );
 
     /// Replace one document shape's rows on `collection` with a complete
     /// Origin snapshot.
@@ -100,7 +107,9 @@ pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
     /// Origin sends this for writes with no client-authored CRDT operation to
     /// replicate — SQL DML, and DDL-managed system rows such as retention
     /// policies and alerts — carrying the row's full post-image (or, for a
-    /// delete, an empty payload and [`RowOp::Delete`]).
+    /// delete, an empty payload and [`RowOp::Delete`]). An upsert names the
+    /// stored valid interval of the Origin version it reflects, and the
+    /// row's history version takes it.
     ///
     /// A KV collection's post-image is the `{key, value…}` row every KV read
     /// returns. A payload that is not a row map is a serialization error,
