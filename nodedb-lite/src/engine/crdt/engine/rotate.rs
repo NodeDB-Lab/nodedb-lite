@@ -8,6 +8,12 @@ use crate::error::LiteError;
 
 use super::types::{CrdtEngine, PendingDelta};
 
+/// A pending row: its collection and its document id.
+type RowRef<'a> = (&'a str, &'a str);
+
+/// A delta's named valid interval: its start and its end.
+type NamedBounds = (Option<i64>, Option<i64>);
+
 impl CrdtEngine {
     /// Re-author every collection under `new_peer_id`.
     ///
@@ -50,6 +56,18 @@ impl CrdtEngine {
         let mut live_ids = std::collections::BTreeMap::new();
         let mut live_id_bytes = 0usize;
         let mut next_mutation_id = self.next_mutation_id.load(Ordering::Relaxed);
+        // The re-pushed delta of a row carries the interval its latest queued
+        // write named. The queue is in write order, so a later entry wins.
+        let named_valid_time: std::collections::HashMap<RowRef<'_>, NamedBounds> = self
+            .pending_deltas
+            .iter()
+            .map(|delta| {
+                (
+                    (delta.collection.as_str(), delta.document_id.as_str()),
+                    (delta.valid_from_ms, delta.valid_until_ms),
+                )
+            })
+            .collect();
 
         for (collection, state) in &self.states {
             let peer_id = Self::collection_peer_id(new_peer_id, collection);
@@ -73,6 +91,10 @@ impl CrdtEngine {
                 if delta_bytes.is_empty() {
                     continue;
                 }
+                let (valid_from_ms, valid_until_ms) = named_valid_time
+                    .get(&(collection.as_str(), row.row_id.as_str()))
+                    .copied()
+                    .unwrap_or((None, None));
                 pending.push(PendingDelta {
                     mutation_id: next_mutation_id,
                     collection: collection.clone(),
@@ -81,6 +103,8 @@ impl CrdtEngine {
                     // A fresh stream seq: the old one identified this row in a
                     // stream Origin can no longer follow.
                     seq: 0,
+                    valid_from_ms,
+                    valid_until_ms,
                 });
                 next_mutation_id += 1;
             }
@@ -108,6 +132,7 @@ impl CrdtEngine {
             rotated.insert(collection.clone(), rekeyed.state);
         }
 
+        drop(named_valid_time);
         // Deferred export can update the queue. Native state and peer identity
         // remain unchanged until every collection rebuild succeeds.
         self.states = rotated;

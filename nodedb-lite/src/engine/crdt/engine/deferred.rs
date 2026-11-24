@@ -138,6 +138,8 @@ impl CrdtEngine {
                 document_id: op.document_id.clone(),
                 delta_bytes,
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
             });
         }
         self.pending_deltas

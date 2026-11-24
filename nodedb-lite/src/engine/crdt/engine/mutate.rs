@@ -278,6 +278,8 @@ impl CrdtEngine {
             document_id: document_id.to_string(),
             delta_bytes,
             seq: 0,
+            valid_from_ms: None,
+            valid_until_ms: None,
         });
         self.mark_delta_unpersisted(mutation_id);
         mutation_id

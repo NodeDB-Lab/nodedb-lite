@@ -46,6 +46,8 @@ fn saved_delta(mutation_id: u64) -> PendingDelta {
         document_id: "saved".into(),
         delta_bytes: vec![1, 2, 3],
         seq: 8,
+        valid_from_ms: None,
+        valid_until_ms: None,
     }
 }
 

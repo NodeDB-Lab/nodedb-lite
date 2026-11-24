@@ -206,4 +206,11 @@ pub struct PendingDelta {
     /// dedups instead of double-applying.
     #[serde(default)]
     pub seq: u64,
+    /// First valid instant the write named for the row, in ms since the
+    /// Unix epoch. `None` with `valid_until_ms: None` names no interval.
+    /// The delta push carries both bounds in its envelope.
+    pub valid_from_ms: Option<i64>,
+    /// End of validity the write named, exclusive. `None` with a
+    /// `valid_from_ms` is open-ended.
+    pub valid_until_ms: Option<i64>,
 }

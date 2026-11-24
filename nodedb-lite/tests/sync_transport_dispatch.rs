@@ -559,6 +559,8 @@ async fn collection_schema_announced_before_first_delta_and_deduped() {
         document_id: "d1".to_string(),
         delta_bytes: vec![9, 9, 9],
         seq: 0,
+        valid_from_ms: None,
+        valid_until_ms: None,
     }]);
 
     let _guard = spawn_loop(&client, &mock);

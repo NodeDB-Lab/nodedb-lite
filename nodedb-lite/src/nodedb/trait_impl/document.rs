@@ -238,13 +238,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(NodeDbError::storage)?;
             let fields = loro_fields(&doc.fields)?;
             {
+                // The outbound delta carries the interval, since a CRDT row
+                // body never holds valid time.
                 let mut crdt = self.crdt.lock_or_recover();
                 history
-                    .apply_with_sync(
+                    .apply_with_valid_time(
                         &mut crdt,
                         collection,
                         &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
                         self.should_sync_doc(collection, &doc.fields),
+                        interval,
                     )
                     .map_err(NodeDbError::storage)?;
             }
@@ -368,5 +371,43 @@ mod tests {
             );
         }
         assert!(db.document_get("docs", "a").await.unwrap().is_none());
+    }
+
+    /// A put that names an interval queues its own delta carrying it, since
+    /// a CRDT row body holds no valid time. Two puts with different
+    /// intervals never share a delta, and a plain put names none.
+    #[tokio::test]
+    async fn a_named_interval_rides_its_own_pending_delta() {
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        let db = NodeDbLite::open(storage).await.unwrap();
+        db.execute_sql("CREATE COLLECTION docs WITH (bitemporal=true)", &[])
+            .await
+            .unwrap();
+        for (id, from_ms, until_ms) in [("a", Some(100), Some(200)), ("b", Some(300), None)] {
+            let mut doc = Document::new(id);
+            doc.set("body", Value::String(id.into()));
+            db.document_put_with_valid_time("docs", doc, from_ms, until_ms)
+                .await
+                .unwrap();
+        }
+        let mut plain = Document::new("c");
+        plain.set("body", Value::String("c".into()));
+        db.document_put("docs", plain).await.unwrap();
+
+        let named: Vec<(String, Option<i64>, Option<i64>)> = db
+            .pending_crdt_deltas()
+            .unwrap()
+            .into_iter()
+            .filter(|delta| delta.collection == "docs")
+            .map(|delta| (delta.document_id, delta.valid_from_ms, delta.valid_until_ms))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                ("a".to_string(), Some(100), Some(200)),
+                ("b".to_string(), Some(300), None),
+                ("c".to_string(), None, None),
+            ]
+        );
     }
 }

@@ -21,6 +21,8 @@ fn invalid_blobs() -> Vec<Vec<u8>> {
             document_id: "saved".into(),
             delta_bytes: vec![1, 2, 3],
             seq: 0,
+            valid_from_ms: None,
+            valid_until_ms: None,
         }])
         .unwrap(),
     ]

@@ -226,6 +226,33 @@ impl<'e> HistoryWrite<'e> {
         }
     }
 
+    /// [`Self::apply_with_sync`] for a write that names the valid interval
+    /// `interval`. Each outbound delta the write stages carries it, so Origin
+    /// stores the interval this candidate records in history.
+    pub(crate) fn apply_with_valid_time(
+        &mut self,
+        crdt: &mut CrdtEngine,
+        collection: &str,
+        rows: &[(&str, CrdtUnitWrite<'_>)],
+        sync: bool,
+        interval: nodedb_sql::types::ValidInterval,
+    ) -> Result<(), LiteError> {
+        let start = self
+            .units
+            .iter()
+            .find(|unit| unit.collection() == collection)
+            .map_or(0, PreparedCrdtUnit::pending_len);
+        self.apply_with_sync(crdt, collection, rows, sync)?;
+        if let Some(unit) = self
+            .units
+            .iter_mut()
+            .find(|unit| unit.collection() == collection)
+        {
+            unit.name_valid_time_from(start, interval.from_ms, interval.until_ms);
+        }
+        Ok(())
+    }
+
     /// Read a touched row's candidate postimage before storage handoff.
     pub(crate) fn read_document(&self, collection: &str, id: &str) -> Option<loro::LoroValue> {
         self.units

@@ -52,7 +52,7 @@ impl SyncClient {
             return Vec::new();
         }
 
-        let device_valid_time_ms = crate::runtime::now_millis() as i64;
+        let device_sent_ms = crate::runtime::now_millis_i64();
 
         // Remember what each in-flight mutation targets. A `DeltaRejectMsg`
         // carries only the mutation id, so without this the compensation event
@@ -82,7 +82,11 @@ impl SyncClient {
                 delta: delta.delta_bytes.clone(),
                 peer_id,
                 mutation_id: delta.mutation_id,
-                device_valid_time_ms: Some(device_valid_time_ms),
+                // The interval the write named. Each pending delta covers one
+                // row write, so deltas with different intervals never merge.
+                valid_from_ms: delta.valid_from_ms,
+                valid_until_ms: delta.valid_until_ms,
+                device_sent_ms,
                 // producer_id, epoch, and seq are overwritten with real producer/epoch/stable-seq in push_crdt_deltas.
                 producer_id: 0,
                 epoch: 0,
@@ -220,6 +224,8 @@ mod tests {
                 document_id: "x".into(),
                 delta_bytes: vec![1],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -227,6 +233,8 @@ mod tests {
                 document_id: "o1".into(),
                 delta_bytes: vec![2],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
             },
         ];
         let incarnations = HashMap::from([("orders".to_string(), Hlc::new(7_000, 3))]);
@@ -252,6 +260,8 @@ mod tests {
                 document_id: "o1".into(),
                 delta_bytes: vec![1, 2, 3],
                 seq: 0,
+                valid_from_ms: Some(100),
+                valid_until_ms: Some(200),
             },
             PendingDelta {
                 mutation_id: 2,
@@ -259,6 +269,8 @@ mod tests {
                 document_id: "u1".into(),
                 delta_bytes: vec![4, 5, 6],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
             },
         ];
 
@@ -267,8 +279,16 @@ mod tests {
         assert_eq!(msgs[0].peer_id, 42);
         assert_eq!(msgs[0].mutation_id, 1);
         assert_eq!(msgs[1].collection, "users");
-        assert!(msgs[0].device_valid_time_ms.is_some());
-        assert!(msgs[0].device_valid_time_ms.unwrap() > 0);
+        assert!(msgs[0].device_sent_ms > 0);
+        // Each push carries the interval of its own pending delta.
+        assert_eq!(
+            (msgs[0].valid_from_ms, msgs[0].valid_until_ms),
+            (Some(100), Some(200))
+        );
+        assert_eq!(
+            (msgs[1].valid_from_ms, msgs[1].valid_until_ms),
+            (None, None)
+        );
     }
 
     #[tokio::test]
@@ -325,6 +345,8 @@ mod tests {
             document_id: "d1".into(),
             delta_bytes,
             seq: 0,
+            valid_from_ms: None,
+            valid_until_ms: None,
         }];
         let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
         assert_eq!(msgs[0].checksum, expected_crc);
@@ -348,6 +370,8 @@ mod tests {
                 document_id: "d1".into(),
                 delta_bytes: vec![1],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -355,6 +379,8 @@ mod tests {
                 document_id: "d2".into(),
                 delta_bytes: vec![2],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
             },
             PendingDelta {
                 mutation_id: 3,
@@ -362,6 +388,8 @@ mod tests {
                 document_id: "d3".into(),
                 delta_bytes: vec![3],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
             },
         ];
 

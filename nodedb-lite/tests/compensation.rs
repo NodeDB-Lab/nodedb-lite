@@ -235,6 +235,8 @@ async fn compensation_event_names_the_rejected_collection_and_document() {
                 document_id: "o1".into(),
                 delta_bytes: vec![1, 2, 3],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
             }],
             42,
             &std::collections::HashMap::from([(

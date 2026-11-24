@@ -56,6 +56,26 @@ impl PreparedCrdtUnit {
         if self.sync { &self.pending } else { &[] }
     }
 
+    /// Number of private outbound deltas staged so far.
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Name the valid interval `[from_ms, until_ms)` on every outbound delta
+    /// staged from position `start` on. Each delta covers one row write, so
+    /// a write that names an interval never shares a delta with another.
+    pub(crate) fn name_valid_time_from(
+        &mut self,
+        start: usize,
+        valid_from_ms: i64,
+        valid_until_ms: Option<i64>,
+    ) {
+        for delta in self.pending.iter_mut().skip(start) {
+            delta.valid_from_ms = Some(valid_from_ms);
+            delta.valid_until_ms = valid_until_ms;
+        }
+    }
+
     pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), LiteError> {
         let token = self.memory.reserve(bytes).map_err(|error| LiteError::Backpressure {
             detail: format!(
@@ -238,6 +258,8 @@ impl CrdtEngine {
                     document_id: id.to_owned(),
                     delta_bytes: bytes,
                     seq: 0,
+                    valid_from_ms: None,
+                    valid_until_ms: None,
                 });
             }
             let body = unit.state.read_row_deep(&unit.collection, id);
