@@ -416,8 +416,9 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         &mut self,
         name: &str,
         rows: &[nodedb_sql::types_array::ArrayInsertRow],
+        valid_time: Option<nodedb_sql::types::ValidInterval>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        array::insert_array(self.engine, name, rows)
+        array::insert_array(self.engine, name, rows, valid_time)
     }
 
     fn delete_array(

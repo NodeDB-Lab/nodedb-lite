@@ -102,10 +102,18 @@ impl LiteError {
         match fault {
             // A value of a kind that is not a time. `42804`.
             Fault::NotATime { collection, .. } => Self::TypeMismatch { collection, detail },
+            Fault::ClauseNotATime { target, .. } => Self::TypeMismatch {
+                collection: target,
+                detail,
+            },
             // A string that spells no instant. `22007`.
-            Fault::BadTimeString { .. } => Self::InvalidDatetimeFormat { detail },
+            Fault::BadTimeString { .. } | Fault::ClauseBadTimeString { .. } => {
+                Self::InvalidDatetimeFormat { detail }
+            }
             // Bounds that leave no instant inside the interval. `22000`.
-            Fault::EmptyInterval { .. } => Self::DataException { detail },
+            Fault::EmptyInterval { .. } | Fault::ClauseEmptyInterval { .. } => {
+                Self::DataException { detail }
+            }
             // A target or statement form that writes no valid time. `0A000`.
             Fault::UnsupportedTarget { .. } | Fault::TemporalClause { .. } => {
                 Self::Unsupported { detail }
@@ -113,7 +121,8 @@ impl LiteError {
             // A column the statement must not name, or a bound it must pair.
             Fault::SystemColumn { .. }
             | Fault::NotBitemporal { .. }
-            | Fault::UntilWithoutFrom { .. } => Self::BadRequest { detail },
+            | Fault::UntilWithoutFrom { .. }
+            | Fault::ClauseUntilWithoutFrom { .. } => Self::BadRequest { detail },
             // A plan whose intervals do not line up with its rows.
             Fault::IntervalCountMismatch { .. } => Self::Query(detail),
         }

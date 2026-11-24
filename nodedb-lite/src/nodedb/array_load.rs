@@ -13,15 +13,15 @@
 //!   is SQLSTATE `22003`.
 //!
 //! Lite checks every cell before it writes one, so a refused cell writes
-//! nothing. Each cell is written at the load's system time, valid from
-//! that time with no upper bound, as an `INSERT` writes it.
+//! nothing. Each cell is written at the load's system time. It is valid
+//! for all time, as an `INSERT` with no `VALID_TIME` tail writes it.
 
 use nodedb_array::query::region::ArrayRegion;
 use nodedb_array::query::slice::{DimRange, Slice};
 use nodedb_array::schema::{ArraySchema, AttrSpec, AttrType, DimSpec, DimType};
 use nodedb_array::types::cell_value::value::CellValue;
 use nodedb_array::types::coord::value::CoordValue;
-use nodedb_types::OPEN_UPPER;
+use nodedb_sql::types::ValidInterval;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::protocol::ArrayCellWrite;
 use nodedb_types::value::Value;
@@ -62,14 +62,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .collect::<Result<Vec<_>, LiteError>>()
             .map_err(NodeDbError::from)?;
         let now = now_millis_i64();
+        let (valid_from_ms, valid_until_ms) = ValidInterval::stored_bounds(None);
         let writes = decoded
             .into_iter()
             .map(|(coord, attrs)| CellWrite {
                 coord,
                 attrs,
                 system_from_ms: now,
-                valid_from_ms: now,
-                valid_until_ms: OPEN_UPPER,
+                valid_from_ms,
+                valid_until_ms,
             })
             .collect();
         self.array_writer()

@@ -20,8 +20,9 @@ pub(super) fn insert_array<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     name: &str,
     rows: &[nodedb_sql::types_array::ArrayInsertRow],
+    valid_time: Option<nodedb_sql::types::ValidInterval>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_insert_array(engine, name, rows)
+    lower_insert_array(engine, name, rows, valid_time)
 }
 
 pub(super) fn delete_array<'a, S: StorageEngine + 'a>(

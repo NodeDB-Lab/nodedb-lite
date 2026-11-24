@@ -239,7 +239,7 @@ mod tests {
             coords: vec![ArrayCoordLiteral::Int64(x)],
             attrs: vec![v],
         }];
-        lower_insert_array(engine, name, &rows)
+        lower_insert_array(engine, name, &rows, None)
             .expect("lower insert")
             .await
             .expect("insert");
@@ -338,7 +338,7 @@ mod tests {
                 coords: vec![ArrayCoordLiteral::Int64(x)],
                 attrs: vec![ArrayAttrLiteral::Int64(x), ArrayAttrLiteral::Float64(0.5)],
             }];
-            lower_insert_array(&engine, "proj", &rows)
+            lower_insert_array(&engine, "proj", &rows, None)
                 .unwrap()
                 .await
                 .unwrap();
@@ -376,7 +376,7 @@ mod tests {
                 coords: vec![ArrayCoordLiteral::Int64(row), ArrayCoordLiteral::Int64(col)],
                 attrs: vec![ArrayAttrLiteral::Int64(row * 10 + col)],
             }];
-            lower_insert_array(&engine, "img", &rows)
+            lower_insert_array(&engine, "img", &rows, None)
                 .unwrap()
                 .await
                 .unwrap();
@@ -597,7 +597,7 @@ mod tests {
             attrs: vec![ArrayAttrLiteral::Int64(256)],
         }];
         assert!(matches!(
-            lower_insert_array(&engine, "narrow", &rows),
+            lower_insert_array(&engine, "narrow", &rows, None),
             Err(LiteError::NumericValueOutOfRange { .. })
         ));
     }
@@ -642,5 +642,64 @@ mod tests {
             Ok(fut) => fut.await.expect_err("all versions"),
         };
         assert!(matches!(err, LiteError::Unsupported { .. }), "{err:?}");
+    }
+
+    /// A cell inserted with an interval is read `AS OF VALID TIME` only
+    /// inside it. A cell inserted with none is valid for all time.
+    #[tokio::test]
+    async fn an_inserted_interval_bounds_valid_time_reads() {
+        let engine = make_engine().await;
+        create(&engine, "vt", &attr1_ast()).await;
+        let row = |x: i64| {
+            vec![ArrayInsertRow {
+                coords: vec![ArrayCoordLiteral::Int64(x)],
+                attrs: vec![ArrayAttrLiteral::Int64(x)],
+            }]
+        };
+        let bounded = Some(nodedb_sql::types::ValidInterval {
+            from_ms: 1_000,
+            until_ms: Some(2_000),
+        });
+        lower_insert_array(&engine, "vt", &row(1), bounded)
+            .expect("lower insert")
+            .await
+            .expect("insert bounded");
+        lower_insert_array(&engine, "vt", &row(2), None)
+            .expect("lower insert")
+            .await
+            .expect("insert unbounded");
+        lower_array_flush(&engine, "vt")
+            .expect("lower flush")
+            .await
+            .expect("flush");
+
+        let whole = ArraySliceAst::default();
+        for (at, expected) in [
+            (0, vec![2]),
+            (999, vec![2]),
+            (1_000, vec![1, 2]),
+            (1_999, vec![1, 2]),
+            (2_000, vec![2]),
+            (i64::MIN, vec![2]),
+        ] {
+            let temporal = TemporalScope {
+                valid_time: nodedb_sql::temporal::ValidTime::At(at),
+                ..TemporalScope::default()
+            };
+            let r = lower_array_slice(&engine, slice_args("vt", &whole, &[], None, &temporal))
+                .expect("lower slice")
+                .await
+                .expect("slice");
+            let mut xs: Vec<i64> = r
+                .rows
+                .iter()
+                .filter_map(|row| match row.first() {
+                    Some(Value::Integer(x)) => Some(*x),
+                    _ => None,
+                })
+                .collect();
+            xs.sort_unstable();
+            assert_eq!(xs, expected, "valid at {at}");
+        }
     }
 }
