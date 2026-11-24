@@ -26,7 +26,7 @@ pub(crate) struct EdgeInsert<'a> {
     pub to: &'a NodeId,
     pub label: &'a str,
     pub properties: Option<Document>,
-    /// Start of the valid time. `None` takes the write's time.
+    /// Start of the valid time. `None` makes the edge valid from `i64::MIN`.
     pub valid_from_ms: Option<i64>,
     /// Exclusive end of the valid time. `None` leaves it open.
     pub valid_until_ms: Option<i64>,
@@ -99,7 +99,6 @@ async fn insert_edges_admitted<S: StorageEngine>(
         valid_times.push(EdgeValidTime::resolve(
             edge.valid_from_ms,
             edge.valid_until_ms,
-            system_from,
         )?);
     }
     let edge_keys: Vec<String> = edge_ids.iter().map(EdgeId::to_string).collect();

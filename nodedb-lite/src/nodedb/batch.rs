@@ -153,8 +153,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// call does, so `graph_delete_edge` removes either.
     ///
     /// The per-statement edge cap does not apply to a bulk load. Each edge
-    /// takes the write's time as its valid time. Returns each edge's
-    /// `EdgeId`, in input order.
+    /// is valid for all time. Returns each edge's `EdgeId`, in input order.
     pub async fn batch_graph_insert_edges(
         &self,
         collection: &str,

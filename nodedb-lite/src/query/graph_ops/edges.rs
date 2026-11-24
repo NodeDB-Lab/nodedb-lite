@@ -34,7 +34,7 @@ pub struct EdgePutArgs<'a> {
     pub label: &'a str,
     pub dst_id: &'a str,
     pub properties: &'a [u8],
-    /// Start of the valid time. `None` takes the write's time.
+    /// Start of the valid time. `None` makes the edge valid from `i64::MIN`.
     pub valid_from_ms: Option<i64>,
     /// Exclusive end of the valid time. `None` leaves it open.
     pub valid_until_ms: Option<i64>,

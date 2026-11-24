@@ -381,10 +381,10 @@ async fn valid_time_and_properties_are_stored_in_history() {
     assert_eq!(
         d.valid,
         EdgeValidTime {
-            from_ms: nodedb_types::ordinal_to_ms(d.system_from),
+            from_ms: i64::MIN,
             until_ms: i64::MAX
         },
-        "an unnamed valid time starts at the write and stays open"
+        "an unnamed valid time covers all time"
     );
     // The history row carries a nanosecond ordinal, not a millisecond.
     let now_ms = nodedb_types::checked_wall_now_ms().expect("clock past the epoch");

@@ -370,7 +370,7 @@ mod tests {
         history::set_bitemporal(storage, "social", true)
             .await
             .unwrap();
-        let open = EdgeValidTime::resolve(None, None, 1_000).unwrap();
+        let open = EdgeValidTime::resolve(None, None).unwrap();
         let key = nodedb_types::id::EdgeId::try_first(
             nodedb_types::id::NodeId::from_validated("a".into()),
             nodedb_types::id::NodeId::from_validated("b".into()),

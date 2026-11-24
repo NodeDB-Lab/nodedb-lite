@@ -307,7 +307,7 @@ mod tests {
             nodedb_mem::EngineId::Graph,
         );
 
-        let open = EdgeValidTime::resolve(None, None, 1_000).unwrap();
+        let open = EdgeValidTime::resolve(None, None).unwrap();
         let ops = [
             history::edge_insert_op(
                 "social",
@@ -348,7 +348,7 @@ mod tests {
 
         let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
         let memory = crate::query::graph_ops::test_memory();
-        let valid = EdgeValidTime::resolve(Some(100), Some(200), 1_000).unwrap();
+        let valid = EdgeValidTime::resolve(Some(100), Some(200)).unwrap();
         let op = history::edge_insert_op("social", &key("a", "b", "E"), &Value::Null, 1_000, valid)
             .unwrap();
         storage.batch_write(&[op]).await.unwrap();
@@ -377,11 +377,11 @@ mod tests {
         history::set_bitemporal(storage.as_ref(), "social", true)
             .await
             .unwrap();
-        let open = |from| EdgeValidTime::resolve(None, None, from).unwrap();
+        let open = EdgeValidTime::resolve(None, None).unwrap();
         let (ab, ac) = (key("a", "b", "E"), key("a", "c", "E"));
         let ops = [
-            history::edge_insert_op("social", &ab, &Value::Null, 1_000, open(1_000)).unwrap(),
-            history::edge_insert_op("social", &ac, &Value::Null, 3_000, open(3_000)).unwrap(),
+            history::edge_insert_op("social", &ab, &Value::Null, 1_000, open).unwrap(),
+            history::edge_insert_op("social", &ac, &Value::Null, 3_000, open).unwrap(),
         ];
         storage.batch_write(&ops).await.unwrap();
         let ended = history::edge_delete_ops(storage.as_ref(), "social", &ab, 5_000)

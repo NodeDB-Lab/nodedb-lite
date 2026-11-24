@@ -63,21 +63,17 @@ pub struct EdgeValidTime {
 impl EdgeValidTime {
     /// The valid time an edge write names, with the defaults Origin applies.
     ///
-    /// `from_ms: None` takes the millisecond of `system_from`, the write's
-    /// own system-time ordinal. `until_ms: None` leaves the valid time open.
-    /// `until_ms` without `from_ms` is refused, and so is an empty interval.
-    pub fn resolve(
-        from_ms: Option<i64>,
-        until_ms: Option<i64>,
-        system_from: i64,
-    ) -> Result<Self, LiteError> {
+    /// `from_ms: None` makes the edge valid from `i64::MIN`. `until_ms: None`
+    /// leaves the valid time open. `until_ms` without `from_ms` is refused,
+    /// and so is an empty interval.
+    pub fn resolve(from_ms: Option<i64>, until_ms: Option<i64>) -> Result<Self, LiteError> {
         if from_ms.is_none() && until_ms.is_some() {
             return Err(LiteError::BadRequest {
                 detail: "edge valid time: valid_until_ms needs valid_from_ms".into(),
             });
         }
         let valid = Self {
-            from_ms: from_ms.unwrap_or_else(|| nodedb_types::ordinal_to_ms(system_from)),
+            from_ms: from_ms.unwrap_or(i64::MIN),
             until_ms: until_ms.unwrap_or(i64::MAX),
         };
         if valid.until_ms <= valid.from_ms {
@@ -428,7 +424,7 @@ mod tests {
     #[tokio::test]
     async fn a_collection_prefix_never_opens_another_collection() {
         let storage = crate::PagedbStorageMem::open_in_memory().await.unwrap();
-        let open = EdgeValidTime::resolve(None, None, 1_000).unwrap();
+        let open = EdgeValidTime::resolve(None, None).unwrap();
         let ops = [
             edge_insert_op("a", "b:E", &Value::Integer(1), 1_000, open).unwrap(),
             edge_insert_op("a:b", "E", &Value::Integer(2), 1_000, open).unwrap(),
@@ -503,28 +499,27 @@ mod tests {
     }
 
     #[test]
-    fn valid_time_defaults_to_the_write_time_and_stays_open() {
-        // The write's ordinal 42_000_123 falls in millisecond 42.
-        let valid = EdgeValidTime::resolve(None, None, 42_000_123).unwrap();
+    fn valid_time_defaults_to_all_time() {
+        let valid = EdgeValidTime::resolve(None, None).unwrap();
         assert_eq!(
             valid,
             EdgeValidTime {
-                from_ms: 42,
+                from_ms: i64::MIN,
                 until_ms: i64::MAX
             }
         );
-        assert!(valid.contains(42));
-        assert!(!valid.contains(41));
+        assert!(valid.contains(i64::MIN));
+        assert!(valid.contains(0));
     }
 
     #[test]
     fn until_without_from_and_an_empty_interval_are_refused() {
         assert!(matches!(
-            EdgeValidTime::resolve(None, Some(10), 0),
+            EdgeValidTime::resolve(None, Some(10)),
             Err(LiteError::BadRequest { .. })
         ));
         assert!(matches!(
-            EdgeValidTime::resolve(Some(10), Some(10), 0),
+            EdgeValidTime::resolve(Some(10), Some(10)),
             Err(LiteError::BadRequest { .. })
         ));
     }
