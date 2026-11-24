@@ -154,6 +154,7 @@ pub(crate) fn plan_join_rows<S: StorageEngine>(
         mutations.push(DocumentMutation::Update {
             id: id.clone(),
             updates,
+            valid_time: Default::default(),
         });
     }
     Ok(mutations)

@@ -296,19 +296,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 &[rls_filters.as_slice()],
                 &RlsWriteCheck::NoPolicyApplies,
             )?;
-            // The Lite row handler records no named interval for a CRDT row
-            // write. A write that names one is refused, never stored as all
-            // time.
-            if !valid_time.is_unchanged() {
-                return Err(LiteError::Unsupported {
-                    detail: format!(
-                        "CrdtOp::DocUpsert on '{}'/'{document_id}' names a valid time. \
-                         A Lite CRDT row write takes no valid time. Use \
-                         document_put_with_valid_time.",
-                        collection.as_str()
-                    ),
-                });
-            }
+            let valid_time = *valid_time;
             let col = collection.clone();
             let doc_id = document_id.clone();
             let fields = decode_fields(fields, "doc upsert", collection.as_str(), document_id)?;
@@ -325,6 +313,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         fields: &fields,
                         partial,
                         verb,
+                        valid_time,
                         returning: returning.as_ref(),
                     },
                 )

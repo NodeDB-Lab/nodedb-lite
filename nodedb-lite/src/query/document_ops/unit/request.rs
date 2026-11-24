@@ -3,7 +3,9 @@
 //! Typed source intents and policy context for one document statement.
 
 use crate::engine::strict::key::StrictKey;
-use nodedb_physical::physical_plan::{ReturningSpec, UpdateValue};
+use nodedb_physical::physical_plan::{
+    ReturningSpec, UpdateValue, UpsertValidTime, ValidTimeChange,
+};
 use nodedb_sql::types::ResolvedReturning;
 use nodedb_types::RlsWriteCheck;
 
@@ -25,25 +27,33 @@ impl From<&str> for DocumentTarget {
     }
 }
 
+/// One row mutation of a document statement.
+///
+/// Each `valid_time` is the change the mutation makes to the row's valid
+/// interval. The default names no bound and keeps the stored interval.
 #[derive(Clone)]
 pub(crate) enum DocumentMutation {
     Put {
         id: DocumentTarget,
         body: Vec<u8>,
+        valid_time: ValidTimeChange,
     },
     Insert {
         id: DocumentTarget,
         body: Vec<u8>,
         if_absent: bool,
+        valid_time: ValidTimeChange,
     },
     Upsert {
         id: DocumentTarget,
         body: Vec<u8>,
         on_conflict_updates: Vec<(String, UpdateValue)>,
+        valid_time: UpsertValidTime,
     },
     Update {
         id: DocumentTarget,
         updates: Vec<(String, UpdateValue)>,
+        valid_time: ValidTimeChange,
     },
     Delete {
         id: DocumentTarget,
@@ -58,6 +68,19 @@ impl DocumentMutation {
             | Self::Upsert { id, .. }
             | Self::Update { id, .. }
             | Self::Delete { id } => id,
+        }
+    }
+
+    /// True when the mutation names a valid-time bound.
+    pub(crate) fn names_valid_time(&self) -> bool {
+        match self {
+            Self::Put { valid_time, .. }
+            | Self::Insert { valid_time, .. }
+            | Self::Update { valid_time, .. } => !valid_time.is_unchanged(),
+            Self::Upsert { valid_time, .. } => {
+                valid_time.row.is_some() || !valid_time.on_conflict.is_unchanged()
+            }
+            Self::Delete { .. } => false,
         }
     }
 }

@@ -9,6 +9,7 @@ pub(crate) mod reads_vector_primary;
 pub(crate) mod reject_rollback;
 pub(crate) mod remote_intervals;
 pub(crate) mod returning;
+pub(crate) mod row_valid_time;
 pub mod sets;
 pub(crate) mod source_commit;
 pub(crate) mod unit;

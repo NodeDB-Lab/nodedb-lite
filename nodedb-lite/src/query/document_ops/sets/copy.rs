@@ -78,6 +78,7 @@ pub(crate) async fn insert_select_admitted<S: StorageEngine>(
                 id,
                 body: bytes,
                 if_absent: false,
+                valid_time: Default::default(),
             })
         })
         .collect::<Result<Vec<_>, LiteError>>()?;

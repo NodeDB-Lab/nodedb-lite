@@ -77,7 +77,11 @@ pub(in crate::query) fn merge_mutation(
 ) -> Result<Option<crate::query::document_ops::unit::DocumentMutation>, LiteError> {
     use crate::query::document_ops::unit::DocumentMutation;
     Ok(match write {
-        MergeWrite::Update(updates) => Some(DocumentMutation::Update { id, updates }),
+        MergeWrite::Update(updates) => Some(DocumentMutation::Update {
+            id,
+            updates,
+            valid_time: Default::default(),
+        }),
         MergeWrite::Delete => Some(DocumentMutation::Delete { id }),
         MergeWrite::Insert(fields) => Some(DocumentMutation::Insert {
             id,
@@ -87,6 +91,7 @@ pub(in crate::query) fn merge_mutation(
                 }
             })?,
             if_absent: false,
+            valid_time: Default::default(),
         }),
         MergeWrite::Nothing => None,
     })

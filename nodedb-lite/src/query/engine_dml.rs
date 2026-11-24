@@ -2,11 +2,13 @@
 //! SQL mutations delegate to one prepared source unit per statement.
 
 use crate::error::LiteError;
+use crate::query::document_ops::row_valid_time;
 use crate::query::document_ops::unit::{
     self, DocumentMutation, DocumentTarget, DocumentWriteOptions,
 };
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+use nodedb_physical::physical_plan::ValidTimeChange;
 use nodedb_sql::types::{EngineType, ResolvedReturning, SqlValue, WriteRoute, filter::Filter};
 use nodedb_types::result::QueryResult;
 
@@ -19,10 +21,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if args.route == WriteRoute::ColumnarFamily {
             return crate::query::visitor::dml::columnar::insert(self, permit, args).await;
         }
+        let rows = args.rows.len();
         let mutations = args
             .rows
             .iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(index, row)| {
+                // A row that names no interval keeps the stored one. A new
+                // row then stores all time.
+                let interval =
+                    row_valid_time::row_entry(args.collection, args.valid_time, rows, index)?;
+                let valid_time = row_valid_time::plan_bounds(args.collection, interval)?
+                    .map(ValidTimeChange::replace_with)
+                    .unwrap_or_default();
                 let fields = row
                     .iter()
                     .map(|(name, value)| {
@@ -36,6 +47,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     id: DocumentTarget::Row,
                     body: crate::query::visitor::dml::rows::row_to_msgpack(fields)?,
                     if_absent: args.if_absent,
+                    valid_time,
                 })
             })
             .collect::<Result<Vec<_>, LiteError>>()?;

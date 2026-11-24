@@ -42,6 +42,9 @@ pub(crate) async fn selected_targets<S: StorageEngine>(
 pub(crate) struct DirectUpdate<'a> {
     pub collection: &'a str,
     pub assignments: &'a [(String, nodedb_sql::types_expr::SqlExpr)],
+    /// The valid-time change a document update makes to each row. A
+    /// columnar update carries its change in `assignments`.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
     pub filters: &'a [Filter],
     pub keys: &'a [SqlValue],
     pub returning: Option<&'a ResolvedReturning>,
@@ -64,6 +67,7 @@ pub(crate) async fn update<S: StorageEngine>(
         .map(|id| DocumentMutation::Update {
             id,
             updates: updates.clone(),
+            valid_time: request.valid_time,
         })
         .collect();
     unit::execute_admitted(

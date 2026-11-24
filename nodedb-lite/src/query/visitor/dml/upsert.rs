@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 
+use nodedb_physical::physical_plan::{UpsertValidTime, ValidTimeChange};
 use nodedb_sql::UpsertVisitArgs;
-use nodedb_sql::types::{SqlValue, WriteRoute};
+use nodedb_sql::types::{SqlValue, ValidInterval, ValidIntervalAssign, WriteRoute};
 use nodedb_sql::types_expr::SqlExpr;
 use nodedb_types::columnar::ColumnDef;
 use nodedb_types::result::QueryResult;
@@ -14,6 +15,7 @@ use crate::query::assignments::{
     convert_typed_assignments, resolve_updates_with_excluded, row_object,
 };
 use crate::query::coerce::coerce_sql_value;
+use crate::query::document_ops::row_valid_time;
 use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
 use crate::query::engine::LiteQueryEngine;
 use crate::query::visitor::adapter::LiteFut;
@@ -26,17 +28,35 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
 ) -> Result<LiteFut<'a>, LiteError> {
     let returning = args.returning.cloned();
     let collection = args.collection.to_string();
-    // A columnar row reads valid time from its own cells. Only a columnar
-    // plan carries an interval: the planner refuses one on a document write.
-    let rows =
-        nodedb_sql::valid_time::rows_with_valid_time(args.collection, args.rows, args.valid_time)?
-            .into_owned();
+    // A columnar row reads valid time from its own cells. A document row
+    // carries its interval beside the row, since its body never holds one.
     let route = args.route;
-    let assignments = nodedb_sql::valid_time::assignments_with_valid_time(
-        args.on_conflict_updates,
-        &args.on_conflict_valid_time,
-    )
-    .into_owned();
+    let (rows, assignments, valid_times) = match route {
+        WriteRoute::ColumnarFamily => (
+            nodedb_sql::valid_time::rows_with_valid_time(
+                args.collection,
+                args.rows,
+                args.valid_time,
+            )?
+            .into_owned(),
+            nodedb_sql::valid_time::assignments_with_valid_time(
+                args.on_conflict_updates,
+                &args.on_conflict_valid_time,
+            )
+            .into_owned(),
+            Vec::new(),
+        ),
+        WriteRoute::Document => (
+            args.rows.to_vec(),
+            args.on_conflict_updates.to_vec(),
+            document_valid_times(
+                args.collection,
+                args.rows.len(),
+                args.valid_time,
+                args.on_conflict_valid_time,
+            )?,
+        ),
+    };
     let primary_key = args.primary_key.unwrap_or("id").to_string();
     Ok(Box::pin(async move {
         let columns = match route {
@@ -93,7 +113,7 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
             WriteRoute::Document => {
                 let updates = convert_typed_assignments(&assignments, &columns)?;
                 let mut mutations = Vec::with_capacity(rows.len());
-                for row in &rows {
+                for (row, valid_time) in rows.iter().zip(valid_times) {
                     check_primary_key_assignment(row, &assignments, &primary_key, &columns)?;
                     let incoming = row
                         .iter()
@@ -110,6 +130,7 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
                         id,
                         body: super::rows::row_to_msgpack(incoming)?,
                         on_conflict_updates: updates.clone(),
+                        valid_time,
                     });
                 }
                 unit::execute_admitted(
@@ -123,6 +144,29 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
             }
         }
     }))
+}
+
+/// The valid time of each of the `rows` rows of a document UPSERT into
+/// `collection`: the row's own interval and the `DO UPDATE SET` change.
+fn document_valid_times(
+    collection: &str,
+    rows: usize,
+    valid_time: &[Option<ValidInterval>],
+    on_conflict: ValidIntervalAssign,
+) -> Result<Vec<UpsertValidTime>, LiteError> {
+    let on_conflict = ValidTimeChange {
+        from_ms: on_conflict.from_ms,
+        until_ms: on_conflict.until_ms,
+    };
+    (0..rows)
+        .map(|index| {
+            let interval = row_valid_time::row_entry(collection, valid_time, rows, index)?;
+            Ok(UpsertValidTime {
+                row: row_valid_time::plan_bounds(collection, interval)?,
+                on_conflict,
+            })
+        })
+        .collect()
 }
 
 fn check_primary_key_assignment(

@@ -32,6 +32,7 @@ pub(crate) async fn point_update_coordinated<S: StorageEngine>(
         vec![DocumentMutation::Update {
             id: document_id.to_owned().into(),
             updates: updates.to_vec(),
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions::local("UPDATE"),
     )

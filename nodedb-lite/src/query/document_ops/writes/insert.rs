@@ -31,6 +31,7 @@ pub(crate) async fn point_put_coordinated<S: StorageEngine>(
         vec![DocumentMutation::Put {
             id: document_id.to_owned().into(),
             body: value_bytes.to_vec(),
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions::local("INSERT"),
     )
@@ -72,6 +73,7 @@ pub(crate) async fn point_insert_coordinated<S: StorageEngine>(
             id: document_id.to_owned().into(),
             body: value_bytes.to_vec(),
             if_absent,
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions::local("INSERT"),
     )

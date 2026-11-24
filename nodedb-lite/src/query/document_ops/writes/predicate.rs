@@ -9,12 +9,14 @@ use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOpti
 use crate::query::engine::LiteQueryEngine;
 use crate::query::scan_filter_convert::decode_scan_filters;
 use crate::storage::engine::StorageEngine;
-use nodedb_physical::physical_plan::UpdateValue;
+use nodedb_physical::physical_plan::{UpdateValue, ValidTimeChange};
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::{SystemTimeScope, Value, result::QueryResult};
 
 pub(crate) enum PredicateMutation<'a> {
-    Update(&'a [(String, UpdateValue)]),
+    /// Assign the updates to each matched row. The valid-time change applies
+    /// to each row's own interval.
+    Update(&'a [(String, UpdateValue)], ValidTimeChange),
     Delete,
 }
 
@@ -54,9 +56,10 @@ async fn execute_predicate_admitted<S: StorageEngine>(
                 continue;
             }
             mutations.push(match &request.mutation {
-                PredicateMutation::Update(updates) => DocumentMutation::Update {
+                PredicateMutation::Update(updates, valid_time) => DocumentMutation::Update {
                     id,
                     updates: updates.to_vec(),
+                    valid_time: *valid_time,
                 },
                 PredicateMutation::Delete => DocumentMutation::Delete { id },
             });

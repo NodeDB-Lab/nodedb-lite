@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! DocumentOp dispatch for the Lite physical visitor.
 
-use nodedb_physical::physical_plan::{DocumentOp, ValidTimeBounds};
+use nodedb_physical::physical_plan::{DocumentOp, UpsertValidTime};
 
 use crate::error::LiteError;
 use crate::query::document_ops;
+use crate::query::document_ops::row_valid_time::{insert_change, row_entry};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
@@ -15,7 +16,6 @@ use crate::query::document_ops::writes::{
 use crate::query::physical_visitor::adapter::LitePhysicalFut;
 
 use super::row_source::read_source;
-use super::valid_time_refusal::refuse_valid_time;
 
 pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
@@ -50,11 +50,6 @@ async fn execute<S: StorageEngine>(
             valid_time,
             ..
         } => {
-            refuse_valid_time(
-                "DocumentOp::PointPut",
-                collection.as_str(),
-                !valid_time.is_unchanged(),
-            )?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -62,6 +57,7 @@ async fn execute<S: StorageEngine>(
                 vec![DocumentMutation::Put {
                     id: document_id.into(),
                     body: value,
+                    valid_time,
                 }],
                 DocumentWriteOptions {
                     sql_returning: None,
@@ -84,11 +80,6 @@ async fn execute<S: StorageEngine>(
             valid_time,
             ..
         } => {
-            refuse_valid_time(
-                "DocumentOp::PointInsert",
-                collection.as_str(),
-                valid_time != ValidTimeBounds::ALL_TIME,
-            )?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -97,6 +88,7 @@ async fn execute<S: StorageEngine>(
                     id: document_id.into(),
                     body: value,
                     if_absent,
+                    valid_time: insert_change(valid_time),
                 }],
                 DocumentWriteOptions {
                     sql_returning: None,
@@ -118,11 +110,6 @@ async fn execute<S: StorageEngine>(
             valid_time,
             ..
         } => {
-            refuse_valid_time(
-                "DocumentOp::PointUpdate",
-                collection.as_str(),
-                !valid_time.is_unchanged(),
-            )?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -130,6 +117,7 @@ async fn execute<S: StorageEngine>(
                 vec![DocumentMutation::Update {
                     id: document_id.into(),
                     updates,
+                    valid_time,
                 }],
                 DocumentWriteOptions {
                     sql_returning: None,
@@ -178,11 +166,6 @@ async fn execute<S: StorageEngine>(
             on_conflict_valid_time,
             ..
         } => {
-            refuse_valid_time(
-                "DocumentOp::Upsert",
-                collection.as_str(),
-                valid_time.is_some() || !on_conflict_valid_time.is_unchanged(),
-            )?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -191,6 +174,10 @@ async fn execute<S: StorageEngine>(
                     id: document_id.into(),
                     body: value,
                     on_conflict_updates,
+                    valid_time: UpsertValidTime {
+                        row: valid_time,
+                        on_conflict: on_conflict_valid_time,
+                    },
                 }],
                 DocumentWriteOptions {
                     sql_returning: None,
@@ -212,21 +199,20 @@ async fn execute<S: StorageEngine>(
             valid_times,
             ..
         } => {
-            refuse_valid_time(
-                "DocumentOp::BatchInsert",
-                collection.as_str(),
-                valid_times
-                    .iter()
-                    .any(|bounds| *bounds != ValidTimeBounds::ALL_TIME),
-            )?;
+            let rows = documents.len();
             let mutations = documents
                 .into_iter()
-                .map(|(id, body)| DocumentMutation::Insert {
-                    id: id.into(),
-                    body,
-                    if_absent,
+                .enumerate()
+                .map(|(index, (id, body))| {
+                    let bounds = row_entry(collection.as_str(), &valid_times, rows, index)?;
+                    Ok(DocumentMutation::Insert {
+                        id: id.into(),
+                        body,
+                        if_absent,
+                        valid_time: insert_change(bounds),
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, LiteError>>()?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -253,19 +239,23 @@ async fn execute<S: StorageEngine>(
             on_conflict_valid_time,
             ..
         } => {
-            refuse_valid_time(
-                "DocumentOp::BatchUpsert",
-                collection.as_str(),
-                valid_times.iter().any(Option::is_some) || !on_conflict_valid_time.is_unchanged(),
-            )?;
+            let rows = documents.len();
             let mutations = documents
                 .into_iter()
-                .map(|(id, body)| DocumentMutation::Upsert {
-                    id: id.into(),
-                    body,
-                    on_conflict_updates: on_conflict_updates.clone(),
+                .enumerate()
+                .map(|(index, (id, body))| {
+                    let row = row_entry(collection.as_str(), &valid_times, rows, index)?;
+                    Ok(DocumentMutation::Upsert {
+                        id: id.into(),
+                        body,
+                        on_conflict_updates: on_conflict_updates.clone(),
+                        valid_time: UpsertValidTime {
+                            row,
+                            on_conflict: on_conflict_valid_time,
+                        },
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, LiteError>>()?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -292,11 +282,6 @@ async fn execute<S: StorageEngine>(
             valid_time,
             ..
         } => {
-            refuse_valid_time(
-                "DocumentOp::BulkUpdate",
-                collection.as_str(),
-                !valid_time.is_unchanged(),
-            )?;
             execute_predicate_coordinated(
                 engine,
                 permit,
@@ -304,7 +289,7 @@ async fn execute<S: StorageEngine>(
                     collection: collection.as_str(),
                     filters: &filters,
                     scope: system_time,
-                    mutation: PredicateMutation::Update(&updates),
+                    mutation: PredicateMutation::Update(&updates, valid_time),
                     options: DocumentWriteOptions {
                         sql_returning: None,
                         returning: returning.as_ref(),
@@ -374,6 +359,7 @@ async fn execute<S: StorageEngine>(
                             id,
                             body,
                             if_absent: false,
+                            valid_time: Default::default(),
                         })
                     })
                     .collect::<Result<Vec<_>, LiteError>>()?;
@@ -434,7 +420,7 @@ mod tests {
             rls_write_check: check,
             resolved_sum_targets: Vec::new(),
             deferred_sum_targets: Vec::new(),
-            valid_times: vec![ValidTimeBounds::ALL_TIME; 2],
+            valid_times: vec![nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME; 2],
         }
     }
 

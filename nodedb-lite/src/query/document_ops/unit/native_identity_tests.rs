@@ -72,11 +72,13 @@ async fn declared_custom_key_row_upsert_keeps_scalar_and_text_hydration_on_one_i
             id: DocumentTarget::Row,
             body: body("before", "beforetoken"),
             if_absent: false,
+            valid_time: Default::default(),
         },
         DocumentMutation::Upsert {
             id: DocumentTarget::Row,
             body: body("after", "aftertoken"),
             on_conflict_updates: Vec::new(),
+            valid_time: Default::default(),
         },
     ] {
         execute_coordinated(
@@ -138,6 +140,7 @@ async fn declared_custom_key_row_upsert_keeps_scalar_and_text_hydration_on_one_i
         vec![DocumentMutation::Update {
             id: "custom-key".into(),
             updates,
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions::local("UPDATE"),
     )

@@ -24,6 +24,7 @@ fn mutations(documents: &[(String, Vec<u8>)], if_absent: bool) -> Vec<DocumentMu
             id: id.clone().into(),
             body: body.clone(),
             if_absent,
+            valid_time: Default::default(),
         })
         .collect()
 }

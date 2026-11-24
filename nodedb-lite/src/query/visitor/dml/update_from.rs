@@ -91,7 +91,11 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
                 let row = update_from_row(&target_row, source_row, &source_alias);
                 let updates =
                     literal_updates(resolve_updates(&updates, &Value::Object(row), &crs)?)?;
-                mutations.push(DocumentMutation::Update { id, updates });
+                mutations.push(DocumentMutation::Update {
+                    id,
+                    updates,
+                    valid_time: Default::default(),
+                });
             }
             mutations
         };

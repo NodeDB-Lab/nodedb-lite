@@ -16,10 +16,10 @@ use std::collections::HashMap;
 #[cfg(test)]
 use crate::nodedb::convert::loro_value_to_value;
 use loro::LoroValue;
-use nodedb_physical::physical_plan::CrdtWriteVerb;
 #[cfg(test)]
 use nodedb_physical::physical_plan::document::ReturningColumns;
 use nodedb_physical::physical_plan::document::ReturningSpec;
+use nodedb_physical::physical_plan::{CrdtWriteVerb, ValidTimeChange};
 use nodedb_types::Value;
 use nodedb_types::result::QueryResult;
 
@@ -29,6 +29,7 @@ use crate::nodedb::convert::owned_loro_fields;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::policy::native_public_row;
 use crate::query::document_ops::returning::project_rows;
+use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
@@ -57,6 +58,7 @@ pub async fn handle_doc_upsert<S: StorageEngine>(
             fields,
             partial,
             verb,
+            valid_time: ValidTimeChange::default(),
             returning,
         },
     )
@@ -69,6 +71,9 @@ pub(crate) struct DocUpsertRequest<'a> {
     pub fields: &'a HashMap<String, Value>,
     pub partial: bool,
     pub verb: CrdtWriteVerb,
+    /// The change the write makes to the row's valid interval. A bound it
+    /// leaves unnamed keeps the row's current bound.
+    pub valid_time: ValidTimeChange,
     pub returning: Option<&'a ReturningSpec>,
 }
 
@@ -96,6 +101,7 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         fields,
         partial,
         verb,
+        valid_time,
         returning,
     } = request;
     let fields = owned_loro_fields(fields)?;
@@ -105,6 +111,10 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         .collect();
 
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
+    let named = valid_times
+        .resolve(&*engine.storage, document_id, valid_time)
+        .await?;
     {
         let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         let write = if partial {
@@ -112,7 +122,7 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         } else {
             CrdtUnitWrite::Upsert(&field_refs)
         };
-        history.apply(&mut crdt, collection, &[(document_id, write)])?;
+        history.apply_naming(&mut crdt, collection, &[(document_id, write)], named)?;
     }
     let result = project_returning(
         history.read_document(collection, document_id),
@@ -122,7 +132,9 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         verb.command_tag(),
         &engine.crs_context(),
     )?;
-    history.record(engine, collection, [document_id]).await?;
+    history
+        .record_rows(engine, collection, valid_times.intervals())
+        .await?;
     Ok(result)
 }
 

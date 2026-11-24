@@ -82,16 +82,26 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
             returning,
         } = args;
         // A columnar update reads valid time from its assignments. A
-        // document update has no place for one in Lite.
-        dml::refuse_document_valid_time(
-            collection,
-            matches!(
-                engine_type,
-                EngineType::DocumentSchemaless | EngineType::DocumentStrict
-            ) && !valid_time.is_unchanged(),
-        )?;
-        let assignments =
-            nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time);
+        // document update carries the change beside its assignments, since
+        // a document row body never holds valid time.
+        let (assignments, valid_time) = match engine_type {
+            EngineType::DocumentSchemaless | EngineType::DocumentStrict => (
+                std::borrow::Cow::Borrowed(assignments),
+                nodedb_physical::physical_plan::ValidTimeChange {
+                    from_ms: valid_time.from_ms,
+                    until_ms: valid_time.until_ms,
+                },
+            ),
+            EngineType::KeyValue
+            | EngineType::Columnar
+            | EngineType::Timeseries
+            | EngineType::Spatial
+            | EngineType::Array
+            | EngineType::ContinuousAggregate => (
+                nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time),
+                nodedb_physical::physical_plan::ValidTimeChange::default(),
+            ),
+        };
         dml::update(
             self.engine,
             self.mutation_permit()?,
@@ -99,6 +109,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
                 collection,
                 engine_type,
                 assignments: &assignments,
+                valid_time,
                 filters,
                 target_keys,
                 returning,

@@ -44,6 +44,7 @@ pub(crate) async fn upsert_coordinated<S: StorageEngine>(
             id: document_id.to_owned().into(),
             body: value_bytes.to_vec(),
             on_conflict_updates: on_conflict_updates.to_vec(),
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions::local("UPSERT"),
     )

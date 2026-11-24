@@ -69,6 +69,7 @@ pub(crate) async fn insert_strict_admitted<S: StorageEngine>(
             id: DocumentTarget::Row,
             body,
             if_absent,
+            valid_time: Default::default(),
         });
     }
     execute_coordinated(
@@ -145,6 +146,7 @@ pub(crate) async fn update_strict_admitted<S: StorageEngine>(
         .map(|key| DocumentMutation::Update {
             id: DocumentTarget::StrictKey(key),
             updates: updates.clone(),
+            valid_time: Default::default(),
         })
         .collect();
     execute_coordinated(

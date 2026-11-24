@@ -109,6 +109,7 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
                     id,
                     body: row_to_msgpack(row)?,
                     if_absent: false,
+                    valid_time: Default::default(),
                 })
             })
             .collect::<Result<Vec<_>, LiteError>>()?;

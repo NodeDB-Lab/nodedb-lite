@@ -13,9 +13,12 @@ use crate::query::assignments::{resolve_updates, resolve_updates_with_excluded};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use nodedb_physical::physical_plan::ValidTimeChange;
+
 use super::super::history_writes::HistoryWrite;
 use super::super::policy::{DocumentWritePolicy, native_public_row};
 use super::super::returning::prepare_result;
+use super::super::row_valid_time::RowValidTimes;
 use super::materialize::{decode_fields, protect_primary_key};
 use super::request::{DocumentMutation, DocumentTarget, DocumentWriteOptions};
 
@@ -48,6 +51,7 @@ pub(super) async fn execute<S: StorageEngine>(
     let primary_key =
         declared_primary_key(collection, metadata.as_ref())?.unwrap_or_else(|| "id".into());
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
     let mut touched = HashSet::new();
     let mut projected = Vec::new();
     let mut changed_ids = Vec::new();
@@ -102,16 +106,22 @@ pub(super) async fn execute<S: StorageEngine>(
                 .map_err(|_| LiteError::LockPoisoned)?
                 .read_document(collection, &id)
         };
-        let (fields, replace) = match mutation {
-            DocumentMutation::Put { body, .. } => (
+        let (fields, replace, valid_change) = match mutation {
+            DocumentMutation::Put {
+                body, valid_time, ..
+            } => (
                 row_fields
                     .take()
                     .map(Ok)
                     .unwrap_or_else(|| decode_fields(&body))?,
                 true,
+                valid_time,
             ),
             DocumentMutation::Insert {
-                body, if_absent, ..
+                body,
+                if_absent,
+                valid_time,
+                ..
             } => {
                 if previous.is_some() {
                     if if_absent {
@@ -128,11 +138,13 @@ pub(super) async fn execute<S: StorageEngine>(
                         .map(Ok)
                         .unwrap_or_else(|| decode_fields(&body))?,
                     true,
+                    valid_time,
                 )
             }
             DocumentMutation::Upsert {
                 body,
                 on_conflict_updates,
+                valid_time,
                 ..
             } => {
                 let mut incoming = row_fields
@@ -150,8 +162,10 @@ pub(super) async fn execute<S: StorageEngine>(
                     }
                 }
                 if let Some(previous) = &previous {
+                    let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
+                    let valid_change = valid_time.on_conflict(assigns);
                     if on_conflict_updates.is_empty() {
-                        (incoming, declared_crdt)
+                        (incoming, declared_crdt, valid_change)
                     } else {
                         if primary_key == "id" {
                             incoming
@@ -166,20 +180,29 @@ pub(super) async fn execute<S: StorageEngine>(
                             &crs,
                         )?;
                         protect_assigned_key(collection, &primary_key, &resolved, &current)?;
-                        (resolved, false)
+                        (resolved, false, valid_change)
                     }
                 } else {
-                    (incoming, true)
+                    // An absent key stores the row's interval, or all time.
+                    let valid_change = valid_time
+                        .row
+                        .map(ValidTimeChange::replace_with)
+                        .unwrap_or_default();
+                    (incoming, true, valid_change)
                 }
             }
-            DocumentMutation::Update { updates, .. } => {
+            DocumentMutation::Update {
+                updates,
+                valid_time,
+                ..
+            } => {
                 let Some(previous) = &previous else {
                     continue;
                 };
                 let current = native_public_row(&id, previous)?;
                 let resolved = resolve_updates(&updates, &current, &crs)?;
                 protect_assigned_key(collection, &primary_key, &resolved, &current)?;
-                (resolved, false)
+                (resolved, false, valid_time)
             }
             DocumentMutation::Delete { .. } => {
                 let Some(previous) = previous else {
@@ -191,12 +214,16 @@ pub(super) async fn execute<S: StorageEngine>(
                     let mut native = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
                     history.apply(&mut native, collection, &[(&id, CrdtUnitWrite::Delete)])?;
                 }
+                valid_times.end(&id);
                 touched.insert(id.clone());
                 changed_ids.push(id);
                 projected.push(row);
                 continue;
             }
         };
+        let named = valid_times
+            .resolve(&*engine.storage, &id, valid_change)
+            .await?;
         let refs = crate::nodedb::convert::loro_fields(&fields)?;
         {
             let mut native = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
@@ -205,7 +232,9 @@ pub(super) async fn execute<S: StorageEngine>(
             } else {
                 CrdtUnitWrite::SetFields(&refs)
             };
-            history.apply(&mut native, collection, &[(&id, write)])?;
+            // One row write stages its own delta, so rows with different
+            // intervals never share one.
+            history.apply_naming(&mut native, collection, &[(&id, write)], named)?;
         }
         let candidate =
             history
@@ -225,7 +254,7 @@ pub(super) async fn execute<S: StorageEngine>(
     let result = prepare_result(engine, &projected, options, affected, &crs)?;
     if !changed_ids.is_empty() {
         history
-            .record(engine, collection, changed_ids.iter().map(String::as_str))
+            .record_rows(engine, collection, valid_times.intervals())
             .await?;
     }
     Ok(result)

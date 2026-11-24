@@ -31,7 +31,7 @@ pub(crate) async fn bulk_update_coordinated<S: StorageEngine>(
             collection,
             filters: &[],
             scope: SystemTimeScope::Current,
-            mutation: PredicateMutation::Update(updates),
+            mutation: PredicateMutation::Update(updates, Default::default()),
             options: DocumentWriteOptions::local("UPDATE"),
         },
     )

@@ -45,11 +45,13 @@ async fn native_batch_denial_keeps_source_and_pending_queue_empty() {
                 id: "a".into(),
                 body: body(&[("owner", Value::String("alice".into()))]),
                 if_absent: false,
+                valid_time: Default::default(),
             },
             DocumentMutation::Insert {
                 id: "b".into(),
                 body: body(&[("owner", Value::String("bob".into()))]),
                 if_absent: false,
+                valid_time: Default::default(),
             },
         ],
         DocumentWriteOptions {
@@ -82,6 +84,7 @@ async fn native_merge_policy_observes_preserved_owner_and_public_identity() {
                 ("n", Value::Integer(1)),
             ]),
             if_absent: false,
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions::local("INSERT"),
     )
@@ -96,6 +99,7 @@ async fn native_merge_policy_observes_preserved_owner_and_public_identity() {
             id: "a".into(),
             body: body(&[("n", Value::Integer(2))]),
             on_conflict_updates: Vec::new(),
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions {
             write_check: &check,
@@ -113,6 +117,7 @@ async fn native_merge_policy_observes_preserved_owner_and_public_identity() {
             id: "a".into(),
             body: body(&[("n", Value::Integer(3))]),
             on_conflict_updates: Vec::new(),
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions {
             write_check: &identity,
@@ -155,6 +160,7 @@ async fn strict_policy_observes_coercion_defaults_and_generated_cells() {
             id: "1".into(),
             body: body(&[("n", Value::String("6".into()))]),
             if_absent: false,
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions {
             write_check: &check,
@@ -191,11 +197,13 @@ async fn strict_batch_denial_keeps_all_source_bytes_absent() {
                 id: "1".into(),
                 body: body(&[]),
                 if_absent: false,
+                valid_time: Default::default(),
             },
             DocumentMutation::Insert {
                 id: "2".into(),
                 body: body(&[("n", Value::Integer(5))]),
                 if_absent: false,
+                valid_time: Default::default(),
             },
         ],
         DocumentWriteOptions {
@@ -237,6 +245,7 @@ async fn strict_partial_merge_preserves_nulls_and_recomputes_generated_cells() {
             id: "1".into(),
             body: body(&[("owner", Value::Null)]),
             if_absent: false,
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions::local("INSERT"),
     )
@@ -250,6 +259,7 @@ async fn strict_partial_merge_preserves_nulls_and_recomputes_generated_cells() {
             id: "1".into(),
             body: body(&[("n", Value::Integer(7))]),
             on_conflict_updates: Vec::new(),
+            valid_time: Default::default(),
         }],
         DocumentWriteOptions::local("UPSERT"),
     )

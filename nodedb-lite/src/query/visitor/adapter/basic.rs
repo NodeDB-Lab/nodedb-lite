@@ -162,6 +162,8 @@ pub(super) struct UpdateLowering<'a> {
     pub collection: &'a str,
     pub engine_type: EngineType,
     pub assignments: &'a [(String, SqlExpr)],
+    /// The valid-time change a document update makes to each row.
+    pub valid_time: nodedb_physical::physical_plan::ValidTimeChange,
     pub filters: &'a [Filter],
     pub target_keys: &'a [SqlValue],
     pub returning: Option<&'a nodedb_sql::types::ResolvedReturning>,
@@ -176,6 +178,7 @@ pub(super) fn lower_update<'a, S: StorageEngine + 'a>(
         collection,
         engine_type,
         assignments,
+        valid_time,
         filters,
         target_keys,
         returning,
@@ -196,6 +199,7 @@ pub(super) fn lower_update<'a, S: StorageEngine + 'a>(
                 crate::query::visitor::dml::direct::DirectUpdate {
                     collection: &collection,
                     assignments: &assignments,
+                    valid_time,
                     filters: &filters,
                     keys: &target_keys,
                     returning: returning.as_ref(),
@@ -210,6 +214,7 @@ pub(super) fn lower_update<'a, S: StorageEngine + 'a>(
                 crate::query::visitor::dml::direct::DirectUpdate {
                     collection: &collection,
                     assignments: &assignments,
+                    valid_time,
                     filters: &filters,
                     keys: &target_keys,
                     returning: returning.as_ref(),

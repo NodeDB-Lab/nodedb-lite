@@ -221,6 +221,21 @@ impl<'e> HistoryWrite<'e> {
         Ok(())
     }
 
+    /// [`Self::apply`] for one row write. Each outbound delta the write
+    /// stages names `named` when it is `Some`.
+    pub(crate) fn apply_naming(
+        &mut self,
+        crdt: &mut CrdtEngine,
+        collection: &str,
+        rows: &[(&str, CrdtUnitWrite<'_>)],
+        named: Option<nodedb_sql::types::ValidInterval>,
+    ) -> Result<(), LiteError> {
+        match named {
+            Some(interval) => self.apply_with_valid_time(crdt, collection, rows, true, interval),
+            None => self.apply(crdt, collection, rows),
+        }
+    }
+
     /// Read a touched row's candidate postimage before storage handoff.
     pub(crate) fn read_document(&self, collection: &str, id: &str) -> Option<loro::LoroValue> {
         self.units
@@ -270,6 +285,18 @@ impl<'e> HistoryWrite<'e> {
             until_ms: valid_until_ms,
         };
         self.record_intervals(engine, collection, intervals).await
+    }
+
+    /// Record a local write. Each live row's version takes the interval
+    /// `resolved` gives it. A collection without history records no version.
+    pub(crate) async fn record_rows<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        resolved: &RowIntervals,
+    ) -> Result<(), LiteError> {
+        self.record_intervals(engine, collection, VersionIntervals::PerRow(resolved))
+            .await
     }
 
     /// Record a remote change from Origin. Each live row's version takes the
