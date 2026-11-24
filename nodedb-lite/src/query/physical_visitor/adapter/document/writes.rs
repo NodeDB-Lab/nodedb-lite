@@ -47,8 +47,14 @@ async fn execute<S: StorageEngine>(
             returning,
             rls_filters,
             rls_write_check,
+            valid_time,
             ..
         } => {
+            refuse_valid_time(
+                "DocumentOp::PointPut",
+                collection.as_str(),
+                !valid_time.is_unchanged(),
+            )?;
             unit::execute_coordinated(
                 engine,
                 permit,
@@ -386,109 +392,10 @@ async fn execute<S: StorageEngine>(
             )
             .await
         }
-        DocumentOp::UpdateFromJoin {
-            target_collection,
-            source,
-            source_alias,
-            target_join_col,
-            source_join_col,
-            updates,
-            target_filters,
-            target_system_time,
-            returning,
-            source_rows,
-            rls_filters,
-            rls_write_check,
-            ..
-        } => {
-            let sources = read_source(engine, admission, &source, source_rows.as_deref()).await?;
-            let targets = document_ops::sets::read_documents(
-                engine,
-                target_collection.as_str(),
-                target_system_time,
-            )
-            .await?;
-            let mutations = document_ops::sets::plan_join_rows(
-                engine,
-                document_ops::sets::JoinRows {
-                    join: document_ops::sets::DocumentJoin {
-                        target_collection: target_collection.as_str(),
-                        source_collection: source.label(),
-                        source_alias: &source_alias,
-                        target_join_col: &target_join_col,
-                        source_join_col: &source_join_col,
-                        source_time: nodedb_types::SystemTimeScope::Current,
-                        target_time: target_system_time,
-                    },
-                    targets: &targets,
-                    sources: &sources,
-                    updates: &updates,
-                    target_filters: &target_filters,
-                },
-            )?;
-            unit::execute_admitted(
-                engine,
-                admission,
-                target_collection.as_str(),
-                mutations,
-                DocumentWriteOptions {
-                    sql_returning: None,
-                    returning: returning.as_ref(),
-                    read_filters: &rls_filters,
-                    write_check: &rls_write_check,
-                    command: "UPDATE",
-                },
-            )
-            .await
+        DocumentOp::UpdateFromJoin { .. } => {
+            super::join_writes::update_from_join(engine, admission, op).await
         }
-        DocumentOp::Merge {
-            target_collection,
-            source,
-            source_alias,
-            target_join_col,
-            source_join_col,
-            clauses,
-            target_system_time,
-            returning,
-            source_rows,
-            rls_filters,
-            rls_write_check,
-            ..
-        } => {
-            let sources = read_source(engine, admission, &source, source_rows.as_deref()).await?;
-            let targets = document_ops::sets::read_documents(
-                engine,
-                target_collection.as_str(),
-                target_system_time,
-            )
-            .await?;
-            let mutations = document_ops::sets::plan_merge_rows(
-                engine,
-                document_ops::sets::MergeRows {
-                    target_collection: target_collection.as_str(),
-                    targets: &targets,
-                    sources: &sources,
-                    source_alias: &source_alias,
-                    target_join_col: &target_join_col,
-                    source_join_col: &source_join_col,
-                    clauses: &clauses,
-                },
-            )?;
-            unit::execute_admitted(
-                engine,
-                admission,
-                target_collection.as_str(),
-                mutations,
-                DocumentWriteOptions {
-                    sql_returning: None,
-                    returning: returning.as_ref(),
-                    read_filters: &rls_filters,
-                    write_check: &rls_write_check,
-                    command: "MERGE",
-                },
-            )
-            .await
-        }
+        DocumentOp::Merge { .. } => super::join_writes::merge(engine, admission, op).await,
         _ => Err(LiteError::BadRequest {
             detail: "document write dispatch received a non-write operation".into(),
         }),
