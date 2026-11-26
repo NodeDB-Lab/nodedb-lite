@@ -10,6 +10,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::strict::crud::duplicate_primary_key;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
+use crate::error::LiteError;
 use crate::nodedb::core::types::NodeDbLite;
 use crate::query::document_ops::unit::{StrictCommitLocks, StrictVectorWrites, commit_strict_unit};
 use crate::storage::engine::StorageEngine;
@@ -34,14 +35,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let schema = self.strict.schema(collection).ok_or_else(|| {
-                NodeDbError::storage(format!("strict collection '{collection}' not found"))
-            })?;
-            let crs = self.query_engine.crs_context();
-            let row_id = self
+            let schema = self
                 .strict
-                .storage_id_for_row(collection, values)
-                .map_err(NodeDbError::storage)?;
+                .schema(collection)
+                .ok_or_else(|| NodeDbError::collection_not_found(collection))?;
+            let crs = self.query_engine.crs_context();
+            let row_id = self.strict.storage_id_for_row(collection, values)?;
             let geometries =
                 crate::engine::index_integration::row_geometries(&schema.columns, values, &crs)?;
             let engine = &self.query_engine;
@@ -51,14 +50,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // An entry indexed for a stored key would replace that row's
             // entry, so the duplicate refusal comes first.
-            let key = source.key_from_row(values).map_err(NodeDbError::storage)?;
-            if source
-                .read(&key)
-                .await
-                .map_err(NodeDbError::storage)?
-                .is_some()
-            {
-                return Err(NodeDbError::storage(duplicate_primary_key(collection)));
+            let key = source.key_from_row(values)?;
+            if source.read(&key).await?.is_some() {
+                return Err(NodeDbError::from(duplicate_primary_key(collection)));
             }
             let pending = crate::engine::index_integration::PendingGeometries::index(
                 collection,
@@ -69,8 +63,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             )?;
             source
                 .put(values, StrictPutMode::Insert { if_absent: false })
-                .await
-                .map_err(NodeDbError::storage)?;
+                .await?;
             commit_strict_unit(
                 engine,
                 guard.permit(),
@@ -104,25 +97,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<bool> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let schema = self.strict.schema(collection).ok_or_else(|| {
-                NodeDbError::storage(format!("strict collection '{collection}' not found"))
-            })?;
+            let schema = self
+                .strict
+                .schema(collection)
+                .ok_or_else(|| NodeDbError::collection_not_found(collection))?;
 
             // The same row id the insert indexed the row under.
-            let row_id = self
-                .strict
-                .storage_id_for_key(collection, pk)
-                .map_err(NodeDbError::storage)?;
+            let row_id = self.strict.storage_id_for_key(collection, pk)?;
             let engine = &self.query_engine;
             let locks =
                 StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
             let mut source = PreparedStrictUnit::begin(Arc::clone(&self.strict), collection)?;
-            let key = source.key_from_value(pk).map_err(NodeDbError::storage)?;
-            let deleted = source
-                .delete(&key)
-                .await
-                .map_err(NodeDbError::storage)?
-                .is_some();
+            let key = source.key_from_value(pk)?;
+            let deleted = source.delete(&key).await?.is_some();
             commit_strict_unit(
                 engine,
                 guard.permit(),
@@ -174,9 +161,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         crate::runtime::spawn(async move {
             let _registration = registration;
             let result: NodeDbResult<()> = async move {
-                let schema = columnar.schema(&collection)?.ok_or_else(|| {
-                    NodeDbError::storage(format!("columnar collection '{collection}' not found"))
-                })?;
+                let schema = columnar
+                    .schema(&collection)?
+                    .ok_or_else(|| NodeDbError::collection_not_found(&collection))?;
                 // The row id is keyed by the schema of the candidate the
                 // write lands in, read under the same collection lease.
                 let mut prepared = columnar.prepare_mutation(&collection).await?;
@@ -273,60 +260,49 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let schema = self.strict.schema(collection).ok_or_else(|| {
-                NodeDbError::storage(format!("strict collection '{collection}' not found"))
-            })?;
+            let schema = self
+                .strict
+                .schema(collection)
+                .ok_or_else(|| NodeDbError::collection_not_found(collection))?;
             let engine = &self.query_engine;
             let locks =
                 StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
             let mut source = PreparedStrictUnit::begin(Arc::clone(&self.strict), collection)?;
 
             // Read existing tuple.
-            let old_key = source.key_from_value(pk).map_err(NodeDbError::storage)?;
-            let existing = source
-                .read(&old_key)
-                .await
-                .map_err(NodeDbError::storage)?
-                .ok_or_else(|| NodeDbError::storage("row not found for CRDT patch"))?;
+            let old_key = source.key_from_value(pk)?;
+            let existing = source.read(&old_key).await?.ok_or_else(|| {
+                NodeDbError::from(LiteError::UndefinedObject {
+                    object: format!("row to patch in strict collection '{collection}'"),
+                })
+            })?;
 
             // Re-encode as tuple bytes for the adapter.
             let encoder = nodedb_strict::TupleEncoder::new(&schema);
             let tuple_bytes = encoder
                 .encode(&existing)
-                .map_err(|e| NodeDbError::storage(e.to_string()))?;
+                .map_err(|e| NodeDbError::from(crate::error::LiteError::from(e)))?;
 
             // Apply the CRDT patch.
             let patched = crate::engine::strict::crdt_adapter::apply_crdt_set(
                 &tuple_bytes,
                 &schema,
                 field_updates,
-            )
-            .map_err(NodeDbError::storage)?;
+            )?;
 
             // Decode patched tuple back to values.
             let decoder = nodedb_strict::TupleDecoder::new(&schema);
             let new_values = decoder
                 .extract_all(&patched)
-                .map_err(|e| NodeDbError::storage(e.to_string()))?;
+                .map_err(|e| NodeDbError::from(crate::error::LiteError::from(e)))?;
 
             // A changed geometry is indexed under the guard of its SRID check
             // before the row is stored, as a strict insert indexes its own.
-            let row_id = self
-                .strict
-                .storage_id_for_row(collection, &new_values)
-                .map_err(NodeDbError::storage)?;
-            let new_key = source
-                .key_from_row(&new_values)
-                .map_err(NodeDbError::storage)?;
+            let row_id = self.strict.storage_id_for_row(collection, &new_values)?;
+            let new_key = source.key_from_row(&new_values)?;
             // A patch that changes the primary key moves the row to its new key.
-            if new_key != old_key
-                && source
-                    .read(&new_key)
-                    .await
-                    .map_err(NodeDbError::storage)?
-                    .is_some()
-            {
-                return Err(NodeDbError::storage(duplicate_primary_key(collection)));
+            if new_key != old_key && source.read(&new_key).await?.is_some() {
+                return Err(NodeDbError::from(duplicate_primary_key(collection)));
             }
             let pending = crate::engine::spatial::row_patch::PendingGeometryPatch::index(
                 collection,
@@ -338,19 +314,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 self.query_engine.crs_context(),
             )?;
             if new_key == old_key {
-                source
-                    .put(&new_values, StrictPutMode::Update)
-                    .await
-                    .map_err(NodeDbError::storage)?;
+                source.put(&new_values, StrictPutMode::Update).await?;
             } else {
-                source
-                    .delete(&old_key)
-                    .await
-                    .map_err(NodeDbError::storage)?;
+                source.delete(&old_key).await?;
                 source
                     .put(&new_values, StrictPutMode::Insert { if_absent: false })
-                    .await
-                    .map_err(NodeDbError::storage)?;
+                    .await?;
             }
             commit_strict_unit(
                 engine,

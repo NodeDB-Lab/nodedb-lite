@@ -8,7 +8,7 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 use crate::error::LiteError;
-use crate::storage::encryption::{Encryption, derive_key, load_or_create_salt};
+use crate::storage::encryption::{Encryption, SaltSource, derive_key, load_salt};
 
 pub(super) const METADATA_FILE: &str = "lite-snapshot.msgpack";
 const MAX_METADATA_BYTES: u64 = 1024;
@@ -32,9 +32,13 @@ pub(crate) struct SnapshotDescriptor {
 }
 
 impl SnapshotDescriptor {
-    pub(crate) fn from_native(encryption: &Encryption, path: &Path) -> Result<Self, LiteError> {
+    pub(crate) fn from_native(
+        encryption: &Encryption,
+        path: &Path,
+        source: SaltSource,
+    ) -> Result<Self, LiteError> {
         let salt = match encryption {
-            Encryption::Passphrase { .. } => load_or_create_salt(path)?,
+            Encryption::Passphrase { .. } => load_salt(path, source)?,
             _ => [0; 16],
         };
         Ok(Self::with_salt(encryption, salt))

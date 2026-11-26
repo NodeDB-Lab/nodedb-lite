@@ -76,13 +76,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         .await?;
                     config_json = Some(
                         sonic_rs::to_string(cfg)
-                            .map_err(|e| NodeDbError::storage(e.to_string()))?,
+                            .map_err(|e| NodeDbError::serialization("json", e))?,
                     );
                 }
             }
 
-            let descriptor_json =
-                sonic_rs::to_string(descriptor).map_err(|e| NodeDbError::storage(e.to_string()))?;
+            let descriptor_json = sonic_rs::to_string(descriptor)
+                .map_err(|e| NodeDbError::serialization("json", e))?;
 
             let meta = CollectionMeta {
                 name: name.to_string(),
@@ -94,7 +94,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 bitemporal: descriptor.bitemporal,
                 crdt: descriptor.crdt,
             };
-            let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
+            let bytes =
+                sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
             let mut writes = vec![WriteOp::Put {
                 ns: nodedb_types::Namespace::Meta,
                 key: key.into_bytes(),

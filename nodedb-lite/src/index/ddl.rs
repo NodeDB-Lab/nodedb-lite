@@ -43,7 +43,7 @@ async fn write<S: StorageEngine>(
     registry: &CriticalCommits,
     ops: Vec<WriteOp>,
 ) -> Result<(), LiteError> {
-    registry.check_available()?;
+    registry.check_writable("index ddl")?;
     if ops.is_empty() {
         Ok(())
     } else {
@@ -62,7 +62,7 @@ impl IndexCatalog {
         &self,
         registry: &CriticalCommits,
     ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, LiteError> {
-        registry.check_available()?;
+        registry.check_writable("index ddl")?;
         let guard = tokio::select! {
             error = registry.unavailable() => return Err(error),
             guard = Arc::clone(&self.durable_ddl).write_owned() => guard,

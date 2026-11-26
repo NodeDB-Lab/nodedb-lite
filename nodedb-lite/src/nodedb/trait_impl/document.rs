@@ -48,17 +48,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         id: &str,
     ) -> NodeDbResult<Option<Document>> {
-        if is_bitemporal(&*self.storage, collection)
-            .await
-            .map_err(NodeDbError::storage)?
-        {
-            let version = versioned_get_current(&*self.storage, collection, id)
-                .await
-                .map_err(NodeDbError::storage)?;
+        if is_bitemporal(&*self.storage, collection).await? {
+            let version = versioned_get_current(&*self.storage, collection, id).await?;
             return version
                 .map(|v| decoded_version_to_document(id, &v))
                 .transpose()
-                .map_err(NodeDbError::storage);
+                .map_err(NodeDbError::from);
         }
 
         let crdt = self.crdt.lock_or_recover();
@@ -75,19 +70,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         doc: Document,
     ) -> NodeDbResult<()> {
-        let guard = self
-            .fts_state
-            .admit_mutation()
-            .await
-            .map_err(NodeDbError::storage)?;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-                return Err(NodeDbError::storage(
-                    crate::error::LiteError::Backpressure {
-                        detail: "document put rejected: memory governor is at Emergency pressure"
-                            .into(),
-                    },
-                ));
+                return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
+                    detail: "document put rejected: memory governor is at Emergency pressure"
+                        .into(),
+                }));
             }
 
             let doc_id = if doc.id.is_empty() {
@@ -96,26 +85,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 doc.id.clone()
             };
 
-            let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
-                .await
-                .map_err(NodeDbError::storage)?;
+            let mut history =
+                HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
             let fields = loro_fields(&doc.fields)?;
             {
                 let mut crdt = self.crdt.lock_or_recover();
-                history
-                    .apply_with_sync(
-                        &mut crdt,
-                        collection,
-                        &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
-                        self.should_sync_doc(collection, &doc.fields),
-                    )
-                    .map_err(NodeDbError::storage)?;
+                history.apply_with_sync(
+                    &mut crdt,
+                    collection,
+                    &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
+                    self.should_sync_doc(collection, &doc.fields),
+                )?;
             }
             // The put replaces the whole document, so the row is valid for all time.
             history
                 .record(&self.query_engine, collection, [doc_id.as_str()])
-                .await
-                .map_err(NodeDbError::storage)?;
+                .await?;
 
             Ok(())
         }
@@ -134,17 +119,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         id: &str,
     ) -> NodeDbResult<()> {
-        let guard = self
-            .fts_state
-            .admit_mutation()
-            .await
-            .map_err(NodeDbError::storage)?;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             // The vector lease comes first, as every vector source takes it.
             let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
-            let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
-                .await
-                .map_err(NodeDbError::storage)?;
+            let mut history =
+                HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
             let sync = {
                 let mut crdt = self.crdt.lock_or_recover();
                 let sync = match crdt.read_document(collection, id) {
@@ -152,9 +132,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         .should_sync_doc(collection, &loro_value_to_document(id, &stored)?.fields),
                     None => true,
                 };
-                history
-                    .apply_with_sync(&mut crdt, collection, &[(id, CrdtUnitWrite::Delete)], sync)
-                    .map_err(NodeDbError::storage)?;
+                history.apply_with_sync(
+                    &mut crdt,
+                    collection,
+                    &[(id, CrdtUnitWrite::Delete)],
+                    sync,
+                )?;
                 sync
             };
             let ordinal = if history.keeps_history() {
@@ -164,17 +147,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             };
             let removed =
                 stage_vector_removal(&self.query_engine, &mut vectors, collection, id, ordinal)
-                    .await
-                    .map_err(NodeDbError::storage)?;
-            let Some(mut source) = history
-                .prepare(&self.query_engine, collection)
-                .await
-                .map_err(NodeDbError::storage)?
-            else {
+                    .await?;
+            let Some(mut source) = history.prepare(&self.query_engine, collection).await? else {
                 return vectors
                     .commit(Arc::clone(&self.fts_state.commits))
                     .await
-                    .map_err(NodeDbError::storage);
+                    .map_err(NodeDbError::from);
             };
             #[cfg(not(target_arch = "wasm32"))]
             if sync
@@ -183,8 +161,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             {
                 let batch = queue
                     .prepare_entries(outbound_deletes(collection, id, &removed.held))
-                    .await
-                    .map_err(NodeDbError::storage)?;
+                    .await?;
                 source
                     .native_queues
                     .push(crate::storage::prepared_outbound::PreparedOutboundBatch::Vector(batch));
@@ -195,11 +172,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let (writes, sources, lease) = vectors.into_parts();
             source.writes.extend(writes);
             source.retained_guards.push(Box::new(lease));
-            source
-                .with_publication(sources)
-                .execute()
-                .await
-                .map_err(NodeDbError::storage)?;
+            source.with_publication(sources).execute().await?;
             Ok(())
         }
         .await;
@@ -221,11 +194,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         as_of_ms: Option<i64>,
         valid_time_ms: Option<i64>,
     ) -> NodeDbResult<Option<Document>> {
-        if !is_bitemporal(&*self.storage, collection)
-            .await
-            .map_err(NodeDbError::storage)?
-        {
-            return Err(NodeDbError::storage(
+        if !is_bitemporal(&*self.storage, collection).await? {
+            return Err(NodeDbError::bad_request(
                 "document_get_as_of requires a collection created WITH (bitemporal=true)",
             ));
         }
@@ -234,14 +204,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // No cut reads at i64::MAX, the most-recent version, and still
         // applies the valid_time_ms filter that versioned_get_current skips.
         let sys_as_of = as_of_ms.map_or(i64::MAX, nodedb_types::ms_to_ordinal_upper);
-        let version = versioned_get_as_of(&*self.storage, collection, id, sys_as_of, valid_time_ms)
-            .await
-            .map_err(NodeDbError::storage)?;
+        let version =
+            versioned_get_as_of(&*self.storage, collection, id, sys_as_of, valid_time_ms).await?;
 
         version
             .map(|v| decoded_version_to_document(id, &v))
             .transpose()
-            .map_err(NodeDbError::storage)
+            .map_err(NodeDbError::from)
     }
 
     /// Put a document valid over `[valid_from_ms, valid_until_ms)`.
@@ -264,16 +233,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             return self.document_put_impl(collection, doc).await;
         };
         let (from_ms, until_ms) = ValidInterval::stored_bounds(Some(interval));
-        let guard = self
-            .fts_state
-            .admit_mutation()
-            .await
-            .map_err(NodeDbError::storage)?;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            if !is_bitemporal(&*self.storage, collection)
-                .await
-                .map_err(NodeDbError::storage)?
-            {
+            if !is_bitemporal(&*self.storage, collection).await? {
                 return Err(valid_time_refusal(ValidTimeWriteError::NotBitemporal {
                     collection: collection.to_string(),
                     column: TS_VALID_FROM.to_string(),
@@ -285,28 +247,24 @@ impl<S: StorageEngine> NodeDbLite<S> {
             } else {
                 doc.id.clone()
             };
-            let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
-                .await
-                .map_err(NodeDbError::storage)?;
+            let mut history =
+                HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
             let fields = loro_fields(&doc.fields)?;
             {
                 // The outbound delta carries the interval, since a CRDT row
                 // body never holds valid time.
                 let mut crdt = self.crdt.lock_or_recover();
-                history
-                    .apply_with_valid_time(
-                        &mut crdt,
-                        collection,
-                        &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
-                        self.should_sync_doc(collection, &doc.fields),
-                        interval,
-                    )
-                    .map_err(NodeDbError::storage)?;
+                history.apply_with_valid_time(
+                    &mut crdt,
+                    collection,
+                    &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
+                    self.should_sync_doc(collection, &doc.fields),
+                    interval,
+                )?;
             }
             history
                 .record_with_valid_time(&self.query_engine, collection, from_ms, until_ms)
-                .await
-                .map_err(NodeDbError::storage)?;
+                .await?;
 
             Ok(())
         }

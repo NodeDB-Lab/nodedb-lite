@@ -66,7 +66,7 @@ impl FtsState {
         operation: &str,
     ) -> Result<TextMutationGuard, LiteError> {
         self.refuse_own_block()?;
-        self.commits.check_available()?;
+        self.commits.check_writable(operation)?;
         let permit = self.mutation_gate.clone().try_lock_owned().map_err(|_| LiteError::Backpressure {
             detail: format!("text mutation admission busy for '{operation}': retry after the current mutation"),
         })?;
@@ -80,9 +80,11 @@ impl FtsState {
         })
     }
 
+    /// Admit one write. A read-only database refuses here, before any
+    /// memory or storage changes.
     pub(crate) async fn admit_exclusive(self: &Arc<Self>) -> Result<TextMutationPermit, LiteError> {
         self.refuse_own_block()?;
-        self.commits.check_available()?;
+        self.commits.check_writable("write")?;
         let permit = tokio::select! {
             error = self.commits.unavailable() => return Err(error),
             permit = self.mutation_gate.clone().lock_owned() => permit,

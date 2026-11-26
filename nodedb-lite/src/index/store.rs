@@ -295,6 +295,7 @@ impl IndexCatalog {
     pub(crate) async fn load<S: StorageEngine>(
         &self,
         storage: &S,
+        access: crate::storage::access::StoreAccess,
     ) -> Result<LoadOutcome, LiteError> {
         let format = storage.get(Namespace::Meta, &key::format_key()).await?;
         let defs = storage
@@ -349,10 +350,11 @@ impl IndexCatalog {
             }
             (rebuild_all, fresh)
         };
-        if fresh {
+        if fresh && access.persists() {
             // Nothing is stored in any format: record the current one now,
             // so strict and key-value entries written before the first flush
-            // are read as current at the next open.
+            // are read as current at the next open. A read-only open writes
+            // nothing, and it stores no entry either.
             storage
                 .put(
                     Namespace::Meta,

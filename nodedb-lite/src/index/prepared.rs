@@ -340,7 +340,10 @@ mod tests {
     async fn prepared_source_persists_dropped_definitions_and_entries_before_reload() {
         let storage = PagedbStorageMem::open_in_memory().await.unwrap();
         // Establish the existing key format before storing the initial catalog.
-        IndexCatalog::new().load(&storage).await.unwrap();
+        IndexCatalog::new()
+            .load(&storage, crate::storage::access::StoreAccess::ReadWrite)
+            .await
+            .unwrap();
         let catalog = catalog();
         let mut writes = Vec::new();
         let flush = catalog.stage_flush(&mut writes);
@@ -387,7 +390,13 @@ mod tests {
         catalog.publish_document_changes(candidate);
 
         let reopened = IndexCatalog::new();
-        assert!(!reopened.load(&storage).await.unwrap().rebuild_all);
+        assert!(
+            !reopened
+                .load(&storage, crate::storage::access::StoreAccess::ReadWrite)
+                .await
+                .unwrap()
+                .rebuild_all
+        );
         assert!(reopened.def_named("email").is_none());
         assert!(reopened.lock().entries.is_empty());
         assert!(

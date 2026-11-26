@@ -12,6 +12,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::{LockExt, NodeDbLite};
 use super::kv::{decode_value, is_expired, kv_key};
+use crate::error::LiteError;
 use crate::query::kv_ops::writes::atomic_error;
 use crate::storage::engine::StorageEngine;
 
@@ -31,7 +32,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         self.kv_check_pressure()?;
         self.fts_state
             .commits
-            .check_available()
+            .check_writable("kv_increment")
             .map_err(NodeDbError::from)?;
         let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
             .await
@@ -86,19 +87,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
         let stored = match buffered {
             Some(entry) => entry,
-            None => self
-                .storage
-                .get(Namespace::Kv, &rkey)
-                .await
-                .map_err(NodeDbError::storage)?,
+            None => self.storage.get(Namespace::Kv, &rkey).await?,
         };
         let Some(raw) = stored else {
             return Ok((None, 0));
         };
         let (deadline, body) = decode_value(&raw).ok_or_else(|| {
-            NodeDbError::storage(format!(
-                "corrupt KV entry for key '{key}' in collection '{collection}'"
-            ))
+            NodeDbError::from(LiteError::Corrupted {
+                detail: format!("corrupt KV entry for key '{key}' in collection '{collection}'"),
+            })
         })?;
         if is_expired(deadline) {
             Ok((None, 0))

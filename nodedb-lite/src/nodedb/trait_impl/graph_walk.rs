@@ -91,8 +91,8 @@ pub(super) fn walk(
                 let (Some(src), Some(dst)) =
                     (csr.node_name_checked(key.0), csr.node_name_checked(key.2))
                 else {
-                    return Err(NodeDbError::storage(
-                        "graph adjacency contains an invalid node: rebuild the graph",
+                    return Err(invalid_adjacency(
+                        "graph adjacency contains an invalid node",
                     ));
                 };
                 let identity = (
@@ -164,8 +164,8 @@ fn oriented_neighbors<'a>(
             continue;
         }
         let Some(neighbor) = csr.node_name_checked(neighbor_id) else {
-            return Err(NodeDbError::storage(
-                "graph adjacency contains an invalid node: rebuild the graph",
+            return Err(invalid_adjacency(
+                "graph adjacency contains an invalid node",
             ));
         };
         if discovered.is_some_and(|nodes| !nodes.contains(neighbor)) {
@@ -199,6 +199,14 @@ fn oriented_neighbors<'a>(
     Ok(result)
 }
 
+/// A stored graph adjacency entry the index cannot resolve. The graph needs a
+/// rebuild, and the error carries the corruption class.
+fn invalid_adjacency(detail: impl std::fmt::Display) -> NodeDbError {
+    NodeDbError::from(crate::error::LiteError::Corrupted {
+        detail: format!("{detail}: rebuild the graph"),
+    })
+}
+
 /// The edge `key` with the properties of its CRDT row. Every edge write
 /// stores that row, so an edge without one carries no properties.
 fn materialize(
@@ -207,10 +215,10 @@ fn materialize(
     key: &EdgeKey,
     budget: &mut EdgeBudget,
 ) -> NodeDbResult<CachedEdge> {
-    let from = NodeId::try_new(key.0.clone()).map_err(NodeDbError::storage)?;
-    let to = NodeId::try_new(key.2.clone()).map_err(NodeDbError::storage)?;
+    let from = NodeId::try_new(key.0.clone()).map_err(invalid_adjacency)?;
+    let to = NodeId::try_new(key.2.clone()).map_err(invalid_adjacency)?;
     let id =
-        EdgeId::try_first(from.clone(), to.clone(), key.1.clone()).map_err(NodeDbError::storage)?;
+        EdgeId::try_first(from.clone(), to.clone(), key.1.clone()).map_err(invalid_adjacency)?;
     let row_id = id.to_string();
     let row = match params.staged.and_then(|staged| staged.get(&row_id)) {
         Some(staged) => staged.clone(),

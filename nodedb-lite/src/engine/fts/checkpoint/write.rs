@@ -68,19 +68,12 @@ pub(crate) async fn write_serialized_fts<S: StorageEngine>(
         let mut written = HashSet::with_capacity(segment_writes.len());
         for (identity, blob) in segment_writes {
             let name = segment_name(&identity)?;
-            segments
-                .write_fts_segment(&name, &blob)
-                .await
-                .map_err(|error| {
-                    NodeDbError::storage(format!("FTS segment write {name:?}: {error}"))
-                })?;
+            segments.write_fts_segment(&name, &blob).await?;
             written.insert(name);
         }
         for name in existing {
             if !written.contains(&name) {
-                segments.delete_fts_segment(&name).await.map_err(|error| {
-                    NodeDbError::storage(format!("FTS segment delete {name:?}: {error}"))
-                })?;
+                segments.delete_fts_segment(&name).await?;
             }
         }
         return storage.batch_write(&ops).await.map_err(NodeDbError::from);

@@ -128,12 +128,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
         if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::storage(
-                crate::error::LiteError::Backpressure {
-                    detail: "vector insert rejected: memory governor is at Emergency pressure"
-                        .into(),
-                },
-            ));
+            return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
+                detail: "vector insert rejected: memory governor is at Emergency pressure".into(),
+            }));
         }
         self.attach_vector(VectorAttach {
             collection,

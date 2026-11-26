@@ -31,11 +31,6 @@ where
         payload.extend_from_slice(&byte_len.to_le_bytes());
         payload.extend_from_slice(bytes);
 
-        // Chunk the length-prefixed payload into pagedb page-body-sized pieces.
-        // Page body capacity = 4096 - ENVELOPE_OVERHEAD (40).
-        const PAGE_BODY_CAP: usize = 4096 - 40;
-        let chunks: Vec<&[u8]> = payload.chunks(PAGE_BODY_CAP).collect();
-
         let realm = RealmId::new([0u8; 16]);
         let segment_name = format!("arr/tile/{array_name}/{seg_id}");
 
@@ -45,7 +40,7 @@ where
             .await
             .map_err(LiteError::from)?;
         writer
-            .append_extent(&chunks)
+            .append_bytes(&payload)
             .await
             .map_err(LiteError::from)?;
         let meta = writer.seal().await.map_err(LiteError::from)?;

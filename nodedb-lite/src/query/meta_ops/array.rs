@@ -18,6 +18,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         LocalArrayWriter {
             state: &self.array_state,
             storage: &self.storage,
+            commits: &self.fts_state.commits,
             #[cfg(not(target_arch = "wasm32"))]
             outbound: self.array_outbound.as_deref(),
         }

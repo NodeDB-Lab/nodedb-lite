@@ -41,6 +41,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .result;
         // The statement's rows leave here, so no working key goes with them.
         super::visitor::working_keys::hide_working_columns(&mut result);
+        super::visitor::output_names::show_relation_names(plan, &mut result);
         Ok(result)
     }
 

@@ -70,8 +70,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 end_key.as_deref(),
                 limit.map(|l| l + 32), // over-fetch slightly to account for skipped expired keys
             )
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
 
         let mut results: Vec<(Vec<u8>, Vec<u8>)> =
             Vec::with_capacity(limit.unwrap_or(entries.len()).min(entries.len()));
@@ -99,8 +98,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             results.push((user_key_bytes.to_vec(), user_bytes.to_vec()));
         }
 
-        // Lazy-delete expired keys discovered during scan.
-        if !expired_keys.is_empty() {
+        // Lazy-delete expired keys discovered during scan. A read-only
+        // database reports them absent and keeps them.
+        if !expired_keys.is_empty() && !self.fts_state.commits.is_read_only() {
             let should_flush = {
                 let mut buf = self.kv_local.write_buf.lock_or_recover();
                 for rkey in &expired_keys {
@@ -135,7 +135,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub async fn kv_compact_expired(&self, collection: &str) -> NodeDbResult<usize> {
         self.fts_state
             .commits
-            .check_available()
+            .check_writable("kv_compact_expired")
             .map_err(NodeDbError::from)?;
         let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
             .await
@@ -151,8 +151,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let entries = self
             .storage
             .scan_range_bounded(Namespace::Kv, Some(&col_prefix), None, None)
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
 
         let now = crate::runtime::now_millis();
         let mut delete_ops: Vec<WriteOp> = Vec::new();
@@ -223,8 +222,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let entries = self
             .storage
             .scan_range(Namespace::Kv, &start, count)
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
 
         let mut results = Vec::with_capacity(entries.len());
         for (composite_key, raw_value) in entries {
@@ -264,8 +262,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let entries = self
             .storage
             .scan_range(Namespace::Kv, &prefix, usize::MAX)
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
 
         let mut keys = Vec::with_capacity(entries.len());
         for (composite_key, raw_value) in entries {

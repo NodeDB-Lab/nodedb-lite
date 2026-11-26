@@ -29,7 +29,10 @@ use crate::engine::sparse_vector::SparseVectorState;
 use crate::engine::strict::StrictEngine;
 use crate::engine::vector::{RestoredVectorState, VectorState};
 use crate::nodedb::lock_ext::LockExt;
+use crate::storage::access::StoreAccess;
 use crate::storage::engine::StorageEngine;
+
+use super::restore::CrdtTarget;
 
 use crate::nodedb::core::kv_local::KvLocalState;
 use crate::nodedb::core::types::NodeDbLite;
@@ -76,7 +79,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     async fn open_inner(storage: S, config: LiteConfig) -> NodeDbResult<Arc<Self>> {
         config.validate()?;
+        let (access, config) = super::read_only::settle_access(&storage, config)?;
+        Self::open_restored(storage, config, access)
+            .await
+            .map_err(|error| super::read_only::open_error(error, access))
+    }
 
+    /// Restore every engine under `access` and build the database. A
+    /// read-only access persists nothing and starts no background task.
+    async fn open_restored(
+        storage: S,
+        config: LiteConfig,
+        access: StoreAccess,
+    ) -> NodeDbResult<Arc<Self>> {
         let governor = Arc::new(
             nodedb_mem::MemoryGovernor::new(config.to_governor_config())
                 .map_err(NodeDbError::config)?,
@@ -92,9 +107,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let outbound_queue_cap = config.outbound_queue_cap;
 
         let storage = Arc::new(storage);
-        let checked_strict = StrictEngine::check_stored_keys(Arc::clone(&storage))
-            .await
-            .map_err(NodeDbError::storage)?;
+        let checked_strict = StrictEngine::check_stored_keys(Arc::clone(&storage)).await?;
         #[cfg(not(target_arch = "wasm32"))]
         let vector_outbound = {
             let queue = Arc::new(
@@ -102,8 +115,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     Arc::clone(&storage),
                     outbound_queue_cap,
                 )
-                .await
-                .map_err(|error| NodeDbError::storage(format!("vector outbound open: {error}")))?,
+                .await?,
             );
             sync_enabled.then_some(queue)
         };
@@ -111,8 +123,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let fts_outbound = {
             let queue = Arc::new(
                 crate::sync::FtsOutbound::open_with_cap(Arc::clone(&storage), outbound_queue_cap)
-                    .await
-                    .map_err(|error| NodeDbError::storage(format!("fts outbound open: {error}")))?,
+                    .await?,
             );
             sync_enabled.then_some(queue)
         };
@@ -140,15 +151,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let kv_outbound = outbound_queues.kv_outbound;
 
         #[cfg(not(target_arch = "wasm32"))]
-        let stream_seq = Arc::new(
-            crate::sync::StreamSeqTracker::load(Arc::clone(&storage))
-                .await
-                .map_err(NodeDbError::storage)?,
-        );
+        let stream_seq = Arc::new(crate::sync::StreamSeqTracker::load(Arc::clone(&storage)).await?);
 
-        crate::engine::document::history::validate_storage_keys(storage.as_ref())
-            .await
-            .map_err(NodeDbError::storage)?;
+        crate::engine::document::history::validate_storage_keys(storage.as_ref()).await?;
         let (sparse_manager, sparse_checkpoint_present) =
             Self::restore_sparse_indices(&storage).await?;
         let (fts_manager, fts_checkpoint_complete) =
@@ -171,7 +176,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let (crdt, lite_identity, replayed_rows) = Self::restore_identity_and_crdt(
             &storage,
             config.corruption_policy,
-            config.sync_enabled,
+            CrdtTarget::for_open(config.sync_enabled, access),
         )
         .await?;
 
@@ -200,16 +205,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
             columnar_memory.clone(),
             Arc::clone(&fts_state.commits),
         )
-        .await
-        .map_err(NodeDbError::storage)?;
+        .await?;
         #[cfg(target_arch = "wasm32")]
         let columnar = ColumnarEngine::restore_with_commits(
             Arc::clone(&storage),
             columnar_memory.clone(),
             Arc::clone(&fts_state.commits),
         )
-        .await
-        .map_err(NodeDbError::storage)?;
+        .await?;
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -226,9 +229,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let columnar = Arc::new(columnar);
         let htap = Arc::new(HtapBridge::new());
         let mut restored_timeseries =
-            crate::engine::timeseries::engine::TimeseriesEngine::restore(storage.as_ref())
-                .await
-                .map_err(NodeDbError::storage)?;
+            crate::engine::timeseries::engine::TimeseriesEngine::restore(storage.as_ref()).await?;
         restored_timeseries
             .account_restored(Arc::clone(&governor))
             .map_err(NodeDbError::from)?;
@@ -249,14 +250,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             memory: vector_memory,
         }));
         let sparse_state = Arc::new(SparseVectorState::from_restored(sparse_manager));
-        let array_engine = crate::engine::array::ArrayEngineState::open(&storage)
-            .await
-            .map_err(NodeDbError::storage)?;
+        let array_engine = crate::engine::array::ArrayEngineState::open(&storage).await?;
         let array_state = Arc::new(tokio::sync::Mutex::new(array_engine));
 
         // ── Array CRDT sync state (send path and receive path) — native only ──
         #[cfg(not(target_arch = "wasm32"))]
-        let array_sync = Self::build_array_sync_state(&storage, &array_state).await?;
+        let array_sync = Self::build_array_sync_state(&storage, &array_state, access).await?;
         #[cfg(not(target_arch = "wasm32"))]
         let array_schemas = array_sync.array_schemas;
         #[cfg(not(target_arch = "wasm32"))]
@@ -384,14 +383,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .await?
                     .into_keys(),
             );
-            crate::index::legacy::clear_legacy_entries(&*db.storage, &known)
-                .await
-                .map_err(NodeDbError::storage)?;
+            // Nothing reads the old entries, so a read-only open keeps them.
+            if access.persists() {
+                crate::index::legacy::clear_legacy_entries(&*db.storage, &known).await?;
+            }
             let indexes = &db.query_engine.indexes;
-            let loaded = indexes
-                .load(&*db.storage)
-                .await
-                .map_err(NodeDbError::storage)?;
+            let loaded = indexes.load(&*db.storage, access).await?;
             crate::index::rebuild::rebuild_at_open(
                 indexes,
                 &*db.storage,
@@ -399,9 +396,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 &db.crdt,
                 &db.strict,
                 loaded.rebuild_all,
+                access,
             )
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
         }
 
         // Ordinary CRDT postings can reuse compatible checkpoints. Durable strict
@@ -412,7 +409,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 db.rebuild_text_indices().await?;
             }
             if !sparse_checkpoint_present {
-                db.rebuild_sparse_checkpoint().await?;
+                db.rebuild_sparse_checkpoint(access).await?;
             }
             db.rebuild_authoritative_text_indices().await?;
             for (collection, rows) in &replayed_rows {
@@ -438,9 +435,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // key format to the EdgeId-keyed form, once. Guarded by a Meta
         // marker; a no-op scan after the first successful run. Failing this
         // fails the open, the same way the other restore steps above do.
-        db.migrate_legacy_edge_keys()
-            .await
-            .map_err(NodeDbError::storage)?;
+        db.migrate_legacy_edge_keys(access).await?;
 
         // Rebuild CSR graph indices when no checkpoint was written before the
         // previous process exited. Pass 1 reads CRDT edge documents. Pass 2
@@ -455,10 +450,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // ── Spawn the background maintenance tasks the config asked for ──
         // Both hold a `Weak` handle, so they stop when the last `Arc` returned
-        // from here is dropped. A zero interval spawns nothing.
+        // from here is dropped. A zero interval spawns nothing. A read-only
+        // database starts neither, and refuses every write from here on.
         let db = Arc::new(db);
-        db.start_auto_flush(config.auto_flush_ms);
-        db.start_auto_compact(config.auto_compact_ms);
+        if access.persists() {
+            db.start_auto_flush(config.auto_flush_ms);
+            db.start_auto_compact(config.auto_compact_ms);
+        } else {
+            db.fts_state.commits.refuse_writes();
+        }
 
         Ok(db)
     }

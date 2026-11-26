@@ -50,11 +50,12 @@ pub(crate) async fn block_order(
     Ok(Arc::new(guard))
 }
 
+/// Admit one buffered KV write. A read-only database refuses here.
 pub(crate) async fn write_gate(
     local: &KvLocalState,
     registry: &CriticalCommits,
 ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, LiteError> {
-    registry.check_available()?;
+    registry.check_writable("kv write")?;
     let guard = tokio::select! {
         error = registry.unavailable() => return Err(error),
         guard = Arc::clone(&local.source_gate).write_owned() => guard,

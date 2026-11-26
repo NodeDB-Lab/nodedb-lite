@@ -51,7 +51,10 @@ pub(crate) async fn ingest_with_options<S: StorageEngine>(
     surrogates: &[nodedb_types::Surrogate],
     options: crate::query::document_ops::unit::DocumentWriteOptions<'_>,
 ) -> Result<(QueryResult, Vec<ParsedSample>), LiteError> {
-    engine.fts_state.commits.check_available()?;
+    engine
+        .fts_state
+        .commits
+        .check_writable("timeseries_ingest")?;
     let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
         collection,
         options.write_check,

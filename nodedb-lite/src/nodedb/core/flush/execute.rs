@@ -99,7 +99,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // flush interval.
         let (persisted, written_deltas, retired_deltas, index_flush) = {
             let crdt = self.crdt.lock_or_recover();
-            let plan = crdt.plan_persistence().map_err(NodeDbError::storage)?;
+            let plan = crdt.plan_persistence()?;
             let mut persisted = Vec::with_capacity(plan.len());
             for write in plan {
                 persisted.push(write.persisted());
@@ -146,7 +146,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let mut written_deltas: Vec<(u64, u64)> = Vec::new();
             for (delta, revision) in crdt.pending_deltas_needing_write() {
                 let key = CrdtEngine::delta_storage_key(delta.mutation_id);
-                let value = CrdtEngine::serialize_delta(delta).map_err(NodeDbError::storage)?;
+                let value = CrdtEngine::serialize_delta(delta)?;
                 written_deltas.push((delta.mutation_id, revision));
                 ops.push(WriteOp::Put {
                     ns: Namespace::Crdt,
@@ -160,10 +160,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // when the queue actually changed rather than on every tick.
             let queue_changed = retired_any || crdt.has_unpersisted_deltas();
             let deltas_bulk = if queue_changed {
-                Some(
-                    crdt.serialize_pending_deltas()
-                        .map_err(NodeDbError::storage)?,
-                )
+                Some(crdt.serialize_pending_deltas()?)
             } else {
                 None
             };
@@ -179,10 +176,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         super::segments::write_vector_backings(self.storage.as_ref(), &mut jobs, &mut ops).await?;
         #[cfg(not(target_arch = "wasm32"))]
         let vector_heads: Vec<_> = jobs.vectors.iter().map(|(key, _)| key.clone()).collect();
-        self.storage
-            .batch_write(&ops)
-            .await
-            .map_err(NodeDbError::storage)?;
+        self.storage.batch_write(&ops).await?;
 
         // The CRDT writes are durable now, so advance the frontiers and the
         // checkpoint accounting. Doing this only after the write means a failed
@@ -222,30 +216,26 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let (fts_ops, fts_segment_writes) = {
             let fts = self.fts_state.manager.lock_or_recover();
             let (indices, id_to_surrogate, next_surrogate) = fts.checkpoint_data();
-            crate::engine::fts::checkpoint::serialize_fts(indices, id_to_surrogate, next_surrogate)
-                .map_err(|e| NodeDbError::storage(format!("fts serialize: {e}")))?
+            crate::engine::fts::checkpoint::serialize_fts(indices, id_to_surrogate, next_surrogate)?
         };
         crate::engine::fts::checkpoint::write_serialized_fts(
             self.storage.as_ref(),
             fts_ops,
             fts_segment_writes,
         )
-        .await
-        .map_err(|e| NodeDbError::storage(format!("fts flush: {e}")))?;
+        .await?;
 
         // ── Persist sparse-vector inverted indices ────────────────────────────
         // Capture under the manager lock, then replace the complete checkpoint atomically.
         let sparse_checkpoint = {
             let sparse = self.sparse_state.manager.lock_or_recover();
-            crate::engine::sparse_vector::checkpoint::serialize_sparse(sparse.checkpoint_data())
-                .map_err(|e| NodeDbError::storage(format!("sparse serialize: {e}")))?
+            crate::engine::sparse_vector::checkpoint::serialize_sparse(sparse.checkpoint_data())?
         };
         crate::engine::sparse_vector::checkpoint::write_serialized_sparse(
             self.storage.as_ref(),
             sparse_checkpoint,
         )
-        .await
-        .map_err(|e| NodeDbError::storage(format!("sparse flush: {e}")))?;
+        .await?;
 
         // ── Columnar: flush due memtables, purge versions, persist state ─────
         // Every columnar write keeps the version it ends as history. This

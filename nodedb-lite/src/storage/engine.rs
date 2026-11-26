@@ -231,6 +231,21 @@ pub trait StorageEngine: Send + Sync + 'static {
         Ok(CompactionOutcome::default())
     }
 
+    /// Whether this store accepts writes.
+    ///
+    /// A database opened over a [`StoreAccess::ReadOnly`] store writes
+    /// nothing at open and refuses every write after it. An engine that
+    /// reports `ReadOnly` must itself refuse every write with
+    /// [`LiteError::ReadOnly`]: it is the last barrier for a write path
+    /// outside the database's admission. The default is
+    /// [`StoreAccess::ReadWrite`].
+    ///
+    /// [`StoreAccess::ReadOnly`]: crate::storage::access::StoreAccess::ReadOnly
+    /// [`StoreAccess::ReadWrite`]: crate::storage::access::StoreAccess::ReadWrite
+    fn access(&self) -> crate::storage::access::StoreAccess {
+        crate::storage::access::StoreAccess::ReadWrite
+    }
+
     /// Range scan: return up to `limit` entries where key >= `start`.
     ///
     /// Results are ordered by key (lexicographic byte order).

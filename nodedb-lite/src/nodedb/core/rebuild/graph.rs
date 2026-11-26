@@ -90,9 +90,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                                 continue;
                             }
                             let (src, label, dst) = edge;
-                            csr.add_edge(&src, &label, &dst).map_err(|error| NodeDbError::storage(format!(
-                                "graph rebuild rejected edge '{crdt_coll}'/'{id}': {error}; inspect the graph data and memory limits"
-                            )))?;
+                            csr.add_edge(&src, &label, &dst).map_err(|error| {
+                                let message = format!("graph rebuild rejected edge '{crdt_coll}'/'{id}': {error}; inspect the graph data and memory limits");
+                                NodeDbError::from_wire(
+                                    NodeDbError::from(crate::error::LiteError::from(error)).code(),
+                                    message,
+                                )
+                            })?;
                             indexed.insert((collection.to_string(), src, label, dst));
                         }
                     }
@@ -155,9 +159,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 if indexed.contains(&tuple) {
                     continue;
                 }
-                csr.add_edge(src, label, dst).map_err(|error| NodeDbError::storage(format!(
-                    "graph rebuild rejected history edge '{collection}'/'{edge_key}': {error}; inspect the graph data and memory limits"
-                )))?;
+                csr.add_edge(src, label, dst).map_err(|error| {
+                    let message = format!("graph rebuild rejected history edge '{collection}'/'{edge_key}': {error}; inspect the graph data and memory limits");
+                    NodeDbError::from_wire(
+                        NodeDbError::from(crate::error::LiteError::from(error)).code(),
+                        message,
+                    )
+                })?;
                 indexed.insert(tuple);
             }
         }

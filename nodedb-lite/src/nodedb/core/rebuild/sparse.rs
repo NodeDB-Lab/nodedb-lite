@@ -9,15 +9,20 @@ use crate::engine::{
 use crate::{
     error::LiteError,
     nodedb::{convert::loro_value_to_document, core::types::NodeDbLite, lock_ext::LockExt},
-    storage::engine::StorageEngine,
+    storage::{access::StoreAccess, engine::StorageEngine},
 };
 use nodedb_types::error::NodeDbResult;
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Persist every rebuilt sparse index before partial source checkpoints can run.
-    pub(crate) async fn rebuild_sparse_checkpoint(&self) -> NodeDbResult<()> {
+    ///
+    /// A read-only `access` rebuilds in memory and writes no checkpoint.
+    pub(crate) async fn rebuild_sparse_checkpoint(&self, access: StoreAccess) -> NodeDbResult<()> {
         let _permit = self.fts_state.admit_exclusive().await?;
         self.rebuild_sparse_documents().await?;
+        if !access.persists() {
+            return Ok(());
+        }
         let checkpoint = {
             let manager = self.sparse_state.manager.lock_or_recover();
             crate::engine::sparse_vector::checkpoint::serialize_sparse(manager.checkpoint_data())?

@@ -28,11 +28,6 @@ where
 
         let ndvs = build_ndvs_bytes(dim, vectors, surrogate_ids)?;
 
-        // Chunk the NDVS bytes into page-sized pieces.
-        // Page body capacity = 4096 - ENVELOPE_OVERHEAD (40).
-        const PAGE_BODY_CAP: usize = 4096 - 40;
-        let chunks: Vec<&[u8]> = ndvs.chunks(PAGE_BODY_CAP).collect();
-
         let realm = RealmId::new([0u8; 16]);
         let segment_name = format!("vec/hnsw/{collection_name}");
 
@@ -41,10 +36,7 @@ where
             .create_segment(realm, SegmentKind::Unspecified)
             .await
             .map_err(LiteError::from)?;
-        writer
-            .append_extent(&chunks)
-            .await
-            .map_err(LiteError::from)?;
+        writer.append_bytes(&ndvs).await.map_err(LiteError::from)?;
         let meta = writer.seal().await.map_err(LiteError::from)?;
 
         let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;

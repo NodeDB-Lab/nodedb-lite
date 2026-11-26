@@ -26,7 +26,7 @@ impl PreparedTimeseriesMutation {
         live: Arc<Mutex<TimeseriesEngine>>,
         commits: &Arc<CriticalCommits>,
     ) -> Result<Self, LiteError> {
-        commits.check_available()?;
+        commits.check_writable("timeseries write")?;
         let preparation = live.lock_or_recover().preparation();
         let lease = tokio::select! {
             lease = preparation.lock_owned() => lease,

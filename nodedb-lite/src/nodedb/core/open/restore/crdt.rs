@@ -8,6 +8,43 @@ use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::crdt::CrdtEngine;
+use crate::storage::access::StoreAccess;
+
+/// The CRDT storage form an open settles the store into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::nodedb::core::open) enum CrdtTarget {
+    /// Sync mode: each collection is a Loro checkpoint and its updates.
+    /// Rows found convert to Loro, and the conversion is written.
+    Loro,
+    /// Local-only mode: each document is one row. Loro collections found
+    /// convert to rows. A read-only access converts in memory only.
+    Rows(StoreAccess),
+}
+
+impl CrdtTarget {
+    /// The target for an open with sync on or off under `access`. A
+    /// read-only open never syncs, so it always settles into rows.
+    pub(in crate::nodedb::core::open) fn for_open(sync_enabled: bool, access: StoreAccess) -> Self {
+        if sync_enabled && access.persists() {
+            Self::Loro
+        } else {
+            Self::Rows(access)
+        }
+    }
+
+    /// Whether this target keeps Loro history for sync.
+    pub(in crate::nodedb::core::open) fn syncs(self) -> bool {
+        matches!(self, Self::Loro)
+    }
+
+    /// The write authority this target settles under.
+    pub(in crate::nodedb::core::open) fn access(self) -> StoreAccess {
+        match self {
+            Self::Loro => StoreAccess::ReadWrite,
+            Self::Rows(access) => access,
+        }
+    }
+}
 
 /// Rows per collection that updates replayed on top of their snapshot
 /// changed. Those updates can postdate every derived-index checkpoint.
@@ -28,13 +65,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// partial-flush safety, and deletes the legacy single-CSR checkpoint if
     /// present.
     ///
-    /// `sync_enabled == false` opens in local-only mode: no pending delta is
+    /// [`CrdtTarget::Rows`] opens in local-only mode: no pending delta is
     /// restored, and `settle_crdt_mode` converts the store to rows.
+    ///
+    /// A read-only target writes nothing. It reads the identity as stored,
+    /// verifies the `LatestVersion` pointers, converts the CRDT mode in
+    /// memory, and keeps the legacy CSR checkpoint.
     pub(in crate::nodedb::core::open) async fn restore_identity_and_crdt(
         storage: &Arc<S>,
         policy: crate::storage::corruption::CorruptionPolicy,
-        sync_enabled: bool,
+        target: CrdtTarget,
     ) -> NodeDbResult<(CrdtEngine, crate::identity::LiteIdentity, ReplayedRows)> {
+        let access = target.access();
         // ── Load or create Lite identity (lite_id + epoch + peer id) ──
         //
         // This must happen before any outbound sync so the handshake carries a
@@ -43,28 +85,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // incarnation fences out writes from the previous one. The peer id
         // comes from the same record, which is what binds the identity every
         // local operation is authored under to the store holding them.
-        let mut lite_identity = crate::identity::LiteIdentity::load_or_create(&**storage)
-            .await
-            .map_err(|e| {
-                // Preserve corruption typing so a corrupt identity read is
-                // routed to the post-open recovery driver rather than
-                // crash-looping as a generic storage error.
-                let detail = format!("lite identity load failed: {e}");
-                if crate::error::is_corruption(&e) {
-                    NodeDbError::segment_corrupted(detail)
-                } else {
-                    NodeDbError::storage(detail)
-                }
-            })?;
+        let loaded = if access.persists() {
+            crate::identity::LiteIdentity::load_or_create(&**storage).await
+        } else {
+            crate::identity::LiteIdentity::load_existing(&**storage).await
+        };
+        // The conversion keeps the class: a corrupt identity read reaches the
+        // post-open recovery driver, and a refused write keeps its code.
+        let mut lite_identity = loaded.map_err(NodeDbError::from)?;
 
         // ── Restore CRDT state, one Loro document per collection ──
         // Snapshots are stored under `loro_snapshot:<collection>`, so the whole
         // set is recovered with a single prefix scan. A collection whose
         // snapshot fails its CRC32C check is dropped individually — the other
         // collections stay intact instead of the whole engine resetting.
-        let mut crdt = CrdtEngine::new(lite_identity.peer_id)
-            .map_err(|e| NodeDbError::storage(format!("CRDT init failed: {e}")))?;
-        crdt.set_local_only(!sync_enabled);
+        let mut crdt = CrdtEngine::new(lite_identity.peer_id)?;
+        crdt.set_local_only(!target.syncs());
         let snapshot_entries = storage
             .scan_prefix(Namespace::LoroState, CrdtEngine::snapshot_key_prefix())
             .await?;
@@ -81,9 +117,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             match crate::storage::checksum::unwrap(envelope) {
                 Some(snapshot) => {
                     base_bytes.insert(collection.to_string(), snapshot.len());
-                    crdt.import_snapshot(collection, &snapshot).map_err(|e| {
-                        NodeDbError::storage(format!("CRDT restore of '{collection}' failed: {e}"))
-                    })?;
+                    crdt.import_snapshot(collection, &snapshot)?;
                 }
                 None => {
                     // The collection's entire history is in this blob. Dropping
@@ -187,13 +221,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .and_modify(|n| *n += update.len())
                 .or_insert(update.len());
             next_delta_seq.insert(collection.to_string(), seq + 1);
-            let imported = crdt
-                .import_local_tracked(collection, &update)
-                .map_err(|e| {
-                    NodeDbError::storage(format!(
-                        "CRDT update replay for '{collection}' #{seq} failed: {e}"
-                    ))
-                })?;
+            let imported = crdt.import_local_tracked(collection, &update)?;
             replayed
                 .entry(collection.to_string())
                 .or_default()
@@ -246,6 +274,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
             {
                 crdt.register_collection(name);
 
+                // A read-only open writes no pointer. Bitemporal reads use the
+                // stored pointers, so a stale one fails the open instead.
+                if !access.persists() {
+                    crate::engine::document::history::ops::verify_latest_version(
+                        storage.as_ref(),
+                        name,
+                    )
+                    .await
+                    .map_err(NodeDbError::from)?;
+                    continue;
+                }
                 if let Err(e) = crate::engine::document::history::ops::backfill_latest_version(
                     storage.as_ref(),
                     name,
@@ -264,7 +303,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // Restore pending deltas — prefer incremental entries over legacy bulk blob.
         // Local-only mode restores none: `settle_crdt_mode` removes them.
-        if sync_enabled {
+        if target.syncs() {
             let incremental_entries = storage.scan_prefix(Namespace::Crdt, b"delta:").await?;
             if !incremental_entries.is_empty() {
                 // Use incremental entries (append-only format).
@@ -314,14 +353,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
 
         // ── Load local-only rows and convert the store to the open mode ──
-        Self::settle_crdt_mode(storage, &mut crdt, &mut lite_identity, sync_enabled, policy)
-            .await?;
+        Self::settle_crdt_mode(storage, &mut crdt, &mut lite_identity, target, policy).await?;
 
         // ── Delete legacy single-CSR checkpoint if present ──
-        if storage
-            .get(Namespace::Graph, META_CSR_LEGACY)
-            .await?
-            .is_some()
+        // Nothing reads it, so a read-only open leaves it in place.
+        if access.persists()
+            && storage
+                .get(Namespace::Graph, META_CSR_LEGACY)
+                .await?
+                .is_some()
         {
             let _ = storage.delete(Namespace::Graph, META_CSR_LEGACY).await;
         }

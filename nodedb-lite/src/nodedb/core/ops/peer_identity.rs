@@ -2,7 +2,7 @@
 
 //! Recovering this replica's producer identity when Origin refuses it.
 
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+use nodedb_types::error::NodeDbResult;
 
 use crate::nodedb::core::types::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
@@ -52,16 +52,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // held across the persist; `identity_change` is what keeps two
         // rotations from interleaving on the same starting value.
         let mut identity = self.identity.lock_or_recover().clone();
-        let new_peer_id = identity
-            .rotate_peer_id(&*self.storage)
-            .await
-            .map_err(|e| NodeDbError::storage(format!("peer-id rotation failed: {e}")))?;
+        let new_peer_id = identity.rotate_peer_id(&*self.storage).await?;
         *self.identity.lock_or_recover() = identity;
 
         {
             let mut crdt = self.crdt.lock_or_recover();
-            crdt.rotate_peer_id(new_peer_id)
-                .map_err(|e| NodeDbError::storage(format!("peer-id rotation failed: {e}")))?;
+            crdt.rotate_peer_id(new_peer_id)?;
         }
 
         self.flush_admitted(permit).await?;
@@ -94,17 +90,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let _change = self.identity_change.lock().await;
 
         let mut identity = self.identity.lock_or_recover().clone();
-        identity
-            .regenerate(&*self.storage)
-            .await
-            .map_err(|e| NodeDbError::storage(format!("identity regeneration failed: {e}")))?;
+        identity.regenerate(&*self.storage).await?;
         let (lite_id, peer_id) = (identity.lite_id.clone(), identity.peer_id);
         *self.identity.lock_or_recover() = identity;
 
         {
             let mut crdt = self.crdt.lock_or_recover();
-            crdt.rotate_peer_id(peer_id)
-                .map_err(|e| NodeDbError::storage(format!("identity regeneration failed: {e}")))?;
+            crdt.rotate_peer_id(peer_id)?;
         }
 
         self.flush_admitted(permit).await?;

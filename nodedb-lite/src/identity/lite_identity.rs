@@ -100,6 +100,41 @@ impl LiteIdentity {
         })
     }
 
+    /// Read the stored identity and write nothing. The epoch stays as stored.
+    ///
+    /// A read-only open uses this: it mints no id and bumps no epoch. A store
+    /// with no usable `lite_id`, peer id, or epoch fails with
+    /// [`LiteError::WritableOpenRequired`]: a writable open records them.
+    pub async fn load_existing<S: StorageEngine>(storage: &S) -> Result<Self, LiteError> {
+        let ns = nodedb_types::Namespace::Meta;
+        let missing = |what: &str| LiteError::WritableOpenRequired {
+            detail: format!("the store holds no usable Lite {what}"),
+        };
+        let lite_id = storage
+            .get(ns, LITE_ID_KEY)
+            .await?
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .ok_or_else(|| missing("instance id"))?;
+        let peer_id = storage
+            .get(ns, PEER_ID_KEY)
+            .await?
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(u64::from_le_bytes)
+            .filter(|id| is_valid_peer_id(*id))
+            .ok_or_else(|| missing("peer id"))?;
+        let epoch = storage
+            .get(ns, EPOCH_KEY)
+            .await?
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| missing("epoch"))?;
+        Ok(Self {
+            lite_id,
+            epoch,
+            peer_id,
+        })
+    }
+
     /// Regenerate the whole identity (called on fork detection).
     ///
     /// Generates a new UUID v7, resets epoch to 1, mints a new peer id, and
@@ -171,6 +206,22 @@ mod tests {
         let id2 = LiteIdentity::load_or_create(&storage).await.unwrap();
         assert_eq!(id1.lite_id, id2.lite_id); // Same ID.
         assert_eq!(id2.epoch, 2); // Epoch incremented.
+    }
+
+    #[tokio::test]
+    async fn load_existing_reads_without_bumping_the_epoch() {
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        assert!(matches!(
+            LiteIdentity::load_existing(&storage).await,
+            Err(LiteError::WritableOpenRequired { .. })
+        ));
+        let created = LiteIdentity::load_or_create(&storage).await.unwrap();
+        let first = LiteIdentity::load_existing(&storage).await.unwrap();
+        let second = LiteIdentity::load_existing(&storage).await.unwrap();
+        assert_eq!(first.lite_id, created.lite_id);
+        assert_eq!(first.peer_id, created.peer_id);
+        assert_eq!(first.epoch, created.epoch);
+        assert_eq!(second.epoch, created.epoch);
     }
 
     #[tokio::test]

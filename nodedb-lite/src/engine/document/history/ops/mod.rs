@@ -17,7 +17,7 @@ pub mod read;
 mod version_page;
 pub mod write;
 
-pub use backfill::backfill_latest_version;
+pub use backfill::{backfill_latest_version, verify_latest_version};
 pub(crate) use current_page::current_document_page;
 pub use flags::{is_bitemporal, set_bitemporal};
 pub use read::{scan_live_documents, versioned_get_as_of, versioned_get_current};

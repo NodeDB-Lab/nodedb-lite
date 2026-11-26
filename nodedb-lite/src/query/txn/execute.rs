@@ -86,6 +86,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             result = in_scope(stage, rows).await??.result;
             // The statement's rows leave here, so no working key goes with them.
             crate::query::visitor::working_keys::hide_working_columns(&mut result);
+            crate::query::visitor::output_names::show_relation_names(plan, &mut result);
         }
         Ok(result)
     }

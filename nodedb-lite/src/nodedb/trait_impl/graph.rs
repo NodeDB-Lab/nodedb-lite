@@ -75,9 +75,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         as_of: Option<i64>,
     ) -> NodeDbResult<Vec<GraphStats>> {
         if as_of.is_some() {
-            return Err(NodeDbError::storage(
-                "AS OF SYSTEM TIME is not supported on the Lite backend",
-            ));
+            return Err(NodeDbError::from(crate::error::LiteError::Unsupported {
+                detail: "AS OF SYSTEM TIME is not supported on the Lite backend".into(),
+            }));
         }
 
         let crdt = self.crdt.lock_or_recover();
@@ -155,8 +155,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             ..Default::default()
         };
 
-        let result = algorithms::run_algo(&self.csr, GraphAlgorithm::PageRank, &params)
-            .map_err(|e| NodeDbError::storage(format!("graph_pagerank: {e}")))?;
+        let result = algorithms::run_algo(&self.csr, GraphAlgorithm::PageRank, &params)?;
 
         // `result.columns` == ["node_id", "rank"]; extract and sort descending.
         let mut pairs: Vec<(String, f64)> = result

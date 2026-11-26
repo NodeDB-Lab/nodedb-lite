@@ -22,8 +22,11 @@ use crate::engine::crdt::engine::local_rows::{
 };
 use crate::identity::LiteIdentity;
 use crate::nodedb::core::types::{META_CRDT_DELTAS, NodeDbLite};
+use crate::storage::access::StoreAccess;
 use crate::storage::corruption::CorruptionPolicy;
 use crate::storage::engine::{StorageEngine, WriteOp};
+
+use super::CrdtTarget;
 
 /// Stored rows per collection, in id order.
 type StoredRows = BTreeMap<String, Vec<(String, StoredNode)>>;
@@ -41,11 +44,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// `crdt` already holds the Loro collections restore found. A collection
     /// stored both ways is refused as corrupt. A sync open builds the rows
     /// above their Lamport floors. A local-only open loads them as they are.
+    /// A read-only open converts in memory and writes nothing.
     pub(in crate::nodedb::core::open) async fn settle_crdt_mode(
         storage: &Arc<S>,
         crdt: &mut CrdtEngine,
         identity: &mut LiteIdentity,
-        sync_enabled: bool,
+        target: CrdtTarget,
         policy: CorruptionPolicy,
     ) -> NodeDbResult<()> {
         let (rows, row_keys) = Self::read_stored_rows(storage, policy).await?;
@@ -82,25 +86,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
             floors.insert(collection.to_owned(), u32::from_le_bytes(bytes));
             floor_keys.push(key);
         }
-        if sync_enabled {
-            if !row_collections.is_empty() {
-                let removed = StoredKeys {
-                    rows: row_keys,
-                    markers,
-                    floors: floor_keys,
-                };
-                Self::convert_rows_to_loro(
-                    storage,
-                    crdt,
-                    identity,
-                    &row_collections,
-                    &floors,
-                    removed,
-                )
-                .await?;
+        let access = match target {
+            CrdtTarget::Loro => {
+                if !row_collections.is_empty() {
+                    let removed = StoredKeys {
+                        rows: row_keys,
+                        markers,
+                        floors: floor_keys,
+                    };
+                    Self::convert_rows_to_loro(
+                        storage,
+                        crdt,
+                        identity,
+                        &row_collections,
+                        &floors,
+                        removed,
+                    )
+                    .await?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
+            CrdtTarget::Rows(access) => access,
+        };
         for (collection, documents) in &row_collections {
             if crdt.state(collection).is_some() {
                 return Err(NodeDbError::segment_corrupted(format!(
@@ -114,7 +121,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 crdt.adopt_local_marker(collection);
             }
         }
-        Self::convert_to_rows(storage, crdt, &row_collections).await
+        Self::convert_to_rows(storage, crdt, &row_collections, access).await
     }
 
     /// Every stored row, grouped by collection, and every row key.
@@ -162,10 +169,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Local-only open: store every Loro collection as rows, remove every
     /// Loro key and every queued delta, in one batch.
+    ///
+    /// A read-only `access` builds the rows in memory and writes no batch.
     async fn convert_to_rows(
         storage: &Arc<S>,
         crdt: &mut CrdtEngine,
         row_collections: &StoredRows,
+        access: StoreAccess,
     ) -> NodeDbResult<()> {
         let mut ops = Vec::new();
         for prefix in [
@@ -234,10 +244,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if ops.is_empty() {
             return Ok(());
         }
-        storage
-            .batch_write(&ops)
-            .await
-            .map_err(NodeDbError::storage)?;
+        if access.persists() {
+            storage.batch_write(&ops).await?;
+        }
         for collection in crdt.state_collections() {
             if !row_collections.contains_key(&collection) {
                 crdt.adopt_local_marker(&collection);
@@ -263,10 +272,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         floors: &BTreeMap<String, u32>,
         removed: StoredKeys,
     ) -> NodeDbResult<()> {
-        let peer_id = identity
-            .rotate_peer_id(&**storage)
-            .await
-            .map_err(|e| NodeDbError::storage(format!("peer-id rotation failed: {e}")))?;
+        let peer_id = identity.rotate_peer_id(&**storage).await?;
         crdt.adopt_rows_for_sync(peer_id, rows, floors)
             .map_err(NodeDbError::from)?;
 
@@ -323,10 +329,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             &mut ops,
             crdt.pending_max_mutation_id(),
         );
-        storage
-            .batch_write(&ops)
-            .await
-            .map_err(NodeDbError::storage)?;
+        storage.batch_write(&ops).await?;
         crdt.mark_pending_deltas_persisted(written);
         crdt.mark_pending_retirements_persisted(retired);
         for (collection, base) in bases {

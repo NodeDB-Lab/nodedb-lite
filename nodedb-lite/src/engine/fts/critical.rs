@@ -15,6 +15,8 @@ struct State {
     fence: Option<String>,
     owner: Weak<SourceCommitOwner>,
     publication_epoch: u64,
+    /// Set once a read-only open completes. Every write admission refuses.
+    read_only: bool,
 }
 
 pub(crate) struct CriticalCommits {
@@ -167,8 +169,34 @@ impl CriticalCommits {
         Ok(())
     }
 
-    pub(crate) fn register(self: &Arc<Self>) -> Result<CommitRegistration, LiteError> {
+    /// Refuse every write admitted from here on. A read-only open calls this
+    /// once its in-memory restore is done.
+    pub(crate) fn refuse_writes(&self) {
+        let mut state = self.state.lock_or_recover();
+        state.read_only = true;
+        self.changed.send_replace(state.active);
+    }
+
+    /// Whether this database refuses writes.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.state.lock_or_recover().read_only
+    }
+
+    /// The write admission check. Every write passes it before it changes
+    /// memory or storage: source commits, text mutations, buffered KV writes,
+    /// and array writes. `operation` names the refused write.
+    pub(crate) fn check_writable(&self, operation: &str) -> Result<(), LiteError> {
         self.check_available()?;
+        if self.state.lock_or_recover().read_only {
+            return Err(LiteError::ReadOnly {
+                operation: operation.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn register(self: &Arc<Self>) -> Result<CommitRegistration, LiteError> {
+        self.check_writable("source commit")?;
         let mut state = self.state.lock_or_recover();
         if state.closed || state.fence.is_some() {
             drop(state);
@@ -242,6 +270,24 @@ mod tests {
     use super::CriticalCommits;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn a_read_only_registry_refuses_writes_and_keeps_reads() {
+        let commits = Arc::new(CriticalCommits::default());
+        assert!(commits.check_writable("put").is_ok());
+        commits.refuse_writes();
+        assert!(commits.is_read_only());
+        assert!(matches!(
+            commits.check_writable("put"),
+            Err(crate::error::LiteError::ReadOnly { operation }) if operation == "put"
+        ));
+        assert!(matches!(
+            commits.register().err(),
+            Some(crate::error::LiteError::ReadOnly { .. })
+        ));
+        assert!(commits.check_available().is_ok());
+        assert!(commits.check_readable().is_ok());
+    }
 
     #[tokio::test]
     async fn drain_waits_for_owned_work_and_closes_new_registrations() {

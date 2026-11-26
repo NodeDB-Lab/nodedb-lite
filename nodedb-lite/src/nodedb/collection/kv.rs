@@ -61,7 +61,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         self.kv_check_pressure()?;
         self.fts_state
             .commits
-            .check_available()
+            .check_writable("kv_put")
             .map_err(NodeDbError::from)?;
         let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
             .await
@@ -102,11 +102,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Refuse a KV write while the memory governor is at Emergency pressure.
     pub(super) fn kv_check_pressure(&self) -> NodeDbResult<()> {
         if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::storage(
-                crate::error::LiteError::Backpressure {
-                    detail: "KV write rejected: memory governor is at Emergency pressure".into(),
-                },
-            ));
+            return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
+                detail: "KV write rejected: memory governor is at Emergency pressure".into(),
+            }));
         }
         Ok(())
     }
@@ -219,11 +217,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
 
         // Fall through to storage.
-        let stored = self
-            .storage
-            .get(Namespace::Kv, &rkey)
-            .await
-            .map_err(NodeDbError::storage)?;
+        let stored = self.storage.get(Namespace::Kv, &rkey).await?;
 
         match stored {
             None => Ok(None),
@@ -233,9 +227,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     None => Ok(None),
                     Some((deadline, user_bytes)) => {
                         if is_expired(deadline) {
-                            // Lazy expiration: schedule a delete.
+                            // Lazy expiration: schedule a delete. A read-only
+                            // database reports the key absent and keeps it.
                             drop(_source);
-                            self.kv_lazy_delete(rkey).await?;
+                            if !self.fts_state.commits.is_read_only() {
+                                self.kv_lazy_delete(rkey).await?;
+                            }
                             Ok(None)
                         } else {
                             let result = user_bytes.to_vec();
@@ -317,7 +314,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub async fn kv_delete(&self, collection: &str, key: &str) -> NodeDbResult<bool> {
         self.fts_state
             .commits
-            .check_available()
+            .check_writable("kv_delete")
             .map_err(NodeDbError::from)?;
         let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
             .await
@@ -373,7 +370,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub async fn kv_flush(&self) -> NodeDbResult<usize> {
         self.fts_state
             .commits
-            .check_available()
+            .check_writable("kv_flush")
             .map_err(NodeDbError::from)?;
         let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
             .await

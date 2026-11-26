@@ -25,12 +25,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// A name with no persisted collection meta is not a KV collection.
     pub(crate) async fn is_kv_collection(&self, name: &str) -> NodeDbResult<bool> {
         let key = format!("collection:{name}");
-        let Some(bytes) = self
-            .storage
-            .get(Namespace::Meta, key.as_bytes())
-            .await
-            .map_err(NodeDbError::storage)?
-        else {
+        let Some(bytes) = self.storage.get(Namespace::Meta, key.as_bytes()).await? else {
             return Ok(false);
         };
         let meta: CollectionMeta = sonic_rs::from_slice(&bytes).map_err(|e| {
@@ -69,7 +64,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         self.fts_state
             .commits
-            .check_available()
+            .check_writable("kv remote row")
             .map_err(NodeDbError::from)?;
         let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
             .await

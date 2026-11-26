@@ -11,6 +11,7 @@ use super::defaults::{
     default_outbound_queue_cap, default_sparse_percent, default_spatial_percent,
     default_strict_percent, default_sync_enabled, default_timeseries_percent,
 };
+use super::open_mode::OpenMode;
 use crate::storage::corruption::CorruptionPolicy;
 
 /// Runtime configuration for a NodeDB-Lite instance.
@@ -209,6 +210,18 @@ pub struct LiteConfig {
     ///   `PagedbStorageMem::open_in_memory_configured`.
     #[serde(default)]
     pub secure_delete: bool,
+
+    /// What a path or OPFS open does with the store it names. Default:
+    /// [`OpenMode::Create`].
+    ///
+    /// - `Create` creates a missing store.
+    /// - `OpenExisting` fails on a missing store and creates nothing.
+    /// - `ReadOnly` opens an existing store and writes nothing to it.
+    ///
+    /// An open over a storage engine the caller built reads the access from
+    /// that engine. There `ReadOnly` requires a read-only engine.
+    #[serde(default)]
+    pub open_mode: OpenMode,
 }
 
 impl Default for LiteConfig {
@@ -238,6 +251,7 @@ impl Default for LiteConfig {
             auto_compact_ms: default_auto_compact_ms(),
             corruption_policy: CorruptionPolicy::FailClosed,
             secure_delete: false,
+            open_mode: OpenMode::Create,
         }
     }
 }
@@ -270,6 +284,7 @@ mod tests {
         // Auto-compaction is opt-in: disabled by default.
         assert_eq!(cfg.auto_compact_ms, 0);
         assert!(!cfg.secure_delete);
+        assert_eq!(cfg.open_mode, OpenMode::Create);
     }
 
     #[test]

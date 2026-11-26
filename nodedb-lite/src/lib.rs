@@ -69,7 +69,7 @@ pub mod storage;
 pub mod sync;
 pub mod tasks;
 
-pub use config::LiteConfig;
+pub use config::{LiteConfig, OpenMode};
 pub use error::{LiteError, TxnError};
 pub use nodedb::{
     BatchItem, GraphRagParams, HybridSearchParams, LiteSession, NodeDbLite, SyncGate, Transaction,
@@ -78,6 +78,7 @@ pub use nodedb::{
 pub use nodedb_mem::{EngineId, MemoryGovernor, PressureLevel};
 pub use nodedb_query;
 pub use nodedb_types::id_gen;
+pub use storage::access::StoreAccess;
 pub use storage::corruption::CorruptionPolicy;
 pub use storage::encryption::Encryption;
 pub use storage::engine::{StorageEngine, WriteOp};

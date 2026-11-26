@@ -2,6 +2,7 @@
 
 mod from_crdt;
 mod from_crs;
+mod from_engines;
 mod from_sql;
 mod txn;
 
@@ -52,6 +53,12 @@ pub enum LiteError {
 
     #[error("query error: {0}")]
     Query(String),
+
+    /// A clause names a column it cannot take, such as a position outside
+    /// the SELECT list or a column outside GROUP BY. Origin renders it as
+    /// SQLSTATE `42P10` or `42803`. Maps to `BAD_REQUEST`, as on Origin.
+    #[error("{detail}")]
+    InvalidReference { detail: String },
 
     #[error("Arrow type conversion: expected {expected}, got {got}")]
     ArrowTypeConversion { expected: String, got: String },
@@ -227,6 +234,27 @@ pub enum LiteError {
     /// [`TxnError::sqlstate`] names its SQLSTATE.
     #[error(transparent)]
     Transaction(#[from] TxnError),
+
+    /// An open that must find a store found none. It created nothing.
+    /// Maps to `DATABASE_NOT_FOUND`.
+    #[error(
+        "no database exists at {path}: open it with OpenMode::Create to create one, \
+         or check the path"
+    )]
+    StoreNotFound { path: String },
+
+    /// A write on a database opened read-only. Nothing changed. Maps to
+    /// `MIRROR_READ_ONLY`, SQLSTATE `25006`.
+    #[error("{operation} refused: the database is open read-only; reopen it writable to change it")]
+    ReadOnly { operation: String },
+
+    /// A read-only open needs a step that writes the store. The open fails
+    /// and writes nothing. Maps to `OBJECT_NOT_READY`, SQLSTATE `55000`.
+    #[error(
+        "the store needs a writable open before a read-only open: {detail}; open it writable \
+         once, then retry the read-only open"
+    )]
+    WritableOpenRequired { detail: String },
 }
 
 /// `detail` alone when no collection is named.
@@ -448,7 +476,20 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
                 NodeDbError::prevalidation_rejected("crdt", reason)
             }
             LiteError::Transaction(e) => txn::txn_error(e),
+            e @ LiteError::StoreNotFound { .. } => {
+                NodeDbError::from_wire(ErrorCode::DATABASE_NOT_FOUND, e.to_string())
+            }
+            e @ LiteError::ReadOnly { .. } => {
+                NodeDbError::from_wire(ErrorCode::MIRROR_READ_ONLY, e.to_string())
+            }
+            e @ LiteError::WritableOpenRequired { .. } => {
+                NodeDbError::object_not_ready("store", e.to_string())
+            }
             LiteError::Query(detail) => NodeDbError::plan_error(detail),
+            // The message is the planner's text alone, as Origin sends it.
+            LiteError::InvalidReference { detail } => {
+                NodeDbError::from_wire(ErrorCode::BAD_REQUEST, detail)
+            }
             LiteError::BadRequest { detail } => NodeDbError::bad_request(detail),
             // SQLSTATE `0A000`: `SQL_NOT_ENABLED` is the class every
             // feature-not-supported refusal carries.
@@ -610,5 +651,32 @@ mod tests {
         };
         assert!(e.to_string().contains("backpressure"));
         assert!(e.to_string().contains("outbound queue full"));
+    }
+
+    #[test]
+    fn open_mode_errors_keep_their_public_codes() {
+        use nodedb_types::error::ErrorCode;
+        let missing: nodedb_types::error::NodeDbError = LiteError::StoreNotFound {
+            path: "/data/app.ndb".into(),
+        }
+        .into();
+        assert_eq!(missing.code(), ErrorCode::DATABASE_NOT_FOUND, "{missing}");
+        assert!(missing.to_string().contains("/data/app.ndb"), "{missing}");
+
+        let read_only: nodedb_types::error::NodeDbError = LiteError::ReadOnly {
+            operation: "document_put".into(),
+        }
+        .into();
+        assert_eq!(read_only.code(), ErrorCode::MIRROR_READ_ONLY, "{read_only}");
+        assert!(
+            read_only.to_string().contains("document_put"),
+            "{read_only}"
+        );
+
+        let writable: nodedb_types::error::NodeDbError = LiteError::WritableOpenRequired {
+            detail: "no Lite identity".into(),
+        }
+        .into();
+        assert_eq!(writable.code(), ErrorCode::OBJECT_NOT_READY, "{writable}");
     }
 }

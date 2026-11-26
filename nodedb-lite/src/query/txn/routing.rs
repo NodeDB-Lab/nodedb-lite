@@ -22,12 +22,21 @@ pub(crate) type EngineOf<'a> = dyn Fn(&str) -> Result<Option<EngineType>, LiteEr
 /// The caller passes a statement the engine's DDL dispatcher claims. A
 /// `DESCRIBE`, `SHOW` or sorted-index `SELECT` only reads, so it runs.
 pub(crate) fn refuse_ddl(sql: &str) -> Result<(), LiteError> {
-    let label = statement_label(sql);
-    let verb = label.split(' ').next().unwrap_or_default();
-    if matches!(verb, "DESCRIBE" | "SHOW" | "SELECT") {
+    if ddl_reads_only(sql) {
         return Ok(());
     }
-    Err(TxnError::NotInTransactionBlock { statement: label }.into())
+    Err(TxnError::NotInTransactionBlock {
+        statement: statement_label(sql),
+    }
+    .into())
+}
+
+/// Whether a statement the DDL dispatcher claims only reads: a `DESCRIBE`,
+/// a `SHOW`, or a sorted-index `SELECT`.
+pub(crate) fn ddl_reads_only(sql: &str) -> bool {
+    let label = statement_label(sql);
+    let verb = label.split(' ').next().unwrap_or_default();
+    matches!(verb, "DESCRIBE" | "SHOW" | "SELECT")
 }
 
 /// Refuse `plan` inside a block unless the block can stage every write in it.
@@ -158,7 +167,7 @@ fn refuse(statement: String) -> Result<(), LiteError> {
 
 /// The leading keywords of `sql` that name its statement, such as
 /// `CREATE COLLECTION` or `DROP MATERIALIZED VIEW`.
-fn statement_label(sql: &str) -> String {
+pub(crate) fn statement_label(sql: &str) -> String {
     const OBJECT_WORDS: &[&str] = &[
         "AGGREGATE",
         "AGGREGATES",

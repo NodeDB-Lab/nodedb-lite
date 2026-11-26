@@ -96,6 +96,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         rows: Vec<crate::sync::shape_snapshot::SnapshotRow>,
         scope: &crate::sync::shape_snapshot::ShapeRowScope,
     ) -> Result<crate::sync::shape_snapshot::ShapeSnapshotApplied, NodeDbError> {
+        self.require_writable("apply_shape_snapshot")?;
         self.apply_shape_snapshot_rows(collection, rows, scope)
             .await
     }

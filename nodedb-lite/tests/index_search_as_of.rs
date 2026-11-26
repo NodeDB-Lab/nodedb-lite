@@ -139,7 +139,7 @@ async fn spatial_scan_at_a_cut_reads_the_entries_visible_there() {
     put(&db, "st", "late", &[("loc", geojson(1.01, 1.0))]).await;
     db.spatial_insert("st", "loc", "late", &point(1.01))
         .expect("index");
-    db.spatial_delete("st", "loc", "gone");
+    db.spatial_delete("st", "loc", "gone").expect("unindex");
     db.document_delete("st", "gone").await.expect("delete");
 
     assert_eq!(ids(&db, &spatial_sql("st", "")).await, ["late"]);

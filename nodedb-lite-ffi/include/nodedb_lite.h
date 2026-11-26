@@ -467,6 +467,45 @@ struct NodeDbNodeDbHandle *nodedb_open_discarding_corrupt_store(const char *path
                                                                 const char *passphrase);
 
 /**
+ * Open an existing NodeDB-Lite database for reads and writes.
+ *
+ * A missing store returns NULL, and `nodedb_last_error` names the path.
+ * That open creates nothing: no directory, no file, no salt sidecar.
+ * `":memory:"` is refused, because an in-memory store never exists before
+ * its open.
+ *
+ * # Safety
+ * - `path` must be a valid null-terminated UTF-8 string.
+ * - `passphrase` must be NULL or a valid null-terminated UTF-8 string.
+ *
+ * See `nodedb_open` for the passphrase/encryption convention.
+ * `memory_mb` of 0 uses the default memory budget.
+ */
+struct NodeDbNodeDbHandle *nodedb_open_existing(const char *path,
+                                                uint64_t memory_mb,
+                                                const char *passphrase);
+
+/**
+ * Open an existing NodeDB-Lite database for reads only.
+ *
+ * The open writes nothing to the store, and a writer in this process or
+ * another can keep the store open. The view is fixed at open. No background
+ * flush, compaction or sync starts. Every write call on the handle fails,
+ * and `nodedb_last_error` reports the database as read-only. A missing store
+ * returns NULL and creates nothing. `":memory:"` is refused.
+ *
+ * # Safety
+ * - `path` must be a valid null-terminated UTF-8 string.
+ * - `passphrase` must be NULL or a valid null-terminated UTF-8 string.
+ *
+ * See `nodedb_open` for the passphrase/encryption convention.
+ * `memory_mb` of 0 uses the default memory budget.
+ */
+struct NodeDbNodeDbHandle *nodedb_open_read_only(const char *path,
+                                                 uint64_t memory_mb,
+                                                 const char *passphrase);
+
+/**
  * Close a NodeDB-Lite database and free the handle.
  *
  * Blocks until the database's background tasks have stopped, so it can take

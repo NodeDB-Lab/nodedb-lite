@@ -259,6 +259,7 @@ async fn build_index_unlocked<S: StorageEngine>(
         &engine.crdt,
         &engine.strict,
         def,
+        crate::storage::access::StoreAccess::ReadWrite,
     )
     .await
 }

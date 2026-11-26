@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+mod access;
 mod auto_compact;
 mod auto_flush;
 mod flush;

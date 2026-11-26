@@ -19,7 +19,12 @@ impl NodeDbLite<PagedbStorageDefault> {
     /// Quiesce concurrent writes for one application-level point in time.
     /// PageDB pins its published state and blocks storage writes during export.
     /// This API is unavailable on WASM.
+    ///
+    /// A read-only database refuses with `LiteError::ReadOnly`. A writer
+    /// beside it can reuse the pages the copy reads, so only the writer
+    /// exports a consistent snapshot.
     pub async fn snapshot_to(&self, path: impl AsRef<Path>) -> NodeDbResult<()> {
+        self.require_writable("snapshot_to")?;
         self.flush().await?;
         self.storage
             .export_snapshot(path.as_ref())
@@ -51,10 +56,13 @@ impl NodeDbLite<PagedbStorageDefault> {
         Self::open_with_config(storage, config)
             .await
             .map_err(|error| {
-                NodeDbError::storage(format!(
-                    "snapshot writable fork remains at {} but Lite reopen returned: {error}",
-                    destination.display()
-                ))
+                NodeDbError::from_wire(
+                    error.code(),
+                    format!(
+                        "snapshot writable fork remains at {} but Lite reopen returned: {error}",
+                        destination.display()
+                    ),
+                )
             })
     }
 }

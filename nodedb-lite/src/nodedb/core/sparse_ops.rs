@@ -52,6 +52,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         doc_id: &str,
         entries: &[(u32, f32)],
     ) -> NodeDbResult<()> {
+        self.require_writable("sparse_insert")?;
         let vector =
             SparseVector::from_entries(entries.to_vec()).map_err(NodeDbError::bad_request)?;
         self.sparse_state
@@ -63,12 +64,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Remove a document from one `(collection, field)` sparse index.
     ///
-    /// Returns `true` when the document was indexed.
-    pub fn sparse_delete(&self, collection: &str, field: &str, doc_id: &str) -> bool {
-        self.sparse_state
+    /// Returns `true` when the document was indexed. A read-only database
+    /// refuses the delete.
+    pub fn sparse_delete(&self, collection: &str, field: &str, doc_id: &str) -> NodeDbResult<bool> {
+        self.require_writable("sparse_delete")?;
+        Ok(self
+            .sparse_state
             .manager
             .lock_or_recover()
-            .remove_document(collection, field, doc_id)
+            .remove_document(collection, field, doc_id))
     }
 
     /// Top-`k` documents in `(collection, field)` by sparse dot product.
@@ -84,10 +88,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         query_entries: &[(u32, f32)],
         top_k: usize,
     ) -> NodeDbResult<Vec<(String, f32)>> {
-        self.fts_state
-            .commits
-            .check_readable()
-            .map_err(NodeDbError::storage)?;
+        self.fts_state.commits.check_readable()?;
         let query =
             SparseVector::from_entries(query_entries.to_vec()).map_err(NodeDbError::bad_request)?;
         let hits = self

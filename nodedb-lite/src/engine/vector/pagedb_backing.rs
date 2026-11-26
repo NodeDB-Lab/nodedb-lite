@@ -389,18 +389,11 @@ mod tests {
         let realm = RealmId::new([0u8; 16]);
         let ndvs = build_ndvs_bytes(dim, vectors, surrogates).expect("build ok");
 
-        // Chunk NDVS bytes into page-body-sized pieces.
-        const PAGE_BODY_CAP: usize = 4096 - 40; // 4096 - ENVELOPE_OVERHEAD
-        let chunks: Vec<&[u8]> = ndvs.chunks(PAGE_BODY_CAP).collect();
-
         let mut writer = db
             .create_segment(realm, SegmentKind::Unspecified)
             .await
             .expect("create segment ok");
-        writer
-            .append_extent(&chunks)
-            .await
-            .expect("append_extent ok");
+        writer.append_bytes(&ndvs).await.expect("append_extent ok");
         let meta = writer.seal().await.expect("seal ok");
 
         let mut txn = db.begin_write().await.expect("begin_write ok");

@@ -58,3 +58,15 @@ impl<V: Vfs + Clone> Clone for PagedbStorage<V> {
         }
     }
 }
+
+impl<V: Vfs + Clone> PagedbStorage<V> {
+    /// The write authority of the pagedb handle. Only a writer handle takes
+    /// user writes. An observer handle refuses them.
+    pub(crate) fn store_access(&self) -> crate::storage::access::StoreAccess {
+        if self.db.is_writer() {
+            crate::storage::access::StoreAccess::ReadWrite
+        } else {
+            crate::storage::access::StoreAccess::ReadOnly
+        }
+    }
+}

@@ -102,7 +102,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             let mut count = 0u64;
             for id in &matching_ids {
-                crdt.delete(collection, id).map_err(NodeDbError::storage)?;
+                crdt.delete(collection, id)?;
                 count += 1;
             }
             drop(crdt);

@@ -29,6 +29,7 @@ use nodedb_array::types::coord::value::CoordValue;
 
 use crate::engine::array::alter::ArrayAlter;
 use crate::engine::array::engine::{ArrayEngineState, CellWrite};
+use crate::engine::fts::critical::CriticalCommits;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -36,6 +37,8 @@ use crate::storage::engine::StorageEngine;
 pub(crate) struct LocalArrayWriter<'a, S: StorageEngine> {
     pub(crate) state: &'a tokio::sync::Mutex<ArrayEngineState>,
     pub(crate) storage: &'a Arc<S>,
+    /// The write admission. A read-only database refuses every write here.
+    pub(crate) commits: &'a CriticalCommits,
     /// The sync emitter. `None` records nothing.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) outbound: Option<&'a crate::sync::array::ArrayOutbound<S>>,
@@ -50,6 +53,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
         audit_retain_ms: Option<i64>,
         minimum_audit_retain_ms: Option<u64>,
     ) -> Result<(), LiteError> {
+        self.commits.check_writable("create_array")?;
         let mut state = self.state.lock().await;
         #[cfg(not(target_arch = "wasm32"))]
         let record = self.outbound.map(|outbound| (outbound, schema.clone()));
@@ -75,6 +79,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
     /// Apply `alter` to array `name`. A schema change registers the new
     /// schema. A retention change leaves the schema, so it registers nothing.
     pub(crate) async fn alter_array(&self, name: &str, alter: ArrayAlter) -> Result<(), LiteError> {
+        self.commits.check_writable("alter_array")?;
         let mut state = self.state.lock().await;
         #[cfg(not(target_arch = "wasm32"))]
         let record = self
@@ -93,6 +98,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
 
     /// Drop array `name` and every cell it holds.
     pub(crate) async fn drop_array(&self, name: &str) -> Result<(), LiteError> {
+        self.commits.check_writable("drop_array")?;
         self.state
             .lock()
             .await
@@ -109,6 +115,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
         name: &str,
         cells: Vec<CellWrite>,
     ) -> Result<u64, LiteError> {
+        self.commits.check_writable("array_put_cell")?;
         let mut state = self.state.lock().await;
         let mut written = 0u64;
         for cell in cells {
@@ -140,6 +147,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
         coords: Vec<Vec<CoordValue>>,
         system_from_ms: i64,
     ) -> Result<u64, LiteError> {
+        self.commits.check_writable("array_delete_cell")?;
         let mut state = self.state.lock().await;
         let mut deleted = 0u64;
         for coord in coords {
@@ -166,6 +174,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
         coord: Vec<CoordValue>,
         system_from_ms: i64,
     ) -> Result<(), LiteError> {
+        self.commits.check_writable("array_gdpr_erase_cell")?;
         let mut state = self.state.lock().await;
         #[cfg(not(target_arch = "wasm32"))]
         let record = self.outbound.map(|outbound| (outbound, coord.clone()));

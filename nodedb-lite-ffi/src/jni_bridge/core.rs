@@ -14,6 +14,7 @@ use jni::objects::JFloatArray;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jint, jlong, jstring};
 
+use std::os::raw::c_char;
 use std::sync::Arc;
 
 use super::super::{NODEDB_ERR_FAILED, NODEDB_OK, NodeDbHandle, ffi_guard};
@@ -28,6 +29,58 @@ pub(super) fn get_handle(ptr: jlong) -> Option<Arc<NodeDbHandle>> {
     crate::handle_registry::get(ptr as u64)
 }
 
+/// Convert the JNI arguments of an open call and run `open` on them.
+///
+/// `passphrase` is a nullable `JString`. It becomes a NULL pointer when the
+/// JVM passed null, the same convention `nodedb_open` takes. Returns 0 on
+/// any error, with the reason recorded for `nativeLastError`.
+fn open_with(
+    env: &mut JNIEnv,
+    path: &JString,
+    passphrase: &JString,
+    open: impl FnOnce(*const c_char, *const c_char) -> *mut NodeDbHandle,
+) -> jlong {
+    let path: String = match env.get_string(path) {
+        Ok(s) => s.into(),
+        Err(_) => {
+            let _ = env.exception_clear();
+            return 0;
+        }
+    };
+    let path_c = match std::ffi::CString::new(path) {
+        Ok(c) => c,
+        Err(_) => {
+            record_error("path contains an interior NUL byte");
+            return 0;
+        }
+    };
+
+    let passphrase_cstring: Option<std::ffi::CString> = if passphrase.is_null() {
+        None
+    } else {
+        let s: String = match env.get_string(passphrase) {
+            Ok(s) => s.into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                return 0;
+            }
+        };
+        match std::ffi::CString::new(s) {
+            Ok(c) => Some(c),
+            Err(_) => {
+                record_error("passphrase contains an interior NUL byte");
+                return 0;
+            }
+        }
+    };
+    let passphrase_ptr = passphrase_cstring
+        .as_ref()
+        .map_or(std::ptr::null(), |c| c.as_ptr());
+
+    open(path_c.as_ptr(), passphrase_ptr) as jlong
+}
+
+/// Open or create a database. `passphrase` is nullable.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeOpen(
     mut env: JNIEnv,
@@ -36,47 +89,41 @@ pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeOpen
     passphrase: JString,
 ) -> jlong {
     ffi_guard(0, || {
-        let path: String = match env.get_string(&path) {
-            Ok(s) => s.into(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                return 0;
-            }
-        };
-        let path_c = match std::ffi::CString::new(path) {
-            Ok(c) => c,
-            Err(_) => {
-                record_error("path contains an interior NUL byte");
-                return 0;
-            }
-        };
+        open_with(&mut env, &path, &passphrase, |path, passphrase| unsafe {
+            super::super::nodedb_open(path, passphrase)
+        })
+    })
+}
 
-        // `passphrase` is a nullable JString. Convert to an Option<CString> so we can pass
-        // a raw pointer (NULL when the JVM passed null) to the C convention in nodedb_open.
-        let passphrase_cstring: Option<std::ffi::CString> = if passphrase.is_null() {
-            None
-        } else {
-            let s: String = match env.get_string(&passphrase) {
-                Ok(s) => s.into(),
-                Err(_) => {
-                    let _ = env.exception_clear();
-                    return 0;
-                }
-            };
-            match std::ffi::CString::new(s) {
-                Ok(c) => Some(c),
-                Err(_) => {
-                    record_error("passphrase contains an interior NUL byte");
-                    return 0;
-                }
-            }
-        };
-        let passphrase_ptr = passphrase_cstring
-            .as_ref()
-            .map_or(std::ptr::null(), |c| c.as_ptr());
+/// Open an existing database for reads and writes. A missing store returns 0
+/// and creates nothing. `passphrase` is nullable.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeOpenExisting(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+    passphrase: JString,
+) -> jlong {
+    ffi_guard(0, || {
+        open_with(&mut env, &path, &passphrase, |path, passphrase| unsafe {
+            super::super::nodedb_open_existing(path, 0, passphrase)
+        })
+    })
+}
 
-        let handle = unsafe { super::super::nodedb_open(path_c.as_ptr(), passphrase_ptr) };
-        handle as jlong
+/// Open an existing database for reads only. A missing store returns 0 and
+/// creates nothing. `passphrase` is nullable.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeOpenReadOnly(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+    passphrase: JString,
+) -> jlong {
+    ffi_guard(0, || {
+        open_with(&mut env, &path, &passphrase, |path, passphrase| unsafe {
+            super::super::nodedb_open_read_only(path, 0, passphrase)
+        })
     })
 }
 

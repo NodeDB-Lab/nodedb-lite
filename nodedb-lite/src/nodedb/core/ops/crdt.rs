@@ -62,6 +62,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Acknowledge synced deltas (called after Origin ACK).
     pub fn acknowledge_deltas(&self, acked_id: u64) -> NodeDbResult<()> {
+        self.require_writable("acknowledge_deltas")?;
         let mut crdt = self.crdt.lock_or_recover();
         crdt.acknowledge(acked_id);
         Ok(())
@@ -72,6 +73,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// No-op if the delta already has a non-zero seq. Called by the sync
     /// transport to ensure the same seq is reused on reconnect re-sends.
     pub fn set_crdt_pending_delta_seq(&self, mutation_id: u64, seq: u64) -> NodeDbResult<()> {
+        self.require_writable("set_crdt_pending_delta_seq")?;
         let mut crdt = self.crdt.lock_or_recover();
         crdt.set_pending_delta_seq(mutation_id, seq);
         Ok(())
@@ -283,6 +285,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// push the same deltas twice, and the first would no longer be the one
     /// [`stop_sync`](Self::stop_sync) stops.
     ///
+    /// A read-only database refuses with [`LiteError::ReadOnly`]: sync
+    /// applies Origin's writes to the store.
+    ///
+    /// [`LiteError::ReadOnly`]: crate::LiteError::ReadOnly
+    ///
     /// The task is registered with the database, so `stop_sync` and
     /// [`shutdown`](Self::shutdown) both stop it.
     ///
@@ -291,9 +298,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub fn start_sync(
         self: &Arc<Self>,
         config: crate::sync::SyncConfig,
-    ) -> Option<Arc<crate::sync::SyncClient>> {
+    ) -> NodeDbResult<Option<Arc<crate::sync::SyncClient>>> {
+        self.require_writable("start_sync")?;
         if self.tasks.has(crate::tasks::TaskKind::Sync) {
-            return None;
+            return Ok(None);
         }
 
         let client = Arc::new(crate::sync::SyncClient::new(config));
@@ -313,7 +321,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         });
         self.tasks
             .track(crate::tasks::TaskKind::Sync, stop_tx, handle);
-        Some(client)
+        Ok(Some(client))
     }
 
     /// Stop background sync, leaving the database open and usable.

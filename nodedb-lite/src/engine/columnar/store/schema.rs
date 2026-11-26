@@ -24,7 +24,7 @@ struct StoredSchema<'a> {
 
 impl<S: StorageEngine> ColumnarEngine<S> {
     async fn catalog_lease(&self) -> Result<OwnedMutexGuard<()>, LiteError> {
-        self.commits.check_available()?;
+        self.commits.check_writable("columnar ddl")?;
         tokio::select! {
             lease = Arc::clone(&self.catalog_preparation).lock_owned() => {
                 self.commits.check_available()?;

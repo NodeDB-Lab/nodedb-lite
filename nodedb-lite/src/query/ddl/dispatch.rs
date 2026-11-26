@@ -104,6 +104,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         sql: &str,
     ) -> Option<Result<QueryResult, LiteError>> {
+        // A read-only database refuses every DDL write before it runs.
+        if self.fts_state.commits.is_read_only()
+            && claims_ddl(sql)
+            && !crate::query::txn::routing::ddl_reads_only(sql)
+        {
+            return Some(Err(LiteError::ReadOnly {
+                operation: crate::query::txn::routing::statement_label(sql),
+            }));
+        }
         if let Some(statement) = super::search_index::parse_search_index_ddl(sql) {
             return Some(match statement {
                 Ok(statement) => self.handle_search_index(statement).await,

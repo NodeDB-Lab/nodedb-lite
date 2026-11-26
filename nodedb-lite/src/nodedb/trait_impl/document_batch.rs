@@ -78,7 +78,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Reject the whole batch up front under critical memory pressure, matching
             // the single-item `document_put_impl` / `vector_insert_impl` guard.
             if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-                return Err(NodeDbError::storage(LiteError::Backpressure {
+                return Err(NodeDbError::from(LiteError::Backpressure {
                     detail: "batch ingest rejected: memory governor is at Emergency pressure"
                         .into(),
                 }));

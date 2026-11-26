@@ -106,6 +106,10 @@ where
         self.compact_rows().await
     }
 
+    fn access(&self) -> crate::storage::access::StoreAccess {
+        self.store_access()
+    }
+
     fn as_vector_segment_ext(
         &self,
     ) -> Option<&dyn crate::storage::vector_segment_ext::VectorSegmentExt> {

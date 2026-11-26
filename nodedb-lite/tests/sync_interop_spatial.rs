@@ -204,7 +204,8 @@ async fn spatial_delete_replicates_to_origin() {
     );
 
     // Delete the target point on Lite.
-    lite.spatial_delete(COLLECTION, FIELD, "target_pt");
+    lite.spatial_delete(COLLECTION, FIELD, "target_pt")
+        .expect("spatial_delete");
 
     // Query specifically for target_pt by using a very tight 100 m radius
     // centered exactly on its coordinates — only target_pt is within range.

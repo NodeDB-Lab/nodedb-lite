@@ -71,7 +71,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             metadata,
         } = attach;
         if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::storage(LiteError::Backpressure {
+            return Err(NodeDbError::from(LiteError::Backpressure {
                 detail: "vector insert rejected: memory governor is at Emergency pressure".into(),
             }));
         }

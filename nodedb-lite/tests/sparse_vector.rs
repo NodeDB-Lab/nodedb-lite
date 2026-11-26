@@ -147,9 +147,13 @@ async fn explicit_insert_and_delete_api_round_trip() {
         .expect("sparse_search");
     assert_eq!(ids(&hits), vec!["a", "b"]);
 
-    assert!(db.sparse_delete("manual", "vec", "a"));
     assert!(
-        !db.sparse_delete("manual", "vec", "a"),
+        db.sparse_delete("manual", "vec", "a")
+            .expect("sparse_delete")
+    );
+    assert!(
+        !db.sparse_delete("manual", "vec", "a")
+            .expect("sparse_delete"),
         "deleting an absent document reports false"
     );
 

@@ -77,8 +77,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         name: &str,
         def: &impl serde::Serialize,
     ) -> NodeDbResult<()> {
+        self.require_writable(&format!("put {prefix}"))?;
         let key = format!("{prefix}:{name}");
-        let bytes = sonic_rs::to_vec(def).map_err(|e| NodeDbError::storage(e.to_string()))?;
+        let bytes = sonic_rs::to_vec(def).map_err(|e| NodeDbError::serialization("json", e))?;
         self.storage
             .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
             .await?;
@@ -99,7 +100,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         match bytes {
             Some(b) => {
                 let def: T =
-                    sonic_rs::from_slice(&b).map_err(|e| NodeDbError::storage(e.to_string()))?;
+                    sonic_rs::from_slice(&b).map_err(|e| NodeDbError::serialization("json", e))?;
                 Ok(Some(def))
             }
             None => Ok(None),
@@ -127,6 +128,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Delete a definition by key prefix and name.
     async fn delete_definition(&self, prefix: &str, name: &str) -> NodeDbResult<()> {
+        self.require_writable(&format!("delete {prefix}"))?;
         let key = format!("{prefix}:{name}");
         self.storage
             .delete(nodedb_types::Namespace::Meta, key.as_bytes())

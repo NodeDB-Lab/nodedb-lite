@@ -22,11 +22,57 @@ pub async fn backfill_latest_version<S: StorageEngine>(
     backfill_pages(storage, collection, 128, 8 * 1024 * 1024).await
 }
 
+/// Check every `LatestVersion` pointer of `collection` against its history,
+/// and write nothing.
+///
+/// A read-only open runs this instead of the backfill. A missing or stale
+/// pointer fails with [`LiteError::WritableOpenRequired`]: bitemporal reads
+/// follow the stored pointers, and only a writable open repairs them.
+pub async fn verify_latest_version<S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+) -> Result<(), LiteError> {
+    walk_pages(
+        storage,
+        collection,
+        128,
+        8 * 1024 * 1024,
+        PointerAction::Verify,
+    )
+    .await
+}
+
+/// What a history walk does with each recomputed pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointerAction {
+    /// Write the pointer in bounded batches.
+    Write,
+    /// Compare the pointer with the stored one.
+    Verify,
+}
+
 async fn backfill_pages<S: StorageEngine>(
     storage: &S,
     collection: &str,
     max_records: usize,
     max_bytes: usize,
+) -> Result<(), LiteError> {
+    walk_pages(
+        storage,
+        collection,
+        max_records,
+        max_bytes,
+        PointerAction::Write,
+    )
+    .await
+}
+
+async fn walk_pages<S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+    max_records: usize,
+    max_bytes: usize,
+    action: PointerAction,
 ) -> Result<(), LiteError> {
     let prefix = coll_prefix(collection);
     let mut cursor: Option<Vec<u8>> = None;
@@ -55,16 +101,21 @@ async fn backfill_pages<S: StorageEngine>(
                 .is_some_and(|(previous, _, _)| previous != &id)
                 && let Some(previous) = latest.take()
             {
-                queue_pointer(
-                    storage,
-                    collection,
-                    previous,
-                    &mut operations,
-                    &mut operation_bytes,
-                    max_records,
-                    max_bytes,
-                )
-                .await?;
+                match action {
+                    PointerAction::Write => {
+                        queue_pointer(
+                            storage,
+                            collection,
+                            previous,
+                            &mut operations,
+                            &mut operation_bytes,
+                            max_records,
+                            max_bytes,
+                        )
+                        .await?
+                    }
+                    PointerAction::Verify => verify_pointer(storage, collection, previous).await?,
+                }
             }
             match &mut latest {
                 Some((_, previous, tag)) if timestamp >= *previous => {
@@ -77,21 +128,45 @@ async fn backfill_pages<S: StorageEngine>(
         }
     }
     if let Some(previous) = latest {
-        queue_pointer(
-            storage,
-            collection,
-            previous,
-            &mut operations,
-            &mut operation_bytes,
-            max_records,
-            max_bytes,
-        )
-        .await?;
+        match action {
+            PointerAction::Write => {
+                queue_pointer(
+                    storage,
+                    collection,
+                    previous,
+                    &mut operations,
+                    &mut operation_bytes,
+                    max_records,
+                    max_bytes,
+                )
+                .await?
+            }
+            PointerAction::Verify => verify_pointer(storage, collection, previous).await?,
+        }
     }
     if !operations.is_empty() {
         storage.batch_write(&operations).await?;
     }
     Ok(())
+}
+
+/// Fail unless the stored pointer of one document is the one its history names.
+async fn verify_pointer<S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+    (id, timestamp, tag): (String, i64, VersionTag),
+) -> Result<(), LiteError> {
+    let key = latest_version_key(collection, &id);
+    let expected = (tag == VersionTag::Live).then(|| format_sys_from(timestamp).into_bytes());
+    let stored = storage.get(Namespace::LatestVersion, &key).await?;
+    if stored == expected {
+        return Ok(());
+    }
+    Err(LiteError::WritableOpenRequired {
+        detail: format!(
+            "the current-version pointer of '{collection}'/'{id}' does not match its history"
+        ),
+    })
 }
 
 async fn queue_pointer<S: StorageEngine>(
@@ -185,6 +260,30 @@ mod tests {
                 .body,
             b"neighbor"
         );
+    }
+
+    #[tokio::test]
+    async fn verification_accepts_current_pointers_and_refuses_a_missing_one() {
+        let storage = mem_storage().await;
+        versioned_put(&storage, "c", "a", b"first", 10, None, None)
+            .await
+            .unwrap();
+        versioned_put(&storage, "c", "b", b"second", 20, None, None)
+            .await
+            .unwrap();
+        super::super::write::versioned_tombstone(&storage, "c", "b", 30, None)
+            .await
+            .unwrap();
+        verify_latest_version(&storage, "c").await.unwrap();
+
+        storage
+            .delete(Namespace::LatestVersion, &latest_version_key("c", "a"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            verify_latest_version(&storage, "c").await,
+            Err(LiteError::WritableOpenRequired { .. })
+        ));
     }
 
     #[tokio::test]

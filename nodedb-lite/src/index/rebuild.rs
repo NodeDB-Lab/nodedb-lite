@@ -33,6 +33,7 @@ use crate::engine::fts::critical::CriticalCommits;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::query::kv_ops::indexes::kv_index_rows;
+use crate::storage::access::StoreAccess;
 use crate::storage::engine::StorageEngine;
 
 use super::catalog::{IndexDef, IndexEngine};
@@ -76,6 +77,9 @@ async fn history_rows<S: StorageEngine>(
 /// A strict or key-value index is written to storage before this returns:
 /// its rows were. A document index follows the CRDT rows it is built from
 /// and is persisted by the flush.
+///
+/// With [`StoreAccess::ReadOnly`], a strict or key-value index is built in
+/// memory only, and nothing is written.
 pub(crate) async fn build_index<S: StorageEngine>(
     catalog: &IndexCatalog,
     storage: &S,
@@ -83,6 +87,7 @@ pub(crate) async fn build_index<S: StorageEngine>(
     crdt: &Mutex<CrdtEngine>,
     strict: &StrictEngine<S>,
     def: Arc<IndexDef>,
+    access: StoreAccess,
 ) -> Result<u64, LiteError> {
     registry.check_available()?;
     match def.engine {
@@ -98,6 +103,9 @@ pub(crate) async fn build_index<S: StorageEngine>(
             let name = def.name.clone();
             let fresh = catalog.def_named(&name).is_none();
             let (built, ops) = catalog.install(def, rows)?;
+            if !access.persists() {
+                return Ok(built);
+            }
             if let Err(e) = storage.batch_write(&ops).await {
                 // Nothing was stored: a new index leaves no trace in memory.
                 if fresh {
@@ -155,6 +163,7 @@ async fn build_document_index<S: StorageEngine>(
 
 /// Rebuild the indexes whose stored entries may not match their rows: all of
 /// them when `rebuild_all`, otherwise those on bitemporal collections.
+/// A read-only open rebuilds in memory only.
 pub(crate) async fn rebuild_at_open<S: StorageEngine>(
     catalog: &IndexCatalog,
     storage: &S,
@@ -162,13 +171,14 @@ pub(crate) async fn rebuild_at_open<S: StorageEngine>(
     crdt: &Mutex<CrdtEngine>,
     strict: &StrictEngine<S>,
     rebuild_all: bool,
+    access: StoreAccess,
 ) -> Result<(), LiteError> {
     for def in catalog.defs() {
         let stale = rebuild_all
             || (def.engine == IndexEngine::Document
                 && is_bitemporal(storage, &def.collection).await?);
         if stale {
-            build_index(catalog, storage, registry, crdt, strict, def).await?;
+            build_index(catalog, storage, registry, crdt, strict, def, access).await?;
         }
     }
     Ok(())

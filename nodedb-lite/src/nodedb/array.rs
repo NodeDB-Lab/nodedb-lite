@@ -23,6 +23,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         LocalArrayWriter {
             state: &self.array_state,
             storage: &self.storage,
+            commits: &self.fts_state.commits,
             #[cfg(not(target_arch = "wasm32"))]
             outbound: Some(self.array_outbound.as_ref()),
         }
@@ -83,7 +84,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await
             .slice(&self.storage, name, ranges, sys)
             .await
-            .map_err(NodeDbError::storage)
+            .map_err(NodeDbError::from)
     }
 
     /// Read the most recent live payload for `coord` at or before
@@ -100,7 +101,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await
             .read_coord(&self.storage, name, coord, sys)
             .await
-            .map_err(NodeDbError::storage)
+            .map_err(NodeDbError::from)
     }
 
     /// Soft-delete a cell by writing a tombstone version at `system_from_ms`.
@@ -138,12 +139,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Flush any pending memtable data for `name` to a durable segment.
     pub async fn array_flush(&self, name: &str) -> NodeDbResult<()> {
+        self.fts_state
+            .commits
+            .check_writable("array_flush")
+            .map_err(NodeDbError::from)?;
         self.array_state
             .lock()
             .await
             .flush(&self.storage, name)
             .await
-            .map_err(NodeDbError::storage)
+            .map_err(NodeDbError::from)
     }
 
     /// Return the current schema HLC for `name` from the local schema registry.

@@ -146,7 +146,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// state error: the block holds the write admission the vector pass takes.
     /// The vector pass takes that admission only when some graph holds a
     /// soft-deleted node, so a store without one never waits on a writer.
+    ///
+    /// A read-only database refuses with `LiteError::ReadOnly`.
     pub async fn compact(&self) -> NodeDbResult<crate::storage::engine::CompactionOutcome> {
+        self.require_writable("compact")?;
         if self.fts_state.block_owner.is_caller() {
             return Err(
                 crate::error::LiteError::from(crate::error::TxnError::WriteOutsideBlock).into(),

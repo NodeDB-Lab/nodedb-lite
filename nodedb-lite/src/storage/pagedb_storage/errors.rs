@@ -25,6 +25,13 @@ impl From<PagedbError> for LiteError {
             };
         }
         match e {
+            // A write on a handle without write authority. Lite opens such a
+            // handle only for a read-only database.
+            PagedbError::WrongMode {
+                operation, actual, ..
+            } if !matches!(actual, pagedb::DbMode::Standalone) => LiteError::ReadOnly {
+                operation: operation.to_string(),
+            },
             PagedbError::Quota { .. } => LiteError::Storage {
                 detail: format!("pagedb quota exceeded: {e}"),
             },

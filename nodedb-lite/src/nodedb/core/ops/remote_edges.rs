@@ -63,9 +63,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
             index.remove_edge(&src, &label, &dst);
         }
         for (src, label, dst) in current {
-            index.add_edge(&src, &label, &dst).map_err(|error| NodeDbError::storage(format!(
-                "remote edge adjacency rejected '{collection}' ({src})-[{label}]->({dst}): {error}; correct the remote edge and retry"
-            )))?;
+            index.add_edge(&src, &label, &dst).map_err(|error| {
+                let message = format!("remote edge adjacency rejected '{collection}' ({src})-[{label}]->({dst}): {error}; correct the remote edge and retry");
+                NodeDbError::from_wire(
+                    NodeDbError::from(crate::error::LiteError::from(error)).code(),
+                    message,
+                )
+            })?;
         }
         refused.map_or(Ok(()), Err)
     }
@@ -92,9 +96,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 continue;
             }
             let (src, label, dst) = edge;
-            index.add_edge(&src, &label, &dst).map_err(|error| NodeDbError::storage(format!(
-                "remote edge adjacency rejected '{collection}'/'{id}': {error}; correct the remote edge and retry"
-            )))?;
+            index.add_edge(&src, &label, &dst).map_err(|error| {
+                let message = format!("remote edge adjacency rejected '{collection}'/'{id}': {error}; correct the remote edge and retry");
+                NodeDbError::from_wire(
+                    NodeDbError::from(crate::error::LiteError::from(error)).code(),
+                    message,
+                )
+            })?;
         }
         self.csr.lock_or_recover().insert(graph.to_string(), index);
         refused.map_or(Ok(()), Err)

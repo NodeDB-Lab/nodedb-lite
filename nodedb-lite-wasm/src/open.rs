@@ -8,9 +8,9 @@
 
 use wasm_bindgen::prelude::*;
 
-#[cfg(all(target_arch = "wasm32", feature = "opfs"))]
-use nodedb_lite::CorruptionPolicy;
 use nodedb_lite::storage::pagedb_storage::PagedbStorageMem;
+#[cfg(all(target_arch = "wasm32", feature = "opfs"))]
+use nodedb_lite::{CorruptionPolicy, OpenMode};
 use nodedb_lite::{LiteConfig, NodeDbLite};
 
 #[cfg(all(target_arch = "wasm32", feature = "opfs"))]
@@ -237,4 +237,77 @@ impl NodeDbLiteWasm {
             inner: NodeDbLiteWasmInner::Persistent(db),
         })
     }
+
+    /// Open an existing persistent OPFS database for reads and writes.
+    ///
+    /// A missing database fails, and the open writes no database file and no
+    /// salt sidecar. `filename`, `worker_url`, `passphrase` and `memory_mb`
+    /// behave exactly as in `openPersistentWithConfig`.
+    #[cfg(all(target_arch = "wasm32", feature = "opfs"))]
+    #[wasm_bindgen(js_name = "openPersistentExisting")]
+    pub async fn open_persistent_existing(
+        filename: &str,
+        worker_url: &str,
+        passphrase: String,
+        memory_mb: Option<u32>,
+    ) -> Result<NodeDbLiteWasm, JsError> {
+        let config = LiteConfig {
+            open_mode: OpenMode::OpenExisting,
+            ..config_from_memory_mb(memory_mb)
+        };
+        open_opfs_as(filename, worker_url, passphrase, config).await
+    }
+
+    /// Open an existing persistent OPFS database for reads only.
+    ///
+    /// The open writes nothing to the database. Reads work, and every write
+    /// call fails with an error that names the database as read-only. No
+    /// background flush or compaction starts. The view is fixed at open. A
+    /// missing database fails, and nothing is created. `filename`,
+    /// `worker_url`, `passphrase` and `memory_mb` behave exactly as in
+    /// `openPersistentWithConfig`.
+    #[cfg(all(target_arch = "wasm32", feature = "opfs"))]
+    #[wasm_bindgen(js_name = "openPersistentReadOnly")]
+    pub async fn open_persistent_read_only(
+        filename: &str,
+        worker_url: &str,
+        passphrase: String,
+        memory_mb: Option<u32>,
+    ) -> Result<NodeDbLiteWasm, JsError> {
+        let config = LiteConfig {
+            open_mode: OpenMode::ReadOnly,
+            ..config_from_memory_mb(memory_mb)
+        };
+        open_opfs_as(filename, worker_url, passphrase, config).await
+    }
+}
+
+/// Open the OPFS database `filename` as `config.open_mode` says.
+#[cfg(all(target_arch = "wasm32", feature = "opfs"))]
+async fn open_opfs_as(
+    filename: &str,
+    worker_url: &str,
+    passphrase: String,
+    config: LiteConfig,
+) -> Result<NodeDbLiteWasm, JsError> {
+    let enc = if passphrase.is_empty() {
+        Encryption::Plaintext
+    } else {
+        Encryption::passphrase(passphrase)
+    };
+    let storage = PagedbStorageOpfs::open_opfs_with_mode(
+        filename,
+        worker_url,
+        enc,
+        config.secure_delete,
+        config.open_mode,
+    )
+    .await
+    .map_err(|e| JsError::new(&e.to_string()))?;
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(NodeDbLiteWasm {
+        inner: NodeDbLiteWasmInner::Persistent(db),
+    })
 }

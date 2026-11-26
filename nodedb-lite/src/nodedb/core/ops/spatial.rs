@@ -28,6 +28,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         doc_id: &str,
         geometry: &nodedb_types::geometry::SridGeometry,
     ) -> NodeDbResult<()> {
+        self.require_writable("spatial_insert")?;
         let crs = self.query_engine.crs_context();
         let mut spatial = self.spatial.lock_or_recover();
         spatial.index_document(collection, field, doc_id, geometry, &crs)?;
@@ -39,8 +40,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(())
     }
 
-    /// Remove a document's geometry from the spatial index.
-    pub fn spatial_delete(&self, collection: &str, field: &str, doc_id: &str) {
+    /// Remove a document's geometry from the spatial index. A read-only
+    /// database refuses the delete.
+    pub fn spatial_delete(&self, collection: &str, field: &str, doc_id: &str) -> NodeDbResult<()> {
+        self.require_writable("spatial_delete")?;
         let mut spatial = self.spatial.lock_or_recover();
         spatial.remove_document(collection, field, doc_id);
         drop(spatial);
@@ -48,6 +51,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if let Some(q) = &self.spatial_outbound {
             q.stage_delete(collection, field, doc_id);
         }
+        Ok(())
     }
 
     /// Bounding-box range search: returns all doc entry IDs whose bbox

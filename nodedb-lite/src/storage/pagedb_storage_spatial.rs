@@ -45,10 +45,6 @@ use crate::storage::pagedb_storage::engine::apply_write_ops;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::storage::spatial_segment_ext::{SpatialSegmentExt, SpatialSegmentWrite};
 
-/// pagedb page body capacity in bytes: 4096 - 40 bytes AEAD/header envelope.
-#[cfg(not(target_arch = "wasm32"))]
-const PAGE_BODY_CAP: usize = 4096 - 40;
-
 #[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 impl<V: Vfs + Clone + Send + Sync + 'static> SpatialSegmentExt for PagedbStorage<V>
@@ -85,14 +81,13 @@ where
             let mut payload = Vec::with_capacity(8 + tree.bytes.len());
             payload.extend_from_slice(&byte_len.to_le_bytes());
             payload.extend_from_slice(tree.bytes);
-            let chunks: Vec<&[u8]> = payload.chunks(PAGE_BODY_CAP).collect();
             let mut writer = self
                 .db
                 .create_segment(RealmId::new([0u8; 16]), SegmentKind::Unspecified)
                 .await
                 .map_err(LiteError::from)?;
             writer
-                .append_extent(&chunks)
+                .append_bytes(&payload)
                 .await
                 .map_err(LiteError::from)?;
             sealed.push(writer.seal().await.map_err(LiteError::from)?);

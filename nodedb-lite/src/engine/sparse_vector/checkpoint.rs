@@ -103,7 +103,7 @@ pub(crate) async fn write_serialized_sparse<S: StorageEngine>(
     storage
         .batch_write(&checkpoint.writes)
         .await
-        .map_err(|error| NodeDbError::storage(format!("sparse checkpoint batch_write: {error}")))
+        .map_err(NodeDbError::from)
 }
 
 /// Read and check the complete reserved sparse namespace without modifying storage.

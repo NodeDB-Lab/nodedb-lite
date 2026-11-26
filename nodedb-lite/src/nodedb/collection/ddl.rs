@@ -70,7 +70,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             crdt: false,
         };
         let key = format!("collection:{name}");
-        let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
+        let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
         self.storage
             .batch_write(&[
                 WriteOp::Put {
@@ -117,7 +117,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .collect();
 
         let config_json =
-            sonic_rs::to_string(config).map_err(|e| NodeDbError::storage(e.to_string()))?;
+            sonic_rs::to_string(config).map_err(|e| NodeDbError::serialization("json", e))?;
 
         let meta = CollectionMeta {
             name: name.to_string(),
@@ -130,7 +130,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             crdt: false,
         };
         let key = format!("collection:{name}");
-        let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
+        let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
         self.storage
             .batch_write(&[
                 WriteOp::Put {
@@ -194,16 +194,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Batch-delete all documents in one delta.
             {
                 let mut crdt = self.crdt.lock_or_recover();
-                crdt.clear_collection(name).map_err(NodeDbError::storage)?;
+                crdt.clear_collection(name)?;
             }
-            crate::query::kv_ops::indexes::kv_drop_collection(&self.query_engine, name)
-                .await
-                .map_err(NodeDbError::storage)?;
+            crate::query::kv_ops::indexes::kv_drop_collection(&self.query_engine, name).await?;
 
             // Remove text index for this collection.
             {
                 let mut fts = self.fts_state.manager.lock_or_recover();
-                fts.drop_collection(name).map_err(NodeDbError::storage)?;
+                fts.drop_collection(name)?;
             }
 
             // Delete collection metadata from the KV store.

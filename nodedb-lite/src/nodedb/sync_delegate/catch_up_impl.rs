@@ -66,8 +66,9 @@ async fn persist_shapes_impl<S: StorageEngine>(
         })
         .collect();
     for shape in shapes {
-        let value = zerompk::to_msgpack_vec(shape)
-            .map_err(|e| NodeDbError::storage(format!("shape '{}' encode: {e}", shape.shape_id)))?;
+        let value = zerompk::to_msgpack_vec(shape).map_err(|e| {
+            NodeDbError::serialization("msgpack", format!("shape '{}' encode: {e}", shape.shape_id))
+        })?;
         ops.push(WriteOp::Put {
             ns: Namespace::Meta,
             key: shape_key(&shape.shape_id),

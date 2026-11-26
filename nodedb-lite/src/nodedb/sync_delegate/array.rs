@@ -68,10 +68,25 @@ async fn flag_for_snapshot<S: StorageEngine>(db: &NodeDbLite<S>, array: &str) {
     }
 }
 
+/// Whether a read-only database refuses an inbound array message. The
+/// handlers report no error channel, so the refusal is logged.
+fn refuses_inbound<S: StorageEngine>(db: &NodeDbLite<S>, operation: &str) -> bool {
+    match db.require_writable(operation) {
+        Ok(()) => false,
+        Err(error) => {
+            tracing::warn!(%error, "SyncDelegate: inbound array message refused");
+            true
+        }
+    }
+}
+
 pub(super) async fn handle_array_delta_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArrayDeltaMsg,
 ) -> Option<ArrayAckMsg> {
+    if refuses_inbound(db, "handle_array_delta") {
+        return None;
+    }
     let op = match op_codec::decode_op(&msg.op_payload) {
         Ok(op) => op,
         Err(e) => {
@@ -110,6 +125,9 @@ pub(super) async fn handle_array_delta_batch_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArrayDeltaBatchMsg,
 ) -> Option<ArrayAckMsg> {
+    if refuses_inbound(db, "handle_array_delta_batch") {
+        return None;
+    }
     let mut hlcs = Vec::with_capacity(msg.op_payloads.len());
     for payload in &msg.op_payloads {
         match op_codec::decode_op(payload) {
@@ -169,6 +187,9 @@ pub(super) async fn handle_array_reject_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArrayRejectMsg,
 ) -> Option<ArrayCatchupRequestMsg> {
+    if refuses_inbound(db, "handle_array_reject") {
+        return None;
+    }
     if let Err(e) = db.array_inbound.handle_reject(msg).await {
         tracing::warn!(
             array = %msg.array,
@@ -184,6 +205,9 @@ pub(super) async fn handle_array_snapshot_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArraySnapshotMsg,
 ) {
+    if refuses_inbound(db, "handle_array_snapshot") {
+        return;
+    }
     if let Err(e) = db.array_inbound.handle_snapshot_header(msg) {
         tracing::warn!(
             array = %msg.array,
@@ -198,6 +222,9 @@ pub(super) async fn handle_array_snapshot_chunk_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArraySnapshotChunkMsg,
 ) -> Option<ArrayAckMsg> {
+    if refuses_inbound(db, "handle_array_snapshot_chunk") {
+        return None;
+    }
     match db.array_inbound.handle_snapshot_chunk(msg) {
         Ok(InboundOutcome::SnapshotApplied { ops_applied }) => {
             let snapshot_hlc = Hlc::from_bytes(&msg.snapshot_hlc_bytes);

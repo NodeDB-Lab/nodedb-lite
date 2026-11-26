@@ -24,7 +24,9 @@
 pub mod defaults;
 pub mod env;
 pub mod governor;
+pub mod open_mode;
 pub mod types;
 pub mod validate;
 
+pub use open_mode::OpenMode;
 pub use types::LiteConfig;

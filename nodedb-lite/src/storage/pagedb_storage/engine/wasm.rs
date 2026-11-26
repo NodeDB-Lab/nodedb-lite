@@ -105,4 +105,8 @@ impl<V: Vfs + Clone + 'static> StorageEngine for PagedbStorage<V> {
     async fn compact(&self) -> Result<CompactionOutcome, LiteError> {
         self.compact_rows().await
     }
+
+    fn access(&self) -> crate::storage::access::StoreAccess {
+        self.store_access()
+    }
 }

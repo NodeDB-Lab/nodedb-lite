@@ -1,3 +1,4 @@
+pub mod access;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod array_segment_ext;
 pub mod checksum;

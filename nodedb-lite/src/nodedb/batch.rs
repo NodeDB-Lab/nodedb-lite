@@ -36,13 +36,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-                return Err(NodeDbError::storage(
-                    crate::error::LiteError::Backpressure {
-                        detail:
-                            "batch vector insert rejected: memory governor is at Emergency pressure"
-                                .into(),
-                    },
-                ));
+                return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
+                    detail:
+                        "batch vector insert rejected: memory governor is at Emergency pressure"
+                            .into(),
+                }));
             }
 
             let index_key = VectorIndexKey::new(collection, "");

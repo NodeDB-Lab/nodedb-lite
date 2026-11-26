@@ -40,6 +40,7 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::nodedb::convert::loro_value_to_document;
 use crate::nodedb::core::types::NodeDbLite;
+use crate::storage::access::StoreAccess;
 use crate::storage::engine::StorageEngine;
 
 /// Meta key marking that the legacy edge-key migration has completed.
@@ -70,7 +71,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// verified nothing, so it keeps rescanning (cheap: there is nothing to
     /// scan) rather than latch "done" before any real edge data has ever
     /// been checked.
-    pub(crate) async fn migrate_legacy_edge_keys(&self) -> Result<(), LiteError> {
+    ///
+    /// A read-only `access` rewrites the keys in memory only and writes no
+    /// marker, so the next writable open runs the migration again.
+    pub(crate) async fn migrate_legacy_edge_keys(
+        &self,
+        access: StoreAccess,
+    ) -> Result<(), LiteError> {
         let already_done = self
             .storage
             .get(Namespace::Meta, META_LEGACY_EDGE_KEYS_MIGRATED)
@@ -151,7 +158,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
 
         if rewrites.is_empty() {
-            if saw_edge_collection {
+            if saw_edge_collection && access.persists() {
                 self.storage
                     .put(Namespace::Meta, META_LEGACY_EDGE_KEYS_MIGRATED, &[1u8])
                     .await?;
@@ -192,7 +199,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
-        if saw_edge_collection {
+        if saw_edge_collection && access.persists() {
             self.storage
                 .put(Namespace::Meta, META_LEGACY_EDGE_KEYS_MIGRATED, &[1u8])
                 .await?;
