@@ -25,7 +25,6 @@ use nodedb_types::Namespace;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::runtime::next_system_ordinal;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 use super::engine::StrictEngine;
@@ -177,33 +176,6 @@ impl<S: StorageEngine> StrictEngine<S> {
             .into_iter()
             .find(|version| version.visible_at(ordinal))
             .map(|version| version.values))
-    }
-
-    /// End every current row of `collection` and remove it, in one storage
-    /// batch. On a bitemporal collection each row's history entry ends at one
-    /// fresh ordinal, so a read at a later cut sees no row.
-    pub(crate) async fn truncate_rows(&self, collection: &str) -> Result<(), LiteError> {
-        let state = self.get_state(collection)?;
-        let prefix = history_prefix(collection);
-        let entries = self.storage.scan_prefix(Namespace::Strict, &prefix).await?;
-        let system_to = state.schema.bitemporal.then(next_system_ordinal);
-        let mut ops = Vec::with_capacity(entries.len() * 2);
-        for (key, tuple) in entries {
-            super::key_validation::checked_row(&state, collection, &key, &tuple)?;
-            if let Some(system_to) = system_to {
-                ops.push(self.history_supersession_op(
-                    collection,
-                    &key[prefix.len()..],
-                    &tuple,
-                    system_to,
-                )?);
-            }
-            ops.push(WriteOp::Delete {
-                ns: Namespace::Strict,
-                key,
-            });
-        }
-        self.commit(collection, ops).await
     }
 
     /// Every stored version of `collection`, ascending by system time. With

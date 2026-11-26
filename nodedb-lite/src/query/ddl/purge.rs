@@ -9,9 +9,11 @@
 
 use nodedb_types::Namespace;
 
+use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::source_commit::PreparedSourcePublication;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Drop `name`'s strict, columnar (with its timeseries and spatial
@@ -22,14 +24,39 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// CRDT documents and their pending deltas are not dropped here: the
     /// owning `NodeDbLite` drops them first, with their index entries.
     pub(crate) async fn purge_collection_local(&self, name: &str) -> Result<(), LiteError> {
+        let mut vectors_cleared = false;
         if self.strict.schema(name).is_some() {
+            // The rows and every vector bucket of the collection commit in one batch.
+            // The vector lease comes before the index DDL lock, as every vector source takes it.
+            let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
+            crate::query::physical_visitor::stage_collection_clear(
+                &mut vectors,
+                &self.vector_state,
+                name,
+            )
+            .await?;
+            let (vector_writes, publication, lease) = vectors.into_parts();
             let strict = &self.strict;
-            self.indexes
-                .drop_collection_with(&*self.storage, &self.fts_state.commits, name, || {
-                    strict.drop_ops(name)
-                })
-                .await?;
+            let dropped = self
+                .indexes
+                .drop_collection_with(
+                    &*self.storage,
+                    &self.fts_state.commits,
+                    name,
+                    move || async move {
+                        let mut ops = strict.drop_ops(name).await?;
+                        ops.extend(vector_writes);
+                        Ok::<_, LiteError>(ops)
+                    },
+                )
+                .await;
+            match dropped {
+                Ok(()) => publication.publish(),
+                Err(error) => return Err(publication.abort(error)),
+            }
+            drop(lease);
             self.strict.forget_collection(name)?;
+            vectors_cleared = true;
         }
         if self.columnar.schema(name)?.is_some() {
             self.columnar.drop_collection(name).await?;
@@ -45,7 +72,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
             .truncate_collection(name);
-        crate::query::physical_visitor::clear_collection_indexes(&self.vector_state, name).await?;
+        if !vectors_cleared {
+            crate::query::physical_visitor::clear_collection_indexes(self, name).await?;
+        }
         self.sparse_state
             .manager
             .lock()

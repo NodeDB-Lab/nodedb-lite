@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Vector search lowering: resolves the optional `ArrayPrefilter` to a
-//! surrogate bitmap, encodes `MetadataFilter`s from SQL filters + payload
-//! atoms, then dispatches to `crate::engine::vector::search::run_vector_search`.
+//! surrogate bitmap, then dispatches to
+//! `crate::engine::vector::search::run_vector_search`. The SQL filters and
+//! payload atoms judge each hit by its row's fields, and each hit answers
+//! its row's public id.
 
 use crate::engine::vector::VectorIndexKey;
 use nodedb_array::query::slice::{DimRange, Slice};
@@ -12,6 +14,10 @@ use nodedb_sql::VectorSearchVisitArgs;
 use nodedb_sql::types::plan::ArrayPrefilter;
 use nodedb_sql::types_array::ArrayCoordLiteral;
 use nodedb_types::result::QueryResult;
+
+use std::collections::HashSet;
+
+use nodedb_types::value::Value;
 
 use crate::engine::vector::search::{
     AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search, run_vector_search_at,
@@ -23,8 +29,12 @@ use crate::query::engine::LiteQueryEngine;
 use crate::query::filter_convert::{sql_filters_to_metadata, sql_value_to_value};
 use crate::query::physical_visitor::execute_surrogate_scan;
 use crate::query::search_cut::{search_cut, search_system_time};
+use crate::query::txn::block::TxnBlock;
+use crate::query::txn::text::staged_fields;
+use crate::query::txn::vector::{StagedSearch, merge_hits, search_metric, staged_candidates};
 use crate::storage::engine::StorageEngine;
 
+use super::vector_rows::{SearchRows, admits};
 use super::visitor::LiteFut;
 
 /// Coerce an `ArrayCoordLiteral` to a `DomainBound` using the declared `DimType`.
@@ -130,8 +140,11 @@ async fn index_prefilter_nodes<S: StorageEngine>(
     Ok(nodes)
 }
 
+/// Lower a vector search. Inside a block that wrote the index, the search
+/// merges the block's staged vectors over the live graph.
 pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    txn: Option<&'a TxnBlock>,
     args: VectorSearchVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let VectorSearchVisitArgs {
@@ -163,15 +176,9 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
     let index_probe = index_prefilter
         .map(|p| Ok::<_, LiteError>((p.field.clone(), sql_value_to_value(&p.value)?)))
         .transpose()?;
-    // Complex QExpr predicates from FilterExpr::Expr are not serializable to the
-    // vector search pre-filter; only the primitive MetadataFilter is pushed down.
-    // Complex predicates are applied post-search by apply_scan_post_processing.
-    let rls_filters = match sql_filters_to_metadata(filters, payload_filters)?.meta {
-        None => Vec::new(),
-        Some(mf) => zerompk::to_msgpack_vec(&mf).map_err(|e| LiteError::Serialization {
-            detail: format!("encode MetadataFilter: {e}"),
-        })?,
-    };
+    // The WHERE clause judges each hit by its row's fields, so every
+    // predicate holds, whatever engine stores the row.
+    let row_filter = sql_filters_to_metadata(filters, payload_filters)?;
     let collection = collection.to_string();
     let field = field.to_string();
     let query_vector = query_vector.to_vec();
@@ -179,6 +186,7 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         let cut = search_cut(engine, "vector search", &collection, system_time).await?;
         let index_key = VectorIndexKey::new(&collection, &field);
+        let rows = SearchRows::of(engine, &collection, cut.is_none()).await?;
         let array_bitmap = build_prefilter_bitmap(engine, prefilter.as_ref()).await?;
         let index_bitmap = match &index_probe {
             Some((field, probe)) => {
@@ -186,57 +194,136 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
             }
             None => None,
         };
-        let prefilter_bitmap = match (array_bitmap, index_bitmap) {
-            (Some(a), Some(b)) => Some(a & b),
-            (a, b) => a.or(b),
+        let prefilter_bitmap = match (&array_bitmap, index_bitmap) {
+            (Some(a), Some(b)) => Some(a.clone() & b),
+            (a, b) => a.clone().or(b),
         };
-        let metadata_filter: Option<nodedb_types::filter::MetadataFilter> =
-            if rls_filters.is_empty() {
-                None
-            } else {
-                Some(
-                    zerompk::from_msgpack(&rls_filters).map_err(|e| LiteError::Serialization {
-                        detail: format!("decode MetadataFilter: {e}"),
-                    })?,
-                )
+        // A current read inside a block merges every document the block's
+        // writes decide. Each one can displace a live hit, so the live
+        // search takes that many more.
+        let staged = match cut {
+            Some(_) => None,
+            None => staged_candidates(engine, txn, &index_key, &collection).await?,
+        };
+        let wanted = staged
+            .as_ref()
+            .map_or(top_k, |staged| top_k.saturating_add(staged.len()));
+        // A hit needs its fields when the WHERE judges it or its id is a key.
+        let skip_payload = skip_payload_fetch && row_filter.is_empty() && !rows.keyed();
+        // The window doubles until enough hits pass the WHERE or the index
+        // holds no further candidate.
+        let mut k = wanted;
+        let results = loop {
+            let request = VectorSearchRequest {
+                index_key: &index_key,
+                collection: &collection,
+                query: &query_vector,
+                k,
+                filter: SearchFilter {
+                    metadata: None,
+                    exclude_fields: &[],
+                    prefilter_bitmap: prefilter_bitmap.as_ref(),
+                },
+                tuning: AnnTuning {
+                    options: Some(&ann_options),
+                    metric: Some(metric),
+                    ef_search: Some(ef_search),
+                },
+                skip_payload_fetch: skip_payload,
             };
-        let request = VectorSearchRequest {
-            index_key: &index_key,
-            collection: &collection,
-            query: &query_vector,
-            k: top_k,
-            filter: SearchFilter {
-                metadata: metadata_filter.as_ref(),
-                exclude_fields: &[],
-                prefilter_bitmap: prefilter_bitmap.as_ref(),
-            },
-            tuning: AnnTuning {
-                options: Some(&ann_options),
-                metric: Some(metric),
-                ef_search: Some(ef_search),
-            },
-            skip_payload_fetch,
+            let hits = match cut {
+                Some(at) => run_vector_search_at(&engine.vector_state, request, at).await?,
+                None => run_vector_search(&engine.vector_state, &engine.crdt, request)
+                    .await
+                    .map_err(|e| LiteError::Query(e.to_string()))?,
+            };
+            let exhausted = hits.len() < k;
+            let mut kept = Vec::with_capacity(hits.len());
+            for hit in hits {
+                let row = match cut {
+                    Some(_) => Some(&hit.metadata),
+                    None => rows.live_fields(&hit),
+                };
+                if admits(engine, &row_filter, row)? {
+                    kept.push(hit);
+                }
+            }
+            if row_filter.is_empty() || kept.len() >= wanted || exhausted {
+                kept.truncate(wanted);
+                break kept;
+            }
+            k = k.saturating_mul(2);
         };
-        let results = match cut {
-            Some(at) => run_vector_search_at(&engine.vector_state, request, at).await?,
-            None => run_vector_search(&engine.vector_state, &engine.crdt, request)
-                .await
-                .map_err(|e| LiteError::Query(e.to_string()))?,
+        let fields = match &staged {
+            Some(_) => staged_fields(engine, txn, &collection).await?,
+            None => Default::default(),
+        };
+        let results = match &staged {
+            Some(staged) => {
+                let metric = search_metric(&engine.vector_state, &index_key, Some(metric)).await?;
+                // Each staged row meets the predicates the live hits meet:
+                // - the index probe and the WHERE read its staged fields;
+                // - the array prefilter names its document's published node, so a
+                //   row the block created never passes it.
+                let array_nodes = array_bitmap.as_ref().map(|bitmap| {
+                    let ids = engine.vector_state.vector_id_map.lock_or_recover();
+                    let index_ids = ids.index(&index_key);
+                    staged
+                        .keys()
+                        .filter(|id| {
+                            index_ids
+                                .and_then(|index_ids| index_ids.node(id))
+                                .is_some_and(|node| bitmap.contains(node))
+                        })
+                        .cloned()
+                        .collect::<HashSet<String>>()
+                });
+                let mut admitted = HashSet::new();
+                for id in staged.keys() {
+                    let row = fields.get(id);
+                    let probed = index_probe.as_ref().is_none_or(|(field, probe)| {
+                        row.and_then(|row| row.get(field)).is_some_and(|value| {
+                            nodedb_query::value_ops::compare_values(value, probe)
+                                == std::cmp::Ordering::Equal
+                        })
+                    });
+                    if array_nodes.as_ref().is_none_or(|nodes| nodes.contains(id))
+                        && probed
+                        && admits(engine, &row_filter, row)?
+                    {
+                        admitted.insert(id.clone());
+                    }
+                }
+                merge_hits(
+                    results,
+                    StagedSearch {
+                        staged,
+                        query: &query_vector,
+                        metric,
+                        k: top_k,
+                    },
+                    |id| admitted.contains(id),
+                )?
+            }
+            None => results,
         };
 
         let columns = vec!["id".to_string(), "distance".to_string()];
-        let rows: Vec<Vec<nodedb_types::value::Value>> = results
-            .into_iter()
-            .map(|r| {
-                vec![
-                    nodedb_types::value::Value::String(r.id),
-                    nodedb_types::value::Value::Float(r.distance as f64),
-                ]
-            })
-            .collect();
+        let mut out = Vec::with_capacity(results.len());
+        for hit in results {
+            // A staged row names its own fields. A hit at a cut carries the
+            // body it read there.
+            let row = match (fields.get(&hit.id), cut) {
+                (Some(row), _) => Some(row),
+                (None, Some(_)) => Some(&hit.metadata),
+                (None, None) => rows.live_fields(&hit),
+            };
+            let id = rows.public_id(hit.id.clone(), row)?;
+            out.push(vec![id, Value::Float(hit.distance as f64)]);
+        }
         Ok(QueryResult {
             columns,
-            rows,
+            rows: out,
             rows_affected: 0,
             command: None,
         })

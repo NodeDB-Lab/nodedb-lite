@@ -26,6 +26,22 @@ pub(crate) async fn order(
     if let Ok(lease) = WRITE_ORDER.try_with(Arc::clone) {
         return Ok(lease);
     }
+    // An open block on this task holds the lock, so the wait never ends.
+    if local.block_driver.is_caller() {
+        return Err(crate::error::TxnError::WriteOutsideBlock.into());
+    }
+    block_order(local, registry).await
+}
+
+/// The write-order lock for a transaction block, taken at the block's first write.
+///
+/// It comes before every other lock the block holds, as it comes first for
+/// every ordered KV write.
+pub(crate) async fn block_order(
+    local: &KvLocalState,
+    registry: &CriticalCommits,
+) -> Result<WriteOrderLease, LiteError> {
+    registry.check_available()?;
     let guard = tokio::select! {
         error = registry.unavailable() => return Err(error),
         guard = Arc::clone(&local.write_order).lock_owned() => guard,
@@ -64,7 +80,8 @@ where
     WRITE_ORDER.scope(lease, write).await
 }
 
-struct KvPublication {
+/// The in-memory changes a committed KV batch publishes.
+pub(crate) struct KvPublication {
     local: Arc<KvLocalState>,
     indexes: Arc<IndexCatalog>,
     rows: PreparedDurableRows,
@@ -106,6 +123,16 @@ pub(crate) struct KvSource<S: StorageEngine> {
     pub(crate) queue: Option<Arc<crate::sync::KvOutbound<S>>>,
 }
 
+/// A KV source change prepared under its locks, before its storage batch.
+pub(crate) struct PreparedKv<S: StorageEngine> {
+    pub(crate) storage: Arc<S>,
+    pub(crate) registry: Arc<CriticalCommits>,
+    pub(crate) writes: Vec<WriteOp>,
+    pub(crate) publication: KvPublication,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queues: Vec<crate::sync::outbound::durable_queue::PreparedQueueBatch<S>>,
+}
+
 impl<S: StorageEngine> KvSource<S> {
     pub(crate) async fn commit(
         self,
@@ -115,19 +142,13 @@ impl<S: StorageEngine> KvSource<S> {
         raw_puts: bool,
         buffered: usize,
     ) -> Result<(), LiteError> {
-        let Self {
-            storage,
-            local,
-            indexes,
-            registry,
-            #[cfg(not(target_arch = "wasm32"))]
-            queue,
-        } = self;
+        let registry = Arc::clone(&self.registry);
+        let indexes = Arc::clone(&self.indexes);
         registry.check_available()?;
         if writes.is_empty() && truncate.is_none() {
             return Ok(());
         }
-        let source_guard = write_gate(&local, &registry).await?;
+        let source_guard = write_gate(&self.local, &registry).await?;
         let ddl = if truncate.is_some() {
             None
         } else {
@@ -149,6 +170,47 @@ impl<S: StorageEngine> KvSource<S> {
             guard = Arc::clone(&indexes.durable_rows).lock_owned() => guard,
         };
         registry.check_available()?;
+        let prepared = self
+            .prepare_locked(writes, truncate, raw_puts, buffered)
+            .await?;
+        OwnedPreparedSource {
+            storage: prepared.storage,
+            registry: prepared.registry,
+            writes: prepared.writes,
+            publication: prepared.publication,
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: prepared.queues,
+            guards: vec![
+                Box::new(order),
+                Box::new(ddl),
+                Box::new(exclusive),
+                Box::new(rows_guard),
+                Box::new(source_guard),
+            ],
+        }
+        .execute()
+        .await
+    }
+
+    /// Prepare `writes` into their storage batch and publication.
+    ///
+    /// The caller holds the write-order lock, the source gate, the DDL guard
+    /// and the index row lock until the batch resolves.
+    pub(crate) async fn prepare_locked(
+        self,
+        writes: Vec<WriteOp>,
+        truncate: Option<&str>,
+        raw_puts: bool,
+        buffered: usize,
+    ) -> Result<PreparedKv<S>, LiteError> {
+        let Self {
+            storage,
+            local,
+            indexes,
+            registry,
+            #[cfg(not(target_arch = "wasm32"))]
+            queue,
+        } = self;
         let mut keys = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut pending = Vec::new();
@@ -260,23 +322,14 @@ impl<S: StorageEngine> KvSource<S> {
         };
         #[cfg(target_arch = "wasm32")]
         let _ = raw_puts;
-        OwnedPreparedSource {
+        Ok(PreparedKv {
             storage,
             registry,
             writes,
             publication,
             #[cfg(not(target_arch = "wasm32"))]
             queues,
-            guards: vec![
-                Box::new(order),
-                Box::new(ddl),
-                Box::new(exclusive),
-                Box::new(rows_guard),
-                Box::new(source_guard),
-            ],
-        }
-        .execute()
-        .await
+        })
     }
 }
 
@@ -298,6 +351,7 @@ pub(crate) async fn commit_engine<S: StorageEngine>(
     writes: Vec<WriteOp>,
     truncate: Option<&str>,
 ) -> Result<(), LiteError> {
+    crate::query::txn::kv::refuse_unstaged("that writes storage directly")?;
     let lease = WRITE_ORDER
         .try_with(Arc::clone)
         .map_err(|_| LiteError::Storage {
@@ -336,6 +390,12 @@ mod tests;
 pub(crate) async fn flush<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
 ) -> Result<usize, LiteError> {
+    // An empty buffer holds nothing to commit. A reader then does not wait
+    // for the write-order lock, which an open transaction block can hold.
+    if engine.kv_local.write_buf.lock_or_recover().ops.is_empty() {
+        engine.fts_state.commits.check_available()?;
+        return Ok(0);
+    }
     let lease = order(&engine.kv_local, &engine.fts_state.commits).await?;
     flush_engine(engine, lease).await
 }

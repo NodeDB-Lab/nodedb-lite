@@ -2,8 +2,10 @@
 
 //! Strict rows and the secondary-index catalog.
 //!
-//! Every strict row write commits through [`StrictEngine::commit`], which
+//! A direct strict engine write commits through [`StrictEngine::commit`], which
 //! adds the index entries the written rows imply to the same storage batch.
+//! SQL and indexed API writes stage a prepared strict unit instead. Its rows,
+//! index entries, derived text and VECTOR column sources share one batch.
 //! An index entry names a row by its complete encoded primary-key suffix.
 //! Its lowercase hex representation reads every primary-key type exactly.
 

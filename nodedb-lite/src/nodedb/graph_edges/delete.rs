@@ -22,7 +22,7 @@ use super::revert::MemorySteps;
 
 /// The distinct edges of one collection a delete unit removes, each with
 /// the key its CRDT row and history rows sit under.
-type DeleteGroup<'a> = (&'a str, Vec<(&'a EdgeId, String)>);
+pub(super) type DeleteGroup<'a> = (&'a str, Vec<(&'a EdgeId, String)>);
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Delete `edges` from `collection` as one unit. Returns the edges that
@@ -83,6 +83,13 @@ async fn delete_edges_admitted<S: StorageEngine>(
     }
     if targets.is_empty() {
         return Ok(0);
+    }
+    // Inside a transaction block the deletes stage until the block's COMMIT.
+    if let Some(block) = handles
+        .permit
+        .and_then(|permit| handles.engine.txn_blocks.block_for(permit))
+    {
+        return super::block::stage_deletes(handles, &block, &targets).await;
     }
 
     // Held to the unit's commit or revert, and dropped after `steps`.

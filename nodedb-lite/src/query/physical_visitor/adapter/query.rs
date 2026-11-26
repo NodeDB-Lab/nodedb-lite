@@ -410,13 +410,17 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             inner_filters,
             inner_order_by,
             inner_limit,
+            inner_computed,
             correlation_keys,
             lateral_alias,
             projection,
+            join_filters,
             left_join,
             inner_system_time,
         } => {
+            let jf = join_filters.clone();
             let op_clone = outer_plan.as_ref().clone();
+            let icomp = inner_computed.clone();
             let oa = outer_alias.clone();
             let ic = inner_collection.clone();
             let inf = inner_filters.clone();
@@ -437,9 +441,11 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         inner_filters: &inf,
                         inner_order_by: &iob,
                         inner_limit: il,
+                        inner_computed: &icomp,
                         correlation_keys: &ck,
                         lateral_alias: &la,
                         projection: &proj,
+                        join_filters: &jf,
                         left_join: lj,
                     },
                     inner_scope,
@@ -453,13 +459,21 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             outer_alias,
             inner_collection,
             inner_filters,
+            inner_order_by,
+            inner_limit,
+            inner_computed,
             correlation_predicates,
             lateral_alias,
             projection,
+            join_filters,
             left_join,
             outer_row_cap,
             inner_system_time,
         } => {
+            let jf = join_filters.clone();
+            let iob = inner_order_by.clone();
+            let il = *inner_limit;
+            let icomp = inner_computed.clone();
             let inner_scope = *inner_system_time;
             let op_clone = outer_plan.as_ref().clone();
             let oa = outer_alias.clone();
@@ -478,9 +492,13 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         outer_alias: &oa,
                         inner_collection: ic.as_str(),
                         inner_filters: &inf,
+                        inner_order_by: &iob,
+                        inner_limit: il,
+                        inner_computed: &icomp,
                         correlation_predicates: &cp,
                         lateral_alias: &la,
                         projection: &proj,
+                        join_filters: &jf,
                         left_join: lj,
                         outer_row_cap: orc,
                     },

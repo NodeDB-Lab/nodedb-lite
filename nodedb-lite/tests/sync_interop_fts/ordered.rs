@@ -24,6 +24,7 @@ async fn queued_text_replacement_survives_an_unretired_ack_and_reconnect() {
         .expect("real Origin FTS test requires NODEDB_BIN from the nextest setup script");
     let pg = OriginPgwire::connect().await;
     pg.execute(super::CREATE_ORIGIN).await;
+    pg.execute(super::CREATE_ORIGIN_SEARCH_INDEX).await;
     let lite = super::open_lite().await;
     lite.document_put(super::COLLECTION, super::make_doc("target", OLD))
         .await
@@ -156,6 +157,7 @@ async fn absent_delete_and_empty_index_consume_sequences_across_reconnect() {
         .expect("real Origin FTS test requires NODEDB_BIN from the nextest setup script");
     let pg = OriginPgwire::connect().await;
     pg.execute(super::CREATE_ORIGIN).await;
+    pg.execute(super::CREATE_ORIGIN_SEARCH_INDEX).await;
     let lite_id = "fts-empty-and-absent";
     let mut session = OriginSession::connect(ORIGIN_WS, lite_id, 1).await;
     let producer_id = session.ack.producer_id;

@@ -10,8 +10,7 @@ use nodedb_sql::types::plan::{MergeClauseKind as SqlMergeKind, MergePlanAction, 
 
 use crate::error::LiteError;
 use crate::query::assignments::convert_assignments_with_source;
-use crate::query::document_ops::sets::{MergeRows, plan_merge_rows, read_documents};
-use crate::query::document_ops::unit::{self, DocumentWriteOptions};
+use crate::query::document_ops::sets::{MergeRows, plan_merge_rows};
 use crate::query::engine::LiteQueryEngine;
 use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::storage::engine::StorageEngine;
@@ -54,27 +53,30 @@ pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         let source_result = engine.execute_rows(&source, context).await?.relational()?;
         let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
-
-        let targets =
-            read_documents(engine, &target, nodedb_types::SystemTimeScope::Current).await?;
-        let mutations = plan_merge_rows(
-            engine,
-            MergeRows {
-                target_collection: &target,
-                targets: &targets,
-                sources: &source_maps,
-                source_alias: &alias,
-                target_join_col: &t_join,
-                source_join_col: &s_join,
-                clauses: &phys_clauses,
-            },
-        )?;
-        unit::execute_admitted(
+        // The target rows include the block's own writes.
+        super::set_target::run(
             engine,
             permit,
-            &target,
-            mutations,
-            DocumentWriteOptions::sql("MERGE", returning.as_ref()),
+            super::set_target::SetWrite {
+                collection: &target,
+                command: "MERGE",
+                returning: returning.as_ref(),
+                reads_targets: true,
+            },
+            |targets| {
+                plan_merge_rows(
+                    engine,
+                    MergeRows {
+                        target_collection: &target,
+                        targets,
+                        sources: &source_maps,
+                        source_alias: &alias,
+                        target_join_col: &t_join,
+                        source_join_col: &s_join,
+                        clauses: &phys_clauses,
+                    },
+                )
+            },
         )
         .await
     }))

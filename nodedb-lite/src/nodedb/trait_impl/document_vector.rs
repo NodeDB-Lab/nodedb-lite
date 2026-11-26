@@ -2,29 +2,41 @@
 
 //! Combined document and vector source mutations.
 
-use crate::engine::vector::VectorIndexKey;
-use nodedb_fts::UNVERSIONED;
+use std::sync::Arc;
+
+use loro::LoroValue;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use crate::engine::document::history::ops::{is_bitemporal, versioned_put};
+use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::vector::VectorIndexKey;
+use crate::engine::vector::prepared_source::{PreparedVectorSource, VectorSourceMutation};
+use crate::engine::vector::resident::check_insert_widths;
+use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
+use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
-use crate::nodedb::convert::{document_to_msgpack, loro_fields};
-use crate::runtime::{next_system_ordinal, now_millis_i64};
+use crate::nodedb::convert::loro_fields;
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Upsert a document and insert its embedding vector under one CRDT lock.
+    /// Upsert a document and insert its embedding vector in one durable batch.
     ///
-    /// Performs two logical writes in one `batch_write` call: the document is a
-    /// full-row upsert, the vector metadata a field merge into the row with the
-    /// vector's id. When both name the same row, the document fields survive
-    /// the vector write. Re-inserting an id replaces its vector. The HNSW
-    /// insert and sidecar encoding run after the CRDT lock is released.
+    /// The document is a full-row upsert into `doc_collection`. The vector
+    /// metadata is a field merge into row `id` of `vector_collection`. When
+    /// both name the same row, the document fields survive the vector write.
+    /// Re-inserting an id replaces its vector.
     ///
-    /// `embedding` being empty is a no-op for the vector path; the document write
-    /// proceeds normally.
+    /// One storage batch holds both CRDT rows, the history version of every
+    /// bitemporal collection, the text and sparse index writes, the durable
+    /// vector row with its index config, and the outbound queue entries. The
+    /// in-memory text, sparse and vector indexes publish only after that batch
+    /// commits. A refused batch leaves them unchanged.
+    ///
+    /// A document the sync gate keeps local queues no CRDT delta and no vector
+    /// entry. An empty `embedding` writes the document alone. An empty
+    /// document id takes a fresh UUID v7.
     pub(super) async fn document_put_with_vector_impl(
         &self,
         doc_collection: &str,
@@ -35,156 +47,183 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
+            let with_vector = !embedding.is_empty();
             let vector_key = VectorIndexKey::new(vector_collection, "");
-            use crate::engine::crdt::{CrdtRowOp, CrdtRowWrite};
-            use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
-            use crate::engine::vector::resident::check_insert_widths;
-            use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
-
-            let prepared_vector = if embedding.is_empty() {
-                None
-            } else {
-                check_insert_widths(&self.vector_state, &vector_key, [embedding.len()]).await?;
-                let config = crate::engine::vector::durable::config_for_write(
-                    &self.vector_state,
-                    &vector_key,
-                    embedding.len(),
-                )
-                .await?;
-                let ops = [
-                    config.put_op(&vector_key)?,
-                    crate::engine::vector::durable::put_op(&vector_key, id, embedding)?,
-                ];
-                Some((config, ops))
-            };
-
             let doc_id = if doc.id.is_empty() {
                 nodedb_types::id_gen::uuid_v7()
             } else {
                 doc.id.clone()
             };
-
-            // Build field slices for both ops before acquiring the lock.
-            let doc_fields: Vec<(&str, loro::LoroValue)> = loro_fields(&doc.fields)?;
-
-            let vec_meta_field = loro::LoroValue::I64(embedding.len() as i64);
-            let vec_fields: Vec<(&str, loro::LoroValue)> = if !embedding.is_empty() {
-                vec![(EMBEDDING_DIM_FIELD, vec_meta_field)]
-            } else {
-                vec![]
-            };
-
+            let doc_fields = loro_fields(&doc.fields)?;
+            let dim = i64::try_from(embedding.len()).map_err(|_| {
+                NodeDbError::bad_request(format!(
+                    "embedding width {} exceeds i64; reduce the vector dimension",
+                    embedding.len()
+                ))
+            })?;
+            let vector_fields = [(EMBEDDING_DIM_FIELD, LoroValue::I64(dim))];
             let sync_doc = self.should_sync_doc(doc_collection, &doc.fields);
 
-            let bitemporal = is_bitemporal(&*self.storage, doc_collection)
-                .await
-                .map_err(NodeDbError::storage)?;
-            let history_body = if bitemporal {
-                Some(document_to_msgpack(&doc).map_err(NodeDbError::storage)?)
+            let mut collections = vec![doc_collection];
+            if with_vector && vector_collection != doc_collection {
+                collections.push(vector_collection);
+            }
+            // The vector lease comes before the native candidate, as every vector source takes it.
+            let lease = if with_vector {
+                check_insert_widths(&self.vector_state, &vector_key, [embedding.len()]).await?;
+                Some(self.vector_state.prepare_source_lease().await)
             } else {
                 None
             };
-            let _index_build = self.hold_bitemporal_build(bitemporal).await;
-            self.query_engine.indexes.revive(doc_collection, &doc_id);
-
-            // One CRDT lock — one batch_write — one delta per row.
+            let mut history =
+                HistoryWrite::begin_many(&self.query_engine, guard.permit(), &collections).await?;
             {
                 let mut crdt = self.crdt.lock_or_recover();
-                let mut ops: Vec<CrdtRowOp<'_>> = Vec::with_capacity(2);
-                ops.push((
-                    CrdtRowWrite::Upsert,
+                history.apply_with_sync(
+                    &mut crdt,
                     doc_collection,
-                    doc_id.as_str(),
-                    doc_fields.as_slice(),
-                ));
-                if !embedding.is_empty() {
-                    ops.push((
-                        CrdtRowWrite::SetFields,
-                        vector_collection,
-                        id,
-                        vec_fields.as_slice(),
-                    ));
-                }
-                let mutation_ids = crdt.batch_write(&ops).map_err(NodeDbError::from)?;
-                // Keep local-only documents out of the outbound CRDT delta stream.
-                if !sync_doc {
-                    for mutation_id in mutation_ids {
-                        crdt.drop_pending(mutation_id);
+                    &[(doc_id.as_str(), CrdtUnitWrite::Upsert(&doc_fields))],
+                    sync_doc,
+                )?;
+                if with_vector {
+                    let rows = [(id, CrdtUnitWrite::SetFields(&vector_fields))];
+                    // The document write revives its own row. A vector merge onto another row
+                    // leaves a deleted row deleted.
+                    if vector_collection == doc_collection && id == doc_id {
+                        history.apply_with_sync(&mut crdt, vector_collection, &rows, sync_doc)?;
+                    } else {
+                        history.attach(&mut crdt, vector_collection, &rows, sync_doc)?;
                     }
                 }
             }
 
-            // For bitemporal collections, record versioned history (outside
-            // the CRDT lock). The text index writes at the version's ordinal.
-            let text_ordinal = if let Some(body) = history_body {
-                let system_from = next_system_ordinal();
-                versioned_put(
-                    &*self.storage,
-                    doc_collection,
-                    &doc_id,
-                    &body,
-                    system_from,
-                    // An ordinal keys the version. Valid time is wall-clock ms.
-                    Some(now_millis_i64()),
-                    None,
-                )
-                .await
-                .map_err(NodeDbError::storage)?;
-                system_from
-            } else {
-                UNVERSIONED
-            };
-            // Make the vector durable in the SAME write that makes the document
-            // durable. Before this, a vector lived only in the in-memory HNSW
-            // until some later flush wrote the segment, so an acknowledged write
-            // could still lose its vector on an unclean exit — and the segment
-            // being the only copy meant an unreadable one was unrecoverable.
-            // Written BEFORE the in-memory index below so the durable row can
-            // never be the thing that is missing after a crash.
-            if let Some((config, ops)) = prepared_vector {
-                self.storage
-                    .batch_write(&ops)
-                    .await
-                    .map_err(NodeDbError::storage)?;
-                config.publish(&self.vector_state, &vector_key);
-            }
-
-            self.index_document_text_at(doc_collection, &doc_id, &doc.fields, text_ordinal)?;
-            self.index_document_sparse(doc_collection, &doc_id, &doc.fields);
-
-            // HNSW insert (no CRDT lock needed — vector_state uses its own locks).
-            if !embedding.is_empty() {
-                // Replaces the node `id` held before, so the id stays one node.
-                let internal_id = upsert_node(&self.vector_state, &vector_key, id, embedding)
-                    .await
-                    .map_err(NodeDbError::from)?;
-                encode_sidecar(&self.vector_state, &vector_key, internal_id, embedding)
-                    .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
-
-                #[cfg(not(target_arch = "wasm32"))]
-                if sync_doc && let Some(q) = &self.vector_outbound {
-                    crate::sync::reconcile_outbound_enqueue(
-                        q.enqueue_insert(
-                            vector_collection,
-                            id,
-                            embedding.to_vec(),
-                            embedding.len(),
-                            "",
+            let vector = match lease {
+                Some(lease) => {
+                    let primary = self
+                        .vector_state
+                        .per_index_config
+                        .lock_or_recover()
+                        .get(&vector_key)
+                        .cloned();
+                    let mutation = VectorSourceMutation::Upsert {
+                        document_id: id.to_owned(),
+                        vector: embedding.to_vec(),
+                        ordinal: history.ordinal_of(vector_collection),
+                    };
+                    Some(
+                        PreparedVectorSource::prepare(
+                            Arc::clone(&self.vector_state),
+                            lease,
+                            vector_key,
+                            vec![mutation],
+                            primary,
                         )
-                        .await,
-                        "vector insert (with document)",
-                        vector_collection,
-                        id,
+                        .await?,
                     )
-                    .map_err(NodeDbError::storage)?;
                 }
+                None => None,
+            };
 
-                self.update_memory_stats();
+            let Some(mut source) = history
+                .prepare_many(&self.query_engine, &collections)
+                .await?
+            else {
+                return Err(NodeDbError::from(LiteError::Corrupted {
+                    detail: format!(
+                        "document put into '{doc_collection}' lost its native candidate"
+                    ),
+                }));
+            };
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if with_vector
+                && sync_doc
+                && let Some(queue) = &self.vector_outbound
+            {
+                use crate::sync::outbound::vector::{PendingVectorInsert, PendingVectorOperation};
+                let batch = queue
+                    .prepare_entries(vec![PendingVectorOperation::Insert {
+                        key: Vec::new(),
+                        entry: PendingVectorInsert {
+                            batch_id: 0,
+                            collection: vector_collection.into(),
+                            id: id.into(),
+                            vector: embedding.to_vec(),
+                            dim: embedding.len(),
+                            field_name: String::new(),
+                            seq: 0,
+                        },
+                    }])
+                    .await?;
+                source
+                    .native_queues
+                    .push(crate::storage::prepared_outbound::PreparedOutboundBatch::Vector(batch));
             }
 
+            match vector {
+                Some(mut vector) => {
+                    source.writes.extend(vector.take_writes());
+                    source.retained_guards.push(Box::new(vector.retain_lease()));
+                    source.with_publication(vector).execute().await?;
+                    self.update_memory_stats();
+                }
+                None => source.execute().await?,
+            }
             Ok(())
         }
         .await;
         guard.finish(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::vector::VectorIndexKey;
+    use crate::nodedb::LockExt;
+    use crate::{LiteConfig, NodeDbLite, PagedbStorageMem};
+    use nodedb_client::NodeDb;
+    use nodedb_types::document::Document;
+    use nodedb_types::value::Value;
+
+    #[tokio::test]
+    async fn single_puts_grow_the_live_graph_in_place() {
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        let db = NodeDbLite::open_with_config(
+            storage,
+            LiteConfig {
+                auto_flush_ms: 0,
+                sync_enabled: false,
+                ..LiteConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let key = VectorIndexKey::new("docs", "");
+        crate::engine::vector::REBUILDS.with(|count| count.set(0));
+        for n in 0..16usize {
+            let id = format!("doc{n}");
+            let mut doc = Document::new(&id);
+            doc.set("body", Value::String(id.clone()));
+            db.document_put_with_vector("docs", doc, "docs", &id, &[n as f32, 1.0])
+                .await
+                .unwrap();
+            let nodes = db
+                .vector_state
+                .hnsw_indices
+                .lock_or_recover()
+                .get(&key)
+                .map(|index| index.len());
+            assert_eq!(nodes, Some(n + 1));
+        }
+        assert_eq!(
+            crate::engine::vector::REBUILDS.with(std::cell::Cell::get),
+            0,
+            "a single put applies to the live graph and never rebuilds it"
+        );
+        let hits = db
+            .vector_search("docs", &[15.0, 1.0], 1, None, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.first().map(|hit| hit.id.as_str()), Some("doc15"));
     }
 }

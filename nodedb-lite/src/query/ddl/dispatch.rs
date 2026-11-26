@@ -54,6 +54,46 @@ pub(super) fn wants_bitemporal(options: &[(String, String)], flags: &[String]) -
     })
 }
 
+/// The statement prefixes [`LiteQueryEngine::try_handle_ddl`] claims before it parses.
+const CLAIMED_PREFIXES: &[&str] = &[
+    "CREATE MATERIALIZED VIEW ",
+    "DROP MATERIALIZED VIEW ",
+    "CREATE CONTINUOUS AGGREGATE ",
+    "DROP CONTINUOUS AGGREGATE ",
+    "SHOW CONTINUOUS AGGREGATES",
+    "CREATE TIMESERIES ",
+    "CONVERT ",
+];
+
+/// Whether `sql` belongs to the DDL dispatcher rather than the planner.
+///
+/// It matches every family [`LiteQueryEngine::try_handle_ddl`] recognizes,
+/// and runs nothing. A transaction block refuses each such statement unless
+/// it only reads.
+pub(in crate::query) fn claims_ddl(sql: &str) -> bool {
+    if super::search_index::parse_search_index_ddl(sql).is_some()
+        || super::sorted_index::parse_sorted_index_sql(sql).is_some()
+    {
+        return true;
+    }
+    let upper = sql.trim().to_uppercase();
+    if CLAIMED_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        || (upper.starts_with("ALTER TABLE ") && upper.contains("ADD "))
+    {
+        return true;
+    }
+    matches!(
+        nodedb_sql::ddl_ast::parse(sql),
+        Some(Err(_))
+            | Some(Ok(NodedbStatement::Collection(_)))
+            | Some(Ok(NodedbStatement::Misc(
+                MiscStmt::CreateSpatialRefSys { .. } | MiscStmt::DropSpatialRefSys { .. }
+            )))
+    )
+}
+
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Intercept DDL statements before passing them to the general planner.
     ///

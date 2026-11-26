@@ -4,9 +4,14 @@
 //! writes with secondary-index maintenance (vector, spatial, text, B-tree)
 //! and HTAP materialized-view replication.
 
+use std::sync::Arc;
+
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::strict::crud::duplicate_primary_key;
+use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::nodedb::core::types::NodeDbLite;
+use crate::query::document_ops::unit::{StrictCommitLocks, StrictVectorWrites, commit_strict_unit};
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -14,6 +19,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Insert a row into a strict collection and update secondary indexes:
     /// geometry, vector, and text columns.
+    ///
+    /// The row, its history, its index entries, its derived text and its
+    /// VECTOR column sources commit in one storage batch.
     ///
     /// The row's geometries are indexed under the guard of their SRID
     /// check, before the row is stored. A concurrent writer in another SRID
@@ -36,14 +44,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(NodeDbError::storage)?;
             let geometries =
                 crate::engine::index_integration::row_geometries(&schema.columns, values, &crs)?;
+            let engine = &self.query_engine;
+            let locks =
+                StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
+            let mut source = PreparedStrictUnit::begin(Arc::clone(&self.strict), collection)?;
 
             // An entry indexed for a stored key would replace that row's
             // entry, so the duplicate refusal comes first.
-            if !geometries.is_empty() {
-                self.strict
-                    .refuse_stored_key(collection, values)
-                    .await
-                    .map_err(NodeDbError::storage)?;
+            let key = source.key_from_row(values).map_err(NodeDbError::storage)?;
+            if source
+                .read(&key)
+                .await
+                .map_err(NodeDbError::storage)?
+                .is_some()
+            {
+                return Err(NodeDbError::storage(duplicate_primary_key(collection)));
             }
             let pending = crate::engine::index_integration::PendingGeometries::index(
                 collection,
@@ -52,29 +67,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 &self.spatial,
                 &crs,
             )?;
-            self.strict
-                .insert(collection, values)
+            source
+                .put(values, StrictPutMode::Insert { if_absent: false })
                 .await
                 .map_err(NodeDbError::storage)?;
-            pending.keep();
-
-            if !schema.bitemporal {
-                crate::engine::index_integration::index_row_text(
-                    collection,
-                    &row_id,
-                    &schema.columns,
-                    values,
-                    &self.fts_state.manager,
-                )?;
-            }
-            crate::engine::index_integration::index_row_vectors(
-                &self.vector_state,
+            commit_strict_unit(
+                engine,
+                guard.permit(),
                 collection,
-                &row_id,
-                &schema.columns,
-                values,
+                source,
+                locks,
+                StrictVectorWrites::Rows,
             )
             .await?;
+            pending.keep();
 
             // Replicate to materialized columnar views (HTAP CDC).
             self.htap
@@ -87,7 +93,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         guard.finish(result)
     }
 
-    /// Delete a row from a strict collection and clean up text indexes.
+    /// Delete a row from a strict collection and clean up its indexes.
+    ///
+    /// The row, its history end, its index entries, its derived text and its
+    /// VECTOR column sources commit in one storage batch.
     pub async fn strict_delete(
         &self,
         collection: &str,
@@ -104,20 +113,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .strict
                 .storage_id_for_key(collection, pk)
                 .map_err(NodeDbError::storage)?;
-
-            // Remove text and vector index entries before deleting the row.
-            if !schema.bitemporal {
-                crate::engine::index_integration::deindex_row_text(
-                    collection,
-                    &row_id,
-                    &self.fts_state.manager,
-                )?;
-            }
-            crate::engine::index_integration::deindex_row_vectors(
-                &self.vector_state,
+            let engine = &self.query_engine;
+            let locks =
+                StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
+            let mut source = PreparedStrictUnit::begin(Arc::clone(&self.strict), collection)?;
+            let key = source.key_from_value(pk).map_err(NodeDbError::storage)?;
+            let deleted = source
+                .delete(&key)
+                .await
+                .map_err(NodeDbError::storage)?
+                .is_some();
+            commit_strict_unit(
+                engine,
+                guard.permit(),
                 collection,
-                &row_id,
-                &schema.columns,
+                source,
+                locks,
+                StrictVectorWrites::Rows,
             )
             .await?;
 
@@ -126,11 +138,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .replicate_delete(collection, pk, &self.columnar)
                 .await?;
 
-            let deleted = self
-                .strict
-                .delete(collection, pk)
-                .await
-                .map_err(NodeDbError::storage)?;
             // The R-tree entries leave once the row is gone, so no entry
             // outlives its row.
             if deleted {
@@ -193,9 +200,40 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     crs.fork(),
                 )?;
                 let _index_lease = prepared.retain_lease();
-                columnar
-                    .commit_prepared(&collection, prepared, std::slice::from_ref(&values))
+                // The row and its vector columns commit in one batch.
+                let mut vectors =
+                    crate::engine::vector::prepared_source::PreparedVectorGroup::begin(
+                        &vector_state,
+                    )
+                    .await;
+                crate::engine::index_integration::stage_row_vectors(
+                    &mut vectors,
+                    &collection,
+                    &row_id,
+                    &schema.columns,
+                    &values,
+                )
+                .await?;
+                let (vector_writes, vector_sources, vector_lease) = vectors.into_parts();
+                let source = columnar
+                    .prepare_source_commit(
+                        &collection,
+                        prepared,
+                        std::slice::from_ref(&values),
+                        vector_writes,
+                    )
                     .await?;
+                crate::storage::source_commit::OwnedPreparedSource {
+                    storage: source.storage,
+                    registry: source.registry,
+                    writes: source.writes,
+                    publication: (source.publication, vector_sources),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    queues: source.queues,
+                    guards: vec![Box::new(source.lease), Box::new(vector_lease)],
+                }
+                .execute()
+                .await?;
                 pending.keep();
                 crate::engine::index_integration::index_row_text(
                     &collection,
@@ -204,14 +242,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     &values,
                     &fts_state.manager,
                 )?;
-                crate::engine::index_integration::index_row_vectors(
-                    &vector_state,
-                    &collection,
-                    &row_id,
-                    &schema.columns,
-                    &values,
-                )
-                .await?;
                 crate::engine::index_integration::index_geohash(
                     &collection,
                     &row_id,
@@ -233,6 +263,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// Used during sync: a remote delta specifies field changes for a row.
     /// This reads the current tuple, patches the fields, and writes back.
+    /// The row, its index entries, its derived text and its VECTOR column
+    /// sources commit in one storage batch.
     pub async fn strict_crdt_patch(
         &self,
         collection: &str,
@@ -244,11 +276,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let schema = self.strict.schema(collection).ok_or_else(|| {
                 NodeDbError::storage(format!("strict collection '{collection}' not found"))
             })?;
+            let engine = &self.query_engine;
+            let locks =
+                StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
+            let mut source = PreparedStrictUnit::begin(Arc::clone(&self.strict), collection)?;
 
             // Read existing tuple.
-            let existing = self
-                .strict
-                .get(collection, pk)
+            let old_key = source.key_from_value(pk).map_err(NodeDbError::storage)?;
+            let existing = source
+                .read(&old_key)
                 .await
                 .map_err(NodeDbError::storage)?
                 .ok_or_else(|| NodeDbError::storage("row not found for CRDT patch"))?;
@@ -267,7 +303,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             )
             .map_err(NodeDbError::storage)?;
 
-            // Decode patched tuple back to values and update.
+            // Decode patched tuple back to values.
             let decoder = nodedb_strict::TupleDecoder::new(&schema);
             let new_values = decoder
                 .extract_all(&patched)
@@ -279,6 +315,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .strict
                 .storage_id_for_row(collection, &new_values)
                 .map_err(NodeDbError::storage)?;
+            let new_key = source
+                .key_from_row(&new_values)
+                .map_err(NodeDbError::storage)?;
+            // A patch that changes the primary key moves the row to its new key.
+            if new_key != old_key
+                && source
+                    .read(&new_key)
+                    .await
+                    .map_err(NodeDbError::storage)?
+                    .is_some()
+            {
+                return Err(NodeDbError::storage(duplicate_primary_key(collection)));
+            }
             let pending = crate::engine::spatial::row_patch::PendingGeometryPatch::index(
                 collection,
                 &row_id,
@@ -288,25 +337,31 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 &self.spatial,
                 self.query_engine.crs_context(),
             )?;
-
-            // Write back via the standard update path.
-            self.strict
-                .update_by_values(collection, pk, &new_values)
-                .await
-                .map_err(NodeDbError::storage)?;
-            pending.keep();
-
-            // Re-index the patched row's text so no pre-patch term keeps matching.
-            if !schema.bitemporal {
-                crate::engine::index_integration::index_row_text(
-                    collection,
-                    &row_id,
-                    &schema.columns,
-                    &new_values,
-                    &self.fts_state.manager,
-                )?;
+            if new_key == old_key {
+                source
+                    .put(&new_values, StrictPutMode::Update)
+                    .await
+                    .map_err(NodeDbError::storage)?;
+            } else {
+                source
+                    .delete(&old_key)
+                    .await
+                    .map_err(NodeDbError::storage)?;
+                source
+                    .put(&new_values, StrictPutMode::Insert { if_absent: false })
+                    .await
+                    .map_err(NodeDbError::storage)?;
             }
-
+            commit_strict_unit(
+                engine,
+                guard.permit(),
+                collection,
+                source,
+                locks,
+                StrictVectorWrites::Rows,
+            )
+            .await?;
+            pending.keep();
             Ok(())
         }
         .await;

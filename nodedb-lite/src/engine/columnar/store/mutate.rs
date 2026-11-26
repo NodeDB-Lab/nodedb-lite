@@ -98,7 +98,14 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             });
         }
         let mut written = Vec::with_capacity(rows.len());
-        for (key, values) in rows {
+        for (key, mut values) in rows {
+            super::reserved_cells::stamp_audit_cells(
+                state.mutation.schema(),
+                state.bitemporal,
+                collection,
+                &mut values,
+                stamp,
+            )?;
             match state.mutation.update(&key, &values, None, stamp) {
                 Ok(_) => {
                     state.memtable_changed();

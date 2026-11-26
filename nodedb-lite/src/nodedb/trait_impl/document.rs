@@ -28,7 +28,6 @@ use crate::engine::document::history::value::DecodedVersion;
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::{loro_fields, loro_value_to_document};
-use crate::runtime::now_millis_i64;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -105,8 +104,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     )
                     .map_err(NodeDbError::storage)?;
             }
+            // The put replaces the whole document, so the row is valid for all time.
             history
-                .record_with_valid_time(&self.query_engine, collection, now_millis_i64(), i64::MAX)
+                .record(&self.query_engine, collection, [doc_id.as_str()])
                 .await
                 .map_err(NodeDbError::storage)?;
 
@@ -145,7 +145,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .map_err(NodeDbError::storage)?;
             }
             history
-                .record_with_valid_time(&self.query_engine, collection, now_millis_i64(), i64::MAX)
+                .record(&self.query_engine, collection, [id])
                 .await
                 .map_err(NodeDbError::storage)?;
             Ok(())
@@ -260,22 +260,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         .await;
         guard.finish(result)
-    }
-}
-
-impl<S: StorageEngine> NodeDbLite<S> {
-    /// For a bitemporal write, hold off any index build reading the
-    /// collection's history until the write — CRDT row and history version —
-    /// is complete. `None` for any other write.
-    pub(super) async fn hold_bitemporal_build(
-        &self,
-        bitemporal: bool,
-    ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-        if bitemporal {
-            Some(self.query_engine.indexes.bitemporal_build.read().await)
-        } else {
-            None
-        }
     }
 }
 
@@ -409,5 +393,112 @@ mod tests {
                 ("c".to_string(), None, None),
             ]
         );
+    }
+
+    async fn bitemporal_db() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        let db = NodeDbLite::open(storage).await.unwrap();
+        db.execute_sql("CREATE COLLECTION docs WITH (bitemporal=true)", &[])
+            .await
+            .unwrap();
+        db
+    }
+
+    fn body(id: &str, text: &str) -> Document {
+        let mut doc = Document::new(id);
+        doc.set("body", Value::String(text.into()));
+        doc
+    }
+
+    /// Whether `id` is visible at valid time `vt` in the current version.
+    async fn visible_at(db: &NodeDbLite<PagedbStorageMem>, id: &str, vt: i64) -> bool {
+        db.document_get_as_of("docs", id, None, Some(vt))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    /// A put with no bounds is valid for all time, `[i64::MIN, i64::MAX)`,
+    /// so it is visible at a valid time before the put ran.
+    #[tokio::test]
+    async fn a_plain_put_is_valid_for_all_time() {
+        let db = bitemporal_db().await;
+        db.document_put("docs", body("a", "plain")).await.unwrap();
+        for vt in [i64::MIN, -1, 0, 1_000, i64::MAX - 1] {
+            assert!(visible_at(&db, "a", vt).await, "valid time {vt}");
+        }
+    }
+
+    /// A plain put replaces the whole document, so it replaces a bounded
+    /// interval with all time.
+    #[tokio::test]
+    async fn a_plain_put_over_a_bounded_row_restores_all_time() {
+        let db = bitemporal_db().await;
+        db.document_put_with_valid_time("docs", body("a", "bounded"), Some(100), Some(200))
+            .await
+            .unwrap();
+        assert!(!visible_at(&db, "a", 50).await);
+        db.document_put("docs", body("a", "plain")).await.unwrap();
+        assert!(visible_at(&db, "a", 50).await);
+        assert!(visible_at(&db, "a", 250).await);
+    }
+
+    /// A vector merge keeps the row's fields, so it keeps the row's stored
+    /// interval too.
+    #[tokio::test]
+    async fn a_vector_merge_keeps_the_stored_interval() {
+        let db = bitemporal_db().await;
+        db.document_put_with_valid_time("docs", body("a", "bounded"), Some(100), Some(200))
+            .await
+            .unwrap();
+        db.vector_insert("docs", "a", &[1.0, 0.0], None)
+            .await
+            .unwrap();
+        assert!(visible_at(&db, "a", 150).await);
+        assert!(!visible_at(&db, "a", 50).await);
+        assert!(!visible_at(&db, "a", 250).await);
+        let row = db
+            .document_get_as_of("docs", "a", None, Some(150))
+            .await
+            .unwrap()
+            .expect("the merged row is current at 150");
+        assert_eq!(row.get("body"), Some(&Value::String("bounded".into())));
+    }
+
+    /// A vector merge onto a row with no version starts it at all time.
+    #[tokio::test]
+    async fn a_vector_merge_onto_a_new_row_is_valid_for_all_time() {
+        let db = bitemporal_db().await;
+        db.vector_insert("docs", "a", &[1.0, 0.0], None)
+            .await
+            .unwrap();
+        assert!(visible_at(&db, "a", 0).await);
+        assert!(visible_at(&db, "a", i64::MIN).await);
+    }
+
+    /// `document_put_with_vector` replaces the document, so the row takes
+    /// all time even over a bounded interval.
+    #[tokio::test]
+    async fn a_put_with_vector_restores_all_time() {
+        let db = bitemporal_db().await;
+        db.document_put_with_valid_time("docs", body("a", "bounded"), Some(100), Some(200))
+            .await
+            .unwrap();
+        db.document_put_with_vector("docs", body("a", "replaced"), "docs", "a", &[1.0, 0.0])
+            .await
+            .unwrap();
+        assert!(visible_at(&db, "a", 50).await);
+        assert!(visible_at(&db, "a", 250).await);
+    }
+
+    /// A delete ends the row at every valid time.
+    #[tokio::test]
+    async fn a_delete_hides_the_row_at_every_valid_time() {
+        let db = bitemporal_db().await;
+        db.document_put("docs", body("a", "plain")).await.unwrap();
+        db.document_delete("docs", "a").await.unwrap();
+        for vt in [i64::MIN, 0, i64::MAX - 1] {
+            assert!(!visible_at(&db, "a", vt).await, "valid time {vt}");
+        }
     }
 }

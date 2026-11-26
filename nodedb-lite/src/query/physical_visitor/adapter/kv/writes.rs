@@ -274,9 +274,17 @@ pub(super) fn truncate<'a, S: StorageEngine + 'a>(
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     let col = collection.clone();
     Ok(Box::pin(async move {
-        let result = kv_ops::sync_capture::truncate_recorded(engine, col.as_str()).await?;
-        crate::query::truncate::restart_identity(engine, col.as_str(), restart_identity);
-        Ok(result)
+        crate::query::txn::truncate::stage::truncate(
+            engine,
+            None,
+            crate::query::txn::truncate::stage::TruncateTarget {
+                collection: col.as_str(),
+                engine: nodedb_sql::types::query::EngineType::KeyValue,
+                mode: crate::engine::columnar::TruncateMode::at_now(),
+                restart_identity,
+            },
+        )
+        .await
     }))
 }
 

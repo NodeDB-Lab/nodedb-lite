@@ -17,7 +17,9 @@ use crate::storage::engine::StorageEngine;
 
 use super::remote_intervals::RowIntervals;
 
-/// The resolved valid interval of every row one statement writes.
+/// The resolved valid interval of every row one statement or one
+/// transaction block writes.
+#[derive(Clone)]
 pub(crate) struct RowValidTimes {
     collection: String,
     keeps_history: bool,
@@ -83,6 +85,11 @@ impl RowValidTimes {
     /// Row `id` is deleted. A later write of it in the statement starts
     /// from all time.
     pub(crate) fn end(&mut self, id: &str) {
+        self.all_time(id);
+    }
+
+    /// Row `id` is valid for all time, as a whole-document put makes it.
+    pub(crate) fn all_time(&mut self, id: &str) {
         if self.keeps_history {
             let all = ValidTimeBounds::ALL_TIME;
             self.resolved

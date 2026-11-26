@@ -8,6 +8,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::msgpack_helpers::{write_array_header, write_bin};
+use crate::query::txn::kv::StagedState;
 use crate::storage::engine::StorageEngine;
 
 // ─── Encoding helpers ────────────────────────────────────────────────────────
@@ -63,6 +64,19 @@ pub async fn kv_get<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
+    // Inside a block, a key the block wrote reads its staged entry.
+    match crate::query::txn::kv::scoped_live(&rkey)? {
+        StagedState::Value { body, .. } => {
+            return Ok(QueryResult {
+                columns: vec!["key".into(), "value".into()],
+                rows: vec![vec![Value::Bytes(key.to_vec()), Value::Bytes(body)]],
+                rows_affected: 0,
+                command: None,
+            });
+        }
+        StagedState::Deleted => return Ok(QueryResult::empty()),
+        StagedState::Unstaged => {}
+    }
     let stored = engine
         .storage
         .get(Namespace::Kv, &rkey)
@@ -244,15 +258,25 @@ pub async fn kv_scan<S: StorageEngine>(
     // stops at the collection's end instead of reading later collections.
     let mut end = collection.as_bytes().to_vec();
     end.push(1);
+    // Inside a block that wrote the collection, its staged entries merge
+    // over the published ones. Each staged delete can hide one published
+    // entry, so the read takes that many more.
+    let staged = match crate::query::txn::kv::scoped_block() {
+        Some(block) => block.kv_staged(collection)?,
+        None => None,
+    };
+    let limit = staged
+        .as_ref()
+        .map_or(count, |staged| count.saturating_add(staged.len()));
     let entries = engine
         .storage
-        .scan_range_bounded(Namespace::Kv, Some(&start), Some(&end), Some(count))
+        .scan_range_bounded(Namespace::Kv, Some(&start), Some(&end), Some(limit))
         .await
         .map_err(|e| LiteError::Storage {
             detail: e.to_string(),
         })?;
 
-    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(count.min(entries.len()));
+    let mut found: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(count.min(entries.len()));
     for (composite_key, raw_value) in &entries {
         let Some((coll, user_key_bytes)) = split_kv_key(composite_key) else {
             continue;
@@ -266,17 +290,20 @@ pub async fn kv_scan<S: StorageEngine>(
         if is_expired(deadline) {
             continue;
         }
-        if let Some(pattern) = match_pattern {
-            let key_str = String::from_utf8_lossy(user_key_bytes);
-            if !glob_matches(pattern, &key_str) {
-                continue;
-            }
-        }
-        rows.push(vec![
-            Value::Bytes(user_key_bytes.to_vec()),
-            Value::Bytes(user_bytes.to_vec()),
-        ]);
+        found.push((user_key_bytes.to_vec(), user_bytes.to_vec()));
     }
+    if let Some(staged) = &staged {
+        found = staged.overlay(found)?;
+        found.retain(|(key, _)| key.as_slice() >= cursor);
+    }
+    if let Some(pattern) = match_pattern {
+        found.retain(|(key, _)| glob_matches(pattern, &String::from_utf8_lossy(key)));
+    }
+    found.truncate(count);
+    let rows = found
+        .into_iter()
+        .map(|(key, body)| vec![Value::Bytes(key), Value::Bytes(body)])
+        .collect();
 
     Ok(QueryResult {
         columns: vec!["key".into(), "value".into()],

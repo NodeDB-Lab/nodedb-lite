@@ -66,6 +66,53 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         Ok(())
     }
 
+    /// Truncate the candidate `prepared` of `collection` in place, with every
+    /// row it already staged. Returns the flushed segments the clear retired.
+    ///
+    /// A transaction block calls it on its own candidate. The candidate's
+    /// derived effects drop, since the block's COMMIT clears every overlay
+    /// of the collection before the candidate's later effects publish.
+    pub(crate) async fn truncate_candidate(
+        &self,
+        collection: &str,
+        prepared: &mut PreparedColumnarMutation,
+        mode: TruncateMode,
+    ) -> Result<Vec<u32>, LiteError> {
+        let segments = if prepared.candidate.is_bitemporal() && !mode.erase_history {
+            let pk_idx = prepared
+                .candidate
+                .mutation
+                .schema()
+                .columns
+                .iter()
+                .position(|column| column.primary_key)
+                .unwrap_or(0);
+            let rows = prepared
+                .current_rows(self.storage.as_ref(), collection)
+                .await?;
+            for row in rows {
+                let pk = row.get(pk_idx).cloned().unwrap_or(Value::Null);
+                prepared
+                    .candidate
+                    .mutation
+                    .delete(&pk, mode.stamp)
+                    .map_err(|error| LiteError::BadRequest {
+                        detail: error.to_string(),
+                    })?;
+            }
+            Vec::new()
+        } else {
+            drop(prepared.candidate.mutation.truncate());
+            std::mem::take(&mut prepared.candidate.segments)
+        };
+        prepared.candidate.memtable_changed();
+        prepared.discard_effects();
+        Ok(segments
+            .into_iter()
+            .map(|segment| segment.blob_id)
+            .collect())
+    }
+
     pub(crate) async fn prepare_truncate(
         &self,
         collection: &str,
@@ -148,6 +195,17 @@ mod tests {
         vec![Value::Integer(i), Value::Integer(i * 10)]
     }
 
+    /// A row for a bitemporal collection: null audit cells, then `id` and `v`.
+    fn audited_row(i: i64) -> Vec<Value> {
+        vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Integer(i),
+            Value::Integer(i * 10),
+        ]
+    }
+
     fn mode(stamp: i64, erase_history: bool) -> TruncateMode {
         TruncateMode {
             stamp,
@@ -213,8 +271,14 @@ mod tests {
         use nodedb_columnar::VersionCut;
 
         let engine = engine(true).await;
-        engine.insert("t", &row(1), 10).await.expect("insert");
-        engine.insert("t", &row(2), 11).await.expect("insert");
+        engine
+            .insert("t", &audited_row(1), 10)
+            .await
+            .expect("insert");
+        engine
+            .insert("t", &audited_row(2), 11)
+            .await
+            .expect("insert");
         assert_eq!(
             engine
                 .truncate("t", mode(20, false))

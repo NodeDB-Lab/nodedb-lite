@@ -42,6 +42,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         profile: ColumnarProfile,
         bitemporal: bool,
     ) -> Result<(), LiteError> {
+        let schema = super::reserved_cells::with_audit_columns(schema, bitemporal)?;
         self.commits.check_available()?;
         let catalog_lease = Arc::new(self.catalog_lease().await?);
         self.commits.check_available()?;

@@ -21,7 +21,8 @@ pub(super) struct ControlledStorage {
     pub reject_backing: Arc<AtomicBool>,
     pub reject_config: Arc<AtomicBool>,
     pub reject_graph: Arc<AtomicBool>,
-    pub reject_source_checkpoint: Arc<AtomicBool>,
+    /// Fails the next receipt-bearing batch that carries a vector config: one vector source commit.
+    pub reject_source_commit: Arc<AtomicBool>,
 }
 
 impl ControlledStorage {
@@ -31,7 +32,7 @@ impl ControlledStorage {
             reject_backing: Arc::default(),
             reject_config: Arc::default(),
             reject_graph: Arc::default(),
-            reject_source_checkpoint: Arc::default(),
+            reject_source_commit: Arc::default(),
         }
     }
 }
@@ -114,9 +115,9 @@ impl StorageEngine for ControlledStorage {
         let config = ops.iter().any(|op| matches!(op, WriteOp::Put { ns: Namespace::Vector, key, .. } if key.starts_with(b"vc:")));
         let graph = ops.iter().any(|op| matches!(op, WriteOp::Put { ns: Namespace::Vector, key, .. } if key.starts_with(b"hnsw:")));
         let receipt = ops.iter().any(|op| matches!(op, WriteOp::Put { ns: Namespace::Meta, key, .. } if key == b"source_commit_receipt"));
-        if graph && receipt && self.reject_source_checkpoint.swap(false, Ordering::SeqCst) {
+        if config && receipt && self.reject_source_commit.swap(false, Ordering::SeqCst) {
             return Err(LiteError::Storage {
-                detail: "controlled vector source checkpoint write error".into(),
+                detail: "controlled vector source commit write error".into(),
             });
         }
         if (config && self.reject_config.swap(false, Ordering::SeqCst))

@@ -418,7 +418,17 @@ mod tests {
         // Insert and flush a row so a segment exists.
         engine
             .columnar
-            .insert("events", &[Value::Integer(1), Value::Integer(100)], 1_000)
+            .insert(
+                "events",
+                &[
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Integer(1),
+                    Value::Integer(100),
+                ],
+                1_000,
+            )
             .await
             .unwrap();
         engine.columnar.flush_collection("events").await.unwrap();

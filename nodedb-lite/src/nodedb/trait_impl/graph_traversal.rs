@@ -93,6 +93,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     direction,
                     filter: edge_filter,
                     destination: None,
+                    staged: None,
                 },
             )?;
             let nodes = result
@@ -177,6 +178,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 direction: Direction::Out,
                 filter: edge_filter,
                 destination: Some(to.as_str()),
+                staged: None,
             },
         )?;
         if !result.nodes.iter().any(|(node, _)| node == to.as_str()) {

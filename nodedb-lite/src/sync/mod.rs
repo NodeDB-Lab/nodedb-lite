@@ -27,7 +27,6 @@ pub use compensation::{CompensationEvent, CompensationHandler, CompensationRegis
 pub use delegate::SyncDelegate;
 pub use delegate_catch_up::SyncCatchUpDelegate;
 pub use flow_control::{FlowControlConfig, FlowController, SyncMetrics, SyncMetricsSnapshot};
-pub(crate) use outbound::reconcile_outbound_enqueue;
 pub use outbound::{
     ColumnarOutbound, DurableOutboundQueue, FtsOutbound, FtsPreparedBatch, KvOutbound,
     PendingColumnarBatch, PendingFtsDelete, PendingFtsIndex, PendingFtsOperation, PendingKvOp,

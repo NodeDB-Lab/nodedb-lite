@@ -14,6 +14,9 @@ use std::sync::Arc;
 
 fn row(a: &str, b: &str, amount: i64) -> Vec<Value> {
     vec![
+        Value::Null,
+        Value::Null,
+        Value::Null,
         Value::String(a.into()),
         Value::String(b.into()),
         Value::Integer(amount),
@@ -151,7 +154,24 @@ async fn inserted_postimages_and_effects_keep_native_values_and_original_offsets
         .create_collection("c", schema, ColumnarProfile::Plain, true)
         .await
         .expect("collection");
-    let row = |id, amount| vec![Value::Integer(id), Value::Integer(amount)];
+    let row = |id, amount| {
+        vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Integer(id),
+            Value::Integer(amount),
+        ]
+    };
+    let stored = |stamp, id, amount| {
+        vec![
+            Value::Integer(stamp),
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Integer(id),
+            Value::Float(amount),
+        ]
+    };
     engine
         .insert("c", &row(1, 1), 10)
         .await
@@ -166,13 +186,7 @@ async fn inserted_postimages_and_effects_keep_native_values_and_original_offsets
             Some(100),
         )
         .expect("insert rows");
-    assert_eq!(
-        actual,
-        vec![
-            vec![Value::Integer(2), Value::Float(3.0)],
-            vec![Value::Integer(3), Value::Float(5.0)]
-        ]
-    );
+    assert_eq!(actual, vec![stored(101, 2, 3.0), stored(103, 3, 5.0)]);
     assert_eq!(
         candidate
             .effects
@@ -192,13 +206,7 @@ async fn inserted_postimages_and_effects_keep_native_values_and_original_offsets
     let repeated = candidate
         .insert_rows("c", vec![row(2, 6), row(2, 7)], false, false, Some(200))
         .expect("repeated rows");
-    assert_eq!(
-        repeated,
-        vec![
-            vec![Value::Integer(2), Value::Float(6.0)],
-            vec![Value::Integer(2), Value::Float(7.0)]
-        ]
-    );
+    assert_eq!(repeated, vec![stored(200, 2, 6.0), stored(201, 2, 7.0)]);
     assert_eq!(candidate.effects[2].ordinal, 200);
     assert_eq!(candidate.effects[3].ordinal, 201);
     assert_eq!(candidate.effects[2].values, Some(repeated[0].clone()));

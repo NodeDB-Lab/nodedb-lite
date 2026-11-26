@@ -9,9 +9,17 @@ use nodedb_types::{DatabaseId, TenantId};
 
 use super::*;
 use crate::engine::fts::FtsCollectionManager;
+use crate::engine::vector::prepared_source::PreparedVectorGroup;
+use crate::engine::vector::{VectorIndexKey, VectorState};
+use crate::runtime::next_system_ordinal;
 
 fn crs() -> CrsContext<'static> {
     CrsContext::builtin_only()
+}
+
+/// A commit registry for vector index writes that run without a database.
+fn registry() -> Arc<crate::engine::fts::critical::CriticalCommits> {
+    Arc::new(crate::engine::fts::critical::CriticalCommits::default())
 }
 
 /// Build a real, uncapped governor for these index-integration tests.
@@ -142,8 +150,37 @@ fn vector_columns() -> Vec<ColumnDef> {
     ]
 }
 
+fn row_object(columns: &[ColumnDef], values: &[Value]) -> Value {
+    Value::Object(
+        columns
+            .iter()
+            .zip(values)
+            .map(|(column, value)| (column.name.clone(), value.clone()))
+            .collect(),
+    )
+}
+
+/// Stage `before` to `after` for row "1" and commit it alone.
+async fn commit_row_change(
+    state: &Arc<VectorState<crate::storage::pagedb_storage::PagedbStorageMem>>,
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> Result<(), LiteError> {
+    let columns = vector_columns();
+    let mut group = PreparedVectorGroup::begin(state).await;
+    let change = RowVectorChange {
+        collection: "test",
+        row_id: "1",
+        columns: &columns,
+        before,
+        after,
+    };
+    stage_row_vector_change(&mut group, &**state, change, next_system_ordinal()).await?;
+    group.commit(registry()).await
+}
+
 #[tokio::test]
-async fn index_row_vectors_indexes_binds_and_deindexes() {
+async fn staged_row_vectors_index_bind_and_deindex() {
     let state = vector_state().await;
     let values = vec![
         Value::Integer(1),
@@ -153,8 +190,9 @@ async fn index_row_vectors_indexes_binds_and_deindexes() {
             Value::Float(3.0),
         ]),
     ];
+    let row = row_object(&vector_columns(), &values);
 
-    index_row_vectors(&state, "test", "1", &vector_columns(), &values)
+    commit_row_change(&state, None, Some(&row))
         .await
         .expect("index update must succeed");
     {
@@ -174,7 +212,7 @@ async fn index_row_vectors_indexes_binds_and_deindexes() {
         Some("1")
     );
 
-    deindex_row_vectors(&state, "test", "1", &vector_columns())
+    commit_row_change(&state, Some(&row), None)
         .await
         .expect("deindex must succeed");
     let hnsw = state.hnsw_indices.lock().expect("lock");
@@ -186,13 +224,14 @@ async fn index_row_vectors_indexes_binds_and_deindexes() {
 }
 
 #[tokio::test]
-async fn index_row_vectors_refuses_a_value_of_the_wrong_width() {
+async fn staged_row_vectors_refuse_a_value_of_the_wrong_width() {
     let state = vector_state().await;
     let values = vec![
         Value::Integer(1),
         Value::Array(vec![Value::Float(1.0), Value::Float(2.0)]),
     ];
-    let err = index_row_vectors(&state, "test", "1", &vector_columns(), &values)
+    let row = row_object(&vector_columns(), &values);
+    let err = commit_row_change(&state, None, Some(&row))
         .await
         .expect_err("a 2-wide value in a 3-wide column must fail");
     assert!(matches!(err, LiteError::DataException { .. }), "{err:?}");

@@ -138,14 +138,6 @@ impl IndexSpans {
                 .sum::<usize>()
     }
 
-    pub(crate) fn node_capacity(&self) -> usize {
-        self.spans
-            .keys()
-            .map(|node| *node as usize + 1)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Number of spans held.
     pub fn len(&self) -> usize {
         self.spans.len()

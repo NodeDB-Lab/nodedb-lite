@@ -189,9 +189,8 @@ pub(crate) async fn load_collection<S: StorageEngine>(
 /// rebuild cannot silently change how distances are computed. It is taken BY
 /// VALUE rather than as an `&HnswIndex` because the index holds a `RefCell`
 /// arena — borrowing it across this `await` would make every calling future
-/// non-`Send`. When it is `None` (nothing to replace) the params default
-/// exactly as `resident::lock_after_source_write` sets them on a first
-/// insert. Returns `None` when the collection has no durable vectors.
+/// non-`Send`. When it is `None` (nothing to replace) the params take their
+/// defaults. Returns `None` when the collection has no durable vectors.
 pub(crate) async fn rebuild_index<S: StorageEngine>(
     storage: &S,
     collection: &crate::engine::vector::VectorIndexKey,

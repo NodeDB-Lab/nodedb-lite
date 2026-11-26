@@ -16,8 +16,10 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
-use crate::engine::fts::manager::CutScope;
-use crate::engine::fts::{TextSearchRequest, run_text_search, run_text_search_at};
+use crate::engine::fts::manager::{BlockPhrase, CutScope};
+use crate::engine::fts::{
+    TextSearchRequest, run_text_search, run_text_search_at, run_text_search_staged,
+};
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
 use crate::query::engine::LiteQueryEngine;
@@ -25,6 +27,7 @@ use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
+use super::block::{admitted_staged, scoped_documents};
 use super::public_ids::PublicIds;
 use super::rows::{TextRowGate, admitted_at, admitted_current, is_eligible};
 use super::scores::ScoreColumns;
@@ -107,21 +110,32 @@ pub(super) fn text_search<'a, S: StorageEngine + 'a>(
         let public = PublicIds::of(engine, &collection, cut).await?;
         let (results, scores) = match cut {
             None => {
-                let admitted = admitted_current(engine, &collection, &gate).await?;
-                let results = run_text_search(
+                let mut admitted = admitted_current(engine, &collection, &gate).await?;
+                // Inside a block that wrote the collection, the index is read
+                // through the block's staged rows.
+                let staged = scoped_documents(engine, &collection).await?;
+                if let Some(staged) = &staged {
+                    admitted = admitted_staged(admitted, staged, &gate, &engine.crs_context())?;
+                }
+                let request = TextSearchRequest {
+                    collection: &collection,
+                    field: &field,
+                    query: &query,
+                    top_k,
+                    params: &params,
+                    allowed_ids: admitted.as_ref(),
+                };
+                let results = match &staged {
+                    Some(staged) => run_text_search_staged(&fts_state, &crdt, request, staged)?,
+                    None => run_text_search(&fts_state, &crdt, request)?,
+                };
+                let scores = ScoreColumns::compute(
                     &fts_state,
-                    &crdt,
-                    TextSearchRequest {
-                        collection: &collection,
-                        field: &field,
-                        query: &query,
-                        top_k,
-                        params: &params,
-                        allowed_ids: admitted.as_ref(),
-                    },
+                    &collection,
+                    &specs,
+                    admitted.as_ref(),
+                    staged.as_ref(),
                 )?;
-                let scores =
-                    ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
                 (results, scores)
             }
             Some(at) => {
@@ -169,20 +183,49 @@ pub(super) fn phrase_search<'a, S: StorageEngine + 'a>(
         let public = PublicIds::of(engine, &collection, cut).await?;
         match cut {
             None => {
-                let admitted = admitted_current(engine, &collection, &gate).await?;
+                let mut admitted = admitted_current(engine, &collection, &gate).await?;
+                // Inside a block that wrote the collection, the phrase reads
+                // the index through the block's staged rows.
+                let staged = scoped_documents(engine, &collection).await?;
+                if let Some(staged) = &staged {
+                    admitted = admitted_staged(admitted, staged, &gate, &engine.crs_context())?;
+                }
                 // Every phrase match is ranked, so the admitted ones are kept
                 // before `top_k` applies.
-                let mut hits: Vec<(String, f64)> = fts_state
-                    .manager
-                    .lock_or_recover()
-                    .phrase_search(&collection, &field, &terms, usize::MAX, &params)?
-                    .into_iter()
-                    .filter(|r| is_eligible(admitted.as_ref(), &r.doc_id))
-                    .map(hit)
-                    .collect();
+                let mut hits: Vec<(String, f64)> = {
+                    let manager = fts_state.manager.lock_or_recover();
+                    let matched = match &staged {
+                        Some(staged) => manager.phrase_search_in_block(BlockPhrase {
+                            collection: &collection,
+                            field: &field,
+                            terms: &terms,
+                            top_k: usize::MAX,
+                            params: &params,
+                            allowed: admitted.as_ref(),
+                            staged,
+                        })?,
+                        None => manager.phrase_search(
+                            &collection,
+                            &field,
+                            &terms,
+                            usize::MAX,
+                            &params,
+                        )?,
+                    };
+                    matched
+                        .into_iter()
+                        .filter(|r| is_eligible(admitted.as_ref(), &r.doc_id))
+                        .map(hit)
+                        .collect()
+                };
                 hits.truncate(top_k);
-                let scores =
-                    ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
+                let scores = ScoreColumns::compute(
+                    &fts_state,
+                    &collection,
+                    &specs,
+                    admitted.as_ref(),
+                    staged.as_ref(),
+                )?;
                 public.publish(hit_result(hits, &scores))
             }
             Some(at) => {

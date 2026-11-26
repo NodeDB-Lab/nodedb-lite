@@ -25,6 +25,8 @@ pub struct FtsState {
     pub(crate) manager: Mutex<FtsCollectionManager>,
     pub(super) mutation_gate: Arc<tokio::sync::Mutex<()>>,
     pub(super) checkpoint_trusted: AtomicBool,
+    /// The driver of the open block that holds `mutation_gate`, if any.
+    pub(crate) block_owner: super::writer_owner::BlockOwner,
 }
 
 impl FtsState {
@@ -35,6 +37,7 @@ impl FtsState {
             manager: Mutex::new(FtsCollectionManager::new(governor)),
             mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             checkpoint_trusted: AtomicBool::new(false),
+            block_owner: super::writer_owner::BlockOwner::default(),
         }
     }
 
@@ -45,6 +48,7 @@ impl FtsState {
             manager: Mutex::new(manager),
             mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             checkpoint_trusted: AtomicBool::new(false),
+            block_owner: super::writer_owner::BlockOwner::default(),
         }
     }
 }

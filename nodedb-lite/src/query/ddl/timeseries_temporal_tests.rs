@@ -84,13 +84,24 @@ async fn timeseries_history_keeps_public_ids_and_hides_private_identity() {
         .execute_sql("SELECT * FROM metrics AS OF SYSTEM TIME NULL ORDER BY value")
         .await
         .expect("history");
-    assert_eq!(all.columns, ["time", "id", "value", "_ts_system"]);
+    assert_eq!(
+        all.columns,
+        [
+            "_ts_system",
+            "_ts_valid_from",
+            "_ts_valid_until",
+            "time",
+            "id",
+            "value"
+        ]
+    );
     assert_eq!(all.rows.len(), 2);
-    assert_eq!(all.rows[0][1], Value::String("same".into()));
-    assert_eq!(all.rows[1][1], Value::String("same".into()));
-    assert_eq!(all.rows[0][2], Value::Integer(10));
-    assert_eq!(all.rows[1][2], Value::Integer(20));
+    assert_eq!(all.rows[0][4], Value::String("same".into()));
+    assert_eq!(all.rows[1][4], Value::String("same".into()));
+    assert_eq!(all.rows[0][5], Value::Integer(10));
+    assert_eq!(all.rows[1][5], Value::Integer(20));
     for row in &all.rows {
-        assert!(matches!(row[3], Value::Integer(ordinal) if ordinal > 1_000_000_000_000_000));
+        // `_ts_system` reads as epoch milliseconds, after 2020-01-01.
+        assert!(matches!(row[0], Value::Integer(ms) if ms > 1_577_836_800_000));
     }
 }

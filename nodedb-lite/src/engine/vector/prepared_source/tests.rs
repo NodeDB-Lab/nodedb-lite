@@ -312,3 +312,61 @@ async fn empty_reset_clears_tombstones_without_advancing_the_statement_twice() {
     assert!(state.node_spans.lock_or_recover().index(&key).is_none());
     assert!(state.vector_id_map.lock_or_recover().index(&key).is_none());
 }
+
+#[tokio::test]
+async fn single_writes_grow_the_live_graph_in_place() {
+    let state = state().await;
+    let key = VectorIndexKey::new("vectors", "");
+    let head = key.checkpoint_key().unwrap();
+    let sidecar = key.sidecar_key().unwrap();
+    crate::engine::vector::REBUILDS.with(|count| count.set(0));
+    for n in 0..32u32 {
+        let doc = format!("d{n}");
+        let mut prepared = PreparedVectorSource::prepare(
+            state.clone(),
+            state.prepare_source_lease().await,
+            key.clone(),
+            vec![put(&doc, &[n as f32, 1.0], i64::from(n))],
+            None,
+        )
+        .await
+        .unwrap();
+        let writes = prepared.take_writes();
+        // One source row and one config: no graph checkpoint and no sidecar.
+        assert_eq!(writes.len(), 2);
+        assert!(writes.iter().all(|op| match op {
+            crate::storage::engine::WriteOp::Put { key, .. }
+            | crate::storage::engine::WriteOp::Delete { key, .. } =>
+                key != &head && key != &sidecar,
+        }));
+        state.storage.batch_write(&writes).await.unwrap();
+        prepared.publish();
+        assert_eq!(
+            state
+                .hnsw_indices
+                .lock_or_recover()
+                .get(&key)
+                .unwrap()
+                .len(),
+            n as usize + 1
+        );
+        assert_eq!(
+            state.vector_id_map.lock_or_recover().node(&key, &doc),
+            Some(n)
+        );
+        assert_eq!(
+            state.graph_revisions.lock_or_recover().get(&key),
+            state
+                .index_configs
+                .lock_or_recover()
+                .get(&key)
+                .map(|config| config.stamp())
+                .as_ref()
+        );
+    }
+    assert_eq!(
+        crate::engine::vector::REBUILDS.with(std::cell::Cell::get),
+        0,
+        "a single write applies to the live graph and never rebuilds it"
+    );
+}

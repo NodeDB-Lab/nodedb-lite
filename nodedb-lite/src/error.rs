@@ -3,8 +3,10 @@
 mod from_crdt;
 mod from_crs;
 mod from_sql;
+mod txn;
 
 use from_crs::custom_crs_error;
+pub use txn::TxnError;
 
 /// Errors specific to the Lite embedded engine.
 #[derive(Debug, thiserror::Error)]
@@ -220,6 +222,11 @@ pub enum LiteError {
     /// sequence number. The same request fails the same way every time.
     #[error("pre-validation rejected: {reason}")]
     PrevalidationRejected { reason: String },
+
+    /// The state of a transaction block refused the statement.
+    /// [`TxnError::sqlstate`] names its SQLSTATE.
+    #[error(transparent)]
+    Transaction(#[from] TxnError),
 }
 
 /// `detail` alone when no collection is named.
@@ -440,6 +447,7 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
             LiteError::PrevalidationRejected { reason } => {
                 NodeDbError::prevalidation_rejected("crdt", reason)
             }
+            LiteError::Transaction(e) => txn::txn_error(e),
             LiteError::Query(detail) => NodeDbError::plan_error(detail),
             LiteError::BadRequest { detail } => NodeDbError::bad_request(detail),
             // SQLSTATE `0A000`: `SQL_NOT_ENABLED` is the class every

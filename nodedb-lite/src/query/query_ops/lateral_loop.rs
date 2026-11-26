@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! LateralLoop — nested-loop lateral join with correlated predicates.
 //!
-//! For each outer row, re-scans the inner collection with equality filters
-//! built from `correlation_predicates` (inner_field = outer_field_value).
-//! No sort, no limit per outer row.  Enforces `outer_row_cap`.
+//! For each outer row, filters the inner rows with equality filters built
+//! from `correlation_predicates` (inner_field = outer_field_value). The
+//! matches of each outer row are sorted and cut to the inner limit.
+//! Enforces `outer_row_cap`.
 
 use std::collections::HashMap;
 
-use nodedb_physical::physical_plan::PhysicalPlan;
 use nodedb_physical::physical_plan::query::JoinProjection;
+use nodedb_physical::physical_plan::{PhysicalPlan, SortKeySpec};
 use nodedb_query::scan_filter::FilterOp;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::SystemTimeScope;
@@ -20,18 +21,35 @@ use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::{
     apply_filters, apply_projection, decode_filters, maps_to_result, scan_collection,
 };
+use crate::query::query_ops::lateral_columns::{
+    InnerColumns, decode_inner_computed, extend_inner_row,
+};
 use nodedb_sql::types::SqlPlan;
 
-use crate::query::query_ops::lateral_top_k::{execute_nested_plan, prefix_row};
+use crate::query::query_ops::lateral_top_k::{
+    execute_nested_plan, passes_on, prefix_row, sort_rows,
+};
 use crate::storage::engine::StorageEngine;
 
 /// Inputs of a LATERAL nested-loop join over a SQL inner plan.
+///
+/// `inner_sql` reads every stored inner field, so each correlation field
+/// resolves. `residual` holds the inner WHERE beyond the equality
+/// correlations, over the merged row, so it reads the outer row's values.
+/// `inner_columns` then narrows each matched inner row to the inner SELECT
+/// list. `None` keeps every inner field. `inner_order_by` and
+/// `inner_limit` sort and cut each outer row's matches.
 pub(crate) struct LateralLoopSqlSpec<'a> {
     pub outer_alias: &'a str,
     pub inner_sql: &'a SqlPlan,
     pub correlation_predicates: &'a [(String, String)],
+    pub residual: &'a [ScanFilter],
+    pub inner_order_by: &'a [SortKeySpec],
+    pub inner_limit: usize,
     pub lateral_alias: &'a str,
-    pub projection: &'a [JoinProjection],
+    pub inner_columns: Option<&'a InnerColumns>,
+    /// The ON predicate over each merged row, keyed by qualified field.
+    pub join_filters: &'a [ScanFilter],
     pub left_join: bool,
     pub outer_row_cap: usize,
 }
@@ -39,14 +57,23 @@ pub(crate) struct LateralLoopSqlSpec<'a> {
 /// Inputs of a LATERAL nested-loop join over an inner collection.
 ///
 /// `inner_filters` holds msgpack-encoded `MetadataFilter` bytes. An empty
-/// slice means no filter.
+/// slice means no filter. `inner_order_by` and `inner_limit` sort and cut
+/// each outer row's matches. `usize::MAX` keeps every match.
+/// `inner_computed` holds the evaluated inner entries as msgpack
+/// `Vec<ComputedColumn>`. An empty slice holds none.
 pub struct LateralLoopSpec<'a> {
     pub outer_alias: &'a str,
     pub inner_collection: &'a str,
     pub inner_filters: &'a [u8],
+    pub inner_order_by: &'a [SortKeySpec],
+    pub inner_limit: usize,
+    pub inner_computed: &'a [u8],
     pub correlation_predicates: &'a [(String, String)],
     pub lateral_alias: &'a str,
     pub projection: &'a [JoinProjection],
+    /// The ON predicate over each merged row, as msgpack `ScanFilter`s keyed
+    /// by qualified field. An empty slice keeps every row.
+    pub join_filters: &'a [u8],
     pub left_join: bool,
     pub outer_row_cap: usize,
 }
@@ -55,18 +82,25 @@ pub struct LateralLoopSpec<'a> {
 ///
 /// Execute both SQL plans with the statement's lexical row bindings.
 /// Each outer row applies correlated equality filters to the inner result.
-pub(crate) async fn execute_lateral_loop_sql<S: StorageEngine>(
+/// Each merged row holds the outer fields under `outer_alias` and the
+/// lateral fields under `lateral_alias`. The caller shapes them to the
+/// target list.
+pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     context: crate::query::statement_rows::ExecutionContext<'_>,
     outer_sql: &SqlPlan,
     spec: LateralLoopSqlSpec<'_>,
-) -> Result<QueryResult, LiteError> {
+) -> Result<Vec<HashMap<String, Value>>, LiteError> {
     let LateralLoopSqlSpec {
         outer_alias,
         inner_sql,
         correlation_predicates,
+        residual,
+        inner_order_by,
+        inner_limit,
         lateral_alias,
-        projection,
+        inner_columns,
+        join_filters,
         left_join,
         outer_row_cap,
     } = spec;
@@ -87,17 +121,19 @@ pub(crate) async fn execute_lateral_loop_sql<S: StorageEngine>(
         });
     }
 
+    // The inner plan reads no outer value, so one run serves every outer row.
+    // The residual applies the outer-bound predicates per merged row.
+    let inner_result = engine
+        .execute_rows(inner_sql, context.clone())
+        .await?
+        .relational()?;
+    let inner_all = rows_to_maps(inner_result);
+    let crs = engine.crs_context();
+
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
     for outer_row in &outer_rows {
         let outer_prefixed = prefix_row(outer_row, outer_alias);
-
-        let inner_result = engine
-            .execute_rows(inner_sql, context.clone())
-            .await?
-            .relational()?;
-        let inner_all = rows_to_maps(inner_result);
-
         let mut corr_filters: Vec<ScanFilter> = Vec::new();
         for (inner_field, outer_field) in correlation_predicates {
             let val = outer_row.get(outer_field).cloned().unwrap_or(Value::Null);
@@ -109,25 +145,40 @@ pub(crate) async fn execute_lateral_loop_sql<S: StorageEngine>(
                 expr: None,
             });
         }
-        let inner_rows = apply_filters(inner_all, &corr_filters, &engine.crs_context())?;
-
-        if inner_rows.is_empty() {
-            if left_join {
-                let projected = apply_projection(vec![outer_prefixed], projection);
-                output.extend(projected);
+        let mut inner_rows = Vec::new();
+        for inner_row in apply_filters(inner_all.clone(), &corr_filters, &crs)? {
+            // The residual reads stored inner fields outside the SELECT list.
+            if !residual.is_empty() {
+                let mut full = outer_prefixed.clone();
+                full.extend(prefix_row(&inner_row, lateral_alias));
+                if apply_filters(vec![full], residual, &crs)?.is_empty() {
+                    continue;
+                }
             }
-            continue;
+            inner_rows.push(inner_row);
         }
+        sort_rows(&mut inner_rows, inner_order_by, &crs)?;
+        inner_rows.truncate(inner_limit);
+
+        let mut joined = false;
         for inner_row in &inner_rows {
-            let inner_prefixed = prefix_row(inner_row, lateral_alias);
+            let shown = match inner_columns {
+                Some(columns) => columns.narrow(inner_row, outer_row, outer_alias, &crs)?,
+                None => inner_row.clone(),
+            };
             let mut merged = outer_prefixed.clone();
-            merged.extend(inner_prefixed);
-            let projected = apply_projection(vec![merged], projection);
-            output.extend(projected);
+            merged.extend(prefix_row(&shown, lateral_alias));
+            if passes_on(&merged, join_filters, &crs)? {
+                joined = true;
+                output.push(merged);
+            }
+        }
+        if !joined && left_join {
+            output.push(outer_prefixed);
         }
     }
 
-    Ok(maps_to_result(output))
+    Ok(output)
 }
 
 /// LATERAL nested-loop with correlated predicates injected per outer row.
@@ -148,9 +199,13 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
         outer_alias,
         inner_collection,
         inner_filters,
+        inner_order_by,
+        inner_limit,
+        inner_computed,
         correlation_predicates,
         lateral_alias,
         projection,
+        join_filters,
         left_join,
         outer_row_cap,
     } = spec;
@@ -166,6 +221,11 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
     }
 
     let base_inner_filters = decode_filters(inner_filters)?;
+    let computed = decode_inner_computed(inner_computed)?;
+    let on = decode_filters(join_filters)?;
+    let crs = engine.crs_context();
+    // No inner filter reads an outer value, so one scan serves every outer row.
+    let inner_all = scan_collection(engine, inner_collection, inner_scope).await?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
@@ -183,23 +243,23 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
             });
         }
 
-        let inner_all = scan_collection(engine, inner_collection, inner_scope).await?;
-        let inner_rows = apply_filters(inner_all, &filters, &engine.crs_context())?;
+        let mut inner_rows = apply_filters(inner_all.clone(), &filters, &crs)?;
+        sort_rows(&mut inner_rows, inner_order_by, &crs)?;
+        inner_rows.truncate(inner_limit);
 
-        if inner_rows.is_empty() {
-            if left_join {
-                let merged = prefix_row(outer_row, outer_alias);
+        let outer_prefixed = prefix_row(outer_row, outer_alias);
+        let mut joined = false;
+        for mut inner_row in inner_rows {
+            extend_inner_row(&mut inner_row, outer_row, outer_alias, &computed, &crs)?;
+            let mut merged = outer_prefixed.clone();
+            merged.extend(prefix_row(&inner_row, lateral_alias));
+            if passes_on(&merged, &on, &crs)? {
+                joined = true;
                 output.push(merged);
             }
-            continue;
         }
-
-        for inner_row in &inner_rows {
-            let outer_prefixed = prefix_row(outer_row, outer_alias);
-            let inner_prefixed = prefix_row(inner_row, lateral_alias);
-            let mut merged = outer_prefixed;
-            merged.extend(inner_prefixed);
-            output.push(merged);
+        if !joined && left_join {
+            output.push(outer_prefixed);
         }
     }
 

@@ -8,6 +8,7 @@ use nodedb_types::Value;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
+use crate::query::query_ops::lateral_columns::InnerColumns;
 
 pub(super) struct JoinInput {
     rows: Vec<HashMap<String, Value>>,
@@ -120,6 +121,81 @@ impl JoinInput {
                 "JOIN {side} key '{key}' is absent from the input. Select an existing input column"
             ),
         })
+    }
+
+    /// Show `columns`' renamed inner fields and evaluated entries on each
+    /// row, under the side's qualifier. The stored fields stay, so a join
+    /// key outside the list still resolves. An entry evaluates over the
+    /// row's own fields.
+    pub(super) fn expose(
+        &mut self,
+        columns: &InnerColumns,
+        crs: &nodedb_crs::CrsContext<'_>,
+    ) -> Result<(), LiteError> {
+        let Some(qualifier) = &self.qualifier else {
+            return Ok(());
+        };
+        let prefix = format!("{qualifier}.");
+        for (output, expr) in columns.expressions() {
+            let to = format!("{qualifier}.{output}");
+            for row in &mut self.rows {
+                let fields = row
+                    .iter()
+                    .filter_map(|(key, value)| {
+                        key.strip_prefix(&prefix)
+                            .map(|name| (name.to_string(), value.clone()))
+                    })
+                    .collect();
+                let value = expr.eval(&Value::Object(fields), crs)?;
+                row.insert(to.clone(), value);
+            }
+            self.fields.insert(to);
+        }
+        for (output, field) in columns.renames() {
+            let from = format!("{qualifier}.{field}");
+            let to = format!("{qualifier}.{output}");
+            for row in &mut self.rows {
+                if let Some(value) = row.get(&from).cloned() {
+                    row.insert(to.clone(), value);
+                }
+            }
+            self.fields.insert(to);
+        }
+        Ok(())
+    }
+
+    /// The columns a star over this side lists, in order. A side that
+    /// `shown` narrows lists its SELECT-list columns, after every stored
+    /// field when the list holds a star.
+    pub(super) fn star_columns(&self, shown: Option<&InnerColumns>) -> Vec<String> {
+        let mut stored: Vec<String> = self.fields.iter().cloned().collect();
+        stored.sort();
+        let (Some(columns), Some(qualifier)) = (shown, &self.qualifier) else {
+            return stored;
+        };
+        let named = columns
+            .outputs()
+            .map(|output| format!("{qualifier}.{output}"));
+        if !columns.keeps_every_field() {
+            return named.collect();
+        }
+        for column in named {
+            if !stored.contains(&column) {
+                stored.push(column);
+            }
+        }
+        stored
+    }
+
+    /// The qualified field the merged row holds `source` under, when
+    /// `source` names an outer column of the side's SELECT list.
+    pub(super) fn outer_source(&self, shown: &InnerColumns, source: &str) -> Option<String> {
+        let qualifier = self.qualifier.as_deref()?;
+        let output = source.strip_prefix(qualifier)?.strip_prefix('.')?;
+        shown
+            .outer_sources()
+            .find(|(name, _)| *name == output)
+            .map(|(_, qualified)| qualified.to_string())
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>, LiteError> {

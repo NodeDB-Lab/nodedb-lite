@@ -8,10 +8,8 @@
 //!
 //! - [`lock_resident`] locks the index map with the index loaded when storage
 //!   holds one.
-//! - [`lock_after_source_write`] locks it for a writer whose source write
-//!   already loaded and checked the index, and creates an empty index only
-//!   when neither memory nor storage holds one. Creating one over an evicted
-//!   index would hide every vector it held.
+//! - [`check_insert_widths`] refuses a vector of another width than the
+//!   loaded index before any write.
 //!
 //! A load awaits storage, so eviction can run between the load and the lock.
 //! The eviction mark (`VectorState::evicted`) catches that: an index absent
@@ -20,6 +18,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, MutexGuard};
 
+#[cfg(test)]
 use nodedb_types::hnsw::HnswParams;
 #[cfg(test)]
 use nodedb_types::vector_dtype::VectorStorageDtype;
@@ -51,6 +50,7 @@ pub(crate) async fn lock_resident<'a, S: StorageEngine>(
 }
 
 /// The locked index map holding `key`'s index, loaded or created.
+#[cfg(test)]
 pub(crate) struct ResidentIndex<'a> {
     indices: IndexMap<'a>,
     key: crate::engine::vector::VectorIndexKey,
@@ -58,6 +58,7 @@ pub(crate) struct ResidentIndex<'a> {
     params: HnswParams,
 }
 
+#[cfg(test)]
 impl ResidentIndex<'_> {
     /// The index. It exists: it was loaded, or is created on first use.
     pub(crate) fn index(&mut self) -> &mut HnswIndex {
@@ -68,9 +69,8 @@ impl ResidentIndex<'_> {
 /// Lock the index map with `index_key`'s index loaded, or ready to be
 /// created at `dim` with the storage dtype configured for `index_key`
 /// (F32 when none is). An existing index keeps its own dimension and dtype.
-/// Fails as [`lock_resident`] does. Writers lock through
-/// [`lock_after_source_write`] once their source write commits; tests seed
-/// indexes through this function.
+/// Fails as [`lock_resident`] does. Tests seed indexes through this
+/// function. Writers change a graph through a prepared vector source.
 #[cfg(test)]
 pub(crate) async fn lock_resident_or_create<'a, S: StorageEngine>(
     state: &'a Arc<VectorState<S>>,
@@ -91,39 +91,6 @@ pub(crate) async fn lock_resident_or_create<'a, S: StorageEngine>(
         })
         .unwrap_or_default();
     let indices = lock_resident(state, index_key).await?;
-    Ok(ResidentIndex {
-        indices,
-        key: index_key.clone(),
-        dim,
-        params,
-    })
-}
-
-/// A source write already checked and loaded the prior index before committing.
-pub(crate) async fn lock_after_source_write<'a, S: StorageEngine>(
-    state: &'a Arc<VectorState<S>>,
-    index_key: &crate::engine::vector::VectorIndexKey,
-    dim: usize,
-) -> Result<ResidentIndex<'a>, LiteError> {
-    let params = state
-        .index_configs
-        .lock_or_recover()
-        .get(index_key)
-        .map(|config| config.params.clone())
-        .or_else(|| {
-            state
-                .per_index_config
-                .lock_or_recover()
-                .get(index_key)
-                .map(crate::engine::vector::durable::params_for_primary)
-        })
-        .unwrap_or_default();
-    let evicted = state.evicted.lock_or_recover().contains(index_key);
-    let indices = if evicted {
-        lock_resident(state, index_key).await?
-    } else {
-        state.hnsw_indices.lock_or_recover()
-    };
     Ok(ResidentIndex {
         indices,
         key: index_key.clone(),
@@ -157,6 +124,7 @@ pub(crate) async fn check_insert_widths<S: StorageEngine>(
 
 /// Get or create the index for `index_key`. An existing index ignores `dim`
 /// and `dtype`: both are fixed when the index is created.
+#[cfg(test)]
 fn get_or_create<'a>(
     indices: &'a mut HashMap<crate::engine::vector::VectorIndexKey, HnswIndex>,
     index_key: &crate::engine::vector::VectorIndexKey,

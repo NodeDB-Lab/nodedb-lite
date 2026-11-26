@@ -476,7 +476,16 @@ async fn physical_skip_preserves_payload_row_stamp() {
         .expect("create");
     engine
         .columnar
-        .insert("stamped", &[Value::String("a".into())], 90)
+        .insert(
+            "stamped",
+            &[
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::String("a".into()),
+            ],
+            90,
+        )
         .await
         .expect("seed");
     let (result, written) = insert(
@@ -495,15 +504,24 @@ async fn physical_skip_preserves_payload_row_stamp() {
     )
     .await
     .expect("insert");
+    // A stored row leads with its audit cells: the stamp, then all valid time.
+    let stored = |stamp: i64, id: &str| {
+        vec![
+            Value::Integer(stamp),
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::String(id.into()),
+        ]
+    };
     assert_eq!(result.rows_affected, 1);
-    assert_eq!(written, vec![vec![Value::String("b".into())]]);
+    assert_eq!(written, vec![stored(101, "b")]);
     let at_100 = engine
         .columnar
         .scan_versions("stamped", VersionCut::At(100))
         .await
         .expect("at 100");
     assert_eq!(at_100.len(), 1);
-    assert_eq!(at_100[0].values, vec![Value::String("a".into())]);
+    assert_eq!(at_100[0].values, stored(90, "a"));
     let at_101 = engine
         .columnar
         .scan_versions("stamped", VersionCut::At(101))
@@ -511,7 +529,7 @@ async fn physical_skip_preserves_payload_row_stamp() {
         .expect("at 101");
     let b = at_101
         .iter()
-        .find(|row| row.values == vec![Value::String("b".into())])
+        .find(|row| row.values == stored(101, "b"))
         .expect("second payload row");
     assert_eq!(b.sys_from, 101);
 }

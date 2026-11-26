@@ -18,7 +18,7 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::text_index::PreparedDerivedPublication;
 use crate::storage::engine::{StorageEngine, WriteOp};
-use crate::storage::source_commit::PreparedSourcePublication;
+use crate::storage::source_commit::{AnyPublication, PreparedSourcePublication};
 use crate::storage::source_receipt::{SourceOutcome, SourceReceipt};
 
 /// Owned secondary state that resolves with the source batch.
@@ -76,6 +76,90 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
             guards: self.guards,
             finalizer: self.finalizer,
         }
+    }
+
+    /// Fold another prepared source of the same owners into this commit.
+    ///
+    /// Both sources then persist in one batch under one receipt and publish together.
+    pub(crate) fn absorb(&mut self, other: OwnedSourceCommit<S>) -> Result<(), LiteError> {
+        self.merge_parts(other).map(drop)
+    }
+}
+
+impl<S: StorageEngine> OwnedSourceCommit<S, Vec<AnyPublication>> {
+    /// Fold a prepared source with a publication of any type into this commit.
+    ///
+    /// Its publication joins this commit's list. Both sources persist in one
+    /// batch under one receipt. Publications publish in the order they joined.
+    pub(crate) fn absorb_source<Q: PreparedSourcePublication>(
+        &mut self,
+        other: OwnedSourceCommit<S, Q>,
+    ) -> Result<(), LiteError> {
+        if let Some(publication) = self.merge_parts(other)? {
+            self.publication
+                .get_or_insert_with(Vec::new)
+                .push(AnyPublication::new(publication));
+        }
+        Ok(())
+    }
+}
+
+impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
+    /// Move every part of `other` but its publication into this commit.
+    /// Returns that publication.
+    ///
+    /// Finalizers chain: each commits, abandons or aborts in the order it joined.
+    fn merge_parts<Q: PreparedSourcePublication>(
+        &mut self,
+        other: OwnedSourceCommit<S, Q>,
+    ) -> Result<Option<Q>, LiteError> {
+        if !Arc::ptr_eq(&self.storage, &other.storage)
+            || !Arc::ptr_eq(&self.crdt, &other.crdt)
+            || !Arc::ptr_eq(&self.fts, &other.fts)
+            || !Arc::ptr_eq(&self.indexes, &other.indexes)
+            || !Arc::ptr_eq(&self.sparse, &other.sparse)
+        {
+            return Err(LiteError::BadRequest {
+                detail: "a merged source commit belongs to another engine. Commit each engine's sources separately".into(),
+            });
+        }
+        self.retained_guards.extend(other.retained_guards);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.native_queues.extend(other.native_queues);
+        self.units.extend(other.units);
+        if self.prerequisite_memory.is_none() {
+            self.prerequisite_memory = other.prerequisite_memory;
+        }
+        self.derived.extend(other.derived);
+        self.writes.extend(other.writes);
+        self.guards.extend(other.guards);
+        self.finalizer = match (self.finalizer.take(), other.finalizer) {
+            (Some(first), Some(second)) => {
+                let chain: Box<dyn SourceCommitFinalizer> = Box::new(vec![first, second]);
+                Some(chain)
+            }
+            (first, second) => first.or(second),
+        };
+        Ok(other.publication)
+    }
+}
+
+/// A chain of finalizers that resolve with one source batch.
+impl SourceCommitFinalizer for Vec<Box<dyn SourceCommitFinalizer>> {
+    fn commit(self: Box<Self>) {
+        for finalizer in *self {
+            finalizer.commit();
+        }
+    }
+    fn abandon(self: Box<Self>) {
+        for finalizer in *self {
+            finalizer.abandon();
+        }
+    }
+    fn abort(self: Box<Self>, error: LiteError) -> LiteError {
+        (*self)
+            .into_iter()
+            .fold(error, |error, finalizer| finalizer.abort(error))
     }
 }
 
@@ -302,6 +386,32 @@ pub(crate) async fn commit_prepared_columnar<S: StorageEngine>(
     _changes: &[(String, Option<nodedb_types::Value>)],
 ) -> Result<(), LiteError> {
     let ddl = Arc::clone(&engine.indexes.durable_ddl).read_owned().await;
+    prepare_columnar_commit(
+        engine,
+        permit,
+        collection,
+        prepared,
+        written_rows,
+        vec![ddl],
+    )
+    .await?
+    .execute()
+    .await
+}
+
+/// The owned commit of a native columnar candidate and its derived effects.
+///
+/// `guards` hold until publication. A transaction block passes none, since
+/// it holds the DDL guard from its first write to its end.
+pub(crate) async fn prepare_columnar_commit<S: StorageEngine>(
+    engine: &crate::query::engine::LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    collection: &str,
+    prepared: crate::engine::columnar::store::PreparedColumnarMutation,
+    written_rows: &[Vec<nodedb_types::Value>],
+    guards: Vec<OwnedRwLockReadGuard<()>>,
+) -> Result<OwnedSourceCommit<S, crate::engine::columnar::store::PreparedColumnarMutation>, LiteError>
+{
     let source = engine
         .columnar
         .prepare_source_commit(collection, prepared, written_rows, Vec::new())
@@ -321,7 +431,7 @@ pub(crate) async fn commit_prepared_columnar<S: StorageEngine>(
         &source.effects,
     )
     .await?;
-    OwnedSourceCommit {
+    Ok(OwnedSourceCommit {
         storage: source.storage,
         publication: Some(source.publication),
         retained_guards: vec![Box::new(source.lease)],
@@ -345,11 +455,9 @@ pub(crate) async fn commit_prepared_columnar<S: StorageEngine>(
         derived: vec![derived],
         writes: source.writes,
         permit: permit.clone(),
-        guards: vec![ddl],
+        guards,
         finalizer: None,
-    }
-    .execute()
-    .await
+    })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

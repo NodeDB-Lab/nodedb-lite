@@ -24,8 +24,9 @@ impl<S: StorageEngine> EncryptedStorage<S> {
             return Ok(PrefixScan::default());
         }
         check_prefix_cursor(prefix, after_key)?;
-        // AES-GCM adds a fixed 16-byte authentication tag to each value.
-        let encrypted_budget = max_bytes.saturating_add(max_records.saturating_mul(16));
+        // Each stored value is its plaintext plus a fixed nonce and tag.
+        let encrypted_budget =
+            max_bytes.saturating_add(max_records.saturating_mul(super::crypto::VALUE_OVERHEAD));
         let scan = if continuation {
             self.inner
                 .scan_prefix_from_budgeted(ns, prefix, after_key, max_records, encrypted_budget)

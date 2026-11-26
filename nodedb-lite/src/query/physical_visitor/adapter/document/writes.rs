@@ -4,7 +4,6 @@
 use nodedb_physical::physical_plan::{DocumentOp, UpsertValidTime};
 
 use crate::error::LiteError;
-use crate::query::document_ops;
 use crate::query::document_ops::row_valid_time::{insert_change, row_entry};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -334,11 +333,17 @@ async fn execute<S: StorageEngine>(
             restart_identity,
             ..
         } => {
-            let result =
-                document_ops::writes::truncate_coordinated(engine, permit, collection.as_str())
-                    .await?;
-            crate::query::truncate::restart_identity(engine, collection.as_str(), restart_identity);
-            Ok(result)
+            crate::query::txn::truncate::stage::truncate(
+                engine,
+                permit,
+                crate::query::txn::truncate::stage::TruncateTarget {
+                    collection: collection.as_str(),
+                    engine: nodedb_sql::types::query::EngineType::DocumentSchemaless,
+                    mode: crate::engine::columnar::TruncateMode::at_now(),
+                    restart_identity,
+                },
+            )
+            .await
         }
         DocumentOp::InsertSelect {
             target_collection,

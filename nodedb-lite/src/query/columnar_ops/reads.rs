@@ -147,11 +147,17 @@ pub async fn scan<S: StorageEngine>(
         versions.sort_by_key(|row| row.sys_from);
     }
     let stamp_column = all_versions && schema.columns.len() < col_names.len();
+    // The prefilter names rows by their integer primary key.
+    let pk_index = schema
+        .columns
+        .iter()
+        .position(|column| column.primary_key)
+        .unwrap_or(0);
     let raw_rows: Vec<Vec<Value>> = versions
         .into_iter()
         .filter(|row| {
             if let Some(bitmap) = &prefilter
-                && let Some(Value::Integer(pk)) = row.values.first()
+                && let Some(Value::Integer(pk)) = row.values.get(pk_index)
             {
                 return bitmap.0.contains(*pk as u32);
             }

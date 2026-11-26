@@ -40,6 +40,64 @@ impl<P: PreparedSourcePublication, Q: PreparedSourcePublication> PreparedSourceP
         self.1.abandon();
     }
 }
+impl<P: PreparedSourcePublication> PreparedSourcePublication for Vec<P> {
+    fn publish(self) {
+        for publication in self {
+            publication.publish();
+        }
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        self.into_iter()
+            .fold(error, |error, publication| publication.abort(error))
+    }
+    fn abandon(self) {
+        for publication in self {
+            publication.abandon();
+        }
+    }
+}
+/// The boxed form of a prepared publication, so publications of different
+/// types share one list.
+trait BoxedSourcePublication: Send {
+    fn publish_boxed(self: Box<Self>);
+    fn abort_boxed(self: Box<Self>, error: LiteError) -> LiteError;
+    fn abandon_boxed(self: Box<Self>);
+}
+impl<P: PreparedSourcePublication> BoxedSourcePublication for P {
+    fn publish_boxed(self: Box<Self>) {
+        (*self).publish();
+    }
+    fn abort_boxed(self: Box<Self>, error: LiteError) -> LiteError {
+        (*self).abort(error)
+    }
+    fn abandon_boxed(self: Box<Self>) {
+        (*self).abandon();
+    }
+}
+
+/// A prepared publication of any type.
+///
+/// A list of them publishes, aborts or abandons each in list order.
+pub(crate) struct AnyPublication(Box<dyn BoxedSourcePublication>);
+
+impl AnyPublication {
+    pub(crate) fn new<P: PreparedSourcePublication>(publication: P) -> Self {
+        Self(Box::new(publication))
+    }
+}
+
+impl PreparedSourcePublication for AnyPublication {
+    fn publish(self) {
+        self.0.publish_boxed();
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        self.0.abort_boxed(error)
+    }
+    fn abandon(self) {
+        self.0.abandon_boxed();
+    }
+}
+
 pub(crate) struct OwnedPreparedSource<S: StorageEngine, P: PreparedSourcePublication> {
     pub(crate) storage: Arc<S>,
     pub(crate) registry: Arc<CriticalCommits>,

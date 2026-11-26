@@ -2,6 +2,7 @@
 
 //! Graph edge writes that apply as one unit: every edge lands, or none does.
 
+mod block;
 mod check;
 mod delete;
 mod gate;
@@ -12,6 +13,7 @@ mod insert;
 mod publication;
 mod revert;
 
+pub(crate) use block::apply_block_passes;
 pub(crate) use check::check_edge_count;
 pub(crate) use delete::delete_edges;
 pub(crate) use gate::EdgeWriteGates;

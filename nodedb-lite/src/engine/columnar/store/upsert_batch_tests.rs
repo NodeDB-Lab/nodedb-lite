@@ -17,12 +17,25 @@ use crate::{
     storage::engine::StorageEngine,
 };
 
+/// An input row: the three audit cells are null, so the store stamps them.
 fn row(id: i64, amount: i64) -> Vec<Value> {
     vec![
+        Value::Null,
+        Value::Null,
+        Value::Null,
         Value::String("tenant".into()),
         Value::Integer(id),
         Value::Integer(amount),
     ]
+}
+
+/// The row the store keeps for `row(id, amount)` written at `stamp`.
+fn stored(stamp: i64, id: i64, amount: i64) -> Vec<Value> {
+    let mut values = row(id, amount);
+    values[0] = Value::Integer(stamp);
+    values[1] = Value::Integer(i64::MIN);
+    values[2] = Value::Integer(i64::MAX);
+    values
 }
 
 async fn setup() -> (
@@ -52,13 +65,13 @@ fn add_incoming(incoming: &[Value], stored: Option<&[Value]>) -> Result<Vec<Valu
     let Some(stored) = stored else {
         return Ok(incoming.to_vec());
     };
-    let (Value::Integer(prior), Value::Integer(delta)) = (&stored[2], &incoming[2]) else {
+    let (Value::Integer(prior), Value::Integer(delta)) = (&stored[5], &incoming[5]) else {
         return Err(LiteError::BadRequest {
             detail: "amount must be an integer".into(),
         });
     };
     let mut result = stored.to_vec();
-    result[2] = Value::Integer(prior + delta);
+    result[5] = Value::Integer(prior + delta);
     Ok(result)
 }
 
@@ -77,13 +90,21 @@ async fn mixed_upsert_batch_reads_each_segment_once_and_observes_earlier_rows() 
         .upsert_batch_with("c", &incoming, Some(100), |index, proposed, prior| {
             assert_eq!(calls.fetch_add(1, Ordering::SeqCst), index);
             if index == 3 {
-                assert_eq!(prior, Some(row(1, 13).as_slice()));
+                assert_eq!(prior, Some(stored(100, 1, 13).as_slice()));
             }
             add_incoming(proposed, prior)
         })
         .await
         .expect("batch");
-    assert_eq!(written, [row(1, 13), row(2, 24), row(3, 30), row(1, 18)]);
+    assert_eq!(
+        written,
+        [
+            stored(100, 1, 13),
+            stored(101, 2, 24),
+            stored(102, 3, 30),
+            stored(103, 1, 18)
+        ]
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(storage.segment_reads.load(Ordering::SeqCst), 1);
     let versions = engine
@@ -91,10 +112,10 @@ async fn mixed_upsert_batch_reads_each_segment_once_and_observes_earlier_rows() 
         .await
         .expect("versions");
     for (stamp, values) in [
-        (100, row(1, 13)),
-        (101, row(2, 24)),
-        (102, row(3, 30)),
-        (103, row(1, 18)),
+        (100, stored(100, 1, 13)),
+        (101, stored(101, 2, 24)),
+        (102, stored(102, 3, 30)),
+        (103, stored(103, 1, 18)),
     ] {
         assert!(
             versions
@@ -110,11 +131,14 @@ async fn mixed_upsert_batch_reads_each_segment_once_and_observes_earlier_rows() 
     .await
     .expect("restore");
     let mut actual = restored.list_rows("c").await.expect("rows");
-    actual.sort_by_key(|row| match row[1] {
+    actual.sort_by_key(|row| match row[4] {
         Value::Integer(id) => id,
         _ => 0,
     });
-    assert_eq!(actual, [row(1, 18), row(2, 24), row(3, 30)]);
+    assert_eq!(
+        actual,
+        [stored(103, 1, 18), stored(101, 2, 24), stored(102, 3, 30)]
+    );
 }
 
 #[tokio::test]
@@ -144,7 +168,10 @@ async fn late_upsert_resolver_error_preserves_the_entire_source_and_handle() {
         .expect_err("late error");
     assert!(matches!(error, LiteError::BadRequest { .. }));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert_eq!(engine.list_rows("c").await.expect("rows"), [row(1, 10)]);
+    assert_eq!(
+        engine.list_rows("c").await.expect("rows"),
+        [stored(10, 1, 10)]
+    );
     assert_eq!(
         storage
             .get(Namespace::Columnar, b"c:state")
@@ -184,7 +211,7 @@ async fn complete_key_assignment_error_rolls_back_earlier_upsert_rows() {
             |index, incoming, prior| {
                 let mut next = add_incoming(incoming, prior)?;
                 if index == 1 {
-                    next[0] = Value::String("other tenant".into());
+                    next[3] = Value::String("other tenant".into());
                 }
                 Ok(next)
             },
@@ -192,7 +219,10 @@ async fn complete_key_assignment_error_rolls_back_earlier_upsert_rows() {
         .await
         .expect_err("complete key change");
     assert!(matches!(error, LiteError::Unsupported { .. }));
-    assert_eq!(engine.list_rows("c").await.expect("rows"), [row(1, 10)]);
+    assert_eq!(
+        engine.list_rows("c").await.expect("rows"),
+        [stored(10, 1, 10)]
+    );
 }
 
 #[tokio::test]
@@ -235,25 +265,36 @@ async fn flushed_upsert_preimages_preserve_declared_native_cell_types() {
         .await
         .expect("collection");
     let original = vec![
+        Value::Null,
+        Value::Null,
+        Value::Null,
         Value::Uuid("01020304-0506-0708-090a-0b0c0d0e0f10".into()),
         Value::Decimal(rust_decimal::Decimal::new(125, 2)),
         Value::Array(vec![Value::Float(0.5), Value::Float(1.0)]),
     ];
+    let with_stamp = |row: &[Value], stamp: i64| {
+        let mut row = row.to_vec();
+        row[0] = Value::Integer(stamp);
+        row[1] = Value::Integer(i64::MIN);
+        row[2] = Value::Integer(i64::MAX);
+        row
+    };
     engine
         .insert("typed", &original, 10)
         .await
         .expect("initial row");
     engine.flush_collection("typed").await.expect("flush");
     let mut incoming = original.clone();
-    incoming[1] = Value::Decimal(rust_decimal::Decimal::new(200, 2));
+    incoming[4] = Value::Decimal(rust_decimal::Decimal::new(200, 2));
+    let stored_original = with_stamp(&original, 10);
     let values = engine
         .upsert_batch_with("typed", &[incoming.clone()], Some(100), |_, _, stored| {
-            assert_eq!(stored, Some(original.as_slice()));
+            assert_eq!(stored, Some(stored_original.as_slice()));
             Ok(incoming.clone())
         })
         .await
         .expect("upsert");
-    assert_eq!(values, [incoming]);
+    assert_eq!(values, [with_stamp(&incoming, 100)]);
 }
 
 #[tokio::test]
@@ -276,14 +317,14 @@ async fn mixed_upsert_source_receipt_covers_every_row() {
         assert_eq!(result.is_ok(), mode == 2);
         storage.source_error.store(0, Ordering::SeqCst);
         let mut rows = engine.list_rows("c").await.expect("rows");
-        rows.sort_by_key(|row| match row[1] {
+        rows.sort_by_key(|row| match row[4] {
             Value::Integer(id) => id,
             _ => 0,
         });
         let expected = if mode == 2 {
-            vec![row(1, 15), row(2, 20)]
+            vec![stored(100, 1, 15), stored(101, 2, 20)]
         } else {
-            vec![row(1, 10)]
+            vec![stored(10, 1, 10)]
         };
         assert_eq!(rows, expected);
         let governor = test_governor();
@@ -294,7 +335,7 @@ async fn mixed_upsert_source_receipt_covers_every_row() {
         .await
         .expect("restore");
         let mut restored_rows = restored.list_rows("c").await.expect("restored rows");
-        restored_rows.sort_by_key(|row| match row[1] {
+        restored_rows.sort_by_key(|row| match row[4] {
             Value::Integer(id) => id,
             _ => 0,
         });
@@ -326,7 +367,10 @@ async fn mixed_upsert_queue_admission_precedes_source_publication() {
         )
         .await;
     assert!(result.is_err());
-    assert_eq!(engine.list_rows("c").await.expect("rows"), [row(1, 10)]);
+    assert_eq!(
+        engine.list_rows("c").await.expect("rows"),
+        [stored(10, 1, 10)]
+    );
     assert_eq!(queue.len().await.expect("queue length"), 1);
     assert_eq!(
         engine
@@ -371,7 +415,10 @@ async fn canceled_flushed_preimage_read_releases_the_batch_candidate() {
     .expect("lease released")
     .expect("candidate");
     drop(candidate);
-    assert_eq!(engine.list_rows("c").await.expect("rows"), [row(1, 10)]);
+    assert_eq!(
+        engine.list_rows("c").await.expect("rows"),
+        [stored(10, 1, 10)]
+    );
 }
 
 #[tokio::test]
@@ -413,9 +460,9 @@ async fn unknown_mixed_upsert_outcome_fences_the_collection_until_reopen() {
     .await
     .expect("restore");
     let mut rows = restored.list_rows("c").await.expect("rows");
-    rows.sort_by_key(|row| match row[1] {
+    rows.sort_by_key(|row| match row[4] {
         Value::Integer(id) => id,
         _ => 0,
     });
-    assert_eq!(rows, [row(1, 15), row(2, 20)]);
+    assert_eq!(rows, [stored(100, 1, 15), stored(101, 2, 20)]);
 }

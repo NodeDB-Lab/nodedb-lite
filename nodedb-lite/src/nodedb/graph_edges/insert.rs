@@ -84,6 +84,13 @@ async fn insert_edges_admitted<S: StorageEngine>(
             detail: format!("{statement} rejected: memory governor is at Emergency pressure"),
         });
     }
+    // Inside a transaction block the edges stage until the block's COMMIT.
+    if let Some(block) = handles
+        .permit
+        .and_then(|permit| handles.engine.txn_blocks.block_for(permit))
+    {
+        return super::block::stage_inserts(handles, &block, statement, groups).await;
+    }
 
     // Held to the unit's commit or revert, and dropped after `steps`. The
     // ordinal comes after them, so units on one collection take their
@@ -191,7 +198,7 @@ async fn insert_edges_admitted<S: StorageEngine>(
 
 /// Refuse a named valid time on a collection that keeps no edge history.
 /// Storing the edge without it would lose the valid time.
-fn refuse_valid_time_without_history(
+pub(super) fn refuse_valid_time_without_history(
     statement: &str,
     collection: &str,
     edges: &[EdgeInsert<'_>],

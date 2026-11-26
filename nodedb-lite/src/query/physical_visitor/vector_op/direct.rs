@@ -215,7 +215,12 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     DocumentWriteOptions::local("TRUNCATE"),
                 )
                 .await?;
-                crate::query::truncate::restart_identity(engine, collection, restart_identity);
+                crate::query::truncate::restart_identity_under(
+                    engine,
+                    permit,
+                    collection,
+                    restart_identity,
+                )?;
                 Ok(result)
             }
             VectorOp::Search { .. }

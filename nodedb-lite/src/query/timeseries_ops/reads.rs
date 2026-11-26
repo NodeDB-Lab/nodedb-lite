@@ -52,14 +52,25 @@ pub fn scan<S: StorageEngine>(
 
     let range = TimeRange::new(time_range.0, time_range.1);
 
-    let ts_engine = engine
-        .timeseries
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?;
+    // A truncate of the block on this task cleared the samples, so the
+    // block's scan reads an engine with none.
+    let cleared;
+    let live;
+    let ts_engine: &crate::engine::timeseries::engine::TimeseriesEngine =
+        if crate::query::txn::truncate::stage::metric_truncated(collection)? {
+            cleared = crate::engine::timeseries::engine::TimeseriesEngine::new();
+            &cleared
+        } else {
+            live = engine
+                .timeseries
+                .lock()
+                .map_err(|_| LiteError::LockPoisoned)?;
+            &live
+        };
 
     if bucket_interval_ms > 0 {
         bucket_scan(
-            &ts_engine,
+            ts_engine,
             collection,
             &BucketScanParams {
                 range,

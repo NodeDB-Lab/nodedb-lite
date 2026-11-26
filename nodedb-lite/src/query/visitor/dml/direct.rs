@@ -14,10 +14,13 @@ use nodedb_types::result::QueryResult;
 
 pub(crate) async fn selected_targets<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
     collection: &str,
     filters: &[Filter],
     keys: &[SqlValue],
 ) -> Result<Vec<DocumentTarget>, LiteError> {
+    // A block's WHERE reads the rows the block wrote.
+    let block = engine.txn_blocks.block_for(permit);
     if let Some(schema) = engine.strict.schema(collection) {
         let pk = schema
             .columns
@@ -31,12 +34,29 @@ pub(crate) async fn selected_targets<S: StorageEngine>(
         } else {
             Vec::new()
         };
-        return crate::query::dml_targets::strict_targets(engine, collection, filters, named)
-            .await
-            .map(|keys| keys.into_iter().map(DocumentTarget::StrictKey).collect());
+        let staged = match &block {
+            Some(block) => {
+                block
+                    .strict_rows(engine.storage.as_ref(), collection)
+                    .await?
+            }
+            None => None,
+        };
+        return crate::query::dml_targets::strict_targets_in(
+            engine, collection, filters, named, staged,
+        )
+        .await
+        .map(|keys| keys.into_iter().map(DocumentTarget::StrictKey).collect());
     }
-    crate::query::dml_targets::document_targets(engine, collection, filters, keys)
-        .map(|ids| ids.into_iter().map(Into::into).collect())
+    let own_writes = crate::query::txn::view::staged(block.as_deref(), collection)?;
+    crate::query::dml_targets::document_targets(
+        engine,
+        collection,
+        filters,
+        keys,
+        own_writes.as_ref(),
+    )
+    .map(|ids| ids.into_iter().map(Into::into).collect())
 }
 
 pub(crate) struct DirectUpdate<'a> {
@@ -61,15 +81,21 @@ pub(crate) async fn update<S: StorageEngine>(
         .map(|schema| schema.columns)
         .unwrap_or_default();
     let updates = convert_typed_assignments(request.assignments, &columns)?;
-    let mutations = selected_targets(engine, request.collection, request.filters, request.keys)
-        .await?
-        .into_iter()
-        .map(|id| DocumentMutation::Update {
-            id,
-            updates: updates.clone(),
-            valid_time: request.valid_time,
-        })
-        .collect();
+    let mutations = selected_targets(
+        engine,
+        permit,
+        request.collection,
+        request.filters,
+        request.keys,
+    )
+    .await?
+    .into_iter()
+    .map(|id| DocumentMutation::Update {
+        id,
+        updates: updates.clone(),
+        valid_time: request.valid_time,
+    })
+    .collect();
     unit::execute_admitted(
         engine,
         permit,
@@ -88,7 +114,7 @@ pub(crate) async fn delete<S: StorageEngine>(
     keys: &[SqlValue],
     returning: Option<&ResolvedReturning>,
 ) -> Result<QueryResult, LiteError> {
-    let mutations = selected_targets(engine, collection, filters, keys)
+    let mutations = selected_targets(engine, permit, collection, filters, keys)
         .await?
         .into_iter()
         .map(|id| DocumentMutation::Delete { id })

@@ -3,7 +3,6 @@ pub mod durable_queue;
 pub mod fts;
 pub mod kv;
 pub mod queue;
-pub mod reconcile;
 pub mod spatial;
 pub mod timeseries;
 pub mod vector;
@@ -15,7 +14,6 @@ pub use fts::{
 };
 pub use kv::{KvOutbound, PendingKvOp, PendingKvWrite};
 pub use queue::{BatchIdGen, PendingQueue};
-pub(crate) use reconcile::reconcile_outbound_enqueue;
 pub use spatial::{PendingSpatialDelete, PendingSpatialInsert, SpatialOutbound};
 pub use timeseries::{PendingTimeseriesBatch, TimeseriesOutbound};
 pub use vector::{PendingVectorDelete, PendingVectorInsert, PreparedVectorBatch, VectorOutbound};

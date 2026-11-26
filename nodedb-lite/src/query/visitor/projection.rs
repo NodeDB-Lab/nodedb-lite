@@ -19,7 +19,7 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::expr_convert::convert_sql_expr;
+use crate::query::expr_convert::{convert_sql_expr, convert_sql_expr_qualified};
 use crate::query::statement_rows::{RowShape, StatementResult};
 use crate::sequence::LiteSequenceRegistry;
 
@@ -153,7 +153,8 @@ pub(crate) fn project_scan_result_shaped(
         .relational()?;
         shape = RowShape::Relational;
     }
-    let items = convert_items(projection, window_specs)?;
+    let merged = shape == RowShape::Relational && super::scan_post::is_merged_rows(&result.columns);
+    let items = convert_items(projection, window_specs, merged)?;
     let scan_columns = std::mem::take(&mut result.columns);
 
     let mut out_columns = Vec::with_capacity(items.len());
@@ -213,10 +214,20 @@ pub(crate) fn project_scan_result_shaped(
     Ok(())
 }
 
+/// The items of `projection`. Over a join's merged rows (`merged`), a
+/// qualified column reference reads the merged-row key it names.
 fn convert_items(
     projection: &[Projection],
     window_specs: &[WindowSpec],
+    merged: bool,
 ) -> Result<Vec<Item>, LiteError> {
+    let convert = |expr: &nodedb_sql::types_expr::SqlExpr| {
+        if merged {
+            convert_sql_expr_qualified(expr, &super::scan_post::merged_key)
+        } else {
+            convert_sql_expr(expr)
+        }
+    };
     let mut items = Vec::with_capacity(projection.len());
     for p in projection {
         items.push(match p {
@@ -234,11 +245,11 @@ fn convert_items(
             },
             Projection::Star | Projection::QualifiedStar(_) => Item::Star,
             Projection::Computed { expr, alias } => Item::Expr {
-                expr: convert_sql_expr(expr)?,
+                expr: convert(expr)?,
                 alias: alias.clone(),
             },
             Projection::CpComputed { expr, alias } => Item::SequenceExpr {
-                expr: convert_sql_expr(expr)?,
+                expr: convert(expr)?,
                 alias: alias.clone(),
             },
         });

@@ -71,6 +71,8 @@ async fn owned_source_epoch_spans_finalizer_and_actual_text_queue_publication() 
         .await
         .unwrap()
         .unwrap();
+    // A live candidate keeps the admission. The prepared source holds its own.
+    drop(history);
     let queue = Arc::clone(db.fts_outbound.as_ref().unwrap());
     let registry = Arc::clone(&db.fts_state.commits);
     let before = registry.read_witness().unwrap();

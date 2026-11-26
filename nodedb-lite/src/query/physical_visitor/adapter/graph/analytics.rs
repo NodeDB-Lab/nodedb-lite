@@ -26,10 +26,15 @@ pub(super) fn algo<'a, S: StorageEngine + 'a>(
 ) -> Result<GraphFut<'a>, LiteError> {
     let cut = read_cut("GraphOp::Algo", scope)?;
     let storage = Arc::clone(&engine.storage);
-    let csr_map = Arc::clone(&engine.csr);
+    let live = Arc::clone(&engine.csr);
     let memory = graph_memory(engine);
     let params = params.clone();
     Ok(Box::pin(async move {
+        // A live run inside a block sees the block's own edge writes.
+        let csr_map = match cut {
+            None => crate::query::txn::graph::live_view(&live, &memory)?,
+            Some(_) => live,
+        };
         temporal::algorithm_at(&storage, &csr_map, &memory, algorithm, &params, cut).await
     }))
 }
@@ -45,9 +50,46 @@ pub(super) fn set_node_labels<'a, S: StorageEngine + 'a>(
     let labels = labels.to_vec();
     Box::pin(async move {
         // SetNodeLabels carries no collection field; resolve via node presence.
-        let collection = resolve_collection_for_nodes(&csr_map, std::slice::from_ref(&node_id));
+        let view = crate::query::txn::graph::live_view(&csr_map, &memory)?;
+        let collection = resolve_collection_for_nodes(&view, std::slice::from_ref(&node_id));
+        if stage_labels(&collection, &node_id, &labels, true)? {
+            return Ok(labels_result(&labels));
+        }
         labels::set_node_labels(&csr_map, &memory, &collection, &node_id, &labels)
     })
+}
+
+/// Stage a node label change in the block of this task. Returns `false`
+/// outside a block, so the change applies at once.
+fn stage_labels(
+    collection: &str,
+    node_id: &str,
+    labels: &[String],
+    set: bool,
+) -> Result<bool, LiteError> {
+    let Some(block) = crate::query::txn::scope::scoped_block() else {
+        return Ok(false);
+    };
+    block
+        .state()?
+        .graph
+        .record_labels(crate::query::txn::graph::StagedLabels {
+            collection: collection.to_owned(),
+            node: node_id.to_owned(),
+            labels: labels.to_vec(),
+            set,
+        });
+    Ok(true)
+}
+
+/// The result a node label change reports, as the live change reports it.
+fn labels_result(labels: &[String]) -> nodedb_types::result::QueryResult {
+    nodedb_types::result::QueryResult {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        rows_affected: labels.len() as u64,
+        command: Some("UPDATE".into()),
+    }
 }
 
 pub(super) fn remove_node_labels<'a, S: StorageEngine + 'a>(
@@ -56,10 +98,15 @@ pub(super) fn remove_node_labels<'a, S: StorageEngine + 'a>(
     labels: &[String],
 ) -> GraphFut<'a> {
     let csr_map = engine.csr.clone();
+    let memory = graph_memory(engine);
     let node_id = node_id.to_owned();
     let labels = labels.to_vec();
     Box::pin(async move {
-        let collection = resolve_collection_for_nodes(&csr_map, std::slice::from_ref(&node_id));
+        let view = crate::query::txn::graph::live_view(&csr_map, &memory)?;
+        let collection = resolve_collection_for_nodes(&view, std::slice::from_ref(&node_id));
+        if stage_labels(&collection, &node_id, &labels, false)? {
+            return Ok(labels_result(&labels));
+        }
         labels::remove_node_labels(&csr_map, &collection, &node_id, &labels)
     })
 }
@@ -95,13 +142,18 @@ pub(super) fn temporal_neighbors<'a, S: StorageEngine + 'a>(
     }
     let cut = read_cut("GraphOp::TemporalNeighbors", args.scope)?;
     let storage = Arc::clone(&engine.storage);
-    let csr_map = Arc::clone(&engine.csr);
+    let live = Arc::clone(&engine.csr);
     let memory = graph_memory(engine);
     let collection = collection.to_owned();
     let node_id = args.node_id.to_owned();
     let edge_label = args.edge_label.map(str::to_owned);
     let direction = args.direction;
     Ok(Box::pin(async move {
+        // A live read inside a block sees the block's own edge writes.
+        let csr_map = match cut {
+            None => crate::query::txn::graph::live_view(&live, &memory)?,
+            Some(_) => live,
+        };
         temporal::temporal_neighbors(
             &storage,
             &csr_map,
@@ -128,6 +180,11 @@ pub(super) fn graph_stats<'a, S: StorageEngine + 'a>(
     let memory = graph_memory(engine);
     let collection = collection.map(str::to_owned);
     Box::pin(async move {
+        // A live count inside a block sees the block's own edge writes.
+        let csr_map = match as_of {
+            None => crate::query::txn::graph::live_view(&csr_map, &memory)?,
+            Some(_) => csr_map,
+        };
         stats::graph_stats(&storage, &csr_map, &memory, collection.as_deref(), as_of).await
     })
 }

@@ -41,8 +41,21 @@ impl PublicIds {
         };
         let by_storage_id = if let Some(schema) = engine.strict.schema(collection) {
             // Current rows come from the row table. Only a bitemporal
-            // collection keeps history, which a read at a cut adds.
-            let mut rows = engine.strict.list_rows(collection).await?;
+            // collection keeps history, which a read at a cut adds. A current
+            // read inside a block that wrote the collection names the
+            // block's rows, so a staged hit resolves.
+            let staged = match (at, crate::query::txn::scope::scoped_block()) {
+                (None, Some(block)) => {
+                    block
+                        .strict_rows(engine.storage.as_ref(), collection)
+                        .await?
+                }
+                _ => None,
+            };
+            let mut rows = match staged {
+                Some(rows) => rows,
+                None => engine.strict.list_rows(collection).await?,
+            };
             if at.is_some() && schema.bitemporal {
                 rows.extend(
                     engine
@@ -61,6 +74,22 @@ impl PublicIds {
             Some(ids)
         } else if let Some(schema) = engine.columnar.schema(collection)? {
             let mut ids = HashMap::new();
+            // A current read inside a block that wrote the collection names
+            // the block's rows, so a staged hit resolves.
+            let staged = match (at, crate::query::txn::scope::scoped_block()) {
+                (None, Some(block)) => {
+                    block
+                        .columnar_rows(engine.storage.as_ref(), collection)
+                        .await?
+                }
+                _ => None,
+            };
+            for values in staged.into_iter().flatten() {
+                ids.insert(
+                    engine.columnar.storage_id_for_row(collection, &values)?,
+                    row_id(&schema.columns, &values),
+                );
+            }
             for version in engine.columnar.scan_versions(collection, cut).await? {
                 ids.insert(
                     engine

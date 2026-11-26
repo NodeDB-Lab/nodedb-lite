@@ -23,17 +23,7 @@ pub(crate) async fn prepare_reconfigured_index<S: StorageEngine>(
     dim: usize,
     params: HnswParams,
 ) -> Result<PreparedReconfiguredIndex, LiteError> {
-    prepare_index(state, key, dim, params, None).await
-}
-
-pub(crate) async fn prepare_reconfigured_index_budgeted<S: StorageEngine>(
-    state: &Arc<VectorState<S>>,
-    key: &VectorIndexKey,
-    dim: usize,
-    params: HnswParams,
-    budget: usize,
-) -> Result<PreparedReconfiguredIndex, LiteError> {
-    prepare_index(state, key, dim, params, Some(budget)).await
+    prepare_index(state, key, dim, params).await
 }
 
 async fn prepare_index<S: StorageEngine>(
@@ -41,7 +31,6 @@ async fn prepare_index<S: StorageEngine>(
     key: &VectorIndexKey,
     dim: usize,
     params: HnswParams,
-    budget: Option<usize>,
 ) -> Result<PreparedReconfiguredIndex, LiteError> {
     if params.m == 0 || params.m0 == 0 || params.ef_construction == 0 {
         return Err(LiteError::BadRequest {
@@ -86,14 +75,9 @@ async fn prepare_index<S: StorageEngine>(
     }
     let config = state.index_configs.lock_or_recover().get(key).cloned();
     if let Some(config) = config.clone()
-        && let Some(loaded) = crate::engine::vector::load::restore_index_with_budget(
-            state.storage.as_ref(),
-            key,
-            config,
-            true,
-            budget,
-        )
-        .await?
+        && let Some(loaded) =
+            crate::engine::vector::load::restore_index(state.storage.as_ref(), key, config, true)
+                .await?
     {
         return Ok(PreparedReconfiguredIndex {
             index: Some(rebuild(&loaded.index, key, dim, params)?),
@@ -110,12 +94,23 @@ async fn prepare_index<S: StorageEngine>(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Full graph rebuilds on this thread, so tests can prove a write path runs none.
+    pub(crate) static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Re-insert every node of `existing` into a new graph built with `params`.
+///
+/// This costs a full graph build. Only a parameter change or a dtype conversion at load needs it.
 pub(super) fn rebuild(
     existing: &HnswIndex,
     key: &VectorIndexKey,
     dim: usize,
     params: HnswParams,
 ) -> Result<HnswIndex, LiteError> {
+    #[cfg(test)]
+    REBUILDS.with(|count| count.set(count.get() + 1));
     if dim != 0 {
         nodedb_vector::error::check_dim(existing.dim(), dim)?;
     }

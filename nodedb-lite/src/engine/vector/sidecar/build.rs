@@ -21,6 +21,29 @@ use nodedb_mem::ScopedMemory;
 const MAX_TRAINING_SAMPLES: usize = 10_000;
 const PQ_SUBSPACES: usize = 8;
 
+/// Refuse a codec that cannot encode vectors of width `dim`.
+///
+/// A source write checks this before commit, so the sidecar built after commit accepts the width.
+pub(crate) fn check_codec(codec_name: CodecName, dim: usize) -> Result<(), LiteError> {
+    let name = match codec_name {
+        CodecName::Pq => "PQ",
+        CodecName::Opq => "OPQ",
+        CodecName::Sq8
+        | CodecName::Binary
+        | CodecName::RaBitQ
+        | CodecName::Bbq
+        | CodecName::Ternary => return Ok(()),
+    };
+    if dim.is_multiple_of(PQ_SUBSPACES) {
+        return Ok(());
+    }
+    Err(LiteError::BadRequest {
+        detail: format!(
+            "install sidecar: {name} requires dim divisible by {PQ_SUBSPACES}, got dim={dim}"
+        ),
+    })
+}
+
 pub(crate) fn build_sidecar(
     index: &HnswIndex,
     index_key: &VectorIndexKey,
@@ -69,31 +92,15 @@ pub(crate) fn build_sidecar(
         }
     }
 
-    let subspaced = |name: &str| {
-        if !dim.is_multiple_of(PQ_SUBSPACES) {
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "install sidecar: {name} requires dim divisible by {PQ_SUBSPACES}, \
-                     got dim={dim}"
-                ),
-            });
-        }
-        Ok(())
-    };
+    check_codec(codec_name, dim)?;
     let mut codec = match codec_name {
         CodecName::Sq8 => AnyCodec::Sq8(Sq8Rerank::new(dim)),
         CodecName::Binary => AnyCodec::Binary(BinaryRerank::new(dim)),
-        CodecName::Pq => {
-            subspaced("PQ")?;
-            AnyCodec::Pq(PqRerank::new(dim, PQ_SUBSPACES, 256, memory.clone()))
-        }
+        CodecName::Pq => AnyCodec::Pq(PqRerank::new(dim, PQ_SUBSPACES, 256, memory.clone())),
         CodecName::RaBitQ => AnyCodec::RaBitQ(RaBitQRerank::new(dim, DEFAULT_ROTATION_SEED)),
         CodecName::Bbq => AnyCodec::Bbq(BbqRerank::new(dim, DEFAULT_OVERSAMPLE)),
         CodecName::Ternary => AnyCodec::Ternary(TernaryRerank::new(dim)),
-        CodecName::Opq => {
-            subspaced("OPQ")?;
-            AnyCodec::Opq(OpqRerank::new(dim, PQ_SUBSPACES))
-        }
+        CodecName::Opq => AnyCodec::Opq(OpqRerank::new(dim, PQ_SUBSPACES)),
     };
 
     // ── Steps 4 & 5: gather samples, train, encode all live vectors ───────────

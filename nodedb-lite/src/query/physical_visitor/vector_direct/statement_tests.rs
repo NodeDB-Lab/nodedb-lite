@@ -374,3 +374,39 @@ async fn declared_select_and_returning_share_typed_rows_and_column_order() {
     assert_eq!(empty.columns, result.columns);
     assert!(empty.rows.is_empty());
 }
+
+#[tokio::test]
+async fn single_row_statements_grow_the_live_graph_in_place() {
+    let engine = test_engine().await;
+    let key = index_key("vectors", "embedding");
+    crate::engine::vector::REBUILDS.with(|count| count.set(0));
+    for n in 0..16usize {
+        let guard = engine.fts_state.admit_mutation().await.expect("admission");
+        let result = execute(
+            &engine,
+            guard.permit(),
+            "vectors",
+            "embedding",
+            VectorStatement::Write(vec![write(
+                &format!("row{n}"),
+                "owner",
+                VectorDirectWriteIntent::Insert,
+            )]),
+            DocumentWriteOptions::local("INSERT"),
+        )
+        .await;
+        guard.finish(result).expect("insert");
+        let nodes = engine
+            .vector_state
+            .hnsw_indices
+            .lock_or_recover()
+            .get(&key)
+            .map(|index| index.len());
+        assert_eq!(nodes, Some(n + 1));
+    }
+    assert_eq!(
+        crate::engine::vector::REBUILDS.with(std::cell::Cell::get),
+        0,
+        "a single-row statement applies to the live graph and never rebuilds it"
+    );
+}

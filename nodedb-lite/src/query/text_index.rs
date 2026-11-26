@@ -2,7 +2,7 @@
 
 //! Text-index upkeep for SQL writes.
 //!
-//! Prepared sources build private text and sparse candidates before storage.
+//! Prepared sources stage text changes and build sparse candidates before storage.
 //! Schemaless sources also prepare document indexes here.
 //! Strict scalar indexes stay with their strict source candidate.
 
@@ -60,10 +60,20 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
             .lock_or_recover()
             .publish_document_changes(self.sparse);
         if let Some(text) = self.text {
-            self.fts
+            let published = self
+                .fts
                 .manager
                 .lock_or_recover()
                 .publish_collection_documents(text);
+            // The committed rows stay the truth. The collection refuses text reads,
+            // and the checkpoint stays incomplete, so the next open rebuilds it.
+            if let Err(error) = published {
+                self.fts.distrust_checkpoint();
+                tracing::error!(
+                    %error,
+                    "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
+                );
+            }
         }
     }
 }
@@ -77,9 +87,12 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
     sync_enabled: bool,
     read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
 ) -> Result<PreparedDerivedPublication<S>, LiteError> {
-    let document = engine
-        .indexes
-        .prepare_document_changes(collection, rows, read_current)?;
+    let document = engine.indexes.prepare_document_changes(
+        collection,
+        rows,
+        ordinal != UNVERSIONED,
+        read_current,
+    )?;
     prepare_collection_publication(
         engine,
         collection,
@@ -102,9 +115,11 @@ pub(crate) async fn prepare_authoritative_derived_publication<S: StorageEngine>(
     ordinal: i64,
     sync_enabled: bool,
 ) -> Result<PreparedDerivedPublication<S>, LiteError> {
-    let document = engine
-        .indexes
-        .prepare_authoritative_document_changes(collection, rows);
+    let document = engine.indexes.prepare_authoritative_document_changes(
+        collection,
+        rows,
+        ordinal != UNVERSIONED,
+    );
     prepare_collection_publication(
         engine,
         collection,

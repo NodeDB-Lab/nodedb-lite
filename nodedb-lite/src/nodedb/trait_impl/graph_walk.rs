@@ -45,6 +45,9 @@ pub(super) struct WalkParams<'a> {
     pub direction: Direction,
     pub filter: Option<&'a EdgeFilter>,
     pub destination: Option<&'a str>,
+    /// The edge rows a transaction block wrote, by edge id. A row there
+    /// gives the edge's properties in place of its stored row.
+    pub staged: Option<&'a std::collections::BTreeMap<String, Option<loro::LoroValue>>>,
 }
 
 pub(super) fn walk(
@@ -209,8 +212,11 @@ fn materialize(
     let id =
         EdgeId::try_first(from.clone(), to.clone(), key.1.clone()).map_err(NodeDbError::storage)?;
     let row_id = id.to_string();
-    let properties: Properties = crdt
-        .read(&edge_crdt_collection(params.collection), &row_id)
+    let row = match params.staged.and_then(|staged| staged.get(&row_id)) {
+        Some(staged) => staged.clone(),
+        None => crdt.read(&edge_crdt_collection(params.collection), &row_id),
+    };
+    let properties: Properties = row
         .map(|row| {
             Ok::<Properties, NodeDbError>(
                 loro_value_to_document(&row_id, &row)?
@@ -303,6 +309,7 @@ mod tests {
             direction,
             filter: None,
             destination: None,
+            staged: None,
         }
     }
 

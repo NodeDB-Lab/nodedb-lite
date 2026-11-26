@@ -24,9 +24,6 @@ async fn setup() -> (
     );
     let schema = ColumnarSchema::new(vec![
         ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
-        ColumnDef::required("_ts_system", ColumnType::SystemTimestamp),
-        ColumnDef::nullable("_ts_valid_from", ColumnType::Int64),
-        ColumnDef::nullable("_ts_valid_until", ColumnType::Int64),
         ColumnDef::required("amount", ColumnType::Int64),
     ])
     .expect("schema");
@@ -37,12 +34,13 @@ async fn setup() -> (
     (storage, engine)
 }
 
+/// A row in stored order: `_ts_system`, `_ts_valid_from`, `_ts_valid_until`, `id`, `amount`.
 fn row(stamp: i64, amount: i64) -> Vec<Value> {
     vec![
-        Value::Integer(1),
         Value::Integer(stamp),
         Value::Integer(25),
         Value::Integer(50),
+        Value::Integer(1),
         Value::Integer(amount),
     ]
 }
@@ -64,12 +62,12 @@ async fn fresh_upsert_refreshes_system_cells_before_generated_evaluation() {
             &[row(-1, 5), row(-2, 7)],
             |_, incoming, stamp| {
                 let mut values = incoming.to_vec();
-                values[1] = Value::Integer(stamp);
+                values[0] = Value::Integer(stamp);
                 Ok(values)
             },
             |_, incoming, prior, stamp| {
                 let prior = prior.expect("current candidate row");
-                assert!(stamp > prior[1].as_i64().expect("prior stamp"));
+                assert!(stamp > prior[0].as_i64().expect("prior stamp"));
                 stamps.push(stamp);
                 let mut values = prior.to_vec();
                 values[4] = incoming[4].clone();
@@ -80,8 +78,8 @@ async fn fresh_upsert_refreshes_system_cells_before_generated_evaluation() {
         .expect("resolve");
     assert!(stamps[1] > stamps[0]);
     for (values, stamp) in written.iter().zip(&stamps) {
-        assert_eq!(values[1], Value::Integer(*stamp));
-        assert_eq!(&values[2..4], &[Value::Integer(25), Value::Integer(50)]);
+        assert_eq!(values[0], Value::Integer(*stamp));
+        assert_eq!(&values[1..3], &[Value::Integer(25), Value::Integer(50)]);
     }
     engine
         .commit_prepared("c", candidate, &written)
@@ -94,7 +92,7 @@ async fn fresh_upsert_refreshes_system_cells_before_generated_evaluation() {
 }
 
 #[tokio::test]
-async fn physical_upsert_preserves_explicit_system_cells() {
+async fn physical_upsert_stamps_the_system_cell_and_keeps_explicit_valid_bounds() {
     let (_, engine) = setup().await;
     let values = row(123, 4);
     let written = engine
@@ -106,12 +104,12 @@ async fn physical_upsert_preserves_explicit_system_cells() {
         )
         .await
         .expect("physical row");
-    assert_eq!(written, vec![values]);
+    assert_eq!(written, vec![row(100, 4)]);
     let versions = engine
         .scan_versions("c", nodedb_columnar::VersionCut::Current)
         .await
         .expect("versions");
-    assert_eq!(versions[0].sys_from, 123);
+    assert_eq!(versions[0].sys_from, 100);
 }
 
 #[tokio::test]
@@ -173,14 +171,14 @@ async fn generated_keys_materialize_once_above_deleted_flushed_highwater() {
                 generated += 1;
                 assert_eq!(stamp, i64::MAX - 6 + index as i64);
                 let mut values = incoming.to_vec();
+                values[3] = Value::Integer(stamp);
                 values[0] = Value::Integer(stamp);
-                values[1] = Value::Integer(stamp);
                 Ok(values)
             },
             |_, incoming, prior, stamp| {
                 resolved += 1;
                 assert!(prior.is_none());
-                assert_eq!(incoming[0], Value::Integer(stamp));
+                assert_eq!(incoming[3], Value::Integer(stamp));
                 Ok(incoming.to_vec())
             },
         )

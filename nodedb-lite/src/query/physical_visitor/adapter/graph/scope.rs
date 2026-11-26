@@ -90,6 +90,9 @@ pub(super) struct ReadTarget<S> {
     memory: ScopedMemory,
     collection: Option<String>,
     cut: Option<HistoricalCut>,
+    /// The transaction block of the read's statement, whose edge writes a
+    /// live read sees.
+    block: Option<Arc<crate::query::txn::block::TxnBlock>>,
 }
 
 impl<S: StorageEngine> ReadTarget<S> {
@@ -106,6 +109,7 @@ impl<S: StorageEngine> ReadTarget<S> {
             memory: graph_memory(engine),
             collection: collection.map(|c| c.as_str().to_owned()),
             cut: read_cut(op, scope)?,
+            block: crate::query::txn::scope::scoped_block(),
         })
     }
 
@@ -113,6 +117,8 @@ impl<S: StorageEngine> ReadTarget<S> {
     ///
     /// A live read with no collection resolves one by the presence of
     /// `nodes`. A read at a cut with no collection walks every collection.
+    /// A live read inside a block that wrote edges of the collection walks
+    /// a copy with the block's edge writes on it.
     pub(super) async fn view(&self, nodes: &[String]) -> Result<(CsrMap, String), LiteError> {
         match self.cut {
             None => {
@@ -120,6 +126,12 @@ impl<S: StorageEngine> ReadTarget<S> {
                     Some(name) => name.clone(),
                     None => resolve_collection_for_nodes(&self.live, nodes),
                 };
+                if let Some(block) = &self.block
+                    && let Some(map) =
+                        crate::query::txn::graph::overlay_map(block, &self.live, &self.memory)?
+                {
+                    return Ok((map, key));
+                }
                 Ok((Arc::clone(&self.live), key))
             }
             Some(cut) => {

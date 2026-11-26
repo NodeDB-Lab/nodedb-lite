@@ -24,6 +24,7 @@ use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
+use super::block::{admitted_staged, overlay_ids, scoped_documents};
 use super::public_ids::PublicIds;
 use super::rows::{TextRowGate, admitted_at, admitted_current, collection_ids};
 use super::scores::ScoreColumns;
@@ -100,15 +101,28 @@ pub(super) fn bm25_score_scan<'a, S: StorageEngine + 'a>(
         let public = PublicIds::of(engine, &collection, cut).await?;
         let (ordered, scores): (BTreeSet<String>, ScoreColumns) = match cut {
             None => {
-                let admitted = admitted_current(engine, &collection, &gate).await?;
-                let scores =
-                    ScoreColumns::compute(&fts_state, &collection, &specs, admitted.as_ref())?;
+                let mut admitted = admitted_current(engine, &collection, &gate).await?;
+                // Inside a block that wrote the collection, the rows and the
+                // scores read the block's staged rows.
+                let staged = scoped_documents(engine, &collection).await?;
+                if let Some(staged) = &staged {
+                    admitted = admitted_staged(admitted, staged, &gate, &engine.crs_context())?;
+                }
+                let scores = ScoreColumns::compute(
+                    &fts_state,
+                    &collection,
+                    &specs,
+                    admitted.as_ref(),
+                    staged.as_ref(),
+                )?;
                 let ordered = match admitted {
                     Some(ids) => ids.into_iter().collect(),
-                    None => collection_ids(&crdt, &collection)
-                        .into_iter()
-                        .chain(scores.held_ids().cloned())
-                        .collect(),
+                    None => {
+                        let mut ids =
+                            overlay_ids(collection_ids(&crdt, &collection), staged.as_ref());
+                        ids.extend(scores.held_ids().cloned());
+                        ids
+                    }
                 };
                 (ordered, scores)
             }

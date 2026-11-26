@@ -1,4 +1,5 @@
 pub mod arrow;
+mod candidate;
 pub mod crdt_adapter;
 pub mod crud;
 pub mod engine;

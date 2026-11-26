@@ -34,7 +34,7 @@ pub(super) fn row_fields(
 }
 
 /// Whether `fields` satisfy `filter`.
-pub(super) fn fields_match(fields: &HashMap<String, Value>, filter: &MetadataFilter) -> bool {
+pub(crate) fn fields_match(fields: &HashMap<String, Value>, filter: &MetadataFilter) -> bool {
     let json_doc = serde_json::to_value(fields).unwrap_or_default();
     nodedb_query::metadata_filter::matches_metadata_filter(&json_doc, filter)
 }

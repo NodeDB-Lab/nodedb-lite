@@ -50,19 +50,204 @@ fn estimate_row(key: &FtsIndexKey, tokens: &[String]) -> Result<usize, LiteError
     })
 }
 
-impl RetainedIndex {
-    pub(super) fn reserve_clone(
+/// Bytes the text `surrogate` holds in index `key` add to its history when they end.
+///
+/// Each occurrence costs as a live posting does, plus 512 bytes for the ended row.
+/// A document `index` does not hold adds nothing.
+pub(super) fn history_bytes_in(
+    key: &FtsIndexKey,
+    index: &LiteFtsIndex,
+    surrogate: Surrogate,
+) -> usize {
+    let bytes = index
+        .memtable()
+        .with_scope_postings(0, 0, key.scope(), |postings| {
+            let mut bytes = 0usize;
+            for (term, list) in postings {
+                for posting in list.iter().filter(|posting| posting.doc_id == surrogate) {
+                    let occurrences = posting.positions.len().max(posting.term_freq as usize);
+                    let cost = occurrence_cost(key.name_bytes(), term.len()).unwrap_or(usize::MAX);
+                    bytes = bytes.saturating_add(cost.saturating_mul(occurrences));
+                }
+            }
+            bytes
+        })
+        .unwrap_or_default();
+    if bytes == 0 {
+        0
+    } else {
+        bytes.saturating_add(512)
+    }
+}
+
+/// [`history_bytes_in`] for text a statement staged as `tokens`.
+pub(super) fn history_bytes_of(key: &FtsIndexKey, tokens: &[String]) -> usize {
+    let bytes = tokens.iter().fold(0usize, |bytes, token| {
+        bytes.saturating_add(occurrence_cost(key.name_bytes(), token.len()).unwrap_or(usize::MAX))
+    });
+    if bytes == 0 {
+        0
+    } else {
+        bytes.saturating_add(512)
+    }
+}
+
+fn reserve_history_bytes(
+    governor: Arc<MemoryGovernor>,
+    key: &FtsIndexKey,
+    bytes: usize,
+) -> Result<Option<ReservationToken>, LiteError> {
+    if bytes == 0 {
+        return Ok(None);
+    }
+    memory(governor).reserve(bytes).map(Some).map_err(|error| LiteError::Backpressure {
+        detail: format!("full-text history '{key}' needs {bytes} bytes: {error}. Increase the FTS budget or reduce indexed text"),
+    })
+}
+
+fn reserve_base_bytes(
+    governor: Arc<MemoryGovernor>,
+    key: &FtsIndexKey,
+) -> Result<ReservationToken, LiteError> {
+    let bytes = key
+        .name_bytes()
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(1024))
+        .ok_or_else(|| overflow(key))?;
+    memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure { detail: format!("retained full-text index '{key}': {error}. Increase the FTS budget or reduce indexed fields") })
+}
+
+/// The growth one write of `tokens` as `surrogate` adds to an index lease.
+struct WriteGrowth {
+    bytes: usize,
+    slots: usize,
+    row: usize,
+}
+
+/// Price a write against `dense_slots` and the row's prior estimate `previous`.
+///
+/// A row seen for the first time adds 128 bytes of row metadata. New dense slots add 16 bytes each.
+fn write_growth(
+    key: &FtsIndexKey,
+    surrogate: Surrogate,
+    tokens: &[String],
+    dense_slots: usize,
+    previous: Option<usize>,
+) -> Result<WriteGrowth, LiteError> {
+    let slots = (surrogate.0 as usize)
+        .checked_add(1)
+        .ok_or_else(|| overflow(key))?;
+    let dense = slots
+        .saturating_sub(dense_slots)
+        .checked_mul(16)
+        .ok_or_else(|| overflow(key))?;
+    let row = estimate_row(key, tokens)?;
+    let row_metadata = if previous.is_some() { 0 } else { 128 };
+    let bytes = row
+        .saturating_sub(previous.unwrap_or(0))
+        .checked_add(dense)
+        .and_then(|bytes| bytes.checked_add(row_metadata))
+        .ok_or_else(|| overflow(key))?;
+    Ok(WriteGrowth {
+        bytes,
+        slots,
+        row: previous.unwrap_or(0).max(row),
+    })
+}
+
+fn reserve_write_bytes(
+    governor: Arc<MemoryGovernor>,
+    key: &FtsIndexKey,
+    bytes: usize,
+) -> Result<ReservationToken, LiteError> {
+    memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure { detail: format!("retained full-text index '{key}' needs {bytes} bytes: {error}. Increase the FTS budget or reduce indexed text") })
+}
+
+/// The memory one prepared statement adds to a live index lease.
+///
+/// It reads the live lease for prior row estimates and copies none of them.
+/// Publication folds it into the live lease, so live rows price as reopen does.
+#[derive(Default)]
+pub(super) struct LeaseGrowth {
+    chunks: Vec<ReservationToken>,
+    /// Dense slots after the staged writes, at least the live lease's.
+    dense_slots: usize,
+    /// Row estimates the staged writes set.
+    rows: HashMap<u32, usize>,
+}
+
+impl LeaseGrowth {
+    /// Growth over `live`, the index's live lease. `None` names an index the statement creates.
+    pub(super) fn over(live: Option<&RetainedIndex>) -> Self {
+        Self {
+            dense_slots: live.map_or(0, |live| live.dense_slots),
+            ..Self::default()
+        }
+    }
+
+    /// Reserve the base of an index the statement creates.
+    pub(super) fn reserve_base(
+        &mut self,
+        governor: Arc<MemoryGovernor>,
+        key: &FtsIndexKey,
+    ) -> Result<(), LiteError> {
+        self.chunks.push(reserve_base_bytes(governor, key)?);
+        Ok(())
+    }
+
+    /// Reserve `bytes` of history a staged retraction keeps.
+    pub(super) fn reserve_history(
+        &mut self,
         governor: Arc<MemoryGovernor>,
         key: &FtsIndexKey,
         bytes: usize,
-    ) -> Result<Self, LiteError> {
-        let token = memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure {
-            detail: format!("retained full-text index '{key}' needs {bytes} bytes: {error}. Increase the FTS budget or reduce indexed text"),
-        })?;
-        Ok(Self {
-            chunks: vec![token],
-            ..Self::default()
-        })
+    ) -> Result<(), LiteError> {
+        self.chunks
+            .extend(reserve_history_bytes(governor, key, bytes)?);
+        Ok(())
+    }
+
+    /// Reserve what a staged write of `tokens` as `surrogate` adds over `live`.
+    pub(super) fn reserve_write(
+        &mut self,
+        live: Option<&RetainedIndex>,
+        governor: Arc<MemoryGovernor>,
+        key: &FtsIndexKey,
+        surrogate: Surrogate,
+        tokens: &[String],
+    ) -> Result<(), LiteError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let previous =
+            self.rows.get(&surrogate.0).copied().or_else(|| {
+                live.and_then(|live| live.row_estimated_bytes.get(&surrogate.0).copied())
+            });
+        let growth = write_growth(key, surrogate, tokens, self.dense_slots, previous)?;
+        if growth.bytes == 0 {
+            return Ok(());
+        }
+        self.chunks
+            .push(reserve_write_bytes(governor, key, growth.bytes)?);
+        self.dense_slots = self.dense_slots.max(growth.slots);
+        self.rows.insert(surrogate.0, growth.row);
+        Ok(())
+    }
+}
+
+impl RetainedIndex {
+    /// A live lease made of `growth` alone, for an index the statement created.
+    pub(super) fn from_growth(growth: LeaseGrowth) -> Self {
+        let mut lease = Self::default();
+        lease.absorb(growth);
+        lease
+    }
+
+    /// Fold a published statement's growth into this live lease.
+    pub(super) fn absorb(&mut self, growth: LeaseGrowth) {
+        self.chunks.extend(growth.chunks);
+        self.dense_slots = self.dense_slots.max(growth.dense_slots);
+        self.row_estimated_bytes.extend(growth.rows);
     }
 
     pub(super) fn reserve_history(
@@ -72,28 +257,9 @@ impl RetainedIndex {
         index: &LiteFtsIndex,
         surrogate: Surrogate,
     ) -> Result<(), LiteError> {
-        let bytes = index
-            .memtable()
-            .with_scope_postings(0, 0, key.scope(), |postings| {
-                let mut bytes = 0usize;
-                for (term, list) in postings {
-                    for posting in list.iter().filter(|posting| posting.doc_id == surrogate) {
-                        let occurrences = posting.positions.len().max(posting.term_freq as usize);
-                        let cost =
-                            occurrence_cost(key.name_bytes(), term.len()).unwrap_or(usize::MAX);
-                        bytes = bytes.saturating_add(cost.saturating_mul(occurrences));
-                    }
-                }
-                bytes
-            })
-            .unwrap_or_default();
-        if bytes != 0 {
-            let bytes = bytes.checked_add(512).ok_or_else(|| overflow(key))?;
-            let token = memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure {
-                detail: format!("full-text history '{key}' needs {bytes} bytes: {error}. Increase the FTS budget or reduce indexed text"),
-            })?;
-            self.chunks.push(token);
-        }
+        let bytes = history_bytes_in(key, index, surrogate);
+        self.chunks
+            .extend(reserve_history_bytes(governor, key, bytes)?);
         Ok(())
     }
 
@@ -102,12 +268,7 @@ impl RetainedIndex {
         governor: Arc<MemoryGovernor>,
         key: &FtsIndexKey,
     ) -> Result<(), LiteError> {
-        let bytes = key
-            .name_bytes()
-            .checked_mul(4)
-            .and_then(|bytes| bytes.checked_add(1024))
-            .ok_or_else(|| overflow(key))?;
-        self.chunks.push(memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure { detail: format!("retained full-text index '{key}': {error}. Increase the FTS budget or reduce indexed fields") })?);
+        self.chunks.push(reserve_base_bytes(governor, key)?);
         Ok(())
     }
 
@@ -121,37 +282,15 @@ impl RetainedIndex {
         if tokens.is_empty() {
             return Ok(());
         }
-        let slots = (surrogate.0 as usize)
-            .checked_add(1)
-            .ok_or_else(|| overflow(key))?;
-        let dense = slots
-            .saturating_sub(self.dense_slots)
-            .checked_mul(16)
-            .ok_or_else(|| overflow(key))?;
-        let row = estimate_row(key, tokens)?;
-        let previous = self
-            .row_estimated_bytes
-            .get(&surrogate.0)
-            .copied()
-            .unwrap_or(0);
-        let row_metadata = if self.row_estimated_bytes.contains_key(&surrogate.0) {
-            0
-        } else {
-            128
-        };
-        let bytes = row
-            .saturating_sub(previous)
-            .checked_add(dense)
-            .and_then(|bytes| bytes.checked_add(row_metadata))
-            .ok_or_else(|| overflow(key))?;
-        if bytes == 0 {
+        let previous = self.row_estimated_bytes.get(&surrogate.0).copied();
+        let growth = write_growth(key, surrogate, tokens, self.dense_slots, previous)?;
+        if growth.bytes == 0 {
             return Ok(());
         }
-        let token = memory(governor).reserve(bytes).map_err(|error| LiteError::Backpressure { detail: format!("retained full-text index '{key}' needs {bytes} bytes: {error}. Increase the FTS budget or reduce indexed text") })?;
-        self.chunks.push(token);
-        self.dense_slots = self.dense_slots.max(slots);
-        self.row_estimated_bytes
-            .insert(surrogate.0, previous.max(row));
+        self.chunks
+            .push(reserve_write_bytes(governor, key, growth.bytes)?);
+        self.dense_slots = self.dense_slots.max(growth.slots);
+        self.row_estimated_bytes.insert(surrogate.0, growth.row);
         Ok(())
     }
 

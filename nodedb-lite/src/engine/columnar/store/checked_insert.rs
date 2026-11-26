@@ -69,6 +69,15 @@ pub(super) fn insert_rows(
         .map(|&index| super::upsert_batch::row_stamp(first, index))
         .collect::<Result<Vec<_>, _>>()?;
     let before = state.mutation.memtable().row_count();
+    for (row, &stamp) in written.iter_mut().zip(&stamps) {
+        super::reserved_cells::stamp_audit_cells(
+            state.mutation.schema(),
+            state.bitemporal,
+            collection,
+            row,
+            stamp,
+        )?;
+    }
     let batch = written.iter().zip(stamps).map(|(row, stamp)| BatchRow {
         values: row,
         surrogate: None,

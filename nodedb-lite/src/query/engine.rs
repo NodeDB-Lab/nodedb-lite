@@ -60,6 +60,10 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     /// SELECT list. Definitions are registered through
     /// `LiteQueryEngine::sequences`; counters live in memory.
     pub(crate) sequences: Arc<LiteSequenceRegistry>,
+    /// This store's `MetaOp::WalAppend` LSN allocator.
+    pub(in crate::query) wal_lsn: crate::query::meta_ops::distributed::WalLsn,
+    /// The open transaction block, found from the admission it holds.
+    pub(crate) txn_blocks: Arc<super::txn::block::TxnRegistry>,
     /// The public KV API's write buffer and read cache. A SQL-path `TRUNCATE`
     /// forgets what they hold for the cleared collection.
     pub(in crate::query) kv_local: Arc<KvLocalState>,
@@ -148,6 +152,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates::default(),
             governor: params.governor,
             sequences: Arc::new(LiteSequenceRegistry::new()),
+            wal_lsn: crate::query::meta_ops::distributed::WalLsn::new(),
+            txn_blocks: Arc::default(),
             kv_local: params.kv_local,
             indexes,
             crs,
@@ -231,15 +237,38 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// placeholder in `sql` at the AST level before planning. A typed value
     /// binds with its type. A value no SQL parameter spells is a
     /// `BadRequest`.
+    ///
+    /// Each statement commits on its own. A transaction-control statement
+    /// is refused: a block needs session state.
     pub async fn execute_sql_with_params(
         &self,
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult, LiteError> {
+        if let Some(control) = super::txn::control::classify(sql) {
+            return Err(super::txn::execute::requires_session(&control));
+        }
         if let Some(result) = self.try_handle_ddl(sql).await {
             return result;
         }
+        let (plans, _) = self.plan_statement(sql, params).await?;
 
+        // One statement can plan to several units: `TRUNCATE a, b` yields one
+        // plan per collection. Every unit runs; the last result is the answer.
+        let mut result = QueryResult::empty();
+        for plan in &plans {
+            result = self.execute_plan(plan).await?;
+        }
+        Ok(result)
+    }
+
+    /// Plan `sql` with `params` bound, against a catalog of the current
+    /// collections. The catalog comes back with the plans.
+    pub(in crate::query) async fn plan_statement(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<(Vec<SqlPlan>, LiteCatalog<S>), LiteError> {
         let metas =
             crate::nodedb::collection::ddl::load_persisted_collection_metas(self.storage.as_ref())
                 .await
@@ -273,14 +302,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             nodedb_sql::plan_sql_with_params(sql, &sql_params, &catalog)
         }
         .map_err(LiteError::from)?;
-
-        // One statement can plan to several units: `TRUNCATE a, b` yields one
-        // plan per collection. Every unit runs; the last result is the answer.
-        let mut result = QueryResult::empty();
-        for plan in &plans {
-            result = self.execute_plan(plan).await?;
-        }
-        Ok(result)
+        Ok((plans, catalog))
     }
 
     pub(super) async fn execute_constant_result(

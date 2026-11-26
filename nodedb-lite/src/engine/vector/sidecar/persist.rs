@@ -32,39 +32,26 @@ pub(crate) fn mark_sidecar_current<S: StorageEngine>(state: &VectorState<S>, key
     }
 }
 
-pub(crate) async fn persist_sidecar<S: StorageEngine>(
+/// The sidecar record of `key` for a graph checkpoint at `stamp`.
+///
+/// `None` when no sidecar is live or the live one encodes another graph generation.
+/// Call it with the resident index map locked, so the sidecar matches the checkpointed graph.
+pub(crate) fn prepare_current_sidecar_write<S: StorageEngine>(
     state: &VectorState<S>,
     key: &VectorIndexKey,
-) -> Result<(), LiteError> {
-    let bytes = {
-        let sidecars = state.codec_sidecars.lock_or_recover();
-        let Some(sidecar) = sidecars.get(key) else {
-            return Ok(());
-        };
-        sidecar
-            .to_bytes()
-            .map_err(|error| LiteError::Serialization {
-                detail: format!("encode vector sidecar for {key}: {error}"),
-            })?
-    };
-    let stamp = state
-        .graph_revisions
-        .lock_or_recover()
-        .get(key)
-        .cloned()
-        .ok_or_else(|| LiteError::Corrupted {
-            detail: format!("sidecar {key} has no checked graph generation; retrain the sidecar"),
-        })?;
-    if state.sidecar_revisions.lock_or_recover().get(key) != Some(&stamp) {
-        return Err(LiteError::Corrupted {
-            detail: format!("sidecar {key} lags its graph generation; retrain the sidecar"),
-        });
+    stamp: &GraphStamp,
+) -> Result<Option<crate::storage::engine::WriteOp>, LiteError> {
+    if state.sidecar_revisions.lock_or_recover().get(key) != Some(stamp) {
+        return Ok(None);
     }
-    let op = prepare_sidecar_bytes(key, stamp, bytes)?;
-    state.storage.batch_write(&[op]).await
+    let sidecars = state.codec_sidecars.lock_or_recover();
+    let Some(sidecar) = sidecars.get(key) else {
+        return Ok(None);
+    };
+    prepare_sidecar_write(key, stamp.clone(), sidecar).map(Some)
 }
 
-pub(crate) fn prepare_sidecar_write(
+fn prepare_sidecar_write(
     key: &VectorIndexKey,
     stamp: GraphStamp,
     sidecar: &nodedb_vector::rerank::CodecSidecar,
@@ -92,19 +79,6 @@ fn prepare_sidecar_bytes(
         key: key.sidecar_key()?,
         value: crate::storage::checksum::wrap(&encoded),
     })
-}
-
-pub(crate) async fn remove_sidecar<S: StorageEngine>(
-    state: &VectorState<S>,
-    key: &VectorIndexKey,
-) -> Result<(), LiteError> {
-    state
-        .storage
-        .delete(Namespace::Vector, &key.sidecar_key()?)
-        .await?;
-    state.codec_sidecars.lock_or_recover().remove(key);
-    state.sidecar_revisions.lock_or_recover().remove(key);
-    Ok(())
 }
 
 pub(crate) fn validate_envelope(raw: &[u8], envelope: &[u8]) -> Result<(), LiteError> {
@@ -391,7 +365,7 @@ mod tests {
             N
         );
 
-        persist_sidecar(&state, &key).await.expect("persist ok");
+        persist_current(&state, &key).await;
 
         state.codec_sidecars.lock_or_recover().remove(&key);
         assert!(
@@ -438,10 +412,35 @@ mod tests {
         );
     }
 
+    /// Write the live sidecar the way a flush checkpoint does.
+    async fn persist_current(state: &VectorState<RealMemStore>, key: &VectorIndexKey) {
+        let stamp = state
+            .graph_revisions
+            .lock_or_recover()
+            .get(key)
+            .cloned()
+            .expect("graph stamp");
+        let op = prepare_current_sidecar_write(state, key, &stamp)
+            .expect("prepare ok")
+            .expect("a current sidecar");
+        state.storage.batch_write(&[op]).await.expect("persist ok");
+    }
+
     #[tokio::test]
-    async fn persist_no_sidecar_is_noop() {
+    async fn no_live_sidecar_prepares_no_write() {
         let state = make_state();
-        let result = persist_sidecar(&state, &VectorIndexKey::new("no_sidecar_key", "")).await;
-        assert!(result.is_ok(), "persist with no sidecar must return Ok(())");
+        let key = VectorIndexKey::new("no_sidecar_key", "");
+        populate_index(&state, &key, 4, 1).await;
+        let stamp = state
+            .graph_revisions
+            .lock_or_recover()
+            .get(&key)
+            .cloned()
+            .expect("graph stamp");
+        let op = prepare_current_sidecar_write(&state, &key, &stamp).expect("prepare ok");
+        assert!(
+            op.is_none(),
+            "a flush with no live sidecar writes no sidecar record"
+        );
     }
 }

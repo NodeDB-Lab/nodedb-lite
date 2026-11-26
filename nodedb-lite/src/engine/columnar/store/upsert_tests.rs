@@ -25,6 +25,9 @@ async fn complete_key_conflicts_read_the_bound_row_before_and_after_flush() {
         .expect("create");
     let row = |id, n| {
         vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
             Value::String("same".into()),
             Value::Integer(id),
             Value::Integer(n),
@@ -46,27 +49,43 @@ async fn complete_key_conflicts_read_the_bound_row_before_and_after_flush() {
         let written = engine
             .upsert_with("composite", &proposed, None, |stored| {
                 let mut stored = stored.expect("stored complete key").to_vec();
-                assert_eq!(stored[1], Value::Integer(2));
-                let Value::Integer(n) = stored[2] else {
+                assert_eq!(stored[4], Value::Integer(2));
+                let Value::Integer(n) = stored[5] else {
                     panic!("integer n")
                 };
-                stored[2] = Value::Integer(n + 3);
+                stored[5] = Value::Integer(n + 3);
                 Ok(stored)
             })
             .await
             .expect("upsert");
-        assert_eq!(written, row(2, if flush { 26 } else { 23 }));
+        assert_eq!(
+            written[1..3],
+            [Value::Integer(i64::MIN), Value::Integer(i64::MAX)]
+        );
+        assert_eq!(written[3..], row(2, if flush { 26 } else { 23 })[3..]);
     }
     let mut rows = engine.list_rows("composite").await.expect("rows");
-    rows.sort_by_key(|row| match row[1] {
+    rows.sort_by_key(|row| match row[4] {
         Value::Integer(id) => id,
         _ => 0,
     });
-    assert_eq!(rows, vec![row(1, 10), row(2, 26)]);
+    assert_eq!(
+        rows[0],
+        vec![
+            Value::Integer(1),
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::String("same".into()),
+            Value::Integer(1),
+            Value::Integer(10),
+        ]
+    );
+    assert_eq!(rows[1][3..], row(2, 26)[3..]);
+    assert_eq!(rows.len(), 2);
     let error = engine
         .upsert_with("composite", &row(2, 0), None, |stored| {
             let mut row = stored.expect("stored").to_vec();
-            row[0] = Value::String("changed".into());
+            row[3] = Value::String("changed".into());
             Ok(row)
         })
         .await
@@ -98,7 +117,13 @@ async fn segment_assignment_holds_the_collection_lease_until_publication() {
     engine
         .insert(
             "counts",
-            &[Value::Integer(1), Value::Integer(10)],
+            &[
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Integer(1),
+                Value::Integer(10),
+            ],
             crate::runtime::next_system_ordinal(),
         )
         .await
@@ -106,14 +131,31 @@ async fn segment_assignment_holds_the_collection_lease_until_publication() {
     engine.flush_collection("counts").await.expect("flush");
     storage.pause_segment_read.store(true, Ordering::SeqCst);
     let calls = AtomicUsize::new(0);
-    let incoming = [Value::Integer(1), Value::Integer(0)];
+    let incoming = [
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Integer(1),
+        Value::Integer(0),
+    ];
     let upsert = engine.upsert_with("counts", &incoming, None, |stored| {
         calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(
-            stored,
-            Some([Value::Integer(1), Value::Integer(10)].as_slice())
+            stored.map(|row| row[1..].to_vec()),
+            Some(vec![
+                Value::Integer(i64::MIN),
+                Value::Integer(i64::MAX),
+                Value::Integer(1),
+                Value::Integer(10)
+            ])
         );
-        Ok(vec![Value::Integer(1), Value::Integer(21)])
+        Ok(vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Integer(1),
+            Value::Integer(21),
+        ])
     });
     let intervening = async {
         storage.read_entered.notified().await;
@@ -136,7 +178,15 @@ async fn segment_assignment_holds_the_collection_lease_until_publication() {
                     .expect("key"),
             )
             .expect("row");
-        assert_eq!(stored, Some(vec![Value::Integer(1), Value::Integer(21)]));
+        assert_eq!(
+            stored.map(|row| row[1..].to_vec()),
+            Some(vec![
+                Value::Integer(i64::MIN),
+                Value::Integer(i64::MAX),
+                Value::Integer(1),
+                Value::Integer(21)
+            ])
+        );
         drop(prepared);
     };
     let (written, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -145,8 +195,13 @@ async fn segment_assignment_holds_the_collection_lease_until_publication() {
     .await
     .expect("paused read completes");
     assert_eq!(
-        written.expect("upsert"),
-        vec![Value::Integer(1), Value::Integer(21)]
+        written.expect("upsert")[1..],
+        [
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Integer(1),
+            Value::Integer(21)
+        ]
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let rows = engine
@@ -154,5 +209,13 @@ async fn segment_assignment_holds_the_collection_lease_until_publication() {
         .await
         .expect("current rows");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].values, vec![Value::Integer(1), Value::Integer(21)]);
+    assert_eq!(
+        rows[0].values[1..],
+        [
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Integer(1),
+            Value::Integer(21)
+        ]
+    );
 }

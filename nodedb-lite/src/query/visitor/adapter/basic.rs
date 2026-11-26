@@ -14,6 +14,9 @@ use crate::error::LiteError;
 use crate::index::IndexEngine;
 use crate::query::document_ops::index_reads::index_range_fetch;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::txn::block::TxnBlock;
+use crate::query::txn::typed_view::staged_scan;
+use crate::query::txn::view::{staged, staged_point};
 use crate::query::visitor::index_range::index_range;
 use crate::query::visitor::scan_post::{ScanPostArgs, apply_scan_post_processing_shaped};
 use crate::storage::engine::StorageEngine;
@@ -34,6 +37,7 @@ pub(super) fn lower_constant_result<'a, S: StorageEngine + 'a>(
 
 pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    txn: Option<&'a TxnBlock>,
     args: &ScanVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let collection = args.collection.to_string();
@@ -62,20 +66,41 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
         // every filter below still applies to them.
         let vector_primary =
             crate::query::document_ops::reads_vector_primary::declared(engine, &collection).await?;
+        // A current schemaless scan inside a block merges the block's own
+        // writes. The indexes hold published entries only, so it scans.
+        let own_writes = if engine_type == EngineType::DocumentSchemaless
+            && !temporal.is_temporal()
+            && !vector_primary
+        {
+            staged(txn, &collection)?
+        } else {
+            None
+        };
+        // A current strict or columnar scan inside a block that wrote the
+        // collection reads the block's candidate rows in place of the index.
+        let typed_own_writes = if temporal.is_temporal() || vector_primary {
+            None
+        } else {
+            staged_scan(engine, txn, &collection, engine_type).await?
+        };
         let indexed = match &range {
-            _ if vector_primary => None,
+            _ if vector_primary || own_writes.is_some() || typed_own_writes.is_some() => None,
             Some(r) => {
                 index_range_fetch(engine, &r.def, r.lower.as_ref(), r.upper.as_ref()).await?
             }
             None => None,
         };
-        let raw = match indexed {
-            Some(raw) => raw,
-            None => {
+        let raw = match (typed_own_writes, indexed) {
+            (Some(raw), _) | (None, Some(raw)) => raw,
+            (None, None) => {
                 engine
                     .execute_scan_at(&collection, &engine_type, &temporal)
                     .await?
             }
+        };
+        let raw = match &own_writes {
+            Some(rows) => rows.overlay_result(raw)?,
+            None => raw,
         };
         let crs = engine.crs_context();
         apply_scan_post_processing_shaped(
@@ -102,6 +127,7 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
 
 pub(super) fn lower_point_get<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    txn: Option<&'a TxnBlock>,
     collection: &str,
     engine_type: EngineType,
     key_column: &str,
@@ -111,6 +137,30 @@ pub(super) fn lower_point_get<'a, S: StorageEngine + 'a>(
     let key_column = key_column.to_string();
     let key_value = key_value.clone();
     Ok(Box::pin(async move {
+        // A row the block wrote answers from its candidate image.
+        if engine_type == EngineType::DocumentSchemaless
+            && let Some(result) = staged_point(
+                txn,
+                &collection,
+                &crate::query::coerce::sql_value_to_string(&key_value),
+            )?
+        {
+            return Ok(result);
+        }
+        // A strict or columnar row reads the block's candidate when the block
+        // wrote its collection.
+        if let Some(result) = crate::query::txn::typed_view::staged_point(
+            engine,
+            txn,
+            &collection,
+            engine_type,
+            &key_column,
+            &key_value,
+        )
+        .await?
+        {
+            return Ok(result);
+        }
         engine
             .execute_point_get(&collection, &engine_type, &key_column, &key_value)
             .await

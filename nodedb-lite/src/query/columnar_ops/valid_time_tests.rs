@@ -4,8 +4,10 @@
 use super::*;
 use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema};
 
+/// A bitemporal collection always holds both valid columns, so it admits a
+/// valid-time read whatever it declares. A plain collection refuses one.
 #[tokio::test]
-async fn physical_valid_time_requires_bitemporal_validity_columns() {
+async fn physical_valid_time_requires_a_bitemporal_collection() {
     for bitemporal in [false, true] {
         for validity_columns in [0, 1, 2] {
             let engine = crate::query::engine::test_engine().await;
@@ -29,7 +31,7 @@ async fn physical_valid_time_requires_bitemporal_validity_columns() {
             let mut params = super::tests::params(VersionCut::Current);
             params.valid_at_ms = Some(100);
             let result = scan(&engine, "validity", params).await;
-            if bitemporal && validity_columns == 2 {
+            if bitemporal {
                 assert!(result.expect("admitted").rows.is_empty());
             } else {
                 assert!(matches!(result, Err(LiteError::Unsupported { .. })));
@@ -38,39 +40,38 @@ async fn physical_valid_time_requires_bitemporal_validity_columns() {
     }
 }
 
+/// A declared valid column of another type is replaced by the reserved
+/// `Int64` column, so the read is admitted.
 #[tokio::test]
-async fn physical_valid_time_requires_integer_millisecond_column_types() {
-    for unsupported in [
+async fn declared_valid_columns_of_another_type_are_replaced() {
+    for declared in [
         ColumnType::String,
         ColumnType::Timestamp,
         ColumnType::Timestamptz,
         ColumnType::SystemTimestamp,
     ] {
-        for unsupported_from in [false, true] {
-            let engine = crate::query::engine::test_engine().await;
-            let (from_type, until_type) = if unsupported_from {
-                (unsupported, ColumnType::Int64)
-            } else {
-                (ColumnType::Int64, unsupported)
-            };
-            let schema = ColumnarSchema::new(vec![
-                ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
-                ColumnDef::nullable("_ts_valid_from", from_type),
-                ColumnDef::nullable("_ts_valid_until", until_type),
-            ])
-            .expect("schema");
-            engine
-                .columnar
-                .create_collection("validity", schema, ColumnarProfile::Plain, true)
-                .await
-                .expect("create");
-            let mut params = super::tests::params(VersionCut::Current);
-            params.valid_at_ms = Some(100);
-            assert!(matches!(
-                scan(&engine, "validity", params).await,
-                Err(LiteError::Unsupported { .. })
-            ));
+        let engine = crate::query::engine::test_engine().await;
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("_ts_valid_from", declared),
+            ColumnDef::nullable("_ts_valid_until", declared),
+        ])
+        .expect("schema");
+        engine
+            .columnar
+            .create_collection("validity", schema, ColumnarProfile::Plain, true)
+            .await
+            .expect("create");
+        let stored = engine.columnar.schema("validity").unwrap().unwrap();
+        for column in &stored.columns[..3] {
+            assert_eq!(column.column_type, ColumnType::Int64, "{declared}");
         }
+        let mut params = super::tests::params(VersionCut::Current);
+        params.valid_at_ms = Some(100);
+        assert!(
+            scan(&engine, "validity", params).await.is_ok(),
+            "{declared}"
+        );
     }
 }
 
@@ -100,8 +101,6 @@ async fn valid_time_points_use_half_open_intervals() {
     let engine = crate::query::engine::test_engine().await;
     let schema = ColumnarSchema::new(vec![
         ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
-        ColumnDef::nullable("_ts_valid_from", ColumnType::Int64),
-        ColumnDef::nullable("_ts_valid_until", ColumnType::Int64),
     ])
     .expect("schema");
     engine
@@ -113,7 +112,12 @@ async fn valid_time_points_use_half_open_intervals() {
         .columnar
         .insert(
             "validity",
-            &[Value::Integer(1), Value::Integer(100), Value::Integer(200)],
+            &[
+                Value::Null,
+                Value::Integer(100),
+                Value::Integer(200),
+                Value::Integer(1),
+            ],
             1,
         )
         .await
@@ -122,7 +126,12 @@ async fn valid_time_points_use_half_open_intervals() {
         .columnar
         .insert(
             "validity",
-            &[Value::Integer(2), Value::Integer(200), Value::Null],
+            &[
+                Value::Null,
+                Value::Integer(200),
+                Value::Null,
+                Value::Integer(2),
+            ],
             2,
         )
         .await
@@ -135,7 +144,7 @@ async fn valid_time_points_use_half_open_intervals() {
             result
                 .rows
                 .iter()
-                .map(|row| row[0].clone())
+                .map(|row| row[3].clone())
                 .collect::<Vec<_>>(),
             ids.into_iter().map(Value::Integer).collect::<Vec<_>>()
         );

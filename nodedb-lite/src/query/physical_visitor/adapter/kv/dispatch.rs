@@ -38,6 +38,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             sort_keys,
             surrogate_ceiling,
             system_time,
+            sync_envelopes,
         } => {
             kv_read_cut(collection.as_str(), *system_time)?;
             // Lite's KV scan pages by cursor and key pattern only. Every other
@@ -47,6 +48,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
                 (!projection.is_empty(), "a projection"),
                 (!computed_columns.is_empty(), "computed columns"),
                 (!sort_keys.is_empty(), "sort keys"),
+                (*sync_envelopes, "sync envelopes"),
             ];
             if let Some((_, what)) = unsupported.iter().find(|(present, _)| *present) {
                 return Err(LiteError::Unsupported {

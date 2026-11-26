@@ -9,19 +9,19 @@ use tokio::sync::OwnedRwLockReadGuard;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::document::history::ops::is_bitemporal;
-use crate::engine::document::history::ops::write::version_write_ops;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
-use crate::index::document::row_value;
-use crate::nodedb::LockExt;
-use crate::nodedb::convert::{document_to_msgpack, loro_value_to_document};
 use crate::query::engine::LiteQueryEngine;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
-use super::remote_intervals::{RowIntervals, VersionIntervals, row_versions};
-use super::source_commit::OwnedSourceCommit;
+use super::remote_intervals::{RowIntervals, VersionIntervals};
+
+mod block;
+mod prepare;
+
+pub(crate) use block::HistoryCheckpoint;
 
 /// Every version valid for all time.
 const ALL_TIME: VersionIntervals<'static> = VersionIntervals::Uniform {
@@ -40,50 +40,99 @@ pub(crate) async fn keeps_history<S: StorageEngine>(
     Ok(strict.schema(collection).is_none() && is_bitemporal(storage, collection).await?)
 }
 
-/// One collection statement owns one native candidate until its atomic publication.
-pub(crate) struct HistoryWrite<'e> {
+/// The CRDT-scoped memory every candidate of a write reserves from.
+fn crdt_memory<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> ScopedMemory {
+    ScopedMemory::new(
+        engine.governor.clone(),
+        DatabaseId::DEFAULT,
+        TenantId::new(0),
+        EngineId::Crdt,
+    )
+}
+
+/// One statement or one transaction block owns one native candidate per
+/// collection until its atomic publication.
+pub(crate) struct HistoryWrite {
     build: Option<OwnedRwLockReadGuard<()>>,
     ddl: Option<OwnedRwLockReadGuard<()>>,
     ordinal: i64,
+    /// Collections whose rows append history versions at `ordinal`.
+    history: Vec<String>,
+    /// Collections whose history flag this write resolved.
+    joined: Vec<String>,
+    /// Rows a vector merge staged. A deleted one among them stays deleted.
+    attached: Vec<(String, String)>,
+    /// Rows a document write staged. Such a row takes the write's interval.
+    written: Vec<(String, String)>,
     units: Vec<PreparedCrdtUnit>,
     memory: ScopedMemory,
-    permit: &'e TextMutationPermit,
+    /// A clone of the admission the write runs under. The write owns it, so
+    /// a transaction block can keep the write across statements.
+    permit: TextMutationPermit,
     /// A remote change is authoritative: Origin already judged its constraints.
     /// It versions only rows whose postimage differs from the live row, and
     /// its index entries follow the merged rows with no unique refusal.
     authoritative: bool,
 }
 
-impl<'e> HistoryWrite<'e> {
+impl HistoryWrite {
     pub(crate) async fn begin<S: StorageEngine>(
         engine: &LiteQueryEngine<S>,
-        permit: &'e TextMutationPermit,
+        permit: &TextMutationPermit,
         collection: &str,
     ) -> Result<Self, LiteError> {
+        Self::begin_many(engine, permit, &[collection]).await
+    }
+
+    /// One candidate that commits writes to every collection of `collections` together.
+    ///
+    /// The versions of every history-keeping collection share one ordinal.
+    ///
+    /// A write under the admission of an open transaction block stages into
+    /// the block's own candidate. A write path that reaches here under that
+    /// admission would commit on its own, so it is refused with `25001`.
+    pub(crate) async fn begin_many<S: StorageEngine>(
+        engine: &LiteQueryEngine<S>,
+        permit: &TextMutationPermit,
+        collections: &[&str],
+    ) -> Result<Self, LiteError> {
+        if engine.txn_blocks.block_for(permit).is_some() {
+            return Err(crate::error::TxnError::NotInTransactionBlock {
+                statement: format!(
+                    "a write to '{}' that does not stage",
+                    collections.join("', '")
+                ),
+            }
+            .into());
+        }
         engine.fts_state.commits.check_available()?;
-        let keeps_history = keeps_history(&*engine.storage, &engine.strict, collection).await?;
-        let build = if keeps_history {
-            Some(engine.indexes.bitemporal_build.clone().read_owned().await)
-        } else {
+        let mut history = Vec::new();
+        for &collection in collections {
+            if keeps_history(&*engine.storage, &engine.strict, collection).await? {
+                history.push(collection.to_owned());
+            }
+        }
+        let build = if history.is_empty() {
             None
+        } else {
+            Some(engine.indexes.bitemporal_build.clone().read_owned().await)
         };
         let ddl = engine.indexes.durable_ddl.clone().read_owned().await;
         Ok(Self {
             build,
             ddl: Some(ddl),
-            ordinal: if keeps_history {
-                next_system_ordinal()
-            } else {
+            ordinal: if history.is_empty() {
                 UNVERSIONED
+            } else {
+                next_system_ordinal()
             },
+            history,
+            joined: collections.iter().map(|&name| name.to_owned()).collect(),
+            attached: Vec::new(),
+            written: Vec::new(),
             units: Vec::new(),
-            memory: ScopedMemory::new(
-                engine.governor.clone(),
-                DatabaseId::DEFAULT,
-                TenantId::new(0),
-                EngineId::Crdt,
-            ),
-            permit,
+            memory: crdt_memory(engine),
+            permit: permit.clone(),
             authoritative: false,
         })
     }
@@ -174,7 +223,22 @@ impl<'e> HistoryWrite<'e> {
         self.apply_with_sync(crdt, collection, rows, true)
     }
 
+    /// Stage a document write of `rows`. Each row takes the interval the write records.
     pub(crate) fn apply_with_sync(
+        &mut self,
+        crdt: &mut CrdtEngine,
+        collection: &str,
+        rows: &[(&str, CrdtUnitWrite<'_>)],
+        sync: bool,
+    ) -> Result<(), LiteError> {
+        self.written.extend(
+            rows.iter()
+                .map(|&(id, _)| (collection.to_owned(), id.to_owned())),
+        );
+        self.stage(crdt, collection, rows, sync)
+    }
+
+    fn stage(
         &mut self,
         crdt: &mut CrdtEngine,
         collection: &str,
@@ -232,6 +296,38 @@ impl<'e> HistoryWrite<'e> {
         Ok(())
     }
 
+    /// Merge vector-owned fields into rows without reviving a deleted row.
+    ///
+    /// The merge always changes the CRDT copy. A row a delete left out of the
+    /// indexes takes no history version and no index entry from it. Only a
+    /// document write makes such a row live again.
+    ///
+    /// A merged row keeps its stored valid interval. A row with no version
+    /// starts at all time. A row the statement also writes as a document
+    /// takes the document write's interval.
+    pub(crate) fn attach(
+        &mut self,
+        crdt: &mut CrdtEngine,
+        collection: &str,
+        rows: &[(&str, CrdtUnitWrite<'_>)],
+        sync: bool,
+    ) -> Result<(), LiteError> {
+        self.attached.extend(
+            rows.iter()
+                .map(|&(id, _)| (collection.to_owned(), id.to_owned())),
+        );
+        self.stage(crdt, collection, rows, sync)
+    }
+
+    /// `id` of `collection` took only vector merges in this statement.
+    fn merged_only(&self, collection: &str, id: &str) -> bool {
+        let is = |rows: &[(String, String)]| {
+            rows.iter()
+                .any(|(staged, row)| staged == collection && row == id)
+        };
+        is(&self.attached) && !is(&self.written)
+    }
+
     /// [`Self::apply`] for one row write. Each outbound delta the write
     /// stages names `named` when it is `Some`.
     pub(crate) fn apply_naming(
@@ -260,18 +356,21 @@ impl<'e> HistoryWrite<'e> {
         self.ordinal
     }
 
-    /// Prepare native rows and derived candidates without starting storage I/O.
-    pub(crate) async fn prepare<S: StorageEngine>(
-        &mut self,
-        engine: &LiteQueryEngine<S>,
-        collection: &str,
-    ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
-        self.prepare_with_intervals(engine, collection, ALL_TIME)
-            .await
+    /// The ordinal a write to `collection` takes. A collection without history takes none.
+    pub(crate) fn ordinal_of(&self, collection: &str) -> i64 {
+        if self.keeps_history_of(collection) {
+            self.ordinal
+        } else {
+            UNVERSIONED
+        }
+    }
+
+    pub(crate) fn keeps_history_of(&self, collection: &str) -> bool {
+        self.history.iter().any(|kept| kept == collection)
     }
 
     pub(crate) fn keeps_history(&self) -> bool {
-        self.ordinal != UNVERSIONED
+        !self.history.is_empty()
     }
 
     pub(crate) async fn record<'i, S: StorageEngine>(
@@ -283,7 +382,9 @@ impl<'e> HistoryWrite<'e> {
         self.record_intervals(engine, collection, ALL_TIME).await
     }
 
-    /// API callers retain their wall-clock valid-time contract.
+    /// Record a write whose every live version is valid over
+    /// `[valid_from_ms, valid_until_ms)`. A row only a vector merge staged
+    /// keeps its stored interval.
     pub(crate) async fn record_with_valid_time<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
@@ -336,120 +437,5 @@ impl<'e> HistoryWrite<'e> {
             source.execute().await?;
         }
         Ok(())
-    }
-
-    async fn prepare_with_intervals<S: StorageEngine>(
-        &mut self,
-        engine: &LiteQueryEngine<S>,
-        collection: &str,
-        intervals: VersionIntervals<'_>,
-    ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
-        let Some(position) = self
-            .units
-            .iter()
-            .position(|unit| unit.collection() == collection)
-        else {
-            return Ok(None);
-        };
-        let mut unit = self.units.remove(position);
-        if self.keeps_history() {
-            unit.name_history_ordinal(self.ordinal);
-        }
-        let sync_enabled = unit.sync_enabled();
-        let mut ids: Vec<String> = unit.changed_ids().map(str::to_owned).collect();
-        if self.authoritative {
-            // The live row is the preimage until this candidate publishes.
-            let unchanged: Vec<String> = {
-                let crdt = engine.crdt.lock_or_recover();
-                let (changed, unchanged): (Vec<String>, Vec<String>) =
-                    ids.into_iter().partition(|id| {
-                        crdt.read_document(collection, id).as_ref() != unit.read_deep(id)
-                    });
-                ids = changed;
-                unchanged
-            };
-            if self.keeps_history() {
-                // Only a row the change keeps live takes a moved interval.
-                let unchanged_live: Vec<String> = unchanged
-                    .into_iter()
-                    .filter(|id| unit.read_deep(id).is_some())
-                    .collect();
-                let moved = intervals
-                    .moved_intervals(&*engine.storage, collection, unchanged_live)
-                    .await?;
-                ids.extend(moved);
-            }
-        }
-        let mut bodies = Vec::with_capacity(ids.len());
-        let mut rows = Vec::with_capacity(ids.len());
-        for id in &ids {
-            let row = unit.read_deep(id);
-            bodies.push(
-                row.map(|row| document_to_msgpack(&loro_value_to_document(id, row)?))
-                    .transpose()?,
-            );
-            rows.push((id.as_str(), row.map(row_value).transpose()?));
-        }
-        let versions = if self.keeps_history() {
-            row_versions(&*engine.storage, collection, &ids, &bodies, intervals).await?
-        } else {
-            Vec::new()
-        };
-        let writes = version_write_ops(collection, self.ordinal, &versions)?;
-        let derived = if self.authoritative {
-            crate::query::text_index::prepare_authoritative_derived_publication(
-                engine,
-                collection,
-                &rows,
-                self.ordinal,
-                sync_enabled,
-            )
-            .await?
-        } else {
-            crate::query::text_index::prepare_derived_publication(
-                engine,
-                collection,
-                &rows,
-                self.ordinal,
-                sync_enabled,
-                |id| {
-                    engine
-                        .crdt
-                        .lock_or_recover()
-                        .read_document(collection, id)
-                        .map(|row| row_value(&row))
-                        .transpose()
-                },
-            )
-            .await?
-        };
-        let commit = engine
-            .crdt
-            .lock_or_recover()
-            .plan_prepared_persistence(unit)?;
-        let guards = self
-            .build
-            .take()
-            .into_iter()
-            .chain(self.ddl.take())
-            .collect();
-        Ok(Some(OwnedSourceCommit {
-            publication: Some(()),
-            retained_guards: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            native_queues: Vec::new(),
-            storage: engine.storage.clone(),
-            crdt: engine.crdt.clone(),
-            fts: engine.fts_state.clone(),
-            indexes: engine.indexes.clone(),
-            sparse: engine.sparse_state.clone(),
-            units: vec![commit],
-            prerequisite_memory: None,
-            derived: vec![derived],
-            writes,
-            permit: self.permit.clone(),
-            guards,
-            finalizer: None,
-        }))
     }
 }

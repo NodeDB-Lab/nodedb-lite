@@ -91,7 +91,7 @@ impl PagedbStorage<pagedb::vfs::opfs::OpfsVfs> {
         // forwarded into Db::open below. OpfsVfs::clone is cheap (Arc clone).
         let kek = crate::storage::encryption::resolve_kek_opfs(&encryption, &vfs.clone()).await?;
 
-        let db = Db::open(vfs, kek, 4096, realm, lite_open_options())
+        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options())
             .await
             .map_err(|e| match e {
                 // Typed as corruption rather than a worker failure so the

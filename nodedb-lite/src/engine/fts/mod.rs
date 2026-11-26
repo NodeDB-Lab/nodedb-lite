@@ -9,10 +9,13 @@ pub mod manager;
 pub(crate) mod rebuild;
 pub mod search;
 pub mod state;
+pub(crate) mod writer_owner;
 
 pub use key::FtsIndexKey;
 pub use manager::FtsCollectionManager;
-pub(crate) use search::{TextSearchRequest, run_text_search, run_text_search_at};
+pub(crate) use search::{
+    TextSearchRequest, run_text_search, run_text_search_at, run_text_search_staged,
+};
 pub use state::{FtsState, LiteFtsIndex};
 
 // Re-export types callers need.

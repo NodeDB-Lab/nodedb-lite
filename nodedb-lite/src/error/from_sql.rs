@@ -82,6 +82,7 @@ impl From<SqlError> for LiteError {
             | SqlError::MissingField { .. }
             | SqlError::InsertColumnArityMismatch { .. }
             | SqlError::PositionalKvInsertUnsupported { .. }
+            | SqlError::KvImplicitKeyColumn { .. }
             | SqlError::InvalidIdentifier { .. }
             | SqlError::ReservedIdentifier { .. }
             | SqlError::InvalidRecursiveSetOp { .. }

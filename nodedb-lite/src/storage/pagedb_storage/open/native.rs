@@ -58,7 +58,7 @@ impl PagedbStorage<DefaultVfs> {
 
         let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
 
-        match Db::open(vfs, kek, 4096, realm, lite_open_options()).await {
+        match Db::open(vfs, *kek, 4096, realm, lite_open_options()).await {
             Ok(db) => Ok(Self {
                 db: Arc::new(db),
                 snapshot_descriptor,
@@ -122,7 +122,7 @@ impl PagedbStorage<DefaultVfs> {
         }
 
         let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
-        let db = Db::open(vfs, kek, 4096, realm, lite_open_options())
+        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options())
             .await
             .map_err(|e2| LiteError::Storage {
                 detail: format!(

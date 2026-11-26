@@ -12,11 +12,11 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::filter::MetadataFilter;
 use nodedb_types::result::SearchResult;
 
-use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
+use crate::engine::crdt::CrdtField;
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::vector::resident::check_insert_widths;
 use crate::engine::vector::row::{
-    EMBEDDING_DIM_FIELD, VECTOR_FIELD_TAG, VECTOR_ROW_FIELDS, VectorSlot, detach_vector_row,
-    is_vector_primary,
+    EMBEDDING_DIM_FIELD, VECTOR_FIELD_TAG, VECTOR_ROW_FIELDS, VectorSlot, is_vector_primary,
 };
 use crate::engine::vector::search::{
     AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search,
@@ -24,6 +24,9 @@ use crate::engine::vector::search::{
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_fields;
+use crate::query::vector_source::{
+    VectorChange, VectorSourceCommit, outbound_delete, outbound_insert,
+};
 use crate::storage::engine::StorageEngine;
 
 /// Internal fields stripped from search-result metadata for a single-vector collection.
@@ -45,6 +48,17 @@ pub(super) struct TraitVectorSearch<'a> {
     pub filter: Option<&'a MetadataFilter>,
     pub exclude_fields: &'a [&'a str],
     pub allowed_ids: Option<&'a HashSet<String>>,
+}
+
+/// One vector attach: the vector and the row fields it merges.
+struct VectorAttach<'a> {
+    collection: &'a str,
+    field_name: &'a str,
+    /// The row records `field_name` in `__field`.
+    tagged: bool,
+    id: &'a str,
+    embedding: &'a [f32],
+    metadata: Option<Document>,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -103,6 +117,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// merge its metadata (including the embedding dimension) into the CRDT
     /// row with the same id. Other row fields are kept. Re-inserting an id
     /// replaces its vector. Lazily creates the HNSW index on first insert.
+    ///
+    /// The row, its history in a bitemporal collection, the vector source row,
+    /// the index config and the outbound entry commit in one storage batch.
     pub(super) async fn vector_insert_impl(
         &self,
         collection: &str,
@@ -110,88 +127,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
         embedding: &[f32],
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
-        let index_key = VectorIndexKey::new(collection, "");
-        let guard = self.fts_state.admit_mutation().await?;
-        let result = async {
-            if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-                return Err(nodedb_types::error::NodeDbError::storage(
-                    crate::error::LiteError::Backpressure {
-                        detail: "vector insert rejected: memory governor is at Emergency pressure"
-                            .into(),
-                    },
-                ));
-            }
-
-            // A vector of another width than the collection's index, loaded back
-            // if it was evicted, is refused before its durable row is written.
-            check_insert_widths(&self.vector_state, &index_key, [embedding.len()])
-                .await
-                .map_err(NodeDbError::from)?;
-            // Metadata that does not encode is refused before any write.
-            let metadata_fields = match &metadata {
-                Some(meta) => loro_fields(&meta.fields)?,
-                None => Vec::new(),
-            };
-
-            // Make the vector durable BEFORE it enters the in-memory index. The
-            // durable row is the source of truth that the index and the pagedb
-            // segment are both derived from, so it must never be the copy that is
-            // missing after a crash — and a flush that found no durable row would
-            // write no segment at all.
-            if !embedding.is_empty() {
-                let config = crate::engine::vector::durable::config_for_write(
-                    &self.vector_state,
-                    &index_key,
-                    embedding.len(),
-                )
-                .await?;
-                let ops = [
-                    config.put_op(&index_key)?,
-                    crate::engine::vector::durable::put_op(&index_key, id, embedding)?,
-                ];
-                self.storage
-                    .batch_write(&ops)
-                    .await
-                    .map_err(NodeDbError::storage)?;
-                config.publish(&self.vector_state, &index_key);
-            }
-
-            // Replaces the node `id` held before, so the id stays one node.
-            let internal_id = upsert_node(&self.vector_state, &index_key, id, embedding)
-                .await
-                .map_err(NodeDbError::from)?;
-            // A sidecar install error is a bad request (e.g. unsupported codec).
-            encode_sidecar(&self.vector_state, &index_key, internal_id, embedding)
-                .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
-
-            {
-                let mut crdt = self.crdt.lock_or_recover();
-                let mut fields =
-                    vec![(EMBEDDING_DIM_FIELD, LoroValue::I64(embedding.len() as i64))];
-                fields.extend(metadata_fields);
-                // A merge: the vector attaches to the row and keeps its fields.
-                crdt.set_fields(collection, id, &fields)
-                    .map_err(NodeDbError::from)?;
-            }
-
-            // Enqueue for sync to Origin (no-op when sync is disabled).
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(q) = &self.vector_outbound {
-                crate::sync::reconcile_outbound_enqueue(
-                    q.enqueue_insert(collection, id, embedding.to_vec(), embedding.len(), "")
-                        .await,
-                    "vector insert",
-                    collection,
-                    id,
-                )
-                .map_err(nodedb_types::error::NodeDbError::storage)?;
-            }
-
-            self.update_memory_stats();
-            Ok(())
+        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
+            return Err(NodeDbError::storage(
+                crate::error::LiteError::Backpressure {
+                    detail: "vector insert rejected: memory governor is at Emergency pressure"
+                        .into(),
+                },
+            ));
         }
-        .await;
-        guard.finish(result)
+        self.attach_vector(VectorAttach {
+            collection,
+            field_name: "",
+            tagged: false,
+            id,
+            embedding,
+            metadata,
+        })
+        .await
     }
 
     /// Tombstone the base embedding of `id` and detach it from its CRDT row.
@@ -218,6 +170,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// the collection is vector-primary or no document field remains. The
     /// tombstoned HNSW node keeps its slot; search skips it, and nothing here
     /// compacts the index.
+    ///
+    /// The row detach, the source row removal, the index config and the
+    /// outbound entry commit in one storage batch.
     async fn vector_delete_slot(
         &self,
         collection: &str,
@@ -232,59 +187,32 @@ impl<S: StorageEngine> NodeDbLite<S> {
             } else {
                 VectorSlot::Named(field_name)
             };
-
-            let internal_id = crate::engine::vector::durable::remove_with_config(
+            let vector_primary = is_vector_primary(&*self.storage, collection).await?;
+            let configured = crate::engine::vector::prepared_source::index_configured(
                 &self.vector_state,
                 &index_key,
-                id,
             )
-            .await
-            .map_err(NodeDbError::from)?;
-            let remaining = self
-                .vector_state
-                .vector_id_map
-                .lock_or_recover()
-                .attached_vectors(collection, id);
-
-            if internal_id.is_some() {
-                // Persist the updated sidecar after every delete. Deletes change
-                // the sidecar's encoded-vector set in a way that cannot be
-                // reconstructed cheaply from HNSW vectors alone (a deleted slot
-                // is tombstoned and has no live vector to re-encode). Persisting
-                // here ensures restarts don't re-surface deleted entries.
-                if let Err(e) =
-                    crate::engine::vector::sidecar::persist_sidecar(&self.vector_state, &index_key)
-                        .await
-                {
-                    tracing::warn!(
-                        error = %e,
-                        index_key = %index_key,
-                        "sidecar persist after delete failed; in-memory sidecar still valid"
-                    );
-                }
-            }
-
-            let vector_primary = is_vector_primary(&*self.storage, collection)
-                .await
-                .map_err(NodeDbError::from)?;
-            {
-                let mut crdt = self.crdt.lock_or_recover();
-                detach_vector_row(&mut crdt, collection, id, slot, &remaining, vector_primary)
-                    .map_err(NodeDbError::storage)?;
-            }
-
-            // Enqueue for sync to Origin (no-op when sync is disabled).
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(q) = &self.vector_outbound {
-                crate::sync::reconcile_outbound_enqueue(
-                    q.enqueue_delete(collection, id, field_name).await,
-                    "vector delete",
-                    collection,
-                    id,
+            .await?;
+            let mut commit = VectorSourceCommit::begin(
+                &self.query_engine,
+                guard.permit(),
+                collection,
+                index_key,
+            )
+            .await?;
+            commit.stage_detach(&self.query_engine, id, slot, vector_primary)?;
+            let changes = if configured {
+                vec![VectorChange::Delete { id }]
+            } else {
+                Vec::new()
+            };
+            commit
+                .commit(
+                    &self.query_engine,
+                    changes,
+                    vec![outbound_delete(collection, id, field_name)],
                 )
-                .map_err(nodedb_types::error::NodeDbError::storage)?;
-            }
-
+                .await?;
             Ok(())
         }
         .await;
@@ -297,8 +225,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// so a single document can carry multiple independent embeddings. The CRDT row
     /// records the `__field` tag so search results can be re-associated with the
     /// originating field; the row's other fields are kept. Re-inserting an id
-    /// replaces its vector. When `field_name` is empty, this is equivalent to
-    /// [`Self::vector_insert_impl`] (no `__field` tag, index keyed by collection).
+    /// replaces its vector. An empty `field_name` names the base index, and
+    /// the row still records the empty tag.
     pub(super) async fn vector_insert_field_impl(
         &self,
         collection: &str,
@@ -307,77 +235,76 @@ impl<S: StorageEngine> NodeDbLite<S> {
         embedding: &[f32],
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
+        self.attach_vector(VectorAttach {
+            collection,
+            field_name,
+            tagged: true,
+            id,
+            embedding,
+            metadata,
+        })
+        .await
+    }
+
+    /// Attach one vector to its row through one durable commit.
+    async fn attach_vector(&self, attach: VectorAttach<'_>) -> NodeDbResult<()> {
+        let VectorAttach {
+            collection,
+            field_name,
+            tagged,
+            id,
+            embedding,
+            metadata,
+        } = attach;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let index_key = VectorIndexKey::new(collection, field_name);
-
-            check_insert_widths(&self.vector_state, &index_key, [embedding.len()])
-                .await
-                .map_err(NodeDbError::from)?;
+            // A vector of another width than the collection's index, loaded back
+            // if it was evicted, is refused before any write.
+            check_insert_widths(&self.vector_state, &index_key, [embedding.len()]).await?;
             // Metadata that does not encode is refused before any write.
             let metadata_fields = match &metadata {
                 Some(meta) => loro_fields(&meta.fields)?,
                 None => Vec::new(),
             };
-
-            // Durable row first — see `vector_insert_impl`. Keyed by `index_key` so
-            // each named-vector sub-index rebuilds from its own rows.
-            if !embedding.is_empty() {
-                let config = crate::engine::vector::durable::config_for_write(
-                    &self.vector_state,
-                    &index_key,
-                    embedding.len(),
+            let dim = i64::try_from(embedding.len()).map_err(|_| {
+                NodeDbError::bad_request(format!(
+                    "embedding width {} exceeds i64; reduce the vector dimension",
+                    embedding.len()
+                ))
+            })?;
+            let mut fields: Vec<CrdtField<'_>> = vec![(EMBEDDING_DIM_FIELD, LoroValue::I64(dim))];
+            if tagged {
+                fields.push((VECTOR_FIELD_TAG, LoroValue::String(field_name.into())));
+            }
+            fields.extend(metadata_fields);
+            let mut commit = VectorSourceCommit::begin(
+                &self.query_engine,
+                guard.permit(),
+                collection,
+                index_key,
+            )
+            .await?;
+            {
+                // A merge: the vector attaches to the row and keeps its fields.
+                let mut crdt = self.crdt.lock_or_recover();
+                commit.history().attach(
+                    &mut crdt,
+                    collection,
+                    &[(id, CrdtUnitWrite::SetFields(&fields))],
+                    true,
+                )?;
+            }
+            commit
+                .commit(
+                    &self.query_engine,
+                    vec![VectorChange::Upsert {
+                        id,
+                        vector: embedding,
+                    }],
+                    vec![outbound_insert(collection, id, embedding, field_name)],
                 )
                 .await?;
-                let ops = [
-                    config.put_op(&index_key)?,
-                    crate::engine::vector::durable::put_op(&index_key, id, embedding)?,
-                ];
-                self.storage
-                    .batch_write(&ops)
-                    .await
-                    .map_err(NodeDbError::storage)?;
-                config.publish(&self.vector_state, &index_key);
-            }
-
-            // Replaces the node `id` held before, so the id stays one node.
-            let internal_id = upsert_node(&self.vector_state, &index_key, id, embedding)
-                .await
-                .map_err(NodeDbError::from)?;
-            encode_sidecar(&self.vector_state, &index_key, internal_id, embedding)
-                .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
-
-            {
-                let mut crdt = self.crdt.lock_or_recover();
-                let mut fields = vec![
-                    (EMBEDDING_DIM_FIELD, LoroValue::I64(embedding.len() as i64)),
-                    (VECTOR_FIELD_TAG, LoroValue::String(field_name.into())),
-                ];
-                fields.extend(metadata_fields);
-                // A merge: the vector attaches to the row and keeps its fields.
-                crdt.set_fields(collection, id, &fields)
-                    .map_err(NodeDbError::from)?;
-            }
-
-            // Enqueue for sync to Origin (no-op when sync is disabled).
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(q) = &self.vector_outbound {
-                crate::sync::reconcile_outbound_enqueue(
-                    q.enqueue_insert(
-                        collection,
-                        id,
-                        embedding.to_vec(),
-                        embedding.len(),
-                        field_name,
-                    )
-                    .await,
-                    "vector field insert",
-                    collection,
-                    id,
-                )
-                .map_err(nodedb_types::error::NodeDbError::storage)?;
-            }
-
             self.update_memory_stats();
             Ok(())
         }

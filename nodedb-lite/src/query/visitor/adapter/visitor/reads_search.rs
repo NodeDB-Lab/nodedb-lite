@@ -12,6 +12,7 @@ pub(super) use crate::query::visitor::search::SparseSearch;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::txn::block::TxnBlock;
 use crate::query::visitor::adapter::text_search::lower_text_search;
 use crate::query::visitor::adapter::vector_search::lower_vector_search;
 use crate::query::visitor::search::{
@@ -23,9 +24,10 @@ use super::LiteFut;
 
 pub(super) fn vector_search<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    txn: Option<&'a TxnBlock>,
     args: VectorSearchVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_vector_search(engine, args)
+    lower_vector_search(engine, txn, args)
 }
 
 pub(super) fn text_search<'a, S: StorageEngine + 'a>(

@@ -76,9 +76,9 @@ pub struct VectorState<S: StorageEngine> {
     /// pins a core indefinitely while reporting no progress.
     ///
     /// This is a NEGATIVE cache for the load path only. It is not consulted once
-    /// the collection is present in `hnsw_indices`, so a later insert (which
-    /// creates the index through `resident::lock_after_source_write`) resolves
-    /// the collection normally without anything here needing to be cleared.
+    /// the collection is present in `hnsw_indices`, so a later insert, whose
+    /// committed source publishes the index, resolves the collection normally
+    /// without anything here needing to be cleared.
     pub(crate) unloadable: Mutex<HashSet<crate::engine::vector::VectorIndexKey>>,
     /// Index keys eviction dropped from `hnsw_indices` after writing their
     /// checkpoint. An index absent from memory and named here must be loaded

@@ -17,7 +17,8 @@ pub(super) fn rag_fusion<'a, S: StorageEngine + 'a>(
     let vector_state = Arc::clone(&engine.vector_state);
     let crdt = Arc::clone(&engine.crdt);
     let fts_state = Arc::clone(&engine.fts_state);
-    let csr_map = Arc::clone(&engine.csr);
+    let live = Arc::clone(&engine.csr);
+    let memory = super::scope::graph_memory(engine);
     let collection = collection.to_owned();
     let query_vector = args.query_vector.to_vec();
     let vector_top_k = args.vector_top_k;
@@ -31,6 +32,8 @@ pub(super) fn rag_fusion<'a, S: StorageEngine + 'a>(
     let bm25_query = args.bm25_query.map(str::to_owned);
     let bm25_field = args.bm25_field.map(str::to_owned);
     Box::pin(async move {
+        // A block's own edge writes join the expansion.
+        let csr_map = crate::query::txn::graph::live_view(&live, &memory)?;
         fusion::rag_fusion(
             &vector_state,
             &crdt,
@@ -60,11 +63,14 @@ pub(super) fn graph_match<'a, S: StorageEngine + 'a>(
     query: &[u8],
     frontier_bitmap: Option<&nodedb_types::SurrogateBitmap>,
 ) -> GraphFut<'a> {
-    let csr_map = Arc::clone(&engine.csr);
+    let live = Arc::clone(&engine.csr);
+    let memory = super::scope::graph_memory(engine);
     let crdt = Arc::clone(&engine.crdt);
     let query = query.to_vec();
     let frontier_bitmap = frontier_bitmap.cloned();
     Box::pin(async move {
+        // A block's own edge writes join the pattern's graph.
+        let csr_map = crate::query::txn::graph::live_view(&live, &memory)?;
         match_engine::graph_match(&csr_map, &query, frontier_bitmap.as_ref(), Some(&crdt)).await
     })
 }

@@ -324,7 +324,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let bytes = payload.clone();
             let storage = engine.storage.clone();
             Ok(Box::pin(async move {
-                meta_ops::handle_wal_append(&storage, &bytes).await
+                meta_ops::handle_wal_append(&storage, &engine.wal_lsn, &bytes).await
             }))
         }
         MetaOp::Cancel { target_request_id } => {
@@ -337,7 +337,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         MetaOp::TransactionBatch { plans, txn_id: _ } => {
             let plans = plans.clone();
             Ok(Box::pin(async move {
-                meta_ops::handle_txn_batch(engine, &plans).await
+                meta_ops::handle_txn_batch(engine, permit, &plans).await
             }))
         }
         MetaOp::CalvinExecuteStatic { plans, .. } => {

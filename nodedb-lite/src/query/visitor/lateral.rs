@@ -2,46 +2,75 @@
 //! SQL-visitor lowering for lateral SqlPlan variants:
 //! LateralTopK, LateralLoop.
 
+use std::collections::{HashMap, HashSet};
+
 use nodedb_physical::physical_plan::SortKeySpec;
-use nodedb_sql::types::query::SortKey;
+use nodedb_query::scan_filter::ScanFilter;
+use nodedb_sql::types::SqlPlan;
+use nodedb_sql::types::filter::Filter;
+use nodedb_sql::types::query::{Projection, SortKey};
 use nodedb_sql::types_expr::SqlExpr;
 use nodedb_sql::{LateralLoopVisitArgs, LateralTopKVisitArgs};
 use nodedb_types::SystemTimeScope;
+use nodedb_types::result::QueryResult;
+use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::expr_convert::convert_sql_expr;
+use crate::query::query_ops::joins::common::maps_to_result_with_projection;
+use crate::query::query_ops::lateral_columns::{InnerColumns, unpruned_scan};
 use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
+use super::join_star::expand_join_projection;
 use super::projection::join_projections;
 
-/// Convert a SQL `SortKey` into the physical-plan [`SortKeySpec`].
-///
-/// A bare column becomes a pushable key. Anything computed becomes a
-/// deliberately NON-column spec, so `SortKeySpec::as_column()` reports `None`
-/// and every consumer skips it — which is what already happened in practice:
-/// the previous code stringified the expression with `format!("{other:?}")`
-/// and used that as a column name, which could never match a real column. Same
-/// observable ordering, but the limitation is now explicit in the type instead
-/// of hidden behind an unmatchable name.
-fn sort_key_to_spec(k: &SortKey) -> SortKeySpec {
+/// Convert a SQL `SortKey` into the physical-plan [`SortKeySpec`]. A bare
+/// column sorts by the row's field. Any other key sorts by its expression,
+/// evaluated over the inner row.
+fn sort_key_to_spec(k: &SortKey) -> Result<SortKeySpec, LiteError> {
     match &k.expr {
-        SqlExpr::Column { name, .. } => SortKeySpec::column(name.clone(), k.ascending),
-        _ => SortKeySpec {
-            expr: nodedb_query::expr::SqlExpr::Literal(nodedb_types::value::Value::Null),
+        SqlExpr::Column { name, .. } => Ok(SortKeySpec {
+            nulls_first: k.nulls_first,
+            ..SortKeySpec::column(name.clone(), k.ascending)
+        }),
+        other => Ok(SortKeySpec {
+            expr: convert_sql_expr(other)?,
             ascending: k.ascending,
-            // Same PostgreSQL default `SortKeySpec::column` applies:
-            // ASC → NULLS LAST, DESC → NULLS FIRST.
-            nulls_first: !k.ascending,
-        },
+            nulls_first: k.nulls_first,
+        }),
     }
+}
+
+/// The ON predicate of a `JOIN LATERAL`. Its keys name merged-row fields
+/// by qualifier already.
+fn on_predicate(join_filters: &[Filter]) -> Result<Vec<ScanFilter>, LiteError> {
+    super::join_predicate::compile(join_filters, &|key: &str| Ok(key.to_string()))
+}
+
+/// The LATERAL result: merged `rows` shaped to the outer target list. A
+/// star lists the merged columns in name order.
+fn shape(
+    rows: Vec<HashMap<String, Value>>,
+    projection: &[Projection],
+) -> Result<QueryResult, LiteError> {
+    let mut columns: Vec<String> = rows
+        .iter()
+        .flat_map(|row| row.keys().cloned())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    columns.sort();
+    let proj = expand_join_projection(projection, &columns, false, "LATERAL")?;
+    Ok(maps_to_result_with_projection(rows, Vec::new(), &proj))
 }
 
 // ── LateralTopK ───────────────────────────────────────────────────────────────
 
 /// Execute `SqlPlan::LateralTopK` with the statement's lexical row bindings.
-/// The SQL outer plan retains its scope through `execute_lateral_top_k_sql`.
+/// The SQL outer plan retains its scope through `lateral_top_k_rows`.
 pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     context: crate::query::statement_rows::ExecutionContext<'a>,
@@ -51,12 +80,14 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
         outer,
         outer_alias,
         inner_collection,
+        inner_projection,
         inner_filters,
         inner_order_by,
         inner_limit,
         correlation_keys,
         lateral_alias,
         projection,
+        join_filters,
         left_join,
         temporal,
     } = args;
@@ -73,43 +104,54 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
         }
         scope => scope,
     };
+    // Refuse a target list the lateral join cannot shape before any scan.
+    join_projections(projection, "LATERAL")?;
     let outer_sql = outer.clone();
     let outer_alias_str = outer_alias.unwrap_or("outer").to_string();
     let inner_col = inner_collection.to_string();
+    let inner_columns = InnerColumns::of(inner_projection)?;
     let inner_filt_bytes = encode_scan_filters(inner_filters)?;
-    let inner_ob: Vec<SortKeySpec> = inner_order_by.iter().map(sort_key_to_spec).collect();
-    let inner_lim = inner_limit;
+    let inner_ob = inner_order_by
+        .iter()
+        .map(sort_key_to_spec)
+        .collect::<Result<Vec<_>, LiteError>>()?;
     let corr_keys = correlation_keys.to_vec();
     let lat_alias = lateral_alias.to_string();
-    let proj = join_projections(projection, "LATERAL")?;
-    let lj = left_join;
+    let projection = projection.to_vec();
+    let on = on_predicate(join_filters)?;
 
     Ok(Box::pin(async move {
-        use crate::query::query_ops::lateral_top_k::{LateralTopKSpec, execute_lateral_top_k_sql};
-        execute_lateral_top_k_sql(
+        use crate::query::query_ops::lateral_top_k::{LateralTopKSqlSpec, lateral_top_k_rows};
+        let rows = lateral_top_k_rows(
             engine,
             context,
             &outer_sql,
-            LateralTopKSpec {
+            LateralTopKSqlSpec {
                 outer_alias: &outer_alias_str,
                 inner_collection: &inner_col,
                 inner_filters: &inner_filt_bytes,
                 inner_order_by: &inner_ob,
-                inner_limit: inner_lim,
+                inner_limit,
                 correlation_keys: &corr_keys,
                 lateral_alias: &lat_alias,
-                projection: &proj,
-                left_join: lj,
+                inner_columns: inner_columns.as_ref(),
+                join_filters: &on,
+                left_join,
             },
             inner_system_time,
         )
-        .await
+        .await?;
+        shape(rows, &projection)
     }))
 }
 
 // ── LateralLoop ───────────────────────────────────────────────────────────────
 
 /// Execute `SqlPlan::LateralLoop` with the statement's lexical row bindings.
+///
+/// The inner scan's SELECT list names the lateral relation's columns. The
+/// scan runs without it, so every correlation field resolves, and the list
+/// then narrows each matched row.
 pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     context: crate::query::statement_rows::ExecutionContext<'a>,
@@ -123,20 +165,55 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
         lateral_alias,
         projection,
         outer_row_cap,
+        join_filters,
         left_join,
     } = args;
+    join_projections(projection, "LATERAL")?;
     let outer_sql = outer.clone();
+    // The inner sort and limit apply to each outer row's matches, so the
+    // inner plan runs without them.
+    let mut unsorted = inner.clone();
+    let (inner_order_by, inner_limit) = match &mut unsorted {
+        SqlPlan::Scan {
+            sort_keys, limit, ..
+        } => (
+            std::mem::take(sort_keys)
+                .iter()
+                .map(sort_key_to_spec)
+                .collect::<Result<Vec<_>, _>>()?,
+            limit.take().unwrap_or(usize::MAX),
+        ),
+        _ => (Vec::new(), usize::MAX),
+    };
+    let (mut inner_sql, inner_columns) = match unpruned_scan(&unsorted)? {
+        Some((plan, columns)) => (plan, Some(columns)),
+        None => (unsorted, None),
+    };
+    // The inner WHERE can read the outer row, so it runs over each merged
+    // row. An outer column resolves under the outer alias, and every other
+    // column under the lateral alias.
+    let SqlPlan::Scan { filters, .. } = &mut inner_sql else {
+        return Err(LiteError::Unsupported {
+            detail: "LATERAL nested loop over an inner plan that is not a collection scan".into(),
+        });
+    };
     let outer_alias_str = outer_alias.unwrap_or("outer").to_string();
-    let inner_sql = inner.clone();
-    let corr_preds = correlation_predicates.to_vec();
     let lat_alias = lateral_alias.to_string();
-    let proj = join_projections(projection, "LATERAL")?;
-    let cap = outer_row_cap;
-    let lj = left_join;
+    let resolve = |key: &str| -> Result<String, LiteError> {
+        Ok(match key.split_once('.') {
+            Some((table, _)) if table == outer_alias_str => key.to_string(),
+            Some((_, name)) => format!("{lat_alias}.{name}"),
+            None => format!("{lat_alias}.{key}"),
+        })
+    };
+    let residual = super::join_predicate::compile(&std::mem::take(filters), &resolve)?;
+    let corr_preds = correlation_predicates.to_vec();
+    let projection = projection.to_vec();
+    let on = on_predicate(join_filters)?;
 
     Ok(Box::pin(async move {
-        use crate::query::query_ops::lateral_loop::{LateralLoopSqlSpec, execute_lateral_loop_sql};
-        execute_lateral_loop_sql(
+        use crate::query::query_ops::lateral_loop::{LateralLoopSqlSpec, lateral_loop_rows};
+        let rows = lateral_loop_rows(
             engine,
             context,
             &outer_sql,
@@ -144,13 +221,18 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
                 outer_alias: &outer_alias_str,
                 inner_sql: &inner_sql,
                 correlation_predicates: &corr_preds,
+                residual: &residual,
+                inner_order_by: &inner_order_by,
+                inner_limit,
                 lateral_alias: &lat_alias,
-                projection: &proj,
-                left_join: lj,
-                outer_row_cap: cap,
+                inner_columns: inner_columns.as_ref(),
+                join_filters: &on,
+                left_join,
+                outer_row_cap,
             },
         )
-        .await
+        .await?;
+        shape(rows, &projection)
     }))
 }
 
@@ -248,12 +330,14 @@ mod tests {
                 outer: &outer,
                 outer_alias: Some("u"),
                 inner_collection: "orders",
+                inner_projection: &[],
                 inner_filters: &[],
                 inner_order_by: &[],
                 inner_limit: 3,
                 correlation_keys: &[("id".to_string(), "user_id".to_string())],
                 lateral_alias: "o",
                 projection: &[],
+                join_filters: &[],
                 left_join: false,
                 temporal: nodedb_sql::temporal::TemporalScope::default(),
             },
@@ -277,6 +361,7 @@ mod tests {
                 lateral_alias: "e",
                 projection: &[],
                 outer_row_cap: 1000,
+                join_filters: &[],
                 left_join: false,
             },
         );

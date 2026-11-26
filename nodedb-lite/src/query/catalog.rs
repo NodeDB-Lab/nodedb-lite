@@ -294,6 +294,11 @@ impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
 }
 
 impl<S: StorageEngine> LiteCatalog<S> {
+    /// The engine of collection `name`. `None` when no engine holds it.
+    pub(crate) fn engine_of(&self, name: &str) -> Result<Option<EngineType>, LiteError> {
+        Ok(self.resolve_collection(name)?.map(|info| info.engine))
+    }
+
     /// The collection named `name`, without its indexes.
     fn resolve_collection(&self, name: &str) -> Result<Option<CollectionInfo>, LiteError> {
         // Persisted metadata (DDL or synced) is authoritative.

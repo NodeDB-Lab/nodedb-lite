@@ -42,7 +42,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     }
 
     fn scan(&mut self, args: ScanVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::scan(self.engine, args)
+        reads_scan::scan(self.engine, self.context.txn, args)
     }
 
     fn point_get(
@@ -55,6 +55,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     ) -> Result<LiteFut<'a>, LiteError> {
         reads_scan::point_get(
             self.engine,
+            self.context.txn,
             collection,
             alias,
             engine_type,
@@ -152,7 +153,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     }
 
     fn vector_search(&mut self, args: VectorSearchVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_search::vector_search(self.engine, args)
+        reads_search::vector_search(self.engine, self.context.txn, args)
     }
 
     fn text_search(&mut self, args: TextSearchVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
@@ -163,7 +164,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         &mut self,
         args: DocumentIndexLookupVisitArgs<'_>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::document_index_lookup(self.engine, args)
+        reads_scan::document_index_lookup(self.engine, self.context.txn, args)
     }
 
     fn range_scan(
@@ -174,7 +175,15 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         upper: Option<&SqlValue>,
         limit: usize,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::range_scan(self.engine, collection, field, lower, upper, limit)
+        reads_scan::range_scan(
+            self.engine,
+            self.context.txn,
+            collection,
+            field,
+            lower,
+            upper,
+            limit,
+        )
     }
 
     fn insert_select(

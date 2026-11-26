@@ -30,6 +30,9 @@ async fn canonical_keys_separate_display_collisions_and_hydrate_exact_native_cel
         .expect("collection");
     let row = |a: &str, b: &str, n: i64, decimal: &str| {
         vec![
+            Value::Null,
+            Value::Null,
+            Value::Null,
             Value::String(a.into()),
             Value::String(b.into()),
             Value::Integer(n),
@@ -42,10 +45,22 @@ async fn canonical_keys_separate_display_collisions_and_hydrate_exact_native_cel
         row("a:b", "c", i64::MAX, "1.00001"),
         row("a:b", "c", i64::MAX - 1, "1.00002"),
     ];
+    let stored_schema = engine.schema("c").expect("schema read").expect("schema");
     assert_eq!(
-        crate::engine::index_integration::row_id(&schema.columns, &rows[0]),
-        crate::engine::index_integration::row_id(&schema.columns, &rows[1])
+        crate::engine::index_integration::row_id(&stored_schema.columns, &rows[0]),
+        crate::engine::index_integration::row_id(&stored_schema.columns, &rows[1])
     );
+    let stored_rows = rows
+        .iter()
+        .zip(100..)
+        .map(|(row, stamp)| {
+            let mut stored = row.clone();
+            stored[0] = Value::Integer(stamp);
+            stored[1] = Value::Integer(i64::MIN);
+            stored[2] = Value::Integer(i64::MAX);
+            stored
+        })
+        .collect::<Vec<_>>();
     engine
         .insert_durable_batch("c", rows.clone(), false, false, Some(100))
         .await
@@ -56,9 +71,11 @@ async fn canonical_keys_separate_display_collisions_and_hydrate_exact_native_cel
         .collect::<Vec<_>>();
     let unique = ids.iter().collect::<std::collections::HashSet<_>>();
     assert_eq!(unique.len(), rows.len());
-    for (id, row) in ids.iter().zip(&rows) {
+    for ((id, row), stored) in ids.iter().zip(&rows).zip(&stored_rows) {
         assert_eq!(
-            engine.storage_id_for_key("c", row).expect("complete key"),
+            engine
+                .storage_id_for_key("c", &row[3..])
+                .expect("complete key"),
             *id
         );
         assert_eq!(
@@ -66,7 +83,7 @@ async fn canonical_keys_separate_display_collisions_and_hydrate_exact_native_cel
                 .get_by_storage_id("c", id)
                 .await
                 .expect("memtable hydrate"),
-            Some(row.clone())
+            Some(stored.clone())
         );
     }
     assert!(engine.get_by_storage_id("c", "a:b:c").await.is_err());
@@ -77,13 +94,13 @@ async fn canonical_keys_separate_display_collisions_and_hydrate_exact_native_cel
     )
     .await
     .expect("restore");
-    for (id, row) in ids.iter().zip(&rows) {
+    for (id, stored) in ids.iter().zip(&stored_rows) {
         assert_eq!(
             restored
                 .get_by_storage_id("c", id)
                 .await
                 .expect("flushed hydrate"),
-            Some(row.clone())
+            Some(stored.clone())
         );
     }
 }

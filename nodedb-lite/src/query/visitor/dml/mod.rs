@@ -6,6 +6,7 @@
 mod insert_select;
 mod merge;
 pub(in crate::query) mod rows;
+mod set_target;
 mod update_from;
 mod upsert;
 

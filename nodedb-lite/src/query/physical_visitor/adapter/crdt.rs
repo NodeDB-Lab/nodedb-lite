@@ -361,14 +361,17 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let col = collection.clone();
             let restart_identity = *restart_identity;
             Ok(Box::pin(async move {
-                let result = crate::query::document_ops::writes::truncate_coordinated(
+                crate::query::txn::truncate::stage::truncate(
                     engine,
                     permit,
-                    col.as_str(),
+                    crate::query::txn::truncate::stage::TruncateTarget {
+                        collection: col.as_str(),
+                        engine: nodedb_sql::types::query::EngineType::DocumentSchemaless,
+                        mode: crate::engine::columnar::TruncateMode::at_now(),
+                        restart_identity,
+                    },
                 )
-                .await?;
-                crate::query::truncate::restart_identity(engine, col.as_str(), restart_identity);
-                Ok(result)
+                .await
             }))
         }
 

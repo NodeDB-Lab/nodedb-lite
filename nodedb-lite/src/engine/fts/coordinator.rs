@@ -2,18 +2,39 @@
 
 //! Source-write admission and sticky text-checkpoint trust.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use tokio::sync::OwnedMutexGuard;
 
 use super::state::FtsState;
-use crate::error::LiteError;
+use crate::error::{LiteError, TxnError};
 
 /// Exclusive admission shared by admitted helpers and checkpoint writers.
 #[derive(Clone)]
 pub(crate) struct TextMutationPermit {
     _permit: Arc<OwnedMutexGuard<()>>,
+}
+
+/// The identity of one admission, held without holding the admission.
+///
+/// Every clone of a permit shares one admission. A reference never keeps the
+/// mutation gate locked.
+#[derive(Clone)]
+pub(crate) struct AdmissionRef(Weak<OwnedMutexGuard<()>>);
+
+impl TextMutationPermit {
+    /// The identity of this permit's admission.
+    pub(crate) fn admission(&self) -> AdmissionRef {
+        AdmissionRef(Arc::downgrade(&self._permit))
+    }
+}
+
+impl AdmissionRef {
+    /// Whether `permit` is a clone of the admission this reference names.
+    pub(crate) fn admits(&self, permit: &TextMutationPermit) -> bool {
+        Weak::ptr_eq(&self.0, &Arc::downgrade(&permit._permit))
+    }
 }
 
 /// A source mutation marks checkpoint trust false unless it finishes successfully.
@@ -44,6 +65,7 @@ impl FtsState {
         self: &Arc<Self>,
         operation: &str,
     ) -> Result<TextMutationGuard, LiteError> {
+        self.refuse_own_block()?;
         self.commits.check_available()?;
         let permit = self.mutation_gate.clone().try_lock_owned().map_err(|_| LiteError::Backpressure {
             detail: format!("text mutation admission busy for '{operation}': retry after the current mutation"),
@@ -59,6 +81,7 @@ impl FtsState {
     }
 
     pub(crate) async fn admit_exclusive(self: &Arc<Self>) -> Result<TextMutationPermit, LiteError> {
+        self.refuse_own_block()?;
         self.commits.check_available()?;
         let permit = tokio::select! {
             error = self.commits.unavailable() => return Err(error),
@@ -73,6 +96,7 @@ impl FtsState {
     pub(crate) async fn admit_shutdown_exclusive(
         self: &Arc<Self>,
     ) -> Result<TextMutationPermit, LiteError> {
+        self.refuse_own_block()?;
         self.commits.check_shutdown_available()?;
         let permit = tokio::select! {
             error = self.commits.fenced() => return Err(error),
@@ -106,8 +130,25 @@ impl FtsState {
         Ok(())
     }
 
+    /// Refuse an admission that the calling code's own open block blocks.
+    ///
+    /// The block holds the gate until it ends, and only its driver can end
+    /// it. A wait on the driver's own task never ends, so it fails here.
+    /// An admission from any other task waits for the block.
+    fn refuse_own_block(&self) -> Result<(), LiteError> {
+        if self.block_owner.is_caller() {
+            return Err(TxnError::WriteOutsideBlock.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn checkpoint_trusted(&self) -> bool {
         self.checkpoint_trusted.load(Ordering::Acquire)
+    }
+
+    /// Keep the stored text checkpoint incomplete, so the next open rebuilds text from stored rows.
+    pub(crate) fn distrust_checkpoint(&self) {
+        self.checkpoint_trusted.store(false, Ordering::Release);
     }
 
     /// Only successful full startup recovery restores trust.
@@ -225,6 +266,30 @@ mod tests {
             .unwrap()
             .finish::<(), ()>(Ok(()))
             .unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn the_driver_of_an_open_block_is_refused_and_another_task_waits() {
+        use crate::error::TxnError;
+        let state = state();
+        let guard = state.admit_mutation().await.unwrap();
+        state.block_owner.claim();
+        assert!(matches!(
+            state.admit_exclusive().await,
+            Err(LiteError::Transaction(TxnError::WriteOutsideBlock))
+        ));
+        assert!(matches!(
+            state.try_admit_mutation("put"),
+            Err(LiteError::Transaction(TxnError::WriteOutsideBlock))
+        ));
+        let other = state.clone();
+        let waiter = tokio::spawn(async move { other.admit_exclusive().await.map(drop) });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        state.block_owner.release();
+        guard.finish::<(), ()>(Ok(())).unwrap();
+        waiter.await.unwrap().unwrap();
     }
 
     #[tokio::test]

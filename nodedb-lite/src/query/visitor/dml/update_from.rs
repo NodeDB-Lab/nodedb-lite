@@ -15,8 +15,7 @@ use crate::error::LiteError;
 use crate::query::assignments::{
     convert_assignments_with_source, joined_row, literal_updates, resolve_updates,
 };
-use crate::query::document_ops::sets::read_documents;
-use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
+use crate::query::document_ops::unit::DocumentMutation;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::encoded_join_key;
 use crate::storage::engine::StorageEngine;
@@ -64,47 +63,50 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         let source_result = engine.execute_rows(&source, context).await?.relational()?;
         let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
-
-        let targets =
-            read_documents(engine, &target, nodedb_types::SystemTimeScope::Current).await?;
-        let mutations = {
-            let source_keys = [s_join];
-            let target_keys = [t_join];
-            let mut source_index = HashMap::new();
-            for source in source_maps {
-                if let Some(key) = encoded_join_key(&source, &source_keys)? {
-                    source_index.insert(key, source);
+        let plan =
+            |targets: &super::set_target::TargetRows| -> Result<Vec<DocumentMutation>, LiteError> {
+                let source_keys = [s_join];
+                let target_keys = [t_join];
+                let mut source_index = HashMap::new();
+                for source in source_maps {
+                    if let Some(key) = encoded_join_key(&source, &source_keys)? {
+                        source_index.insert(key, source);
+                    }
                 }
-            }
-            let crs = engine.crs_context();
-            let mut mutations = Vec::new();
-            for (id, target_row) in targets {
-                if !target_matches(&target_row, &target_filters, &crs)? {
-                    continue;
+                let crs = engine.crs_context();
+                let mut mutations = Vec::new();
+                for (id, target_row) in targets {
+                    if !target_matches(target_row, &target_filters, &crs)? {
+                        continue;
+                    }
+                    let Some(key) = encoded_join_key(target_row, &target_keys)? else {
+                        continue;
+                    };
+                    let Some(source_row) = source_index.get(&key) else {
+                        continue;
+                    };
+                    let row = update_from_row(target_row, source_row, &source_alias);
+                    let updates =
+                        literal_updates(resolve_updates(&updates, &Value::Object(row), &crs)?)?;
+                    mutations.push(DocumentMutation::Update {
+                        id: id.clone(),
+                        updates,
+                        valid_time: Default::default(),
+                    });
                 }
-                let Some(key) = encoded_join_key(&target_row, &target_keys)? else {
-                    continue;
-                };
-                let Some(source_row) = source_index.get(&key) else {
-                    continue;
-                };
-                let row = update_from_row(&target_row, source_row, &source_alias);
-                let updates =
-                    literal_updates(resolve_updates(&updates, &Value::Object(row), &crs)?)?;
-                mutations.push(DocumentMutation::Update {
-                    id,
-                    updates,
-                    valid_time: Default::default(),
-                });
-            }
-            mutations
-        };
-        unit::execute_admitted(
+                Ok(mutations)
+            };
+        // The target rows include the block's own writes.
+        super::set_target::run(
             engine,
             permit,
-            &target,
-            mutations,
-            DocumentWriteOptions::sql("UPDATE", returning.as_ref()),
+            super::set_target::SetWrite {
+                collection: &target,
+                command: "UPDATE",
+                returning: returning.as_ref(),
+                reads_targets: true,
+            },
+            plan,
         )
         .await
     }))

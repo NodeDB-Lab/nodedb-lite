@@ -2,8 +2,6 @@
 
 //! Private native document mutations for one collection statement.
 
-use std::collections::HashSet;
-
 use nodedb_types::{Namespace, Value, result::QueryResult};
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
@@ -21,7 +19,13 @@ use super::super::returning::prepare_result;
 use super::super::row_valid_time::RowValidTimes;
 use super::materialize::{decode_fields, protect_primary_key};
 use super::request::{DocumentMutation, DocumentTarget, DocumentWriteOptions};
+use crate::query::txn::block::BlockState;
 
+/// Run a schemaless document statement on `collection`.
+///
+/// Inside a transaction block, the block owning `permit` collects the rows,
+/// and its COMMIT publishes them. Otherwise the statement commits its own
+/// rows in one storage batch.
 pub(super) async fn execute<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
@@ -30,29 +34,124 @@ pub(super) async fn execute<S: StorageEngine>(
     options: DocumentWriteOptions<'_>,
     policy: DocumentWritePolicy,
 ) -> Result<QueryResult, LiteError> {
-    let metadata = engine
-        .storage
-        .get(
-            Namespace::Meta,
-            format!("collection:{collection}").as_bytes(),
+    let target = NativeTarget::resolve(engine, collection).await?;
+    if let Some(block) = engine.txn_blocks.block_for(permit) {
+        let mut state = block.state()?;
+        state.begin_write(engine, permit).await?;
+        let BlockState {
+            history,
+            valid_times,
+            ..
+        } = &mut *state;
+        let history = history.as_mut().ok_or_else(|| LiteError::Corrupted {
+            detail: format!("a write to '{collection}' found its block without a candidate"),
+        })?;
+        history.join(engine, collection).await?;
+        let keeps_history = history.keeps_history_of(collection);
+        let valid_times = valid_times
+            .entry(collection.to_owned())
+            .or_insert_with(|| RowValidTimes::new(collection, keeps_history));
+        let staged = stage(
+            engine,
+            history,
+            valid_times,
+            &target,
+            mutations,
+            options,
+            policy,
         )
         .await?;
-    let metadata = metadata
-        .as_deref()
-        .map(|bytes| {
-            sonic_rs::from_slice::<crate::nodedb::CollectionMeta>(bytes).map_err(|error| {
-                LiteError::Corrupted {
-                    detail: format!("collection metadata for '{collection}' is invalid: {error}"),
-                }
-            })
-        })
-        .transpose()?;
-    let declared_crdt = metadata.as_ref().is_some_and(|meta| meta.crdt);
-    let primary_key =
-        declared_primary_key(collection, metadata.as_ref())?.unwrap_or_else(|| "id".into());
+        return Ok(staged.result);
+    }
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
-    let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
-    let mut touched = HashSet::new();
+    let mut valid_times = RowValidTimes::new(collection, history.keeps_history_of(collection));
+    let staged = stage(
+        engine,
+        &mut history,
+        &mut valid_times,
+        &target,
+        mutations,
+        options,
+        policy,
+    )
+    .await?;
+    if staged.changed {
+        history
+            .record_rows(engine, collection, valid_times.intervals())
+            .await?;
+    }
+    Ok(staged.result)
+}
+
+/// The identity rules of one native collection.
+struct NativeTarget<'c> {
+    collection: &'c str,
+    declared_crdt: bool,
+    primary_key: String,
+}
+
+impl<'c> NativeTarget<'c> {
+    async fn resolve<S: StorageEngine>(
+        engine: &LiteQueryEngine<S>,
+        collection: &'c str,
+    ) -> Result<Self, LiteError> {
+        let metadata = engine
+            .storage
+            .get(
+                Namespace::Meta,
+                format!("collection:{collection}").as_bytes(),
+            )
+            .await?;
+        let metadata = metadata
+            .as_deref()
+            .map(|bytes| {
+                sonic_rs::from_slice::<crate::nodedb::CollectionMeta>(bytes).map_err(|error| {
+                    LiteError::Corrupted {
+                        detail: format!(
+                            "collection metadata for '{collection}' is invalid: {error}"
+                        ),
+                    }
+                })
+            })
+            .transpose()?;
+        let declared_crdt = metadata.as_ref().is_some_and(|meta| meta.crdt);
+        let primary_key =
+            declared_primary_key(collection, metadata.as_ref())?.unwrap_or_else(|| "id".into());
+        Ok(Self {
+            collection,
+            declared_crdt,
+            primary_key,
+        })
+    }
+}
+
+/// The outcome of staging one statement's rows.
+struct Staged {
+    result: QueryResult,
+    /// Whether any row changed.
+    changed: bool,
+}
+
+/// Stage `mutations` into `history`, row by row.
+///
+/// A row an earlier write of `history` touched reads its candidate image.
+/// Any other row reads its live image.
+async fn stage<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    history: &mut HistoryWrite,
+    valid_times: &mut RowValidTimes,
+    target: &NativeTarget<'_>,
+    mutations: Vec<DocumentMutation>,
+    options: DocumentWriteOptions<'_>,
+    policy: DocumentWritePolicy,
+) -> Result<Staged, LiteError> {
+    let NativeTarget {
+        collection,
+        declared_crdt,
+        primary_key,
+    } = target;
+    let (collection, declared_crdt, primary_key) =
+        (*collection, *declared_crdt, primary_key.clone());
     let mut projected = Vec::new();
     let mut changed_ids = Vec::new();
     let crs = engine.crs_context();
@@ -97,14 +196,13 @@ pub(super) async fn execute<S: StorageEngine>(
                 });
             }
         };
-        let previous = if touched.contains(&id) {
-            history.read_document(collection, &id)
-        } else {
-            engine
+        let previous = match history.touched_document(collection, &id) {
+            Some(candidate) => candidate,
+            None => engine
                 .crdt
                 .lock()
                 .map_err(|_| LiteError::LockPoisoned)?
-                .read_document(collection, &id)
+                .read_document(collection, &id),
         };
         let (fields, replace, valid_change) = match mutation {
             DocumentMutation::Put {
@@ -215,7 +313,6 @@ pub(super) async fn execute<S: StorageEngine>(
                     history.apply(&mut native, collection, &[(&id, CrdtUnitWrite::Delete)])?;
                 }
                 valid_times.end(&id);
-                touched.insert(id.clone());
                 changed_ids.push(id);
                 projected.push(row);
                 continue;
@@ -244,7 +341,6 @@ pub(super) async fn execute<S: StorageEngine>(
                 })?;
         let row = native_public_row(&id, &candidate)?;
         policy.admit(&row, &crs)?;
-        touched.insert(id.clone());
         changed_ids.push(id);
         projected.push(row);
     }
@@ -252,12 +348,10 @@ pub(super) async fn execute<S: StorageEngine>(
         detail: "document mutation count exceeds u64".into(),
     })?;
     let result = prepare_result(engine, &projected, options, affected, &crs)?;
-    if !changed_ids.is_empty() {
-        history
-            .record_rows(engine, collection, valid_times.intervals())
-            .await?;
-    }
-    Ok(result)
+    Ok(Staged {
+        result,
+        changed: !changed_ids.is_empty(),
+    })
 }
 
 fn protect_assigned_key(

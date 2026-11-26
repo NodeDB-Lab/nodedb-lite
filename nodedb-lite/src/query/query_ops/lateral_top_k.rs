@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::PhysicalPlan;
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_physical::physical_plan::query::JoinProjection;
@@ -22,6 +23,9 @@ use crate::query::query_ops::joins::common::{
     apply_filters, apply_projection, decode_filters, maps_to_result, merge_rows, rows_to_maps,
     scan_collection,
 };
+use crate::query::query_ops::lateral_columns::{
+    InnerColumns, decode_inner_computed, extend_inner_row,
+};
 use nodedb_sql::types::SqlPlan;
 
 use crate::storage::engine::StorageEngine;
@@ -30,8 +34,30 @@ use crate::storage::engine::StorageEngine;
 /// entry points.
 ///
 /// `inner_filters` holds msgpack-encoded `MetadataFilter` bytes. An empty
-/// slice means no filter.
+/// slice means no filter. `inner_computed` holds the evaluated inner
+/// entries as msgpack `Vec<ComputedColumn>`. An empty slice holds none.
 pub struct LateralTopKSpec<'a> {
+    pub outer_alias: &'a str,
+    pub inner_collection: &'a str,
+    pub inner_filters: &'a [u8],
+    pub inner_order_by: &'a [SortKeySpec],
+    pub inner_limit: usize,
+    pub inner_computed: &'a [u8],
+    pub correlation_keys: &'a [(String, String)],
+    pub lateral_alias: &'a str,
+    pub projection: &'a [JoinProjection],
+    /// The ON predicate over each merged row, as msgpack `ScanFilter`s keyed
+    /// by qualified field. An empty slice keeps every row.
+    pub join_filters: &'a [u8],
+    pub left_join: bool,
+}
+
+/// Inputs of a LATERAL top-K scan under a SQL outer plan.
+///
+/// `inner_filters` holds msgpack-encoded `MetadataFilter` bytes. An empty
+/// slice means no filter. `inner_columns` narrows each matched inner row to
+/// the inner SELECT list. `None` keeps every inner field.
+pub(crate) struct LateralTopKSqlSpec<'a> {
     pub outer_alias: &'a str,
     pub inner_collection: &'a str,
     pub inner_filters: &'a [u8],
@@ -39,7 +65,9 @@ pub struct LateralTopKSpec<'a> {
     pub inner_limit: usize,
     pub correlation_keys: &'a [(String, String)],
     pub lateral_alias: &'a str,
-    pub projection: &'a [JoinProjection],
+    pub inner_columns: Option<&'a InnerColumns>,
+    /// The ON predicate over each merged row, keyed by qualified field.
+    pub join_filters: &'a [ScanFilter],
     pub left_join: bool,
 }
 
@@ -47,15 +75,17 @@ pub struct LateralTopKSpec<'a> {
 ///
 /// Execute `outer_sql` with the statement's lexical row bindings.
 /// Rank each outer row's matches among inner rows visible at `inner_system_time`.
-/// The outer plan carries its own time scope.
-pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
+/// The outer plan carries its own time scope. Each merged row holds the
+/// outer fields under `outer_alias` and the lateral fields under
+/// `lateral_alias`. The caller shapes them to the target list.
+pub(crate) async fn lateral_top_k_rows<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     context: crate::query::statement_rows::ExecutionContext<'_>,
     outer_sql: &SqlPlan,
-    spec: LateralTopKSpec<'_>,
+    spec: LateralTopKSqlSpec<'_>,
     inner_system_time: SystemTimeScope,
-) -> Result<QueryResult, LiteError> {
-    let LateralTopKSpec {
+) -> Result<Vec<HashMap<String, Value>>, LiteError> {
+    let LateralTopKSqlSpec {
         outer_alias,
         inner_collection,
         inner_filters,
@@ -63,7 +93,8 @@ pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
         inner_limit,
         correlation_keys,
         lateral_alias,
-        projection,
+        inner_columns,
+        join_filters,
         left_join,
     } = spec;
     let outer_result = engine
@@ -89,6 +120,7 @@ pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
     } else {
         inner_rows_at(engine, inner_collection, inner_system_time).await?
     };
+    let crs = engine.crs_context();
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
@@ -105,23 +137,27 @@ pub(crate) async fn execute_lateral_top_k_sql<S: StorageEngine>(
                 expr: None,
             });
         }
-        let mut matched = apply_filters(inner_rows.clone(), &corr_filters, &engine.crs_context())?;
-        sort_rows(&mut matched, inner_order_by);
+        let mut matched = apply_filters(inner_rows.clone(), &corr_filters, &crs)?;
+        sort_rows(&mut matched, inner_order_by, &crs)?;
         matched.truncate(effective_limit);
-        if matched.is_empty() && left_join {
-            let projected = apply_projection(vec![prefixed], projection);
-            output.extend(projected);
-        } else {
-            for inner_row in matched {
-                let ir_prefixed = prefix_row(&inner_row, lateral_alias);
-                let merged = merge_rows(&prefixed, &ir_prefixed, None);
-                let projected = apply_projection(vec![merged], projection);
-                output.extend(projected);
+        let mut joined = false;
+        for inner_row in matched {
+            let shown = match inner_columns {
+                Some(columns) => columns.narrow(&inner_row, outer_row, outer_alias, &crs)?,
+                None => inner_row,
+            };
+            let merged = merge_rows(&prefixed, &prefix_row(&shown, lateral_alias), None);
+            if passes_on(&merged, join_filters, &crs)? {
+                joined = true;
+                output.push(merged);
             }
+        }
+        if !joined && left_join {
+            output.push(prefixed);
         }
     }
 
-    Ok(maps_to_result(output))
+    Ok(output)
 }
 
 /// The rows of `collection` visible at `scope`, each a column map. A
@@ -176,13 +212,18 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
         inner_filters,
         inner_order_by,
         inner_limit,
+        inner_computed,
         correlation_keys,
         lateral_alias,
         projection,
+        join_filters,
         left_join,
     } = spec;
     let outer_rows = execute_nested_plan(engine, outer_plan).await?;
     let base_inner_filters = decode_filters(inner_filters)?;
+    let computed = decode_inner_computed(inner_computed)?;
+    let on = decode_filters(join_filters)?;
+    let crs = engine.crs_context();
     let effective_limit = if inner_limit == 0 {
         usize::MAX
     } else {
@@ -207,30 +248,27 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
         }
 
         // Apply all filters to the inner rows scanned once above.
-        let mut inner_rows = apply_filters(inner_all.clone(), &filters, &engine.crs_context())?;
+        let mut inner_rows = apply_filters(inner_all.clone(), &filters, &crs)?;
 
-        // Sort inner rows.
-        if !inner_order_by.is_empty() {
-            sort_rows(&mut inner_rows, inner_order_by);
-        }
+        sort_rows(&mut inner_rows, inner_order_by, &crs)?;
 
         // Take top inner_limit.
         inner_rows.truncate(effective_limit);
 
-        if inner_rows.is_empty() {
-            if left_join {
-                // Emit outer row with null inner columns.
-                let merged = prefix_row(outer_row, outer_alias);
+        let outer_prefixed = prefix_row(outer_row, outer_alias);
+        let mut joined = false;
+        for mut inner_row in inner_rows {
+            extend_inner_row(&mut inner_row, outer_row, outer_alias, &computed, &crs)?;
+            let inner_prefixed = prefix_row(&inner_row, lateral_alias);
+            let merged = merge_rows(&outer_prefixed, &inner_prefixed, None);
+            if passes_on(&merged, &on, &crs)? {
+                joined = true;
                 output.push(merged);
             }
-            continue;
         }
-
-        for inner_row in &inner_rows {
-            let outer_prefixed = prefix_row(outer_row, outer_alias);
-            let inner_prefixed = prefix_row(inner_row, lateral_alias);
-            let merged = merge_rows(&outer_prefixed, &inner_prefixed, None);
-            output.push(merged);
+        if !joined && left_join {
+            // A LEFT join keeps the outer row with null inner columns.
+            output.push(outer_prefixed);
         }
     }
 
@@ -258,16 +296,32 @@ pub(crate) async fn execute_nested_plan<S: StorageEngine>(
 
 // ── Sorting ──────────────────────────────────────────────────────────────────
 
-fn sort_rows(rows: &mut [HashMap<String, Value>], order_by: &[SortKeySpec]) {
-    rows.sort_by(|a, b| {
-        for key in order_by {
-            // Rows here are name-keyed maps, so only a stored-column key can be
-            // looked up; a computed key is skipped, as in the Origin executor.
-            let Some(field) = key.as_column() else {
-                continue;
-            };
-            let va = a.get(field).unwrap_or(&Value::Null);
-            let vb = b.get(field).unwrap_or(&Value::Null);
+/// Sort `rows` by `order_by`. A column key reads the row's field. Any
+/// other key evaluates its expression over the row.
+pub(crate) fn sort_rows(
+    rows: &mut Vec<HashMap<String, Value>>,
+    order_by: &[SortKeySpec],
+    crs: &CrsContext<'_>,
+) -> Result<(), LiteError> {
+    if order_by.is_empty() {
+        return Ok(());
+    }
+    // An expression key is fallible and a comparator cannot propagate, so
+    // every key is evaluated once before the sort.
+    let mut decorated = Vec::with_capacity(rows.len());
+    for row in std::mem::take(rows) {
+        let document = Value::Object(row.clone());
+        let keys = order_by
+            .iter()
+            .map(|key| match key.as_column() {
+                Some(field) => Ok(row.get(field).cloned().unwrap_or(Value::Null)),
+                None => key.expr.eval(&document, crs).map_err(LiteError::from),
+            })
+            .collect::<Result<Vec<_>, LiteError>>()?;
+        decorated.push((keys, row));
+    }
+    decorated.sort_by(|(a, _), (b, _)| {
+        for (key, (va, vb)) in order_by.iter().zip(a.iter().zip(b)) {
             // NULL placement is absolute; the direction never flips it.
             let ord = match key.order_nulls(va == &Value::Null, vb == &Value::Null) {
                 Some(ord) => ord,
@@ -279,6 +333,8 @@ fn sort_rows(rows: &mut [HashMap<String, Value>], order_by: &[SortKeySpec]) {
         }
         std::cmp::Ordering::Equal
     });
+    rows.extend(decorated.into_iter().map(|(_, row)| row));
+    Ok(())
 }
 
 fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
@@ -292,6 +348,20 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
         (_, Value::Null) => std::cmp::Ordering::Greater,
         _ => std::cmp::Ordering::Equal,
     }
+}
+
+// ── ON predicate ─────────────────────────────────────────────────────────────
+
+/// Whether the merged row `row` passes the ON predicate `on`.
+pub(crate) fn passes_on(
+    row: &HashMap<String, Value>,
+    on: &[ScanFilter],
+    crs: &CrsContext<'_>,
+) -> Result<bool, LiteError> {
+    if on.is_empty() {
+        return Ok(true);
+    }
+    Ok(!apply_filters(vec![row.clone()], on, crs)?.is_empty())
 }
 
 // ── Alias prefix ─────────────────────────────────────────────────────────────
@@ -356,7 +426,12 @@ mod tests {
                 &nodedb_crs::CrsContext::builtin_only(),
             )
             .expect("filter evaluation failed");
-            sort_rows(&mut inner_rows, &[SortKeySpec::column("salary", false)]);
+            sort_rows(
+                &mut inner_rows,
+                &[SortKeySpec::column("salary", false)],
+                &nodedb_crs::CrsContext::builtin_only(),
+            )
+            .expect("sort");
             inner_rows.truncate(inner_limit);
             for inner_row in inner_rows {
                 let mut merged = outer_row.clone();
@@ -380,9 +455,36 @@ mod tests {
                 m
             })
             .collect();
-        sort_rows(&mut rows, &[SortKeySpec::column("n", true)]);
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        sort_rows(&mut rows, &[SortKeySpec::column("n", true)], &crs).expect("sort");
         assert_eq!(rows[0]["n"], Value::Integer(1));
-        sort_rows(&mut rows, &[SortKeySpec::column("n", false)]);
+        sort_rows(&mut rows, &[SortKeySpec::column("n", false)], &crs).expect("sort");
         assert_eq!(rows[0]["n"], Value::Integer(3));
+    }
+
+    #[test]
+    fn an_expression_key_sorts_by_its_value() {
+        use nodedb_query::expr::SqlExpr as QExpr;
+        let mut rows: Vec<HashMap<String, Value>> = [3i64, 1, 2]
+            .into_iter()
+            .map(|n| HashMap::from([("n".to_string(), Value::Integer(n))]))
+            .collect();
+        // ORDER BY -n ASC puts the largest n first.
+        let negated = SortKeySpec {
+            expr: QExpr::Negate(Box::new(QExpr::Column("n".into()))),
+            ascending: true,
+            nulls_first: false,
+        };
+        sort_rows(
+            &mut rows,
+            &[negated],
+            &nodedb_crs::CrsContext::builtin_only(),
+        )
+        .expect("sort");
+        let order: Vec<&Value> = rows.iter().map(|row| &row["n"]).collect();
+        assert_eq!(
+            order,
+            [&Value::Integer(3), &Value::Integer(2), &Value::Integer(1)]
+        );
     }
 }

@@ -9,7 +9,6 @@ use crate::{
     storage::engine::{StorageEngine, WriteOp},
 };
 use nodedb_types::{Namespace, collection_config::VectorPrimaryConfig};
-use std::sync::Arc;
 
 #[derive(Clone, Debug, zerompk::ToMessagePack, zerompk::FromMessagePack)]
 pub struct StoredVectorConfig {
@@ -141,63 +140,6 @@ pub(crate) fn params_for_primary(primary: &VectorPrimaryConfig) -> HnswParams {
         metric: primary.metric,
         dtype: primary.storage_dtype,
     }
-}
-
-pub(crate) async fn config_for_write<S: StorageEngine>(
-    state: &Arc<VectorState<S>>,
-    key: &VectorIndexKey,
-    dim: usize,
-) -> Result<StoredVectorConfig, LiteError> {
-    let saved = current_config(state, key).await?;
-    let indices = crate::engine::vector::resident::lock_resident(state, key).await?;
-    let mut primary = state
-        .per_index_config
-        .lock_or_recover()
-        .get(key)
-        .cloned()
-        .or_else(|| saved.as_ref().and_then(|config| config.primary.clone()));
-    let params = if let Some(index) = indices.get(key) {
-        nodedb_vector::error::check_dim(index.dim(), dim)?;
-        index.params().clone()
-    } else if let Some(config) = &saved {
-        if config.dim != 0 {
-            nodedb_vector::error::check_dim(config.dim, dim)?;
-        }
-        config.params.clone()
-    } else {
-        primary.as_ref().map(params_for_primary).unwrap_or_default()
-    };
-    if let Some(primary) = &mut primary
-        && primary.dim == 0
-    {
-        primary.dim = u32::try_from(dim).map_err(|_| LiteError::BadRequest {
-            detail: format!("vector dimension {dim} exceeds u32; choose a smaller dimension"),
-        })?;
-    }
-    let mut result = StoredVectorConfig::new(dim, params, primary)?;
-    if let Some(saved) = saved {
-        result.incarnation = saved.incarnation;
-        result.revision = saved.revision;
-    }
-    result.advance()?;
-    Ok(result)
-}
-
-async fn current_config<S: StorageEngine>(
-    state: &VectorState<S>,
-    key: &VectorIndexKey,
-) -> Result<Option<StoredVectorConfig>, LiteError> {
-    let saved = state.index_configs.lock_or_recover().get(key).cloned();
-    let durable = load_config(state.storage.as_ref(), key).await?;
-    Ok(match (saved, durable) {
-        (Some(saved), Some(durable))
-            if saved.incarnation != durable.incarnation || durable.revision > saved.revision =>
-        {
-            Some(durable)
-        }
-        (Some(saved), _) => Some(saved),
-        (None, durable) => durable,
-    })
 }
 
 pub(crate) fn mark_graph_current<S: StorageEngine>(state: &VectorState<S>, key: &VectorIndexKey) {

@@ -4,6 +4,8 @@
 //! `registry` (state, keys, errors, checkpoint access), `index` (writes),
 //! `search` (BM25 reads), `phrase` (exact phrase reads).
 
+mod block;
+mod block_reads;
 mod cut;
 mod fields;
 #[cfg(test)]
@@ -18,8 +20,13 @@ pub mod registry;
 mod replacement;
 mod retained;
 pub mod search;
+mod stage;
+#[cfg(test)]
+mod stage_tests;
 mod versioned;
 
+pub(crate) use block::{BlockDocuments, BlockSearch};
+pub(crate) use block_reads::BlockPhrase;
 pub(crate) use cut::CutScope;
 pub use index::whole_document_text;
 pub(crate) use prepared::{PreparedCollectionMutation, PreparedTextRow};

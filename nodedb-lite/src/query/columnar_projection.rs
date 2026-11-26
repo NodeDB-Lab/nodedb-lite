@@ -1,7 +1,12 @@
-//! Remove private identities from schema-ordered rows before SQL projection.
+//! Shape schema-ordered rows for SQL projection.
+//!
+//! The private identity column is removed. `_ts_system` holds a system
+//! ordinal in storage and reads as epoch milliseconds, as on Origin.
 
 use nodedb_types::columnar::ColumnarSchema;
+use nodedb_types::columnar::schema::TS_SYSTEM;
 use nodedb_types::result::QueryResult;
+use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::nodedb::collection::identity::{load_descriptor, private_storage_index};
@@ -32,5 +37,18 @@ pub(super) async fn public_storage_rows<S: StorageEngine>(
             }
         }
     }
+    render_system_ms(&mut result);
     Ok(result)
+}
+
+/// Each `_ts_system` cell of `result` as epoch milliseconds.
+fn render_system_ms(result: &mut QueryResult) {
+    let Some(index) = result.columns.iter().position(|name| name == TS_SYSTEM) else {
+        return;
+    };
+    for row in &mut result.rows {
+        if let Some(Value::Integer(ordinal)) = row.get_mut(index) {
+            *ordinal = nodedb_types::ordinal_to_ms(*ordinal);
+        }
+    }
 }

@@ -32,7 +32,17 @@ async fn setup() -> (
         .await
         .expect("collection");
     engine
-        .insert("c", &[Value::Integer(1), Value::Integer(10)], 10)
+        .insert(
+            "c",
+            &[
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Integer(1),
+                Value::Integer(10),
+            ],
+            10,
+        )
         .await
         .expect("row");
     engine.flush_collection("c").await.expect("flush");
@@ -54,6 +64,9 @@ async fn flushed_preimage_uses_retained_schema_after_add_and_reopen() {
     .await
     .expect("restore");
     let row = vec![
+        Value::Null,
+        Value::Null,
+        Value::Null,
         Value::Integer(1),
         Value::Integer(15),
         Value::String("added".into()),
@@ -66,14 +79,34 @@ async fn flushed_preimage_uses_retained_schema_after_add_and_reopen() {
             |_, incoming, prior| {
                 assert_eq!(
                     prior,
-                    Some([Value::Integer(1), Value::Integer(10), Value::Null].as_slice())
+                    Some(
+                        [
+                            Value::Integer(10),
+                            Value::Integer(i64::MIN),
+                            Value::Integer(i64::MAX),
+                            Value::Integer(1),
+                            Value::Integer(10),
+                            Value::Null
+                        ]
+                        .as_slice()
+                    )
                 );
                 Ok(incoming.to_vec())
             },
         )
         .await
         .expect("resolve");
-    assert_eq!(written, vec![row]);
+    assert_eq!(
+        written,
+        vec![vec![
+            Value::Integer(20),
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Integer(1),
+            Value::Integer(15),
+            Value::String("added".into()),
+        ]]
+    );
 }
 
 #[tokio::test]
@@ -84,7 +117,7 @@ async fn contradictory_retained_schema_precedes_resolver_and_source_writes() {
         .expect("lock")
         .segments[0]
         .written_schema
-        .columns[1]
+        .columns[4]
         .column_type = ColumnType::String;
     let mut calls = 0;
     let mut candidate = engine.prepare_mutation("c").await.expect("candidate");
@@ -92,7 +125,13 @@ async fn contradictory_retained_schema_precedes_resolver_and_source_writes() {
         .upsert_batch_with(
             storage.as_ref(),
             "c",
-            &[vec![Value::Integer(1), Value::Integer(15)]],
+            &[vec![
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Integer(1),
+                Value::Integer(15),
+            ]],
             Some(20),
             |_, incoming, _| {
                 calls += 1;
@@ -113,6 +152,12 @@ async fn contradictory_retained_schema_precedes_resolver_and_source_writes() {
     .expect("restore");
     assert_eq!(
         restored.list_rows("c").await.expect("rows"),
-        vec![vec![Value::Integer(1), Value::Integer(10)]]
+        vec![vec![
+            Value::Integer(10),
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Integer(1),
+            Value::Integer(10),
+        ]]
     );
 }

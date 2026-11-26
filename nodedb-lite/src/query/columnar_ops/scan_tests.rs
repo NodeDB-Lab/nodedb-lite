@@ -56,22 +56,39 @@ async fn seeded(bitemporal: bool) -> LiteQueryEngine<crate::PagedbStorageMem> {
         .expect("create");
     // Written in millisecond 1_000, updated in millisecond 2_000.
     let at_ms = |ms: i64| ms * nodedb_types::NANOS_PER_MS + 7;
+    // A bitemporal collection leads its rows with the three audit cells.
+    let row = |v: i64| {
+        let mut row = if bitemporal {
+            vec![Value::Null; 3]
+        } else {
+            Vec::new()
+        };
+        row.extend([Value::Integer(1), Value::Integer(v)]);
+        row
+    };
     engine
         .columnar
-        .insert("c", &[Value::Integer(1), Value::Integer(10)], at_ms(1_000))
+        .insert("c", &row(10), at_ms(1_000))
         .await
         .expect("insert");
     engine
         .columnar
-        .update(
-            "c",
-            &Value::Integer(1),
-            &[Value::Integer(1), Value::Integer(20)],
-            at_ms(2_000),
-        )
+        .update("c", &Value::Integer(1), &row(20), at_ms(2_000))
         .await
         .expect("update");
     engine
+}
+
+/// The row a bitemporal read of `c` returns for `v` written at `ms`.
+/// A row as a scan returns it. `_ts_system` reads as epoch milliseconds.
+fn stored(ms: i64, v: i64) -> Vec<Value> {
+    vec![
+        Value::Integer(ms),
+        Value::Integer(i64::MIN),
+        Value::Integer(i64::MAX),
+        Value::Integer(1),
+        Value::Integer(v),
+    ]
 }
 
 /// `AS OF SYSTEM TIME` on a bitemporal collection reads the version of
@@ -90,33 +107,16 @@ async fn bitemporal_scan_reads_at_the_cut() {
     let before = read(SystemTimeScope::AsOf(999)).await;
     assert!(before.rows.is_empty(), "nothing existed before the insert");
     let first = read(SystemTimeScope::AsOf(1_000)).await;
-    assert_eq!(
-        first.rows,
-        vec![vec![Value::Integer(1), Value::Integer(10)]]
-    );
+    assert_eq!(first.rows, vec![stored(1_000, 10)]);
     let current = read(SystemTimeScope::Current).await;
-    assert_eq!(
-        current.rows,
-        vec![vec![Value::Integer(1), Value::Integer(20)]]
-    );
+    assert_eq!(current.rows, vec![stored(2_000, 20)]);
 
     let all = read(SystemTimeScope::AllVersions).await;
-    assert_eq!(all.columns, vec!["id", "v", TS_SYSTEM]);
     assert_eq!(
-        all.rows,
-        vec![
-            vec![
-                Value::Integer(1),
-                Value::Integer(10),
-                Value::Integer(1_000 * nodedb_types::NANOS_PER_MS + 7)
-            ],
-            vec![
-                Value::Integer(1),
-                Value::Integer(20),
-                Value::Integer(2_000 * nodedb_types::NANOS_PER_MS + 7)
-            ],
-        ]
+        all.columns,
+        vec![TS_SYSTEM, "_ts_valid_from", "_ts_valid_until", "id", "v"]
     );
+    assert_eq!(all.rows, vec![stored(1_000, 10), stored(2_000, 20)]);
 }
 
 /// A temporal scope on a collection that is not bitemporal, and a pinned

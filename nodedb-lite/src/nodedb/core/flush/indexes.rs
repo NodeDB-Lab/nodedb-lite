@@ -154,6 +154,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     segmented,
                 )?;
                 ops.extend(prepared.ops.iter().cloned());
+                // Source writes never persist the sidecar. The checkpoint carries it at the graph's stamp.
+                if let Some(op) =
+                    crate::engine::vector::sidecar::persist::prepare_current_sidecar_write(
+                        &self.vector_state,
+                        key,
+                        &prepared.stamp,
+                    )?
+                {
+                    ops.push(op);
+                }
                 segment_jobs.push((key.clone(), prepared));
             }
         }

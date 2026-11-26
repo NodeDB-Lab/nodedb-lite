@@ -235,11 +235,11 @@ impl IndexCatalog {
         self.resync_rows(collection, ids.into_iter().map(|id| (id, None)).collect());
     }
 
-    /// Clear the tombstone of a row a document write is about to make live.
-    pub(crate) fn revive(&self, collection: &str, id: &str) {
+    /// Whether a delete left `id` of `collection` out of the indexes until a document write revives it.
+    pub(crate) fn is_tombstoned(&self, collection: &str, id: &str) -> bool {
         self.lock()
             .tombstoned
-            .remove(&(collection.to_string(), id.to_string()));
+            .contains(&(collection.to_string(), id.to_string()))
     }
 
     /// Refuse `rows` — `(document id, contents after the write)`, `None` for a

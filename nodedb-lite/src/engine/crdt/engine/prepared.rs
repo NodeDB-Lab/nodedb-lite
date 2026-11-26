@@ -228,7 +228,7 @@ impl CrdtEngine {
                 CrdtUnitWrite::Upsert(fields) | CrdtUnitWrite::SetFields(fields) => {
                     super::reserved_fields::refuse_reserved_fields(&unit.collection, fields)?;
                 }
-                CrdtUnitWrite::Delete => {}
+                CrdtUnitWrite::RemoveFields(_) | CrdtUnitWrite::Delete => {}
             }
         }
         unit.valid = false;
@@ -241,6 +241,9 @@ impl CrdtEngine {
                             .saturating_add(encoded_value_estimate(value))
                     })
                 }
+                CrdtUnitWrite::RemoveFields(fields) => fields
+                    .iter()
+                    .fold(0usize, |bytes, name| bytes.saturating_add(name.len())),
                 CrdtUnitWrite::Delete => 0,
             };
             unit.reserve(input_bytes.saturating_mul(4).saturating_add(512))?;
@@ -250,6 +253,10 @@ impl CrdtEngine {
                 CrdtUnitWrite::SetFields(fields) => {
                     unit.state.set_fields(&unit.collection, id, fields)
                 }
+                CrdtUnitWrite::RemoveFields(fields) => unit
+                    .state
+                    .remove_fields(&unit.collection, id, fields)
+                    .map(|_| ()),
                 CrdtUnitWrite::Delete => unit.state.delete(&unit.collection, id),
             }
             .map_err(|error| LiteError::crdt("prepared row mutation", error))?;

@@ -22,7 +22,37 @@ fn row(id: i64, v: i64) -> Vec<Value> {
     vec![Value::Integer(id), Value::Integer(v)]
 }
 
+/// A bitemporal input row: null audit cells, then `id` and `v`.
+fn audited(id: i64, v: i64) -> Vec<Value> {
+    vec![
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Integer(id),
+        Value::Integer(v),
+    ]
+}
+
+/// The row a bitemporal read returns for a write at millisecond `ms`.
+/// A row as a scan returns it. `_ts_system` reads as epoch milliseconds.
+fn stored(ms: i64, id: i64, v: i64) -> Vec<Value> {
+    vec![
+        Value::Integer(ms),
+        Value::Integer(i64::MIN),
+        Value::Integer(i64::MAX),
+        Value::Integer(id),
+        Value::Integer(v),
+    ]
+}
+
 async fn seeded(bitemporal: bool) -> LiteQueryEngine<PagedbStorageMem> {
+    let input = |id, v| {
+        if bitemporal {
+            audited(id, v)
+        } else {
+            row(id, v)
+        }
+    };
     let engine = test_engine().await;
     let schema = ColumnarSchema::new(vec![
         ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
@@ -37,17 +67,17 @@ async fn seeded(bitemporal: bool) -> LiteQueryEngine<PagedbStorageMem> {
     engine.register_columnar_collection("history");
     engine
         .columnar
-        .insert("history", &row(1, 10), ordinal(1_000))
+        .insert("history", &input(1, 10), ordinal(1_000))
         .await
         .expect("insert");
     engine
         .columnar
-        .update("history", &Value::Integer(1), &row(1, 20), ordinal(2_000))
+        .update("history", &Value::Integer(1), &input(1, 20), ordinal(2_000))
         .await
         .expect("update");
     engine
         .columnar
-        .insert("history", &row(2, 30), ordinal(2_000))
+        .insert("history", &input(2, 30), ordinal(2_000))
         .await
         .expect("second key");
     engine
@@ -77,18 +107,14 @@ async fn sql_scans_apply_cuts_before_outer_constraints() {
     let after = sql(&engine, "SELECT v FROM history AS OF SYSTEM TIME 2001 WHERE v > 15 ORDER BY v DESC LIMIT 1 OFFSET 1").await;
     assert_eq!(after.rows, vec![vec![Value::Integer(20)]]);
     let all = sql(&engine, "SELECT * FROM history AS OF SYSTEM TIME NULL").await;
-    assert_eq!(all.columns, ["id", "v", "_ts_system"]);
-    assert_eq!(all.rows.len(), 3);
     assert_eq!(
-        all.rows[0],
-        vec![
-            Value::Integer(1),
-            Value::Integer(10),
-            Value::Integer(ordinal(1_000))
-        ]
+        all.columns,
+        ["_ts_system", "_ts_valid_from", "_ts_valid_until", "id", "v"]
     );
-    assert_eq!(all.rows[1][2], Value::Integer(ordinal(2_000)));
-    assert_eq!(all.rows[2][2], Value::Integer(ordinal(2_000)));
+    assert_eq!(all.rows.len(), 3);
+    assert_eq!(all.rows[0], stored(1_000, 1, 10));
+    assert_eq!(all.rows[1][0], Value::Integer(2_000));
+    assert_eq!(all.rows[2][0], Value::Integer(2_000));
 }
 
 fn planned(engine: &LiteQueryEngine<PagedbStorageMem>, query: &str) -> SqlPlan {
@@ -250,7 +276,7 @@ async fn delete_truncate_reinsert_and_restore_keep_retained_cuts() {
         .expect("truncate");
     engine
         .columnar
-        .insert("history", &row(1, 40), ordinal(5_000))
+        .insert("history", &audited(1, 40), ordinal(5_000))
         .await
         .expect("reinsert");
     engine
@@ -267,10 +293,10 @@ async fn delete_truncate_reinsert_and_restore_keep_retained_cuts() {
         .expect("restore"),
     );
     for (cut, expected) in [
-        (1_000, vec![row(1, 10)]),
-        (3_000, vec![row(2, 30)]),
+        (1_000, vec![stored(1_000, 1, 10)]),
+        (3_000, vec![stored(2_000, 2, 30)]),
         (4_000, vec![]),
-        (5_000, vec![row(1, 40)]),
+        (5_000, vec![stored(5_000, 1, 40)]),
     ] {
         let result = engine
             .execute_scan_at(
@@ -294,7 +320,7 @@ async fn delete_truncate_reinsert_and_restore_keep_retained_cuts() {
     assert!(old.rows.is_empty());
     assert_eq!(
         sql(&engine, "SELECT * FROM history").await.rows,
-        vec![row(1, 40)]
+        vec![stored(5_000, 1, 40)]
     );
 }
 
@@ -345,22 +371,31 @@ async fn unsupported_scopes_refuse_columnar_and_kv_scans() {
             ));
         }
     }
+    // A bitemporal columnar collection always holds its valid columns, so it
+    // admits a valid-time point. A valid-time range is refused on every
+    // engine, as on Origin. A plain collection and a KV scan refuse both.
     for valid_time in [ValidTime::At(1), ValidTime::Range(1, 2)] {
-        for engine in [&plain, &temporal] {
+        for (engine, bitemporal) in [(&plain, false), (&temporal, true)] {
             for kind in [EngineType::Columnar, EngineType::KeyValue] {
-                assert!(matches!(
-                    engine
-                        .execute_scan_at(
-                            "history",
-                            &kind,
-                            &TemporalScope {
-                                system_time: SystemTimeScope::Current,
-                                valid_time
-                            }
-                        )
-                        .await,
-                    Err(LiteError::Unsupported { .. })
-                ));
+                let result = engine
+                    .execute_scan_at(
+                        "history",
+                        &kind,
+                        &TemporalScope {
+                            system_time: SystemTimeScope::Current,
+                            valid_time,
+                        },
+                    )
+                    .await;
+                let point = matches!(valid_time, ValidTime::At(_));
+                if bitemporal && point && kind == EngineType::Columnar {
+                    assert!(result.is_ok(), "{valid_time:?}: {result:?}");
+                } else {
+                    assert!(
+                        matches!(result, Err(LiteError::Unsupported { .. })),
+                        "{kind:?} {valid_time:?}: {result:?}"
+                    );
+                }
             }
         }
     }

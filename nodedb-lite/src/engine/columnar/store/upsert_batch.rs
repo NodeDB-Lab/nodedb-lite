@@ -202,6 +202,14 @@ pub(super) fn commit_row(
     values: Vec<Value>,
     system_from: i64,
 ) -> Result<Vec<Value>, LiteError> {
+    let mut values = values;
+    super::reserved_cells::stamp_audit_cells(
+        state.mutation.schema(),
+        state.bitemporal,
+        collection,
+        &mut values,
+        system_from,
+    )?;
     if checked_key(state, collection, &values)? != key {
         return Err(LiteError::Unsupported {
             detail: "UPSERT cannot change the complete primary key".into(),

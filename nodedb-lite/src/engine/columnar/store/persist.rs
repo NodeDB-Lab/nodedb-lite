@@ -133,7 +133,24 @@ mod tests {
             .create_collection("h", schema, ColumnarProfile::Plain, true)
             .await
             .expect("create");
-        let row = |v: i64| vec![Value::Integer(1), Value::Integer(v)];
+        let row = |v: i64| {
+            vec![
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Integer(1),
+                Value::Integer(v),
+            ]
+        };
+        let stored = |stamp: i64, v: i64| {
+            vec![
+                Value::Integer(stamp),
+                Value::Integer(i64::MIN),
+                Value::Integer(i64::MAX),
+                Value::Integer(1),
+                Value::Integer(v),
+            ]
+        };
         engine.insert("h", &row(1), 100).await.expect("insert");
         engine.flush_collection("h").await.expect("flush");
         engine
@@ -157,8 +174,8 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        assert_eq!(at(VersionCut::At(150)).await, vec![(100, row(1))]);
-        assert_eq!(at(VersionCut::Current).await, vec![(200, row(2))]);
+        assert_eq!(at(VersionCut::At(150)).await, vec![(100, stored(100, 1))]);
+        assert_eq!(at(VersionCut::Current).await, vec![(200, stored(200, 2))]);
         assert_eq!(at(VersionCut::All).await.len(), 2);
     }
 }

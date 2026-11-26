@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! One storage batch for a strict statement's rows and every write they imply.
+//!
+//! The batch holds the row puts and deletes, the history versions of a
+//! bitemporal collection, the secondary-index entries, the derived text and
+//! sparse writes, and the source rows and configs of the VECTOR columns. The
+//! index catalog, the text and sparse managers, and each live vector graph
+//! change only after that batch commits.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nodedb_mem::{EngineId, ScopedMemory};
+use nodedb_types::{DatabaseId, TenantId, Value};
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard};
+
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::index_integration::{
+    RowVectorChange, has_vector_column, stage_row_vector_change,
+};
+use crate::engine::strict::prepared::{PreparedStrictUnit, StrictRowChange, public_row};
+use crate::engine::vector::prepared_source::PreparedVectorGroup;
+use crate::error::LiteError;
+use crate::index::durable::{PreparedDurableRows, RowImage};
+use crate::index::{IndexCatalog, IndexEngine};
+use crate::query::engine::LiteQueryEngine;
+use crate::query::physical_visitor::stage_collection_clear;
+use crate::query::text_index::prepare_strict_derived_publication;
+use crate::runtime::next_system_ordinal;
+use crate::storage::engine::StorageEngine;
+
+use super::super::source_commit::{OwnedSourceCommit, SourceCommitFinalizer};
+
+/// How a strict statement changes the vector indexes of its collection.
+#[derive(Clone, Copy)]
+pub(crate) enum StrictVectorWrites {
+    /// Each changed row moves the nodes of its VECTOR columns.
+    Rows,
+    /// Every vector bucket of the collection restarts empty.
+    Clear,
+}
+
+/// The locks a strict statement holds from staging through publication.
+pub(crate) struct StrictCommitLocks<S: StorageEngine> {
+    vectors: Option<PreparedVectorGroup<S>>,
+    build: OwnedRwLockReadGuard<()>,
+    ddl: OwnedRwLockReadGuard<()>,
+    rows: OwnedMutexGuard<()>,
+}
+
+impl<S: StorageEngine> StrictCommitLocks<S> {
+    /// Take the vector lease when the statement writes vectors, then the index locks.
+    ///
+    /// The vector lease comes first, as every vector source takes it.
+    pub(crate) async fn acquire(
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        vectors: StrictVectorWrites,
+    ) -> Result<Self, LiteError> {
+        engine.fts_state.commits.check_available()?;
+        let writes_vectors = match vectors {
+            StrictVectorWrites::Clear => true,
+            StrictVectorWrites::Rows => engine
+                .strict
+                .schema(collection)
+                .is_some_and(|schema| has_vector_column(&schema.columns)),
+        };
+        let vectors = if writes_vectors {
+            Some(PreparedVectorGroup::begin(&engine.vector_state).await)
+        } else {
+            None
+        };
+        let build = Arc::clone(&engine.indexes.bitemporal_build)
+            .read_owned()
+            .await;
+        let ddl = Arc::clone(&engine.indexes.durable_ddl).read_owned().await;
+        let rows = Arc::clone(&engine.indexes.durable_rows).lock_owned().await;
+        Ok(Self {
+            vectors,
+            build,
+            ddl,
+            rows,
+        })
+    }
+}
+
+/// The index entries of strict rows, published once their batch commits.
+pub(super) struct StrictPublication {
+    indexes: Arc<IndexCatalog>,
+    candidate: PreparedDurableRows,
+    _rows: OwnedMutexGuard<()>,
+}
+
+impl StrictPublication {
+    /// Publish `candidate` to `indexes` after the batch, holding `rows` until then.
+    pub(super) fn new(
+        indexes: Arc<IndexCatalog>,
+        candidate: PreparedDurableRows,
+        rows: OwnedMutexGuard<()>,
+    ) -> Self {
+        Self {
+            indexes,
+            candidate,
+            _rows: rows,
+        }
+    }
+}
+
+impl SourceCommitFinalizer for StrictPublication {
+    fn commit(self: Box<Self>) {
+        self.indexes.publish_durable_rows(self.candidate);
+    }
+    fn abandon(self: Box<Self>) {}
+    fn abort(self: Box<Self>, error: LiteError) -> LiteError {
+        error
+    }
+}
+
+/// One row's images around the whole statement.
+pub(super) struct StatementRow {
+    pub(super) document_id: String,
+    pub(super) before: Option<Value>,
+    pub(super) after: Option<Value>,
+}
+
+/// The first and last image of each row `changes` touched, by storage id.
+pub(super) fn statement_rows(changes: &[StrictRowChange]) -> BTreeMap<String, StatementRow> {
+    let mut rows: BTreeMap<String, StatementRow> = BTreeMap::new();
+    for change in changes {
+        rows.entry(change.storage_id.clone())
+            .and_modify(|row| row.after = change.after.clone())
+            .or_insert_with(|| StatementRow {
+                document_id: change.document_id.clone(),
+                before: change.before.clone(),
+                after: change.after.clone(),
+            });
+    }
+    rows
+}
+
+/// The index images of `rows` of strict collection `collection`.
+pub(super) fn row_images(collection: &str, rows: &BTreeMap<String, StatementRow>) -> Vec<RowImage> {
+    rows.iter()
+        .map(|(storage_id, row)| RowImage {
+            collection: collection.to_owned(),
+            doc_id: storage_id.clone(),
+            row: row.after.clone(),
+        })
+        .collect()
+}
+
+/// The published public image of strict row `id` of `collection`.
+///
+/// A unique check confirms each conflict it finds against this image.
+pub(super) async fn published_row<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: String,
+    id: String,
+) -> Result<Option<Value>, LiteError> {
+    let schema = engine
+        .strict
+        .schema(&collection)
+        .ok_or_else(|| LiteError::collection_not_found("strict", &collection))?;
+    Ok(engine
+        .strict
+        .row_by_doc_id(&collection, &id)
+        .await?
+        .map(|values| public_row(&schema, &values)))
+}
+
+/// Commit every change `source` staged, with the writes they imply, in one batch.
+///
+/// Every check runs before the batch, so a refusal writes nothing.
+pub(crate) async fn commit_strict_unit<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    collection: &str,
+    mut source: PreparedStrictUnit<S>,
+    locks: StrictCommitLocks<S>,
+    vectors: StrictVectorWrites,
+) -> Result<(), LiteError> {
+    let StrictCommitLocks {
+        vectors: group,
+        build,
+        ddl,
+        rows,
+    } = locks;
+    let columns = source.schema().columns.clone();
+    if group.is_none() && has_vector_column(&columns) {
+        return Err(LiteError::RetryableRefusal {
+            detail: format!(
+                "strict schema '{collection}' gained a vector column during preparation; retry the statement"
+            ),
+        });
+    }
+    if source.changes().is_empty() {
+        // A clear of an empty collection still resets its vector buckets.
+        if let (StrictVectorWrites::Clear, Some(mut group)) = (vectors, group) {
+            stage_collection_clear(&mut group, &engine.vector_state, collection).await?;
+            group.commit(Arc::clone(&engine.fts_state.commits)).await?;
+        }
+        return Ok(());
+    }
+    source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
+    let statement_rows = statement_rows(source.changes());
+    let images = row_images(collection, &statement_rows);
+    let mut scalar = engine
+        .indexes
+        .prepare_durable_rows(
+            IndexEngine::Strict,
+            source.take_writes(),
+            images,
+            |collection, id| published_row(engine, collection, id),
+        )
+        .await?;
+    let public_changes: Vec<_> = statement_rows
+        .values()
+        .map(|row| (row.document_id.as_str(), row.after.clone()))
+        .collect();
+    // Raw strict writes do not enqueue automatic full-text sync entries.
+    let mut derived = prepare_strict_derived_publication(
+        engine,
+        collection,
+        &public_changes,
+        source.ordinal(),
+        false,
+    )
+    .await?;
+    let mut writes = scalar.take_writes();
+    writes.extend(derived.take_writes());
+    let mut publication = Vec::new();
+    let mut retained_guards: Vec<Box<dyn Send>> = Vec::new();
+    if let Some(mut group) = group {
+        match vectors {
+            StrictVectorWrites::Rows => {
+                // A bitemporal collection versions its vectors at the history ordinal.
+                let ordinal = if source.schema().bitemporal {
+                    source.ordinal()
+                } else {
+                    next_system_ordinal()
+                };
+                for row in statement_rows.values() {
+                    let change = RowVectorChange {
+                        collection,
+                        row_id: &row.document_id,
+                        columns: &columns,
+                        before: row.before.as_ref(),
+                        after: row.after.as_ref(),
+                    };
+                    stage_row_vector_change(&mut group, &*engine.vector_state, change, ordinal)
+                        .await?;
+                }
+            }
+            StrictVectorWrites::Clear => {
+                stage_collection_clear(&mut group, &engine.vector_state, collection).await?;
+            }
+        }
+        let (vector_writes, sources, lease) = group.into_parts();
+        writes.extend(vector_writes);
+        publication = sources;
+        retained_guards.push(Box::new(lease));
+    }
+    source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
+    OwnedSourceCommit {
+        publication: Some(publication),
+        retained_guards,
+        #[cfg(not(target_arch = "wasm32"))]
+        native_queues: Vec::new(),
+        storage: Arc::clone(&engine.storage),
+        crdt: Arc::clone(&engine.crdt),
+        fts: Arc::clone(&engine.fts_state),
+        indexes: Arc::clone(&engine.indexes),
+        sparse: Arc::clone(&engine.sparse_state),
+        units: Vec::new(),
+        prerequisite_memory: Some(ScopedMemory::new(
+            Arc::clone(&engine.governor),
+            DatabaseId::DEFAULT,
+            TenantId::new(0),
+            EngineId::Crdt,
+        )),
+        derived: vec![derived],
+        writes,
+        permit: permit.clone(),
+        guards: vec![build, ddl],
+        finalizer: Some(Box::new(StrictPublication::new(
+            Arc::clone(&engine.indexes),
+            scalar,
+            rows,
+        ))),
+    }
+    .execute()
+    .await
+}

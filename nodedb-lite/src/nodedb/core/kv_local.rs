@@ -48,6 +48,9 @@ pub struct KvLocalState {
     /// Serializes public, SQL, and inbound KV writes through durable publication.
     pub(crate) write_order: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) source_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
+    /// The driver of the open transaction block that holds `write_order`.
+    /// An ordered KV operation from that driver outside the block is refused.
+    pub(crate) block_driver: crate::engine::fts::writer_owner::BlockOwner,
     /// Secondary indexes every commit of the buffer maintains. Set once by
     /// the query engine.
     indexes: std::sync::OnceLock<std::sync::Arc<crate::index::IndexCatalog>>,
@@ -63,6 +66,7 @@ impl KvLocalState {
             cache: Mutex::new(lru::LruCache::new(cache_capacity)),
             write_order: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             source_gate: std::sync::Arc::new(tokio::sync::RwLock::new(())),
+            block_driver: crate::engine::fts::writer_owner::BlockOwner::default(),
             indexes: std::sync::OnceLock::new(),
         }
     }

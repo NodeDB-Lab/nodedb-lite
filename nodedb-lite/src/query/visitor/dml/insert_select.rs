@@ -9,7 +9,7 @@ use nodedb_sql::types_expr::SqlExpr;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
+use crate::query::document_ops::unit::DocumentMutation;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
@@ -113,12 +113,17 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
                 })
             })
             .collect::<Result<Vec<_>, LiteError>>()?;
-        unit::execute_admitted(
+        // The rows land through the document unit.
+        super::set_target::run(
             engine,
             permit,
-            &target,
-            mutations,
-            DocumentWriteOptions::sql("INSERT", returning.as_ref()),
+            super::set_target::SetWrite {
+                collection: &target,
+                command: "INSERT",
+                returning: returning.as_ref(),
+                reads_targets: false,
+            },
+            |_| Ok(mutations),
         )
         .await
     }))

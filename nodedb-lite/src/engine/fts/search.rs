@@ -10,7 +10,7 @@ use nodedb_types::result::SearchResult;
 use nodedb_types::text_search::TextSearchParams;
 
 use crate::engine::crdt::CrdtEngine;
-use crate::engine::fts::manager::CutScope;
+use crate::engine::fts::manager::{BlockDocuments, BlockSearch, CutScope};
 use crate::engine::fts::state::FtsState;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
@@ -88,6 +88,48 @@ pub(crate) fn text_search_hits(
             metadata: HashMap::new(),
         })
         .collect())
+}
+
+/// [`run_text_search`] inside a transaction block that wrote `staged`, the
+/// rows of `req.collection` it staged. The index is read through the block's
+/// staged view. A staged hit takes its fields from its staged row.
+pub(crate) fn run_text_search_staged(
+    fts_state: &Arc<FtsState>,
+    crdt: &Arc<Mutex<CrdtEngine>>,
+    req: TextSearchRequest<'_>,
+    staged: &BlockDocuments,
+) -> Result<Vec<SearchResult>, LiteError> {
+    let raw = fts_state
+        .manager
+        .lock_or_recover()
+        .search_in_block(BlockSearch {
+            collection: req.collection,
+            field: req.field,
+            query: req.query,
+            top_k: req.top_k,
+            params: req.params,
+            allowed: req.allowed_ids,
+            staged,
+        })?;
+    let crdt_guard = crdt.lock_or_recover();
+    raw.into_iter()
+        .map(|hit| {
+            let metadata = match staged.get(&hit.doc_id) {
+                Some(fields) => fields.clone().unwrap_or_default(),
+                None => crdt_guard
+                    .read(req.collection, &hit.doc_id)
+                    .map(|value| loro_value_to_document(&hit.doc_id, &value).map(|doc| doc.fields))
+                    .transpose()?
+                    .unwrap_or_default(),
+            };
+            Ok(SearchResult {
+                id: hit.doc_id,
+                node_id: None,
+                distance: score_distance(hit.score),
+                metadata,
+            })
+        })
+        .collect()
 }
 
 /// [`run_text_search`] at the cut `cut`, through the `field` index's cut

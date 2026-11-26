@@ -91,21 +91,6 @@ impl<S: StorageEngine> StrictEngine<S> {
         self.commit(collection, ops).await
     }
 
-    /// Refuse `values` as an insert would when its primary key is stored.
-    /// The refusal is the one [`Self::insert`] returns.
-    pub(crate) async fn refuse_stored_key(
-        &self,
-        collection: &str,
-        values: &[Value],
-    ) -> Result<(), LiteError> {
-        let state = self.get_state(collection)?;
-        let key = state.storage_key(collection, values)?;
-        match self.storage.get(Namespace::Strict, &key).await? {
-            Some(_) => Err(duplicate_primary_key(collection)),
-            None => Ok(()),
-        }
-    }
-
     /// Insert multiple rows atomically, as [`Self::insert_rows`] does. The
     /// batch writes the rows and history entries of one insert per row.
     pub async fn insert_batch(
@@ -450,7 +435,7 @@ impl<S: StorageEngine> StrictEngine<S> {
 }
 
 /// The refusal of an insert whose primary key is stored or repeats.
-fn duplicate_primary_key(collection: &str) -> LiteError {
+pub(crate) fn duplicate_primary_key(collection: &str) -> LiteError {
     LiteError::BadRequest {
         detail: format!("duplicate primary key in collection '{collection}'"),
     }

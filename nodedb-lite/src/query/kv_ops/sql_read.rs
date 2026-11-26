@@ -6,8 +6,9 @@
 //! - a raw body is a `value` column;
 //! - a typed body contributes its columns.
 //!
-//! The result's columns are `key`, then every other column any row carries,
-//! in name order. A row without a column holds `NULL` there. Expired
+//! The result's columns are `key`, then every column the collection declares
+//! or any row carries, in name order. A row without a column holds `NULL`
+//! there, so a read of no rows still names every declared column. Expired
 //! entries are invisible, because `kv_get` and `kv_scan` skip them.
 //!
 //! A read first commits the public KV API's buffered writes, so SQL sees
@@ -21,6 +22,7 @@ use nodedb_types::value::Value;
 
 use super::body::kv_read_row;
 use super::reads::{kv_get, kv_scan};
+use super::writes::statement::declared_columns;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -73,7 +75,8 @@ pub(crate) async fn kv_select_entries<S: StorageEngine>(
     let scanned = kv_scan(engine, collection, b"", usize::MAX, None, None).await?;
     let entries = entries_of(scanned)?;
     let keys = entries.iter().map(|(key, _)| key.clone()).collect();
-    Ok((shape_rows(&entries)?, keys))
+    let declared = declared_columns(engine, collection).await?;
+    Ok((shape_rows(&entries, &declared)?, keys))
 }
 
 /// The live row at `key` in `collection`: one row, or none.
@@ -84,7 +87,8 @@ pub(crate) async fn kv_select_key<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     crate::query::kv_ops::source::flush(engine).await?;
     let found = kv_get(engine, collection, key, None).await?;
-    shape_rows(&entries_of(found)?)
+    let declared = declared_columns(engine, collection).await?;
+    shape_rows(&entries_of(found)?, &declared)
 }
 
 /// The live rows at `keys` in `collection`, in key order given; a key with
@@ -99,7 +103,8 @@ pub(crate) async fn kv_select_keys<S: StorageEngine>(
     for key in keys {
         entries.extend(entries_of(kv_get(engine, collection, key, None).await?)?);
     }
-    shape_rows(&entries)
+    let declared = declared_columns(engine, collection).await?;
+    shape_rows(&entries, &declared)
 }
 
 /// One stored entry: its key bytes and its body bytes.
@@ -125,8 +130,9 @@ fn entries_of(result: QueryResult) -> Result<Vec<KvEntry>, LiteError> {
         .collect()
 }
 
-/// Shape `(key, body)` pairs as Origin's KV read rows.
-fn shape_rows(entries: &[KvEntry]) -> Result<QueryResult, LiteError> {
+/// Shape `(key, body)` pairs as Origin's KV read rows, with a column for
+/// each name in `declared`.
+fn shape_rows(entries: &[KvEntry], declared: &[String]) -> Result<QueryResult, LiteError> {
     let rows: Vec<HashMap<String, Value>> = entries
         .iter()
         .map(|(key, body)| kv_read_row(key, body))
@@ -134,6 +140,7 @@ fn shape_rows(entries: &[KvEntry]) -> Result<QueryResult, LiteError> {
     let others: BTreeSet<&String> = rows
         .iter()
         .flat_map(|row| row.keys())
+        .chain(declared)
         .filter(|name| name.as_str() != "key")
         .collect();
     let mut columns = Vec::with_capacity(others.len() + 1);

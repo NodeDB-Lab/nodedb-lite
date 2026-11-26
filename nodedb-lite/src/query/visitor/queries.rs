@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SQL-visitor lowering for query-shaped SqlPlan variants:
-//! Aggregate, Join, DocumentIndexLookup, RangeScan, Cte, Subquery.
+//! Aggregate, Join, RangeScan, Cte, Subquery.
 
 use nodedb_physical::PhysicalTaskVisitor;
 use nodedb_physical::physical_plan::document::DocumentOp;
 use nodedb_physical::physical_plan::query::AggregateSpec;
 use nodedb_physical::physical_plan::{PARAMETERIZED_AGGREGATE_FUNCTIONS, SortKeySpec};
 use nodedb_query::expr::GroupKeySpec;
+use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::query::{AggregateExpr, SortKey};
 use nodedb_sql::types_expr::{SqlExpr, SqlValue};
-use nodedb_sql::{
-    AggregateVisitArgs, DocumentIndexLookupVisitArgs, JoinVisitArgs, SubqueryVisitArgs,
-};
+use nodedb_sql::{AggregateVisitArgs, JoinVisitArgs, SubqueryVisitArgs};
 
 use crate::error::LiteError;
+use crate::query::document_ops::reads::{RangeRequest, range_scan_in_block};
 use crate::query::engine::LiteQueryEngine;
 use crate::query::expr_convert::convert_sql_expr;
 use crate::query::filter_convert::sql_value_to_value;
@@ -24,6 +24,8 @@ use crate::query::query_ops::aggregate::{
 use crate::query::query_ops::joins::common::rows_to_maps;
 use crate::query::query_ops::joins::inline_hash::execute_inline_hash_join;
 use crate::query::query_ops::joins::spec::JoinSpec;
+use crate::query::query_ops::lateral_columns::{InnerColumns, unpruned_scan};
+use crate::query::txn::block::TxnBlock;
 use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
@@ -50,7 +52,7 @@ pub(super) fn sql_agg_to_spec(agg: &AggregateExpr) -> Result<AggregateSpec, Lite
     }
     let (field, expr) = match agg.args.first() {
         None | Some(SqlExpr::Wildcard) => ("*".to_string(), None),
-        Some(SqlExpr::Column { name, .. }) => (name.clone(), None),
+        Some(SqlExpr::Column { table, name }) => (row_key(table.as_deref(), name), None),
         Some(other) => ("*".to_string(), Some(convert_sql_expr(other)?)),
     };
     Ok(AggregateSpec {
@@ -61,6 +63,17 @@ pub(super) fn sql_agg_to_spec(agg: &AggregateExpr) -> Result<AggregateSpec, Lite
         expr,
         param: None,
     })
+}
+
+/// The row key a column reference reads. A join's merged rows key each
+/// field `qualifier.column`, and the planner qualifies a reference to them.
+/// The aggregate reads a single relation's bare key when the row carries no
+/// qualified one.
+fn row_key(table: Option<&str>, name: &str) -> String {
+    match table {
+        Some(table) => format!("{table}.{name}"),
+        None => name.to_string(),
+    }
 }
 
 fn convert_aggregates(aggs: &[AggregateExpr]) -> Result<Vec<AggregateSpec>, LiteError> {
@@ -116,7 +129,11 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
         .iter()
         .enumerate()
         .map(|(i, e)| match e {
-            SqlExpr::Column { name, .. } => Ok(GroupKeySpec::column(name.clone())),
+            SqlExpr::Column { table, name } => Ok(GroupKeySpec {
+                output_name: name.clone(),
+                field: Some(row_key(table.as_deref(), name)),
+                expr: None,
+            }),
             other => {
                 let expr = convert_sql_expr(other)?;
                 // HAVING and ORDER BY read the positional label. The
@@ -187,14 +204,19 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
     } = args;
     let condition = condition.cloned();
     let filters = filters.to_vec();
-    let left = left.clone();
-    let right = right.clone();
     let on = on.to_vec();
     let limit = limit.unwrap_or(usize::MAX);
     // The physical join name the planner gives the type, as Origin's
     // executors read it: `anti_null_aware` for `NOT IN`.
     let join_type_str = join_type.as_str().to_owned();
-    let proj = join_projections(projection, "JOIN")?;
+    let projection = projection.to_vec();
+    // Refuse a target list the join cannot shape before any side runs.
+    join_projections(&projection, "JOIN")?;
+    // A bare scan side with a SELECT list (a LATERAL subquery rewritten as
+    // a join) reads every stored field, so a join key outside the list
+    // resolves. The list then narrows the columns the side shows.
+    let (left, left_shown) = split_side(left)?;
+    let (right, right_shown) = split_side(right)?;
 
     Ok(Box::pin(async move {
         let left_result = engine
@@ -203,16 +225,40 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
             .relational()?;
         let right_result = engine.execute_rows(&right, context).await?.relational()?;
 
-        let left_input = super::join_input::JoinInput::new(
+        let mut left_input = super::join_input::JoinInput::new(
             &left,
             left_result,
             crate::query::statement_rows::RowShape::Relational,
         )?;
-        let right_input = super::join_input::JoinInput::new(
+        let mut right_input = super::join_input::JoinInput::new(
             &right,
             right_result,
             crate::query::statement_rows::RowShape::Relational,
         )?;
+        for (input, shown) in [
+            (&mut left_input, &left_shown),
+            (&mut right_input, &right_shown),
+        ] {
+            if let Some(shown) = shown {
+                input.expose(shown, &engine.crs_context())?;
+            }
+        }
+        let mut shown_columns = left_input.star_columns(left_shown.as_ref());
+        shown_columns.extend(right_input.star_columns(right_shown.as_ref()));
+        let mut proj = super::join_star::expand_join_projection(
+            &projection,
+            &shown_columns,
+            left_shown.is_some() || right_shown.is_some(),
+            "JOIN",
+        )?;
+        for column in &mut proj {
+            let outer = [(&left_input, &left_shown), (&right_input, &right_shown)]
+                .into_iter()
+                .find_map(|(input, shown)| input.outer_source(shown.as_ref()?, &column.source));
+            if let Some(outer) = outer {
+                column.source = outer;
+            }
+        }
         let on = on
             .iter()
             .map(|(left, right)| {
@@ -262,103 +308,20 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
     }))
 }
 
-// ── DocumentIndexLookup ──────────────────────────────────────────────────────
-
-pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
-    args: DocumentIndexLookupVisitArgs<'_>,
-) -> Result<LiteFut<'a>, LiteError> {
-    let DocumentIndexLookupVisitArgs {
-        collection,
-        engine: producer_engine,
-        field,
-        value,
-        filters,
-        projection,
-        sort_keys,
-        limit,
-        offset,
-        distinct,
-        window_functions,
-        case_insensitive,
-        temporal,
-        ..
-    } = args;
-    let collection = collection.to_string();
-    let field = field.to_string();
-    let temporal = *temporal;
-    // The planner already lowercased the value for a case-insensitive index.
-    let probe = sql_value_to_value(value)?;
-    let filters = filters.to_vec();
-    let sort_keys = sort_keys.to_vec();
-    let window_functions = window_functions.to_vec();
-    let projection = projection.to_vec();
-
-    // The fetch returns every indexed match in full: residual filters,
-    // ORDER BY, projection, OFFSET and LIMIT all run in post-processing.
-    Ok(Box::pin(async move {
-        let vector_primary =
-            crate::query::document_ops::reads_vector_primary::declared(engine, &collection).await?;
-        let shape = if vector_primary {
-            crate::query::statement_rows::RowShape::Relational
-        } else {
-            crate::query::statement_rows::RowShape::from_engine(producer_engine)
-        };
-        let raw = if temporal.is_temporal() || vector_primary {
-            let mut historical = engine
-                .execute_scan_at(&collection, &producer_engine, &temporal)
-                .await?;
-            let (path, _) = crate::index::canonical_field(&field);
-            let mut rows = Vec::with_capacity(historical.rows.len());
-            for row in historical.rows {
-                let public = shape.row_value(&historical.columns, &row)?;
-                if crate::index::document::matches_field_probe(
-                    &path,
-                    case_insensitive,
-                    &public,
-                    &probe,
-                ) {
-                    rows.push(row);
-                }
-            }
-            historical.rows = rows;
-            historical
-        } else {
-            crate::query::document_ops::index_reads::indexed_fetch(
-                engine,
-                &collection,
-                &field,
-                &probe,
-                usize::MAX,
-                0,
-            )
-            .await?
-        };
-        // The planner retains every `also` equality in residual filters.
-        // Only the driving equality is removed and replayed above.
-        let crs = engine.crs_context();
-        apply_scan_post_processing_shaped(
-            raw,
-            ScanPostArgs {
-                filters: &filters,
-                sort_keys: &sort_keys,
-                window_specs: &window_functions,
-                projection: &projection,
-                sequences: engine.sequences(),
-                limit,
-                offset,
-                distinct,
-                crs: &crs,
-            },
-            shape,
-        )
-    }))
+/// `side` to run, and the columns its SELECT list shows when the join
+/// reads it unpruned.
+fn split_side(side: &SqlPlan) -> Result<(SqlPlan, Option<InnerColumns>), LiteError> {
+    Ok(match unpruned_scan(side)? {
+        Some((plan, shown)) => (plan, Some(shown)),
+        None => (side.clone(), None),
+    })
 }
 
 // ── RangeScan ────────────────────────────────────────────────────────────────
 
 pub(super) fn lower_range_scan<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    txn: Option<&'a TxnBlock>,
     collection: &str,
     field: &str,
     lower: Option<&SqlValue>,
@@ -378,6 +341,21 @@ pub(super) fn lower_range_scan<'a, S: StorageEngine + 'a>(
 
     let lo_bytes: Option<Vec<u8>> = lower.map(encode_bound).transpose()?;
     let hi_bytes: Option<Vec<u8>> = upper.map(encode_bound).transpose()?;
+
+    // A block's reads range over its own writes merged over published rows.
+    if let Some(block) = txn {
+        let collection = collection.to_owned();
+        return Ok(Box::pin(async move {
+            let request = RangeRequest {
+                collection: &collection,
+                field: &fld,
+                lower: lo_bytes.as_deref(),
+                upper: hi_bytes.as_deref(),
+                limit,
+            };
+            range_scan_in_block(engine, block, request).await
+        }));
+    }
 
     let op = DocumentOp::RangeScan {
         collection: col,

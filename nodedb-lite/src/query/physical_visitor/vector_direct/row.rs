@@ -53,7 +53,7 @@ pub(super) fn take_vector(
 
 pub(super) fn prepare_row<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    history: &mut HistoryWrite<'_>,
+    history: &mut HistoryWrite,
     collection: &str,
     id: &str,
     field: &str,

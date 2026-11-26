@@ -34,7 +34,7 @@ For the full release posture of each surface and engine, see [lite-support-matri
 
 ## Same API, Any Runtime
 
-The `NodeDb` trait is identical across Lite and Origin. Application code doesn't change for the operations both implementations expose; Origin offers more (full SQL, Array DDL/DML, vector quantization, distributed search). See the support matrix for the Lite-side surface.
+The `NodeDb` trait is identical across Lite and Origin. Application code doesn't change for the operations both implementations expose; Origin offers more (full SQL, Array DDL/DML, quantized vector storage, distributed search). See the support matrix for the Lite-side surface.
 
 ```rust
 // Works with both NodeDbLite (in-process) and NodeDbRemote (over network)

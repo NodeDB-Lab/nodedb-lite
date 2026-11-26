@@ -205,6 +205,20 @@ fn retain_matching(
     Ok(kept)
 }
 
+/// The value `field` names in `row`. A qualified field `t.col` reads a
+/// join's merged row under that key, and a single relation's row under the
+/// bare column name. A missing field reads `Null`.
+fn read_field(row: &HashMap<String, Value>, field: &str) -> Value {
+    row.get(field)
+        .or_else(|| {
+            field
+                .rsplit_once('.')
+                .and_then(|(_, column)| row.get(column))
+        })
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 /// Resolve one group key for a row.
 ///
 /// A spec carrying an expression (e.g. `GROUP BY date_trunc('day', ts)`) is
@@ -217,7 +231,7 @@ fn group_key_value(
 ) -> Result<Value, LiteError> {
     match (&spec.expr, &spec.field) {
         (Some(expr), _) => Ok(expr.eval(&Value::Object(row.clone()), crs)?),
-        (None, Some(field)) => Ok(row.get(field).cloned().unwrap_or(Value::Null)),
+        (None, Some(field)) => Ok(read_field(row, field)),
         (None, None) => Ok(Value::Null),
     }
 }
@@ -286,7 +300,7 @@ fn compute_one_aggregate(
         .iter()
         .map(|row| match &spec.expr {
             Some(expr) => Ok(expr.eval(&Value::Object(row.clone()), crs)?),
-            None => Ok(row.get(&spec.field).cloned().unwrap_or(Value::Null)),
+            None => Ok(read_field(row, &spec.field)),
         })
         .collect::<Result<_, LiteError>>()?;
     let non_null = || inputs.iter().filter(|v| !matches!(v, Value::Null));

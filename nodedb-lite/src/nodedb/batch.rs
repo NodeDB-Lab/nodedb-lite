@@ -5,22 +5,25 @@ use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::id::{EdgeId, NodeId};
 
-use crate::engine::vector::nodes::{bind_node, encode_sidecar};
-use crate::engine::vector::resident::{check_insert_widths, lock_after_source_write};
+use crate::engine::crdt::CrdtField;
+use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::vector::resident::check_insert_widths;
 use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
 
 use super::graph_edges::EdgeInsert;
 use super::{LockExt, NodeDbLite};
+use crate::query::vector_source::{VectorChange, VectorSourceCommit};
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Batch insert vectors — O(1) CRDT delta export instead of O(N).
+    /// Batch insert vectors in one durable commit.
     ///
     /// Use this for bulk loading (cold-start hydration, benchmark setup, imports).
     /// Each vector is inserted into HNSW and tracked in the ID map. An id
     /// repeated in the batch, or already indexed, keeps one node: the latest
     /// vector. Each id's embedding dimension merges into its CRDT row, whose
-    /// other fields are kept.
+    /// other fields are kept. The rows, the vector source rows and the index
+    /// config commit in one storage batch. The batch queues no outbound entry.
     pub async fn batch_vector_insert(
         &self,
         collection: &str,
@@ -42,9 +45,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 ));
             }
 
-            let dim = vectors[0].1.len();
             let index_key = VectorIndexKey::new(collection, "");
-
             // Every vector must fit the collection's index, loaded back if it was
             // evicted, or the batch's first vector when there is none; a refusal
             // writes nothing.
@@ -53,89 +54,46 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 &index_key,
                 vectors.iter().map(|(_, e)| e.len()),
             )
-            .await
-            .map_err(NodeDbError::from)?;
+            .await?;
 
-            // Durable rows first, in ONE batch write. They are the source of truth
-            // the in-memory index and the pagedb segment are both derived from: a
-            // flush that finds no durable row for a collection writes no segment for
-            // it, so skipping this would make a bulk load non-durable.
-            {
-                let config = crate::engine::vector::durable::config_for_write(
-                    &self.vector_state,
-                    &index_key,
-                    dim,
-                )
-                .await?;
-                let mut ops: Vec<_> = vectors
-                    .iter()
-                    .filter(|(_, embedding)| !embedding.is_empty())
-                    .map(|(id, embedding)| {
-                        crate::engine::vector::durable::put_op(&index_key, id, embedding)
-                    })
-                    .collect::<Result<_, _>>()?;
-                if !ops.is_empty() {
-                    ops.push(config.put_op(&index_key)?);
-                    self.storage
-                        .batch_write(&ops)
-                        .await
-                        .map_err(NodeDbError::storage)?;
-                    config.publish(&self.vector_state, &index_key);
-                }
-            }
-
-            // Each id's final node, for the codec sidecar: a node an id held
-            // earlier in the batch is already tombstoned.
-            let mut bound: std::collections::HashMap<&str, (u32, &[f32])> =
-                std::collections::HashMap::with_capacity(vectors.len());
-            {
-                // The source write above advanced the config past the resident
-                // graph's stamp; `bind_node` marks the graph current again.
-                // `check_insert_widths` already loaded and checked the index.
-                let mut resident = lock_after_source_write(&self.vector_state, &index_key, dim)
-                    .await
-                    .map_err(NodeDbError::from)?;
-                let index = resident.index();
-                for &(id, embedding) in vectors {
-                    let node = bind_node(
-                        &self.vector_state,
-                        index,
-                        &index_key,
-                        id,
-                        embedding.to_vec(),
-                    )
-                    .map_err(NodeDbError::from)?;
-                    bound.insert(id, (node, embedding));
-                }
-            }
-            // Encoded after the index lock is released: installing a sidecar
-            // trains on the index.
-            for (node, embedding) in bound.into_values() {
-                encode_sidecar(&self.vector_state, &index_key, node, embedding)
-                    .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
-            }
-
+            let field_lists = vectors
+                .iter()
+                .map(|(_, embedding)| {
+                    let dim = i64::try_from(embedding.len()).map_err(|_| {
+                        NodeDbError::bad_request(format!(
+                            "embedding width {} exceeds i64; reduce the vector dimension",
+                            embedding.len()
+                        ))
+                    })?;
+                    Ok([(EMBEDDING_DIM_FIELD, loro::LoroValue::I64(dim))])
+                })
+                .collect::<NodeDbResult<Vec<[CrdtField<'_>; 1]>>>()?;
+            // A merge: each vector attaches to its row and keeps its fields.
+            let rows: Vec<(&str, CrdtUnitWrite<'_>)> = vectors
+                .iter()
+                .zip(&field_lists)
+                .map(|(&(id, _), fields)| (id, CrdtUnitWrite::SetFields(fields)))
+                .collect();
+            let mut commit = VectorSourceCommit::begin(
+                &self.query_engine,
+                guard.permit(),
+                collection,
+                index_key,
+            )
+            .await?;
             {
                 let mut crdt = self.crdt.lock_or_recover();
-
-                use crate::engine::crdt::{CrdtField, CrdtRowOp, CrdtRowWrite};
-
-                let fields: Vec<Vec<CrdtField<'_>>> = vectors
-                    .iter()
-                    .map(|&(_, emb)| {
-                        vec![(EMBEDDING_DIM_FIELD, loro::LoroValue::I64(emb.len() as i64))]
-                    })
-                    .collect();
-
-                // A merge: each vector attaches to its row and keeps its fields.
-                let ops: Vec<CrdtRowOp<'_>> = vectors
-                    .iter()
-                    .zip(fields.iter())
-                    .map(|(&(id, _), f)| (CrdtRowWrite::SetFields, collection, id, f.as_slice()))
-                    .collect();
-
-                crdt.batch_write(&ops).map_err(NodeDbError::from)?;
+                commit
+                    .history()
+                    .attach(&mut crdt, collection, &rows, true)?;
             }
+            let changes = vectors
+                .iter()
+                .map(|&(id, vector)| VectorChange::Upsert { id, vector })
+                .collect();
+            commit
+                .commit(&self.query_engine, changes, Vec::new())
+                .await?;
 
             self.update_memory_stats();
             Ok(())
@@ -307,3 +265,15 @@ mod vector_checkpoint_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "vector_truncate_tests.rs"]
 mod vector_truncate_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "vector_reopen_tests.rs"]
+mod vector_reopen_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "plain_delete_tests.rs"]
+mod plain_delete_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "strict_vector_reopen_tests.rs"]
+mod strict_vector_reopen_tests;

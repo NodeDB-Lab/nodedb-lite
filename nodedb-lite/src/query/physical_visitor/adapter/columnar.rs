@@ -18,6 +18,20 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     op: &ColumnarOp,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
+    // A physical columnar row write commits its own candidate. Under the
+    // admission of an open transaction block it would commit outside it.
+    if let Some(admitted) = permit
+        && engine.txn_blocks.block_for(admitted).is_some()
+        && matches!(
+            op,
+            ColumnarOp::Insert { .. } | ColumnarOp::Update { .. } | ColumnarOp::Delete { .. }
+        )
+    {
+        return Err(crate::error::TxnError::NotInTransactionBlock {
+            statement: "a physical columnar row write".into(),
+        }
+        .into());
+    }
     if permit.is_some()
         || !matches!(
             op,
@@ -186,11 +200,17 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
                 erase_history: *erase_history,
             };
             Ok(Box::pin(async move {
-                let result =
-                    columnar_ops::writes::truncate_coordinated(engine, permit, col.as_str(), mode)
-                        .await?;
-                crate::query::truncate::restart_identity(engine, col.as_str(), restart);
-                Ok(result)
+                crate::query::txn::truncate::stage::truncate(
+                    engine,
+                    permit,
+                    crate::query::txn::truncate::stage::TruncateTarget {
+                        collection: col.as_str(),
+                        engine: nodedb_sql::types::query::EngineType::Columnar,
+                        mode,
+                        restart_identity: restart,
+                    },
+                )
+                .await
             }))
         }
 

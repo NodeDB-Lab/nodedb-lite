@@ -7,6 +7,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_value;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::txn::block::TxnBlock;
 use crate::storage::engine::StorageEngine;
 
 use super::is_strict;
@@ -21,6 +22,15 @@ pub async fn point_get<S: StorageEngine>(
         super::reads_vector_primary::read(engine, collection, Some(document_id)).await?
     {
         return Ok(result);
+    }
+    // Inside a block that wrote the collection, its candidate row answers.
+    if let Some(scoped) = super::reads_block::scoped_rows(engine, collection).await? {
+        return Ok(super::reads_block::point_of(
+            engine,
+            collection,
+            scoped,
+            document_id,
+        ));
     }
     if is_strict(engine, collection) {
         let columns = strict_columns(engine, collection);
@@ -79,6 +89,11 @@ pub async fn scan<S: StorageEngine>(
     offset: usize,
 ) -> Result<QueryResult, LiteError> {
     if let Some(mut result) = super::reads_vector_primary::read(engine, collection, None).await? {
+        result.rows = result.rows.into_iter().skip(offset).take(limit).collect();
+        return Ok(result);
+    }
+    // Inside a block that wrote the collection, its candidate rows answer.
+    if let Some(mut result) = super::reads_block::scoped_rows(engine, collection).await? {
         result.rows = result.rows.into_iter().skip(offset).take(limit).collect();
         return Ok(result);
     }
@@ -147,6 +162,43 @@ pub async fn range_scan<S: StorageEngine>(
             .collect();
         return Ok(result);
     }
+    // Inside a block that wrote the collection, its candidate rows answer.
+    if let Some(scoped) = super::reads_block::scoped_rows(engine, collection).await? {
+        let candidates = if engine.strict.schema(collection).is_some() {
+            scoped
+                .rows
+                .into_iter()
+                .filter_map(|values| {
+                    let row = Value::Object(
+                        scoped
+                            .columns
+                            .iter()
+                            .cloned()
+                            .zip(values.iter().cloned())
+                            .collect(),
+                    );
+                    range_value(&row, field, lower, upper).map(|value| (value, values))
+                })
+                .collect()
+        } else {
+            let mut candidates = Vec::with_capacity(scoped.rows.len());
+            for values in scoped.rows {
+                let Some(Value::Bytes(body)) = values.get(1) else {
+                    continue;
+                };
+                let row = nodedb_types::decode_object(body).map_err(|error| {
+                    LiteError::Serialization {
+                        detail: format!("a staged row of '{collection}' does not decode: {error}"),
+                    }
+                })?;
+                if let Some(value) = range_value(&row, field, lower, upper) {
+                    candidates.push((value, values));
+                }
+            }
+            candidates
+        };
+        return Ok(ranged(scoped.columns, candidates, limit));
+    }
     let mut candidates = Vec::new();
     let columns = if let Some(schema) = engine.strict.schema(collection) {
         let columns: Vec<_> = schema
@@ -168,26 +220,86 @@ pub async fn range_scan<S: StorageEngine>(
         }
         columns
     } else {
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        for id in crdt.list_ids(collection) {
-            let Some(document) = crdt.read_document(collection, &id) else {
-                continue;
-            };
-            let row = loro_value_to_value(&document)?;
-            if let Some(value) = range_value(&row, field, lower, upper) {
-                candidates.push((
-                    value,
-                    vec![
-                        Value::String(id),
-                        Value::Bytes(crdt_value_to_msgpack(&document)?),
-                    ],
-                ));
-            }
-        }
+        let documents = engine
+            .crdt
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .scan_documents(collection);
+        candidates = document_range(documents, field, lower, upper)?;
         vec!["id".into(), "data".into()]
     };
+    Ok(ranged(columns, candidates, limit))
+}
+
+/// One range read: the rows of `collection` whose `field` lies in `[lower, upper)`.
+pub(crate) struct RangeRequest<'r> {
+    pub(crate) collection: &'r str,
+    pub(crate) field: &'r str,
+    pub(crate) lower: Option<&'r [u8]>,
+    pub(crate) upper: Option<&'r [u8]>,
+    pub(crate) limit: usize,
+}
+
+/// [`range_scan`] inside transaction block `block`.
+///
+/// A collection the block wrote ranges over the block's own writes merged
+/// over its published rows. Any other collection ranges over published rows.
+pub(crate) async fn range_scan_in_block<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    block: &TxnBlock,
+    request: RangeRequest<'_>,
+) -> Result<QueryResult, LiteError> {
+    let RangeRequest {
+        collection,
+        field,
+        lower,
+        upper,
+        limit,
+    } = request;
+    let Some(own_writes) = block.candidate_rows(collection)? else {
+        return range_scan(engine, collection, field, lower, upper, limit).await;
+    };
+    let published = engine
+        .crdt
+        .lock()
+        .map_err(|_| LiteError::LockPoisoned)?
+        .scan_documents(collection);
+    let candidates = document_range(own_writes.overlay_documents(published), field, lower, upper)?;
+    Ok(ranged(vec!["id".into(), "data".into()], candidates, limit))
+}
+
+/// The documents of `documents` whose `field` lies in `[lower, upper)`, each
+/// with its range value and its native row.
+fn document_range(
+    documents: Vec<(String, loro::LoroValue)>,
+    field: &str,
+    lower: Option<&[u8]>,
+    upper: Option<&[u8]>,
+) -> Result<Vec<(Value, Vec<Value>)>, LiteError> {
+    let mut candidates = Vec::new();
+    for (id, document) in documents {
+        let row = loro_value_to_value(&document)?;
+        if let Some(value) = range_value(&row, field, lower, upper) {
+            candidates.push((
+                value,
+                vec![
+                    Value::String(id),
+                    Value::Bytes(crdt_value_to_msgpack(&document)?),
+                ],
+            ));
+        }
+    }
+    Ok(candidates)
+}
+
+/// The first `limit` of `candidates` in range-value order.
+fn ranged(
+    columns: Vec<String>,
+    mut candidates: Vec<(Value, Vec<Value>)>,
+    limit: usize,
+) -> QueryResult {
     candidates.sort_by(|left, right| nodedb_query::value_ops::compare_values(&left.0, &right.0));
-    Ok(QueryResult {
+    QueryResult {
         columns,
         rows: candidates
             .into_iter()
@@ -196,7 +308,7 @@ pub async fn range_scan<S: StorageEngine>(
             .collect(),
         rows_affected: 0,
         command: None,
-    })
+    }
 }
 
 fn range_value(
@@ -225,7 +337,11 @@ pub async fn estimate_count<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    let count: u64 = if is_strict(engine, collection) {
+    // Inside a block that wrote the collection, its candidate rows count.
+    let scoped = super::reads_block::scoped_rows(engine, collection).await?;
+    let count: u64 = if let Some(scoped) = scoped {
+        scoped.rows.len() as u64
+    } else if is_strict(engine, collection) {
         engine.strict.count(collection).await? as u64
     } else {
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
@@ -249,7 +365,7 @@ fn strict_columns<S: StorageEngine>(engine: &LiteQueryEngine<S>, collection: &st
         .unwrap_or_default()
 }
 
-fn crdt_value_to_msgpack(val: &loro::LoroValue) -> Result<Vec<u8>, LiteError> {
+pub(super) fn crdt_value_to_msgpack(val: &loro::LoroValue) -> Result<Vec<u8>, LiteError> {
     let ndb_val = loro_value_to_value(val)?;
     let Value::Object(fields) = ndb_val else {
         return Err(LiteError::Serialization {

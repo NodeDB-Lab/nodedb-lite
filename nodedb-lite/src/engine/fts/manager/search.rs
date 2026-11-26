@@ -33,12 +33,14 @@ impl FtsCollectionManager {
     /// An empty `field` names the whole-document index. `None` means nothing
     /// of the collection was ever text-indexed, so the read matches nothing.
     /// Fails with [`LiteError::TextIndexMissing`] when the collection has
-    /// text-indexed documents but none under the named field.
+    /// text-indexed documents but none under the named field. A collection
+    /// whose live text lacks a committed write fails with [`LiteError::FtsSearch`].
     pub(super) fn resolve(
         &self,
         collection: &str,
         field: &str,
     ) -> Result<Option<Resolved<'_>>, LiteError> {
+        self.refuse_stale(collection)?;
         let key = index_key(collection, field);
         if let Some(idx) = self.indices.get(&key) {
             return Ok(Some(Resolved { key, idx }));

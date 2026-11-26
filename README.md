@@ -66,7 +66,7 @@ NodeDB Lite is in **public beta** as of **v0.1.0 (2026-10-16)**. All engines lis
 
 Pre-1.0 versions may change internals between releases — that work is critical-path hardening (persistence layouts, sync coordination, platform packaging) that has to be exercised in real production conditions before we put a stability stamp on it. The public API, SQL surface, and sync wire frames won't break; everything underneath is fair game until 1.0.
 
-**History and index storage:** History keys separate collection and document identities. Dense vector, sparse, full-text, and spatial keys separate collection and field identities. Names retain their exact UTF-8 bytes. Earlier development ownership keys are incompatible. Invalid history keys or these index checkpoints return an error before startup writes. Native spatial checkpoints commit tree links and their metadata together. Export with the matching earlier build, then rebuild the store with the current build. These corrections leave package and format versions unchanged.
+**Stores from earlier development builds:** history and index keys changed after 0.1.0 without a format version change. A store from an earlier development build stops with an error at open, before anything is written. No export or migration tool exists. Create the store again with the current build.
 
 > **Note:** This release track applies to **NodeDB Lite** only. [NodeDB Origin](https://github.com/NodeDB-Lab/nodedb), [`ndb` CLI](https://github.com/NodeDB-Lab/nodedb-cli), and [NodeDB Studio](https://github.com/NodeDB-Lab/nodedb-studio) are versioned independently on their own tracks.
 
@@ -141,9 +141,42 @@ let start = NodeId::try_new("alice")?;
 let subgraph = db.graph_traverse("social", &start, 3, Direction::Out, None).await?;
 ```
 
+### Store on disk
+
+`open_at_path` opens an encrypted store on disk, and creates it if none exists. A store is a directory. `Encryption::RawKey` takes a 32-byte key, for example from the OS key store. `Encryption::passphrase` derives the key with Argon2id and writes a salt file at `<path>.salt`.
+
+Document writes are buffered. Call `flush()` to make them durable, and `shutdown()` before the program exits or reopens the store.
+
+```rust
+use nodedb_client::NodeDb;
+use nodedb_lite::{Encryption, NodeDbLite};
+use nodedb_types::document::Document;
+
+let key = [0x42_u8; 32]; // read from the OS key store in a real application
+let db = NodeDbLite::open_at_path("notes.store", Encryption::RawKey(key)).await?;
+db.execute_sql("CREATE COLLECTION notes", &[]).await?;
+let mut doc = Document::new("n1");
+doc.set("title", "Hello".into());
+db.document_put("notes", doc).await?;
+db.flush().await?;
+db.shutdown().await;
+```
+
+The runnable version is `examples/on_disk.rs`:
+
+```bash
+cargo run -p nodedb-lite --example on_disk --no-default-features
+```
+
+It prints:
+
+```
+title after reopen: Some(String("Hello"))
+```
+
 ## Same API, Any Runtime
 
-The `NodeDb` trait is identical across Lite and Origin. Application code doesn't change for the operations both implementations expose — Origin offers more (full SQL, Array DDL/DML, vector quantization, distributed search); see [`docs/lite-support-matrix.md`](docs/lite-support-matrix.md) for the exact Lite surface.
+The `NodeDb` trait is identical across Lite and Origin. Application code doesn't change for the operations both implementations expose — Origin offers more (full SQL, Array DDL/DML, quantized vector storage, distributed search); see [`docs/lite-support-matrix.md`](docs/lite-support-matrix.md) for the exact Lite surface.
 
 ```rust
 // Works with both NodeDbLite (in-process) and NodeDbRemote (over network)

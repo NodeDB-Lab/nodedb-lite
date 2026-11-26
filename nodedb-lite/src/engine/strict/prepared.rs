@@ -44,7 +44,64 @@ pub(crate) struct PreparedStrictUnit<S: StorageEngine> {
     ordinal: i64,
 }
 
+/// The staged rows of a [`PreparedStrictUnit`], held apart from its engine.
+///
+/// A transaction block keeps one per strict collection between its
+/// statements. Each statement resumes it with the engine and extends it.
+#[derive(Clone)]
+pub(crate) struct StrictCandidate {
+    pub(super) collection: String,
+    pub(super) state: Arc<CollectionState>,
+    /// Every storage key the candidate read or wrote, with its candidate tuple.
+    pub(super) pending: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    writes: Vec<WriteOp>,
+    changes: Vec<StrictRowChange>,
+    ordinal: i64,
+}
+
 impl<S: StorageEngine> PreparedStrictUnit<S> {
+    /// The staged rows, apart from the engine.
+    pub(crate) fn into_candidate(self) -> StrictCandidate {
+        let Self {
+            engine: _,
+            collection,
+            state,
+            pending,
+            writes,
+            changes,
+            ordinal,
+        } = self;
+        StrictCandidate {
+            collection,
+            state,
+            pending,
+            writes,
+            changes,
+            ordinal,
+        }
+    }
+
+    /// Continue `candidate` on `engine`, the engine that began it.
+    pub(crate) fn resume(engine: Arc<StrictEngine<S>>, candidate: StrictCandidate) -> Self {
+        let StrictCandidate {
+            collection,
+            state,
+            pending,
+            writes,
+            changes,
+            ordinal,
+        } = candidate;
+        Self {
+            engine,
+            collection,
+            state,
+            pending,
+            writes,
+            changes,
+            ordinal,
+        }
+    }
+
     pub(crate) fn begin(engine: Arc<StrictEngine<S>>, collection: &str) -> Result<Self, LiteError> {
         let state = engine.get_state(collection)?;
         let ordinal = if state.schema.bitemporal {
@@ -199,24 +256,75 @@ impl<S: StorageEngine> PreparedStrictUnit<S> {
         let Some(previous) = self.read_key(&key).await? else {
             return Ok(None);
         };
-        let values = decode_tuple(&self.state, &previous)?;
+        self.delete_stored(key, &previous).map(Some)
+    }
+
+    /// Stage the delete of every stored row of the collection, as [`Self::delete`] stages one.
+    ///
+    /// Call before any other change of this unit.
+    pub(crate) async fn delete_all(&mut self) -> Result<(), LiteError> {
+        let prefix = super::key::collection_prefix(&self.collection);
+        let rows = self
+            .engine
+            .storage
+            .scan_prefix(Namespace::Strict, &prefix)
+            .await?;
+        for (key, previous) in rows {
+            super::key_validation::checked_row(&self.state, &self.collection, &key, &previous)?;
+            self.delete_stored(key, &previous)?;
+        }
+        Ok(())
+    }
+
+    /// Stage the delete of every current row of this unit: each stored row
+    /// it did not delete, and each row it staged.
+    pub(crate) async fn delete_current(&mut self) -> Result<(), LiteError> {
+        let prefix = super::key::collection_prefix(&self.collection);
+        let mut keys: std::collections::BTreeSet<Vec<u8>> = self
+            .engine
+            .storage
+            .scan_prefix(Namespace::Strict, &prefix)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        keys.extend(
+            self.pending
+                .iter()
+                .filter(|(_, row)| row.is_some())
+                .map(|(key, _)| key.clone()),
+        );
+        for key in keys {
+            if let Some(previous) = self.read_key(&key).await? {
+                self.delete_stored(key, &previous)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_stored(
+        &mut self,
+        key: Vec<u8>,
+        previous: &[u8],
+    ) -> Result<StrictRowChange, LiteError> {
+        let values = decode_tuple(&self.state, previous)?;
         let ordinal = self.ordinal;
         if self.state.schema.bitemporal {
-            self.end_history(&key, &previous, ordinal)?;
+            self.end_history(&key, previous, ordinal)?;
         }
-        self.writes.push(WriteOp::Delete {
-            ns: Namespace::Strict,
-            key: key.clone(),
-        });
-        self.pending.insert(key.clone(), None);
         let change = StrictRowChange {
             storage_id: crate::index::key::doc_id_of_key(self.key_suffix(&key)?),
             document_id: self.state.key_from_row(&values)?.storage_id()?,
             before: Some(public_row(&self.state.schema, &values)),
             after: None,
         };
+        self.writes.push(WriteOp::Delete {
+            ns: Namespace::Strict,
+            key: key.clone(),
+        });
+        self.pending.insert(key, None);
         self.changes.push(change.clone());
-        Ok(Some(change))
+        Ok(change)
     }
 
     async fn read_key(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, LiteError> {

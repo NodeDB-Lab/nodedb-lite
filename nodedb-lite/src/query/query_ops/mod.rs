@@ -3,6 +3,7 @@ pub mod aggregate;
 mod aggregate_numeric;
 pub mod facets;
 pub mod joins;
+pub(crate) mod lateral_columns;
 pub mod lateral_loop;
 pub mod lateral_top_k;
 pub mod recursive_scan;

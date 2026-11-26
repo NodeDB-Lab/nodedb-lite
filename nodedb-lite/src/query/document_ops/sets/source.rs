@@ -43,8 +43,76 @@ pub(in crate::query) async fn documents_at_scope<S: StorageEngine>(
                 Ok((target, fields))
             })
             .collect(),
-        None => current_documents(engine, collection).await,
+        None => {
+            let current = current_documents(engine, collection).await?;
+            match crate::query::txn::scope::scoped_block() {
+                Some(block) => with_block_writes(engine, &block, collection, current).await,
+                None => Ok(current),
+            }
+        }
     }
+}
+
+/// `current` with the writes of `block` merged over it: a strict
+/// collection reads the block's candidate rows, a schemaless one overlays
+/// each row the block wrote.
+async fn with_block_writes<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    block: &crate::query::txn::block::TxnBlock,
+    collection: &str,
+    current: Vec<(DocumentTarget, HashMap<String, Value>)>,
+) -> Result<Vec<(DocumentTarget, HashMap<String, Value>)>, LiteError> {
+    if let Some(schema) = engine.strict.schema(collection) {
+        let Some(rows) = block
+            .strict_rows(engine.storage.as_ref(), collection)
+            .await?
+        else {
+            return Ok(current);
+        };
+        return rows
+            .into_iter()
+            .map(|row| {
+                let id = DocumentTarget::StrictKey(engine.strict.key_from_row(collection, &row)?);
+                let fields = schema
+                    .columns
+                    .iter()
+                    .zip(row)
+                    .map(|(column, value)| (column.name.clone(), value))
+                    .collect();
+                Ok((id, fields))
+            })
+            .collect();
+    }
+    let own = block
+        .state()?
+        .history
+        .as_ref()
+        .and_then(|history| history.candidate_rows(collection));
+    let Some(own) = own else {
+        return Ok(current);
+    };
+    let mut rows: Vec<(DocumentTarget, HashMap<String, Value>)> = current
+        .into_iter()
+        .filter(|(target, _)| match target {
+            DocumentTarget::DocumentId(id) => !own.contains_key(id),
+            DocumentTarget::Row | DocumentTarget::StrictKey(_) => true,
+        })
+        .collect();
+    for (id, row) in own {
+        let Some(row) = row else {
+            continue;
+        };
+        let Value::Object(mut fields) = loro_value_to_value(&row)? else {
+            return Err(LiteError::Corrupted {
+                detail: format!("staged document '{collection}/{id}' is not an object"),
+            });
+        };
+        fields
+            .entry("id".into())
+            .or_insert_with(|| Value::String(id.clone()));
+        rows.push((DocumentTarget::DocumentId(id), fields));
+    }
+    Ok(rows)
 }
 
 /// Read each visible row once, preserving the public document identity projection.

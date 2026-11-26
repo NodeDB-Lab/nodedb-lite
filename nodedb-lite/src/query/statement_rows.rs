@@ -9,6 +9,7 @@ use nodedb_types::result::QueryResult;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
+use crate::query::txn::block::TxnBlock;
 
 #[derive(Clone, Default)]
 pub(crate) struct StatementRows(Option<Arc<Binding>>);
@@ -48,6 +49,9 @@ impl StatementRows {
 pub(crate) struct ExecutionContext<'a> {
     pub(crate) permit: Option<&'a TextMutationPermit>,
     pub(crate) rows: StatementRows,
+    /// The transaction block the statement runs in. Its reads merge the
+    /// block's own writes over published rows. `None` outside a block.
+    pub(crate) txn: Option<&'a TxnBlock>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

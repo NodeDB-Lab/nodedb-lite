@@ -50,7 +50,7 @@ fn prepared_collection_preserves_untouched_documents_and_historical_tokens() {
         .prepare_collection_documents("docs", &[("changed", Some(row("gamma")))], 30)
         .unwrap();
     assert_eq!(hits(&manager, "beta"), ["changed"]);
-    manager.publish_collection_documents(candidate);
+    manager.publish_collection_documents(candidate).unwrap();
     assert_eq!(hits(&manager, "gamma"), ["changed"]);
     assert_eq!(hits(&manager, "delta"), ["untouched"]);
     assert!(hits(&manager, "beta").is_empty());
@@ -109,7 +109,7 @@ fn prepared_text_indexes_top_level_strings_without_nested_text() {
         .prepare_collection_documents("docs", &[("new", Some(Value::Object(fields)))], 10)
         .unwrap();
     assert_eq!(outbound[0].1, [("native_text".into(), "directword".into())]);
-    manager.publish_collection_documents(candidate);
+    manager.publish_collection_documents(candidate).unwrap();
     assert_eq!(hits(&manager, "directword"), ["new"]);
     assert!(hits(&manager, "nestedword").is_empty());
     assert!(hits(&manager, "listword").is_empty());
@@ -167,7 +167,7 @@ fn prepared_unknown_analyzer_uses_standard_fallback_without_changing_live_policy
     assert!(hits(&manager, "beta").is_empty());
     assert_eq!(manager.collection_analyzers["docs"], "unknown_analyzer");
     assert!(manager.lookup_surrogate("new").is_none());
-    manager.publish_collection_documents(candidate);
+    manager.publish_collection_documents(candidate).unwrap();
     assert_eq!(hits(&manager, "alpha"), ["old"]);
     assert_eq!(hits(&manager, "beta"), ["new"]);
     assert_eq!(manager.collection_analyzers["docs"], "unknown_analyzer");
@@ -189,7 +189,7 @@ fn prepared_publication_preserves_system_postings_policy_and_origin_mappings() {
         .prepare_collection_documents("docs", &[("new", Some(row("database")))], 10)
         .unwrap();
     manager.register_origin_surrogate(nodedb_types::Surrogate(42), "old");
-    manager.publish_collection_documents(candidate);
+    manager.publish_collection_documents(candidate).unwrap();
     assert_eq!(manager.collection_analyzers["docs"], "standard");
     assert!(manager.collection_fuzzy_defaults["docs"]);
     assert_eq!(manager.origin_surrogate_to_doc_id[&42], "old");
@@ -243,7 +243,7 @@ fn prepared_versions_preserve_native_ordinals_and_geohash_history() {
         )
         .unwrap();
     assert!(manager.lookup_surrogate("a").is_none());
-    manager.publish_collection_documents(candidate);
+    manager.publish_collection_documents(candidate).unwrap();
     assert!(hits(&manager, "beta").is_empty());
     let surrogate = manager.lookup_surrogate("a").unwrap();
     for (field, at, expected) in [

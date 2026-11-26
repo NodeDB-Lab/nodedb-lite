@@ -10,6 +10,7 @@ pub(crate) mod graph_edges;
 pub mod graph_rag;
 mod health;
 pub(crate) mod lock_ext;
+mod session;
 #[cfg(not(target_arch = "wasm32"))]
 mod sync_delegate;
 mod trait_impl;
@@ -21,6 +22,7 @@ pub use diagnostic::DiagnosticDump;
 pub use graph_rag::{GraphRagParams, HybridSearchParams};
 pub use health::{HealthStatus, OverallStatus};
 pub(crate) use lock_ext::LockExt;
+pub use session::{LiteSession, Transaction, TxnStatus};
 pub use trait_impl::BatchItem;
 
 pub(crate) use core::{append_crdt_state_write, append_incremental_crdt_queue_metadata};

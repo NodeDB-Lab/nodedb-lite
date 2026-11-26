@@ -51,6 +51,7 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
         return Ok(None);
     }
     let mut cache_error = None;
+    let mut superseded = false;
     if let Some(envelope) = &cached {
         let graph = match crate::engine::vector::checkpoint::decode_checkpoint(&raw, envelope) {
             Ok(graph) => Some(graph),
@@ -59,6 +60,9 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
                 None
             }
         };
+        superseded = graph
+            .as_ref()
+            .is_some_and(|graph| checkpoint_superseded(&config, graph));
         if let Some(graph) = graph
             && graph.stamp == config.stamp()
         {
@@ -137,7 +141,9 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
         }
     };
     if rebuilt.is_none() {
-        if cached.is_some() {
+        // A current checkpoint with live nodes and no source rows lost its rows.
+        // A superseded checkpoint without rows belongs to an index the committed config emptied.
+        if cached.is_some() && !superseded {
             return Err(cache_error.unwrap_or_else(|| {
                 crate::engine::vector::durable::validate::invalid_saved(
                     &raw,
@@ -161,6 +167,19 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
         spans: IndexSpans::default(),
         config,
     }))
+}
+
+/// The committed config replaces what `graph` holds, so the source rows alone define the index.
+///
+/// A later revision or another incarnation committed after the checkpoint.
+/// A checkpoint without bindings holds no vector the rows could be missing.
+fn checkpoint_superseded(
+    config: &StoredVectorConfig,
+    graph: &crate::engine::vector::checkpoint::StoredGraphCheckpoint,
+) -> bool {
+    graph.bindings.is_empty()
+        || graph.stamp.incarnation != config.incarnation
+        || graph.stamp.revision < config.revision
 }
 
 fn checkpoint_matches(config: &StoredVectorConfig, index: &HnswIndex) -> bool {

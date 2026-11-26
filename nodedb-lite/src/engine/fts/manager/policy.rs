@@ -101,6 +101,7 @@ impl FtsCollectionManager {
     }
 
     pub(crate) fn remove_collection_postings(&mut self, collection: &str) {
+        self.stale.remove(collection);
         self.indices
             .retain(|key, _| !super::registry::key_of_collection(key, collection));
         self.retained

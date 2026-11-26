@@ -11,7 +11,9 @@ use crate::sync::outbound::vector::{
 use nodedb_types::Value;
 use std::sync::Arc;
 
-pub(super) async fn prepare<S: StorageEngine>(
+/// The outbound queue batch of a vector-primary statement's changed `rows`.
+/// `None` when no queue runs or `gate` admits no row.
+pub(crate) async fn prepare<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     field: &str,

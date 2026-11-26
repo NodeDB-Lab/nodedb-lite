@@ -92,6 +92,7 @@ impl FtsCollectionManager {
             .retain(|key, _| !key_of_collection(key, &collection) || key == &system);
         self.indices.extend(indices);
         self.retained.extend(retained);
+        self.stale.remove(&collection);
         self.remove_declaration_policy(&collection);
         if let Some(declaration) = &record.declaration {
             self.collection_analyzers

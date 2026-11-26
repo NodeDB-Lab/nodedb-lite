@@ -54,10 +54,15 @@ impl IndexCatalog {
 
     /// Hold document admission and `durable_ddl` for reading through publication.
     /// Supply final materialized rows, including preserved native-container fields.
+    ///
+    /// `keeps_history` marks the write's collection as one whose history
+    /// outlives a delete. Only there does a deleted row stay out of the
+    /// indexes until a document write revives it.
     pub(crate) fn prepare_document_changes(
         &self,
         collection: &str,
         rows: &[(&str, Option<Value>)],
+        keeps_history: bool,
         read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
     ) -> Result<PreparedDocumentIndexes, LiteError> {
         let crs = self.crs_context();
@@ -65,7 +70,10 @@ impl IndexCatalog {
             let state = self.lock();
             let candidates =
                 unique_candidates(&state, collection, IndexEngine::Document, rows, &crs)?;
-            (stage_rows(&state, collection, rows, &crs), candidates)
+            (
+                stage_rows(&state, collection, rows, keeps_history, &crs),
+                candidates,
+            )
         };
         for candidate in candidates {
             if read_current(&candidate.other)?.is_some_and(|row| candidate.held_by(&row, &crs)) {
@@ -84,10 +92,11 @@ impl IndexCatalog {
         &self,
         collection: &str,
         rows: &[(&str, Option<Value>)],
+        keeps_history: bool,
     ) -> PreparedDocumentIndexes {
         let crs = self.crs_context();
         let state = self.lock();
-        stage_rows(&state, collection, rows, &crs)
+        stage_rows(&state, collection, rows, keeps_history, &crs)
     }
 
     pub(crate) fn publish_document_changes(&self, prepared: PreparedDocumentIndexes) {
@@ -121,10 +130,14 @@ impl IndexCatalog {
 }
 
 /// The entry changes and durable writes that move `rows` to their new contents.
+///
+/// A delete tombstones its row only when `keeps_history` is set. Elsewhere a
+/// delete removes the CRDT row, so a later write to the id makes a new row.
 fn stage_rows(
     state: &IndexState,
     collection: &str,
     rows: &[(&str, Option<Value>)],
+    keeps_history: bool,
     crs: &CrsContext<'_>,
 ) -> PreparedDocumentIndexes {
     let defs = state.defs_on(collection, IndexEngine::Document);
@@ -168,7 +181,7 @@ fn stage_rows(
             posting_key,
             entries,
             operations,
-            tombstoned: row.is_none(),
+            tombstoned: keeps_history && row.is_none(),
         });
     }
     PreparedDocumentIndexes {
@@ -228,7 +241,7 @@ mod tests {
         let mut dirty = Vec::new();
         catalog.stage_flush(&mut dirty);
         assert!(matches!(
-            catalog.prepare_document_changes("docs", &[("b", Some(row("a@x")))], |id| {
+            catalog.prepare_document_changes("docs", &[("b", Some(row("a@x")))], true, |id| {
                 Ok((id == "a").then(|| row("a@x")))
             }),
             Err(LiteError::UniqueViolation { .. })
@@ -247,13 +260,13 @@ mod tests {
         let before = catalog.lock().entries.clone();
         let rows = [("a", Some(row("new@x")))];
         let candidate = catalog
-            .prepare_document_changes("docs", &rows, |_| Ok(None))
+            .prepare_document_changes("docs", &rows, true, |_| Ok(None))
             .unwrap();
         assert_eq!(catalog.lock().entries, before);
         drop(candidate);
         assert_eq!(catalog.lock().entries, before);
         let mut candidate = catalog
-            .prepare_document_changes("docs", &rows, |_| Ok(None))
+            .prepare_document_changes("docs", &rows, true, |_| Ok(None))
             .unwrap();
         assert!(!candidate.take_writes().is_empty());
         catalog.publish_document_changes(candidate);
@@ -268,7 +281,7 @@ mod tests {
         let catalog = catalog();
         let rows = [("a", Some(row("b@x"))), ("b", Some(row("a@x")))];
         let candidate = catalog
-            .prepare_document_changes("docs", &rows, |_| Ok(None))
+            .prepare_document_changes("docs", &rows, true, |_| Ok(None))
             .unwrap();
         catalog.publish_document_changes(candidate);
         assert!(!catalog.lock().entries.is_empty());
@@ -278,7 +291,7 @@ mod tests {
     fn unrelated_catalog_changes_survive_prepared_publication() {
         let catalog = catalog();
         let mut candidate = catalog
-            .prepare_document_changes("docs", &[("a", Some(row("new@x")))], |_| Ok(None))
+            .prepare_document_changes("docs", &[("a", Some(row("new@x")))], true, |_| Ok(None))
             .unwrap();
         candidate.take_writes();
         let (path, is_array) = canonical_field("email");
@@ -357,7 +370,7 @@ mod tests {
                 .is_some()
         );
         let mut candidate = catalog
-            .prepare_document_changes("docs", &[("a", Some(row("changed@x")))], |_| Ok(None))
+            .prepare_document_changes("docs", &[("a", Some(row("changed@x")))], true, |_| Ok(None))
             .unwrap();
         storage.batch_write(&candidate.take_writes()).await.unwrap();
         catalog.publish_document_changes(candidate);
@@ -412,7 +425,7 @@ mod tests {
         let neighbor_definition = key::def_key("docs:other", "neighbor");
         let neighbor_entries = key::collection_prefix("docs:other");
         let mut candidate = catalog
-            .prepare_document_changes("docs", &[("a", Some(row("changed@x")))], |_| Ok(None))
+            .prepare_document_changes("docs", &[("a", Some(row("changed@x")))], true, |_| Ok(None))
             .unwrap();
         let writes = candidate.take_writes();
         assert!(!writes.is_empty());

@@ -13,15 +13,15 @@
 //! guard as their SRID check, so the stored row and the R-tree never
 //! disagree during ordinary indexed writes. Strict inserts use
 //! `PendingGeometries`. Columnar writes use a prepared source candidate
-//! and `PendingGeometryPatch` inside owned work. Text and vector columns follow
-//! the write, through `index_row_text` and `index_row_vectors`.
-//! `deindex_row_text` and `deindex_row_vectors` run before `delete()` to
-//! remove a row's entries. Vector columns reach their HNSW
-//! index through `engine::vector::resident`, which loads an evicted index
-//! back first.
+//! and `PendingGeometryPatch` inside owned work. A columnar write's text
+//! columns follow the write through `index_row_text`. A strict write commits
+//! its derived text in the row's own batch. A columnar write stages its vector
+//! columns with `stage_row_vectors` into the row's own commit. A strict write
+//! stages them with `stage_row_vector_change` into the row's own commit.
+//! Each vector index is loaded back first when eviction dropped it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use nodedb_crs::CrsContext;
 use nodedb_types::columnar::ColumnType;
@@ -30,16 +30,15 @@ use nodedb_types::value::Value;
 
 use crate::engine::fts::FtsCollectionManager;
 use crate::engine::spatial::SpatialIndexManager;
-use crate::engine::vector::VectorIndexKey;
-use crate::engine::vector::VectorState;
-use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
+pub(crate) use crate::engine::vector::prepared_source::{
+    RowVectorChange, has_vector_column, stage_row_vector_change, stage_row_vectors,
+};
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
-use crate::storage::engine::StorageEngine;
 
 /// Index a row from a strict or columnar collection into its spatial and
 /// text indexes: GEOMETRY → R-tree, STRING → text/BM25 (see
-/// [`index_row_text`]). VECTOR columns go through [`index_row_vectors`].
+/// [`index_row_text`]). VECTOR columns go through [`stage_row_vectors`].
 ///
 /// `collection` is the collection name (used as the index key).
 /// `row_id` is the row's text-index id ([`row_id`]).
@@ -327,115 +326,6 @@ pub(crate) fn pk_row_id(pk: &Value) -> String {
         Value::Uuid(s) => s.clone(),
         other => format!("{other:?}"),
     }
-}
-
-/// Index a row's VECTOR columns into their exact HNSW scopes and bind each node to `row_id`, replacing the
-/// node `row_id` held before, and encode it into the codec sidecar when the
-/// index config calls for one. The vector is made durable first, as every
-/// other vector insert does. A NULL value indexes nothing.
-///
-/// Fails with `DataException` for a value that is not a vector of the
-/// column's width, and propagates a storage or index error.
-pub(crate) async fn index_row_vectors<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    collection: &str,
-    row_id: &str,
-    columns: &[nodedb_types::columnar::ColumnDef],
-    values: &[Value],
-) -> Result<(), LiteError> {
-    for (col, value) in columns.iter().zip(values) {
-        let ColumnType::Vector(dim) = &col.column_type else {
-            continue;
-        };
-        let Some(vector) = vector_value(collection, &col.name, value, *dim as usize)? else {
-            continue;
-        };
-        let index_key = VectorIndexKey::new(collection, &col.name);
-        let config = crate::engine::vector::durable::config_for_write(
-            vector_state,
-            &index_key,
-            vector.len(),
-        )
-        .await?;
-        let ops = [
-            config.put_op(&index_key)?,
-            crate::engine::vector::durable::put_op(&index_key, row_id, &vector)?,
-        ];
-        vector_state.storage.batch_write(&ops).await?;
-        config.publish(vector_state, &index_key);
-        let node = upsert_node(vector_state, &index_key, row_id, &vector).await?;
-        encode_sidecar(vector_state, &index_key, node, &vector)?;
-    }
-    Ok(())
-}
-
-/// Remove a row's VECTOR column entries: the durable vector, and the live
-/// node bound to `row_id`, loading an evicted index back first. A tombstone
-/// an evicted index missed would bring the vector back.
-pub(crate) async fn deindex_row_vectors<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    collection: &str,
-    row_id: &str,
-    columns: &[nodedb_types::columnar::ColumnDef],
-) -> Result<(), LiteError> {
-    for col in columns {
-        if !matches!(col.column_type, ColumnType::Vector(_)) {
-            continue;
-        }
-        let index_key = VectorIndexKey::new(collection, &col.name);
-        crate::engine::vector::durable::remove_with_config(vector_state, &index_key, row_id)
-            .await?;
-    }
-    Ok(())
-}
-
-/// The vector a VECTOR column value holds: an array of numbers or packed
-/// little-endian f32 bytes, exactly `dim` wide. `None` for NULL.
-fn vector_value(
-    collection: &str,
-    column: &str,
-    value: &Value,
-    dim: usize,
-) -> Result<Option<Vec<f32>>, LiteError> {
-    let vector: Vec<f32> = match value {
-        Value::Null => return Ok(None),
-        Value::Array(arr) => arr
-            .iter()
-            .map(|v| match v {
-                Value::Float(f) => Ok(*f as f32),
-                Value::Integer(n) => Ok(*n as f32),
-                other => Err(LiteError::DataException {
-                    detail: format!(
-                        "vector column '{column}' of '{collection}' holds a non-numeric \
-                         component: {other:?}"
-                    ),
-                }),
-            })
-            .collect::<Result<_, _>>()?,
-        Value::Bytes(b) => {
-            let (chunks, rest) = b.as_chunks::<4>();
-            if !rest.is_empty() {
-                return Err(LiteError::DataException {
-                    detail: format!(
-                        "vector column '{column}' of '{collection}' holds {} bytes, \
-                         not a multiple of 4",
-                        b.len()
-                    ),
-                });
-            }
-            chunks.iter().map(|c| f32::from_le_bytes(*c)).collect()
-        }
-        other => {
-            return Err(LiteError::DataException {
-                detail: format!(
-                    "vector column '{column}' of '{collection}' holds a non-vector value: \
-                     {other:?}"
-                ),
-            });
-        }
-    };
-    nodedb_vector::error::check_dim(dim, vector.len())?;
-    Ok(Some(vector))
 }
 
 #[cfg(test)]

@@ -135,6 +135,12 @@ pub struct FtsCollectionManager {
     pub(in crate::engine::fts) collection_fuzzy_defaults: HashMap<String, bool>,
     /// Memory governor bound into every `FtsIndex` this manager creates.
     pub(in crate::engine::fts) governor: Arc<MemoryGovernor>,
+    /// Collections whose live text lacks a committed write.
+    ///
+    /// They refuse reads and staged writes until a rebuild replaces their indexes.
+    pub(super) stale: HashSet<String>,
+    /// Prepared statements of the open commit, not yet published or dropped.
+    pub(super) staged: Vec<std::sync::Weak<super::prepared::StagedSurrogates>>,
 }
 
 impl FtsCollectionManager {
@@ -152,6 +158,8 @@ impl FtsCollectionManager {
             collection_analyzers: HashMap::new(),
             collection_fuzzy_defaults: HashMap::new(),
             governor,
+            stale: HashSet::new(),
+            staged: Vec::new(),
         }
     }
 

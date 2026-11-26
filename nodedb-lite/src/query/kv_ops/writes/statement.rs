@@ -11,6 +11,7 @@ use crate::query::kv_ops::{
     reads::{decode_value, encode_value, is_expired, kv_key},
     source,
 };
+use crate::query::txn::kv::StagedState;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use nodedb_physical::physical_plan::KvBatchIntent;
 use nodedb_sql::types::filter::Filter;
@@ -22,10 +23,17 @@ pub(crate) enum Targets {
     Matching(Vec<Filter>),
 }
 
+/// The live expiry and body at storage key `key`. Inside a block, the
+/// block's staged entry answers for a key it wrote.
 async fn live<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     key: &[u8],
 ) -> Result<Option<(u64, Vec<u8>)>, LiteError> {
+    match crate::query::txn::kv::scoped_live(key)? {
+        StagedState::Value { deadline, body } => return Ok(Some((deadline, body))),
+        StagedState::Deleted => return Ok(None),
+        StagedState::Unstaged => {}
+    }
     let raw = engine
         .storage
         .get(Namespace::Kv, key)
@@ -43,10 +51,12 @@ async fn live<S: StorageEngine>(
     .map(Option::flatten)
 }
 
-async fn source_columns<S: StorageEngine>(
+/// The persisted metadata of KV collection `collection`. `None` when it
+/// has none.
+async fn collection_meta<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
-) -> Result<Vec<String>, LiteError> {
+) -> Result<Option<crate::nodedb::collection::CollectionMeta>, LiteError> {
     let key = format!("collection:{collection}");
     let Some(bytes) = engine
         .storage
@@ -56,40 +66,38 @@ async fn source_columns<S: StorageEngine>(
             detail: error.to_string(),
         })?
     else {
+        return Ok(None);
+    };
+    sonic_rs::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| LiteError::Serialization {
+            detail: format!("decode KV collection '{collection}': {error}"),
+        })
+}
+
+/// The column names KV collection `collection` declares, in schema order.
+/// Empty for a collection that declares no schema.
+pub(crate) async fn declared_columns<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+) -> Result<Vec<String>, LiteError> {
+    let Some(meta) = collection_meta(engine, collection).await? else {
         return Ok(Vec::new());
     };
-    let meta: crate::nodedb::collection::CollectionMeta =
-        sonic_rs::from_slice(&bytes).map_err(|error| LiteError::Serialization {
-            detail: format!("decode KV collection '{collection}': {error}"),
-        })?;
-    if let Some(descriptor) = meta.descriptor_json {
-        let descriptor: nodedb_types::sync::wire::CollectionDescriptor =
-            sonic_rs::from_str(&descriptor).map_err(|error| LiteError::Serialization {
-                detail: format!("decode KV descriptor '{collection}': {error}"),
-            })?;
-        if let nodedb_types::collection::CollectionType::KeyValue(config) =
-            descriptor.collection_type
-        {
-            return Ok(config
-                .schema
-                .columns
-                .into_iter()
-                .map(|column| {
-                    if column.primary_key {
-                        "key".into()
-                    } else {
-                        column.name
-                    }
-                })
-                .collect());
-        }
-    }
-    if let Some(config) =
-        crate::query::catalog_columns::parse_kv_config(meta.config_json.as_deref())
-    {
-        return Ok(config
-            .schema
-            .columns
+    Ok(declared_schema(collection, &meta)?
+        .map(|columns| columns.into_iter().map(|column| column.name).collect())
+        .unwrap_or_default())
+}
+
+async fn source_columns<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+) -> Result<Vec<String>, LiteError> {
+    let Some(meta) = collection_meta(engine, collection).await? else {
+        return Ok(Vec::new());
+    };
+    match declared_schema(collection, &meta)? {
+        Some(columns) => Ok(columns
             .into_iter()
             .map(|column| {
                 if column.primary_key {
@@ -98,9 +106,32 @@ async fn source_columns<S: StorageEngine>(
                     column.name
                 }
             })
-            .collect());
+            .collect()),
+        None => Ok(meta.fields.into_iter().map(|(name, _)| name).collect()),
     }
-    Ok(meta.fields.into_iter().map(|(name, _)| name).collect())
+}
+
+/// The columns KV collection `collection` declares in `meta`. `None` for a
+/// collection that declares no schema.
+fn declared_schema(
+    collection: &str,
+    meta: &crate::nodedb::collection::CollectionMeta,
+) -> Result<Option<Vec<nodedb_types::columnar::ColumnDef>>, LiteError> {
+    if let Some(descriptor) = &meta.descriptor_json {
+        let descriptor: nodedb_types::sync::wire::CollectionDescriptor =
+            sonic_rs::from_str(descriptor).map_err(|error| LiteError::Serialization {
+                detail: format!("decode KV descriptor '{collection}': {error}"),
+            })?;
+        if let nodedb_types::collection::CollectionType::KeyValue(config) =
+            descriptor.collection_type
+        {
+            return Ok(Some(config.schema.columns));
+        }
+    }
+    Ok(
+        crate::query::catalog_columns::parse_kv_config(meta.config_json.as_deref())
+            .map(|config| config.schema.columns),
+    )
 }
 
 pub(crate) async fn insert<S: StorageEngine>(
@@ -196,7 +227,7 @@ pub(crate) async fn insert<S: StorageEngine>(
                 value: encode_value(expiry, &body),
             })
             .collect();
-        source::commit_engine(engine, writes, None).await?;
+        persist(engine, writes).await?;
         Ok(result)
     })
     .await
@@ -280,10 +311,23 @@ pub(crate) async fn modify<S: StorageEngine>(
             &crs,
             &columns,
         )?;
-        source::commit_engine(engine, writes, None).await?;
+        persist(engine, writes).await?;
         Ok(result)
     })
     .await
+}
+
+/// Persist the writes of one statement. Inside a block they stage into the
+/// block, its unique indexes are checked at once, and its COMMIT persists
+/// them.
+async fn persist<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    writes: Vec<WriteOp>,
+) -> Result<(), LiteError> {
+    match crate::query::txn::kv::scoped_block() {
+        Some(block) => crate::query::txn::kv::stage_statement(engine, &block, writes).await,
+        None => source::commit_engine(engine, writes, None).await,
+    }
 }
 
 #[cfg(test)]

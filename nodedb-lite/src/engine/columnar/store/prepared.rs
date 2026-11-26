@@ -237,6 +237,48 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 }
 
 impl PreparedColumnarMutation {
+    /// A private copy of this candidate, for a transaction savepoint.
+    ///
+    /// The copy shares the collection's preparation lease, so the lease
+    /// holds while any copy lives.
+    pub(crate) fn fork(&self) -> Result<Self, LiteError> {
+        let state = &self.candidate;
+        let snapshot = state
+            .mutation
+            .export_snapshot(&[], &[])
+            .map_err(columnar_err_to_lite)?;
+        let (mut mutation, _, _) =
+            MutationEngine::from_snapshot(snapshot).map_err(columnar_err_to_lite)?;
+        mutation
+            .memtable_mut()
+            .set_flush_threshold(state.mutation.memtable().flush_threshold());
+        Ok(Self {
+            effects: self.effects.clone(),
+            candidate: CollectionState {
+                mutation,
+                preparation: Arc::clone(&state.preparation),
+                profile: state.profile.clone(),
+                bitemporal: state.bitemporal,
+                segments: state.segments.clone(),
+                next_blob_id: state.next_blob_id,
+                dirty: state.dirty,
+                memtable_epoch: state.memtable_epoch,
+            },
+            live: Arc::clone(&self.live),
+            _lease: Arc::clone(&self._lease),
+        })
+    }
+
+    /// Drop every derived row effect this candidate staged.
+    pub(crate) fn discard_effects(&mut self) {
+        self.effects.clear();
+    }
+
+    /// Every derived row effect this candidate staged, in staging order.
+    pub(crate) fn effects(&self) -> &[ColumnarRowEffect] {
+        &self.effects
+    }
+
     pub(crate) fn retain_lease(&self) -> Arc<OwnedMutexGuard<()>> {
         Arc::clone(&self._lease)
     }

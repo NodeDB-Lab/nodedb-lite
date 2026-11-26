@@ -14,8 +14,26 @@ use super::state::ColumnarEngine;
 use crate::query::engine::{test_governor, test_scoped_memory};
 use crate::sync::outbound::ColumnarOutbound;
 
+/// An input row: the three audit cells are null, so the store stamps them.
 fn row(id: i64, value: i64) -> Vec<Value> {
-    vec![Value::Integer(id), Value::Integer(value)]
+    vec![
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Integer(id),
+        Value::Integer(value),
+    ]
+}
+
+/// The row the store keeps for `row(id, value)` written at `stamp`.
+fn stored(stamp: i64, id: i64, value: i64) -> Vec<Value> {
+    vec![
+        Value::Integer(stamp),
+        Value::Integer(i64::MIN),
+        Value::Integer(i64::MAX),
+        Value::Integer(id),
+        Value::Integer(value),
+    ]
 }
 
 async fn setup(
@@ -61,7 +79,7 @@ async fn source_and_queue_share_precommit_and_postcommit_outcomes() {
             let result = engine.insert("c", &row(1, 10), 100).await;
             assert_eq!(result.is_ok(), mode == 2);
             let expected = if mode == 2 {
-                vec![row(1, 10)]
+                vec![stored(100, 1, 10)]
             } else {
                 Vec::new()
             };
@@ -106,7 +124,13 @@ async fn queue_capacity_and_row_encoding_leave_the_source_unchanged() {
                 "c",
                 vec![
                     row(1, 10),
-                    vec![Value::Integer(2), Value::String("invalid".into())]
+                    vec![
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                        Value::Integer(2),
+                        Value::String("invalid".into())
+                    ]
                 ],
                 false,
                 false,
@@ -151,7 +175,7 @@ async fn unknown_outcome_fences_reads_and_writes_until_close() {
     .expect("restore");
     assert_eq!(
         restored.list_rows("c").await.expect("rows"),
-        vec![row(1, 10)]
+        vec![stored(100, 1, 10)]
     );
 }
 
@@ -178,7 +202,7 @@ async fn caller_cancellation_keeps_owned_source_work_until_publication() {
         .expect("next insert");
     assert_eq!(
         engine.list_rows("c").await.expect("rows"),
-        vec![row(1, 10), row(2, 20)]
+        vec![stored(100, 1, 10), stored(200, 2, 20)]
     );
     assert_eq!(queue.expect("queue").len().await.expect("count"), 2);
 }
@@ -197,7 +221,7 @@ async fn accepted_rows_keep_input_ordinals_and_repeated_key_history() {
         )
         .await
         .expect("if absent");
-    assert_eq!(accepted, vec![row(2, 20), row(3, 30)]);
+    assert_eq!(accepted, vec![stored(101, 2, 20), stored(103, 3, 30)]);
     let versions = engine
         .scan_versions("c", VersionCut::Current)
         .await
@@ -205,12 +229,12 @@ async fn accepted_rows_keep_input_ordinals_and_repeated_key_history() {
     assert!(
         versions
             .iter()
-            .any(|row| row.sys_from == 101 && row.values == self::row(2, 20))
+            .any(|row| row.sys_from == 101 && row.values == stored(101, 2, 20))
     );
     assert!(
         versions
             .iter()
-            .any(|row| row.sys_from == 103 && row.values == self::row(3, 30))
+            .any(|row| row.sys_from == 103 && row.values == stored(103, 3, 30))
     );
     engine
         .insert_durable_batch("c", vec![row(2, 22), row(2, 23)], false, false, Some(200))
@@ -262,7 +286,7 @@ async fn candidate_preserves_flush_threshold_and_segment_history() {
             .await
             .expect("old row")[0]
             .values,
-        row(1, 10)
+        stored(100, 1, 10)
     );
 }
 
@@ -285,7 +309,10 @@ async fn shutdown_drain_waits_for_source_publication() {
         .await
         .expect("drain");
     task.await.expect("caller task").expect("insert finishes");
-    assert_eq!(engine.list_rows("c").await.expect("rows"), vec![row(1, 10)]);
+    assert_eq!(
+        engine.list_rows("c").await.expect("rows"),
+        vec![stored(100, 1, 10)]
+    );
     assert_eq!(queue.expect("queue").len().await.expect("count"), 1);
 }
 
@@ -308,16 +335,17 @@ async fn maintenance_and_schema_keep_the_published_source_after_absent_commits()
             .expect("schema")
             .columns
             .len(),
-        2
+        5
     );
-    assert_eq!(engine.list_rows("c").await.expect("rows"), vec![row(1, 10)]);
+    let expected = vec![stored(100, 1, 10)];
+    assert_eq!(engine.list_rows("c").await.expect("rows"), expected);
     assert!(
         engine
             .truncate("c", crate::engine::columnar::TruncateMode::at_now())
             .await
             .is_err()
     );
-    assert_eq!(engine.list_rows("c").await.expect("rows"), vec![row(1, 10)]);
+    assert_eq!(engine.list_rows("c").await.expect("rows"), expected);
     assert!(engine.drop_collection("c").await.is_err());
-    assert_eq!(engine.list_rows("c").await.expect("rows"), vec![row(1, 10)]);
+    assert_eq!(engine.list_rows("c").await.expect("rows"), expected);
 }

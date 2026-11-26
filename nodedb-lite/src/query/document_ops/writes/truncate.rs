@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::super::history_writes::HistoryWrite;
 use super::super::is_strict;
+use super::super::unit::{StrictCommitLocks, StrictVectorWrites, commit_strict_unit};
 use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::strict::prepared::PreparedStrictUnit;
+use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::truncate::{clear_spatial, truncated};
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
+use std::sync::Arc;
 
 /// Truncate: delete ALL documents in a collection, then the overlays they
 /// fed: the FTS index, the sparse-vector postings, the R-tree entries, and
@@ -37,38 +41,60 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     permit: &crate::engine::fts::coordinator::TextMutationPermit,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
     crate::engine::fts::checkpoint::persist_checkpoint_incomplete(engine.storage.as_ref()).await?;
     if is_strict(engine, collection) {
-        // Each deleted row takes its index entries and, on a bitemporal
-        // collection, its history end with it in the same batch.
-        engine.strict.truncate_rows(collection).await?;
-        if !engine
-            .strict
-            .schema(collection)
-            .is_some_and(|schema| schema.bitemporal)
-        {
+        // Each deleted row takes its index entries, its derived text and, on a
+        // bitemporal collection, its history end with it. Every vector bucket
+        // of the collection resets in the same batch.
+        let locks =
+            StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Clear).await?;
+        let mut source = PreparedStrictUnit::begin(Arc::clone(&engine.strict), collection)?;
+        let bitemporal = source.schema().bitemporal;
+        source.delete_all().await?;
+        commit_strict_unit(
+            engine,
+            permit,
+            collection,
+            source,
+            locks,
+            StrictVectorWrites::Clear,
+        )
+        .await?;
+        if !bitemporal {
             clear_text(engine, collection, None)?;
         }
-    } else {
-        let mut history = HistoryWrite::begin(engine, permit, collection).await?;
-        let ids = {
-            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            let ids = crdt.list_ids(collection);
-            let rows: Vec<_> = ids
-                .iter()
-                .map(|id| (id.as_str(), CrdtUnitWrite::Delete))
-                .collect();
-            history.apply(&mut crdt, collection, &rows)?;
-            ids
-        };
-        history
-            .record(engine, collection, ids.iter().map(String::as_str))
-            .await?;
+        clear_spatial(engine, collection)?;
+        return Ok(truncated());
     }
+    // The rows and every vector bucket of the collection commit in one batch.
+    // The vector lease comes before the native candidate, as every vector source takes it.
+    let mut vectors = PreparedVectorGroup::begin(&engine.vector_state).await;
+    let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    {
+        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        let ids = crdt.list_ids(collection);
+        let rows: Vec<_> = ids
+            .iter()
+            .map(|id| (id.as_str(), CrdtUnitWrite::Delete))
+            .collect();
+        history.apply(&mut crdt, collection, &rows)?;
+    }
+    crate::query::physical_visitor::stage_collection_clear(
+        &mut vectors,
+        &engine.vector_state,
+        collection,
+    )
+    .await?;
+    let Some(mut source) = history.prepare(engine, collection).await? else {
+        return Err(LiteError::Corrupted {
+            detail: format!("truncate of '{collection}' lost its native candidate"),
+        });
+    };
+    let (writes, publications, lease) = vectors.into_parts();
+    source.writes.extend(writes);
+    source.retained_guards.push(Box::new(lease));
+    source.with_publication(publications).execute().await?;
     clear_spatial(engine, collection)?;
-    crate::query::physical_visitor::clear_collection_indexes(&engine.vector_state, collection)
-        .await?;
     Ok(truncated())
 }
 

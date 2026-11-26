@@ -11,6 +11,8 @@ pub enum CrdtUnitWrite<'a> {
     Upsert(&'a [CrdtField<'a>]),
     /// Merge scalar fields while retaining unassigned fields.
     SetFields(&'a [CrdtField<'a>]),
+    /// Remove these scalar fields while retaining the others. An absent row stays absent.
+    RemoveFields(&'a [&'a str]),
     /// Remove the row. An absent row stays absent.
     Delete,
 }

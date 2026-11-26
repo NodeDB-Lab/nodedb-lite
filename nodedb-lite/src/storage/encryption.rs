@@ -7,6 +7,8 @@
 //! In-memory storage (`open_in_memory`) is volatile and does not use this
 //! module — no at-rest encryption is meaningful there.
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::error::LiteError;
 
 // ─── Public enum ─────────────────────────────────────────────────────────────
@@ -45,6 +47,18 @@ pub enum Encryption {
     RawKey([u8; 32]),
 }
 
+/// Wipes the passphrase or raw key when the value is dropped. Each clone
+/// wipes its own copy.
+impl Drop for Encryption {
+    fn drop(&mut self) {
+        match self {
+            Encryption::Plaintext => {}
+            Encryption::Passphrase { passphrase, .. } => passphrase.zeroize(),
+            Encryption::RawKey(key) => key.zeroize(),
+        }
+    }
+}
+
 impl std::fmt::Debug for Encryption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -77,8 +91,8 @@ pub(crate) fn derive_key(
     m_cost: u32,
     t_cost: u32,
     p_cost: u32,
-) -> Result<[u8; 32], LiteError> {
-    let mut key = [0u8; 32];
+) -> Result<Zeroizing<[u8; 32]>, LiteError> {
+    let mut key = Zeroizing::new([0u8; 32]);
     let argon2 = argon2::Argon2::new(
         argon2::Algorithm::Argon2id,
         argon2::Version::V0x13,
@@ -89,7 +103,7 @@ pub(crate) fn derive_key(
         })?,
     );
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
         .map_err(|e| LiteError::Encryption {
             detail: format!("argon2 key derivation failed: {e}"),
         })?;
@@ -159,10 +173,10 @@ pub(crate) fn load_or_create_salt(db_path: &std::path::Path) -> Result<[u8; 16],
 pub(crate) fn resolve_kek_native(
     enc: &Encryption,
     db_path: &std::path::Path,
-) -> Result<[u8; 32], LiteError> {
+) -> Result<Zeroizing<[u8; 32]>, LiteError> {
     match enc {
-        Encryption::Plaintext => Ok([0u8; 32]),
-        Encryption::RawKey(k) => Ok(*k),
+        Encryption::Plaintext => Ok(Zeroizing::new([0u8; 32])),
+        Encryption::RawKey(k) => Ok(Zeroizing::new(*k)),
         Encryption::Passphrase {
             passphrase,
             m_cost,
@@ -243,10 +257,10 @@ pub(crate) async fn load_or_create_salt_opfs(
 pub(crate) async fn resolve_kek_opfs(
     enc: &Encryption,
     vfs: &pagedb::vfs::opfs::OpfsVfs,
-) -> Result<[u8; 32], LiteError> {
+) -> Result<Zeroizing<[u8; 32]>, LiteError> {
     match enc {
-        Encryption::Plaintext => Ok([0u8; 32]),
-        Encryption::RawKey(k) => Ok(*k),
+        Encryption::Plaintext => Ok(Zeroizing::new([0u8; 32])),
+        Encryption::RawKey(k) => Ok(Zeroizing::new(*k)),
         Encryption::Passphrase {
             passphrase,
             m_cost,
@@ -289,7 +303,7 @@ mod tests {
         let salt = [0x42u8; 16];
         let k1 = derive_key("hunter2", &salt, 8, 1, 1).unwrap();
         let k2 = derive_key("hunter2", &salt, 8, 1, 1).unwrap();
-        assert_eq!(k1, k2);
+        assert_eq!(*k1, *k2);
     }
 
     #[test]
@@ -298,7 +312,7 @@ mod tests {
         let salt_b = [0x02u8; 16];
         let k1 = derive_key("same-pass", &salt_a, 8, 1, 1).unwrap();
         let k2 = derive_key("same-pass", &salt_b, 8, 1, 1).unwrap();
-        assert_ne!(k1, k2);
+        assert_ne!(*k1, *k2);
     }
 
     #[test]
@@ -308,7 +322,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("dummy.pagedb");
             let kek = resolve_kek_native(&Encryption::Plaintext, &path).unwrap();
-            assert_eq!(kek, [0u8; 32]);
+            assert_eq!(*kek, [0u8; 32]);
         }
     }
 
@@ -320,7 +334,7 @@ mod tests {
             let path = dir.path().join("dummy.pagedb");
             let raw = [0xABu8; 32];
             let kek = resolve_kek_native(&Encryption::RawKey(raw), &path).unwrap();
-            assert_eq!(kek, raw);
+            assert_eq!(*kek, raw);
         }
     }
 

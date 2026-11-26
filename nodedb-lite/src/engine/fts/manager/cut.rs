@@ -34,7 +34,7 @@ pub(crate) struct CutScope<'a> {
 }
 
 /// One BM25 query against an index read through `staged`.
-fn staged_query(
+pub(super) fn staged_query(
     collection: &str,
     index: &Resolved<'_>,
     params: FtsSearchParams<'_>,
@@ -47,7 +47,7 @@ fn staged_query(
 }
 
 /// The earliest position at which `phrase` sits in `tokens`, if any.
-fn token_anchor(tokens: &[String], phrase: &[String]) -> Option<u32> {
+pub(super) fn token_anchor(tokens: &[String], phrase: &[String]) -> Option<u32> {
     if phrase.is_empty() || tokens.len() < phrase.len() {
         return None;
     }

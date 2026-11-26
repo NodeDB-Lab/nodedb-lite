@@ -15,7 +15,7 @@ use nodedb_vector::segment_backing::VectorSegmentBacking;
 use std::sync::atomic::Ordering;
 
 #[tokio::test]
-async fn resetting_retained_tombstones_preserves_source_until_checkpoint_commit() {
+async fn resetting_retained_tombstones_preserves_source_until_source_commit() {
     let storage = ControlledStorage::new().await;
     let config = LiteConfig {
         auto_flush_ms: 0,
@@ -80,9 +80,7 @@ async fn resetting_retained_tombstones_preserves_source_until_checkpoint_commit(
             .node(&key, "live"),
         Some(1)
     );
-    storage
-        .reject_source_checkpoint
-        .store(true, Ordering::SeqCst);
+    storage.reject_source_commit.store(true, Ordering::SeqCst);
     let op = VectorOp::DirectTruncate {
         collection: QualifiedCollection::new(DatabaseId::DEFAULT, "kept"),
         field: String::new(),
@@ -93,10 +91,10 @@ async fn resetting_retained_tombstones_preserves_source_until_checkpoint_commit(
         .unwrap()
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("source checkpoint write error"));
+    assert!(error.to_string().contains("source commit write error"));
     assert!(
-        !storage.reject_source_checkpoint.load(Ordering::SeqCst),
-        "the receipt-bearing checkpoint batch reaches the fault"
+        !storage.reject_source_commit.load(Ordering::SeqCst),
+        "the receipt-bearing source commit reaches the fault"
     );
     assert_eq!(
         storage.scan_prefix(Namespace::Vector, b"").await.unwrap(),
@@ -194,17 +192,18 @@ async fn resetting_retained_tombstones_preserves_source_until_checkpoint_commit(
         .unwrap()
         .unwrap();
     assert_eq!(durable.stamp(), reset.stamp());
+    // The graph checkpoint is derived state written at flush. Until then the
+    // head keeps the old stamp, and a reopen rebuilds the graph from source rows.
     let checkpoint_key = key.checkpoint_key().unwrap();
     let head = storage
         .get(Namespace::Vector, &checkpoint_key)
         .await
-        .unwrap()
         .unwrap();
+    assert_eq!(head, old_head);
     let checkpoint =
-        crate::engine::vector::checkpoint::decode_checkpoint(&checkpoint_key, &head).unwrap();
-    assert_eq!(checkpoint.stamp, reset.stamp());
-    assert!(checkpoint.bindings.is_empty());
-    assert!(checkpoint.spans.is_empty());
+        crate::engine::vector::checkpoint::decode_checkpoint(&checkpoint_key, &head.unwrap())
+            .unwrap();
+    assert_eq!(checkpoint.stamp, previous.stamp());
 
     assert_eq!(
         storage
@@ -219,15 +218,18 @@ async fn resetting_retained_tombstones_preserves_source_until_checkpoint_commit(
     let db = NodeDbLite::open_with_config(storage.clone(), config.clone())
         .await
         .unwrap();
-    assert_eq!(
-        db.vector_state
-            .index_configs
-            .lock_or_recover()
-            .get(&key)
-            .unwrap()
-            .stamp(),
-        reset.stamp()
-    );
+    // The reopen rebuilds the graph from source rows, so the graph takes a new
+    // generation at the committed incarnation and revision.
+    let reopened = db
+        .vector_state
+        .index_configs
+        .lock_or_recover()
+        .get(&key)
+        .cloned()
+        .unwrap();
+    assert_eq!(reopened.incarnation, reset.incarnation);
+    assert_eq!(reopened.revision, reset.revision);
+    assert_ne!(reopened.graph_generation, reset.graph_generation);
     assert_eq!(
         db.vector_state
             .hnsw_indices

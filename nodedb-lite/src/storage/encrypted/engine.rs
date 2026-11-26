@@ -276,6 +276,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rewrites_of_one_key_use_fresh_nonces() {
+        let s = make_encrypted().await;
+        s.put(Namespace::Vector, b"k", b"first").await.unwrap();
+        let first = s.inner.get(Namespace::Vector, b"k").await.unwrap().unwrap();
+        assert_eq!(
+            s.get(Namespace::Vector, b"k").await.unwrap().as_deref(),
+            Some(b"first".as_slice())
+        );
+
+        s.put(Namespace::Vector, b"k", b"second").await.unwrap();
+        let second = s.inner.get(Namespace::Vector, b"k").await.unwrap().unwrap();
+        assert_eq!(
+            s.get(Namespace::Vector, b"k").await.unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+
+        assert_ne!(
+            first[..super::super::crypto::NONCE_SIZE],
+            second[..super::super::crypto::NONCE_SIZE],
+            "two writes to one key must not share an AES-GCM nonce"
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_values_encrypt_differently() {
+        let s = make_encrypted().await;
+        s.put(Namespace::Vector, b"a", b"same").await.unwrap();
+        s.put(Namespace::Vector, b"a", b"same").await.unwrap();
+        let one = s.inner.get(Namespace::Vector, b"a").await.unwrap().unwrap();
+        s.put(Namespace::Vector, b"a", b"same").await.unwrap();
+        let two = s.inner.get(Namespace::Vector, b"a").await.unwrap().unwrap();
+        assert_ne!(one, two);
+    }
+
+    #[tokio::test]
+    async fn value_moved_to_another_key_fails_to_decrypt() {
+        let s = make_encrypted().await;
+        s.put(Namespace::Vector, b"src", b"payload").await.unwrap();
+        let stored = s
+            .inner
+            .get(Namespace::Vector, b"src")
+            .await
+            .unwrap()
+            .unwrap();
+        s.inner
+            .put(Namespace::Vector, b"dst", &stored)
+            .await
+            .unwrap();
+        s.inner
+            .put(Namespace::Graph, b"src", &stored)
+            .await
+            .unwrap();
+        assert!(s.get(Namespace::Vector, b"dst").await.is_err());
+        assert!(s.get(Namespace::Graph, b"src").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn value_shorter_than_nonce_is_an_error() {
+        let s = make_encrypted().await;
+        s.inner
+            .put(Namespace::Vector, b"short", b"tiny")
+            .await
+            .unwrap();
+        assert!(s.get(Namespace::Vector, b"short").await.is_err());
+    }
+
+    #[tokio::test]
     async fn scan_prefix_decrypts() {
         let s = make_encrypted().await;
         s.put(Namespace::Crdt, b"delta:001", b"data1")

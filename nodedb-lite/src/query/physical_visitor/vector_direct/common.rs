@@ -8,7 +8,6 @@
 
 use crate::engine::vector::VectorIndexKey;
 use std::collections::HashMap;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 
@@ -17,17 +16,11 @@ use nodedb_types::value::Value;
 
 #[cfg(test)]
 use crate::engine::crdt::CrdtEngine;
-use crate::engine::vector::VectorState;
-#[cfg(test)]
-use crate::engine::vector::nodes::{encode_sidecar, upsert_node};
-#[cfg(test)]
-use crate::engine::vector::resident::check_insert_widths;
 use crate::error::LiteError;
 #[cfg(test)]
 use crate::nodedb::LockExt;
 #[cfg(test)]
 use crate::nodedb::convert::loro_value_to_document;
-use crate::storage::engine::StorageEngine;
 
 pub(super) use crate::query::on_conflict::apply_patch;
 
@@ -63,62 +56,6 @@ pub(super) fn decode_payload(payload: &[u8]) -> Result<HashMap<String, Value>, L
     zerompk::from_msgpack(payload).map_err(|e| LiteError::Serialization {
         detail: format!("decode vector-primary payload: {e}"),
     })
-}
-
-/// Make `embedding` durable for `doc_id`, insert it into the HNSW index,
-/// bind the node in the id map, and encode it into the codec sidecar when
-/// one is installed. The node `doc_id` held before is tombstoned, so the id
-/// keeps one live node. Returns the internal node id.
-#[cfg(test)]
-pub(super) async fn insert_node<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    index_key: &VectorIndexKey,
-    doc_id: &str,
-    embedding: &[f32],
-    op_name: &str,
-) -> Result<u32, LiteError> {
-    let _lease = vector_state.prepare_source_lease().await;
-    // A vector of another width than the index, loaded back if it was
-    // evicted, is refused before its durable row is written.
-    check_insert_widths(vector_state, index_key, [embedding.len()]).await?;
-    // Durable row first: it is the source of truth both the in-memory index
-    // and the pagedb segment are rebuilt from.
-    let config =
-        crate::engine::vector::durable::config_for_write(vector_state, index_key, embedding.len())
-            .await?;
-    let ops = [
-        config.put_op(index_key)?,
-        crate::engine::vector::durable::put_op(index_key, doc_id, embedding)?,
-    ];
-    vector_state
-        .storage
-        .batch_write(&ops)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: format!("{op_name}: durable vector write failed: {e}"),
-        })?;
-    config.publish(vector_state, index_key);
-    let internal_id = upsert_node(vector_state, index_key, doc_id, embedding).await?;
-    encode_sidecar(vector_state, index_key, internal_id, embedding).map_err(|e| {
-        LiteError::BadRequest {
-            detail: format!("{op_name}: sidecar install failed: {e}"),
-        }
-    })?;
-    Ok(internal_id)
-}
-
-/// Commit the source deletion, then tombstone its checked live node.
-pub(super) async fn remove_durable<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    index_key: &VectorIndexKey,
-    doc_id: &str,
-    op_name: &str,
-) -> Result<Option<u32>, LiteError> {
-    crate::engine::vector::durable::remove_with_config(vector_state, index_key, doc_id)
-        .await
-        .map_err(|error| LiteError::Storage {
-            detail: format!("{op_name}: durable vector remove failed: {error}"),
-        })
 }
 
 /// Every stored `(doc_id, row)` of `collection`.

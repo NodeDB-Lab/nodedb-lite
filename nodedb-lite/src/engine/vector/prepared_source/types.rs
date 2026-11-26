@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ordered vector mutations.
+#[derive(Clone)]
 pub(crate) enum VectorSourceMutation {
     Upsert {
         document_id: String,
@@ -15,11 +16,6 @@ impl VectorSourceMutation {
     pub(crate) fn document_id(&self) -> &str {
         match self {
             Self::Upsert { document_id, .. } | Self::Delete { document_id, .. } => document_id,
-        }
-    }
-    pub(crate) fn ordinal(&self) -> i64 {
-        match self {
-            Self::Upsert { ordinal, .. } | Self::Delete { ordinal, .. } => *ordinal,
         }
     }
 }

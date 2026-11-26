@@ -149,9 +149,17 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let col = collection.clone();
             let restart = *restart_identity;
             Ok(Box::pin(async move {
-                let result = timeseries_ops::truncate::truncate(engine, col.as_str()).await?;
-                crate::query::truncate::restart_identity(engine, col.as_str(), restart);
-                Ok(result)
+                crate::query::txn::truncate::stage::truncate(
+                    engine,
+                    None,
+                    crate::query::txn::truncate::stage::TruncateTarget {
+                        collection: col.as_str(),
+                        engine: nodedb_sql::types::query::EngineType::Timeseries,
+                        mode: crate::engine::columnar::TruncateMode::at_now(),
+                        restart_identity: restart,
+                    },
+                )
+                .await
             }))
         }
 

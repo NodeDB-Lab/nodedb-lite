@@ -215,8 +215,9 @@ async fn columnar_upsert<S: StorageEngine>(
     primary_key: &str,
     returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<QueryResult, LiteError> {
-    let mut prepared = engine.columnar.prepare_mutation(collection).await?;
-    let schema = prepared.schema().clone();
+    let mut write =
+        crate::query::txn::columnar::ColumnarWrite::begin(engine, permit, collection).await?;
+    let schema = write.schema().clone();
     for row in rows {
         check_primary_key_assignment(row, assignments, primary_key, &schema.columns)?;
     }
@@ -253,7 +254,8 @@ async fn columnar_upsert<S: StorageEngine>(
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
 
-    let values = prepared
+    let values = write
+        .prepared()
         .upsert_fresh_batch_with(
             engine.storage.as_ref(),
             collection,
@@ -288,7 +290,7 @@ async fn columnar_upsert<S: StorageEngine>(
         permit,
         super::columnar::ColumnarFinish {
             collection,
-            prepared,
+            write,
             written: &values,
             removed: &[],
             returning,

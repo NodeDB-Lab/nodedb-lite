@@ -2,13 +2,12 @@
 //! SQL columnar candidates prepare rows and results before one source publication.
 
 use super::direct::DirectUpdate;
-use crate::engine::columnar::store::PreparedColumnarMutation;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::assignments::{convert_typed_assignments, resolve_updates, row_object};
-use crate::query::document_ops::source_commit::commit_prepared_columnar;
 use crate::query::document_ops::unit::DeclaredRowMaterializer;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::txn::columnar::ColumnarWrite;
 use crate::query::visitor::scan_post::filter_mask;
 use crate::storage::engine::StorageEngine;
 use nodedb_sql::types::{ResolvedReturning, SqlValue, filter::Filter};
@@ -20,8 +19,8 @@ pub(crate) async fn insert<S: StorageEngine>(
     permit: &TextMutationPermit,
     args: nodedb_sql::InsertVisitArgs<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let mut prepared = engine.columnar.prepare_mutation(args.collection).await?;
-    let schema = prepared.schema().clone();
+    let mut write = ColumnarWrite::begin(engine, permit, args.collection).await?;
+    let schema = write.schema().clone();
     let identity = crate::query::columnar_identity::IdentityPolicy::load(
         engine.storage.as_ref(),
         args.collection,
@@ -32,6 +31,7 @@ pub(crate) async fn insert<S: StorageEngine>(
     // The columnar store reads valid time from the row's own cells.
     let source_rows =
         nodedb_sql::valid_time::rows_with_valid_time(args.collection, args.rows, args.valid_time)?;
+    let prepared = write.prepared();
     let stamps = prepared.reserve_fresh_stamps(source_rows.len())?;
     let rows = source_rows
         .iter()
@@ -56,7 +56,7 @@ pub(crate) async fn insert<S: StorageEngine>(
         permit,
         ColumnarFinish {
             collection: args.collection,
-            prepared,
+            write,
             written: &written,
             removed: &[],
             returning: args.returning,
@@ -71,8 +71,9 @@ pub(crate) async fn update<S: StorageEngine>(
     permit: &TextMutationPermit,
     request: DirectUpdate<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let mut prepared = engine.columnar.prepare_mutation(request.collection).await?;
-    let schema = prepared.schema().clone();
+    let mut write = ColumnarWrite::begin(engine, permit, request.collection).await?;
+    let schema = write.schema().clone();
+    let prepared = write.prepared();
     let rows = prepared
         .current_rows(engine.storage.as_ref(), request.collection)
         .await?;
@@ -98,7 +99,7 @@ pub(crate) async fn update<S: StorageEngine>(
         permit,
         ColumnarFinish {
             collection: request.collection,
-            prepared,
+            write,
             written: &written,
             removed: &[],
             returning: request.returning,
@@ -116,8 +117,9 @@ pub(crate) async fn delete<S: StorageEngine>(
     keys: &[SqlValue],
     returning: Option<&ResolvedReturning>,
 ) -> Result<QueryResult, LiteError> {
-    let mut prepared = engine.columnar.prepare_mutation(collection).await?;
-    let schema = prepared.schema().clone();
+    let mut write = ColumnarWrite::begin(engine, permit, collection).await?;
+    let schema = write.schema().clone();
+    let prepared = write.prepared();
     let rows = prepared
         .current_rows(engine.storage.as_ref(), collection)
         .await?;
@@ -131,7 +133,7 @@ pub(crate) async fn delete<S: StorageEngine>(
         permit,
         ColumnarFinish {
             collection,
-            prepared,
+            write,
             written: &[],
             removed: &removed,
             returning,
@@ -283,7 +285,7 @@ pub(crate) async fn prepare_result<S: StorageEngine>(
 
 pub(super) struct ColumnarFinish<'a> {
     pub(super) collection: &'a str,
-    pub(super) prepared: PreparedColumnarMutation,
+    pub(super) write: ColumnarWrite,
     pub(super) written: &'a [Vec<Value>],
     pub(super) removed: &'a [Vec<Value>],
     pub(super) returning: Option<&'a ResolvedReturning>,
@@ -297,13 +299,13 @@ pub(super) async fn finish<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let ColumnarFinish {
         collection,
-        prepared,
+        write,
         written,
         removed,
         returning,
         command,
     } = request;
-    let schema = prepared.schema().clone();
+    let schema = write.schema().clone();
     let rows = if command == "DELETE" {
         removed
     } else {
@@ -320,24 +322,9 @@ pub(super) async fn finish<S: StorageEngine>(
         },
     )
     .await?;
-    let changes = written
-        .iter()
-        .map(|row| {
-            (
-                crate::engine::index_integration::row_id(&schema.columns, row),
-                Some(row_object(&schema.columns, row)),
-            )
-        })
-        .chain(removed.iter().map(|row| {
-            (
-                crate::engine::index_integration::row_id(&schema.columns, row),
-                None,
-            )
-        }))
-        .collect::<Vec<_>>();
-    if !rows.is_empty() {
-        commit_prepared_columnar(engine, permit, collection, prepared, written, &changes).await?;
-    }
+    write
+        .finish(engine, permit, collection, written, !rows.is_empty())
+        .await?;
     Ok(result)
 }
 
@@ -395,9 +382,12 @@ mod tests {
             .await
             .expect("generated keys");
         assert_eq!(result.rows.len(), 2);
+        // The key holds the stored ordinal. `_ts_system` reads as its millisecond.
         for row in &result.rows {
-            assert_eq!(row[0], row[1]);
-            assert!(matches!(row[0], Value::Integer(_)));
+            let (Value::Integer(key), Value::Integer(system_ms)) = (&row[0], &row[1]) else {
+                panic!("integer key and _ts_system: {row:?}");
+            };
+            assert_eq!(nodedb_types::ordinal_to_ms(*key), *system_ms);
         }
         assert_ne!(result.rows[0][0], result.rows[1][0]);
     }

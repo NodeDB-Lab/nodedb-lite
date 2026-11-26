@@ -164,7 +164,7 @@ pub(super) fn columns_with_rows(
         .collect()
 }
 
-pub(super) fn maps_to_result_with_projection(
+pub(crate) fn maps_to_result_with_projection(
     rows: Vec<HashMap<String, Value>>,
     columns: Vec<String>,
     projection: &[JoinProjection],

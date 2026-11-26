@@ -13,7 +13,7 @@ use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::FtsCollectionManager;
-use crate::engine::fts::manager::CutScope;
+use crate::engine::fts::manager::{BlockDocuments, BlockSearch, CutScope};
 use crate::engine::fts::state::FtsState;
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
@@ -32,20 +32,30 @@ pub(super) struct ScoreColumns {
 impl ScoreColumns {
     /// Score every document each spec's index holds. `admitted` restricts
     /// the documents to the rows the read admits.
+    ///
+    /// Inside a block, `staged` holds the rows the block wrote. Each scores
+    /// from its staged text in place of its indexed version.
     pub(super) fn compute(
         fts_state: &FtsState,
         collection: &str,
         specs: &[TextScoreSpec],
         admitted: Option<&HashSet<String>>,
+        staged: Option<&BlockDocuments>,
     ) -> Result<Self, LiteError> {
         Self::compute_with(fts_state, specs, |mgr, spec, params| {
-            mgr.scan_all_with_scores(
-                collection,
-                spec.field.as_deref().unwrap_or(""),
-                &spec.query,
-                params,
-                admitted,
-            )
+            let field = spec.field.as_deref().unwrap_or("");
+            match staged {
+                Some(staged) => mgr.scan_all_with_scores_in_block(BlockSearch {
+                    collection,
+                    field,
+                    query: &spec.query,
+                    top_k: usize::MAX,
+                    params,
+                    allowed: admitted,
+                    staged,
+                }),
+                None => mgr.scan_all_with_scores(collection, field, &spec.query, params, admitted),
+            }
         })
     }
 

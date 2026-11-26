@@ -5,6 +5,8 @@
 use std::io::Read;
 use std::path::Path;
 
+use zeroize::Zeroizing;
+
 use crate::error::LiteError;
 use crate::storage::encryption::{Encryption, derive_key, load_or_create_salt};
 
@@ -100,10 +102,13 @@ impl SnapshotDescriptor {
         Ok(descriptor)
     }
 
-    pub(super) fn source_key(&self, encryption: &Encryption) -> Result<[u8; 32], LiteError> {
+    pub(super) fn source_key(
+        &self,
+        encryption: &Encryption,
+    ) -> Result<Zeroizing<[u8; 32]>, LiteError> {
         match (self.mode, encryption) {
-            (EncryptionMode::Plaintext, Encryption::Plaintext) => Ok([0; 32]),
-            (EncryptionMode::RawKey, Encryption::RawKey(key)) => Ok(*key),
+            (EncryptionMode::Plaintext, Encryption::Plaintext) => Ok(Zeroizing::new([0; 32])),
+            (EncryptionMode::RawKey, Encryption::RawKey(key)) => Ok(Zeroizing::new(*key)),
             (
                 EncryptionMode::Passphrase,
                 Encryption::Passphrase {

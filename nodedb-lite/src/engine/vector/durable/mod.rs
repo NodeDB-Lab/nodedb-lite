@@ -4,21 +4,18 @@
 
 mod config;
 pub(crate) mod layout;
-mod mutations;
 pub(crate) mod rows;
 pub(crate) mod validate;
 
 pub use config::StoredVectorConfig;
 pub(crate) use config::{
-    check_source_authority, config_for_write, load_config, mark_graph_changed, mark_graph_current,
+    check_source_authority, load_config, mark_graph_changed, mark_graph_current,
     params_for_primary, valid_token,
 };
 pub(crate) use rows::rebuild_index;
 pub(crate) use rows::{
     delete_collection_ops, list_collections, load_collection, put_op, remove_op,
 };
-
-pub(crate) use mutations::remove_with_config;
 
 #[cfg(test)]
 pub(crate) use rows::remove;

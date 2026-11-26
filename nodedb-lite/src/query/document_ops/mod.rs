@@ -2,9 +2,11 @@
 pub(crate) mod history_reads;
 pub(crate) mod history_writes;
 pub mod index_reads;
+mod index_reads_block;
 pub mod indexes;
 pub(crate) mod policy;
 pub mod reads;
+mod reads_block;
 pub(crate) mod reads_vector_primary;
 pub(crate) mod reject_rollback;
 pub(crate) mod remote_intervals;

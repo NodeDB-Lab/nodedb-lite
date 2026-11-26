@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use nodedb_crs::CrsContext;
 use nodedb_query::expr::types::SqlExpr as QExpr;
 use nodedb_query::metadata_filter::matches_metadata_filter;
+use nodedb_query::scan_filter::ScanFilter;
 use nodedb_query::value_ops::compare_values;
 use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::query::{Projection, SortKey, WindowSpec};
@@ -17,7 +18,7 @@ use nodedb_types::value::Value;
 use super::scan_rows::value_to_json;
 
 use crate::error::LiteError;
-use crate::query::expr_convert::convert_sql_expr;
+use crate::query::expr_convert::{convert_sql_expr, convert_sql_expr_qualified};
 use crate::query::filter_convert::{LiteFilter, sql_filters_to_metadata};
 use crate::query::statement_rows::RowShape;
 use crate::query::visitor::window_post::apply_window_functions;
@@ -146,6 +147,9 @@ fn filter_mask_shaped(
     if filters.is_empty() {
         return Ok(vec![true; result.rows.len()]);
     }
+    if shape == RowShape::Relational && is_merged_rows(&result.columns) {
+        return merged_row_mask(result, filters, crs);
+    }
     let lf: LiteFilter = sql_filters_to_metadata(filters, &[])?;
     if lf.is_empty() {
         return Ok(vec![true; result.rows.len()]);
@@ -180,6 +184,41 @@ fn filter_mask_shaped(
         }
     }
     Ok(keep)
+}
+
+/// Whether `columns` are a join's merged-row keys, each `qualifier.column`.
+/// A clause over merged rows names each field by its qualifier.
+pub(super) fn is_merged_rows(columns: &[String]) -> bool {
+    !columns.is_empty() && columns.iter().all(|column| column.contains('.'))
+}
+
+/// A qualified column reference reads the merged-row key it names.
+pub(super) fn merged_key(key: &str) -> Result<String, LiteError> {
+    Ok(key.to_string())
+}
+
+/// Whether each merged row of `result` satisfies `filters`, in row order.
+fn merged_row_mask(
+    result: &QueryResult,
+    filters: &[Filter],
+    crs: &CrsContext<'_>,
+) -> Result<Vec<bool>, LiteError> {
+    let compiled = super::join_predicate::compile(filters, &merged_key)?;
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            let document = Value::Object(
+                result
+                    .columns
+                    .iter()
+                    .cloned()
+                    .zip(row.iter().cloned())
+                    .collect(),
+            );
+            Ok(ScanFilter::all_match_value(&compiled, &document, crs)?)
+        })
+        .collect()
 }
 
 /// Deduplicate rows on the *would-be projected* shape, so SQL `DISTINCT`
@@ -287,24 +326,31 @@ fn resolve_sort_keys(
     columns: &[String],
     shape: RowShape,
 ) -> Result<Vec<SortKeyResolved>, LiteError> {
+    let merged = shape == RowShape::Relational && is_merged_rows(columns);
     sort_keys
         .iter()
         .map(|sk| {
             let key = match &sk.expr {
-                nodedb_sql::types_expr::SqlExpr::Column { name, .. }
+                nodedb_sql::types_expr::SqlExpr::Column { table, name }
                     if shape == RowShape::Relational =>
                 {
-                    // Output columns are bare names, so a qualified reference
-                    // (`t.col`) only matches once the qualifier is stripped.
+                    // A join's merged rows key each field `qualifier.column`.
+                    // Any other output column is a bare name, so a qualified
+                    // reference (`t.col`) matches it once the qualifier is
+                    // stripped.
+                    let qualified = table.as_ref().map(|table| format!("{table}.{name}"));
                     let bare = name.rsplit('.').next().unwrap_or(name);
-                    let idx = columns
-                        .iter()
-                        .position(|c| c == name)
+                    let idx = qualified
+                        .and_then(|key| columns.iter().position(|c| *c == key))
+                        .or_else(|| columns.iter().position(|c| c == name))
                         .or_else(|| columns.iter().position(|c| c == bare))
                         .ok_or_else(|| LiteError::BadRequest {
                             detail: format!("ORDER BY column '{name}' not found in scan output"),
                         })?;
                     ResolvedKey::ColIndex(idx)
+                }
+                other if merged => {
+                    ResolvedKey::Expr(convert_sql_expr_qualified(other, &merged_key)?)
                 }
                 other => ResolvedKey::Expr(convert_sql_expr(other)?),
             };

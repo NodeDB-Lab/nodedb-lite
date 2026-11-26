@@ -68,7 +68,7 @@ crc32c = "0.6"
 loro = "1"
 
 # Crypto
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 argon2 = "0.5"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = { version = "0.4", features = ["std"] }
