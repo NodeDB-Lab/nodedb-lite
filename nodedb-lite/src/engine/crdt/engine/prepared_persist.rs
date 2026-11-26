@@ -38,9 +38,17 @@ impl CrdtEngine {
     ) -> Result<PreparedCrdtCommit, LiteError> {
         self.check_unit_owner(&unit)?;
         unit.check_valid()?;
-        let state_write = self.plan_collection_state(&unit.collection, &unit.state)?;
+        let state_write = if self.local_only {
+            self.plan_collection_rows(
+                &unit.collection,
+                &unit.state,
+                unit.rows.keys().map(String::as_str),
+            )?
+        } else {
+            self.plan_collection_state(&unit.collection, &unit.state)?
+        };
         if let Some(write) = &state_write {
-            unit.reserve(write.bytes.len())?;
+            unit.reserve(write.payload_len())?;
         }
         let mut new_revisions = Vec::new();
         if unit.sync {
@@ -87,9 +95,13 @@ impl CrdtEngine {
             live_ids,
             sync,
             lease,
+            fresh_ops,
             ..
         } = unit;
         self.states.insert(collection.clone(), state);
+        if let Some(ops) = fresh_ops {
+            self.local_rebuilt_ops.insert(collection.clone(), ops);
+        }
         let old_bytes = self.live_ids.get(&collection).map_or(0, |ids| {
             ids.iter().fold(
                 collection

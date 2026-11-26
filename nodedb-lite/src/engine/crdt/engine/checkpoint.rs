@@ -27,7 +27,10 @@ pub struct CrdtWrite {
     /// Whether this is a fresh base snapshot or an update on top of one.
     pub kind: CrdtWriteKind,
     /// Payload, unwrapped — the caller adds whatever framing storage needs.
+    /// Empty for [`CrdtWriteKind::Rows`], whose payload is `rows`.
     pub bytes: Vec<u8>,
+    /// Row writes of a [`CrdtWriteKind::Rows`] write. Empty for every other kind.
+    pub rows: Vec<LocalRowWrite>,
     /// Frontier the payload was exported at. Report it back through
     /// [`CrdtEngine::mark_persisted`] once the write has committed.
     pub version: loro::VersionVector,
@@ -37,9 +40,18 @@ pub struct CrdtWrite {
     /// where it was; the epoch is what distinguishes the two.
     pub epoch: u64,
     revision: u64,
+    row_revisions: Vec<(String, u64)>,
 }
 
-/// Which of the two shapes a [`CrdtWrite`] carries.
+/// One document row a local-only write stores or removes.
+pub struct LocalRowWrite {
+    /// Storage key of the row.
+    pub key: Vec<u8>,
+    /// Encoded current value. `None` removes the row.
+    pub body: Option<Vec<u8>>,
+}
+
+/// Which of the three shapes a [`CrdtWrite`] carries.
 #[derive(Clone, Copy, Debug)]
 pub enum CrdtWriteKind {
     /// A full snapshot that supersedes the base and the `superseded_deltas`
@@ -48,6 +60,9 @@ pub enum CrdtWriteKind {
     Checkpoint { superseded_deltas: u64 },
     /// An update from the previously persisted frontier, stored under `seq`.
     Delta { seq: u64 },
+    /// Local-only rows: each changed document's current value, or its
+    /// removal. `marker` also stores the collection marker.
+    Rows { marker: bool },
 }
 
 /// A committed [`CrdtWrite`], reported back so the engine can advance its
@@ -64,6 +79,7 @@ pub struct CrdtPersisted {
     /// Compaction epoch the write was planned at — see [`CrdtWrite::epoch`].
     pub epoch: u64,
     revision: u64,
+    row_revisions: Vec<(String, u64)>,
 }
 
 impl CrdtWrite {
@@ -76,12 +92,61 @@ impl CrdtWrite {
             version: self.version.clone(),
             epoch: self.epoch,
             revision: self.revision,
+            row_revisions: self.row_revisions.clone(),
         }
+    }
+
+    /// A local-only rows write. `row_revisions` are the dirty marks it clears.
+    pub(super) fn local_rows(
+        collection: &str,
+        marker: bool,
+        rows: Vec<LocalRowWrite>,
+        row_revisions: Vec<(String, u64)>,
+        epoch: u64,
+        revision: u64,
+    ) -> Self {
+        Self {
+            collection: collection.to_owned(),
+            kind: CrdtWriteKind::Rows { marker },
+            bytes: Vec::new(),
+            rows,
+            version: loro::VersionVector::default(),
+            epoch,
+            revision,
+            row_revisions,
+        }
+    }
+
+    /// Bytes this write stores, its row payloads included.
+    pub fn payload_len(&self) -> usize {
+        self.rows.iter().fold(self.bytes.len(), |bytes, row| {
+            bytes
+                .saturating_add(row.key.len())
+                .saturating_add(row.body.as_ref().map_or(0, Vec::len))
+        })
     }
 }
 
 impl CrdtEngine {
+    /// Plan `collection`'s write from `state`. Local-only mode plans rows.
     pub(super) fn plan_collection_state(
+        &self,
+        collection: &str,
+        state: &nodedb_crdt::CrdtState,
+    ) -> Result<Option<CrdtWrite>, LiteError> {
+        if self.local_only {
+            // A prepared candidate stores this collection's dirty rows from
+            // its fork, which can hold newer values than the live document.
+            if self.collection_is_prepared(collection) {
+                return Ok(None);
+            }
+            return self.plan_collection_rows(collection, state, std::iter::empty());
+        }
+        self.plan_loro_state(collection, state)
+    }
+
+    /// Plan a Loro checkpoint or update.
+    fn plan_loro_state(
         &self,
         collection: &str,
         state: &nodedb_crdt::CrdtState,
@@ -110,6 +175,7 @@ impl CrdtEngine {
             collection: collection.to_owned(),
             kind,
             bytes,
+            rows: Vec::new(),
             version,
             epoch: self.state_epoch(collection),
             revision: self
@@ -117,6 +183,7 @@ impl CrdtEngine {
                 .get(collection)
                 .copied()
                 .unwrap_or(0),
+            row_revisions: Vec::new(),
         }))
     }
 
@@ -165,7 +232,11 @@ impl CrdtEngine {
     /// Call only after the batch has committed — see [`Self::plan_persistence`].
     pub fn mark_persisted(&mut self, persisted: impl IntoIterator<Item = CrdtPersisted>) {
         for entry in persisted {
-            if self.state_epoch(&entry.collection) != entry.epoch
+            // Rows store values, not a document form, so a rebuild since the
+            // plan leaves them valid.
+            let form_changed = !matches!(entry.kind, CrdtWriteKind::Rows { .. })
+                && self.state_epoch(&entry.collection) != entry.epoch;
+            if form_changed
                 || self
                     .persistence_revisions
                     .get(&entry.collection)
@@ -189,6 +260,17 @@ impl CrdtEngine {
                         .or_insert(0) += entry.bytes;
                     self.next_delta_seq
                         .insert(entry.collection.clone(), seq + 1);
+                }
+                CrdtWriteKind::Rows { marker } => {
+                    if marker {
+                        self.local_marked.insert(entry.collection.clone());
+                    }
+                    self.clear_persisted_rows(&entry.collection, &entry.row_revisions);
+                    *self
+                        .persistence_revisions
+                        .entry(entry.collection.clone())
+                        .or_default() += 1;
+                    continue;
                 }
             }
             *self

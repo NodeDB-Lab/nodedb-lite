@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! [`FtsCollectionManager`] state: the index map, the dense surrogate maps,
+//! [`FtsCollectionManager`] state: the index map, the surrogate maps,
 //! index-key naming, error mapping, and checkpoint accessors.
 //!
 //! Wraps `nodedb_fts::FtsIndex<MemoryBackend>` with per-collection management:
@@ -102,18 +102,18 @@ pub struct FtsCollectionManager {
         std::collections::BTreeMap<String, crate::engine::fts::catalog::SearchDeclarationRecord>,
     /// Exact collection and field identity → FTS index.
     pub(in crate::engine::fts) indices: HashMap<FtsIndexKey, FtsIndex<MemoryBackend>>,
-    /// Forward map: original string doc_id → dense u32 surrogate.
+    /// Forward map: original string doc_id → u32 surrogate, global across collections.
     ///
-    /// Surrogates **must** be dense (0, 1, 2, …) because `nodedb_fts::Memtable`
-    /// uses them as direct indices into a `Vec<u8>` fieldnorm array
-    /// (`record_doc` calls `vec.resize(surrogate + 1, 0)`). Hashing strings
-    /// into the u32 space produced sparse surrogates near `u32::MAX`, which
-    /// allocated multi-gigabyte zero-filled vectors per insert and made
-    /// indexing effectively hang.
+    /// Surrogates come from a counter that starts at 1 and only grows.
+    /// `nodedb_fts::Memtable` uses them as direct indices into a `Vec<u8>` fieldnorm
+    /// array (`record_doc` calls `vec.resize(surrogate + 1, 0)`). Hashed surrogates
+    /// near `u32::MAX` would allocate multi-gigabyte vectors per insert.
+    /// A document no index holds live or in history has its mapping released.
+    /// The released number leaves a gap and is never reused.
     pub(super) id_to_surrogate: HashMap<String, u32>,
     /// Reverse map: surrogate u32 → original string doc_id.
     pub(super) surrogate_to_id: HashMap<u32, String>,
-    /// Next surrogate to assign on first sighting of a doc_id.
+    /// Next surrogate to assign on first sighting of a doc_id. It never decreases.
     pub(super) next_surrogate: u32,
     /// Reverse map: Origin global surrogate → Lite string doc_id.
     ///
@@ -141,6 +141,14 @@ pub struct FtsCollectionManager {
     pub(super) stale: HashSet<String>,
     /// Prepared statements of the open commit, not yet published or dropped.
     pub(super) staged: Vec<std::sync::Weak<super::prepared::StagedSurrogates>>,
+    /// Surrogates a collection rebuild reserved, by collection, until its replacement publishes.
+    ///
+    /// The candidate indexes are not live yet, so release keeps these mapped.
+    pub(super) reserved: HashMap<String, HashSet<u32>>,
+    /// Surrogates the indexes an open-time rebuild dropped held, by collection.
+    ///
+    /// The collection's replacement releases each one no index holds.
+    pub(super) orphaned: HashMap<String, HashSet<u32>>,
 }
 
 impl FtsCollectionManager {
@@ -160,10 +168,12 @@ impl FtsCollectionManager {
             governor,
             stale: HashSet::new(),
             staged: Vec::new(),
+            reserved: HashMap::new(),
+            orphaned: HashMap::new(),
         }
     }
 
-    /// Look up or allocate a dense surrogate for a string `doc_id`.
+    /// Look up or allocate a surrogate for a string `doc_id`.
     ///
     /// Returns the existing surrogate if `doc_id` has been indexed before,
     /// otherwise assigns the next sequential u32 and records the mapping
@@ -197,8 +207,8 @@ impl FtsCollectionManager {
 
     /// The string doc_id a surrogate from `key`'s postings stands for.
     ///
-    /// Surrogates are never released, so a posting whose surrogate has no
-    /// doc_id means the index and the surrogate maps disagree.
+    /// A surrogate is released only once no index holds it. A posting whose
+    /// surrogate has no doc_id means the index and the surrogate maps disagree.
     pub(super) fn doc_id_of(&self, collection: &str, s: Surrogate) -> Result<&str, LiteError> {
         self.surrogate_to_id
             .get(&s.0)
@@ -243,8 +253,10 @@ impl FtsCollectionManager {
     }
 
     /// Drop all FTS indexes for a collection (called on collection drop/truncate).
-    pub fn drop_collection(&mut self, collection: &str) {
-        self.remove_collection_postings(collection);
+    ///
+    /// Each id only the collection held is released.
+    pub fn drop_collection(&mut self, collection: &str) -> Result<(), LiteError> {
+        self.remove_collection_postings(collection)
     }
 
     // ── Checkpoint helpers (used by core.rs flush/restore) ────────────────────
@@ -263,13 +275,16 @@ impl FtsCollectionManager {
 
     /// Replace internal state from a restored checkpoint.  Called by
     /// `restore_fts_indices` when a valid checkpoint is found.
+    ///
+    /// The checkpoint keeps no text history. Each mapped id no restored index
+    /// holds live is released, and the counter keeps its value.
     pub(crate) fn load_checkpoint(
         &mut self,
         indices: HashMap<FtsIndexKey, FtsIndex<MemoryBackend>>,
         id_to_surrogate: HashMap<String, u32>,
         surrogate_to_id: HashMap<u32, String>,
         next_surrogate: u32,
-    ) {
+    ) -> Result<(), LiteError> {
         self.retained = indices
             .iter()
             .map(|(key, index)| {
@@ -290,6 +305,7 @@ impl FtsCollectionManager {
         // origin_surrogate_to_doc_id is not persisted across restarts because
         // origin surrogates are only relevant for the lifetime of a sync session;
         // FtsIndexDoc frames re-register the mapping on re-sync.
+        self.release_all_unheld()
     }
 }
 

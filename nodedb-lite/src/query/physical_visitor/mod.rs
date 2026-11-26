@@ -10,4 +10,6 @@ mod vector_write;
 
 pub(crate) use adapter::LiteDataPlaneVisitor;
 pub(crate) use adapter::execute_surrogate_scan;
-pub(crate) use vector_direct::{clear_collection_indexes, stage_collection_clear};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use vector_direct::clear_collection_indexes;
+pub(crate) use vector_direct::stage_collection_clear;

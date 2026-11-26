@@ -132,10 +132,16 @@ impl NodeDbLiteWasm {
         } else {
             Encryption::passphrase(passphrase)
         };
-        let storage = PagedbStorageOpfs::open_opfs(filename, worker_url, enc)
-            .await
-            .map_err(|e| JsError::new(&e.to_string()))?;
-        let db = NodeDbLite::open(storage)
+        let config = LiteConfig::default();
+        let storage = PagedbStorageOpfs::open_opfs_configured(
+            filename,
+            worker_url,
+            enc,
+            config.secure_delete,
+        )
+        .await
+        .map_err(|e| JsError::new(&e.to_string()))?;
+        let db = NodeDbLite::open_with_config(storage, config)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(Self {
@@ -168,9 +174,14 @@ impl NodeDbLiteWasm {
             Encryption::passphrase(passphrase)
         };
         let config = config_from_memory_mb(memory_mb);
-        let storage = PagedbStorageOpfs::open_opfs(filename, worker_url, enc)
-            .await
-            .map_err(|e| JsError::new(&e.to_string()))?;
+        let storage = PagedbStorageOpfs::open_opfs_configured(
+            filename,
+            worker_url,
+            enc,
+            config.secure_delete,
+        )
+        .await
+        .map_err(|e| JsError::new(&e.to_string()))?;
         let db = NodeDbLite::open_with_config(storage, config)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
@@ -211,9 +222,14 @@ impl NodeDbLiteWasm {
             corruption_policy: CorruptionPolicy::DiscardStoreAndRecreate,
             ..config_from_memory_mb(memory_mb)
         };
-        let storage = PagedbStorageOpfs::open_opfs(filename, worker_url, enc)
-            .await
-            .map_err(|e| JsError::new(&e.to_string()))?;
+        let storage = PagedbStorageOpfs::open_opfs_configured(
+            filename,
+            worker_url,
+            enc,
+            config.secure_delete,
+        )
+        .await
+        .map_err(|e| JsError::new(&e.to_string()))?;
         let db = NodeDbLite::open_with_config(storage, config)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;

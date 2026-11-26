@@ -29,7 +29,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         plan: &SqlPlan,
         permit: Option<&TextMutationPermit>,
     ) -> Result<QueryResult, LiteError> {
-        Ok(self
+        let mut result = self
             .execute_rows(
                 plan,
                 ExecutionContext {
@@ -38,7 +38,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 },
             )
             .await?
-            .result)
+            .result;
+        // The statement's rows leave here, so no working key goes with them.
+        super::visitor::working_keys::hide_working_columns(&mut result);
+        Ok(result)
     }
 
     pub(crate) async fn execute_rows(

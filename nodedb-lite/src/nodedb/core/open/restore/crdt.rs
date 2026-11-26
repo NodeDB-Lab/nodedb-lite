@@ -27,9 +27,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// index from persisted bitemporal flags, restores pending deltas, checks
     /// partial-flush safety, and deletes the legacy single-CSR checkpoint if
     /// present.
+    ///
+    /// `sync_enabled == false` opens in local-only mode: no pending delta is
+    /// restored, and `settle_crdt_mode` converts the store to rows.
     pub(in crate::nodedb::core::open) async fn restore_identity_and_crdt(
         storage: &Arc<S>,
         policy: crate::storage::corruption::CorruptionPolicy,
+        sync_enabled: bool,
     ) -> NodeDbResult<(CrdtEngine, crate::identity::LiteIdentity, ReplayedRows)> {
         // ── Load or create Lite identity (lite_id + epoch + peer id) ──
         //
@@ -39,7 +43,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // incarnation fences out writes from the previous one. The peer id
         // comes from the same record, which is what binds the identity every
         // local operation is authored under to the store holding them.
-        let lite_identity = crate::identity::LiteIdentity::load_or_create(&**storage)
+        let mut lite_identity = crate::identity::LiteIdentity::load_or_create(&**storage)
             .await
             .map_err(|e| {
                 // Preserve corruption typing so a corrupt identity read is
@@ -60,6 +64,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // collections stay intact instead of the whole engine resetting.
         let mut crdt = CrdtEngine::new(lite_identity.peer_id)
             .map_err(|e| NodeDbError::storage(format!("CRDT init failed: {e}")))?;
+        crdt.set_local_only(!sync_enabled);
         let snapshot_entries = storage
             .scan_prefix(Namespace::LoroState, CrdtEngine::snapshot_key_prefix())
             .await?;
@@ -258,16 +263,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
 
         // Restore pending deltas — prefer incremental entries over legacy bulk blob.
-        let incremental_entries = storage.scan_prefix(Namespace::Crdt, b"delta:").await?;
-
-        if !incremental_entries.is_empty() {
-            // Use incremental entries (append-only format).
-            crdt.restore_pending_deltas_incremental(&incremental_entries, policy.may_discard())
-                .map_err(|e| NodeDbError::segment_corrupted(e.to_string()))?;
-        } else if let Some(delta_bytes) = storage.get(Namespace::Crdt, META_CRDT_DELTAS).await? {
-            // Fall back to legacy bulk blob.
-            crdt.restore_pending_deltas(&delta_bytes)
-                .map_err(|error| NodeDbError::segment_corrupted(error.to_string()))?;
+        // Local-only mode restores none: `settle_crdt_mode` removes them.
+        if sync_enabled {
+            let incremental_entries = storage.scan_prefix(Namespace::Crdt, b"delta:").await?;
+            if !incremental_entries.is_empty() {
+                // Use incremental entries (append-only format).
+                crdt.restore_pending_deltas_incremental(&incremental_entries, policy.may_discard())
+                    .map_err(|e| NodeDbError::segment_corrupted(e.to_string()))?;
+            } else if let Some(delta_bytes) = storage.get(Namespace::Crdt, META_CRDT_DELTAS).await?
+            {
+                // Fall back to legacy bulk blob.
+                crdt.restore_pending_deltas(&delta_bytes)
+                    .map_err(|error| NodeDbError::segment_corrupted(error.to_string()))?;
+            }
         }
 
         // Partial flush safety: check if the last-flushed mutation_id matches.
@@ -304,6 +312,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 crdt.clear_pending_deltas();
             }
         }
+
+        // ── Load local-only rows and convert the store to the open mode ──
+        Self::settle_crdt_mode(storage, &mut crdt, &mut lite_identity, sync_enabled, policy)
+            .await?;
 
         // ── Delete legacy single-CSR checkpoint if present ──
         if storage

@@ -88,6 +88,11 @@ impl CrdtEngine {
             delta_writes: 0,
             snapshot_exports: AtomicU64::new(0),
             indexes: None,
+            local_only: false,
+            local_dirty: HashMap::new(),
+            local_revision: 0,
+            local_marked: std::collections::HashSet::new(),
+            local_rebuilt_ops: HashMap::new(),
         })
     }
 
@@ -316,6 +321,7 @@ impl CrdtEngine {
         collection: &str,
         from_version: &loro::VersionVector,
     ) -> Result<Vec<u8>, LiteError> {
+        self.check_history_available("ExportDelta")?;
         let Some(state) = self.states.get(collection) else {
             return Ok(Vec::new());
         };
@@ -336,6 +342,7 @@ impl CrdtEngine {
         document_id: &str,
         version: &loro::VersionVector,
     ) -> Result<Vec<u8>, LiteError> {
+        self.check_history_available("RestoreToVersion")?;
         if !self.states.contains_key(collection) {
             return Err(LiteError::from(nodedb_crdt::CrdtError::UnknownCollection(
                 collection.to_string(),
@@ -365,6 +372,7 @@ impl CrdtEngine {
         collection: &str,
         version: &loro::VersionVector,
     ) -> Result<(), LiteError> {
+        self.check_history_available("CompactAtVersion")?;
         self.check_preparation_lease(collection)?;
         let Some(state) = self.states.get_mut(collection) else {
             return Ok(());

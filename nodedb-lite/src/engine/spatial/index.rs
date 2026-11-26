@@ -157,6 +157,59 @@ impl SpatialIndexManager {
         self.end_document(collection, field, doc_id, next_system_ordinal());
     }
 
+    /// The live and ended entries of `doc_id` in every tree of `collection`.
+    pub fn document_entries(&self, collection: &str, doc_id: &str) -> usize {
+        self.indices
+            .iter()
+            .filter(|((tree_collection, _), _)| tree_collection == collection)
+            .map(|((_, field), tree)| {
+                let doc_key = (collection.to_string(), field.clone(), doc_id.to_string());
+                let live = usize::from(self.doc_to_entry.contains_key(&doc_key));
+                let ended = tree
+                    .history_rows()
+                    .ended
+                    .iter()
+                    .filter(|entry| entry.document_id == doc_id)
+                    .count();
+                live + ended
+            })
+            .sum()
+    }
+
+    /// Erase every entry of `doc_id` in every tree of `collection`: the live
+    /// entry with its start, and each ended entry. No cut reads the document
+    /// afterwards. Returns the entries erased.
+    pub fn purge_document(&mut self, collection: &str, doc_id: &str) -> usize {
+        let mut erased = 0;
+        for ((tree_collection, field), tree) in &mut self.indices {
+            if tree_collection != collection {
+                continue;
+            }
+            let doc_key = (tree_collection.clone(), field.clone(), doc_id.to_string());
+            if let Some(entry_id) = self.doc_to_entry.remove(&doc_key) {
+                self.entry_to_doc.remove(&entry_id);
+                if tree.forget(entry_id) {
+                    erased += 1;
+                }
+            }
+            let rows = tree.history_rows();
+            let ended = rows.ended.len();
+            let kept: Vec<_> = rows
+                .ended
+                .into_iter()
+                .filter(|entry| entry.document_id != doc_id)
+                .collect();
+            if kept.len() != ended {
+                erased += ended - kept.len();
+                tree.restore_history(nodedb_spatial::rtree::HistoryRows {
+                    live: rows.live,
+                    ended: kept,
+                });
+            }
+        }
+        erased
+    }
+
     /// End the entry `doc_id` holds in `field` at ordinal `sys_to`.
     fn end_document(&mut self, collection: &str, field: &str, doc_id: &str, sys_to: i64) {
         let doc_key = (

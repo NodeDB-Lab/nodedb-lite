@@ -5,10 +5,12 @@ use super::prepared::PreparedColumnarMutation;
 use super::segments::{
     columnar_err_to_lite, load_segment_bytes, remove_segment_bytes, store_segment_bytes,
 };
-use super::state::ColumnarEngine;
+use super::state::{CollectionState, ColumnarEngine, SegmentMeta};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
-use nodedb_columnar::DEFAULT_DELETE_RATIO_THRESHOLD;
+use nodedb_columnar::pk_index::RowLocation;
+use nodedb_columnar::{DEFAULT_DELETE_RATIO_THRESHOLD, DeleteBitmap, SegmentVersions};
+use nodedb_types::value::Value;
 
 /// Changes committed by one collection maintenance pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -105,6 +107,85 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 .segment_versions(segment_id)
                 .cloned()
                 .unwrap_or_default();
+            self.rewrite_segment(collection, state, &meta, &deletes, &versions)
+                .await?;
+            retired.push(meta.blob_id);
+        }
+        Ok(retired)
+    }
+
+    /// Erase every stored version of key `pk` of `collection`, history
+    /// included: each segment that holds one is rewritten without it.
+    ///
+    /// The memtable flushes first, so every version sits in a segment.
+    /// Delete the live row first. Returns the rows erased.
+    pub(crate) async fn erase_key(&self, collection: &str, pk: &Value) -> Result<u64, LiteError> {
+        self.flush_collection(collection).await?;
+        let mut prepared = self.prepare_mutation(collection).await?;
+        let pk_bytes = nodedb_columnar::pk_index::encode_pk(pk);
+        let state = &mut prepared.candidate;
+        let mut rows: Vec<RowLocation> = state.mutation.version_chains().get(&pk_bytes).to_vec();
+        rows.extend(state.mutation.closed_location(&pk_bytes));
+        rows.extend(state.mutation.pk_index().get(&pk_bytes).copied());
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut retired = Vec::new();
+        let mut erased = 0u64;
+        for meta in state.segments.clone() {
+            let segment_id = u64::from(meta.segment_id);
+            let mut doomed: Vec<u32> = rows
+                .iter()
+                .filter(|location| location.segment_id == segment_id)
+                .map(|location| location.row_index)
+                .collect();
+            doomed.sort_unstable();
+            doomed.dedup();
+            if doomed.is_empty() {
+                continue;
+            }
+            let mut deletes = state
+                .mutation
+                .delete_bitmap(segment_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut versions = state
+                .mutation
+                .segment_versions(segment_id)
+                .cloned()
+                .unwrap_or_default();
+            // A deleted row with no end is a purged row, which compaction drops.
+            for &row in &doomed {
+                deletes.mark_deleted(row);
+                versions.reopen(row);
+            }
+            self.rewrite_segment(collection, state, &meta, &deletes, &versions)
+                .await?;
+            retired.push(meta.blob_id);
+            erased = erased.saturating_add(u64::try_from(doomed.len()).unwrap_or(u64::MAX));
+        }
+        state.dirty = true;
+        let _retirement_lease = prepared.retain_lease();
+        self.commit_prepared(collection, prepared, &[]).await?;
+        for blob_id in retired {
+            remove_segment_bytes(self.storage.as_ref(), collection, blob_id).await?;
+        }
+        Ok(erased)
+    }
+
+    /// Rewrite segment `meta` of `state` without the rows `deletes` and
+    /// `versions` mark purged, and install the result. The caller retires
+    /// the old blob once the candidate commits.
+    async fn rewrite_segment(
+        &self,
+        collection: &str,
+        state: &mut CollectionState,
+        meta: &SegmentMeta,
+        deletes: &DeleteBitmap,
+        versions: &SegmentVersions,
+    ) -> Result<(), LiteError> {
+        let segment_id = u64::from(meta.segment_id);
+        {
             let bytes = load_segment_bytes(self.storage.as_ref(), collection, meta.blob_id)
                 .await?
                 .ok_or_else(|| LiteError::Storage {
@@ -117,14 +198,14 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 .map_err(columnar_err_to_lite)?;
             super::schema_witness::check_segment_witness(
                 collection,
-                &meta,
+                meta,
                 &reader,
                 state.profile_tag(),
             )?;
             let result = nodedb_columnar::compaction::compact_segment(
                 &bytes,
-                &deletes,
-                &versions,
+                deletes,
+                versions,
                 &meta.written_schema,
                 state.profile_tag(),
                 &self.memory,
@@ -158,8 +239,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                     .segments
                     .retain(|current| current.segment_id != meta.segment_id),
             }
-            retired.push(meta.blob_id);
         }
-        Ok(retired)
+        Ok(())
     }
 }

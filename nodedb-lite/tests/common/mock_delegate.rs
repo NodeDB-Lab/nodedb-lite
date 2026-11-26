@@ -29,6 +29,7 @@ pub struct MockDelegate {
     identity_changes: AtomicU64,
     peer_id_rotations: AtomicU64,
     refuse_rows: AtomicBool,
+    refuse_imports: AtomicBool,
     kv_pending: std::sync::Mutex<Vec<(Vec<u8>, PendingKvWrite)>>,
     kv_in_flight: std::sync::Mutex<Vec<u64>>,
     kv_retired: std::sync::Mutex<Vec<u64>>,
@@ -80,6 +81,7 @@ impl MockDelegate {
             identity_changes: AtomicU64::new(0),
             peer_id_rotations: AtomicU64::new(0),
             refuse_rows: AtomicBool::new(false),
+            refuse_imports: AtomicBool::new(false),
             kv_pending: std::sync::Mutex::new(Vec::new()),
             kv_in_flight: std::sync::Mutex::new(Vec::new()),
             kv_retired: std::sync::Mutex::new(Vec::new()),
@@ -154,6 +156,11 @@ impl MockDelegate {
     /// Make `apply_remote_row` refuse every row with a serialization error.
     pub fn refuse_rows(&self) {
         self.refuse_rows.store(true, Ordering::Relaxed);
+    }
+
+    /// Make `import_remote` refuse every delta with a storage error.
+    pub fn refuse_imports(&self) {
+        self.refuse_imports.store(true, Ordering::Relaxed);
     }
 
     /// Queue KV writes for the push loop, as `(durable_key, write)` pairs.
@@ -310,11 +317,17 @@ impl SyncDelegate for MockDelegate {
         collection: &str,
         data: &[u8],
         _row_intervals: &[nodedb_types::sync::wire::RowValidInterval],
-    ) {
+    ) -> Result<(), nodedb_types::error::NodeDbError> {
+        if self.refuse_imports.load(Ordering::Relaxed) {
+            return Err(nodedb_types::error::NodeDbError::storage(
+                "mock refuses every delta",
+            ));
+        }
         self.imported
             .lock()
             .expect("imported lock")
             .push((collection.to_string(), data.to_vec()));
+        Ok(())
     }
     async fn apply_shape_snapshot(
         &self,

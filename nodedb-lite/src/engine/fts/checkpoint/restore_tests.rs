@@ -52,12 +52,14 @@ fn check_restored(restored: RestoredFts) {
     );
     assert!(index.get_collection_fuzzy(0, 0, "a").unwrap());
     let mut manager = FtsCollectionManager::new(test_governor());
-    manager.load_checkpoint(
-        restored.indices,
-        restored.id_to_surrogate,
-        restored.surrogate_to_id,
-        restored.next_surrogate,
-    );
+    manager
+        .load_checkpoint(
+            restored.indices,
+            restored.id_to_surrogate,
+            restored.surrogate_to_id,
+            restored.next_surrogate,
+        )
+        .unwrap();
     let params = TextSearchParams::default();
     assert_eq!(
         manager.search("a", "b", "Datenbank", 10, &params).unwrap()[0].doc_id,
@@ -83,7 +85,7 @@ fn check_restored(restored: RestoredFts) {
             .doc_id,
         "unicode"
     );
-    manager.drop_collection("a");
+    manager.drop_collection("a").unwrap();
     assert_eq!(
         manager
             .search("a:b", "", "neighbortoken", 10, &params)
@@ -217,7 +219,7 @@ async fn complete_replacement_retires_absent_indexes_and_terms() {
     let storage = KvOnly::new().await;
     let mut manager = source_manager();
     capture(&storage, &manager).await;
-    manager.drop_collection("a");
+    manager.drop_collection("a").unwrap();
     manager
         .index_document("a:b", "right", "replacementtoken")
         .unwrap();
@@ -259,4 +261,132 @@ async fn trusted_catalog_requires_its_metadata_and_postings() {
     restore_fts_with_mode(&storage, test_governor(), false)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn released_surrogates_round_trip_as_gaps() {
+    let storage = KvOnly::new().await;
+    let mut manager = FtsCollectionManager::new(test_governor());
+    for (id, text) in [("a", "alpha"), ("b", "beta"), ("c", "gamma")] {
+        let body = Value::Object(HashMap::from([("body".into(), Value::String(text.into()))]));
+        let (prepared, _) = manager
+            .prepare_collection_documents("docs", &[(id, Some(body))], nodedb_fts::UNVERSIONED)
+            .unwrap();
+        manager.publish_collection_documents(prepared).unwrap();
+    }
+    let (prepared, _) = manager
+        .prepare_collection_documents("docs", &[("b", None)], nodedb_fts::UNVERSIONED)
+        .unwrap();
+    manager.publish_collection_documents(prepared).unwrap();
+    capture(&storage, &manager).await;
+
+    let restored = restore_fts(&storage, test_governor()).await.unwrap();
+    assert_eq!(
+        restored.id_to_surrogate,
+        HashMap::from([("a".to_owned(), 1), ("c".to_owned(), 3)])
+    );
+    assert_eq!(restored.next_surrogate, 4);
+    let mut reopened = FtsCollectionManager::new(test_governor());
+    reopened
+        .load_checkpoint(
+            restored.indices,
+            restored.id_to_surrogate,
+            restored.surrogate_to_id,
+            restored.next_surrogate,
+        )
+        .unwrap();
+    let params = TextSearchParams::default();
+    assert_eq!(
+        reopened
+            .search("docs", "body", "gamma", 10, &params)
+            .unwrap()[0]
+            .doc_id,
+        "c"
+    );
+    assert!(
+        reopened
+            .search("docs", "", "beta", 10, &params)
+            .unwrap()
+            .is_empty()
+    );
+    let body = Value::Object(HashMap::from([(
+        "body".into(),
+        Value::String("beta".into()),
+    )]));
+    let (prepared, _) = reopened
+        .prepare_collection_documents("docs", &[("b", Some(body))], nodedb_fts::UNVERSIONED)
+        .unwrap();
+    reopened.publish_collection_documents(prepared).unwrap();
+    let (_, ids, next) = reopened.checkpoint_data();
+    assert_eq!(ids["b"], 4, "a released number is never reused");
+    assert_eq!(next, 5);
+}
+
+#[tokio::test]
+async fn surrogate_maps_outside_the_counter_are_refused() {
+    for (ids, next) in [
+        (vec![("a".to_owned(), 1u32)], 0u32),
+        (vec![("a".to_owned(), 3)], 3),
+        (vec![("a".to_owned(), 0)], 3),
+        (vec![("a".to_owned(), 1), ("b".to_owned(), 1)], 3),
+    ] {
+        let storage = KvOnly::new().await;
+        let state = FtsSurrogateState {
+            id_to_surrogate: ids,
+            next_surrogate: next,
+        };
+        storage
+            .put(
+                Namespace::Fts,
+                SURROGATES_KEY,
+                &zerompk::to_msgpack_vec(&state).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            restore_fts_with_mode(&storage, test_governor(), false)
+                .await
+                .is_err(),
+            "next {next}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_id_held_only_by_history_leaves_on_restore() {
+    let storage = KvOnly::new().await;
+    let mut manager = FtsCollectionManager::new(test_governor());
+    let body =
+        |text: &str| Value::Object(HashMap::from([("body".into(), Value::String(text.into()))]));
+    for (id, row, ordinal) in [
+        ("live", Some(body("alpha")), 10),
+        ("ended", Some(body("beta")), 10),
+        ("ended", None, 20),
+    ] {
+        let (prepared, _) = manager
+            .prepare_collection_documents("docs", &[(id, row)], ordinal)
+            .unwrap();
+        manager.publish_collection_documents(prepared).unwrap();
+    }
+    let (_, ids, next) = manager.checkpoint_data();
+    assert!(
+        ids.contains_key("ended"),
+        "the ended version holds the id before the flush"
+    );
+    capture(&storage, &manager).await;
+
+    let restored = restore_fts(&storage, test_governor()).await.unwrap();
+    let mut reopened = FtsCollectionManager::new(test_governor());
+    reopened
+        .load_checkpoint(
+            restored.indices,
+            restored.id_to_surrogate,
+            restored.surrogate_to_id,
+            restored.next_surrogate,
+        )
+        .unwrap();
+    let (_, ids, restored_next) = reopened.checkpoint_data();
+    assert!(!ids.contains_key("ended"));
+    assert!(ids.contains_key("live"));
+    assert_eq!(restored_next, next, "the counter keeps its value");
 }

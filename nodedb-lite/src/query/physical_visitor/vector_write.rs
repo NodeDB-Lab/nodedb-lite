@@ -106,6 +106,7 @@ async fn insert_admitted<S: StorageEngine>(
                 id: doc_id,
                 vector: embedding,
             }],
+            #[cfg(not(target_arch = "wasm32"))]
             Vec::new(),
         )
         .await?;
@@ -232,7 +233,14 @@ async fn detach<S: StorageEngine>(
     } else {
         Vec::new()
     };
-    commit.commit(engine, changes, Vec::new()).await?;
+    commit
+        .commit(
+            engine,
+            changes,
+            #[cfg(not(target_arch = "wasm32"))]
+            Vec::new(),
+        )
+        .await?;
     Ok(had_node || had_row)
 }
 

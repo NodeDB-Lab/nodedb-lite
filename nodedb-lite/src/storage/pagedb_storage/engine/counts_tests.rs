@@ -14,7 +14,7 @@ async fn open(vfs: MemVfs) -> PagedbStorage<MemVfs> {
         [0; 32],
         4096,
         RealmId::new([0; 16]),
-        lite_open_options(),
+        lite_open_options(false),
     )
     .await
     .unwrap();

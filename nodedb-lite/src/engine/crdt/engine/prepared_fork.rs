@@ -65,6 +65,7 @@ impl PreparedCrdtUnit {
             live_ids: self.live_ids.clone(),
             sync: self.sync,
             valid: true,
+            fresh_ops: self.fresh_ops,
         })
     }
 }

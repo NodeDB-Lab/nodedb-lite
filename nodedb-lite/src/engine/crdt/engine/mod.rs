@@ -8,6 +8,8 @@
 //! - Delta persistence: save/load unsent deltas to `StorageEngine`
 //! - Vector clock: local version tracking for sync handshake
 //! - History compaction: periodic Loro GC to prevent unbounded growth
+//! - Local-only mode: with sync disabled, no delta queue, one stored row per
+//!   document, and documents rebuilt without history
 //!
 //! Every mutation on Lite (vector insert, graph edge, document put) flows
 //! through this engine. It wraps each as a Loro operation, generating a
@@ -22,6 +24,10 @@ mod index_hook;
 mod lifecycle;
 mod list_ops;
 mod live_ids;
+mod local_only;
+mod local_plan;
+pub(crate) mod local_resync;
+pub(crate) mod local_rows;
 mod maintenance;
 mod mutate;
 mod pending;
@@ -31,7 +37,9 @@ mod prepared_fork;
 mod prepared_import;
 mod prepared_interval;
 mod prepared_persist;
+mod prepared_purge;
 mod prepared_reject;
+mod purge_clear;
 mod queue_tracking;
 mod read;
 mod reserved_fields;
@@ -41,7 +49,7 @@ mod row_write;
 pub mod types;
 
 pub(crate) use bound::{BoundPreparedCrdtCommit, PublishedCrdtLease};
-pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind};
+pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind, LocalRowWrite};
 pub use forget::ForgottenCollection;
 pub use lifecycle::TrackedImport;
 pub use prepared::PreparedCrdtUnit;

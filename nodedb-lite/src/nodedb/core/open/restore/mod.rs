@@ -9,6 +9,7 @@
 //! instead of serving a half-restored index.
 
 mod crdt;
+mod crdt_mode;
 mod csr;
 mod fts;
 mod hnsw;

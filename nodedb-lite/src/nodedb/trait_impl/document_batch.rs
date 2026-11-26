@@ -160,6 +160,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
 
             let mut mutations: Vec<(VectorIndexKey, Vec<VectorSourceMutation>)> = Vec::new();
+            #[cfg(not(target_arch = "wasm32"))]
             let mut outbound = Vec::new();
             for item in items {
                 let Some(emb) = nonempty_embedding(item) else {
@@ -182,6 +183,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     Some((_, list)) => list.push(mutation),
                     None => mutations.push((key, vec![mutation])),
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 outbound.push(crate::query::vector_source::outbound_insert(
                     item.vector_collection,
                     item.id,
@@ -211,9 +213,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .native_queues
                     .push(crate::storage::prepared_outbound::PreparedOutboundBatch::Vector(batch));
             }
-            // Lite on wasm keeps no vector outbound queue.
-            #[cfg(target_arch = "wasm32")]
-            let _ = outbound;
             let (writes, publications, lease) = vectors.into_parts();
             source.writes.extend(writes);
             source.retained_guards.push(Box::new(lease));

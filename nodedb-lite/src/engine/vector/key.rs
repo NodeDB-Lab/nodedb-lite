@@ -68,6 +68,12 @@ impl VectorIndexKey {
     pub(crate) fn config_key(&self) -> Result<Vec<u8>, LiteError> {
         Ok(format!("vc:{}", self.storage_name()?).into_bytes())
     }
+
+    /// The row naming this index's vector segments that no graph head references.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn segment_ledger_key(&self) -> Result<Vec<u8>, LiteError> {
+        Ok(format!("vseg:{}", self.storage_name()?).into_bytes())
+    }
 }
 
 impl std::fmt::Display for VectorIndexKey {

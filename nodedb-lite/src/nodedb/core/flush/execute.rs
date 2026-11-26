@@ -6,6 +6,7 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::crdt::engine::local_rows::local_collection_key;
 use crate::engine::crdt::{CrdtEngine, CrdtWriteKind};
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::lock_ext::LockExt;
@@ -175,7 +176,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
 
         let mut jobs = self.stage_indexes(&mut ops)?;
-        super::segments::write_vector_backings(self.storage.as_ref(), &mut jobs).await?;
+        super::segments::write_vector_backings(self.storage.as_ref(), &mut jobs, &mut ops).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let vector_heads: Vec<_> = jobs.vectors.iter().map(|(key, _)| key.clone()).collect();
         self.storage
             .batch_write(&ops)
             .await
@@ -194,6 +197,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         self.query_engine.indexes.mark_flushed(index_flush);
         super::segments::publish_vectors(&self.vector_state, &mut jobs);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        super::segments::retire_vector_backings(self.storage.as_ref(), &vector_heads).await?;
         #[cfg(not(target_arch = "wasm32"))]
         super::segments::write_segments(self.storage.as_ref(), jobs).await?;
         #[cfg(target_arch = "wasm32")]
@@ -280,7 +285,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-/// Append the existing CRC-wrapped CRDT checkpoint or update encoding.
+/// Append a CRDT state write: a CRC-wrapped checkpoint or update, or the
+/// CRC-wrapped rows of a local-only collection.
 pub(crate) fn append_crdt_state_write(
     ops: &mut Vec<WriteOp>,
     write: &crate::engine::crdt::CrdtWrite,
@@ -304,6 +310,28 @@ pub(crate) fn append_crdt_state_write(
             key: CrdtEngine::state_delta_key_for(&write.collection, *seq),
             value: crate::storage::checksum::wrap(&write.bytes),
         }),
+        CrdtWriteKind::Rows { marker } => {
+            if *marker {
+                ops.push(WriteOp::Put {
+                    ns: Namespace::LoroState,
+                    key: local_collection_key(&write.collection),
+                    value: Vec::new(),
+                });
+            }
+            for row in &write.rows {
+                ops.push(match &row.body {
+                    Some(body) => WriteOp::Put {
+                        ns: Namespace::LoroState,
+                        key: row.key.clone(),
+                        value: crate::storage::checksum::wrap(body),
+                    },
+                    None => WriteOp::Delete {
+                        ns: Namespace::LoroState,
+                        key: row.key.clone(),
+                    },
+                });
+            }
+        }
     }
 }
 

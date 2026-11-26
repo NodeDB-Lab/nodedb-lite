@@ -77,6 +77,20 @@ impl PagedbStorage<pagedb::vfs::opfs::OpfsVfs> {
         worker_url: &str,
         encryption: Encryption,
     ) -> Result<Self, LiteError> {
+        Self::open_opfs_configured(db_name, worker_url, encryption, false).await
+    }
+
+    /// [`Self::open_opfs`] with pagedb's `secure_delete` set to
+    /// `secure_delete`, as `LiteConfig::secure_delete` names it.
+    ///
+    /// OPFS has no hard links, so a replaced `main.db` image is not wiped.
+    /// Compaction still blanks the free pages nothing reads before the rename.
+    pub async fn open_opfs_configured(
+        db_name: &str,
+        worker_url: &str,
+        encryption: Encryption,
+        secure_delete: bool,
+    ) -> Result<Self, LiteError> {
         validate_opfs_db_name(db_name)?;
 
         let realm = RealmId::new([0u8; 16]);
@@ -91,7 +105,7 @@ impl PagedbStorage<pagedb::vfs::opfs::OpfsVfs> {
         // forwarded into Db::open below. OpfsVfs::clone is cheap (Arc clone).
         let kek = crate::storage::encryption::resolve_kek_opfs(&encryption, &vfs.clone()).await?;
 
-        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options())
+        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options(secure_delete))
             .await
             .map_err(|e| match e {
                 // Typed as corruption rather than a worker failure so the

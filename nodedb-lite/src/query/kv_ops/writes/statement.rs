@@ -89,6 +89,45 @@ pub(crate) async fn declared_columns<S: StorageEngine>(
         .unwrap_or_default())
 }
 
+/// The row keys a read of KV collection `collection` carries its declared
+/// columns under, each beside its declared name, in schema order. The
+/// primary key column reads the stored key under `key`. Without a schema
+/// the row holds `key` and the declared fields. `None` when `collection` is
+/// not a KV collection.
+pub(crate) async fn declared_row_keys<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+) -> Result<Option<Vec<(String, String)>>, LiteError> {
+    let Some(meta) = collection_meta(engine, collection).await? else {
+        return Ok(None);
+    };
+    if meta.collection_type != "kv" {
+        return Ok(None);
+    }
+    let columns = match declared_schema(collection, &meta)? {
+        Some(columns) => columns
+            .into_iter()
+            .map(|column| {
+                let key = if column.primary_key {
+                    "key".to_string()
+                } else {
+                    column.name.clone()
+                };
+                (key, column.name)
+            })
+            .collect(),
+        None => std::iter::once(("key".to_string(), "key".to_string()))
+            .chain(
+                meta.fields
+                    .into_iter()
+                    .filter(|(name, _)| name != "key")
+                    .map(|(name, _)| (name.clone(), name)),
+            )
+            .collect(),
+    };
+    Ok(Some(columns))
+}
+
 async fn source_columns<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,

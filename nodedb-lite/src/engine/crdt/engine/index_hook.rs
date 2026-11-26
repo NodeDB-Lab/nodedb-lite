@@ -72,7 +72,7 @@ impl CrdtEngine {
 
     /// Bring the index entries of `doc_ids` in line with their current rows.
     /// A row that does not read as a document is a `DataException`, and no
-    /// entry changes.
+    /// entry changes. In local-only mode each row is also marked for storage.
     pub(in crate::engine::crdt) fn sync_indexes<'a>(
         &mut self,
         collection: &str,
@@ -82,6 +82,7 @@ impl CrdtEngine {
         for id in &ids {
             self.reconcile_live_id(collection, id);
         }
+        self.mark_rows_dirty(collection, ids.iter().copied());
         match &self.indexes {
             Some(catalog) => catalog.resync(collection, ids, |id| self.current_row(collection, id)),
             None => Ok(()),

@@ -295,3 +295,47 @@ async fn staleness_tracking() {
     let lag = htap.lag_ms("telemetry_report");
     assert!(lag < 1000, "lag should be minimal: {lag}ms");
 }
+
+/// A purge of a strict row removes its replica from the materialized view.
+#[tokio::test]
+async fn purge_removes_the_row_from_the_materialized_view() {
+    let db = open_db().await;
+    db.execute_sql(
+        "CREATE COLLECTION accounts (
+            id BIGINT NOT NULL PRIMARY KEY,
+            name TEXT NOT NULL
+        ) WITH storage = 'strict'",
+        &[],
+    )
+    .await
+    .unwrap();
+    db.execute_sql("CREATE MATERIALIZED VIEW account_view FROM accounts", &[])
+        .await
+        .unwrap();
+    for (id, name) in [(1, "purged-marker"), (2, "kept")] {
+        db.strict_insert(
+            "accounts",
+            &[Value::Integer(id), Value::String(name.into())],
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(db.columnar_engine().row_count("account_view").unwrap(), 2);
+
+    let outcome = db.document_purge("accounts", "1").await.unwrap();
+    assert!(outcome.removed_anything(), "{outcome:?}");
+
+    assert_eq!(db.columnar_engine().row_count("account_view").unwrap(), 1);
+    let rows = db
+        .execute_sql("SELECT name FROM account_view", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::String("kept".into())]]);
+    let source = db
+        .execute_sql("SELECT name FROM accounts", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(source, vec![vec![Value::String("kept".into())]]);
+}

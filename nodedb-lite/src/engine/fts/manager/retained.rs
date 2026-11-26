@@ -476,7 +476,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        manager.publish_replacement(candidate);
+        manager.publish_replacement(candidate).unwrap();
         assert_eq!(
             manager
                 .search("docs", "body", "word11", 100, &TextSearchParams::default())

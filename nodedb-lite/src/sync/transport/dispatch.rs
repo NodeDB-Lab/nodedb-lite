@@ -271,12 +271,28 @@ pub(super) async fn dispatch_frame(
                     // dispatch path does not own the sink.
                     client.set_pending_resync(resync).await;
                 }
-                if !delta.delta.is_empty() {
+                let imported = if delta.delta.is_empty() {
+                    Ok(())
+                } else {
                     delegate
                         .import_remote(&delta.collection, &delta.delta, &delta.row_intervals)
-                        .await;
+                        .await
+                };
+                match imported {
+                    Ok(()) => client.handle_shape_delta(&delta).await,
+                    // The delta stays unacknowledged. Origin's resync brings the collection back.
+                    Err(error) => {
+                        let queued = client.request_import_resync(&delta).await;
+                        tracing::warn!(
+                            shape_id = %delta.shape_id,
+                            collection = %delta.collection,
+                            lsn = delta.lsn,
+                            resync_queued = queued,
+                            %error,
+                            "remote delta import failed; requesting a collection resync"
+                        );
+                    }
                 }
-                client.handle_shape_delta(&delta).await;
             }
         }
         SyncMessageType::VectorClockSync => {

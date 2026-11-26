@@ -21,7 +21,7 @@ async fn open(path: &std::path::Path) -> Arc<NodeDbLite<PagedbStorageDefault>> {
         storage,
         LiteConfig {
             auto_flush_ms: 0,
-            sync_enabled: false,
+            sync_enabled: true,
             ..LiteConfig::default()
         },
     )

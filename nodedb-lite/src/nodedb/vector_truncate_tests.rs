@@ -257,14 +257,14 @@ async fn resetting_retained_tombstones_preserves_source_until_source_commit() {
         .await
         .unwrap();
     db.flush().await.unwrap();
-    assert_eq!(
+    // The flush commits a head at the new stamp. No head references the old
+    // segment after that, so the flush retires it.
+    assert!(
         storage
             .open_vector_segment(&old_backing)
             .await
             .unwrap()
-            .unwrap()
-            .get_vector(0),
-        Some([2.0, 3.0].as_slice())
+            .is_none()
     );
     drop(db);
     let db = NodeDbLite::open_with_config(storage, config).await.unwrap();

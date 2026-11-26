@@ -10,11 +10,14 @@ pub(crate) mod graph_edges;
 pub mod graph_rag;
 mod health;
 pub(crate) mod lock_ext;
+mod purge;
+mod remote_row;
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
 mod sync_delegate;
 mod trait_impl;
 
+pub use crate::query::document_ops::purge::PurgeOutcome;
 pub use collection::{CollectionMeta, TransactionOp};
 pub use core::kv_local::KvLocalState;
 pub use core::{NodeDbLite, SyncGate};
@@ -22,6 +25,7 @@ pub use diagnostic::DiagnosticDump;
 pub use graph_rag::{GraphRagParams, HybridSearchParams};
 pub use health::{HealthStatus, OverallStatus};
 pub(crate) use lock_ext::LockExt;
+pub use remote_row::RemoteRow;
 pub use session::{LiteSession, Transaction, TxnStatus};
 pub use trait_impl::BatchItem;
 

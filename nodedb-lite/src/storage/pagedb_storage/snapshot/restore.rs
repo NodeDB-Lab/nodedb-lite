@@ -21,15 +21,20 @@ impl PagedbStorageDefault {
         source: &Path,
         destination: &Path,
         encryption: Encryption,
+        secure_delete: bool,
     ) -> Result<Self, LiteError> {
         let descriptor = SnapshotDescriptor::read(source)?;
         let source_key = descriptor.source_key(&encryption)?;
         let mut ownership = OwnedDirectory::claim(destination, true)?;
         let result = async {
-            let restored =
-                Db::<TokioVfs>::restore_from(source, destination, lite_open_options(), *source_key)
-                    .await
-                    .map_err(LiteError::from)?;
+            let restored = Db::<TokioVfs>::restore_from(
+                source,
+                destination,
+                lite_open_options(secure_delete),
+                *source_key,
+            )
+            .await
+            .map_err(LiteError::from)?;
             let destination_key: Zeroizing<[u8; 32]> = match &encryption {
                 Encryption::Passphrase {
                     passphrase,
@@ -51,14 +56,19 @@ impl PagedbStorageDefault {
                 .map_err(LiteError::from)?;
             ownership.preserve();
             drop(writer);
-            Self::open(destination, encryption)
-                .await
-                .map_err(|error| LiteError::Storage {
-                    detail: format!(
-                        "snapshot writable fork remains at {} but storage reopen returned: {error}",
-                        destination.display()
-                    ),
-                })
+            Self::open_configured(
+                destination,
+                encryption,
+                crate::storage::corruption::CorruptionPolicy::FailClosed,
+                secure_delete,
+            )
+            .await
+            .map_err(|error| LiteError::Storage {
+                detail: format!(
+                    "snapshot writable fork remains at {} but storage reopen returned: {error}",
+                    destination.display()
+                ),
+            })
         }
         .await;
         result.map_err(|primary| ownership.cleanup_error(primary))

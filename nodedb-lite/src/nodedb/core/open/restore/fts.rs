@@ -43,7 +43,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 restored.id_to_surrogate,
                 restored.surrogate_to_id,
                 restored.next_surrogate,
-            );
+            )?;
         }
         mgr.ensure_declaration_indices()?;
         Ok((mgr, complete))

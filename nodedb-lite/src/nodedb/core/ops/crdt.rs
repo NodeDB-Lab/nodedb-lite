@@ -10,12 +10,12 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::nodedb::RemoteRow;
 use crate::nodedb::core::types::{NodeDbLite, SyncGate};
 use crate::nodedb::lock_ext::LockExt;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::remote_intervals;
 use crate::storage::engine::StorageEngine;
-use crate::sync::RemoteRow;
 use nodedb_types::sync::wire::RowValidInterval;
 
 use super::remote_edges::{check_remote_edge_key, remote_edge_tuple};
@@ -31,8 +31,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         *slot = Some(gate);
     }
 
-    /// Whether a document write may be synced. Defaults to `true` when no gate is
-    /// installed (sync-everything, the prior behavior).
+    /// Whether a document write may be synced. `true` when no gate is
+    /// installed.
+    ///
+    /// The CRDT engine applies the store's mode on top of this answer. In
+    /// local-only mode (`sync_enabled == false`) no write queues a delta,
+    /// whatever the gate returns.
     pub(crate) fn should_sync_doc(
         &self,
         collection: &str,

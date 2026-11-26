@@ -51,6 +51,23 @@ async fn the_driving_task_is_refused_a_write_outside_the_block() {
 }
 
 #[tokio::test]
+async fn the_driving_task_is_refused_a_compaction_inside_the_block() {
+    let db = open_mem().await;
+    seed(&db).await;
+    let mut session = db.session();
+    run(&mut session, "BEGIN").await;
+    run(&mut session, "INSERT INTO docs (id, n) VALUES ('c', 3)").await;
+    let error = db
+        .compact()
+        .await
+        .expect_err("a compaction from the driving task would wait for the block");
+    assert!(error.to_string().contains(REFUSAL), "{error}");
+    assert_eq!(sqlstate(&error), "25000");
+    run(&mut session, "COMMIT").await;
+    db.compact().await.expect("compact after the block ends");
+}
+
+#[tokio::test]
 async fn a_second_block_on_the_driving_task_is_refused() {
     let db = open_mem().await;
     seed(&db).await;

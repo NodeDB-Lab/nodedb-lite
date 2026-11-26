@@ -168,8 +168,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // ── Restore Lite identity + CRDT state (snapshots, bitemporal
         // backfill, pending deltas, partial-flush safety, legacy CSR cleanup) ──
-        let (crdt, lite_identity, replayed_rows) =
-            Self::restore_identity_and_crdt(&storage, config.corruption_policy).await?;
+        let (crdt, lite_identity, replayed_rows) = Self::restore_identity_and_crdt(
+            &storage,
+            config.corruption_policy,
+            config.sync_enabled,
+        )
+        .await?;
 
         // ── Restore per-collection CSR indices ──
         let graph_memory = nodedb_mem::ScopedMemory::new(

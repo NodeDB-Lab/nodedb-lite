@@ -152,6 +152,24 @@ impl HtapBridge {
         Ok(())
     }
 
+    /// Erase key `pk` from each materialized view of `source`: the current
+    /// row and every stored version of it. Returns the view rows erased.
+    pub async fn erase<S: StorageEngine>(
+        &self,
+        source: &str,
+        pk: &Value,
+        columnar: &ColumnarEngine<S>,
+    ) -> Result<u64, LiteError> {
+        let targets = self.views_for_source(source);
+        let stamp = crate::runtime::next_system_ordinal();
+        let mut erased = 0u64;
+        for target in targets {
+            columnar.delete(&target.target, pk, stamp).await?;
+            erased = erased.saturating_add(columnar.erase_key(&target.target, pk).await?);
+        }
+        Ok(erased)
+    }
+
     /// Get the replication lag in milliseconds for a materialized view.
     pub fn lag_ms(&self, target: &str) -> u64 {
         self.view_by_target(target)

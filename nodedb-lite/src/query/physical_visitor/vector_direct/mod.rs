@@ -14,7 +14,9 @@ mod truncate;
 mod write;
 
 pub(crate) use mutate::vector_direct_mutation;
-pub(crate) use truncate::{clear_collection_indexes, configured_buckets, stage_collection_clear};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use truncate::clear_collection_indexes;
+pub(crate) use truncate::{configured_buckets, stage_collection_clear};
 pub(crate) use write::{DirectWriteArgs, vector_direct_batch};
 
 #[cfg(test)]

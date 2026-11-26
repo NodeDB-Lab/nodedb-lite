@@ -89,6 +89,8 @@ impl FtsCollectionManager {
 
     /// [`Self::remove_document_fields`] as a write at system-time ordinal
     /// `ordinal`: each removed text ends there.
+    ///
+    /// The id is then released when no index of any collection holds it.
     pub fn remove_document_fields_at(
         &mut self,
         collection: &str,
@@ -98,7 +100,7 @@ impl FtsCollectionManager {
         for key in self.collection_keys(collection) {
             self.retract(collection, &key, doc_id, ordinal)?;
         }
-        Ok(())
+        self.release_id(doc_id)
     }
 
     // ── Whole-document index ──────────────────────────────────────────────────
@@ -125,8 +127,11 @@ impl FtsCollectionManager {
     }
 
     /// Remove a document from the whole-document index.
+    ///
+    /// The id is then released when no index of any collection holds it.
     pub fn remove_document(&mut self, collection: &str, doc_id: &str) -> Result<(), LiteError> {
-        self.retract(collection, &index_key(collection, ""), doc_id, UNVERSIONED)
+        self.retract(collection, &index_key(collection, ""), doc_id, UNVERSIONED)?;
+        self.release_id(doc_id)
     }
 
     // ── Per-field index ───────────────────────────────────────────────────────
@@ -155,6 +160,8 @@ impl FtsCollectionManager {
     }
 
     /// Remove a document's entry from the `field` index of a collection.
+    ///
+    /// The id is then released when no index of any collection holds it.
     pub fn remove_field(
         &mut self,
         collection: &str,
@@ -166,7 +173,16 @@ impl FtsCollectionManager {
             &index_key(collection, field),
             doc_id,
             UNVERSIONED,
-        )
+        )?;
+        self.release_id(doc_id)
+    }
+
+    /// Release the mapping of `doc_id` when no index of any collection holds it.
+    fn release_id(&mut self, doc_id: &str) -> Result<(), LiteError> {
+        match self.lookup_surrogate(doc_id) {
+            Some(surrogate) => self.release_unheld(HashSet::from([surrogate.0])),
+            None => Ok(()),
+        }
     }
 
     // ── Shared primitives ─────────────────────────────────────────────────────

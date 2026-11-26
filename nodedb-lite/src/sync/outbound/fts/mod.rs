@@ -14,6 +14,7 @@ mod ordering_tests;
 mod prepared;
 #[cfg(test)]
 mod prepared_tests;
+mod purge;
 mod recovery;
 #[cfg(test)]
 mod source_publication_tests;

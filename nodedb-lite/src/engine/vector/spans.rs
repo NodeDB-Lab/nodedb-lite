@@ -129,6 +129,15 @@ impl IndexSpans {
         dropped
     }
 
+    /// Drop every span of `doc_id`, so no cut reads its nodes.
+    ///
+    /// Returns the spans dropped.
+    pub fn forget_doc(&mut self, doc_id: &str) -> usize {
+        let before = self.spans.len();
+        self.spans.retain(|_, span| span.doc_id != doc_id);
+        before - self.spans.len()
+    }
+
     pub(crate) fn memory_usage_bytes(&self) -> usize {
         self.spans.capacity() * (std::mem::size_of::<(u32, NodeSpan)>() + 1)
             + self
@@ -156,6 +165,21 @@ impl IndexSpans {
             .collect();
         entries.sort_unstable_by_key(|e| e.0);
         entries
+    }
+
+    /// The spans renumbered by a compaction map: `map[old]` is the new
+    /// node, or `u32::MAX` for a removed node. A span of a removed node or
+    /// of a node past the map drops.
+    pub(crate) fn remapped(&self, map: &[u32]) -> Self {
+        let spans = self
+            .spans
+            .iter()
+            .filter_map(|(&node, span)| {
+                let new = *map.get(node as usize)?;
+                (new != u32::MAX).then(|| (new, span.clone()))
+            })
+            .collect();
+        Self { spans }
     }
 
     pub(crate) fn from_entries(entries: Vec<PersistedSpan>) -> Self {
@@ -236,6 +260,22 @@ impl VectorSpans {
     }
 
     /// Every span, ordered by index key then node, for a checkpoint.
+    /// [`IndexSpans::forget_doc`] in index `index_key`. Returns the spans dropped.
+    pub fn forget_doc(
+        &mut self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        doc_id: &str,
+    ) -> usize {
+        let Some(spans) = self.indexes.get_mut(index_key) else {
+            return 0;
+        };
+        let dropped = spans.forget_doc(doc_id);
+        if spans.is_empty() {
+            self.indexes.remove(index_key);
+        }
+        dropped
+    }
+
     pub fn to_entries(&self) -> PersistedSpans {
         let mut entries: PersistedSpans = self
             .indexes
@@ -280,6 +320,27 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_a_doc_drops_only_its_spans() {
+        let key = VectorIndexKey::new("docs", "");
+        let mut spans = VectorSpans::default();
+        let index = spans.index_entry(&key);
+        index.record_live(1, "a", 10);
+        index.end(1, "a", 20);
+        index.record_live(2, "a", 20);
+        index.end(2, "a", 30);
+        index.record_live(4, "a", 30);
+        index.record_live(3, "b", 10);
+        index.end(3, "b", 20);
+        assert_eq!(spans.forget_doc(&key, "a"), 3);
+        let index = spans.index(&key).expect("b keeps its span");
+        assert_eq!(index.ended_doc(1), None);
+        assert_eq!(index.ended_doc(2), None);
+        assert_eq!(index.ended_doc(3), Some("b"));
+        assert_eq!(spans.forget_doc(&key, "b"), 1);
+        assert!(spans.index(&key).is_none(), "an empty index is dropped");
+    }
+
+    #[test]
     fn an_end_keeps_its_first_ordinal() {
         let mut v = IndexSpans::default();
         v.end(4, "a", 20);
@@ -300,6 +361,20 @@ mod tests {
         assert!(v.cut_sets(25).revive.contains(2));
         assert_eq!(v.purge_below(35), 1);
         assert!(v.is_empty(), "every retained cut reads node 3");
+    }
+
+    #[test]
+    fn remapped_spans_follow_the_map_and_drop_removed_nodes() {
+        let mut v = IndexSpans::default();
+        v.record_live(0, "a", 10);
+        v.end(0, "a", 20);
+        v.record_live(1, "b", 15);
+        v.end(2, "c", 30);
+        let out = v.remapped(&[u32::MAX, 0, 1]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.ended_doc(0), None, "old node 1 is live");
+        assert_eq!(out.ended_doc(1), Some("c"));
+        assert!(out.cut_sets(12).hide.contains(0));
     }
 
     #[test]

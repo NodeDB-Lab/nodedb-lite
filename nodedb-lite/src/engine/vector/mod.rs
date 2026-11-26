@@ -9,6 +9,7 @@ pub use nodedb_vector::hnsw::search as hnsw_search;
 pub use nodedb_vector::{DistanceMetric, HnswIndex, HnswParams, SearchResult};
 
 pub(crate) mod checkpoint;
+pub(crate) mod compact;
 pub mod durable;
 pub mod id_map;
 pub mod key;
@@ -36,3 +37,5 @@ pub(crate) mod test_support;
 pub mod pagedb_backing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod segment;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod segment_retire;

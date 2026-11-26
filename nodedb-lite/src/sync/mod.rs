@@ -10,7 +10,6 @@ pub mod delegate;
 pub mod delegate_catch_up;
 pub mod flow_control;
 pub mod outbound;
-pub mod remote_row;
 pub mod shape_snapshot;
 pub mod shapes;
 pub mod stream_seq;
@@ -19,6 +18,7 @@ pub mod transport;
 
 pub use constants::PUSH_DRAIN_LIMIT;
 
+pub use crate::nodedb::RemoteRow;
 pub use array::KvOpLogStore;
 #[cfg(feature = "sync")]
 pub use client::{SyncClient, SyncConfig, SyncFault, SyncState};
@@ -33,7 +33,6 @@ pub use outbound::{
     PendingKvWrite, PendingSpatialDelete, PendingSpatialInsert, PendingTimeseriesBatch,
     PendingVectorDelete, PendingVectorInsert, SpatialOutbound, TimeseriesOutbound, VectorOutbound,
 };
-pub use remote_row::RemoteRow;
 pub use shapes::ShapeManager;
 pub use stream_seq::StreamSeqTracker;
 #[cfg(feature = "sync")]

@@ -80,12 +80,16 @@ pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
     /// own Loro document; the update bytes alone do not identify the target.
     /// `row_intervals` names the stored valid interval of each row the
     /// update writes live. Each row's history version takes it.
+    ///
+    /// An error leaves the collection without the update. The transport
+    /// then holds the delta unacknowledged and asks Origin to resync the
+    /// collection.
     async fn import_remote(
         &self,
         collection: &str,
         data: &[u8],
         row_intervals: &[nodedb_types::sync::wire::RowValidInterval],
-    );
+    ) -> Result<(), nodedb_types::error::NodeDbError>;
 
     /// Replace one document shape's rows on `collection` with a complete
     /// Origin snapshot.

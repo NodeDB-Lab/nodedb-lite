@@ -12,7 +12,7 @@ use crate::engine::fts::FtsIndexKey;
 use std::collections::HashSet;
 
 use nodedb_fts::StagedView;
-use nodedb_fts::backend::FtsBackend;
+use nodedb_fts::backend::{FtsBackend, FtsHistoryRead, FtsHistoryWrite};
 use nodedb_fts::history::{self, HistoryDoc, TextCut, UNVERSIONED};
 use nodedb_types::Surrogate;
 
@@ -90,6 +90,41 @@ pub(super) fn retract_at(
         .map_err(|e| fts_err(collection, e))
 }
 
+/// Erase `surrogate` from index `key`: its live text leaves with no history,
+/// then every ended version and live start of it leaves the history.
+pub(super) fn purge_at(
+    collection: &str,
+    idx: &mut LiteFtsIndex,
+    key: &FtsIndexKey,
+    surrogate: Surrogate,
+) -> Result<(), LiteError> {
+    retract_at(collection, idx, key, surrogate, UNVERSIONED)?;
+    let scope = key.scope();
+    let mut ended = Vec::new();
+    idx.backend()
+        .scan_ended(&mut |row| {
+            if row.surrogate == surrogate && row.index == scope {
+                ended.push(row.to_key());
+            }
+        })
+        .map_err(|e| fts_err(collection, e))?;
+    let mut live = Vec::new();
+    idx.backend()
+        .scan_live(&mut |row| {
+            if row.surrogate == surrogate && row.index == scope {
+                live.push(row.to_key());
+            }
+        })
+        .map_err(|e| fts_err(collection, e))?;
+    let backend = idx.backend_mut();
+    backend
+        .remove_ended(&ended)
+        .map_err(|e| fts_err(collection, e))?;
+    backend
+        .remove_live(&live)
+        .map_err(|e| fts_err(collection, e))
+}
+
 /// Index `tokens` as the text of `surrogate` in index `key`, live from
 /// `ordinal`. The caller retracts the prior text first. Empty tokens index
 /// nothing and record no start.
@@ -124,6 +159,31 @@ pub(super) fn cut_view_at(
     Ok((!view.is_empty()).then(|| view.into_staged()))
 }
 
+/// Add to `surrogates` every document with a history row in `idx` that a purge at
+/// `horizon` drops: an ended version ended at or below it, or a live start at or below it.
+fn purged_surrogates(
+    collection: &str,
+    idx: &LiteFtsIndex,
+    horizon: i64,
+    surrogates: &mut HashSet<u32>,
+) -> Result<(), LiteError> {
+    let backend = idx.backend();
+    backend
+        .scan_ended(&mut |row| {
+            if row.sys_to <= horizon {
+                surrogates.insert(row.surrogate.0);
+            }
+        })
+        .map_err(|e| fts_err(collection, e))?;
+    backend
+        .scan_live(&mut |row| {
+            if row.sys_from <= horizon {
+                surrogates.insert(row.surrogate.0);
+            }
+        })
+        .map_err(|e| fts_err(collection, e))
+}
+
 /// Drop the history rows of `idx` no cut at or above `horizon` reads.
 /// Returns the number of ended versions dropped.
 fn purge_below(collection: &str, idx: &mut LiteFtsIndex, horizon: i64) -> Result<usize, LiteError> {
@@ -143,17 +203,23 @@ impl FtsCollectionManager {
     /// Drop the text history no retained cut reads. `horizon_of(collection)`
     /// names each collection's horizon, `None` to keep its whole history.
     /// Returns the number of ended versions dropped.
+    ///
+    /// The id of each document whose last history row the purge drops is then
+    /// released, unless an index of any collection still holds the document.
     pub(crate) fn purge_versions_below(
         &mut self,
         horizon_of: &dyn Fn(&str) -> Option<i64>,
     ) -> Result<usize, LiteError> {
         let mut dropped = 0;
+        let mut purged = HashSet::new();
         for (key, index) in self.indices.iter_mut() {
             let collection = key.collection();
             if let Some(horizon) = horizon_of(collection) {
+                purged_surrogates(collection, index, horizon, &mut purged)?;
                 dropped += purge_below(collection, index, horizon)?;
             }
         }
+        self.release_unheld(purged)?;
         Ok(dropped)
     }
 }

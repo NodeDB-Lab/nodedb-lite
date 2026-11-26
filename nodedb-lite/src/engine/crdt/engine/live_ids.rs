@@ -119,6 +119,14 @@ impl CrdtEngine {
             .map(|state| state.row_ids(collection))
             .unwrap_or_default();
         let previous = self.remove_live_collection(collection).unwrap_or_default();
+        if self.local_only {
+            let touched: Vec<&str> = previous
+                .iter()
+                .chain(ids.iter())
+                .map(String::as_str)
+                .collect();
+            self.mark_rows_dirty(collection, touched);
+        }
         let indexed = match &self.indexes {
             Some(catalog) => catalog.resync(
                 collection,

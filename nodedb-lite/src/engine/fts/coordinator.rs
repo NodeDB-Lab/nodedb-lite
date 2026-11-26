@@ -126,8 +126,7 @@ impl FtsState {
         self.manager
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
-            .publish_replacement(replacement);
-        Ok(())
+            .publish_replacement(replacement)
     }
 
     /// Refuse an admission that the calling code's own open block blocks.

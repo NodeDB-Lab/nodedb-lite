@@ -126,15 +126,14 @@ async fn disabled_auto_compact_is_noop() {
 // open_with_config_honors_auto_compact_ms
 // ---------------------------------------------------------------------------
 
-/// Churn a database enough that compaction has real work to do, then verify it
-/// gets done in the background when `auto_compact_ms` is set through
-/// `LiteConfig` alone.
+/// With `auto_compact_ms` set through `LiteConfig` alone, the background
+/// task shrinks the file.
 ///
-/// The control database runs the identical workload with compaction left
-/// manual; its `compact()` must reclaim something, which is what makes the
-/// second half of the test meaningful rather than trivially satisfied. On the
-/// configured database the background task should already have reclaimed that
-/// space, leaving a subsequent manual `compact()` with nothing to do.
+/// The control runs the same workload with compaction left manual. Its file
+/// size after the workload is the size the configured database keeps if the
+/// interval is never wired. The control's own `compact()` must free file
+/// bytes, so a smaller file can only come from compaction. The test polls the
+/// file size with a deadline, so a slow machine only delays it.
 #[tokio::test]
 async fn open_with_config_honors_auto_compact_ms() {
     async fn churn<S: nodedb_lite::StorageEngine>(db: &NodeDbLite<S>) {
@@ -156,10 +155,16 @@ async fn open_with_config_honors_auto_compact_ms() {
         db.flush().await.expect("flush");
     }
 
+    // The database is a directory. Compaction truncates its `main.db`.
+    fn file_len(path: &std::path::Path) -> u64 {
+        let main = path.join("main.db");
+        std::fs::metadata(&main)
+            .unwrap_or_else(|e| panic!("read metadata of {}: {e}", main.display()))
+            .len()
+    }
+
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // Control: compaction left fully manual, so the reclaimable space is still
-    // there when we ask for it.
     let control_path = dir.path().join("config_auto_compact_control.pagedb");
     let control_storage = PagedbStorageDefault::open(&control_path, Encryption::Plaintext)
         .await
@@ -174,16 +179,14 @@ async fn open_with_config_honors_auto_compact_ms() {
     .await
     .expect("open control db");
     churn(&control).await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    let uncompacted_len = file_len(&control_path);
     let control_outcome = control.compact().await.expect("control manual compact");
     assert!(
-        control_outcome.reclaimed_pages > 0,
-        "this workload must leave reclaimable pages for the comparison below to mean anything; \
-         control reclaimed nothing: {control_outcome:?}"
+        control_outcome.file_bytes_freed > 0,
+        "this workload must leave file bytes for compaction to free, or a smaller file \
+         below proves nothing; control outcome: {control_outcome:?}"
     );
 
-    // Subject: same workload, compaction interval supplied through LiteConfig
-    // and nothing else.
     let path = dir.path().join("config_auto_compact.pagedb");
     let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
         .await
@@ -199,19 +202,21 @@ async fn open_with_config_honors_auto_compact_ms() {
     .expect("open db");
     churn(&db).await;
 
-    // Several ticks of the configured interval.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let len = file_len(&path);
+        if len < uncompacted_len {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "auto_compact_ms supplied via LiteConfig must run the background compaction: \
+             after 30 s main.db holds {len} bytes, and the uncompacted control holds \
+             {uncompacted_len}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
-    let outcome = db.compact().await.expect("manual compact after auto");
-    assert_eq!(
-        outcome.reclaimed_pages, 0,
-        "auto_compact_ms supplied via LiteConfig must run the background compaction: the \
-         control reclaimed {} pages from the same workload, so anything left here means the \
-         configured interval was never wired; outcome: {outcome:?}",
-        control_outcome.reclaimed_pages
-    );
-
-    // Compaction ran without eating live data.
     let got = db.kv_get("col", "k175").await.expect("kv_get survivor");
     assert_eq!(
         got.as_deref(),

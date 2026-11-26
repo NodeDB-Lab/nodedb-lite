@@ -33,7 +33,7 @@ fn invalid_blobs() -> Vec<Vec<u8>> {
 fn config() -> LiteConfig {
     LiteConfig {
         auto_flush_ms: 0,
-        sync_enabled: false,
+        sync_enabled: true,
         ..LiteConfig::default()
     }
 }

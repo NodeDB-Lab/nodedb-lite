@@ -22,7 +22,14 @@ use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::document::history::ops::{
     is_bitemporal, versioned_get_as_of, versioned_get_current,
 };
+use std::sync::Arc;
+
+use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::query::document_ops::history_writes::HistoryWrite;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::query::document_ops::purge::outbound_deletes;
+use crate::query::document_ops::purge::stage_vector_removal;
+use crate::runtime::next_system_ordinal;
 // Note: versioned_get_current is used only for the non-as_of path of document_get.
 use crate::engine::document::history::value::DecodedVersion;
 use crate::nodedb::LockExt;
@@ -116,9 +123,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         guard.finish(result)
     }
 
-    /// Delete a document.
+    /// Delete a document and its vector in every vector index of the collection.
     ///
-    /// Bitemporal deletion prepares native state before an owned atomic commit.
+    /// The row, its history version, its derived entries and the vector
+    /// source rows commit in one batch, as a SQL DELETE does. A bitemporal
+    /// collection ends each vector at the history ordinal, so a past cut
+    /// still reads it.
     pub(super) async fn document_delete_impl(
         &self,
         collection: &str,
@@ -130,10 +140,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await
             .map_err(NodeDbError::storage)?;
         let result = async {
+            // The vector lease comes first, as every vector source takes it.
+            let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
             let mut history = HistoryWrite::begin(&self.query_engine, guard.permit(), collection)
                 .await
                 .map_err(NodeDbError::storage)?;
-            {
+            let sync = {
                 let mut crdt = self.crdt.lock_or_recover();
                 let sync = match crdt.read_document(collection, id) {
                     Some(stored) => self
@@ -143,9 +155,49 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 history
                     .apply_with_sync(&mut crdt, collection, &[(id, CrdtUnitWrite::Delete)], sync)
                     .map_err(NodeDbError::storage)?;
+                sync
+            };
+            let ordinal = if history.keeps_history() {
+                history.ordinal()
+            } else {
+                next_system_ordinal()
+            };
+            let removed =
+                stage_vector_removal(&self.query_engine, &mut vectors, collection, id, ordinal)
+                    .await
+                    .map_err(NodeDbError::storage)?;
+            let Some(mut source) = history
+                .prepare(&self.query_engine, collection)
+                .await
+                .map_err(NodeDbError::storage)?
+            else {
+                return vectors
+                    .commit(Arc::clone(&self.fts_state.commits))
+                    .await
+                    .map_err(NodeDbError::storage);
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if sync
+                && !removed.held.is_empty()
+                && let Some(queue) = &self.query_engine.vector_outbound
+            {
+                let batch = queue
+                    .prepare_entries(outbound_deletes(collection, id, &removed.held))
+                    .await
+                    .map_err(NodeDbError::storage)?;
+                source
+                    .native_queues
+                    .push(crate::storage::prepared_outbound::PreparedOutboundBatch::Vector(batch));
             }
-            history
-                .record(&self.query_engine, collection, [id])
+            // Lite on wasm keeps no vector outbound queue.
+            #[cfg(target_arch = "wasm32")]
+            let _ = (sync, &removed);
+            let (writes, sources, lease) = vectors.into_parts();
+            source.writes.extend(writes);
+            source.retained_guards.push(Box::new(lease));
+            source
+                .with_publication(sources)
+                .execute()
                 .await
                 .map_err(NodeDbError::storage)?;
             Ok(())

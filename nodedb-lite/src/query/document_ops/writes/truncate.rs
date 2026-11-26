@@ -119,7 +119,7 @@ fn clear_text<S: StorageEngine>(
                 manager.remove_document_fields_at(collection, id, ordinal)?;
             }
         }
-        None => manager.remove_collection_postings(collection),
+        None => manager.remove_collection_postings(collection)?,
     }
     manager.ensure_declaration_indices()
 }

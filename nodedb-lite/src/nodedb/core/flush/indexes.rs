@@ -22,6 +22,35 @@ pub(super) struct IndexJobs {
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
+    /// The id-map and span rows of every HNSW index, from their resident state.
+    ///
+    /// The id map is one MessagePack blob of `(index identity, doc_id, node)`
+    /// entries. The spans are one blob of every index's node spans.
+    pub(crate) fn vector_metadata_ops(&self) -> NodeDbResult<[WriteOp; 2]> {
+        let entries = self
+            .vector_state
+            .vector_id_map
+            .lock_or_recover()
+            .to_entries();
+        let ids = zerompk::to_msgpack_vec(&entries)
+            .map_err(|e| NodeDbError::serialization("vector-id-map", e))?;
+        let spans = self.vector_state.node_spans.lock_or_recover().to_entries();
+        let spans = zerompk::to_msgpack_vec(&spans)
+            .map_err(|error| NodeDbError::serialization("vector node spans", error))?;
+        Ok([
+            WriteOp::Put {
+                ns: Namespace::Vector,
+                key: b"hnsw_id_map".to_vec(),
+                value: crate::storage::checksum::wrap(&ids),
+            },
+            WriteOp::Put {
+                ns: Namespace::Vector,
+                key: VECTOR_SPANS_KEY.to_vec(),
+                value: crate::storage::checksum::wrap(&spans),
+            },
+        ])
+    }
+
     pub(super) fn stage_indexes(&self, ops: &mut Vec<WriteOp>) -> NodeDbResult<IndexJobs> {
         // ── Persist per-collection CSR indices ──
         // When the pagedb segment extension is available (native PagedbStorage):
@@ -74,27 +103,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
-        // ── Persist HNSW vector_id_map ──
-        // The id_map is serialized as one MessagePack blob of
-        // `(index identity, doc_id, node)` entries. It must be written before any restart
-        // so that vector_search can return real doc_ids (not HNSW integer strings)
-        // instead of an empty id_map after restart.
-        // Durable rows persist on insertion. The derived ID map persists during flush.
-        {
-            let entries = self
-                .vector_state
-                .vector_id_map
-                .lock_or_recover()
-                .to_entries();
-            let bytes = zerompk::to_msgpack_vec(&entries)
-                .map_err(|e| NodeDbError::serialization("vector-id-map", e))?;
-            ops.push(WriteOp::Put {
-                ns: Namespace::Vector,
-                key: b"hnsw_id_map".to_vec(),
-                value: crate::storage::checksum::wrap(&bytes),
-            });
-        }
-
         // Capture graph heads and backing inputs from the same resident snapshot.
         #[cfg(not(target_arch = "wasm32"))]
         let segmented = self.storage.as_vector_segment_ext().is_some();
@@ -111,14 +119,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 key: META_HNSW_COLLECTIONS.to_vec(),
                 value: names_bytes,
             });
-            let spans = self.vector_state.node_spans.lock_or_recover().to_entries();
-            let spans_bytes = zerompk::to_msgpack_vec(&spans)
-                .map_err(|error| NodeDbError::serialization("vector node spans", error))?;
-            ops.push(WriteOp::Put {
-                ns: Namespace::Vector,
-                key: VECTOR_SPANS_KEY.to_vec(),
-                value: crate::storage::checksum::wrap(&spans_bytes),
-            });
+            // Durable rows persist on insertion. The derived ID map and spans persist here.
+            ops.extend(self.vector_metadata_ops()?);
             {
                 let configs = self.vector_state.index_configs.lock_or_recover();
                 for (key, config) in configs.iter() {

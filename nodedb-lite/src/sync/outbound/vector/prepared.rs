@@ -38,10 +38,41 @@ impl<S: StorageEngine> VectorOutbound<S> {
         &self,
         operations: Vec<PendingVectorOperation>,
     ) -> Result<PreparedVectorBatch, LiteError> {
+        self.prepare_with(operations, None)
+            .await
+            .map(|(batch, _)| batch)
+    }
+
+    /// [`Self::prepare_entries`] for the purge of document `id` of `collection`.
+    ///
+    /// The batch also removes each pending insert of the document that never
+    /// left the device: it has no stream sequence and no send in flight.
+    /// Origin holds no entry that depends on it. A sent insert stays until
+    /// its acknowledgement retires it. Returns the inserts removed.
+    pub(crate) async fn prepare_purge(
+        &self,
+        collection: &str,
+        id: &str,
+        operations: Vec<PendingVectorOperation>,
+    ) -> Result<(PreparedVectorBatch, u64), LiteError> {
+        self.prepare_with(operations, Some((collection, id))).await
+    }
+
+    async fn prepare_with(
+        &self,
+        operations: Vec<PendingVectorOperation>,
+        purge: Option<(&str, &str)>,
+    ) -> Result<(PreparedVectorBatch, u64), LiteError> {
         self.check_open()?;
         let mut admission = self.enter_admission().await?;
         self.check_open()?;
         admission.check()?;
+        let removed = match purge {
+            Some((collection, id)) => self.unsent_inserts(collection, id).await?,
+            None => Vec::new(),
+        };
+        let removed_count =
+            u64::try_from(removed.len()).map_err(|_| invalid("purged insert count exceeds u64"))?;
         let mut extra = [0u64; 2];
         for operation in &operations {
             if operation.batch_id() != 0
@@ -63,6 +94,9 @@ impl<S: StorageEngine> VectorOutbound<S> {
             self.current_count(&mut admission, Namespace::VectorDeletePending)
                 .await?,
         ];
+        next_counts[0] = next_counts[0]
+            .checked_sub(removed_count)
+            .ok_or_else(|| invalid("pending insert count is below the inserts a purge removes"))?;
         for kind in 0..2 {
             let current = next_counts[kind];
             next_counts[kind] = current
@@ -85,7 +119,16 @@ impl<S: StorageEngine> VectorOutbound<S> {
         let next_delete = checked_advance(admission.next_delete, extra[1])?;
         let mut batch = admission.next_batch;
         let mut keys = [admission.next_insert, admission.next_delete];
-        let mut writes = Vec::with_capacity(operations.len().saturating_add(1));
+        let mut writes = Vec::with_capacity(
+            operations
+                .len()
+                .saturating_add(removed.len())
+                .saturating_add(1),
+        );
+        writes.extend(removed.into_iter().map(|key| WriteOp::Delete {
+            ns: Namespace::VectorInsertPending,
+            key,
+        }));
         for mut operation in operations {
             let kind = usize::from(matches!(operation, PendingVectorOperation::Delete { .. }));
             let key = keys[kind].to_be_bytes().to_vec();
@@ -116,7 +159,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
             });
             Some(high_water)
         };
-        Ok(PreparedVectorBatch {
+        let batch = PreparedVectorBatch {
             admission,
             source_fence: self.source_fence.clone(),
             writes,
@@ -126,7 +169,40 @@ impl<S: StorageEngine> VectorOutbound<S> {
             next_counts,
             high_water,
             armed: false,
-        })
+        };
+        Ok((batch, removed_count))
+    }
+
+    /// The durable keys of the pending inserts of document `id` of
+    /// `collection` that never left the device. Call under admission.
+    async fn unsent_inserts(&self, collection: &str, id: &str) -> Result<Vec<Vec<u8>>, LiteError> {
+        let in_flight: Vec<Vec<u8>> = self
+            .in_flight_inserts
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        let mut keys = Vec::new();
+        for (key, payload) in self
+            .storage
+            .scan_prefix(Namespace::VectorInsertPending, b"")
+            .await?
+        {
+            let operation =
+                PendingVectorOperation::decode(Namespace::VectorInsertPending, key, &payload)?;
+            let PendingVectorOperation::Insert { key, entry } = operation else {
+                continue;
+            };
+            if entry.collection == collection
+                && entry.id == id
+                && entry.seq == 0
+                && !in_flight.contains(&key)
+            {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
     }
 }
 

@@ -95,7 +95,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .manager
                 .lock()
                 .map_err(|_| LiteError::LockPoisoned)?
-                .drop_collection(name);
+                .drop_collection(name)?;
             Ok::<(), LiteError>(())
         }
         .await;

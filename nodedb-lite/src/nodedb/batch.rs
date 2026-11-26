@@ -92,7 +92,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map(|&(id, vector)| VectorChange::Upsert { id, vector })
                 .collect();
             commit
-                .commit(&self.query_engine, changes, Vec::new())
+                .commit(
+                    &self.query_engine,
+                    changes,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Vec::new(),
+                )
                 .await?;
 
             self.update_memory_stats();
@@ -187,22 +192,35 @@ impl<S: StorageEngine> NodeDbLite<S> {
             };
             #[cfg(not(target_arch = "wasm32"))]
             let mut prepared = prepared;
+            // The segment write stages the ledger op that retires the superseded head's segment.
             #[cfg(not(target_arch = "wasm32"))]
             if let (Some(backing_name), Some(segments)) =
-                (prepared.backing_name.as_deref(), segment_store)
-                && let Some((dim, vectors, surrogates)) =
-                    crate::engine::vector::segment::segment_payload(
-                        &*self.storage,
-                        &key,
-                        std::mem::take(&mut prepared.sources),
-                    )
-                    .await?
+                (prepared.backing_name.clone(), segment_store)
             {
-                segments
-                    .write_vector_segment(backing_name, dim, &vectors, &surrogates)
-                    .await?;
+                let payload = crate::engine::vector::segment::segment_payload(
+                    &*self.storage,
+                    &key,
+                    std::mem::take(&mut prepared.sources),
+                )
+                .await?;
+                if let Some(op) = crate::engine::vector::segment_retire::write(
+                    &*self.storage,
+                    segments,
+                    &key,
+                    &backing_name,
+                    payload,
+                )
+                .await?
+                {
+                    prepared.ops.push(op);
+                }
             }
             self.storage.batch_write(&prepared.ops).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(segments) = segment_store {
+                crate::engine::vector::segment_retire::drain(&*self.storage, segments, &key)
+                    .await?;
+            }
             {
                 let mut indices = self.vector_state.hnsw_indices.lock_or_recover();
                 let unchanged = indices
@@ -214,6 +232,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     )));
                 }
                 prepared.publish(&self.vector_state, &key);
+                if let Some(index) = indices.get(&key) {
+                    crate::engine::vector::compact::record_eviction(
+                        &self.vector_state,
+                        &key,
+                        index,
+                    );
+                }
                 self.vector_state
                     .evicted
                     .lock_or_recover()

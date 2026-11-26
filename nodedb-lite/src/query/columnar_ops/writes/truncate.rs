@@ -66,7 +66,7 @@ pub(crate) fn clear_overlays<S: StorageEngine>(
             .manager
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?;
-        manager.remove_collection_postings(collection);
+        manager.remove_collection_postings(collection)?;
         manager.ensure_declaration_indices()?;
     }
     Ok(())

@@ -84,7 +84,7 @@ pub(crate) async fn prepare<S: StorageEngine>(
             outbound: engine.spatial_outbound.clone(),
             fts: Arc::clone(&engine.fts_state),
             clears,
-            storage: PhantomData,
+            storage: PhantomData::<fn() -> S>,
         }));
     }
     Ok(())
@@ -140,7 +140,7 @@ impl<S: StorageEngine> PreparedSourcePublication for OverlayClear<S> {
         {
             let mut spatial = spatial.lock_or_recover();
             for (collection, _) in &clears {
-                crate::query::truncate::clear_spatial_in::<S>(
+                crate::query::truncate::clear_spatial_in(
                     &mut spatial,
                     #[cfg(not(target_arch = "wasm32"))]
                     outbound.as_deref(),
@@ -157,15 +157,18 @@ impl<S: StorageEngine> PreparedSourcePublication for OverlayClear<S> {
             return;
         }
         let mut manager = fts.manager.lock_or_recover();
+        // Each collection's postings leave even when an earlier id release fails.
+        let mut released: Result<(), LiteError> = Ok(());
         for collection in text {
-            manager.remove_collection_postings(collection);
+            let cleared = manager.remove_collection_postings(collection);
+            released = released.and(cleared);
         }
         // The batch is durable and marked the text checkpoint incomplete, so
         // a reopen rebuilds the index. The live index must not serve meanwhile.
-        if let Err(error) = manager.ensure_declaration_indices() {
+        if let Err(error) = released.and_then(|()| manager.ensure_declaration_indices()) {
             drop(manager);
             fts.commits.fence(format!(
-                "a committed TRUNCATE could not restore its text indexes: {error}"
+                "a committed TRUNCATE could not clear or restore its text indexes: {error}"
             ));
         }
     }

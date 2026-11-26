@@ -73,6 +73,7 @@ impl From<SqlError> for LiteError {
             | SqlError::TextColumn { .. }
             | SqlError::AmbiguousColumn { .. }
             | SqlError::UngroupedColumn { .. }
+            | SqlError::InvalidColumnReference { .. }
             | SqlError::Arity { .. }
             | SqlError::InvalidLimitValue { .. }
             | SqlError::UnevaluableDefault { .. }
@@ -217,6 +218,15 @@ mod tests {
     #[test]
     fn an_ungrouped_column_is_a_plan_error() {
         let mapped = public(SqlError::UngroupedColumn { column: "x".into() });
+        assert_eq!(mapped.code(), ErrorCode::PLAN_ERROR);
+    }
+
+    #[test]
+    fn a_distinct_on_key_off_the_order_by_is_a_plan_error() {
+        let mapped = public(SqlError::InvalidColumnReference {
+            detail: "x".into(),
+            secondary: None,
+        });
         assert_eq!(mapped.code(), ErrorCode::PLAN_ERROR);
     }
 

@@ -25,6 +25,7 @@ use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_fields;
 use crate::query::txn::block::BlockState;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::query::vector_source::{outbound_delete, outbound_insert};
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
@@ -117,6 +118,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             vector: embedding.to_vec(),
             ordinal,
         });
+        #[cfg(not(target_arch = "wasm32"))]
         staged
             .pending
             .push(outbound_insert(collection, id, embedding, field_name));
@@ -205,6 +207,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 ordinal,
             });
         }
+        #[cfg(not(target_arch = "wasm32"))]
         staged
             .pending
             .push(outbound_delete(collection, id, field_name));

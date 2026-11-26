@@ -124,7 +124,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .manager
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
-            .remove_collection_postings(source_name);
+            .remove_collection_postings(source_name)?;
         crate::query::text_index::index_strict_rows(
             self,
             source_name,
@@ -338,7 +338,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .manager
                 .lock()
                 .map_err(|_| LiteError::LockPoisoned)?
-                .remove_collection_postings(source_name);
+                .remove_collection_postings(source_name)?;
             crate::query::text_index::reindex_documents(
                 self,
                 source_name,

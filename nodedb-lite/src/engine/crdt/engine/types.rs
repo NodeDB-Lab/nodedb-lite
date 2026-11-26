@@ -58,6 +58,27 @@ pub(super) const DELTA_CHECKPOINT_RATIO: usize = 4;
 /// incremental writes cost least.
 pub(super) const DELTA_CHECKPOINT_MIN_BYTES: usize = 64 * 1024;
 
+/// Key prefix for the marker of a collection stored as rows in the
+/// `LoroState` namespace: `local_collection:<collection>`.
+///
+/// The marker keeps a collection with no rows present across reopen.
+pub(super) const LOCAL_COLLECTION_KEY: &[u8] = b"local_collection:";
+/// Key prefix for one document stored as a row in the `LoroState`
+/// namespace: `local_row:<collection length u32 BE><collection><doc id>`.
+pub(super) const LOCAL_ROW_KEY: &[u8] = b"local_row:";
+/// Key prefix for the Lamport floor of a collection stored as rows in the
+/// `LoroState` namespace: `local_lamport:<collection>`, a u32 little-endian.
+///
+/// The floor is one past the highest Lamport timestamp the collection held
+/// when it left sync mode. Documents rebuilt for sync author above it.
+pub(super) const LOCAL_LAMPORT_KEY: &[u8] = b"local_lamport:";
+/// Collection-map key of the scratch text that raises a rebuilt document's
+/// Lamport timestamp. It is deleted in the same rebuild, so it is never a row.
+pub(super) const LAMPORT_PAD_KEY: &str = "\u{0}lamport_floor";
+/// Rebuild a local-only document once its operations since the last rebuild
+/// reach the count the rebuild left, and never below this count.
+pub(super) const LOCAL_REBUILD_MIN_OPS: i32 = 4096;
+
 /// CRDT engine for edge devices.
 ///
 /// `NodeDbLite` serializes access through its shared engine mutex.
@@ -172,6 +193,21 @@ pub struct CrdtEngine {
     /// them in. Each write updates them under the same engine borrow, so the
     /// entries a flush stages always match the rows it stages.
     pub(in crate::engine::crdt) indexes: Option<std::sync::Arc<crate::index::IndexCatalog>>,
+    /// Local-only mode: sync is disabled for this store.
+    ///
+    /// No write queues a delta. Documents persist as one row per document,
+    /// and the in-memory documents are rebuilt without history.
+    pub(in crate::engine::crdt) local_only: bool,
+    /// Rows changed since their stored form, per collection, each with the
+    /// revision of the change that made it dirty. Local-only mode only.
+    pub(in crate::engine::crdt) local_dirty:
+        HashMap<String, std::collections::BTreeMap<String, u64>>,
+    /// Revision stamped on the next dirty-row mark.
+    pub(in crate::engine::crdt) local_revision: u64,
+    /// Collections whose stored marker is durable. Local-only mode only.
+    pub(in crate::engine::crdt) local_marked: std::collections::HashSet<String>,
+    /// Local operation count of each collection right after its last rebuild.
+    pub(in crate::engine::crdt) local_rebuilt_ops: HashMap<String, i32>,
 }
 
 /// One deferred write awaiting `flush_deltas`, with the exact counter range

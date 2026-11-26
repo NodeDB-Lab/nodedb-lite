@@ -7,9 +7,12 @@
 //! the pending queue. A failed commit leaves Loro, history and the queue
 //! unchanged, and returns its error.
 
+#[cfg(not(target_arch = "wasm32"))]
 use loro::LoroValue;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::crdt::engine::CrdtUnitWrite;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::crdt::{RejectDecision, RejectRowChange};
 use crate::engine::document::history::ops::{versioned_get_as_of, versioned_get_current};
 use crate::engine::fts::coordinator::TextMutationPermit;
@@ -100,6 +103,7 @@ async fn prior_interval<S: StorageEngine>(
 
 /// The row's current interval, keyed by its id. A row with no live version
 /// is valid for all time.
+#[cfg(not(target_arch = "wasm32"))]
 async fn current_interval<S: StorageEngine>(
     storage: &S,
     collection: &str,
@@ -118,6 +122,7 @@ async fn current_interval<S: StorageEngine>(
 /// A rollback runs as [`roll_back_rejected`] does. A rename sets the one
 /// field and keeps every other field. The delta retires when the decision
 /// says so.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn apply_reject_decision<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,

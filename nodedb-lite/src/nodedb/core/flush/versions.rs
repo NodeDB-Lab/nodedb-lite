@@ -32,42 +32,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let vector_keys = self.vector_state.node_spans.lock_or_recover().index_keys();
         let tree_keys = self.spatial.lock_or_recover().tree_keys();
         let text_collections = self.fts_state.manager.lock_or_recover().text_collections();
-        let mut collections: HashMap<String, bool> = HashMap::new();
         let names = vector_keys
             .iter()
             .map(|key| key.collection())
             .chain(tree_keys.iter().map(|(collection, _)| collection.as_str()))
             .chain(text_collections.iter().map(String::as_str));
-        for name in names {
-            if !collections.contains_key(name) {
-                let keeps = collection_is_bitemporal(
-                    self.storage.as_ref(),
-                    &self.strict,
-                    &self.columnar,
-                    name,
-                )
-                .await
-                .map_err(NodeDbError::from)?;
-                collections.insert(name.to_owned(), keeps);
-            }
-        }
+        let collections = self.history_keepers(names).await?;
         let horizon = system_ordinal_now();
         let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
-        let mut vector_purged = 0;
-        let mut changed_vectors = Vec::new();
-        {
-            let mut spans = self.vector_state.node_spans.lock_or_recover();
-            for key in vector_keys.iter().filter(|k| purges(k.collection())) {
-                let count = spans.purge_below(key, horizon);
-                vector_purged += count;
-                if count != 0 {
-                    changed_vectors.push(key.clone());
-                }
-            }
-        }
-        for key in changed_vectors {
-            crate::engine::vector::durable::mark_graph_changed(&self.vector_state, &key);
-        }
+        let vector_purged = self.purge_vector_spans(&vector_keys, &purges, horizon);
         let mut tree_purged = 0;
         {
             let mut spatial = self.spatial.lock_or_recover();
@@ -90,6 +63,67 @@ impl<S: StorageEngine> NodeDbLite<S> {
             );
         }
         Ok(())
+    }
+
+    /// Purge the ended vector nodes of every collection that is not
+    /// bitemporal at the current ordinal, as a flush does.
+    ///
+    /// Returns the number of ended node versions dropped. Their nodes stay
+    /// soft-deleted until a compaction removes them.
+    pub(crate) async fn purge_vector_versions(&self) -> NodeDbResult<usize> {
+        let keys = self.vector_state.node_spans.lock_or_recover().index_keys();
+        let collections = self
+            .history_keepers(keys.iter().map(|key| key.collection()))
+            .await?;
+        let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
+        Ok(self.purge_vector_spans(&keys, &purges, system_ordinal_now()))
+    }
+
+    /// Whether each named collection keeps its history: it is bitemporal.
+    async fn history_keepers<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> NodeDbResult<HashMap<String, bool>> {
+        let mut collections: HashMap<String, bool> = HashMap::new();
+        for name in names {
+            if !collections.contains_key(name) {
+                let keeps = collection_is_bitemporal(
+                    self.storage.as_ref(),
+                    &self.strict,
+                    &self.columnar,
+                    name,
+                )
+                .await
+                .map_err(NodeDbError::from)?;
+                collections.insert(name.to_owned(), keeps);
+            }
+        }
+        Ok(collections)
+    }
+
+    /// Purge the spans of `keys` whose collection `purges` names, below `horizon`.
+    fn purge_vector_spans(
+        &self,
+        keys: &[crate::engine::vector::VectorIndexKey],
+        purges: &dyn Fn(&str) -> bool,
+        horizon: i64,
+    ) -> usize {
+        let mut purged = 0;
+        let mut changed = Vec::new();
+        {
+            let mut spans = self.vector_state.node_spans.lock_or_recover();
+            for key in keys.iter().filter(|k| purges(k.collection())) {
+                let count = spans.purge_below(key, horizon);
+                purged += count;
+                if count != 0 {
+                    changed.push(key.clone());
+                }
+            }
+        }
+        for key in changed {
+            crate::engine::vector::durable::mark_graph_changed(&self.vector_state, &key);
+        }
+        purged
     }
 
     /// Run one maintenance pass over every columnar collection.

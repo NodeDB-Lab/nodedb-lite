@@ -83,7 +83,8 @@ impl CrdtEngine {
         })();
         let synced = self.sync_indexes(collection, [document_id]);
         let (outcome, from_counter, to_counter) = result?;
-        if outcome.is_ok() || to_counter != from_counter {
+        // Local-only mode exports no delta, so it records no counter range.
+        if !self.local_only && (outcome.is_ok() || to_counter != from_counter) {
             self.deferred.push(DeferredOp {
                 collection: collection.to_string(),
                 document_id: document_id.to_string(),
@@ -91,6 +92,7 @@ impl CrdtEngine {
                 to_counter,
             });
         }
+        self.bound_local_history(collection);
         synced?;
         outcome
     }

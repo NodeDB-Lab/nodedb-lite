@@ -118,4 +118,32 @@ mod tests {
         // live entry holds at every cut below it.
         assert_eq!(mgr.search_at("c", "loc", &everywhere, cut), vec!["b"]);
     }
+
+    #[test]
+    fn a_purge_erases_the_live_and_ended_entries_of_one_document() {
+        let crs = CrsContext::builtin_only();
+        let mut mgr = manager();
+        let before = crate::runtime::next_system_ordinal();
+        mgr.index_document("c", "loc", "a", &point(1.0, 1.0), &crs)
+            .expect("index");
+        let first = crate::runtime::next_system_ordinal();
+        mgr.index_document("c", "loc", "a", &point(2.0, 2.0), &crs)
+            .expect("move");
+        mgr.index_document("c", "loc", "b", &point(3.0, 3.0), &crs)
+            .expect("neighbor");
+        let everywhere = BoundingBox::new(-10.0, -10.0, 10.0, 10.0);
+        assert_eq!(mgr.search_at("c", "loc", &everywhere, first), vec!["a"]);
+
+        assert_eq!(mgr.purge_document("c", "a"), 2);
+        let now = crate::runtime::next_system_ordinal();
+        for at in [before, first, now] {
+            assert!(
+                !mgr.search_at("c", "loc", &everywhere, at)
+                    .contains(&"a".to_string()),
+                "a cut at {at} reads the purged document"
+            );
+        }
+        assert_eq!(mgr.search_at("c", "loc", &everywhere, now), vec!["b"]);
+        assert_eq!(mgr.ended_len("c", "loc"), 0);
+    }
 }

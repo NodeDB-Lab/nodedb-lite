@@ -137,7 +137,7 @@ impl<S: StorageEngine> DeclarationContext<S> {
         self.fts
             .manager
             .lock_or_recover()
-            .publish_replacement(candidate);
+            .publish_replacement(candidate)?;
         Ok(result(format!("search index 'fts_{collection}' {command}")))
     }
 }

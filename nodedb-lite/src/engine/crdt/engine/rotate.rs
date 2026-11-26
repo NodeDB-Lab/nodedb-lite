@@ -75,7 +75,13 @@ impl CrdtEngine {
                 .rekey(collection, peer_id)
                 .map_err(|e| LiteError::crdt(&format!("peer-id rotation of '{collection}'"), e))?;
 
-            for row in &rekeyed.rows {
+            // Local-only mode queues nothing, so it exports no row.
+            let queued_rows = if self.local_only {
+                &[][..]
+            } else {
+                &rekeyed.rows[..]
+            };
+            for row in queued_rows {
                 let delta_bytes = rekeyed
                     .state
                     .export_local_range(row.from_counter, row.to_counter)
@@ -153,6 +159,16 @@ impl CrdtEngine {
         self.next_mutation_id
             .store(next_mutation_id, Ordering::Relaxed);
         self.peer_id = new_peer_id;
+        // The rebuilt documents share no history with the stored bases. An
+        // update exported against a stored frontier would replay on top of
+        // the old operations, so every collection writes a fresh checkpoint.
+        self.flushed_versions.clear();
+        self.checkpoint_bytes.clear();
+        self.delta_bytes.clear();
+        let rotated: Vec<String> = self.states.keys().cloned().collect();
+        for collection in rotated {
+            self.advance_state_epoch(&collection);
+        }
 
         Ok(())
     }

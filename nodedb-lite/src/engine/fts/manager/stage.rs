@@ -14,7 +14,7 @@ use nodedb_fts::UNVERSIONED;
 use nodedb_fts::backend::FtsBackend;
 use nodedb_types::{Surrogate, Value};
 
-use super::prepared::{PreparedCollectionMutation, StagedSurrogates, TextStep};
+use super::prepared::{PreparedCollectionMutation, StagedSurrogates, StepChange, TextStep};
 use super::registry::{
     FtsCollectionManager, fts_err, index_key, key_of_collection, resident_index,
 };
@@ -114,6 +114,7 @@ impl<'m> Stage<'m> {
                 collection: self.collection.clone(),
                 forward: self.forward,
                 next_surrogate: self.next_surrogate,
+                referenced: self.steps.iter().map(|step| step.surrogate.0).collect(),
             }),
             collection: self.collection,
             created: self.created,
@@ -193,8 +194,7 @@ impl<'m> Stage<'m> {
         self.steps.push(TextStep {
             key,
             surrogate,
-            tokens,
-            ordinal,
+            change: StepChange::Write { tokens, ordinal },
         });
         Ok(())
     }
@@ -237,10 +237,26 @@ impl<'m> Stage<'m> {
         self.steps.push(TextStep {
             key,
             surrogate,
-            tokens: Vec::new(),
-            ordinal,
+            change: StepChange::Write {
+                tokens: Vec::new(),
+                ordinal,
+            },
         });
         Ok(())
+    }
+
+    /// Stage the erasure of `surrogate` from every index of the collection.
+    ///
+    /// Each step removes the live text and every history row, so it reserves no memory.
+    pub(super) fn purge(&mut self, surrogate: Surrogate) {
+        for key in self.collection_keys() {
+            self.held.insert((key.clone(), surrogate.0), 0);
+            self.steps.push(TextStep {
+                key,
+                surrogate,
+                change: StepChange::Purge,
+            });
+        }
     }
 
     /// Create an empty index for `key` with the collection defaults, unless one exists.

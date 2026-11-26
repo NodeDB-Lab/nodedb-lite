@@ -259,6 +259,48 @@ impl<S: StorageEngine> PreparedStrictUnit<S> {
         self.delete_stored(key, &previous).map(Some)
     }
 
+    /// Stage the erasure of row `pk` and of every stored history version of it.
+    ///
+    /// No history version ends the row. Returns the removed row's change,
+    /// `None` when no current row exists, and the count of versions removed.
+    pub(crate) async fn purge(
+        &mut self,
+        pk: &StrictKey,
+    ) -> Result<(Option<StrictRowChange>, u64), LiteError> {
+        let key = self.key_for_pk(pk)?;
+        let suffix = self.key_suffix(&key)?.to_vec();
+        let removed = match self.read_key(&key).await? {
+            Some(previous) => {
+                let values = decode_tuple(&self.state, &previous)?;
+                let change = StrictRowChange {
+                    storage_id: crate::index::key::doc_id_of_key(&suffix),
+                    document_id: self.state.key_from_row(&values)?.storage_id()?,
+                    before: Some(public_row(&self.state.schema, &values)),
+                    after: None,
+                };
+                self.writes.push(WriteOp::Delete {
+                    ns: Namespace::Strict,
+                    key: key.clone(),
+                });
+                self.pending.insert(key, None);
+                self.changes.push(change.clone());
+                Some(change)
+            }
+            None => None,
+        };
+        let versions = self
+            .engine
+            .history_keys_of(&self.collection, &suffix)
+            .await?;
+        let count = u64::try_from(versions.len()).unwrap_or(u64::MAX);
+        self.writes
+            .extend(versions.into_iter().map(|key| WriteOp::Delete {
+                ns: Namespace::StrictHistory,
+                key,
+            }));
+        Ok((removed, count))
+    }
+
     /// Stage the delete of every stored row of the collection, as [`Self::delete`] stages one.
     ///
     /// Call before any other change of this unit.

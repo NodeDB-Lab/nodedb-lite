@@ -24,9 +24,9 @@ use crate::engine::vector::search::{
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_fields;
-use crate::query::vector_source::{
-    VectorChange, VectorSourceCommit, outbound_delete, outbound_insert,
-};
+use crate::query::vector_source::{VectorChange, VectorSourceCommit};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::query::vector_source::{outbound_delete, outbound_insert};
 use crate::storage::engine::StorageEngine;
 
 /// Internal fields stripped from search-result metadata for a single-vector collection.
@@ -210,6 +210,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .commit(
                     &self.query_engine,
                     changes,
+                    #[cfg(not(target_arch = "wasm32"))]
                     vec![outbound_delete(collection, id, field_name)],
                 )
                 .await?;
@@ -302,6 +303,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         id,
                         vector: embedding,
                     }],
+                    #[cfg(not(target_arch = "wasm32"))]
                     vec![outbound_insert(collection, id, embedding, field_name)],
                 )
                 .await?;

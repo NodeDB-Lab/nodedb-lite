@@ -11,7 +11,13 @@ impl CrdtEngine {
     ///
     /// Replaces each internal LoroDoc with a shallow snapshot. Historical
     /// operations are discarded. Current state is fully preserved.
+    ///
+    /// Local-only mode rebuilds each document from its current values
+    /// instead, so deleted keys leave memory too.
     pub fn compact_history(&mut self) -> Result<(), LiteError> {
+        if self.local_only {
+            return self.rebuild_all_fresh();
+        }
         self.check_all_preparation_leases()?;
         for (collection, state) in &mut self.states {
             state.compact_history().map_err(|e| {

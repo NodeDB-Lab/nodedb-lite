@@ -42,6 +42,17 @@ impl PreparedDurableRows {
     pub(crate) fn take_writes(&mut self) -> Vec<WriteOp> {
         std::mem::take(&mut self.writes)
     }
+
+    /// The index entries this change removes.
+    pub(crate) fn removed_entries(&self) -> u64 {
+        let removed = self
+            .changes
+            .iter()
+            .flat_map(|(_, _, operations)| operations)
+            .filter(|operation| matches!(operation, IndexWriteOp::Delete(_)))
+            .count();
+        u64::try_from(removed).unwrap_or(u64::MAX)
+    }
 }
 
 impl IndexCatalog {

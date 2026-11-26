@@ -100,7 +100,7 @@ fn failed_publication_refuses_the_collection_until_a_rebuild() {
             .index_document_fields(id, surrogate, &fields(text))
             .unwrap();
     }
-    manager.publish_replacement(rebuild);
+    manager.publish_replacement(rebuild).unwrap();
     assert_eq!(hits(&manager, "docs", "beta"), ["new"]);
     assert_eq!(hits(&manager, "docs", "alpha"), ["old"]);
 }

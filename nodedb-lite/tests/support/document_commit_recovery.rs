@@ -14,7 +14,7 @@ async fn open_durable(
         HistoryFaultStorage { inner, mode },
         LiteConfig {
             auto_flush_ms: 0,
-            sync_enabled: false,
+            sync_enabled: true,
             ..LiteConfig::default()
         },
     )
@@ -231,7 +231,7 @@ async fn dropping_a_fenced_handle_releases_storage_for_reopen_without_shutdown()
             HistoryFaultStorage { inner, mode },
             LiteConfig {
                 auto_flush_ms: 0,
-                sync_enabled: false,
+                sync_enabled: true,
                 ..LiteConfig::default()
             },
         )

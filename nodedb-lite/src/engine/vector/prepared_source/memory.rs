@@ -76,6 +76,30 @@ impl PreparedMemory {
     }
 }
 
+/// Replace the accounted memory of `key` with the measured size of `index` and its metadata.
+///
+/// A compaction shrinks a graph in place, so its accounted memory shrinks with it.
+/// Call it after the bindings and spans of `key` match `index`, with neither of them locked.
+pub(crate) fn retain_compacted<S: StorageEngine>(
+    state: &VectorState<S>,
+    key: &VectorIndexKey,
+    index: &crate::engine::vector::HnswIndex,
+) {
+    let graph = node_bytes(index.dim(), index.params())
+        .unwrap_or(usize::MAX)
+        .saturating_mul(index.len());
+    let metadata = measured_metadata(state, key);
+    let memory = RetainedVectorMemory {
+        graph: Some(state.memory.charge(graph)),
+        metadata: state.memory.charge(metadata),
+    };
+    let previous = state
+        .prepared_memory
+        .lock_or_recover()
+        .insert(key.clone(), memory);
+    drop(previous);
+}
+
 /// Resident bytes of `key`'s bindings and spans.
 fn measured_metadata<S: StorageEngine>(state: &VectorState<S>, key: &VectorIndexKey) -> usize {
     let ids = state

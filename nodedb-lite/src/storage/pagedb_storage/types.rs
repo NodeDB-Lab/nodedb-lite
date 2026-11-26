@@ -29,9 +29,12 @@ pub type PagedbStorageOpfs = PagedbStorage<pagedb::vfs::opfs::OpfsVfs>;
 ///
 /// `RetainPolicy::Disabled` is selected because Lite does not need
 /// point-in-time reads; skipping commit-history tracking shaves latency
-/// from every `WriteTxn::commit`.
-pub(crate) fn lite_open_options() -> OpenOptions {
-    OpenOptions::default().with_commit_history_retain(RetainPolicy::Disabled)
+/// from every `WriteTxn::commit`. No retained history then holds a freed
+/// page, so `secure_delete` wipes it once no reader holds it.
+pub(crate) fn lite_open_options(secure_delete: bool) -> OpenOptions {
+    OpenOptions::default()
+        .with_commit_history_retain(RetainPolicy::Disabled)
+        .with_secure_delete(secure_delete)
 }
 
 /// pagedb-backed KV storage.

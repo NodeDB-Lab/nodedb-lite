@@ -289,6 +289,70 @@ async fn dispatch_shape_delta_imports() {
     );
 }
 
+/// A `ShapeDelta` the delegate fails to import is not acknowledged: the
+/// shape's LSN stays put. The client asks Origin to resync the collection.
+#[tokio::test]
+async fn failed_shape_delta_import_requests_a_collection_resync() {
+    let origin = MockOrigin::bind().await;
+    let client = make_client(&origin);
+    let mock = Arc::new(MockDelegate::new());
+    mock.refuse_imports();
+    {
+        let mut shapes = client.shapes().lock().await;
+        shapes.subscribe(nodedb_types::sync::shape::ShapeDefinition {
+            shape_id: "s1".into(),
+            tenant_id: 1,
+            shape_type: nodedb_types::sync::shape::ShapeType::Document {
+                collection: "orders".into(),
+                predicate: Vec::new(),
+            },
+            description: "test".into(),
+            field_filter: vec![],
+        });
+    }
+
+    let _guard = spawn_loop(&client, &mock);
+
+    let mut ws = origin.accept_handshaked().await;
+    let delta = nodedb_types::sync::wire::ShapeDeltaMsg {
+        shape_id: "s1".into(),
+        collection: "orders".into(),
+        document_id: "o1".into(),
+        operation: "INSERT".into(),
+        delta: vec![1, 2, 3],
+        row_intervals: Vec::new(),
+        lsn: 50,
+    };
+    send_frame(&mut ws, SyncMessageType::ShapeDelta, &delta).await;
+
+    let mut resync = None;
+    for _ in 0..16 {
+        let frame = next_data_frame(&mut ws).await.expect("a client frame");
+        if frame.msg_type == SyncMessageType::ResyncRequest {
+            resync = Some(frame);
+            break;
+        }
+    }
+    let request: nodedb_types::sync::wire::ResyncRequestMsg = resync
+        .expect("a ResyncRequest after the failed import")
+        .decode_body()
+        .expect("resync body");
+    assert_eq!(request.collection, "orders");
+    assert_eq!(request.shape_id, "s1");
+    assert_eq!(request.from_mutation_id, 0, "the whole collection resyncs");
+    assert!(mock.imported().is_empty());
+
+    let shapes = client.shapes().lock().await;
+    assert_ne!(
+        shapes
+            .get("s1")
+            .expect("subscription still present")
+            .last_lsn,
+        50,
+        "a delta that failed to import must not be acknowledged"
+    );
+}
+
 /// A `ShapeSnapshot` for a held document shape reaches the delegate as the
 /// rows it carries, to replace the shape's rows. A snapshot for a shape with
 /// no row set of a collection (a vector shape) applies no row.

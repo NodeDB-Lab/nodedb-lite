@@ -37,7 +37,7 @@ use nodedb_types::filter::MetadataFilter;
 use nodedb_types::sync::shape::{ShapeDefinition, ShapeType};
 use nodedb_types::value::Value;
 
-use super::remote_row::RemoteRow;
+use crate::nodedb::RemoteRow;
 
 /// One snapshot row: its document id, its stored row map as MessagePack,
 /// and the stored valid interval of its current Origin version.

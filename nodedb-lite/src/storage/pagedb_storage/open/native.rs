@@ -49,6 +49,19 @@ impl PagedbStorage<DefaultVfs> {
         encryption: Encryption,
         policy: CorruptionPolicy,
     ) -> Result<Self, LiteError> {
+        Self::open_configured(path, encryption, policy, false).await
+    }
+
+    /// [`Self::open_with_policy`] with pagedb's `secure_delete` set to
+    /// `secure_delete`, as `LiteConfig::secure_delete` names it.
+    ///
+    /// A store this call recreates after corruption takes the same flag.
+    pub async fn open_configured(
+        path: impl AsRef<Path>,
+        encryption: Encryption,
+        policy: CorruptionPolicy,
+        secure_delete: bool,
+    ) -> Result<Self, LiteError> {
         let path = path.as_ref();
         let kek = crate::storage::encryption::resolve_kek_native(&encryption, path)?;
         let snapshot_descriptor = Some(
@@ -58,7 +71,7 @@ impl PagedbStorage<DefaultVfs> {
 
         let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
 
-        match Db::open(vfs, *kek, 4096, realm, lite_open_options()).await {
+        match Db::open(vfs, *kek, 4096, realm, lite_open_options(secure_delete)).await {
             Ok(db) => Ok(Self {
                 db: Arc::new(db),
                 snapshot_descriptor,
@@ -79,7 +92,7 @@ impl PagedbStorage<DefaultVfs> {
                     "pagedb open detected corruption — the caller opted into discarding the \
                      store (rename aside, recreate fresh). The new database is empty."
                 );
-                Self::discard_and_recreate(path, &encryption).await
+                Self::discard_and_recreate(path, &encryption, secure_delete).await
             }
             Err(e) => Err(LiteError::from(e)),
         }
@@ -98,6 +111,7 @@ impl PagedbStorage<DefaultVfs> {
     pub(crate) async fn discard_and_recreate(
         path: &Path,
         encryption: &Encryption,
+        secure_delete: bool,
     ) -> Result<Self, LiteError> {
         let kek = crate::storage::encryption::resolve_kek_native(encryption, path)?;
         let snapshot_descriptor = Some(
@@ -122,7 +136,7 @@ impl PagedbStorage<DefaultVfs> {
         }
 
         let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
-        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options())
+        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options(secure_delete))
             .await
             .map_err(|e2| LiteError::Storage {
                 detail: format!(

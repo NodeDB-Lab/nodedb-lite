@@ -95,6 +95,18 @@ impl SparseVectorManager {
         })
     }
 
+    /// The indexes of `collection` that hold document `doc_id`.
+    pub(crate) fn indexes_holding(&self, collection: &str, doc_id: &str) -> u64 {
+        let held = self
+            .checkpoint_data()
+            .iter()
+            .filter(|(key, index)| {
+                key.collection() == collection && index.contains_document(doc_id)
+            })
+            .count();
+        u64::try_from(held).unwrap_or(u64::MAX)
+    }
+
     /// Serialize owned prerequisite blobs without declaring unrelated in-memory indexes.
     pub(crate) fn stage_source_checkpoint(
         &self,

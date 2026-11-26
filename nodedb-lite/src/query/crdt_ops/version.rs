@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CRDT version-history handlers: time-travel reads, delta export, restore, compaction.
+//!
+//! Local-only mode keeps no history. Every handler returns `Unsupported` there.
 
 use std::collections::HashMap;
 
@@ -59,6 +61,7 @@ pub async fn handle_read_at_version<S: StorageEngine>(
     let vv = parse_version_vector(version_vector_json)?;
 
     let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    crdt.check_history_available("ReadAtVersion")?;
     let state = crdt
         .state(collection)
         .ok_or_else(|| missing_collection("ReadAtVersion", collection))?;
@@ -90,6 +93,9 @@ pub async fn handle_get_version_vector<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
 ) -> Result<QueryResult, LiteError> {
     let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    // Local-only documents are rebuilt without history, so a version vector
+    // names no stable point to read at.
+    crdt.check_history_available("GetVersionVector")?;
     let clock = crdt.export_vector_clock();
     let json = sonic_rs::to_string(&clock).map_err(|e| LiteError::Serialization {
         detail: format!("GetVersionVector serialize: {e}"),
@@ -111,6 +117,7 @@ pub async fn handle_export_delta<S: StorageEngine>(
     let vv = parse_version_vector(from_version_json)?;
 
     let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    crdt.check_history_available("ExportDelta")?;
     if crdt.state(collection).is_none() {
         return Err(missing_collection("ExportDelta", collection));
     }
@@ -184,6 +191,7 @@ pub(crate) async fn handle_restore_to_version_admitted<S: StorageEngine>(
 
     let delta_bytes = {
         let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        crdt.check_history_available("RestoreToVersion")?;
         if crdt.state(collection).is_none() {
             return Err(missing_collection("RestoreToVersion", collection));
         }
@@ -237,6 +245,7 @@ pub(crate) async fn handle_compact_at_version_admitted<S: StorageEngine>(
     let vv = parse_version_vector(target_version_json)?;
 
     let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    crdt.check_history_available("CompactAtVersion")?;
     if crdt.state(collection).is_none() {
         return Err(missing_collection("CompactAtVersion", collection));
     }
@@ -248,4 +257,36 @@ pub(crate) async fn handle_compact_at_version_admitted<S: StorageEngine>(
         rows_affected: 1,
         command: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use loro::LoroValue;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn local_only_history_reads_are_unsupported() {
+        let engine = crate::query::engine::test_engine().await;
+        {
+            let mut crdt = engine.crdt.lock().expect("crdt");
+            crdt.set_local_only(true);
+            crdt.upsert("docs", "a", &[("v", LoroValue::I64(1))])
+                .expect("write");
+        }
+        let vv = "{}";
+        let results = [
+            handle_read_at_version(&engine, "docs", "a", vv).await,
+            handle_get_version_vector(&engine).await,
+            handle_export_delta(&engine, "docs", vv).await,
+            handle_restore_to_version(&engine, "docs", "a", vv).await,
+            handle_compact_at_version(&engine, "docs", vv).await,
+        ];
+        for result in results {
+            assert!(
+                matches!(result, Err(LiteError::Unsupported { .. })),
+                "{result:?}"
+            );
+        }
+    }
 }

@@ -22,6 +22,7 @@ use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::sync::outbound::vector::{
     PendingVectorDelete, PendingVectorInsert, PendingVectorOperation,
 };
@@ -124,7 +125,7 @@ impl VectorSourceCommit {
         mut self,
         engine: &LiteQueryEngine<S>,
         changes: Vec<VectorChange<'_>>,
-        outbound: Vec<PendingVectorOperation>,
+        #[cfg(not(target_arch = "wasm32"))] outbound: Vec<PendingVectorOperation>,
     ) -> Result<(), LiteError> {
         // A bitemporal collection versions at the history ordinal.
         // Any other collection still gives its vector spans a fresh system time.
@@ -185,9 +186,6 @@ impl VectorSourceCommit {
                 .native_queues
                 .push(crate::storage::prepared_outbound::PreparedOutboundBatch::Vector(batch));
         }
-        // Lite on wasm keeps no vector outbound queue.
-        #[cfg(target_arch = "wasm32")]
-        let _ = outbound;
         match vector {
             Some(mut vector) => {
                 source.writes.extend(vector.take_writes());
@@ -200,6 +198,7 @@ impl VectorSourceCommit {
 }
 
 /// The outbound entry of one vector insert, unstamped until queue admission.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outbound_insert(
     collection: &str,
     id: &str,
@@ -221,6 +220,7 @@ pub(crate) fn outbound_insert(
 }
 
 /// The outbound entry of one vector delete, unstamped until queue admission.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outbound_delete(
     collection: &str,
     id: &str,

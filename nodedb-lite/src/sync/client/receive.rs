@@ -137,6 +137,35 @@ impl SyncClient {
         None
     }
 
+    /// Ask Origin for the whole collection of `msg` after its delta failed to import.
+    ///
+    /// The delta counts as missing. Its LSN does not advance the shape, and
+    /// the gap tracker steps back before it. So the next delta of the shape
+    /// shows a gap when a resync already holds the gate. Returns whether this
+    /// call queued the request.
+    pub async fn request_import_resync(&self, msg: &ShapeDeltaMsg) -> bool {
+        {
+            let mut tracker = self.last_seen_lsn.lock().await;
+            if tracker.get(&msg.shape_id) == Some(&msg.lsn) {
+                tracker.insert(msg.shape_id.clone(), msg.lsn.saturating_sub(1));
+            }
+        }
+        let mut requested = self.resync_requested.lock().await;
+        if *requested {
+            return false;
+        }
+        *requested = true;
+        drop(requested);
+        self.set_pending_resync(ResyncRequestMsg {
+            reason: ResyncReason::CorruptedState,
+            from_mutation_id: 0,
+            collection: msg.collection.clone(),
+            shape_id: msg.shape_id.clone(),
+        })
+        .await;
+        true
+    }
+
     /// Reset sequence tracking state on reconnect.
     pub async fn reset_sequence_tracking(&self) {
         self.last_seen_lsn.lock().await.clear();

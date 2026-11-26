@@ -7,10 +7,11 @@
 //! incomplete-checkpoint marker. Publication then applies the steps to the live
 //! indexes. Text admission serializes source writes from preparation through
 //! publication, so the live indexes a statement staged against are the ones it
-//! applies to.
+//! applies to. Publication then releases the id of each document the steps leave
+//! held by no index.
 
 use crate::engine::fts::{FtsIndexKey, LiteFtsIndex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use nodedb_types::{Surrogate, Value};
@@ -27,16 +28,33 @@ pub(super) struct StagedSurrogates {
     pub(super) collection: String,
     pub(super) forward: HashMap<String, u32>,
     pub(super) next_surrogate: u32,
+    /// Every surrogate a step of the statement changes. Release keeps these mapped.
+    pub(super) referenced: HashSet<u32>,
 }
 
-/// One staged change: end `surrogate`'s text in `key` at `ordinal`, then index `tokens` there.
-///
-/// Empty `tokens` only end the text.
+/// What one staged step does to the text of its document in its index.
+pub(super) enum StepChange {
+    /// End the text at `ordinal`, then index `tokens` there. Empty `tokens` only end it.
+    Write { tokens: Vec<String>, ordinal: i64 },
+    /// Remove the live text with no history, then every history row of the document.
+    Purge,
+}
+
+impl StepChange {
+    /// Whether the step leaves the document no live text in its index.
+    fn leaves_no_text(&self) -> bool {
+        match self {
+            Self::Write { tokens, .. } => tokens.is_empty(),
+            Self::Purge => true,
+        }
+    }
+}
+
+/// One staged change to the text of `surrogate` in `key`.
 pub(super) struct TextStep {
     pub(super) key: FtsIndexKey,
     pub(super) surrogate: Surrogate,
-    pub(super) tokens: Vec<String>,
-    pub(super) ordinal: i64,
+    pub(super) change: StepChange,
 }
 
 pub(crate) struct PreparedCollectionMutation {
@@ -89,15 +107,7 @@ impl FtsCollectionManager {
         owns_system: bool,
     ) -> Result<(PreparedCollectionMutation, OutboundDocumentTexts), LiteError> {
         self.refuse_stale(collection)?;
-        self.staged.retain(|stage| stage.strong_count() != 0);
-        let pending: Vec<Arc<StagedSurrogates>> =
-            self.staged.iter().filter_map(Weak::upgrade).collect();
-        if pending.iter().any(|stage| stage.collection == collection) {
-            return Err(fts_err(
-                collection,
-                "a prepared text write of this collection is not published yet. Commit it before staging another",
-            ));
-        }
+        let pending = self.pending_stages(collection)?;
         let mut stage = Stage::new(self, collection, owns_system, pending);
         let mut outbound = Vec::with_capacity(rows.len());
         for version in rows {
@@ -146,11 +156,33 @@ impl FtsCollectionManager {
         Ok((prepared, outbound))
     }
 
+    /// The unpublished statements of the open commit.
+    ///
+    /// A second statement on `collection` in the same commit is refused,
+    /// because it can stage only against published text.
+    pub(super) fn pending_stages(
+        &mut self,
+        collection: &str,
+    ) -> Result<Vec<Arc<StagedSurrogates>>, LiteError> {
+        self.staged.retain(|stage| stage.strong_count() != 0);
+        let pending: Vec<Arc<StagedSurrogates>> =
+            self.staged.iter().filter_map(Weak::upgrade).collect();
+        if pending.iter().any(|stage| stage.collection == collection) {
+            return Err(fts_err(
+                collection,
+                "a prepared text write of this collection is not published yet. Commit it before staging another",
+            ));
+        }
+        Ok(pending)
+    }
+
     /// Apply a committed statement's steps to the live indexes in place.
     ///
     /// The reserved growth and the surrogates publish first. A step that fails
     /// leaves the collection's text short of a committed row. The collection then
     /// refuses reads and writes until a rebuild from stored rows replaces it.
+    /// After every step applies, the id of each document a step left without
+    /// live text is released when no index of any collection holds it.
     pub(crate) fn publish_collection_documents(
         &mut self,
         prepared: PreparedCollectionMutation,
@@ -167,6 +199,8 @@ impl FtsCollectionManager {
             self.surrogate_to_id.insert(surrogate, id.clone());
         }
         self.next_surrogate = self.next_surrogate.max(surrogates.next_surrogate);
+        // The statement no longer counts as unpublished, so its own steps keep nothing mapped.
+        drop(surrogates);
         for (key, index) in created {
             self.indices.entry(key).or_insert(index);
         }
@@ -179,13 +213,18 @@ impl FtsCollectionManager {
                 }
             }
         }
+        let emptied: HashSet<u32> = steps
+            .iter()
+            .filter(|step| step.change.leaves_no_text())
+            .map(|step| step.surrogate.0)
+            .collect();
         for step in steps {
             if let Err(error) = self.apply_step(&collection, &step) {
                 self.stale.insert(collection);
                 return Err(error);
             }
         }
-        Ok(())
+        self.release_unheld(emptied)
     }
 
     fn apply_step(&mut self, collection: &str, step: &TextStep) -> Result<(), LiteError> {
@@ -195,18 +234,31 @@ impl FtsCollectionManager {
                 format!("index '{}' is absent at publication", step.key),
             )
         })?;
-        super::versioned::retract_at(collection, index, &step.key, step.surrogate, step.ordinal)?;
-        if step.tokens.is_empty() {
-            return Ok(());
+        match &step.change {
+            StepChange::Purge => {
+                super::versioned::purge_at(collection, index, &step.key, step.surrogate)
+            }
+            StepChange::Write { tokens, ordinal } => {
+                super::versioned::retract_at(
+                    collection,
+                    index,
+                    &step.key,
+                    step.surrogate,
+                    *ordinal,
+                )?;
+                if tokens.is_empty() {
+                    return Ok(());
+                }
+                super::versioned::index_at(
+                    collection,
+                    index,
+                    &step.key,
+                    step.surrogate,
+                    tokens,
+                    *ordinal,
+                )
+            }
         }
-        super::versioned::index_at(
-            collection,
-            index,
-            &step.key,
-            step.surrogate,
-            &step.tokens,
-            step.ordinal,
-        )
     }
 
     /// Refuse `collection` while its live text lacks a committed write.

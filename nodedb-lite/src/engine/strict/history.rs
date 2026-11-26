@@ -178,6 +178,34 @@ impl<S: StorageEngine> StrictEngine<S> {
             .map(|version| version.values))
     }
 
+    /// The history keys of every stored version of the row whose primary key
+    /// encodes to `pk_bytes`. A collection that is not bitemporal holds none.
+    pub(crate) async fn history_keys_of(
+        &self,
+        collection: &str,
+        pk_bytes: &[u8],
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        let state = self.get_state(collection)?;
+        if !state.schema.bitemporal {
+            return Ok(Vec::new());
+        }
+        let prefix = history_prefix(collection);
+        let entries = self
+            .storage
+            .scan_prefix(Namespace::StrictHistory, &prefix)
+            .await?;
+        let mut keys = Vec::new();
+        for (key, _) in entries {
+            let rest = key
+                .get(prefix.len()..)
+                .ok_or_else(|| corrupt(collection, "key"))?;
+            if rest.get(9..).ok_or_else(|| corrupt(collection, "key"))? == pk_bytes {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
     /// Every stored version of `collection`, ascending by system time. With
     /// `pk_bytes`, only the versions of that primary key.
     async fn history_versions(

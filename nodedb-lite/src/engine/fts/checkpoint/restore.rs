@@ -68,14 +68,11 @@ pub(crate) async fn restore_fts_with_mode<S: StorageEngine>(
     let surrogate_bytes = storage.get(Namespace::Fts, SURROGATES_KEY).await?;
     if let Some(bytes) = &surrogate_bytes {
         let state: FtsSurrogateState = payload::decode(SURROGATES_KEY, bytes)?;
-        if state.next_surrogate == 0
-            || state.id_to_surrogate.len().checked_add(1) != Some(state.next_surrogate as usize)
-        {
-            return Err(invalid(
-                SURROGATES_KEY,
-                "surrogate counter does not follow its dense map",
-            ));
+        if state.next_surrogate == 0 {
+            return Err(invalid(SURROGATES_KEY, "surrogate counter is zero"));
         }
+        // Released surrogates leave gaps. Each mapping must still be nonzero,
+        // below the counter, and unique in both directions.
         for (id, surrogate) in state.id_to_surrogate {
             if surrogate == 0
                 || surrogate >= state.next_surrogate

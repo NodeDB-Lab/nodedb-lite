@@ -86,6 +86,13 @@ pub struct VectorState<S: StorageEngine> {
     /// vector it held. The lazy loader clears the mark once it has loaded
     /// the index or found it unloadable. Lock order: `hnsw_indices` first.
     pub(crate) evicted: Mutex<HashSet<crate::engine::vector::VectorIndexKey>>,
+    /// The soft-deleted nodes of each graph eviction dropped from memory.
+    ///
+    /// Compaction reads it to load a cold graph only when it holds a node to
+    /// remove. An entry of a resident graph is stale and goes unread. Lock it
+    /// after `hnsw_indices`, and never while holding `vector_id_map` or `node_spans`.
+    pub(crate) cold_tombstones:
+        Mutex<HashMap<crate::engine::vector::VectorIndexKey, roaring::RoaringBitmap>>,
     /// Memory scope for codec sidecar and rerank allocations owned by this state.
     pub(crate) memory: ScopedMemory,
     /// The strict engine a search at a cut reads strict row bodies from.
@@ -127,6 +134,7 @@ impl<S: StorageEngine> VectorState<S> {
             per_index_config: Arc::new(Mutex::new(HashMap::new())),
             unloadable: Mutex::new(HashSet::new()),
             evicted: Mutex::new(HashSet::new()),
+            cold_tombstones: Mutex::new(HashMap::new()),
             memory,
             strict: OnceLock::new(),
         }
@@ -171,6 +179,7 @@ impl<S: StorageEngine> VectorState<S> {
             per_index_config: Arc::new(Mutex::new(primary_configs)),
             unloadable: Mutex::new(HashSet::new()),
             evicted: Mutex::new(HashSet::new()),
+            cold_tombstones: Mutex::new(HashMap::new()),
             memory: restored.memory,
             strict: OnceLock::new(),
         }

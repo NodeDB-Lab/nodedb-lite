@@ -83,6 +83,12 @@ pub struct CompactionOutcome {
     pub reclaimed_segments: u64,
     /// Bytes freed by deleting tombstoned segment files.
     pub segment_bytes_freed: u64,
+    /// Soft-deleted HNSW nodes removed before the storage compaction.
+    ///
+    /// A node a retained system-time cut still reads stays. Storage engines
+    /// report zero: [`NodeDbLite::compact`](crate::NodeDbLite::compact) fills it.
+    #[serde(default)]
+    pub vector_nodes_removed: u64,
 }
 
 /// A write operation for batch writes.

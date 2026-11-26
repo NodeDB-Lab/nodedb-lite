@@ -18,6 +18,7 @@ use crate::engine::vector::prepared_source::{
 };
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
+#[cfg(any(test, not(target_arch = "wasm32")))]
 use crate::query::engine::LiteQueryEngine;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
@@ -125,6 +126,7 @@ pub(crate) async fn configured_buckets<S: StorageEngine>(
 
 /// Clear every vector bucket `collection` owns in one storage batch, as
 /// [`stage_collection_clear`] stages it, for a caller whose rows commit elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,

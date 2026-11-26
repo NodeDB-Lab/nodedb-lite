@@ -205,9 +205,14 @@ async fn stage_vector_primary<S: StorageEngine>(
             primary,
             outbound,
             reset: _,
+            #[cfg(not(target_arch = "wasm32"))]
             pending,
         } = staged;
-        if mutations.is_empty() && outbound.is_empty() && pending.is_empty() && !reset {
+        #[cfg(not(target_arch = "wasm32"))]
+        let no_pending = pending.is_empty();
+        #[cfg(target_arch = "wasm32")]
+        let no_pending = true;
+        if mutations.is_empty() && outbound.is_empty() && no_pending && !reset {
             continue;
         }
         changed = true;
@@ -228,8 +233,6 @@ async fn stage_vector_primary<S: StorageEngine>(
                 .native_queues
                 .push(crate::storage::prepared_outbound::PreparedOutboundBatch::Vector(batch));
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = pending;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(queue) = crate::query::physical_visitor::vector_direct::outbound::prepare(
             engine,

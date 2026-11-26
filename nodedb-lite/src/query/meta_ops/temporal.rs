@@ -106,6 +106,9 @@ fn ms_to_ordinal_floor(ms: i64) -> i64 {
 /// The current state is fully preserved. The cutoff is advisory — Loro's
 /// `compact_history` discards all history before the current frontier, which
 /// subsumes the cutoff when all operations before it have been applied.
+///
+/// Local-only mode keeps no history, so the purge rebuilds each document from
+/// its current values.
 pub async fn handle_temporal_purge_crdt<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     _tenant_id: u64,

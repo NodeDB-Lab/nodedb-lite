@@ -40,6 +40,20 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
         };
         let storage = Arc::clone(&first.storage);
         let shared = Arc::clone(&first.shared);
+        Self::bind_owned(storage, shared, contributions, None)
+            .await
+            .map(|(batch, _)| Some(batch))
+    }
+
+    /// Bind `contributions` to the queue `shared`. With `purge`, the batch
+    /// also drops each index entry of that `(collection, doc_id)` that never
+    /// left the device. Returns the batch and the entries it drops.
+    pub(super) async fn bind_owned(
+        storage: Arc<S>,
+        shared: Arc<Shared>,
+        contributions: Vec<PreparedFtsEntries<S>>,
+        purge: Option<(&str, &str)>,
+    ) -> Result<(Self, u64), LiteError> {
         if contributions
             .iter()
             .any(|entry| !Arc::ptr_eq(&entry.shared, &shared))
@@ -50,7 +64,12 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
             .iter()
             .flat_map(|entry| entry.operations.iter().map(PendingFtsOperation::batch_id))
             .collect();
-        let maximum = ids.last().copied().unwrap_or(0);
+        // A purge reaches every staged entry, as a spill does.
+        let maximum = if purge.is_some() {
+            u64::MAX
+        } else {
+            ids.last().copied().unwrap_or(0)
+        };
         loop {
             let changed = shared.changed.notified();
             tokio::pin!(changed);
@@ -75,8 +94,22 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
             }
             .refresh_dirty()
             .await?;
-            return Self::capture(storage, Arc::clone(&shared), lease, contributions, maximum)
-                .map(Some);
+            let durable = match purge {
+                Some((collection, doc_id)) => {
+                    super::purge::unsent_durable(&*storage, &shared, collection, doc_id).await?
+                }
+                None => Vec::new(),
+            };
+            let (mut batch, staged) = Self::capture_purging(
+                storage,
+                Arc::clone(&shared),
+                lease,
+                contributions,
+                maximum,
+                purge,
+            )?;
+            let dropped = staged.saturating_add(batch.remove_durable(durable)?);
+            return Ok((batch, dropped));
         }
     }
     pub(super) fn capture(
@@ -86,6 +119,20 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
         contributions: Vec<PreparedFtsEntries<S>>,
         maximum: u64,
     ) -> Result<Self, LiteError> {
+        Self::capture_purging(storage, shared, lease, contributions, maximum, None)
+            .map(|(batch, _)| batch)
+    }
+
+    /// [`Self::capture`] that leaves out each staged index entry of `purge`.
+    /// The entry still leaves staging at publication. Returns the entries left out.
+    fn capture_purging(
+        storage: Arc<S>,
+        shared: Arc<Shared>,
+        lease: OwnedMutexGuard<()>,
+        contributions: Vec<PreparedFtsEntries<S>>,
+        maximum: u64,
+        purge: Option<(&str, &str)>,
+    ) -> Result<(Self, u64), LiteError> {
         let (staged, prior_high_water, high_water, mut next_counts) = {
             let state = shared.state.lock_or_recover();
             state.check()?;
@@ -121,7 +168,14 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
         );
         operations.sort_unstable_by_key(|operation| operation.batch_id());
         let mut writes = Vec::with_capacity(operations.len() + 1);
+        let mut dropped = 0u64;
         for operation in operations {
+            if let (Some(purged), PendingFtsOperation::Index { entry, .. }) = (purge, operation)
+                && (entry.collection.as_str(), entry.doc_id.as_str()) == purged
+            {
+                dropped = dropped.saturating_add(1);
+                continue;
+            }
             let kind = index(operation.namespace())?;
             next_counts[kind] = next_counts[kind]
                 .checked_add(1)
@@ -139,7 +193,7 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
                 value: high_water.clone(),
             });
         }
-        Ok(Self {
+        let batch = Self {
             storage,
             shared,
             _lease: lease,
@@ -150,7 +204,24 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
             prior_high_water,
             high_water,
             armed: false,
-        })
+        };
+        Ok((batch, dropped))
+    }
+
+    /// Remove the durable index entries at `keys`, which never left the
+    /// device. Returns the entries removed.
+    fn remove_durable(&mut self, keys: Vec<Vec<u8>>) -> Result<u64, LiteError> {
+        let removed =
+            u64::try_from(keys.len()).map_err(|_| invalid("purged entry count exceeds u64"))?;
+        self.next_counts[0] = self.next_counts[0]
+            .checked_sub(removed)
+            .ok_or_else(|| invalid("pending index count is below the entries a purge removes"))?;
+        self.writes
+            .extend(keys.into_iter().map(|key| WriteOp::Delete {
+                ns: Namespace::FtsIndexPending,
+                key,
+            }));
+        Ok(removed)
     }
     pub fn take_writes(&mut self) -> Vec<WriteOp> {
         std::mem::take(&mut self.writes)

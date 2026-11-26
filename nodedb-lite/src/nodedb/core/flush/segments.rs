@@ -5,15 +5,19 @@
 use super::indexes::IndexJobs;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::vector::segment::segment_payload;
-use crate::storage::engine::StorageEngine;
+use crate::storage::engine::{StorageEngine, WriteOp};
 #[cfg(not(target_arch = "wasm32"))]
 use nodedb_types::error::NodeDbError;
 use nodedb_types::error::NodeDbResult;
 
 /// Backings become durable before any graph head can reference them.
+///
+/// Each segment write stages its ledger op in `ops`, the batch that commits its head.
+/// [`retire_vector_backings`] then deletes the segments no head references.
 pub(super) async fn write_vector_backings<S: StorageEngine>(
     storage: &S,
     jobs: &mut IndexJobs,
+    ops: &mut Vec<WriteOp>,
 ) -> NodeDbResult<()> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ext) = storage.as_vector_segment_ext() {
@@ -22,15 +26,34 @@ pub(super) async fn write_vector_backings<S: StorageEngine>(
                 continue;
             };
             let sources = std::mem::take(&mut prepared.sources);
-            if let Some((dim, vectors, surrogates)) = segment_payload(storage, key, sources).await?
+            let payload = segment_payload(storage, key, sources).await?;
+            if let Some(op) =
+                crate::engine::vector::segment_retire::write(storage, ext, key, name, payload)
+                    .await?
             {
-                ext.write_vector_segment(name, dim, &vectors, &surrogates)
-                    .await?;
+                ops.push(op);
             }
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (storage, jobs);
+    let _ = (storage, jobs, ops);
+    Ok(())
+}
+
+/// Delete the segments of `keys` that no committed head references, and the segments of dropped indexes.
+///
+/// Call it after the batch that carries the ledger ops of [`write_vector_backings`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) async fn retire_vector_backings<S: StorageEngine>(
+    storage: &S,
+    keys: &[crate::engine::vector::VectorIndexKey],
+) -> NodeDbResult<()> {
+    if let Some(ext) = storage.as_vector_segment_ext() {
+        for key in keys {
+            crate::engine::vector::segment_retire::drain(storage, ext, key).await?;
+        }
+        crate::engine::vector::segment_retire::drain_dropped(storage, ext).await?;
+    }
     Ok(())
 }
 

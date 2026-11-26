@@ -52,7 +52,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.fts_state
                 .manager
                 .lock_or_recover()
-                .release_for_rebuild(&collection);
+                .release_for_rebuild(&collection)?;
             let candidate = build_collection_replacement(
                 &*self.storage,
                 &self.crdt,
@@ -66,7 +66,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.fts_state
                 .manager
                 .lock_or_recover()
-                .publish_replacement(candidate);
+                .publish_replacement(candidate)?;
         }
         self.rebuild_columnar_text().await?;
         Ok(())
@@ -87,7 +87,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.fts_state
                 .manager
                 .lock_or_recover()
-                .release_for_rebuild(&collection);
+                .release_for_rebuild(&collection)?;
             let candidate = build_collection_replacement(
                 &*self.storage,
                 &self.crdt,
@@ -101,7 +101,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.fts_state
                 .manager
                 .lock_or_recover()
-                .publish_replacement(candidate);
+                .publish_replacement(candidate)?;
         }
         Ok(())
     }

@@ -5,6 +5,7 @@ pub mod index_reads;
 mod index_reads_block;
 pub mod indexes;
 pub(crate) mod policy;
+pub mod purge;
 pub mod reads;
 mod reads_block;
 pub(crate) mod reads_vector_primary;

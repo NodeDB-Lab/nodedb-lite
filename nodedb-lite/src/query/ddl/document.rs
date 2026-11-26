@@ -101,7 +101,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .manager
                 .lock()
                 .map_err(|_| LiteError::LockPoisoned)?
-                .drop_collection(name);
+                .drop_collection(name)?;
 
             let key = format!("collection:{name}");
             self.storage

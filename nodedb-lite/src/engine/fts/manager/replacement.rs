@@ -58,26 +58,51 @@ impl FtsCollectionManager {
         Ok(replacement)
     }
 
+    /// The surrogate a rebuild of `collection` indexes `id` under.
+    ///
+    /// It stays mapped until the replacement of `collection` publishes.
     pub(crate) fn reserve_surrogate(
         &mut self,
         collection: &str,
         id: &str,
     ) -> Result<Surrogate, LiteError> {
-        self.surrogate_for(collection, id)
+        let surrogate = self.surrogate_for(collection, id)?;
+        self.reserved
+            .entry(collection.to_owned())
+            .or_default()
+            .insert(surrogate.0);
+        Ok(surrogate)
     }
 
     /// Drop `collection`'s resident postings and leases before an open-time
     /// rebuild replaces them. Nothing serves the collection until the
     /// replacement publishes, so the old leases must not stack on the new ones.
-    pub(crate) fn release_for_rebuild(&mut self, collection: &str) {
+    ///
+    /// The ids the dropped indexes held stay mapped. The replacement releases
+    /// each one it does not hold again.
+    pub(crate) fn release_for_rebuild(&mut self, collection: &str) -> Result<(), LiteError> {
         let system = index_key(collection, "_geohash");
+        let dropped =
+            self.surrogates_of_indexes(|key| key_of_collection(key, collection) && key != &system)?;
+        self.orphaned
+            .entry(collection.to_owned())
+            .or_default()
+            .extend(dropped);
         self.indices
             .retain(|key, _| !key_of_collection(key, collection) || key == &system);
         self.retained
             .retain(|key, _| !key_of_collection(key, collection) || key == &system);
+        Ok(())
     }
 
-    pub(crate) fn publish_replacement(&mut self, replacement: CollectionReplacement) {
+    /// Swap `replacement` in for the live indexes of its collection.
+    ///
+    /// Each id the replaced indexes held or the rebuild reserved is then
+    /// released when no index holds it.
+    pub(crate) fn publish_replacement(
+        &mut self,
+        replacement: CollectionReplacement,
+    ) -> Result<(), LiteError> {
         let CollectionReplacement {
             collection,
             record,
@@ -86,10 +111,14 @@ impl FtsCollectionManager {
             ..
         } = replacement;
         let system = index_key(&collection, "_geohash");
+        let replaced =
+            self.surrogates_of_indexes(|key| key_of_collection(key, &collection) && key != &system);
         self.indices
             .retain(|key, _| !key_of_collection(key, &collection) || key == &system);
         self.retained
             .retain(|key, _| !key_of_collection(key, &collection) || key == &system);
+        let mut candidates = self.reserved.remove(&collection).unwrap_or_default();
+        candidates.extend(self.orphaned.remove(&collection).unwrap_or_default());
         self.indices.extend(indices);
         self.retained.extend(retained);
         self.stale.remove(&collection);
@@ -103,6 +132,8 @@ impl FtsCollectionManager {
         if record.revision != 0 {
             self.declarations.insert(collection, record);
         }
+        candidates.extend(replaced?);
+        self.release_unheld(candidates)
     }
 }
 
@@ -274,7 +305,7 @@ mod tests {
                 .len(),
             1
         );
-        manager.publish_replacement(candidate);
+        manager.publish_replacement(candidate).unwrap();
         assert!(
             manager
                 .search("docs", "", "alpha", 10, &TextSearchParams::default())
@@ -328,7 +359,7 @@ mod tests {
         candidate
             .index_document_fields("id", surrogate, &fields)
             .unwrap();
-        manager.publish_replacement(candidate);
+        manager.publish_replacement(candidate).unwrap();
         let resident = allocated(&governor);
         for _ in 0..100 {
             manager
@@ -336,7 +367,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(allocated(&governor), resident);
-        manager.drop_collection("docs");
+        manager.drop_collection("docs").unwrap();
         assert_eq!(allocated(&governor), 0);
     }
 
@@ -376,7 +407,7 @@ mod tests {
             candidate
                 .index_document_fields("id", surrogate, &fields)
                 .unwrap();
-            manager.publish_replacement(candidate);
+            manager.publish_replacement(candidate).unwrap();
             assert_eq!(
                 manager
                     .phrase_search("docs", "", &phrase, 10, &params)

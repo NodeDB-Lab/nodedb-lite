@@ -44,6 +44,9 @@ impl NodeDbLite<PagedbStorageDefault> {
     /// renames the store aside and retries the open exactly once; the retry is
     /// unguarded, so a second corruption surfaces to the caller rather than
     /// looping.
+    ///
+    /// `config.secure_delete` sets pagedb's `secure_delete` on the opened
+    /// store and on a store the retry recreates.
     pub async fn open_at_path_with_config(
         path: impl AsRef<Path>,
         encryption: Encryption,
@@ -51,8 +54,13 @@ impl NodeDbLite<PagedbStorageDefault> {
     ) -> NodeDbResult<Arc<Self>> {
         let path = path.as_ref();
         let policy = config.corruption_policy;
-        let storage =
-            PagedbStorageDefault::open_with_policy(path, encryption.clone(), policy).await?;
+        let storage = PagedbStorageDefault::open_configured(
+            path,
+            encryption.clone(),
+            policy,
+            config.secure_delete,
+        )
+        .await?;
         match Self::open_with_config(storage, config.clone()).await {
             Ok(db) => Ok(db),
             Err(e)
@@ -65,7 +73,12 @@ impl NodeDbLite<PagedbStorageDefault> {
                     "post-open corruption detected after storage opened cleanly — the caller \
                      opted into discarding the store, renaming it aside and retrying once"
                 );
-                let storage = PagedbStorageDefault::discard_and_recreate(path, &encryption).await?;
+                let storage = PagedbStorageDefault::discard_and_recreate(
+                    path,
+                    &encryption,
+                    config.secure_delete,
+                )
+                .await?;
                 Self::open_with_config(storage, config).await
             }
             Err(e) => Err(e),

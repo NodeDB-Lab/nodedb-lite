@@ -99,11 +99,11 @@ fn collection_replacement_and_drop_preserve_neighboring_indexes() {
     replacement
         .index_document_fields("new", surrogate, &fields("theta"))
         .unwrap();
-    manager.publish_replacement(replacement);
+    manager.publish_replacement(replacement).unwrap();
     assert!(hits(&manager, "a", "", "alpha").is_empty());
     assert_eq!(hits(&manager, "a", "b", "theta"), ["new"]);
     assert_eq!(hits(&manager, "a:b", "", "omega"), ["neighbor"]);
-    manager.drop_collection("a");
+    manager.drop_collection("a").unwrap();
     assert!(!manager.has_text_index("a"));
     assert!(manager.has_text_index("a:b"));
     assert_eq!(manager.collection_count(), 1);
@@ -137,7 +137,7 @@ fn unicode_nul_and_empty_components_keep_exact_ownership() {
             [format!("row{position}")]
         );
     }
-    manager.drop_collection("");
+    manager.drop_collection("").unwrap();
     assert!(!manager.has_text_index(""));
     assert_eq!(manager.collection_count(), 3);
     for (position, (collection, field)) in indexes.iter().enumerate().skip(2) {

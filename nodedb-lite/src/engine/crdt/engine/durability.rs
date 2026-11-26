@@ -170,8 +170,7 @@ impl CrdtEngine {
             .iter()
             .filter(|(collection, state)| {
                 !candidates.contains(collection.as_str())
-                    && self.flushed_versions.get(collection.as_str())
-                        != Some(&state.oplog_version_vector())
+                    && self.collection_needs_write(collection, state)
             })
             .fold(0usize, |bytes, (_, state)| {
                 bytes.saturating_add(state.estimated_memory_bytes())
@@ -227,7 +226,7 @@ impl CrdtEngine {
             .map(|(id, _)| Self::delta_storage_key(*id))
             .collect();
         let actual = state_writes.iter().fold(0usize, |bytes, write| {
-            bytes.saturating_add(write.bytes.len())
+            bytes.saturating_add(write.payload_len())
         });
         let actual = retired_keys
             .iter()

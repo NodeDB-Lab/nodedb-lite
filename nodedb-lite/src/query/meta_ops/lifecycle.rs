@@ -111,7 +111,7 @@ pub(crate) async fn handle_unregister_collection_admitted<S: StorageEngine>(
         .manager
         .lock()
         .map_err(|_| LiteError::LockPoisoned)?
-        .drop_collection(name);
+        .drop_collection(name)?;
     Ok(QueryResult {
         columns: vec!["deleted_entries".into()],
         rows: vec![vec![Value::Integer(deleted as i64)]],

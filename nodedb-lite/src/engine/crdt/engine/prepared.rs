@@ -28,6 +28,8 @@ pub struct PreparedCrdtUnit {
     pub(super) live_ids: BTreeSet<String>,
     pub(super) sync: bool,
     pub(super) valid: bool,
+    /// Operation count of a fork rebuilt from current values.
+    pub(super) fresh_ops: Option<i32>,
 }
 
 impl PreparedCrdtUnit {
@@ -37,6 +39,7 @@ impl PreparedCrdtUnit {
     }
 
     /// Whether this candidate publishes new records to outbound channels.
+    /// Always false in local-only mode.
     pub(crate) fn sync_enabled(&self) -> bool {
         self.sync
     }
@@ -153,6 +156,9 @@ impl CrdtEngine {
 
     /// Fork once, then apply rows without modifying authoritative content or indexes.
     /// Memory uses the native encoded-size estimate, including its approximation.
+    ///
+    /// `sync` is the caller's sync decision for the rows. Local-only mode
+    /// overrides it: such a candidate stages and queues no delta.
     pub fn prepare_unit(
         &mut self,
         collection: &str,
@@ -163,6 +169,9 @@ impl CrdtEngine {
         self.preparation_leases
             .retain(|_, lease| lease.strong_count() != 0);
         self.check_preparation_lease(collection)?;
+        // A local-only document past its history bound is rebuilt before
+        // the fork, so the fork starts from current values.
+        self.bound_local_history(collection);
         if memory.engine() != EngineId::Crdt {
             return Err(LiteError::BadRequest {
                 detail: "CRDT preparation requires EngineId::Crdt memory. Pass CRDT-scoped memory"
@@ -205,8 +214,9 @@ impl CrdtEngine {
             rows: BTreeMap::new(),
             pending: Vec::new(),
             live_ids: self.live_ids.get(collection).cloned().unwrap_or_default(),
-            sync,
+            sync: sync && !self.local_only,
             valid: true,
+            fresh_ops: None,
         };
         self.extend_prepared_unit(&mut unit, rows)?;
         Ok(unit)
@@ -261,7 +271,8 @@ impl CrdtEngine {
             }
             .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
             let after = unit.state.local_op_counter();
-            if after != before {
+            // A candidate that publishes nothing to Origin stages no delta.
+            if unit.sync && after != before {
                 let bytes = unit
                     .state
                     .export_local_range(before, after)

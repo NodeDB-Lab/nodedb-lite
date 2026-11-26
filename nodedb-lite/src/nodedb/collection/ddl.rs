@@ -159,7 +159,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// descriptor before their overlay (vector/FTS) or document data arrives.
     /// Equivalent to the meta an explicit `create_collection` would persist
     /// (`collection_type = "document"`, no `descriptor_json`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn implicit_collection_meta(&self, name: &str) -> Option<CollectionMeta> {
         if name.starts_with("__") {
             return None;
@@ -204,7 +203,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // Remove text index for this collection.
             {
                 let mut fts = self.fts_state.manager.lock_or_recover();
-                fts.drop_collection(name);
+                fts.drop_collection(name).map_err(NodeDbError::storage)?;
             }
 
             // Delete collection metadata from the KV store.

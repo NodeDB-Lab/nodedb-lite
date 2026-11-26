@@ -25,6 +25,7 @@ use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::physical_visitor::vector_direct::metadata::RowMetadata;
 use crate::query::txn::block::{BlockState, TxnBlock};
 use crate::query::txn::vector::StagedVectors;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::query::vector_source::outbound_insert;
 use crate::storage::engine::StorageEngine;
 
@@ -181,6 +182,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 vector: embedding.to_vec(),
                 ordinal,
             });
+            #[cfg(not(target_arch = "wasm32"))]
             if sync_doc {
                 staged
                     .pending

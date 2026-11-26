@@ -85,17 +85,9 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         collection: &str,
         data: &[u8],
         row_intervals: &[wire::RowValidInterval],
-    ) {
-        if let Err(e) = self
-            .import_remote_deltas(collection, data, row_intervals)
+    ) -> Result<(), NodeDbError> {
+        self.import_remote_deltas(collection, data, row_intervals)
             .await
-        {
-            tracing::warn!(
-                collection = %collection,
-                error = %e,
-                "SyncDelegate: import_remote failed"
-            );
-        }
     }
 
     async fn apply_shape_snapshot(

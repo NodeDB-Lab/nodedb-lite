@@ -78,6 +78,21 @@ impl IndexIdMap {
     pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> {
         self.by_doc.iter().map(|(doc, node)| (doc.as_str(), *node))
     }
+
+    /// The bindings renumbered by a compaction map: `map[old]` is the new
+    /// node, or `u32::MAX` for a removed node. A binding to a removed node
+    /// or to a node past the map drops.
+    pub(crate) fn remapped(&self, map: &[u32]) -> Self {
+        let mut out = Self::default();
+        for (doc_id, &node) in &self.by_doc {
+            if let Some(&new) = map.get(node as usize)
+                && new != u32::MAX
+            {
+                out.bind(doc_id, new);
+            }
+        }
+        out
+    }
 }
 
 /// The node ↔ document bindings of every HNSW index, keyed by index key.
@@ -329,6 +344,23 @@ mod tests {
             }
         );
         assert!(!map.attached_vectors("chat", "zzz").any());
+    }
+
+    #[test]
+    fn remapped_bindings_follow_the_map_and_drop_removed_nodes() {
+        let mut ids = IndexIdMap::default();
+        ids.bind("a", 0);
+        ids.bind("b", 2);
+        ids.bind("c", 3);
+        ids.bind("d", 9);
+        let map = [0, u32::MAX, 1, u32::MAX];
+        let out = ids.remapped(&map);
+        assert_eq!(out.node("a"), Some(0));
+        assert_eq!(out.node("b"), Some(1));
+        assert_eq!(out.doc_id(1), Some("b"));
+        assert_eq!(out.node("c"), None, "node 3 is removed");
+        assert_eq!(out.node("d"), None, "node 9 is past the map");
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

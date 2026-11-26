@@ -20,6 +20,7 @@ use super::remote_intervals::{RowIntervals, VersionIntervals};
 
 mod block;
 mod prepare;
+mod purge;
 
 pub(crate) use block::HistoryCheckpoint;
 

@@ -44,6 +44,7 @@ pub(crate) struct StagedVectors {
     /// empty when no vector of the block's later writes stays.
     pub(crate) reset: bool,
     /// The outbound entries of the block's vector API writes, in order.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pending: Vec<crate::sync::outbound::vector::PendingVectorOperation>,
 }
 
@@ -56,6 +57,7 @@ impl StagedVectors {
             primary: None,
             outbound: Vec::new(),
             reset: false,
+            #[cfg(not(target_arch = "wasm32"))]
             pending: Vec::new(),
         }
     }

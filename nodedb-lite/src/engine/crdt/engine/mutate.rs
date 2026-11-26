@@ -197,6 +197,8 @@ impl CrdtEngine {
     /// Returns `body`'s value alongside the assigned mutation ID; the ID is 0
     /// when the mutation produced no operations and nothing was enqueued (an
     /// empty delta blob is not importable by the receiver).
+    ///
+    /// In local-only mode no delta is exported or queued, and the ID is 0.
     pub(super) fn with_delta_capture<F, T>(
         &mut self,
         collection: &str,
@@ -236,6 +238,7 @@ impl CrdtEngine {
             (Rollback::RowImage, AffectedRows::One(row)) => Some(*row),
             _ => None,
         };
+        let local_only = self.local_only;
         let result: Result<_, LiteError> = (|| {
             let state = self.state_mut(collection)?;
             let version_before = state.oplog_version_vector();
@@ -244,8 +247,9 @@ impl CrdtEngine {
             // A body that authored nothing (deleting an absent row, clearing an
             // empty collection, a write refused before its first operation)
             // still exports a non-empty Loro header. Enqueuing that would send
-            // the receiver a delta carrying no operations.
-            if state.local_op_counter() == counter_before {
+            // the receiver a delta carrying no operations. Local-only mode
+            // queues nothing, so it exports nothing.
+            if local_only || state.local_op_counter() == counter_before {
                 return Ok((outcome, Vec::new()));
             }
             let delta_bytes = state
@@ -264,13 +268,18 @@ impl CrdtEngine {
         } else {
             self.enqueue_delta(collection, document_id, delta_bytes)
         };
+        self.bound_local_history(collection);
         reconciled?;
         Ok((outcome?, mutation_id))
     }
 
     /// Push `delta_bytes` onto the pending-deltas queue under a fresh
-    /// mutation ID, and return the ID.
+    /// mutation ID, and return the ID. Local-only mode queues nothing and
+    /// returns 0.
     fn enqueue_delta(&mut self, collection: &str, document_id: &str, delta_bytes: Vec<u8>) -> u64 {
+        if self.local_only {
+            return 0;
+        }
         let mutation_id = self.next_mutation_id.fetch_add(1, Ordering::Relaxed);
         self.pending_deltas.push(PendingDelta {
             mutation_id,
