@@ -2,69 +2,46 @@
 //! SQL-visitor lowering for lateral SqlPlan variants:
 //! LateralTopK, LateralLoop.
 
-use std::collections::{HashMap, HashSet};
-
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::filter::Filter;
-use nodedb_sql::types::query::{Projection, SortKey};
+use nodedb_sql::types::query::SortKey;
 use nodedb_sql::types_expr::SqlExpr;
 use nodedb_sql::{LateralLoopVisitArgs, LateralTopKVisitArgs};
 use nodedb_types::SystemTimeScope;
-use nodedb_types::result::QueryResult;
-use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::expr_convert::convert_sql_expr;
-use crate::query::query_ops::joins::common::maps_to_result_with_projection;
+use crate::query::expr_convert::convert_sql_expr_qualified;
 use crate::query::query_ops::lateral_columns::{InnerColumns, unpruned_scan};
 use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
-use super::join_star::expand_join_projection;
 use super::projection::join_projections;
 
-/// Convert a SQL `SortKey` into the physical-plan [`SortKeySpec`]. A bare
-/// column sorts by the row's field. Any other key sorts by its expression,
-/// evaluated over the inner row.
+/// Convert a SQL `SortKey` into the physical-plan [`SortKeySpec`] over the
+/// inner rows. An inner column is unqualified. An outer column keeps its
+/// qualifier, which the join binds to the outer row's value.
 fn sort_key_to_spec(k: &SortKey) -> Result<SortKeySpec, LiteError> {
-    match &k.expr {
-        SqlExpr::Column { name, .. } => Ok(SortKeySpec {
-            nulls_first: k.nulls_first,
-            ..SortKeySpec::column(name.clone(), k.ascending)
-        }),
-        other => Ok(SortKeySpec {
-            expr: convert_sql_expr(other)?,
-            ascending: k.ascending,
-            nulls_first: k.nulls_first,
-        }),
-    }
+    let expr = match &k.expr {
+        SqlExpr::Column { table, name } => {
+            nodedb_query::expr::SqlExpr::Column(super::queries::row_key(table.as_deref(), name))
+        }
+        other => convert_sql_expr_qualified(other, &|key| Ok(key.to_string()))?,
+    };
+    Ok(SortKeySpec {
+        expr,
+        ascending: k.ascending,
+        nulls_first: k.nulls_first,
+    })
 }
 
 /// The ON predicate of a `JOIN LATERAL`. Its keys name merged-row fields
 /// by qualifier already.
 fn on_predicate(join_filters: &[Filter]) -> Result<Vec<ScanFilter>, LiteError> {
     super::join_predicate::compile(join_filters, &|key: &str| Ok(key.to_string()))
-}
-
-/// The LATERAL result: merged `rows` shaped to the outer target list. A
-/// star lists the merged columns in name order.
-fn shape(
-    rows: Vec<HashMap<String, Value>>,
-    projection: &[Projection],
-) -> Result<QueryResult, LiteError> {
-    let mut columns: Vec<String> = rows
-        .iter()
-        .flat_map(|row| row.keys().cloned())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    columns.sort();
-    let proj = expand_join_projection(projection, &columns, false, "LATERAL")?;
-    Ok(maps_to_result_with_projection(rows, Vec::new(), &proj))
 }
 
 // ── LateralTopK ───────────────────────────────────────────────────────────────
@@ -107,7 +84,7 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
     // Refuse a target list the lateral join cannot shape before any scan.
     join_projections(projection, "LATERAL")?;
     let outer_sql = outer.clone();
-    let outer_alias_str = outer_alias.unwrap_or("outer").to_string();
+    let outer_alias_str = super::side_catalog::lateral_outer_qualifier(outer_alias, outer);
     let inner_col = inner_collection.to_string();
     let inner_columns = InnerColumns::of(inner_projection)?;
     let inner_filt_bytes = encode_scan_filters(inner_filters)?;
@@ -122,6 +99,7 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
 
     Ok(Box::pin(async move {
         use crate::query::query_ops::lateral_top_k::{LateralTopKSqlSpec, lateral_top_k_rows};
+        let bindings = context.rows.clone();
         let rows = lateral_top_k_rows(
             engine,
             context,
@@ -141,7 +119,27 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
             inner_system_time,
         )
         .await?;
-        shape(rows, &projection)
+        let outer =
+            super::side_catalog::side_declared(engine, &bindings, &outer_sql, &rows.outer_columns)
+                .await?;
+        let inner = super::side_catalog::collection_declared(
+            engine,
+            &bindings,
+            &inner_col,
+            &rows.inner_columns,
+        )
+        .await?;
+        super::lateral_star::shape(
+            rows,
+            &projection,
+            super::lateral_star::LateralSides {
+                outer_alias: &outer_alias_str,
+                lateral_alias: &lat_alias,
+                outer,
+                inner_list: inner_columns.as_ref(),
+                inner,
+            },
+        )
     }))
 }
 
@@ -197,11 +195,17 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
             detail: "LATERAL nested loop over an inner plan that is not a collection scan".into(),
         });
     };
-    let outer_alias_str = outer_alias.unwrap_or("outer").to_string();
+    let outer_alias_str = super::side_catalog::lateral_outer_qualifier(outer_alias, outer);
     let lat_alias = lateral_alias.to_string();
     let resolve = |key: &str| -> Result<String, LiteError> {
         Ok(match key.split_once('.') {
-            Some((table, _)) if table == outer_alias_str => key.to_string(),
+            // An outer join's rows carry their own qualifiers.
+            Some((table, _))
+                if table == outer_alias_str
+                    || (outer_alias_str.is_empty() && table != lat_alias) =>
+            {
+                key.to_string()
+            }
             Some((_, name)) => format!("{lat_alias}.{name}"),
             None => format!("{lat_alias}.{key}"),
         })
@@ -213,6 +217,7 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
 
     Ok(Box::pin(async move {
         use crate::query::query_ops::lateral_loop::{LateralLoopSqlSpec, lateral_loop_rows};
+        let bindings = context.rows.clone();
         let rows = lateral_loop_rows(
             engine,
             context,
@@ -232,7 +237,23 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
             },
         )
         .await?;
-        shape(rows, &projection)
+        let outer =
+            super::side_catalog::side_declared(engine, &bindings, &outer_sql, &rows.outer_columns)
+                .await?;
+        let inner =
+            super::side_catalog::side_declared(engine, &bindings, &inner_sql, &rows.inner_columns)
+                .await?;
+        super::lateral_star::shape(
+            rows,
+            &projection,
+            super::lateral_star::LateralSides {
+                outer_alias: &outer_alias_str,
+                lateral_alias: &lat_alias,
+                outer,
+                inner_list: inner_columns.as_ref(),
+                inner,
+            },
+        )
     }))
 }
 

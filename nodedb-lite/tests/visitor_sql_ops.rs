@@ -78,6 +78,41 @@ async fn aggregate_with_having_filters_groups() {
     assert_eq!(result.rows[0][0], Value::String("Eng".into()));
 }
 
+/// An ORDER BY expression over the groups sorts by its value.
+#[tokio::test]
+async fn aggregate_order_by_expression_sorts_the_groups() {
+    let db = open_db().await;
+    seed(
+        &db,
+        &[
+            "CREATE COLLECTION agg_sort (id TEXT NOT NULL PRIMARY KEY, dept TEXT, salary INTEGER) WITH storage = 'strict'",
+            "INSERT INTO agg_sort (id, dept, salary) VALUES ('a', 'Eng', 300), ('b', 'Ops', 50), ('c', 'Art', 120)",
+        ],
+    )
+    .await;
+    let depts = |result: &nodedb_types::result::QueryResult| -> Vec<Value> {
+        result.rows.iter().map(|row| row[0].clone()).collect()
+    };
+    for query in [
+        "SELECT dept, SUM(salary) AS total FROM agg_sort GROUP BY dept ORDER BY total * -1",
+        "SELECT dept, SUM(salary) AS total FROM agg_sort GROUP BY dept ORDER BY SUM(salary) DESC",
+    ] {
+        let result = db
+            .execute_sql(query, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert_eq!(
+            depts(&result),
+            vec![
+                Value::String("Eng".into()),
+                Value::String("Art".into()),
+                Value::String("Ops".into()),
+            ],
+            "{query}"
+        );
+    }
+}
+
 // ── Union ────────────────────────────────────────────────────────────────────
 
 #[tokio::test]

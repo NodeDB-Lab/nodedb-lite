@@ -4,6 +4,7 @@ mod aggregate_numeric;
 pub mod facets;
 pub mod joins;
 pub(crate) mod lateral_columns;
+pub(crate) mod lateral_inner_order;
 pub mod lateral_loop;
 pub mod lateral_top_k;
 pub mod recursive_scan;

@@ -26,9 +26,8 @@ use crate::query::query_ops::lateral_columns::{
 };
 use nodedb_sql::types::SqlPlan;
 
-use crate::query::query_ops::lateral_top_k::{
-    execute_nested_plan, passes_on, prefix_row, sort_rows,
-};
+use crate::query::query_ops::lateral_inner_order::sort_inner_rows;
+use crate::query::query_ops::lateral_top_k::{execute_nested_plan, passes_on, prefix_row};
 use crate::storage::engine::StorageEngine;
 
 /// Inputs of a LATERAL nested-loop join over a SQL inner plan.
@@ -90,7 +89,7 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
     context: crate::query::statement_rows::ExecutionContext<'_>,
     outer_sql: &SqlPlan,
     spec: LateralLoopSqlSpec<'_>,
-) -> Result<Vec<HashMap<String, Value>>, LiteError> {
+) -> Result<super::lateral_top_k::LateralRows, LiteError> {
     let LateralLoopSqlSpec {
         outer_alias,
         inner_sql,
@@ -110,6 +109,7 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
         .execute_rows(outer_sql, context.clone())
         .await?
         .relational()?;
+    let outer_columns = outer_result.columns.clone();
     let outer_rows = rows_to_maps(outer_result);
 
     if outer_row_cap > 0 && outer_rows.len() > outer_row_cap {
@@ -127,6 +127,7 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
         .execute_rows(inner_sql, context.clone())
         .await?
         .relational()?;
+    let inner_columns_read = inner_result.columns.clone();
     let inner_all = rows_to_maps(inner_result);
     let crs = engine.crs_context();
 
@@ -157,7 +158,13 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
             }
             inner_rows.push(inner_row);
         }
-        sort_rows(&mut inner_rows, inner_order_by, &crs)?;
+        sort_inner_rows(
+            &mut inner_rows,
+            inner_order_by,
+            outer_row,
+            outer_alias,
+            &crs,
+        )?;
         inner_rows.truncate(inner_limit);
 
         let mut joined = false;
@@ -178,7 +185,11 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
         }
     }
 
-    Ok(output)
+    Ok(super::lateral_top_k::LateralRows {
+        rows: output,
+        outer_columns,
+        inner_columns: inner_columns_read,
+    })
 }
 
 /// LATERAL nested-loop with correlated predicates injected per outer row.
@@ -244,7 +255,13 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
         }
 
         let mut inner_rows = apply_filters(inner_all.clone(), &filters, &crs)?;
-        sort_rows(&mut inner_rows, inner_order_by, &crs)?;
+        sort_inner_rows(
+            &mut inner_rows,
+            inner_order_by,
+            outer_row,
+            outer_alias,
+            &crs,
+        )?;
         inner_rows.truncate(inner_limit);
 
         let outer_prefixed = prefix_row(outer_row, outer_alias);

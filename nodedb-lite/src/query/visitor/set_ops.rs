@@ -13,6 +13,21 @@ use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
 
+/// The rows of one set-operation branch.
+///
+/// Set-operation rows align by position. A working key is no part of the
+/// row a client sees and no part of its identity, so each branch shows only
+/// its visible columns.
+async fn branch_rows<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    context: crate::query::statement_rows::ExecutionContext<'_>,
+    plan: &SqlPlan,
+) -> Result<QueryResult, LiteError> {
+    let mut result = engine.execute_rows(plan, context).await?.relational()?;
+    super::working_keys::hide_working_columns(&mut result);
+    Ok(result)
+}
+
 /// Serialize a row to a canonical string key for deduplication.
 fn row_key(row: &[Value]) -> String {
     row.iter()
@@ -37,10 +52,7 @@ pub(super) fn lower_union<'a, S: StorageEngine + 'a>(
         let mut seen: HashSet<String> = HashSet::new();
 
         for plan in &inputs {
-            let result = engine
-                .execute_rows(plan, context.clone())
-                .await?
-                .relational()?;
+            let result = branch_rows(engine, context.clone(), plan).await?;
             if columns.is_empty() {
                 columns = result.columns;
             }
@@ -78,11 +90,8 @@ pub(super) fn lower_intersect<'a, S: StorageEngine + 'a>(
     let right = right.clone();
 
     Ok(Box::pin(async move {
-        let left_result = engine
-            .execute_rows(&left, context.clone())
-            .await?
-            .relational()?;
-        let right_result = engine.execute_rows(&right, context).await?.relational()?;
+        let left_result = branch_rows(engine, context.clone(), &left).await?;
+        let right_result = branch_rows(engine, context, &right).await?;
 
         let columns = left_result.columns;
 
@@ -144,11 +153,8 @@ pub(super) fn lower_except<'a, S: StorageEngine + 'a>(
     let right = right.clone();
 
     Ok(Box::pin(async move {
-        let left_result = engine
-            .execute_rows(&left, context.clone())
-            .await?
-            .relational()?;
-        let right_result = engine.execute_rows(&right, context).await?.relational()?;
+        let left_result = branch_rows(engine, context.clone(), &left).await?;
+        let right_result = branch_rows(engine, context, &right).await?;
 
         let columns = left_result.columns;
 

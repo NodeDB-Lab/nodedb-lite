@@ -63,7 +63,7 @@ pub fn execute_aggregate(
         let grouped = group_rows(&filtered, group_by, crs)?;
         let mut result_rows = compute_aggregate_groups(grouped, group_by, aggregates, crs)?;
         apply_having(&mut result_rows, &having_filters, group_by, aggregates, crs)?;
-        apply_sort(&mut result_rows, sort_keys, group_by, aggregates);
+        apply_sort(&mut result_rows, sort_keys, group_by, aggregates, crs)?;
         let columns = make_columns(group_by, aggregates);
         Ok(QueryResult {
             columns,
@@ -91,7 +91,7 @@ pub fn execute_aggregate(
             apply_having(&mut set_rows, &having_filters, &subset, aggregates, crs)?;
             all_rows.extend(set_rows);
         }
-        apply_sort(&mut all_rows, sort_keys, group_by, aggregates);
+        apply_sort(&mut all_rows, sort_keys, group_by, aggregates, crs)?;
         let columns = make_columns(group_by, aggregates);
         Ok(QueryResult {
             columns,
@@ -429,40 +429,61 @@ fn apply_having(
     Ok(())
 }
 
+/// Sort the aggregated `rows` by `sort_keys`.
+///
+/// A column key reads the output column of that name. Any other key
+/// evaluates its expression over the output row, keyed by column name.
 fn apply_sort(
-    rows: &mut [Vec<Value>],
+    rows: &mut Vec<Vec<Value>>,
     sort_keys: &[SortKeySpec],
     group_by: &[GroupKeySpec],
     aggregates: &[AggregateSpec],
-) {
+    crs: &CrsContext<'_>,
+) -> Result<(), LiteError> {
     if sort_keys.is_empty() {
-        return;
+        return Ok(());
     }
     let columns = make_columns(group_by, aggregates);
-    rows.sort_by(|a, b| {
+    // An expression key is fallible and a comparator cannot propagate, so
+    // every key is evaluated once before the sort.
+    let mut decorated = Vec::with_capacity(rows.len());
+    for row in std::mem::take(rows) {
+        let mut document = None;
+        let mut keys = Vec::with_capacity(sort_keys.len());
         for key in sort_keys {
-            // Aggregate output rows are addressed by output column name, so a
-            // computed key has nothing to match here — skip it, matching the
-            // Origin executor's `sort_aggregated_rows`.
-            let Some(col) = key.as_column() else {
-                continue;
-            };
-            let idx = columns.iter().position(|c| c == col);
-            if let Some(i) = idx {
-                let av = a.get(i).unwrap_or(&Value::Null);
-                let bv = b.get(i).unwrap_or(&Value::Null);
-                // NULL placement is absolute; the direction never flips it.
-                let ord = match key.order_nulls(av == &Value::Null, bv == &Value::Null) {
-                    Some(ord) => ord,
-                    None => key.direct(value_cmp(av, bv)),
-                };
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
+            let value = match key.as_column() {
+                Some(col) => columns
+                    .iter()
+                    .position(|c| c == col)
+                    .and_then(|i| row.get(i))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                None => {
+                    let document = document.get_or_insert_with(|| {
+                        Value::Object(columns.iter().cloned().zip(row.iter().cloned()).collect())
+                    });
+                    key.expr.eval(document, crs)?
                 }
+            };
+            keys.push(value);
+        }
+        decorated.push((keys, row));
+    }
+    decorated.sort_by(|(a, _), (b, _)| {
+        for (key, (av, bv)) in sort_keys.iter().zip(a.iter().zip(b)) {
+            // NULL placement is absolute; the direction never flips it.
+            let ord = match key.order_nulls(av == &Value::Null, bv == &Value::Null) {
+                Some(ord) => ord,
+                None => key.direct(value_cmp(av, bv)),
+            };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
             }
         }
         std::cmp::Ordering::Equal
     });
+    rows.extend(decorated.into_iter().map(|(_, row)| row));
+    Ok(())
 }
 
 pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {

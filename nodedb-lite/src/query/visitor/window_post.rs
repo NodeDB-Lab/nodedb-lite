@@ -5,15 +5,20 @@
 use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
-use nodedb_query::window::{WindowError, WindowFuncSpec};
+use nodedb_query::window::{WindowError, WindowFuncSpec, WindowOrderKey};
 use nodedb_sql::types::query::WindowSpec;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
-use crate::query::expr_convert::convert_sql_expr;
+use crate::query::expr_convert::{convert_sql_expr, convert_sql_expr_qualified};
+use nodedb_query::expr::types::SqlExpr as QExpr;
+use nodedb_sql::types_expr::SqlExpr;
 
 /// Evaluate `window_specs` over the whole result and append one column per
 /// spec. A no-op when `window_specs` is empty.
+///
+/// Over a join's merged rows a qualified column reads the merged-row key
+/// `qualifier.column`, as every other clause over those rows does.
 pub(crate) fn apply_window_functions(
     result: &mut QueryResult,
     window_specs: &[WindowSpec],
@@ -22,7 +27,11 @@ pub(crate) fn apply_window_functions(
     if window_specs.is_empty() {
         return Ok(());
     }
-    let converted = convert_window_specs(window_specs)?;
+    let merged = super::scan_post::is_merged_rows(&result.columns);
+    let converted = window_specs
+        .iter()
+        .map(|spec| convert_one_window_spec(spec, merged))
+        .collect::<Result<Vec<_>, LiteError>>()?;
     let column_index: HashMap<String, usize> = result
         .columns
         .iter()
@@ -46,17 +55,23 @@ pub(crate) fn apply_window_functions(
     Ok(())
 }
 
-fn convert_window_specs(specs: &[WindowSpec]) -> Result<Vec<WindowFuncSpec>, LiteError> {
-    specs.iter().map(convert_one_window_spec).collect()
+/// `expr` in the query-side form. Over merged rows (`merged`), a qualified
+/// column reads the merged-row key it names.
+fn convert(expr: &SqlExpr, merged: bool) -> Result<QExpr, LiteError> {
+    if merged {
+        convert_sql_expr_qualified(expr, &super::scan_post::merged_key)
+    } else {
+        convert_sql_expr(expr)
+    }
 }
 
-fn convert_one_window_spec(spec: &WindowSpec) -> Result<WindowFuncSpec, LiteError> {
-    let args: Result<Vec<_>, _> = spec.args.iter().map(convert_sql_expr).collect();
+fn convert_one_window_spec(spec: &WindowSpec, merged: bool) -> Result<WindowFuncSpec, LiteError> {
+    let args: Result<Vec<_>, _> = spec.args.iter().map(|e| convert(e, merged)).collect();
     let partition_by: Result<Vec<_>, LiteError> = spec
         .partition_by
         .iter()
         .map(|e| {
-            convert_sql_expr(e).map_err(|err| LiteError::BadRequest {
+            convert(e, merged).map_err(|err| LiteError::BadRequest {
                 detail: format!("PARTITION BY expression cannot be lowered: {err}"),
             })
         })
@@ -65,10 +80,14 @@ fn convert_one_window_spec(spec: &WindowSpec) -> Result<WindowFuncSpec, LiteErro
         .order_by
         .iter()
         .map(|k| {
-            let expr = convert_sql_expr(&k.expr).map_err(|err| LiteError::BadRequest {
+            let expr = convert(&k.expr, merged).map_err(|err| LiteError::BadRequest {
                 detail: format!("ORDER BY expression cannot be lowered: {err}"),
             })?;
-            Ok((expr, k.ascending))
+            Ok(WindowOrderKey {
+                expr,
+                ascending: k.ascending,
+                nulls_first: k.nulls_first,
+            })
         })
         .collect();
 

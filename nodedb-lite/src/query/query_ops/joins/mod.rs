@@ -6,7 +6,7 @@ pub mod emission;
 pub mod hash;
 pub mod inline_hash;
 pub mod nested_loop;
-mod null_aware;
+pub(crate) mod null_aware;
 pub mod shuffle;
 pub mod sort_merge;
 pub mod spec;

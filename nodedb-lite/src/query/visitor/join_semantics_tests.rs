@@ -97,7 +97,7 @@ async fn outer_join_rejected_candidates_and_empty_typed_columns_remain_visible()
         .execute_sql("SELECT * FROM left_rows l LEFT JOIN empty_rows e ON l.id = e.id")
         .await
         .expect("empty outer side");
-    assert_eq!(result.columns, ["e.id", "e.value", "l.id", "l.value"]);
+    assert_eq!(result.columns, ["l.id", "l.value", "e.id", "e.value"]);
     let result = engine
         .execute_sql("SELECT r.value, l.id FROM left_rows l JOIN right_rows r USING (id) LIMIT 0")
         .await
@@ -150,4 +150,52 @@ async fn duplicate_projection_labels_preserve_each_source_value() {
     let result = engine.execute_sql("SELECT l.value AS same, r.value AS same FROM left_rows l JOIN right_rows r ON l.id = r.id WHERE l.id = 1").await.expect("duplicate labels");
     assert_eq!(result.columns, ["same", "same"]);
     assert_eq!(result.rows, [vec![Value::Integer(10), Value::Integer(5)]]);
+}
+
+/// A side that reads a named collection through a range read takes its
+/// declared order from the catalog, as a scan side does.
+#[tokio::test]
+async fn a_range_scan_side_lists_its_declared_order() {
+    let engine = crate::query::engine::test_engine().await;
+    for sql in [
+        "CREATE COLLECTION items (id TEXT NOT NULL PRIMARY KEY, zeta BIGINT, alpha TEXT) \
+         WITH storage = 'strict'",
+        "CREATE COLLECTION tags (tid TEXT NOT NULL PRIMARY KEY, weight BIGINT, item_id TEXT) \
+         WITH storage = 'strict'",
+        "INSERT INTO items (id, zeta, alpha) VALUES ('i1', 1, 'x'), ('i2', 2, 'y')",
+        "INSERT INTO tags (tid, weight, item_id) VALUES ('t1', 5, 'i1'), ('t2', 9, 'i2')",
+    ] {
+        engine.execute_sql(sql).await.expect("seed");
+    }
+    let (mut plans, _) = engine
+        .plan_statement("SELECT * FROM items i JOIN tags t ON i.id = t.item_id", &[])
+        .await
+        .expect("join plan");
+    let nodedb_sql::types::SqlPlan::Join { right, on, .. } = &mut plans[0] else {
+        panic!("expected a join, got {:?}", plans[0]);
+    };
+    // A range read carries no alias, so its rows key each field by the
+    // collection name.
+    **right = nodedb_sql::types::SqlPlan::RangeScan(nodedb_sql::types::RangeScanPlan {
+        collection: "tags".into(),
+        field: "tid".into(),
+        lower: None,
+        upper: None,
+        limit: 10,
+        projection: Vec::new(),
+    });
+    *on = vec![("i.id".into(), "tags.item_id".into())];
+    let result = engine.execute_plan(&plans[0]).await.expect("range join");
+    assert_eq!(
+        result.columns,
+        [
+            "i.id",
+            "i.zeta",
+            "i.alpha",
+            "tags.tid",
+            "tags.weight",
+            "tags.item_id"
+        ]
+    );
+    assert_eq!(result.rows.len(), 2);
 }

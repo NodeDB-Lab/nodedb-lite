@@ -69,7 +69,7 @@ pub(super) fn sql_agg_to_spec(agg: &AggregateExpr) -> Result<AggregateSpec, Lite
 /// field `qualifier.column`, and the planner qualifies a reference to them.
 /// The aggregate reads a single relation's bare key when the row carries no
 /// qualified one.
-fn row_key(table: Option<&str>, name: &str) -> String {
+pub(super) fn row_key(table: Option<&str>, name: &str) -> String {
     match table {
         Some(table) => format!("{table}.{name}"),
         None => name.to_string(),
@@ -80,26 +80,19 @@ fn convert_aggregates(aggs: &[AggregateExpr]) -> Result<Vec<AggregateSpec>, Lite
     aggs.iter().map(sql_agg_to_spec).collect()
 }
 
-/// Convert a SQL `SortKey` into the physical-plan [`SortKeySpec`].
-///
-/// A bare column becomes a pushable key. Anything computed becomes a
-/// deliberately NON-column spec, so `SortKeySpec::as_column()` reports `None`
-/// and every consumer skips it — which is what already happened in practice:
-/// the previous code stringified the expression with `format!("{other:?}")`
-/// and used that as a column name, which could never match a real column. Same
-/// observable ordering, but the limitation is now explicit in the type instead
-/// of hidden behind an unmatchable name.
-fn sort_key_to_spec(k: &SortKey) -> SortKeySpec {
-    match &k.expr {
-        SqlExpr::Column { name, .. } => SortKeySpec::column(name.clone(), k.ascending),
-        _ => SortKeySpec {
-            expr: nodedb_query::expr::SqlExpr::Literal(nodedb_types::value::Value::Null),
-            ascending: k.ascending,
-            // Same PostgreSQL default `SortKeySpec::column` applies:
-            // ASC → NULLS LAST, DESC → NULLS FIRST.
-            nulls_first: !k.ascending,
-        },
-    }
+/// Convert a SQL `SortKey` over the aggregated rows into a [`SortKeySpec`].
+/// A column key reads the output column of its name. Any other key
+/// evaluates over the output row.
+fn sort_key_to_spec(k: &SortKey) -> Result<SortKeySpec, LiteError> {
+    let expr = match &k.expr {
+        SqlExpr::Column { name, .. } => nodedb_query::expr::SqlExpr::Column(name.clone()),
+        other => convert_sql_expr(other)?,
+    };
+    Ok(SortKeySpec {
+        expr,
+        ascending: k.ascending,
+        nulls_first: k.nulls_first,
+    })
 }
 
 // ── Aggregate ────────────────────────────────────────────────────────────────
@@ -155,7 +148,10 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
     // function-call resolution through agg_alias_map. We always do the post-filter
     // and pass empty bytes to execute_aggregate (no pushdown for HAVING).
     let having_post = having.to_vec();
-    let sort_pairs: Vec<SortKeySpec> = sort_keys.iter().map(sort_key_to_spec).collect();
+    let sort_pairs = sort_keys
+        .iter()
+        .map(sort_key_to_spec)
+        .collect::<Result<Vec<_>, LiteError>>()?;
     let gs: Vec<Vec<u32>> = grouping_sets
         .unwrap_or(&[])
         .iter()
@@ -219,22 +215,32 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
     let (right, right_shown) = split_side(right)?;
 
     Ok(Box::pin(async move {
+        let bindings = context.rows.clone();
         let left_result = engine
             .execute_rows(&left, context.clone())
             .await?
             .relational()?;
         let right_result = engine.execute_rows(&right, context).await?.relational()?;
+        // The catalog decides whether a side is closed and its column order.
+        let left_declared =
+            super::side_catalog::side_declared(engine, &bindings, &left, &left_result.columns)
+                .await?;
+        let right_declared =
+            super::side_catalog::side_declared(engine, &bindings, &right, &right_result.columns)
+                .await?;
 
         let mut left_input = super::join_input::JoinInput::new(
             &left,
             left_result,
             crate::query::statement_rows::RowShape::Relational,
         )?;
+        left_input.declare(left_declared);
         let mut right_input = super::join_input::JoinInput::new(
             &right,
             right_result,
             crate::query::statement_rows::RowShape::Relational,
         )?;
+        right_input.declare(right_declared);
         for (input, shown) in [
             (&mut left_input, &left_shown),
             (&mut right_input, &right_shown),
@@ -243,14 +249,15 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
                 input.expose(shown, &engine.crs_context())?;
             }
         }
-        let mut shown_columns = left_input.star_columns(left_shown.as_ref());
-        shown_columns.extend(right_input.star_columns(right_shown.as_ref()));
-        let mut proj = super::join_star::expand_join_projection(
-            &projection,
-            &shown_columns,
-            left_shown.is_some() || right_shown.is_some(),
-            "JOIN",
-        )?;
+        // A semi or anti join emits only left rows, so a star lists only
+        // the left side.
+        let mut sides = vec![left_input.star_columns(left_shown.as_ref())];
+        if !crate::query::query_ops::joins::null_aware::emits_left_only(&join_type_str) {
+            sides.push(right_input.star_columns(right_shown.as_ref()));
+        }
+        let shown_columns = super::join_star::join_star_order(&sides);
+        let mut proj =
+            super::join_star::expand_join_projection(&projection, &shown_columns, "JOIN")?;
         for column in &mut proj {
             let outer = [(&left_input, &left_shown), (&right_input, &right_shown)]
                 .into_iter()

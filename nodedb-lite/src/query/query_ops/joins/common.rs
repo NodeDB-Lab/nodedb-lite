@@ -32,7 +32,7 @@ pub async fn scan_collection<S: StorageEngine>(
         .1)
 }
 
-pub(super) async fn scan_collection_with_columns<S: StorageEngine>(
+pub(crate) async fn scan_collection_with_columns<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     scope: SystemTimeScope,

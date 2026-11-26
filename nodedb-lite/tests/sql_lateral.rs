@@ -311,3 +311,66 @@ async fn an_outer_order_by_expression_reads_the_joined_rows() {
     .await;
     assert_eq!(integers(&result, "amount"), vec![30]);
 }
+
+/// With no LIMIT, a renamed inner entry reads under its alias. The planner
+/// applies the SELECT list to the joined rows.
+#[tokio::test]
+async fn a_join_rewrite_renamed_inner_entry_reads_under_its_alias() {
+    let db = open().await;
+    let result = sql(
+        &db,
+        "SELECT u.name, x.total FROM users u, LATERAL (\
+             SELECT o.amount AS total FROM orders o WHERE o.cust_id = u.id\
+         ) x",
+    )
+    .await;
+    assert_eq!(integers(&result, "total"), vec![5, 10, 20, 30]);
+    assert_eq!(bare_columns(&result), BTreeSet::from(["name", "total"]));
+}
+
+/// A positional ORDER BY sorts the joined rows by that SELECT item.
+#[tokio::test]
+async fn a_positional_order_by_sorts_the_joined_rows() {
+    let db = open().await;
+    let result = sql(
+        &db,
+        "SELECT u.name, x.amount FROM users u, LATERAL (\
+             SELECT o.amount FROM orders o WHERE o.cust_id = u.id\
+         ) x ORDER BY 2 DESC LIMIT 2",
+    )
+    .await;
+    let index = result
+        .columns
+        .iter()
+        .position(|c| c == "amount" || c.ends_with(".amount"))
+        .unwrap_or_else(|| panic!("amount missing from {:?}", result.columns));
+    let amounts: Vec<&Value> = result.rows.iter().map(|row| &row[index]).collect();
+    assert_eq!(amounts, vec![&Value::Integer(30), &Value::Integer(20)]);
+}
+
+/// An inner ORDER BY key reads the outer row's value. With `u.floor` read as
+/// NULL every key ties, and u1 would keep its first stored order instead.
+#[tokio::test]
+async fn an_inner_order_by_reads_an_outer_column() {
+    let db = open().await;
+    let top_k = sql(
+        &db,
+        "SELECT x.amount FROM users u, LATERAL (\
+             SELECT o.amount FROM orders o WHERE o.cust_id = u.id \
+             ORDER BY o.amount * (u.floor - 10) DESC LIMIT 1\
+         ) x",
+    )
+    .await;
+    // u1 scales by 5 and keeps its largest, 30. u2 holds only 5.
+    assert_eq!(integers(&top_k, "amount"), vec![5, 30]);
+    let looped = sql(
+        &db,
+        "SELECT x.amount FROM users u, LATERAL (\
+             SELECT o.amount FROM orders o WHERE o.cust_id = u.id AND o.amount > u.floor \
+             ORDER BY o.amount * (u.floor - 10) ASC LIMIT 1\
+         ) x",
+    )
+    .await;
+    // u1 keeps 20, the smaller of 30 and 20 above its floor.
+    assert_eq!(integers(&looped, "amount"), vec![5, 20]);
+}

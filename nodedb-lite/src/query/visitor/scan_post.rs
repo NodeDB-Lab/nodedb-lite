@@ -187,9 +187,14 @@ fn filter_mask_shaped(
 }
 
 /// Whether `columns` are a join's merged-row keys, each `qualifier.column`.
-/// A clause over merged rows names each field by its qualifier.
+/// A clause over merged rows names each field by its qualifier. A working
+/// key a tail adds beside the merged keys does not count.
 pub(super) fn is_merged_rows(columns: &[String]) -> bool {
-    !columns.is_empty() && columns.iter().all(|column| column.contains('.'))
+    let mut visible = columns
+        .iter()
+        .filter(|column| super::working_keys::is_visible(column))
+        .peekable();
+    visible.peek().is_some() && visible.all(|column| column.contains('.'))
 }
 
 /// A qualified column reference reads the merged-row key it names.
@@ -224,7 +229,7 @@ fn merged_row_mask(
 /// Deduplicate rows on the *would-be projected* shape, so SQL `DISTINCT`
 /// semantics hold: two rows agreeing on every projected column are equal even
 /// when their non-projected columns differ. An empty `projection` dedupes on
-/// the whole row.
+/// the whole row. A working key is no part of a row's identity.
 pub(crate) fn distinct_rows_shaped(
     result: &mut QueryResult,
     projection: &[String],
@@ -235,10 +240,18 @@ pub(crate) fn distinct_rows_shaped(
             .iter()
             .map(|name| result.columns.iter().position(|column| column == name))
             .collect();
+        let identity = super::working_keys::identity_positions(&result.columns);
         let mut seen = HashSet::new();
         result.rows.retain(|row| {
             let values = if projection.is_empty() {
-                row.iter().map(value_to_json).collect()
+                identity
+                    .iter()
+                    .map(|index| {
+                        row.get(*index)
+                            .map(value_to_json)
+                            .unwrap_or(serde_json::Value::Null)
+                    })
+                    .collect()
             } else {
                 indices
                     .iter()
@@ -260,10 +273,11 @@ pub(crate) fn distinct_rows_shaped(
     for row in &result.rows {
         let value = shape.row_value(columns, row)?;
         let mut doc = value_to_json(&value);
-        if !projection.is_empty()
-            && let serde_json::Value::Object(fields) = &mut doc
-        {
-            fields.retain(|name, _| projection.contains(name));
+        if let serde_json::Value::Object(fields) = &mut doc {
+            fields.retain(|name, _| {
+                super::working_keys::is_visible(name)
+                    && (projection.is_empty() || projection.contains(name))
+            });
         }
         keep.push(seen.insert(doc.to_string()));
     }
@@ -469,6 +483,25 @@ mod tests {
             assert_eq!(result.columns, ["id", "data"]);
             assert_eq!(result.rows, [original[1].clone(), original[0].clone()]);
         }
+    }
+
+    #[test]
+    fn distinct_skips_working_keys_and_merged_rows_ignore_them() {
+        let rank = "\0\0distinct_on_row";
+        let mut result = QueryResult {
+            columns: vec!["v".into(), rank.into()],
+            rows: vec![
+                vec![Value::Integer(5), Value::Integer(1)],
+                vec![Value::Integer(5), Value::Integer(2)],
+                vec![Value::Integer(6), Value::Integer(3)],
+            ],
+            rows_affected: 0,
+            command: None,
+        };
+        distinct_rows_shaped(&mut result, &[], RowShape::Relational).expect("distinct");
+        assert_eq!(result.rows.len(), 2);
+        assert!(is_merged_rows(&["u.id".into(), rank.into()]));
+        assert!(!is_merged_rows(&[rank.into()]));
     }
 
     #[test]

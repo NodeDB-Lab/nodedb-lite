@@ -32,7 +32,7 @@ pub(super) const NULL_AWARE_ANTI: &str = "anti_null_aware";
 const MAX_KEY_COLUMNS: usize = 64;
 
 /// Whether `join_type` emits only left rows: a semi or an anti join.
-pub(super) fn emits_left_only(join_type: &str) -> bool {
+pub(crate) fn emits_left_only(join_type: &str) -> bool {
     matches!(join_type, "semi" | "anti" | NULL_AWARE_ANTI)
 }
 

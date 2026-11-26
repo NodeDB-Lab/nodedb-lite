@@ -10,11 +10,20 @@ use nodedb_types::result::QueryResult;
 use crate::error::LiteError;
 use crate::query::query_ops::lateral_columns::InnerColumns;
 
+use super::join_star::{SideStar, is_star_column};
+use super::side_catalog::Declared;
+
 pub(super) struct JoinInput {
     rows: Vec<HashMap<String, Value>>,
     pub(super) fields: HashSet<String>,
     dynamic_qualifiers: HashSet<String>,
     qualifier: Option<String>,
+    /// The stored columns in declared order, as the merged row keys them,
+    /// when the side reads a closed collection. `None` for an open side.
+    declared: Option<Vec<String>>,
+    /// Merged-row keys a star leaves out: declared names whose column reads
+    /// another key.
+    covered: Vec<String>,
 }
 
 impl JoinInput {
@@ -23,20 +32,7 @@ impl JoinInput {
         result: QueryResult,
         shape: RowShape,
     ) -> Result<Self, LiteError> {
-        fn qualifier(plan: &SqlPlan) -> Option<String> {
-            match plan {
-                SqlPlan::Scan {
-                    collection, alias, ..
-                }
-                | SqlPlan::PointGet {
-                    collection, alias, ..
-                } => Some(alias.as_deref().unwrap_or(collection).to_string()),
-                SqlPlan::Cte(plan) => qualifier(&plan.outer),
-                SqlPlan::Subquery { input, .. } => qualifier(input),
-                _ => None,
-            }
-        }
-        let qualifier = qualifier(plan);
+        let qualifier = super::side_catalog::row_qualifier(plan).map(str::to_string);
         let document_envelope = shape != RowShape::Relational;
         let mut rows = Vec::with_capacity(result.rows.len());
         let mut fields: HashSet<String> = if document_envelope {
@@ -83,6 +79,8 @@ impl JoinInput {
             fields,
             dynamic_qualifiers,
             qualifier,
+            declared: None,
+            covered: Vec::new(),
         })
     }
 
@@ -164,27 +162,64 @@ impl JoinInput {
         Ok(())
     }
 
-    /// The columns a star over this side lists, in order. A side that
-    /// `shown` narrows lists its SELECT-list columns, after every stored
-    /// field when the list holds a star.
-    pub(super) fn star_columns(&self, shown: Option<&InnerColumns>) -> Vec<String> {
-        let mut stored: Vec<String> = self.fields.iter().cloned().collect();
-        stored.sort();
-        let (Some(columns), Some(qualifier)) = (shown, &self.qualifier) else {
-            return stored;
+    /// Record the side's declared columns, which the catalog resolves. A
+    /// nested join's keys carry their qualifier already.
+    pub(super) fn declare(&mut self, declared: Option<Declared>) {
+        let key = |column: String| match &self.qualifier {
+            Some(qualifier) if !column.contains('.') => format!("{qualifier}.{column}"),
+            Some(_) | None => column,
         };
-        let named = columns
-            .outputs()
-            .map(|output| format!("{qualifier}.{output}"));
-        if !columns.keeps_every_field() {
-            return named.collect();
+        let Some(Declared { keys, covered }) = declared else {
+            self.declared = None;
+            self.covered = Vec::new();
+            return;
+        };
+        let keys = keys.into_iter().map(key).collect();
+        let covered = covered.into_iter().map(key).collect();
+        self.declared = Some(keys);
+        self.covered = covered;
+    }
+
+    /// The columns a star over this side lists.
+    ///
+    /// A side that `shown` narrows to named entries lists them in SELECT-list
+    /// order. A closed side lists its declared columns, then every other key
+    /// its rows hold. A star beside named entries reads an open side, as
+    /// does a collection that accepts undeclared fields.
+    pub(super) fn star_columns(&self, shown: Option<&InnerColumns>) -> SideStar {
+        let named: Vec<String> = match (shown, &self.qualifier) {
+            (Some(columns), Some(qualifier)) => columns
+                .outputs()
+                .map(|output| format!("{qualifier}.{output}"))
+                .collect(),
+            (Some(_) | None, _) => Vec::new(),
+        };
+        if shown.is_some_and(|columns| !columns.keeps_every_field()) && self.qualifier.is_some() {
+            return SideStar {
+                listed: Some(named),
+                unlisted: Vec::new(),
+            };
         }
-        for column in named {
-            if !stored.contains(&column) {
-                stored.push(column);
-            }
-        }
-        stored
+        let listed = if named.is_empty() {
+            self.declared.clone()
+        } else {
+            None
+        };
+        let mut unlisted: Vec<String> = self
+            .fields
+            .iter()
+            .chain(&named)
+            .filter(|field| is_star_column(field) && !self.covered.contains(*field))
+            .filter(|field| {
+                listed
+                    .as_ref()
+                    .is_none_or(|listed| !listed.contains(*field))
+            })
+            .cloned()
+            .collect();
+        unlisted.sort();
+        unlisted.dedup();
+        SideStar { listed, unlisted }
     }
 
     /// The qualified field the merged row holds `source` under, when
@@ -210,16 +245,18 @@ fn collect_dynamic_qualifiers(plan: &SqlPlan, names: &mut HashSet<String>) {
         SqlPlan::Scan {
             collection,
             alias,
-            engine: nodedb_sql::types::EngineType::DocumentSchemaless,
+            engine,
             ..
         }
         | SqlPlan::PointGet {
             collection,
             alias,
-            engine: nodedb_sql::types::EngineType::DocumentSchemaless,
+            engine,
             ..
         } => {
-            names.insert(alias.as_deref().unwrap_or(collection).to_string());
+            if matches!(engine, nodedb_sql::types::EngineType::DocumentSchemaless) {
+                names.insert(alias.as_deref().unwrap_or(collection).to_string());
+            }
         }
         SqlPlan::Join { left, right, .. } => {
             collect_dynamic_qualifiers(left, names);
@@ -227,7 +264,52 @@ fn collect_dynamic_qualifiers(plan: &SqlPlan, names: &mut HashSet<String>) {
         }
         SqlPlan::Cte(plan) => collect_dynamic_qualifiers(&plan.outer, names),
         SqlPlan::Subquery { input, .. } => collect_dynamic_qualifiers(input, names),
-        _ => {}
+        // A read of another kind declares its fields, and a non-read names none.
+        SqlPlan::DocumentIndexLookup(_)
+        | SqlPlan::RangeScan(_)
+        | SqlPlan::TimeseriesScan(_)
+        | SqlPlan::SpatialScan { .. }
+        | SqlPlan::VectorSearch { .. }
+        | SqlPlan::MultiVectorSearch { .. }
+        | SqlPlan::SparseSearch { .. }
+        | SqlPlan::TextSearch(_)
+        | SqlPlan::HybridSearch(_)
+        | SqlPlan::HybridSearchTriple(_)
+        | SqlPlan::RecursiveScan(_)
+        | SqlPlan::ConstantResult { .. }
+        | SqlPlan::Insert { .. }
+        | SqlPlan::KvInsert { .. }
+        | SqlPlan::Upsert { .. }
+        | SqlPlan::InsertSelect { .. }
+        | SqlPlan::Update { .. }
+        | SqlPlan::UpdateFrom { .. }
+        | SqlPlan::Delete { .. }
+        | SqlPlan::Truncate { .. }
+        | SqlPlan::Aggregate { .. }
+        | SqlPlan::TimeseriesIngest { .. }
+        | SqlPlan::Union { .. }
+        | SqlPlan::Intersect { .. }
+        | SqlPlan::Except { .. }
+        | SqlPlan::RecursiveValue { .. }
+        | SqlPlan::CreateArray { .. }
+        | SqlPlan::DropArray { .. }
+        | SqlPlan::AlterArray { .. }
+        | SqlPlan::InsertArray { .. }
+        | SqlPlan::DeleteArray { .. }
+        | SqlPlan::ArraySlice { .. }
+        | SqlPlan::ArrayAgg { .. }
+        | SqlPlan::ArrayElementwise { .. }
+        | SqlPlan::ArrayFlush { .. }
+        | SqlPlan::ArrayCompact { .. }
+        | SqlPlan::Merge { .. }
+        | SqlPlan::LateralTopK { .. }
+        | SqlPlan::LateralLoop { .. }
+        | SqlPlan::VectorPrimaryInsert { .. }
+        | SqlPlan::VectorPrimaryDelete { .. }
+        | SqlPlan::VectorPrimaryTruncate { .. }
+        | SqlPlan::VectorPrimaryUpdate { .. }
+        | SqlPlan::CreateIndex { .. }
+        | SqlPlan::DropIndex { .. } => {}
     }
 }
 
@@ -287,6 +369,8 @@ mod tests {
             fields: fields.iter().map(|field| (*field).into()).collect(),
             qualifier: None,
             dynamic_qualifiers: HashSet::new(),
+            declared: None,
+            covered: Vec::new(),
         }
     }
 

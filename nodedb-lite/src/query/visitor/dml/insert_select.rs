@@ -58,7 +58,10 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
     let source_columns = source_columns.to_vec();
 
     Ok(Box::pin(async move {
-        let source_result = engine.execute_rows(&source, context).await?.relational()?;
+        let mut source_result = engine.execute_rows(&source, context).await?.relational()?;
+        // The source rows leave the query here, so a working key never lands
+        // in the target.
+        crate::query::visitor::working_keys::hide_working_columns(&mut source_result);
         let cols = source_result.columns;
         // The output position each target column reads.
         let positions: Vec<(String, usize)> = source_columns
