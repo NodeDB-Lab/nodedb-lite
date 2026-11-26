@@ -59,10 +59,28 @@ pub(crate) fn apply_scan_post_processing_shaped(
         crs,
     } = args;
 
+    // Beside a star a listed window writes under a working key.
+    let keyed = super::window_keys::key_windows_beside_a_star(window_specs, projection, sort_keys);
+    let (window_specs, projection, sort_keys) = match &keyed {
+        Some(clauses) => (
+            clauses.specs.as_slice(),
+            clauses.projection.as_slice(),
+            clauses.sort_keys.as_slice(),
+        ),
+        None => (window_specs, projection, sort_keys),
+    };
+
     // 1. WHERE — apply both primitive MetadataFilter and complex QExpr predicates.
     filter_rows_shaped(&mut result, filters, crs, shape)?;
 
-    // 2. Window functions
+    // 2. Window functions. A window reads each row's fields, so document
+    // envelope rows open first.
+    let shape = if !window_specs.is_empty() && shape != RowShape::Relational {
+        result = crate::query::statement_rows::StatementResult { result, shape }.relational()?;
+        RowShape::Relational
+    } else {
+        shape
+    };
     apply_window_functions(&mut result, window_specs, crs)?;
 
     // 3. ORDER BY
@@ -187,14 +205,15 @@ fn filter_mask_shaped(
 }
 
 /// Whether `columns` are a join's merged-row keys, each `qualifier.column`.
-/// A clause over merged rows names each field by its qualifier. A working
-/// key a tail adds beside the merged keys does not count.
+/// A clause over merged rows names each field by its qualifier.
+///
+/// A tail over merged rows adds bare keys beside them, such as a window's
+/// alias, so one qualified key marks the rows. A working key never counts.
 pub(super) fn is_merged_rows(columns: &[String]) -> bool {
-    let mut visible = columns
+    columns
         .iter()
         .filter(|column| super::working_keys::is_visible(column))
-        .peekable();
-    visible.peek().is_some() && visible.all(|column| column.contains('.'))
+        .any(|column| column.contains('.'))
 }
 
 /// A qualified column reference reads the merged-row key it names.
@@ -351,13 +370,15 @@ fn resolve_sort_keys(
                     // A join's merged rows key each field `qualifier.column`.
                     // Any other output column is a bare name, so a qualified
                     // reference (`t.col`) matches it once the qualifier is
-                    // stripped.
+                    // stripped. A bare key over a WHERE subquery's join
+                    // names the one merged field of its name.
                     let qualified = table.as_ref().map(|table| format!("{table}.{name}"));
                     let bare = name.rsplit('.').next().unwrap_or(name);
                     let idx = qualified
                         .and_then(|key| columns.iter().position(|c| *c == key))
                         .or_else(|| columns.iter().position(|c| c == name))
                         .or_else(|| columns.iter().position(|c| c == bare))
+                        .or_else(|| only_merged_field(columns, bare))
                         .ok_or_else(|| LiteError::BadRequest {
                             detail: format!("ORDER BY column '{name}' not found in scan output"),
                         })?;
@@ -375,6 +396,20 @@ fn resolve_sort_keys(
             })
         })
         .collect()
+}
+
+/// The position of the one merged-row key `<qualifier>.<name>` in
+/// `columns`. `None` when no key or several keys end in `name`.
+fn only_merged_field(columns: &[String], name: &str) -> Option<usize> {
+    let mut found = columns.iter().enumerate().filter(|(_, column)| {
+        column
+            .rsplit_once('.')
+            .is_some_and(|(_, field)| field == name)
+    });
+    match (found.next(), found.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
 }
 
 /// Compare two rows' pre-materialized sort-key values, honouring each key's
@@ -501,7 +536,9 @@ mod tests {
         distinct_rows_shaped(&mut result, &[], RowShape::Relational).expect("distinct");
         assert_eq!(result.rows.len(), 2);
         assert!(is_merged_rows(&["u.id".into(), rank.into()]));
+        assert!(is_merged_rows(&["u.id".into(), "rn".into()]));
         assert!(!is_merged_rows(&[rank.into()]));
+        assert!(!is_merged_rows(&["id".into(), "rn".into()]));
     }
 
     #[test]

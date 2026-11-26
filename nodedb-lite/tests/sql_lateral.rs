@@ -6,6 +6,7 @@
 //! them and no other. The correlation and the join keys read the stored
 //! inner fields, so a key outside the list still matches. An inner ORDER BY
 //! can sort by an expression. The outer clauses apply to the joined rows.
+//! A RIGHT or FULL LATERAL subquery that reads a left relation is refused.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -373,4 +374,89 @@ async fn an_inner_order_by_reads_an_outer_column() {
     .await;
     // u1 keeps 20, the smaller of 30 and 20 above its floor.
     assert_eq!(integers(&looped, "amount"), vec![5, 20]);
+}
+
+/// `ljs_users (id, name)`, `ljs_orders (k, cust_id, amount)` and
+/// `ljs_tags (t, user_id, tag)`, each a strict collection.
+async fn open_shapes() -> Arc<NodeDbLite<PagedbStorageMem>> {
+    let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
+    let db = NodeDbLite::open(storage).await.expect("open");
+    for statement in [
+        "CREATE COLLECTION ljs_users (id TEXT NOT NULL PRIMARY KEY, name TEXT) \
+         WITH storage = 'strict'",
+        "CREATE COLLECTION ljs_orders (k TEXT NOT NULL PRIMARY KEY, cust_id TEXT, \
+         amount BIGINT) WITH storage = 'strict'",
+        "CREATE COLLECTION ljs_tags (t TEXT NOT NULL PRIMARY KEY, user_id TEXT, tag TEXT) \
+         WITH storage = 'strict'",
+        "INSERT INTO ljs_users (id, name) VALUES ('u1', 'ann'), ('u2', 'bob'), ('u3', 'cy')",
+        "INSERT INTO ljs_orders (k, cust_id, amount) VALUES ('o1', 'u1', 10), \
+         ('o2', 'u1', 30), ('o3', 'u2', 20), ('o4', 'u2', 5), ('o5', 'u3', 7)",
+        "INSERT INTO ljs_tags (t, user_id, tag) VALUES ('t1', 'u1', 'gold'), \
+         ('t2', 'u2', 'silver')",
+    ] {
+        sql(&db, statement).await;
+    }
+    db
+}
+
+fn text(value: &str) -> Value {
+    Value::String(value.into())
+}
+
+/// A RIGHT or FULL LATERAL subquery that reads no left relation joins as a
+/// derived table. One that reads a left relation is refused as a bad
+/// request, Origin's `42P10`, with PostgreSQL's message.
+#[tokio::test]
+async fn right_and_full_lateral_follow_postgres() {
+    let db = open_shapes().await;
+    let right = sql(
+        &db,
+        "SELECT u.id, x.tag FROM ljs_users u RIGHT JOIN LATERAL (SELECT t.user_id, \
+         t.tag FROM ljs_tags t) x ON x.user_id = u.id ORDER BY x.tag",
+    )
+    .await;
+    assert_eq!(
+        right.rows,
+        [
+            vec![text("u1"), text("gold")],
+            vec![text("u2"), text("silver")]
+        ]
+    );
+    let full = sql(
+        &db,
+        "SELECT u.id, x.tag FROM ljs_users u FULL JOIN LATERAL (SELECT t.user_id, \
+         t.tag FROM ljs_tags t) x ON x.user_id = u.id ORDER BY u.id",
+    )
+    .await;
+    assert_eq!(
+        full.rows,
+        [
+            vec![text("u1"), text("gold")],
+            vec![text("u2"), text("silver")],
+            vec![text("u3"), Value::Null]
+        ]
+    );
+
+    for kind in ["RIGHT", "FULL", "FULL OUTER"] {
+        for reference in ["u.id", "name"] {
+            let query = format!(
+                "SELECT u.id FROM ljs_users u {kind} JOIN LATERAL (SELECT o.amount FROM \
+                 ljs_orders o WHERE o.cust_id = {reference}) x ON true"
+            );
+            let error = match db.execute_sql(&query, &[]).await {
+                Ok(result) => panic!("{query}: expected a refusal, got {result:?}"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.code(),
+                nodedb_types::error::ErrorCode::BAD_REQUEST,
+                "{query}: {error}"
+            );
+            assert_eq!(
+                error.message(),
+                "invalid reference to FROM-clause entry for table \"u\"",
+                "{query}"
+            );
+        }
+    }
 }

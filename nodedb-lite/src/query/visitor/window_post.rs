@@ -51,8 +51,55 @@ pub(crate) fn apply_window_functions(
             detail: format!("window function evaluation failed: {other}"),
         },
     })?;
+    let stored = result.columns.len();
     result.columns.extend(new_cols);
+    replace_shadowed_columns(result, stored);
     Ok(())
+}
+
+/// Move each window value whose alias names one of the first `stored`
+/// columns into that column, as in PostgreSQL. The value replaces the
+/// stored one, so every later reader of the name reads the window's value.
+fn replace_shadowed_columns(result: &mut QueryResult, stored: usize) {
+    let moves: Vec<(usize, usize)> = result
+        .columns
+        .iter()
+        .enumerate()
+        .skip(stored)
+        .filter_map(|(added, name)| {
+            result
+                .columns
+                .iter()
+                .take(stored)
+                .position(|column| column == name)
+                .map(|target| (added, target))
+        })
+        .collect();
+    if moves.is_empty() {
+        return;
+    }
+    let moved = |index: usize| moves.iter().any(|(added, _)| *added == index);
+    for row in &mut result.rows {
+        for &(added, target) in &moves {
+            if let Some(value) = row.get(added).cloned()
+                && let Some(slot) = row.get_mut(target)
+            {
+                *slot = value;
+            }
+        }
+        *row = std::mem::take(row)
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !moved(*index))
+            .map(|(_, value)| value)
+            .collect();
+    }
+    result.columns = std::mem::take(&mut result.columns)
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| !moved(*index))
+        .map(|(_, column)| column)
+        .collect();
 }
 
 /// `expr` in the query-side form. Over merged rows (`merged`), a qualified
@@ -99,4 +146,36 @@ fn convert_one_window_spec(spec: &WindowSpec, merged: bool) -> Result<WindowFunc
         order_by: order_by?,
         frame: spec.frame.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::value::Value;
+
+    use super::*;
+
+    #[test]
+    fn a_window_alias_that_names_a_stored_column_replaces_it() {
+        let mut result = QueryResult {
+            columns: vec!["k".into(), "qty".into(), "k".into(), "rn".into()],
+            rows: vec![vec![
+                Value::String("i1".into()),
+                Value::Integer(20),
+                Value::Integer(1),
+                Value::Integer(2),
+            ]],
+            rows_affected: 0,
+            command: None,
+        };
+        replace_shadowed_columns(&mut result, 2);
+        assert_eq!(result.columns, ["k", "qty", "rn"]);
+        assert_eq!(
+            result.rows,
+            [vec![
+                Value::Integer(1),
+                Value::Integer(20),
+                Value::Integer(2)
+            ]]
+        );
+    }
 }

@@ -251,21 +251,57 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
         }
         // A semi or anti join emits only left rows, so a star lists only
         // the left side.
+        let left_only = crate::query::query_ops::joins::null_aware::emits_left_only(&join_type_str);
         let mut sides = vec![left_input.star_columns(left_shown.as_ref())];
-        if !crate::query::query_ops::joins::null_aware::emits_left_only(&join_type_str) {
+        if !left_only {
             sides.push(right_input.star_columns(right_shown.as_ref()));
         }
         let shown_columns = super::join_star::join_star_order(&sides);
-        let mut proj =
-            super::join_star::expand_join_projection(&projection, &shown_columns, "JOIN")?;
-        for column in &mut proj {
+        // The SELECT list of a WHERE subquery's join names the one relation's
+        // columns bare. Its rows key them `<relation>.<column>`.
+        let resolve_output = |key: &str| {
+            if left_only {
+                left_input.resolve_key(key, "left")
+            } else {
+                super::join_input::resolve_column(&left_input, &right_input, key)
+            }
+        };
+        let convert = |expr: &SqlExpr| {
+            crate::query::expr_convert::convert_sql_expr_qualified(expr, &resolve_output)
+        };
+        let mut outputs =
+            super::join_outputs::join_outputs(&projection, &shown_columns, "JOIN", &convert)?;
+        for output in &mut outputs {
+            let super::join_outputs::JoinOutput::Field(column) = output else {
+                continue;
+            };
             let outer = [(&left_input, &left_shown), (&right_input, &right_shown)]
                 .into_iter()
                 .find_map(|(input, shown)| input.outer_source(shown.as_ref()?, &column.source));
             if let Some(outer) = outer {
                 column.source = outer;
+            } else if left_only
+                && !left_input.fields.contains(&column.source)
+                && let Ok(key) = left_input.resolve_key(&column.source, "left")
+            {
+                // A column no row holds stays unresolved and reads NULL.
+                column.source = key;
             }
         }
+        // An evaluated entry reads no single field, so the join then emits
+        // every merged field and the list is built over those rows.
+        let evaluates = outputs
+            .iter()
+            .any(|output| matches!(output, super::join_outputs::JoinOutput::Evaluated { .. }));
+        let (proj, evaluated) = if evaluates {
+            (Vec::new(), Some(outputs))
+        } else {
+            let fields: Vec<_> = outputs
+                .into_iter()
+                .filter_map(super::join_outputs::JoinOutput::into_field)
+                .collect();
+            (fields, None)
+        };
         let on = on
             .iter()
             .map(|(left, right)| {
@@ -295,7 +331,7 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
         let left_bytes = left_input.encode()?;
         let right_bytes = right_input.encode()?;
 
-        execute_inline_hash_join(
+        let joined = execute_inline_hash_join(
             &left_bytes,
             &right_bytes,
             None,
@@ -311,7 +347,11 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
                 sql_limit: Some(limit),
             },
             &engine.crs_context(),
-        )
+        )?;
+        match evaluated {
+            Some(outputs) => super::join_outputs::shape(joined, &outputs, &engine.crs_context()),
+            None => Ok(joined),
+        }
     }))
 }
 

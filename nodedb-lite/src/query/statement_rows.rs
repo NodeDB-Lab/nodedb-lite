@@ -83,12 +83,19 @@ impl RowShape {
 
     pub(crate) fn for_plan(plan: &SqlPlan) -> Self {
         match plan {
+            // A window reads each row's fields, so the scan opens its rows.
+            SqlPlan::Scan {
+                window_functions, ..
+            } if !window_functions.is_empty() => Self::Relational,
             SqlPlan::Scan {
                 engine, projection, ..
             }
             | SqlPlan::PointGet {
                 engine, projection, ..
             } => Self::from_engine(*engine).projected(projection),
+            SqlPlan::DocumentIndexLookup(plan) if !plan.window_functions.is_empty() => {
+                Self::Relational
+            }
             SqlPlan::DocumentIndexLookup(plan) => {
                 Self::from_engine(plan.engine).projected(&plan.projection)
             }

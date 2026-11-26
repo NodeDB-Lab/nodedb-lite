@@ -94,8 +94,9 @@ pub(super) fn join_projections(
 enum Item {
     /// A named column, with its qualifier stripped.
     Column { name: String, bare: String },
-    /// Every scan column, in scan order.
-    Star,
+    /// Every scan column, in scan order. Over merged rows a qualified star
+    /// keeps the columns under its `prefix`.
+    Star { prefix: Option<String> },
     /// An expression evaluated against the row document.
     Expr { expr: QExpr, alias: String },
     /// An expression whose sequence accessors resolve before evaluation.
@@ -156,12 +157,22 @@ pub(crate) fn project_scan_result_shaped(
     let merged = shape == RowShape::Relational && super::scan_post::is_merged_rows(&result.columns);
     let items = convert_items(projection, window_specs, merged)?;
     let scan_columns = std::mem::take(&mut result.columns);
+    let star_reads = |prefix: &Option<String>, column: &str| {
+        prefix
+            .as_deref()
+            .is_none_or(|prefix| column.starts_with(prefix))
+    };
 
     let mut out_columns = Vec::with_capacity(items.len());
     for item in &items {
         match item {
             Item::Column { bare, .. } => out_columns.push(bare.clone()),
-            Item::Star => out_columns.extend(scan_columns.iter().cloned()),
+            Item::Star { prefix } => out_columns.extend(
+                scan_columns
+                    .iter()
+                    .filter(|column| star_reads(prefix, column.as_str()))
+                    .cloned(),
+            ),
             Item::Expr { alias, .. } | Item::SequenceExpr { alias, .. } => {
                 out_columns.push(alias.clone())
             }
@@ -188,7 +199,13 @@ pub(crate) fn project_scan_result_shaped(
                 Item::Column { name, bare } => {
                     out.push(column_value(&scan_columns, &row, &doc, name, bare));
                 }
-                Item::Star => out.extend(row.iter().cloned()),
+                Item::Star { prefix } => out.extend(
+                    scan_columns
+                        .iter()
+                        .zip(row.iter())
+                        .filter(|(column, _)| star_reads(prefix, column.as_str()))
+                        .map(|(_, value)| value.clone()),
+                ),
                 Item::Expr { expr, alias } => {
                     let value = expr.eval(&doc, crs)?;
                     if !source_aliases.contains(alias.as_str()) {
@@ -243,7 +260,11 @@ fn convert_items(
                 name: name.clone(),
                 bare: name.rsplit('.').next().unwrap_or(name).to_string(),
             },
-            Projection::Star | Projection::QualifiedStar(_) => Item::Star,
+            Projection::Star => Item::Star { prefix: None },
+            // Over one relation's rows every column is the relation's own.
+            Projection::QualifiedStar(qualifier) => Item::Star {
+                prefix: merged.then(|| format!("{qualifier}.")),
+            },
             Projection::Computed { expr, alias } => Item::Expr {
                 expr: convert(expr)?,
                 alias: alias.clone(),

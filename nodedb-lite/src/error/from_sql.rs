@@ -54,6 +54,13 @@ impl From<SqlError> for LiteError {
             // A statement the object's kind does not take, such as a write to
             // a continuous aggregate. Origin gives it the bad-request class.
             SqlError::WrongObjectType { detail } => Self::BadRequest { detail },
+            // A position outside the SELECT list, or a key DISTINCT ON cannot
+            // take. `42P10`. Lite errors carry no DETAIL line.
+            SqlError::InvalidColumnReference { detail, .. } => Self::InvalidReference { detail },
+            // A column outside GROUP BY and outside every aggregate. `42803`.
+            grouping @ SqlError::UngroupedColumn { .. } => Self::InvalidReference {
+                detail: grouping.to_string(),
+            },
             // Refusals of a construct NodeDB does not implement. `0A000`.
             refused @ (SqlError::SequencePerRowUnsupported { .. }
             | SqlError::SearchFunctionOutsideSearch { .. }
@@ -68,12 +75,11 @@ impl From<SqlError> for LiteError {
             // Statement errors the caller must fix.
             plan @ (SqlError::Parse { .. }
             | SqlError::UnknownTable { .. }
+            | SqlError::InvalidFromReference { .. }
             | SqlError::UndefinedFunction { .. }
             | SqlError::UnknownColumn { .. }
             | SqlError::TextColumn { .. }
             | SqlError::AmbiguousColumn { .. }
-            | SqlError::UngroupedColumn { .. }
-            | SqlError::InvalidColumnReference { .. }
             | SqlError::Arity { .. }
             | SqlError::InvalidLimitValue { .. }
             | SqlError::UnevaluableDefault { .. }
@@ -216,18 +222,26 @@ mod tests {
     }
 
     #[test]
-    fn an_ungrouped_column_is_a_plan_error() {
+    fn an_ungrouped_column_is_a_bad_request() {
         let mapped = public(SqlError::UngroupedColumn { column: "x".into() });
-        assert_eq!(mapped.code(), ErrorCode::PLAN_ERROR);
+        assert_eq!(mapped.code(), ErrorCode::BAD_REQUEST);
+        assert!(
+            mapped.message().starts_with("column \"x\" must appear"),
+            "{mapped}"
+        );
     }
 
     #[test]
-    fn a_distinct_on_key_off_the_order_by_is_a_plan_error() {
+    fn an_invalid_column_reference_is_a_bad_request_with_its_own_message() {
         let mapped = public(SqlError::InvalidColumnReference {
-            detail: "x".into(),
-            secondary: None,
+            detail: "ORDER BY position 2 is not in select list".into(),
+            secondary: Some("a second line".into()),
         });
-        assert_eq!(mapped.code(), ErrorCode::PLAN_ERROR);
+        assert_eq!(mapped.code(), ErrorCode::BAD_REQUEST);
+        assert_eq!(
+            mapped.message(),
+            "ORDER BY position 2 is not in select list"
+        );
     }
 
     #[test]
