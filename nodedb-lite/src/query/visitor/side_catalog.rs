@@ -286,11 +286,11 @@ fn lateral_qualifiers(
 /// leaves of both its sides.
 fn collect_leaves<'p>(plan: &'p SqlPlan, out: &mut Vec<Leaf<'p>>) {
     match plan {
-        // A scalar cross join emits its outer rows, and its star lists the
-        // outer side alone, in star order.
+        // A scalar cross or scalar left join emits its outer rows, and its
+        // star lists the outer side alone, in star order.
         SqlPlan::Join {
             left,
-            join_type: JoinType::ScalarCross,
+            join_type: JoinType::ScalarCross | JoinType::ScalarLeft,
             ..
         } => {
             collect_leaves(left, out);

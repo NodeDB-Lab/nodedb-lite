@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CRDT write, policy-set, and delta-apply handlers.
 
+use std::collections::BTreeSet;
+
 use nodedb_physical::physical_plan::{ValidTimeBounds, ValidTimeChange};
 use nodedb_types::result::QueryResult;
 
@@ -93,7 +95,10 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
     } = peer;
     // The delta is staged in a private fork. The fork, its history versions
     // and its text entries commit in one storage batch, as a local write does.
-    // Nothing is staged back to the peer.
+    // Nothing is staged back to the peer. The edge gate of an `__edges__`
+    // collection holds until the batch resolves.
+    let edges = engine.edge_unit_handles();
+    let edge_gate = edges.remote_edge_gate(collection).await;
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     let named = if history.keeps_history() {
         peer_interval(engine, collection, document_id, valid_time).await?
@@ -109,10 +114,18 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
         // The admission is already logged when it contributed nothing; the
         // delta is still acknowledged, since a fully-trimmed import is a
         // successful (idempotent) apply, not a failure to replicate.
-        Ok(_changed) => {
-            history.record_remote(engine, collection, &named).await?;
+        Ok(changed) => {
+            // The CSR takes the imported edges as the batch's last publication step.
+            let changed: BTreeSet<String> = changed.into_iter().collect();
+            let (refresh, outcome) = edges
+                .remote_edge_publication(edges.remote_edge_delta(collection, &changed), edge_gate);
+            history
+                .record_remote_then(engine, collection, &named, refresh)
+                .await?;
             let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             crdt.acknowledge(mutation_id);
+            drop(crdt);
+            outcome.into_result()?;
             Ok(QueryResult {
                 columns: vec![],
                 rows: vec![],
@@ -124,6 +137,7 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
             // The import staged nothing. Its guards are released before the
             // rollback takes its own.
             drop(history);
+            drop(edge_gate);
             crate::query::document_ops::reject_rollback::roll_back_rejected(
                 engine,
                 permit,
@@ -168,11 +182,16 @@ pub(crate) async fn handle_import_snapshot_admitted<S: StorageEngine>(
     collection: &str,
     bytes: &[u8],
 ) -> Result<QueryResult, LiteError> {
+    // The edge gate of an `__edges__` collection holds until the CSR takes the
+    // imported edges, so no edge unit runs between its check and its apply.
+    let edges = engine.edge_unit_handles();
+    let _edge_gate = edges.remote_edge_gate(collection).await;
     let imported = engine
         .crdt
         .lock()
         .map_err(|_| LiteError::LockPoisoned)?
         .import_local_tracked(collection, bytes)?;
+    edges.refresh_remote_edge_rows(collection, &imported.changed_rows)?;
     // Re-index the rows the snapshot changed. It is this device's own state,
     // so nothing is staged for Origin. A snapshot stores no document version,
     // so its ended text lives until the purge.

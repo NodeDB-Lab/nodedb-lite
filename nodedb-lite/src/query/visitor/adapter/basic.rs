@@ -137,8 +137,10 @@ pub(super) fn lower_point_get<'a, S: StorageEngine + 'a>(
     let key_column = key_column.to_string();
     let key_value = key_value.clone();
     Ok(Box::pin(async move {
-        // A row the block wrote answers from its candidate image.
+        // A row the block wrote answers from its candidate image. A NULL
+        // key names no row, so the engine read answers it.
         if engine_type == EngineType::DocumentSchemaless
+            && !matches!(key_value, SqlValue::Null)
             && let Some(result) = staged_point(
                 txn,
                 &collection,

@@ -36,7 +36,12 @@ pub(crate) fn document_targets<S: StorageEngine>(
     own_writes: Option<&CandidateRows>,
 ) -> Result<Vec<String>, LiteError> {
     if !target_keys.is_empty() {
-        return Ok(target_keys.iter().map(sql_value_to_string).collect());
+        // `id = NULL` is unknown for every row, so a NULL key names none.
+        return Ok(target_keys
+            .iter()
+            .filter(|key| !matches!(key, SqlValue::Null))
+            .map(sql_value_to_string)
+            .collect());
     }
     let published = engine
         .crdt

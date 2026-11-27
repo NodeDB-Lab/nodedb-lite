@@ -187,7 +187,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             nodedb_types::TenantId::new(0),
             nodedb_mem::EngineId::Graph,
         );
-        let csr = Self::restore_csr_indices(&storage, &graph_memory).await?;
+        let (csr, csr_restored) = Self::restore_csr_indices(&storage, &graph_memory).await?;
 
         // ── Restore strict document engine ──
         let strict = StrictEngine::restore_checked(checked_strict);
@@ -442,14 +442,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // fails the open, the same way the other restore steps above do.
         db.migrate_legacy_edge_keys(access).await?;
 
-        // Rebuild CSR graph indices when no checkpoint was written before the
-        // previous process exited. Pass 1 reads CRDT edge documents. Pass 2
-        // reads Namespace::GraphHistory for bitemporal collections.
+        // Rebuild CSR graph indices when no checkpoint exists, when one the
+        // catalog names did not restore, or when the stored checkpoints are
+        // behind the committed edge rows: a crash or a fence after an edge
+        // commit leaves them so. Pass 1 reads CRDT edge documents. Pass 2
+        // reads Namespace::GraphHistory for bitemporal collections. The
+        // rebuild keeps the node labels of the checkpoints.
         // The guard is a statement temporary, so it is released before the
-        // rebuild awaits. `db` is not shared yet, so the emptiness check
-        // cannot go stale before the rebuild runs.
+        // rebuild awaits. `db` is not shared yet, so the check cannot go
+        // stale before the rebuild runs.
         let csr_empty = db.csr.lock_or_recover().is_empty();
-        if csr_empty {
+        let csr_current = csr_restored
+            && crate::engine::graph::checkpoint::is_complete(db.storage.as_ref()).await?;
+        if csr_empty || !csr_current {
             db.rebuild_graph_indices().await?;
         }
 

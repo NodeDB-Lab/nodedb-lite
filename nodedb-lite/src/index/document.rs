@@ -104,6 +104,10 @@ pub(crate) fn matches_field_probe(
     let Some(field) = field_at(row, path) else {
         return false;
     };
+    // SQL `=` with a NULL operand is unknown, so it matches no row.
+    if field.is_null() || probe.is_null() {
+        return false;
+    }
     if case_insensitive {
         let field = folded_probe_value(field);
         let probe = folded_probe_value(probe);

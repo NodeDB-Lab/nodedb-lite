@@ -21,6 +21,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         format: &str,
         wal_lsn: Option<u64>,
     ) -> Result<QueryResult, LiteError> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         crate::query::timeseries_ops::writes::ingest(
             &self.query_engine,
             collection,

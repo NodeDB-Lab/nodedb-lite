@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! HashJoin implementation for Lite.
 //!
-//! Supports Inner/Left/Right/Full/Semi/Anti join types and the null-aware
-//! anti join of `NOT IN`. Post-join filters and projection are applied after
+//! Supports Inner/Left/Right/Full/Semi/Anti join types, the null-aware
+//! anti join of `NOT IN` and its correlated form, and the scalar cross and
+//! scalar left joins. Post-join filters and projection are applied after
 //! the join.
 
 use nodedb_types::SystemTimeScope;

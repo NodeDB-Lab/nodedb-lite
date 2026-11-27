@@ -29,6 +29,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
         let (source_name, target_schema) = parse_convert_sql(sql, "strict")?;
+        crate::nodedb::collection::check_user_collection(&source_name)?;
         self.convert_to_strict(&source_name, target_schema).await
     }
 
@@ -159,6 +160,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
         let (source_name, target_schema) = parse_convert_sql(sql, "columnar")?;
+        crate::nodedb::collection::check_user_collection(&source_name)?;
         self.convert_to_columnar(&source_name, target_schema).await
     }
 
@@ -258,6 +260,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .get(2)
             .ok_or(LiteError::Query("expected collection name".into()))?
             .to_lowercase();
+        crate::nodedb::collection::check_user_collection(&source_name)?;
         self.convert_to_document(&source_name).await
     }
 

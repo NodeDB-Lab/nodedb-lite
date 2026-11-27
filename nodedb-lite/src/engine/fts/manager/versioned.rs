@@ -129,20 +129,24 @@ pub(super) fn retract_at(
     end_and_remove(collection, idx, key, surrogate, ordinal, tokens)
 }
 
-/// [`retract_at`] for a caller that already read the document's `tokens`
-/// from [`indexed_tokens_by_surrogate`]. An unversioned `ordinal` ignores them.
-pub(super) fn retract_with_tokens(
+/// The history step of [`retract_at`] for a caller that already read the
+/// document's `tokens` from [`indexed_tokens_by_surrogate`]. It ends the
+/// indexed version of `surrogate` at `ordinal` and returns whether index
+/// `key` holds the document. The postings stay. The caller removes every
+/// held document in one batch. An unversioned `ordinal` ignores `tokens`.
+pub(super) fn end_held_version(
     collection: &str,
     idx: &mut LiteFtsIndex,
     key: &FtsIndexKey,
     surrogate: Surrogate,
     ordinal: i64,
     tokens: Vec<String>,
-) -> Result<(), LiteError> {
+) -> Result<bool, LiteError> {
     if !holds(collection, idx, key, surrogate)? {
-        return Ok(());
+        return Ok(false);
     }
-    end_and_remove(collection, idx, key, surrogate, ordinal, tokens)
+    end_version(collection, idx, key, surrogate, ordinal, tokens)?;
+    Ok(true)
 }
 
 /// Whether index `key` records a length for `surrogate`.
@@ -167,17 +171,31 @@ fn end_and_remove(
     ordinal: i64,
     tokens: Vec<String>,
 ) -> Result<(), LiteError> {
-    if ordinal != UNVERSIONED {
-        history::end_version(
-            idx.backend_mut(),
-            history_doc(key, surrogate),
-            ordinal,
-            || Ok(tokens),
-        )
-        .map_err(|e| fts_err(collection, e))?;
-    }
+    end_version(collection, idx, key, surrogate, ordinal, tokens)?;
     idx.remove_document(0, 0, key.scope(), surrogate)
         .map_err(|e| fts_err(collection, e))
+}
+
+/// End the indexed version of `surrogate` at `ordinal`, keeping `tokens` in
+/// the history. An unversioned `ordinal` keeps no history.
+fn end_version(
+    collection: &str,
+    idx: &mut LiteFtsIndex,
+    key: &FtsIndexKey,
+    surrogate: Surrogate,
+    ordinal: i64,
+    tokens: Vec<String>,
+) -> Result<(), LiteError> {
+    if ordinal == UNVERSIONED {
+        return Ok(());
+    }
+    history::end_version(
+        idx.backend_mut(),
+        history_doc(key, surrogate),
+        ordinal,
+        || Ok(tokens),
+    )
+    .map_err(|e| fts_err(collection, e))
 }
 
 /// Erase `surrogate` from index `key`: its live text leaves with no history,

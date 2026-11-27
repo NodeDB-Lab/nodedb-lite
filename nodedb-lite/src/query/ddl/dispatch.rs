@@ -115,13 +115,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         if let Some(statement) = super::search_index::parse_search_index_ddl(sql) {
             return Some(match statement {
-                Ok(statement) => self.handle_search_index(statement).await,
+                Ok(statement) => match super::reserved::check_search_index(&statement) {
+                    Ok(()) => self.handle_search_index(statement).await,
+                    Err(error) => Err(error),
+                },
                 Err(error) => Err(error),
             });
         }
         if let Some(statement) = super::sorted_index::parse_sorted_index_sql(sql) {
             return Some(match statement {
-                Ok(statement) => self.handle_sorted_index(statement).await,
+                Ok(statement) => match super::reserved::check_sorted_index(&statement) {
+                    Ok(()) => self.handle_sorted_index(statement).await,
+                    Err(error) => Err(error),
+                },
                 Err(error) => Err(error),
             });
         }
@@ -206,6 +212,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             }
             _ => return None,
         };
+        if let Err(error) = super::reserved::check_collection_stmt(&collection) {
+            return Some(Err(error));
+        }
 
         match collection {
             // `CREATE COLLECTION` with no engine is the schemaless document

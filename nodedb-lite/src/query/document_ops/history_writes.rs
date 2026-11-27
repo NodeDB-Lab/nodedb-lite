@@ -409,22 +409,11 @@ impl HistoryWrite {
             .await
     }
 
-    /// Record a remote change from Origin. Each live row's version takes the
-    /// stored interval `named` gives it. A row whose body stays as it is
-    /// still takes a version when Origin moved its interval.
-    pub(crate) async fn record_remote<S: StorageEngine>(
-        &mut self,
-        engine: &LiteQueryEngine<S>,
-        collection: &str,
-        named: &RowIntervals,
-    ) -> Result<(), LiteError> {
-        self.record_intervals(engine, collection, VersionIntervals::PerRow(named))
-            .await
-    }
-
-    /// Record a remote change as [`Self::record_remote`] does. `after`
-    /// resolves with the change's batch, after every other publication. A
-    /// change that writes nothing commits `after` at once.
+    /// Record a remote change from Origin, a peer, or a rejected delta. Each
+    /// live row's version takes the stored interval `named` gives it. A row
+    /// whose body stays as it is still takes a version when Origin moved its
+    /// interval. `after` resolves with the change's batch, after every other
+    /// publication. A change that writes nothing commits `after` at once.
     pub(crate) async fn record_remote_then<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
@@ -432,8 +421,32 @@ impl HistoryWrite {
         named: &RowIntervals,
         after: Box<dyn SourceCommitFinalizer>,
     ) -> Result<(), LiteError> {
+        self.record_intervals_then(engine, collection, VersionIntervals::PerRow(named), after)
+            .await
+    }
+
+    /// Record a write as [`Self::record`] does. `after` resolves with the
+    /// write's batch, after every other publication. A write that writes
+    /// nothing commits `after` at once.
+    pub(crate) async fn record_then<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        after: Box<dyn SourceCommitFinalizer>,
+    ) -> Result<(), LiteError> {
+        self.record_intervals_then(engine, collection, ALL_TIME, after)
+            .await
+    }
+
+    async fn record_intervals_then<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        intervals: VersionIntervals<'_>,
+        after: Box<dyn SourceCommitFinalizer>,
+    ) -> Result<(), LiteError> {
         match self
-            .prepare_with_intervals(engine, collection, VersionIntervals::PerRow(named))
+            .prepare_with_intervals(engine, collection, intervals)
             .await?
         {
             Some(mut source) => {

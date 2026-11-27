@@ -117,9 +117,20 @@ fn filter_truth(
             _ => Truth::from_bool(matched),
         },
         // A NULL list item leaves the answer UNKNOWN unless an item equals
-        // the field: then IN is TRUE and NOT IN is FALSE.
+        // the field: then IN is TRUE and NOT IN is FALSE. `NOT IN` over a
+        // list with a NULL item never matches, so the item test reads `IN`.
         FilterOp::In if !matched && list_holds_null(&filter.value) => Truth::Unknown,
-        FilterOp::NotIn if matched && list_holds_null(&filter.value) => Truth::Unknown,
+        FilterOp::NotIn if list_holds_null(&filter.value) => {
+            let in_list = ScanFilter {
+                op: FilterOp::In,
+                ..filter.clone()
+            };
+            if in_list.matches_value(doc, crs)? {
+                Truth::False
+            } else {
+                Truth::Unknown
+            }
+        }
         FilterOp::In | FilterOp::NotIn => Truth::from_bool(matched),
         _ if filter.value.is_null() => Truth::Unknown,
         _ => Truth::from_bool(matched),

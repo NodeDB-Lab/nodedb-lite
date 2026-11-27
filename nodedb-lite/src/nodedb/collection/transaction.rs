@@ -9,6 +9,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
 use super::super::{LockExt, NodeDbLite};
+use super::reserved::check_user_collection;
 use crate::error::{LiteError, TxnError};
 use crate::query::document_ops::unit::{
     DocumentMutation, DocumentTarget, DocumentWriteOptions, execute_admitted,
@@ -127,6 +128,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 /// Refuse a batch with an operation that names no document.
 fn validate(ops: &[TransactionOp]) -> NodeDbResult<()> {
     for (i, op) in ops.iter().enumerate() {
+        check_user_collection(op.collection())?;
         match op {
             TransactionOp::Put {
                 collection,

@@ -283,8 +283,7 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
                     let row = fields.get(id);
                     let probed = index_probe.as_ref().is_none_or(|(field, probe)| {
                         row.and_then(|row| row.get(field)).is_some_and(|value| {
-                            nodedb_query::value_ops::compare_values(value, probe)
-                                == std::cmp::Ordering::Equal
+                            crate::query::value_utils::key_equals(value, probe)
                         })
                     });
                     if array_nodes.as_ref().is_none_or(|nodes| nodes.contains(id))

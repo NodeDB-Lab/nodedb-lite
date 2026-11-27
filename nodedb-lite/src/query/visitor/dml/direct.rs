@@ -27,13 +27,20 @@ pub(crate) async fn selected_targets<S: StorageEngine>(
             .iter()
             .filter(|column| column.primary_key)
             .collect::<Vec<_>>();
+        // The keys stand for the whole WHERE. `key = NULL` is unknown for
+        // every row, so a NULL key names none, and keys that are all NULL
+        // target no row.
         let named = if pk.len() == 1 {
             keys.iter()
+                .filter(|value| !matches!(value, SqlValue::Null))
                 .map(|value| crate::query::coerce::coerce_sql_value(value, &pk[0].column_type))
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             Vec::new()
         };
+        if pk.len() == 1 && !keys.is_empty() && named.is_empty() {
+            return Ok(Vec::new());
+        }
         let staged = match &block {
             Some(block) => {
                 block

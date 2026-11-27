@@ -4,31 +4,15 @@
 
 use nodedb_physical::PhysicalTaskVisitor;
 use nodedb_physical::physical_plan::QueryOp;
-use nodedb_sql::types::filter::Filter;
 use nodedb_sql::{RecursiveScanVisitArgs, RecursiveValueVisitArgs};
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::filter_convert::sql_filters_to_metadata;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
+use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
-
-fn encode_filters(filters: &[Filter]) -> Result<Vec<u8>, LiteError> {
-    if filters.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Only the primitive MetadataFilter part is serialized for the physical visitor.
-    // Complex QExpr predicates (from FilterExpr::Expr) are not serializable through
-    // this path; they are evaluated at the post-scan layer in apply_scan_post_processing.
-    match sql_filters_to_metadata(filters, &[])?.meta {
-        None => Ok(Vec::new()),
-        Some(mf) => zerompk::to_msgpack_vec(&mf).map_err(|e| LiteError::Serialization {
-            detail: format!("encode recursive filters: {e}"),
-        }),
-    }
-}
 
 // ── RecursiveScan ─────────────────────────────────────────────────────────────
 
@@ -46,8 +30,9 @@ pub(super) fn lower_recursive_scan<'a, S: StorageEngine + 'a>(
         distinct,
         limit,
     } = args;
-    let base_bytes = encode_filters(base_filters)?;
-    let rec_bytes = encode_filters(recursive_filters)?;
+    // The scan evaluates every predicate as a `ScanFilter` over each row.
+    let base_bytes = encode_scan_filters(base_filters)?;
+    let rec_bytes = encode_scan_filters(recursive_filters)?;
 
     let op = QueryOp::RecursiveScan {
         // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.

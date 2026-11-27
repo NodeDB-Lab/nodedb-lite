@@ -29,6 +29,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         vectors: &[(&str, &[f32])],
     ) -> NodeDbResult<()> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         if vectors.is_empty() {
             return Ok(());
         }

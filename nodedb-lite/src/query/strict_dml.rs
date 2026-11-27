@@ -229,7 +229,10 @@ fn named_keys(
         // The complete WHERE still selects the rows through strict_targets.
         return Ok(Vec::new());
     };
+    // `key = NULL` is unknown for every row, so a NULL key names none. With
+    // no named key left, the WHERE selects the rows and matches none.
     keys.iter()
+        .filter(|key| !matches!(key, SqlValue::Null))
         .map(|key| super::coerce::coerce_sql_value(key, &column.column_type))
         .collect()
 }

@@ -23,7 +23,8 @@ use crate::engine::crdt::CrdtEngine;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::index::IndexCatalog;
-use crate::nodedb::collection::CollectionMeta;
+use crate::nodedb::LockExt;
+use crate::nodedb::collection::{CollectionMeta, is_reserved_collection};
 use crate::storage::engine::StorageEngine;
 
 use super::catalog_array::array_catalog_view;
@@ -51,6 +52,9 @@ pub struct LiteCatalog<S: StorageEngine> {
     /// The user-defined CRSs SRIDs in the statement resolve against, after
     /// the built-in registry misses.
     crs: Arc<CustomCrsSet>,
+    /// The first reserved collection the statement named. Planning fails
+    /// on it, and [`LiteCatalog::take_reserved`] gives the caller the name.
+    reserved: Mutex<Option<String>>,
 }
 
 impl<S: StorageEngine> LiteCatalog<S> {
@@ -68,7 +72,13 @@ impl<S: StorageEngine> LiteCatalog<S> {
             arrays: HashMap::new(),
             indexes: None,
             crs: Arc::new(CustomCrsSet::new()),
+            reserved: Mutex::new(None),
         }
+    }
+
+    /// The first reserved collection the planned statement named, if any.
+    pub(crate) fn take_reserved(&self) -> Option<String> {
+        self.reserved.lock_or_recover().take()
     }
 
     /// Resolve SRIDs against `crs` as well as the built-in registry.
@@ -270,6 +280,19 @@ impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
         _database_id: nodedb_types::id::DatabaseId,
         name: &str,
     ) -> Result<Option<CollectionInfo>, nodedb_sql::catalog::SqlCatalogError> {
+        // A statement never reads or writes a reserved collection. The
+        // planner stops here, and the caller reports the recorded name.
+        if is_reserved_collection(name) {
+            let mut reserved = self.reserved.lock_or_recover();
+            if reserved.is_none() {
+                *reserved = Some(name.to_string());
+            }
+            drop(reserved);
+            return Err(nodedb_sql::catalog::SqlCatalogError::Unreadable {
+                relation: name.into(),
+                detail: "the collection is reserved".into(),
+            });
+        }
         let mut info = self.resolve_collection(name).map_err(|error| {
             nodedb_sql::catalog::SqlCatalogError::Unreadable {
                 relation: name.into(),

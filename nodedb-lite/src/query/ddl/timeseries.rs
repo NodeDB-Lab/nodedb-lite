@@ -47,6 +47,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         bitemporal: bool,
     ) -> Result<QueryResult, LiteError> {
         let (name, schema, interval, declared_primary_key) = parse_timeseries_create(sql)?;
+        crate::nodedb::collection::check_user_collection(&name)?;
 
         // Find the time key column (first TIMESTAMP column).
         let time_key = schema

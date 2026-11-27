@@ -52,6 +52,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         doc_id: &str,
         entries: &[(u32, f32)],
     ) -> NodeDbResult<()> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         self.require_writable("sparse_insert")?;
         let vector =
             SparseVector::from_entries(entries.to_vec()).map_err(NodeDbError::bad_request)?;
@@ -67,6 +68,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Returns `true` when the document was indexed. A read-only database
     /// refuses the delete.
     pub fn sparse_delete(&self, collection: &str, field: &str, doc_id: &str) -> NodeDbResult<bool> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         self.require_writable("sparse_delete")?;
         Ok(self
             .sparse_state
@@ -88,6 +90,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         query_entries: &[(u32, f32)],
         top_k: usize,
     ) -> NodeDbResult<Vec<(String, f32)>> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         self.fts_state.commits.check_readable()?;
         let query =
             SparseVector::from_entries(query_entries.to_vec()).map_err(NodeDbError::bad_request)?;

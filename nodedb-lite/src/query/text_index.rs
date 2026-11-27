@@ -166,7 +166,7 @@ async fn prepare_collection_publication<S: StorageEngine>(
         .lock_or_recover()
         .prepare_document_changes(collection, rows)?;
     writes.extend(sparse.take_writes());
-    let text = if collection.starts_with("__") {
+    let text = if crate::nodedb::collection::is_reserved_collection(collection) {
         None
     } else {
         Some(

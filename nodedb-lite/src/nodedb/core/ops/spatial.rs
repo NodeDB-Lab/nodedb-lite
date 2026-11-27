@@ -32,6 +32,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         doc_id: &str,
         geometry: &nodedb_types::geometry::SridGeometry,
     ) -> NodeDbResult<()> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         self.require_writable("spatial_insert")?;
         let permit = self.fts_state.admit_exclusive().await?;
         let ordinal = next_system_ordinal(permit.ordinal_admission());
@@ -57,6 +58,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         field: &str,
         doc_id: &str,
     ) -> NodeDbResult<()> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         self.require_writable("spatial_delete")?;
         let permit = self.fts_state.admit_exclusive().await?;
         let ordinal = next_system_ordinal(permit.ordinal_admission());

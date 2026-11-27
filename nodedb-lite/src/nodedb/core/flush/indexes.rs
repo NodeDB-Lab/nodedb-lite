@@ -13,6 +13,9 @@ use nodedb_types::{
 };
 
 pub(super) struct IndexJobs {
+    /// Whether the flush stores any CSR checkpoint. The batch then marks
+    /// the stored checkpoints incomplete until they are all written.
+    pub csr_present: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub csr: Vec<(String, Vec<u8>)>,
     pub vectors: Vec<(
@@ -62,8 +65,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let graph_seg_ext = self.storage.as_graph_segment_ext();
         #[cfg(not(target_arch = "wasm32"))]
         let csr_segment_data;
+        let csr_present;
         {
             let csr_map = self.csr.lock_or_recover();
+            // The checkpoints stay untrusted until the flush stores every one
+            // of them. With no CSR, an open rebuilds from the edge rows anyway.
+            csr_present = !csr_map.is_empty();
+            if csr_present {
+                ops.push(crate::engine::graph::checkpoint::incomplete_op()?);
+            }
             let names: Vec<String> = csr_map.keys().cloned().collect();
             let names_bytes = zerompk::to_msgpack_vec(&names)
                 .map_err(|e| NodeDbError::serialization("msgpack", e))?;
@@ -72,6 +82,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 key: META_CSR_COLLECTIONS.to_vec(),
                 value: names_bytes,
             });
+            // A CSR checkpoint holds no node labels. They commit with the catalog.
+            ops.push(crate::engine::graph::node_labels::checkpoint_op(&csr_map)?);
 
             // Mutated only via the native segment-ext path, compiled out on wasm32.
             #[cfg(not(target_arch = "wasm32"))]
@@ -171,6 +183,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
 
         Ok(IndexJobs {
+            csr_present,
             #[cfg(not(target_arch = "wasm32"))]
             csr: csr_segment_data,
             vectors: segment_jobs,

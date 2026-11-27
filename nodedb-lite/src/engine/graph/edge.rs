@@ -19,9 +19,12 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_fields;
 
+/// The prefix of every CRDT collection that holds the edge rows of a graph collection.
+pub(crate) const EDGE_CRDT_PREFIX: &str = "__edges__";
+
 /// Returns the CRDT collection name for edges belonging to a graph collection.
 pub(crate) fn edge_crdt_collection(collection: &str) -> String {
-    format!("__edges__{collection}")
+    format!("{EDGE_CRDT_PREFIX}{collection}")
 }
 
 /// The `EdgeId` of a `(from, to, edge_type)` insert.

@@ -5,10 +5,12 @@
 //! no payload bitmap index, so the atoms a planner emits for one are
 //! evaluated row by row instead.
 
+use nodedb_sql::types::filter::CompareOp;
 use nodedb_types::PayloadAtom;
 use nodedb_types::filter::MetadataFilter;
 
 use crate::error::LiteError;
+use crate::query::filter_convert::{comparison_meta, in_list_meta};
 
 /// The conjunction of `atoms`, or `None` when there are none.
 pub(crate) fn payload_atoms_to_metadata(
@@ -27,14 +29,9 @@ pub(crate) fn payload_atoms_to_metadata(
 
 fn atom_to_metadata(atom: &PayloadAtom) -> Result<MetadataFilter, LiteError> {
     match atom {
-        PayloadAtom::Eq(field, value) => Ok(MetadataFilter::Eq {
-            field: field.clone(),
-            value: value.clone(),
-        }),
-        PayloadAtom::In(field, values) => Ok(MetadataFilter::In {
-            field: field.clone(),
-            values: values.clone(),
-        }),
+        // A NULL operand is unknown, so the atom fails the row.
+        PayloadAtom::Eq(field, value) => Ok(comparison_meta(field, CompareOp::Eq, value.clone())),
+        PayloadAtom::In(field, values) => Ok(in_list_meta(field, values.iter().cloned())),
         PayloadAtom::Range {
             field,
             low,

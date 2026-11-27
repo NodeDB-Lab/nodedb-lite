@@ -29,6 +29,13 @@ pub async fn execute_nested_loop_join<S: StorageEngine>(
     limit: usize,
     scope: SystemTimeScope,
 ) -> Result<QueryResult, LiteError> {
+    // These joins match by key, and a nested loop carries a condition, not
+    // keys. One that names them is refused, never answered as an inner join.
+    if super::common::reads_key_groups(join_type) {
+        return Err(LiteError::Unsupported {
+            detail: format!("QueryOp::NestedLoopJoin of join type '{join_type}' is not supported"),
+        });
+    }
     let left_rows = scan_collection(engine, left_collection, scope).await?;
     let right_rows = scan_collection(engine, right_collection, scope).await?;
 

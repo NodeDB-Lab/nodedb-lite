@@ -275,3 +275,99 @@ async fn opening_a_store_with_a_corrupt_graph_history_key_returns_the_read_error
         "{error}"
     );
 }
+
+/// The live edges of `g` that leave `from`.
+async fn out_edges(db: &NodeDbLite<PagedbStorageMem>, from: &str) -> usize {
+    use nodedb_client::NodeDbGraph;
+    let start = nodedb_types::id::NodeId::try_new(from).expect("node");
+    db.graph_traverse("g", &start, 1, nodedb_types::graph::Direction::Out, None)
+        .await
+        .expect("traverse")
+        .edges
+        .iter()
+        .filter(|edge| edge.from == start)
+        .count()
+}
+
+/// A peer delta applied through the SQL CRDT apply operation refreshes the
+/// CSR once its batch commits, and holds the graph write gate until then.
+#[tokio::test]
+async fn a_peer_edge_delta_applied_through_sql_updates_graph_traversal() {
+    use crate::query::crdt_ops::write::{PeerDelta, handle_apply};
+    let db = open_db().await;
+    let id = "1:a|1:E|1:b|0";
+    let mut source = crate::engine::crdt::CrdtEngine::new(40).expect("source");
+    source
+        .upsert(
+            "__edges__g",
+            id,
+            &[
+                ("src", loro::LoroValue::String("a".into())),
+                ("label", loro::LoroValue::String("E".into())),
+                ("dst", loro::LoroValue::String("b".into())),
+            ],
+        )
+        .expect("edge");
+    let insert = source.pending_deltas()[0].delta_bytes.clone();
+    let held = db.query_engine.edge_write_gates.lock("g").await;
+    let mut apply = Box::pin(handle_apply(
+        &db.query_engine,
+        PeerDelta {
+            collection: "__edges__g",
+            document_id: id,
+            delta: &insert,
+            mutation_id: 0,
+            valid_time: Default::default(),
+        },
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut apply)
+            .await
+            .is_err(),
+        "the apply waits for the graph write gate"
+    );
+    drop(held);
+    apply.await.expect("apply peer edge");
+    assert_eq!(out_edges(&db, "a").await, 1);
+
+    source.delete("__edges__g", id).expect("delete");
+    handle_apply(
+        &db.query_engine,
+        PeerDelta {
+            collection: "__edges__g",
+            document_id: id,
+            delta: &source.pending_deltas()[1].delta_bytes,
+            mutation_id: 0,
+            valid_time: Default::default(),
+        },
+    )
+    .await
+    .expect("apply peer delete");
+    assert_eq!(out_edges(&db, "a").await, 0);
+}
+
+/// Rejecting a local edge delta rolls its row back, and the CSR drops the edge.
+#[tokio::test]
+async fn a_rejected_local_edge_leaves_graph_traversal() {
+    use nodedb_client::NodeDbGraph;
+    let db = open_db().await;
+    let (a, b) = (
+        nodedb_types::id::NodeId::try_new("a").expect("a"),
+        nodedb_types::id::NodeId::try_new("b").expect("b"),
+    );
+    db.graph_insert_edge("g", &a, &b, "E", None)
+        .await
+        .expect("insert edge");
+    assert_eq!(out_edges(&db, "a").await, 1);
+    let mutation_id = db
+        .pending_crdt_deltas()
+        .expect("pending")
+        .iter()
+        .rev()
+        .find(|delta| delta.collection == "__edges__g")
+        .expect("pending edge delta")
+        .mutation_id;
+    db.reject_delta(mutation_id).await.expect("reject edge");
+    assert_eq!(out_edges(&db, "a").await, 0);
+    assert!(db.fts_state.commits.check_available().is_ok());
+}

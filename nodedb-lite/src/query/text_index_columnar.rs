@@ -66,7 +66,7 @@ pub(crate) async fn prepare_columnar_derived_publication<S: StorageEngine>(
             },
         )
         .collect();
-    let text = if collection.starts_with("__") {
+    let text = if crate::nodedb::collection::is_reserved_collection(collection) {
         None
     } else {
         Some(

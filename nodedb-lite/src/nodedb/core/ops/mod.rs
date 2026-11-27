@@ -13,7 +13,6 @@ mod timeseries;
 
 #[cfg(test)]
 mod reject_history_tests;
-pub(crate) mod remote_edges;
 #[cfg(test)]
 mod remote_history_tests;
 #[cfg(test)]

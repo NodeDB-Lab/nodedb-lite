@@ -210,7 +210,7 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
             &engine.crs_context(),
         )?;
         // LIMIT counts the groups HAVING keeps, in the sorted order.
-        let mut result = apply_having_result(result, &having_post, &agg_alias_map);
+        let mut result = apply_having_result(result, &having_post, &agg_alias_map)?;
         result.rows.truncate(limit);
         apply_group_key_aliases(&mut result, &group_by_aliases);
         Ok(result)

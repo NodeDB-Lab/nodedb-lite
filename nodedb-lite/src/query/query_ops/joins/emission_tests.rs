@@ -337,10 +337,7 @@ fn semi_and_anti_evaluate_residuals_after_an_accepted_candidate() {
             },
             &CrsContext::builtin_only(),
         );
-        assert!(
-            matches!(result, Err(LiteError::Query(detail)) if detail == nodedb_query::EvalError::DivisionByZero.to_string()),
-            "{kind}"
-        );
+        assert!(matches!(result, Err(LiteError::DivisionByZero)), "{kind}");
     }
 }
 

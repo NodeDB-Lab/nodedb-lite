@@ -18,6 +18,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
         let (target, source) = parse_materialized_view_sql(sql)?;
+        crate::nodedb::collection::check_user_collection(&target)?;
+        crate::nodedb::collection::check_user_collection(&source)?;
 
         // Get the source strict schema.
         let source_schema = self.strict.schema(&source).ok_or_else(|| {
@@ -60,6 +62,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .get(3)
             .ok_or(LiteError::Query("expected view name".into()))?
             .to_lowercase();
+        crate::nodedb::collection::check_user_collection(&target)?;
 
         // Remove the CDC bridge.
         self.htap.remove_view(&target);

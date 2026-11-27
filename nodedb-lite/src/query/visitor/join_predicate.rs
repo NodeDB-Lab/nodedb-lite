@@ -233,6 +233,47 @@ mod tests {
     }
 
     #[test]
+    fn a_not_equal_with_a_null_operand_matches_nothing() {
+        let mut ne = Vec::new();
+        lower(
+            compare(
+                column("r.x"),
+                BinaryOp::NotEq,
+                SqlExpr::Literal(Value::Integer(5)),
+            ),
+            &mut ne,
+        );
+        assert_eq!(ne[0].op, FilterOp::Ne);
+        assert!(matches(&ne, &[("r.x", Value::Integer(4))]));
+        assert!(!matches(&ne, &[("r.x", Value::Null)]));
+        assert!(!matches(&ne, &[]));
+        let mut ne_column = Vec::new();
+        lower(
+            compare(column("l.x"), BinaryOp::NotEq, column("r.x")),
+            &mut ne_column,
+        );
+        assert!(!matches(
+            &ne_column,
+            &[("l.x", Value::Integer(1)), ("r.x", Value::Null)]
+        ));
+        let mut negated = Vec::new();
+        lower(
+            compare(
+                compare(
+                    column("r.x"),
+                    BinaryOp::Gt,
+                    SqlExpr::Literal(Value::Integer(5)),
+                ),
+                BinaryOp::Eq,
+                SqlExpr::Literal(Value::Bool(false)),
+            ),
+            &mut negated,
+        );
+        assert!(matches(&negated, &[("r.x", Value::Integer(4))]));
+        assert!(!matches(&negated, &[("r.x", Value::Null)]));
+    }
+
+    #[test]
     fn and_splits_and_or_keeps_one_clause_list_per_arm() {
         let one = compare(
             column("a"),

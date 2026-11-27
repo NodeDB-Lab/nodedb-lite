@@ -12,6 +12,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::{LockExt, NodeDbLite};
 use super::kv::{decode_value, is_expired, kv_key};
+use super::reserved::check_user_collection;
 use crate::error::LiteError;
 use crate::query::kv_ops::writes::atomic_error;
 use crate::storage::engine::StorageEngine;
@@ -29,6 +30,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// A value that is not a counter, or a sum outside `i64`, is an error
     /// and writes nothing. The new value syncs to Origin like any put.
     pub async fn kv_increment(&self, collection: &str, key: &str, delta: i64) -> NodeDbResult<i64> {
+        check_user_collection(collection)?;
         self.kv_check_pressure()?;
         self.fts_state
             .commits

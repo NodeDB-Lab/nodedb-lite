@@ -8,6 +8,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::{LockExt, NodeDbLite};
 use super::kv::{KV_FLUSH_THRESHOLD, decode_value, is_expired, kv_key, split_kv_key};
+use super::reserved::check_user_collection;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -30,6 +31,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> NodeDbResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        check_user_collection(collection)?;
         self.fts_state
             .commits
             .check_available()
@@ -133,6 +135,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// deletes any whose TTL deadline has passed. Returns the count of keys
     /// removed.
     pub async fn kv_compact_expired(&self, collection: &str) -> NodeDbResult<usize> {
+        check_user_collection(collection)?;
         self.fts_state
             .commits
             .check_writable("kv_compact_expired")
@@ -208,6 +211,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         cursor: &str,
         count: usize,
     ) -> NodeDbResult<Vec<(String, Vec<u8>)>> {
+        check_user_collection(collection)?;
         // Flush pending writes so storage is up to date.
         self.fts_state
             .commits
@@ -248,6 +252,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// List all keys in a KV collection.
     pub async fn kv_keys(&self, collection: &str) -> NodeDbResult<Vec<String>> {
+        check_user_collection(collection)?;
         // Flush pending writes first.
         self.fts_state
             .commits

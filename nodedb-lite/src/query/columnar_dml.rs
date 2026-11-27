@@ -137,7 +137,14 @@ async fn target_rows<S: StorageEngine>(
             .collect::<Result<Vec<Value>, _>>()?;
         return Ok(rows
             .into_iter()
-            .filter(|row| row.get(pk_idx).is_some_and(|pk| wanted.contains(pk)))
+            .filter(|row| {
+                // A NULL key equals no row.
+                row.get(pk_idx).is_some_and(|pk| {
+                    wanted
+                        .iter()
+                        .any(|key| crate::query::value_utils::key_equals(pk, key))
+                })
+            })
             .collect());
     }
     let keep = filter_mask(

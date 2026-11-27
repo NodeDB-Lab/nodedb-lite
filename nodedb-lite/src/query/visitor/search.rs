@@ -13,7 +13,6 @@ use nodedb_sql::{HybridSearchTripleVisitArgs, HybridSearchVisitArgs, SpatialScan
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::filter_convert::sql_filters_to_metadata;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::query::search_cut::search_system_time;
@@ -21,20 +20,6 @@ use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
 use super::projection::projection_names;
-
-fn encode_attribute_filters(filters: &[Filter]) -> Result<Vec<u8>, LiteError> {
-    if filters.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Complex QExpr predicates are evaluated post-scan; only primitive conditions
-    // are pushed to the physical visitor via serialized MetadataFilter.
-    match sql_filters_to_metadata(filters, &[])?.meta {
-        None => Ok(Vec::new()),
-        Some(mf) => zerompk::to_msgpack_vec(&mf).map_err(|e| LiteError::Serialization {
-            detail: format!("encode attribute filters: {e}"),
-        }),
-    }
-}
 
 fn map_spatial_predicate(p: &SqlSpatialPredicate) -> PhysSpatialPredicate {
     match p {
@@ -250,7 +235,9 @@ pub(super) fn lower_spatial_scan<'a, S: StorageEngine + 'a>(
         temporal,
     } = args;
     let system_time = search_system_time(temporal, collection, "spatial scan")?;
-    let attr_bytes = encode_attribute_filters(attribute_filters)?;
+    // The spatial scan evaluates every attribute predicate as a
+    // `ScanFilter` over each candidate row.
+    let attr_bytes = encode_scan_filters(attribute_filters)?;
     let proj_cols = projection_names(projection, "spatial scan")?;
 
     let op = SpatialOp::Scan {

@@ -72,6 +72,18 @@ pub async fn execute_sort_merge_join<S: StorageEngine>(
             &right_keys,
             effective_limit,
         )?
+    } else if super::common::reads_key_groups(join_type) {
+        // The hash probe counts each outer row's matches and reads each
+        // group's NULL facts, so it decides these joins.
+        super::common::hash_join(
+            right_rows,
+            left_rows,
+            &right_keys,
+            &left_keys,
+            join_type,
+            None,
+            effective_limit,
+        )?
     } else {
         merge_sorted(
             left_rows,

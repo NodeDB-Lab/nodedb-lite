@@ -25,6 +25,7 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
             LiteError::NumericValueOutOfRange { detail } => {
                 NodeDbError::numeric_value_out_of_range(detail)
             }
+            LiteError::DivisionByZero => NodeDbError::division_by_zero(),
             LiteError::InvalidArgumentForLogarithm { detail } => {
                 NodeDbError::invalid_argument_for_logarithm(detail)
             }
@@ -76,6 +77,21 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
             }
             LiteError::AuthorizationDenied { resource } => {
                 NodeDbError::authorization_denied(resource)
+            }
+            // The message names the collection and the rule. The details
+            // name the collection as the refused resource.
+            LiteError::ReservedCollection { collection } => {
+                let message = LiteError::ReservedCollection {
+                    collection: collection.clone(),
+                }
+                .to_string();
+                NodeDbError::from_wire_with_details(
+                    ErrorCode::AUTHORIZATION_DENIED,
+                    message,
+                    Some(nodedb_types::error::ErrorDetails::AuthorizationDenied {
+                        resource: collection,
+                    }),
+                )
             }
             LiteError::PrevalidationRejected { reason } => {
                 NodeDbError::prevalidation_rejected("crdt", reason)

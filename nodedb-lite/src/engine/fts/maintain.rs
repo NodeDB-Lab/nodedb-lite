@@ -109,7 +109,7 @@ pub(crate) fn reindex_crdt_documents<'a, S: StorageEngine>(
     doc_ids: impl IntoIterator<Item = &'a str>,
     stamp: TextStamp,
 ) -> Result<(), LiteError> {
-    if collection.starts_with("__") {
+    if crate::nodedb::collection::is_reserved_collection(collection) {
         return Ok(());
     }
     for doc_id in doc_ids {

@@ -23,6 +23,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .get(2)
             .ok_or(LiteError::Query("ALTER TABLE requires a table name".into()))?
             .to_lowercase();
+        crate::nodedb::collection::check_user_collection(&table_name)?;
 
         // Find the column definition after ADD [COLUMN].
         let add_pos = upper

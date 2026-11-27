@@ -6,9 +6,6 @@
 //! wrote. A current read of that collection inside the block reads the
 //! candidate's rows in place of the published rows.
 
-use std::cmp::Ordering;
-
-use nodedb_query::value_ops::compare_values;
 use nodedb_sql::types::EngineType;
 use nodedb_sql::types::SqlValue;
 use nodedb_types::result::QueryResult;
@@ -138,7 +135,7 @@ pub(crate) async fn staged_point<S: StorageEngine>(
     };
     result.rows.retain(|row| {
         row.get(column)
-            .is_some_and(|value| compare_values(value, &wanted) == Ordering::Equal)
+            .is_some_and(|value| crate::query::value_utils::key_equals(value, &wanted))
     });
     Ok(Some(result))
 }

@@ -4,6 +4,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::convert::value_to_loro;
 use super::super::{LockExt, NodeDbLite};
+use super::reserved::check_user_collection;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -15,6 +16,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// Returns the number of documents imported.
     pub async fn copy_from_ndjson(&self, collection: &str, ndjson: &str) -> NodeDbResult<u64> {
+        check_user_collection(collection)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let mut docs: Vec<(String, Vec<(String, loro::LoroValue)>)> = Vec::new();
@@ -90,6 +92,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// ALL rows. Second pass coerces every value to the column's dominant type.
     /// This ensures type consistency within each column.
     pub async fn copy_from_csv(&self, collection: &str, csv_text: &str) -> NodeDbResult<u64> {
+        check_user_collection(collection)?;
         let mut lines_iter = csv_text.lines();
         let header = lines_iter
             .next()

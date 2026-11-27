@@ -17,8 +17,12 @@ fn targets(filters: &[Filter], keys: &[SqlValue]) -> Result<Targets, LiteError> 
     if keys.is_empty() || !filters.is_empty() {
         Ok(Targets::Matching(filters.to_vec()))
     } else {
+        // `key = NULL` is unknown for every row, so a NULL key names none.
         Ok(Targets::Keys(
-            keys.iter().map(kv_key_bytes).collect::<Result<_, _>>()?,
+            keys.iter()
+                .filter(|key| !matches!(key, SqlValue::Null))
+                .map(kv_key_bytes)
+                .collect::<Result<_, _>>()?,
         ))
     }
 }

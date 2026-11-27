@@ -3,13 +3,17 @@
 //! Cold-start rebuild helpers for the CSR graph adjacency index.
 //!
 //! `rebuild_graph_indices` is called from `open_inner` when
-//! `restore_csr_indices` returns an empty map — i.e. when no checkpoint was
-//! written before the previous process exited. Two passes:
+//! `restore_csr_indices` returns an empty map, when a checkpoint the catalog
+//! names did not restore, or when the stored CSR checkpoints are behind the
+//! committed edge rows. It replaces every restored CSR. Two passes:
 //!
 //! - Pass 1 — CRDT edge scan. Every edge write, from the API or from SQL,
 //!   stores its edge document in the `__edges__{collection}` CRDT collection.
 //! - Pass 2 — `Namespace::GraphHistory` scan for bitemporal collections. It
 //!   covers edges whose CRDT snapshot was not flushed before exit.
+//!
+//! The edge rows hold no node labels. The open installs the stored labels
+//! on the restored CSRs, and the rebuild keeps them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -43,6 +47,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
             TenantId::new(0),
             EngineId::Graph,
         );
+
+        let restored = std::mem::take(&mut *self.csr.lock_or_recover());
+        let mut labels: Vec<(String, String, Vec<String>)> = Vec::new();
+        for (collection, csr) in &restored {
+            for (node, names) in csr.labeled_nodes() {
+                let names = names.into_iter().map(str::to_owned).collect();
+                labels.push((collection.clone(), node.to_owned(), names));
+            }
+        }
+        drop(restored);
 
         {
             let crdt = self.crdt.lock_or_recover();
@@ -80,11 +94,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         });
                         if let (Some(src), Some(dst), Some(label)) = (src, dst, label) {
                             let edge = (src, label, dst);
-                            if let Err(error) =
-                                super::super::ops::remote_edges::check_remote_edge_key(
-                                    crdt_coll, id, &edge,
-                                )
-                            {
+                            if let Err(error) = crate::nodedb::graph_edges::check_remote_edge_key(
+                                crdt_coll, id, &edge,
+                            ) {
                                 tracing::error!(collection = %collection, row = %id, %error,
                                     "graph rebuild: skipping an edge whose endpoints disagree with its canonical key");
                                 continue;
@@ -167,6 +179,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     )
                 })?;
                 indexed.insert(tuple);
+            }
+        }
+
+        // ── Node labels of the restored CSRs ──────────────────────────────────
+        let mut csr_map = self.csr.lock_or_recover();
+        for (collection, node, names) in labels {
+            let csr = csr_map
+                .entry(collection.clone())
+                .or_insert_with(|| CsrIndex::new(memory.clone()));
+            for label in names {
+                csr.add_node_label(&node, &label).map_err(|error| {
+                    let message = format!("graph rebuild rejected label '{label}' of node '{collection}'/'{node}': {error}; inspect the graph data and memory limits");
+                    NodeDbError::from_wire(
+                        NodeDbError::from(crate::error::LiteError::from(error)).code(),
+                        message,
+                    )
+                })?;
             }
         }
         Ok(())

@@ -14,6 +14,7 @@ use crate::engine::crdt::engine::{
 };
 use crate::engine::fts::FtsState;
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::graph::checkpoint::is_edge_collection;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::text_index::PreparedDerivedPublication;
@@ -180,6 +181,9 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
             Err(error) => return Err(self.abort(error)),
         };
         let candidates = std::mem::take(&mut self.units);
+        let edge_units = candidates
+            .iter()
+            .any(|candidate| is_edge_collection(candidate.unit().collection()));
         let mut units: Vec<BoundPreparedCrdtCommit> = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             match candidate.bind(Arc::clone(&self.crdt)) {
@@ -235,6 +239,17 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
             Ok(captured) => captured,
             Err(error) => return Err(self.abort(error)),
         };
+        // A batch that persists edge rows leaves the stored CSR checkpoints behind them.
+        let edge_prerequisites = captured.as_ref().is_some_and(|(durability, _)| {
+            let mut names = durability.prerequisite_collections().iter();
+            names.any(|name| is_edge_collection(name))
+        });
+        if edge_units || edge_prerequisites {
+            match crate::engine::graph::checkpoint::incomplete_op() {
+                Ok(op) => self.writes.push(op),
+                Err(error) => return Err(self.abort(error)),
+            }
+        }
         // Candidates replace their live collections. Shared prerequisites exclude every candidate.
         for unit in &units {
             if let Some(write) = unit.state_write() {

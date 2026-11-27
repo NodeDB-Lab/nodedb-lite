@@ -1,9 +1,11 @@
 // Re-export shared graph engine from nodedb-graph crate.
 // The core CSR implementation lives in the shared crate.
 // Lite checkpoints live in nodedb/core/flush/indexes.rs and restore through nodedb/core/open/restore/csr.rs.
+pub(crate) mod checkpoint;
 pub(crate) mod csr_unit;
 pub(crate) mod edge;
 pub mod history;
+pub(crate) mod node_labels;
 pub(crate) mod properties;
 
 pub use nodedb_graph::csr as index;

@@ -10,7 +10,8 @@
 //! - a read sees the block's own writes.
 //!
 //! An error aborts the block, as an error of a SQL statement does. Each
-//! later call then fails with SQLSTATE `25P02` until a rollback.
+//! later call then fails with SQLSTATE `25P02` until a rollback. A call that
+//! names a reserved collection is such an error.
 
 use std::collections::HashSet;
 
@@ -25,6 +26,7 @@ use nodedb_types::text_search::TextSearchParams;
 
 use crate::engine::vector::VectorIndexKey;
 use crate::nodedb::Transaction;
+use crate::nodedb::collection::check_user_collection;
 use crate::nodedb::graph_edges::EdgeInsert;
 use crate::storage::engine::StorageEngine;
 
@@ -44,6 +46,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
     ) -> NodeDbResult<Option<Document>> {
         let db = self.session.db;
         let result = async {
+            check_user_collection(collection)?;
             let call = BlockCall::read(self.session.stage_mut()?)?;
             call.run(db.staged_document_get(&call.block, collection, id))
                 .await
@@ -88,6 +91,8 @@ impl<S: StorageEngine> Transaction<'_, S> {
     async fn put(&mut self, put: StagedPut<'_>) -> NodeDbResult<()> {
         let db = self.session.db;
         let result = async {
+            check_user_collection(put.doc_collection)?;
+            check_user_collection(put.vector_collection)?;
             let call = BlockCall::write(self.session.stage_mut()?, &db.query_engine).await?;
             call.run(db.staged_document_put(&call, put)).await
         }
@@ -99,6 +104,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
     pub async fn document_delete(&mut self, collection: &str, id: &str) -> NodeDbResult<()> {
         let db = self.session.db;
         let result = async {
+            check_user_collection(collection)?;
             let call = BlockCall::write(self.session.stage_mut()?, &db.query_engine).await?;
             call.run(db.staged_document_delete(&call, collection, id))
                 .await
@@ -151,6 +157,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
     async fn attach(&mut self, attach: StagedAttach<'_>) -> NodeDbResult<()> {
         let db = self.session.db;
         let result = async {
+            check_user_collection(attach.collection)?;
             let call = BlockCall::write(self.session.stage_mut()?, &db.query_engine).await?;
             call.run(db.staged_vector_attach(&call, attach)).await
         }
@@ -173,6 +180,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
     ) -> NodeDbResult<()> {
         let db = self.session.db;
         let result = async {
+            check_user_collection(collection)?;
             let call = BlockCall::write(self.session.stage_mut()?, &db.query_engine).await?;
             call.run(db.staged_vector_detach(&call, collection, field_name, id))
                 .await
@@ -230,6 +238,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
     async fn search(&mut self, search: TraitVectorSearch<'_>) -> NodeDbResult<Vec<SearchResult>> {
         let db = self.session.db;
         let result = async {
+            check_user_collection(search.collection)?;
             let call = BlockCall::read(self.session.stage_mut()?)?;
             call.run(db.staged_vector_search(&call.block, search)).await
         }
@@ -250,6 +259,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
     ) -> NodeDbResult<Vec<SearchResult>> {
         let db = self.session.db;
         let result = async {
+            check_user_collection(collection)?;
             let call = BlockCall::read(self.session.stage_mut()?)?;
             call.run(db.staged_text_search(
                 &call.block,

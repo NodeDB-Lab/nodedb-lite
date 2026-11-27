@@ -4,7 +4,10 @@
 //! and lexicographic comparison, `NOT EXISTS` sub-pattern, plus CRDT
 //! sub-field hydration (`WHERE a.field <op> 'literal'`).
 
+use std::cmp::Ordering;
+
 use nodedb_graph::CsrIndex;
+use nodedb_query::value_ops::{coerced_eq, partial_compare_values};
 use nodedb_types::SurrogateBitmap;
 use nodedb_types::value::Value;
 
@@ -52,63 +55,40 @@ fn hydrate_field(
     }
 }
 
-/// Compare a hydrated `Value` against a string literal using a `ComparisonOp`.
+/// Compare a hydrated `Value` against a WHERE literal using a `ComparisonOp`.
+///
+/// The literal is typed as a WHERE literal is, and the pair compares
+/// through the shared typed comparison (`value_ops`): numbers of any kind
+/// compare by value, instants by time. A NULL stored value is unknown, so
+/// no comparison holds.
 fn compare_value(val: &Value, op: &ComparisonOp, rhs: &str) -> bool {
-    match val {
-        Value::Integer(n) => {
-            if let Ok(b) = rhs.parse::<i64>() {
-                return match op {
-                    ComparisonOp::Eq => *n == b,
-                    ComparisonOp::Neq => *n != b,
-                    ComparisonOp::Lt => *n < b,
-                    ComparisonOp::Lte => *n <= b,
-                    ComparisonOp::Gt => *n > b,
-                    ComparisonOp::Gte => *n >= b,
-                };
-            }
-            if let Ok(b) = rhs.parse::<f64>() {
-                let a = *n as f64;
-                return match op {
-                    ComparisonOp::Eq => (a - b).abs() < f64::EPSILON,
-                    ComparisonOp::Neq => (a - b).abs() >= f64::EPSILON,
-                    ComparisonOp::Lt => a < b,
-                    ComparisonOp::Lte => a <= b,
-                    ComparisonOp::Gt => a > b,
-                    ComparisonOp::Gte => a >= b,
-                };
-            }
-            false
-        }
-        Value::Float(a) => {
-            if let Ok(b) = rhs.parse::<f64>() {
-                return match op {
-                    ComparisonOp::Eq => (a - b).abs() < f64::EPSILON,
-                    ComparisonOp::Neq => (a - b).abs() >= f64::EPSILON,
-                    ComparisonOp::Lt => a < &b,
-                    ComparisonOp::Lte => a <= &b,
-                    ComparisonOp::Gt => a > &b,
-                    ComparisonOp::Gte => a >= &b,
-                };
-            }
-            false
-        }
-        Value::String(s) => match op {
-            ComparisonOp::Eq => s == rhs,
-            ComparisonOp::Neq => s != rhs,
-            ComparisonOp::Lt => s.as_str() < rhs,
-            ComparisonOp::Lte => s.as_str() <= rhs,
-            ComparisonOp::Gt => s.as_str() > rhs,
-            ComparisonOp::Gte => s.as_str() >= rhs,
-        },
-        Value::Bool(b) => {
-            let rhs_bool = rhs == "true";
-            match op {
-                ComparisonOp::Eq => *b == rhs_bool,
-                ComparisonOp::Neq => *b != rhs_bool,
-                _ => false,
-            }
-        }
-        _ => false,
+    let expected = coerce_literal(rhs);
+    if val.is_null() || expected.is_null() {
+        return false;
+    }
+    let order = || partial_compare_values(val, &expected);
+    match op {
+        ComparisonOp::Eq => coerced_eq(val, &expected),
+        ComparisonOp::Neq => !coerced_eq(val, &expected),
+        ComparisonOp::Lt => order() == Some(Ordering::Less),
+        ComparisonOp::Lte => matches!(order(), Some(Ordering::Less | Ordering::Equal)),
+        ComparisonOp::Gt => order() == Some(Ordering::Greater),
+        ComparisonOp::Gte => matches!(order(), Some(Ordering::Greater | Ordering::Equal)),
+    }
+}
+
+/// The typed value of a raw WHERE literal. The parser stores the literal
+/// as a bare string, so `"25"` compares as the integer `25` against an
+/// integer field. The ladder is integer, float, bool, else text.
+fn coerce_literal(rhs: &str) -> Value {
+    if let Ok(i) = rhs.parse::<i64>() {
+        Value::Integer(i)
+    } else if let Ok(f) = rhs.parse::<f64>() {
+        Value::Float(f)
+    } else if let Ok(b) = rhs.parse::<bool>() {
+        Value::Bool(b)
+    } else {
+        Value::String(rhs.to_string())
     }
 }
 
@@ -198,5 +178,36 @@ pub(super) fn apply_predicate(
                     .is_empty()
             })
             .collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_null_property_fails_every_comparison() {
+        for op in [
+            ComparisonOp::Eq,
+            ComparisonOp::Neq,
+            ComparisonOp::Lt,
+            ComparisonOp::Lte,
+            ComparisonOp::Gt,
+            ComparisonOp::Gte,
+        ] {
+            assert!(!compare_value(&Value::Null, &op, "5"), "{op:?}");
+        }
+        assert!(compare_value(&Value::Integer(12), &ComparisonOp::Gt, "5"));
+        assert!(compare_value(
+            &Value::Float(12.5),
+            &ComparisonOp::Eq,
+            "12.5"
+        ));
+        assert!(compare_value(&Value::Integer(5), &ComparisonOp::Neq, "4"));
+        assert!(compare_value(
+            &Value::String("bob".into()),
+            &ComparisonOp::Eq,
+            "bob"
+        ));
     }
 }

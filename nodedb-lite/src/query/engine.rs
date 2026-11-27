@@ -296,12 +296,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map(value_to_param)
             .collect::<Result<Vec<nodedb_sql::ParamValue>, LiteError>>()?;
 
-        let plans = if sql_params.is_empty() {
+        let planned = if sql_params.is_empty() {
             nodedb_sql::plan_sql(sql, &catalog)
         } else {
             nodedb_sql::plan_sql_with_params(sql, &sql_params, &catalog)
+        };
+        // A statement that names a reserved collection fails with that name,
+        // whatever error the planner raised after the catalog refused it.
+        if let Some(collection) = catalog.take_reserved() {
+            return Err(LiteError::ReservedCollection { collection });
         }
-        .map_err(LiteError::from)?;
+        let plans = planned.map_err(LiteError::from)?;
         Ok((plans, catalog))
     }
 

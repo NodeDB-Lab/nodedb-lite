@@ -64,8 +64,10 @@ pub(crate) fn document_to_msgpack(doc: &Document) -> Result<Vec<u8>, crate::erro
 }
 
 /// Encode one fields-only document map with the canonical native codec.
-/// The top-level fields go in byte order of their names, so one map always
-/// encodes to the same bytes.
+/// The ordered-map writer keeps the given top-level order, so the fields
+/// go in byte order of their names here. The shared writer puts the keys
+/// of every nested object in byte order. One map always encodes to the
+/// same bytes.
 pub(crate) fn encode_document_fields(
     fields: &std::collections::HashMap<String, Value>,
 ) -> Result<Vec<u8>, crate::error::LiteError> {

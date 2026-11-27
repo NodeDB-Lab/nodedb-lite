@@ -170,6 +170,10 @@ pub enum LiteError {
     #[error("{detail}")]
     NumericValueOutOfRange { detail: String },
 
+    /// Division or modulo by a zero divisor. SQLSTATE `22012`.
+    #[error("division by zero")]
+    DivisionByZero,
+
     /// `ln` or `log` of zero or a negative number. SQLSTATE `2201E`.
     #[error("{detail}")]
     InvalidArgumentForLogarithm { detail: String },
@@ -239,6 +243,16 @@ pub enum LiteError {
     /// delta signature that does not check out.
     #[error("authorization denied on {resource}")]
     AuthorizationDenied { resource: String },
+
+    /// A caller named a collection that holds Lite's internal state: its
+    /// name starts with `__`. Nothing was read or changed. Maps to
+    /// `AUTHORIZATION_DENIED`, SQLSTATE `42501`, as Origin refuses its
+    /// internal catalog.
+    #[error(
+        "collection '{collection}' is reserved: names starting with '__' hold internal \
+         state and no caller reads or writes them; use a name without the '__' prefix"
+    )]
+    ReservedCollection { collection: String },
 
     /// A pre-validation gate refused the request, such as a replayed sync
     /// sequence number. The same request fails the same way every time.
@@ -347,13 +361,13 @@ pub(crate) fn is_corruption(e: &LiteError) -> bool {
     matches!(e, LiteError::Corrupted { .. })
 }
 
-/// Expression evaluation failure: division or modulo by a zero divisor, a
-/// call to a function no evaluator implements, or a function argument it
-/// cannot compute on (vectors of different dimensions, an argument of the
-/// wrong type, a malformed JSONPath). SQL requires each to fail the
-/// statement rather than fold the row to `NULL`. Mapped to
-/// [`LiteError::Query`] so it surfaces to the caller instead of silently
-/// filtering rows out. An exact aggregate total out of range is
+/// Expression evaluation failure. Division or modulo by a zero divisor is
+/// [`LiteError::DivisionByZero`], SQLSTATE `22012`, as on Origin. A call
+/// to a function no evaluator implements, or a function argument it cannot
+/// compute on (vectors of different dimensions, an argument of the wrong
+/// type, a malformed JSONPath), is [`LiteError::Query`]. SQL requires each
+/// to fail the statement rather than fold the row to `NULL`. An exact
+/// aggregate total out of range is
 /// [`LiteError::NumericValueOutOfRange`], the class Origin gives it. A CRS,
 /// SRID, transform, geometry or argument-value fault is
 /// [`LiteError::DataException`], SQLSTATE `22000`, as on Origin. A `CAST`
@@ -375,8 +389,8 @@ impl From<nodedb_query::EvalError> for LiteError {
             e @ Ee::InvalidDatetimeFormat { .. } => Self::InvalidDatetimeFormat {
                 detail: e.to_string(),
             },
-            e @ (Ee::DivisionByZero
-            | Ee::UnknownFunction { .. }
+            Ee::DivisionByZero => Self::DivisionByZero,
+            e @ (Ee::UnknownFunction { .. }
             | Ee::VectorDimensionMismatch { .. }
             | Ee::ArgumentType { .. }
             | Ee::InvalidJsonPath { .. }) => Self::Query(e.to_string()),

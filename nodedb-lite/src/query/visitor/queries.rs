@@ -48,7 +48,9 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
     let on = on.to_vec();
     let limit = limit.unwrap_or(usize::MAX);
     // The physical join name the executors read: `anti_null_aware` for
-    // `NOT IN`, `scalar_cross` for a WHERE scalar subquery.
+    // `NOT IN`, `anti_null_aware_correlated` for a correlated `NOT IN`,
+    // `scalar_cross` for a WHERE scalar subquery and `scalar_left` for a
+    // correlated one.
     let join_type_str =
         crate::query::query_ops::joins::scalar_cross::physical_join_type(join_type).to_owned();
     let projection = projection.to_vec();

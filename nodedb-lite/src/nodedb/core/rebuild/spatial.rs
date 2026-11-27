@@ -31,7 +31,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut spatial = self.spatial.lock_or_recover();
 
         for collection in &collections {
-            if collection.starts_with("__") {
+            if crate::nodedb::collection::is_reserved_collection(collection) {
                 continue;
             }
             let ids = crdt.list_ids(collection);

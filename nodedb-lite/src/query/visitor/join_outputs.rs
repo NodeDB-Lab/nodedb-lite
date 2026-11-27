@@ -73,8 +73,9 @@ pub(super) fn resolve_join_outputs(sides: JoinSides<'_>) -> Result<Vec<JoinOutpu
         projection,
     } = sides;
     // A semi or anti join emits only left rows, so a star lists only
-    // the left side. A scalar cross join emits the outer rows with the
-    // scalar's value attached, so its star lists the outer side alone.
+    // the left side. A scalar cross or scalar left join emits the outer
+    // rows with the scalar's value attached, so its star lists the outer
+    // side alone. Its working keys still reach a later plan node.
     let left_only = crate::query::query_ops::joins::null_aware::emits_left_only(join_type);
     let star_left_only =
         crate::query::query_ops::joins::scalar_cross::emits_relation_rows(join_type);

@@ -4,6 +4,8 @@
 
 mod constructors;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod csr_checkpoint_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod fts_keys_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod history_keys_tests;

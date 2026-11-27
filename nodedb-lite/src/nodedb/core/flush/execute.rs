@@ -173,6 +173,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
 
         let mut jobs = self.stage_indexes(&mut ops)?;
+        let csr_present = jobs.csr_present;
         super::segments::write_vector_backings(self.storage.as_ref(), &mut jobs, &mut ops).await?;
         #[cfg(not(target_arch = "wasm32"))]
         let vector_heads: Vec<_> = jobs.vectors.iter().map(|(key, _)| key.clone()).collect();
@@ -197,6 +198,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         super::segments::write_segments(self.storage.as_ref(), jobs).await?;
         #[cfg(target_arch = "wasm32")]
         let _ = jobs;
+        // Every CSR checkpoint is stored. A fenced database keeps them untrusted.
+        if csr_present && self.fts_state.commits.check_available().is_ok() {
+            crate::engine::graph::checkpoint::persist_complete(self.storage.as_ref())
+                .await
+                .map_err(NodeDbError::from)?;
+        }
 
         // ── Persist spatial indices (separate batch — includes docmap) ────────
         let (spatial_checkpoints, spatial_doc_to_entry, spatial_next_id) =

@@ -34,7 +34,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .into_keys(),
         );
         for collection in collections {
-            if collection.starts_with("__")
+            if crate::nodedb::collection::is_reserved_collection(&collection)
                 || self
                     .columnar
                     .schema(&collection)

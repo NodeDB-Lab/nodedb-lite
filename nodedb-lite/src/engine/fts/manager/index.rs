@@ -181,6 +181,7 @@ impl FtsCollectionManager {
             } else {
                 HashMap::new()
             };
+            let mut removed = Vec::with_capacity(held.len());
             for surrogate in held {
                 ended.insert(surrogate);
                 if let Some(lease) = self.retained.get_mut(&key) {
@@ -192,15 +193,21 @@ impl FtsCollectionManager {
                         stamp,
                     )?;
                 }
-                super::versioned::retract_with_tokens(
+                if super::versioned::end_held_version(
                     collection,
                     idx,
                     &key,
                     Surrogate(surrogate),
                     stamp.ordinal,
                     tokens.remove(&surrogate).unwrap_or_default(),
-                )?;
+                )? {
+                    removed.push(Surrogate(surrogate));
+                }
             }
+            // The memtable drops the postings of every held document in one
+            // pass, and the segment delete sets are read and stored once.
+            idx.remove_documents(0, 0, key.scope(), &removed)
+                .map_err(|e| fts_err(collection, e))?;
         }
         // A versioned end leaves history that holds each id until the purge.
         if stamp.is_versioned() {

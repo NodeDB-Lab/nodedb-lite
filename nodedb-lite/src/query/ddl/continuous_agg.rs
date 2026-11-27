@@ -29,6 +29,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
         let def = parse_create_sql(sql)?;
+        crate::nodedb::collection::check_user_collection(&def.name)?;
+        crate::nodedb::collection::check_user_collection(&def.source)?;
 
         crate::query::meta_ops::handle_register_continuous_aggregate(self, def.clone()).await?;
 

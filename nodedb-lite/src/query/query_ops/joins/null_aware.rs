@@ -18,6 +18,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use nodedb_physical::physical_plan::ANTI_NULL_AWARE_CORRELATED_JOIN;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
@@ -31,9 +32,13 @@ pub(super) const NULL_AWARE_ANTI: &str = "anti_null_aware";
 /// The most key columns a composite `NOT IN` compares: one bit per column.
 const MAX_KEY_COLUMNS: usize = 64;
 
-/// Whether `join_type` emits only left rows: a semi or an anti join.
+/// Whether `join_type` emits only left rows: a semi or an anti join, the
+/// correlated `NOT IN` join included.
 pub(crate) fn emits_left_only(join_type: &str) -> bool {
-    matches!(join_type, "semi" | "anti" | NULL_AWARE_ANTI)
+    matches!(
+        join_type,
+        "semi" | "anti" | NULL_AWARE_ANTI | ANTI_NULL_AWARE_CORRELATED_JOIN
+    )
 }
 
 /// One key tuple: the encoded identity of each component, `None` for NULL

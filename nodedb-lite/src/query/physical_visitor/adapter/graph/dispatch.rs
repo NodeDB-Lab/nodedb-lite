@@ -216,11 +216,11 @@ pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
         } => analytics::algo(engine, *algorithm, params, scope)?,
 
         GraphOp::SetNodeLabels { node_id, labels } => {
-            analytics::set_node_labels(engine, node_id, labels)
+            analytics::set_node_labels(engine, permit, node_id, labels)
         }
 
         GraphOp::RemoveNodeLabels { node_id, labels } => {
-            analytics::remove_node_labels(engine, node_id, labels)
+            analytics::remove_node_labels(engine, permit, node_id, labels)
         }
 
         GraphOp::TemporalNeighbors {

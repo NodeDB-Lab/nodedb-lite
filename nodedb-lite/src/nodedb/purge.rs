@@ -64,6 +64,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Inside an open transaction block it fails with an invalid transaction
     /// state error, as [`Self::compact`] does.
     pub async fn document_purge(&self, collection: &str, id: &str) -> NodeDbResult<PurgeOutcome> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         if self.fts_state.block_owner.is_caller() {
             return Err(LiteError::from(TxnError::WriteOutsideBlock).into());
         }

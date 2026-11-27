@@ -35,6 +35,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         values: &[nodedb_types::value::Value],
     ) -> NodeDbResult<()> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let schema = self
@@ -107,6 +108,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         pk: &nodedb_types::value::Value,
     ) -> NodeDbResult<bool> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let schema = self
@@ -164,6 +166,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         values: &[nodedb_types::value::Value],
     ) -> NodeDbResult<()> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         let guard = self.fts_state.admit_mutation().await?;
         // The row and its spatial entries stamp one ordinal, drawn under
         // the admission the spawned write carries.

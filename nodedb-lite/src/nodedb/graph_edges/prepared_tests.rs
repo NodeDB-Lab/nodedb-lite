@@ -442,3 +442,55 @@ async fn a_block_applies_its_edge_writes_in_statement_order() {
     assert_eq!(live.edges.len(), 1, "delete then insert keeps the edge");
     assert_eq!(live.edges[0].to, node("x"));
 }
+
+/// A node label write that races an edge unit waits until the unit's batch
+/// resolves, so it interns no node between the unit's check and its apply.
+#[tokio::test]
+async fn a_label_write_racing_an_edge_unit_waits_for_its_publication() {
+    use crate::query::txn::graph::StagedLabels;
+
+    let db = database().await;
+    db.storage.pause_next_history.store(true, Ordering::SeqCst);
+    let writer = Arc::clone(&db);
+    let insert = tokio::spawn(async move {
+        writer
+            .graph_insert_edge("g", &node("a"), &node("b"), "E", None)
+            .await
+    });
+    wait_for_history(&db).await;
+
+    let labeler = Arc::clone(&db);
+    let mut label = tokio::spawn(async move {
+        super::write_node_labels(
+            labeler.edge_unit_handles(),
+            StagedLabels {
+                collection: "g".into(),
+                node: "z".into(),
+                labels: vec!["Person".into()],
+                set: true,
+            },
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut label)
+            .await
+            .is_err(),
+        "the label write waits for the pending edge unit"
+    );
+    assert!(
+        !live_node(&db, "z"),
+        "a waiting label write interns no node"
+    );
+    assert!(!live_node(&db, "b"), "a pending insert interns no node");
+
+    db.storage.history_release.notify_one();
+    insert.await.unwrap().unwrap();
+    label.await.unwrap().unwrap();
+    assert!(live_node(&db, "b"));
+    assert!(live_node(&db, "z"));
+    assert!(
+        db.fts_state.commits.check_available().is_ok(),
+        "no apply refused, so nothing is fenced"
+    );
+}

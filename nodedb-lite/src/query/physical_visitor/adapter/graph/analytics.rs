@@ -7,6 +7,7 @@ use nodedb_graph::{AlgoParams, Direction, GraphAlgorithm};
 use nodedb_physical::physical_plan::{GraphReadScope, GraphSystemCut};
 use nodedb_types::RlsWriteCheck;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::graph_ops::{labels, stats, temporal};
@@ -39,8 +40,11 @@ pub(super) fn algo<'a, S: StorageEngine + 'a>(
     }))
 }
 
+/// Handle `GraphOp::SetNodeLabels` under `permit`, the caller's source
+/// admission when it holds one.
 pub(super) fn set_node_labels<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a TextMutationPermit>,
     node_id: &str,
     labels: &[String],
 ) -> GraphFut<'a> {
@@ -55,7 +59,12 @@ pub(super) fn set_node_labels<'a, S: StorageEngine + 'a>(
         if stage_labels(&collection, &node_id, &labels, true)? {
             return Ok(labels_result(&labels));
         }
-        labels::set_node_labels(&csr_map, &memory, &collection, &node_id, &labels)
+        let target = labels::NodeLabels {
+            collection: &collection,
+            node_id: &node_id,
+            labels: &labels,
+        };
+        labels::set_node_labels(engine, permit, target).await
     })
 }
 
@@ -92,8 +101,11 @@ fn labels_result(labels: &[String]) -> nodedb_types::result::QueryResult {
     }
 }
 
+/// Handle `GraphOp::RemoveNodeLabels` under `permit`, the caller's source
+/// admission when it holds one.
 pub(super) fn remove_node_labels<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a TextMutationPermit>,
     node_id: &str,
     labels: &[String],
 ) -> GraphFut<'a> {
@@ -107,7 +119,12 @@ pub(super) fn remove_node_labels<'a, S: StorageEngine + 'a>(
         if stage_labels(&collection, &node_id, &labels, false)? {
             return Ok(labels_result(&labels));
         }
-        labels::remove_node_labels(&csr_map, &collection, &node_id, &labels)
+        let target = labels::NodeLabels {
+            collection: &collection,
+            node_id: &node_id,
+            labels: &labels,
+        };
+        labels::remove_node_labels(engine, permit, target).await
     })
 }
 

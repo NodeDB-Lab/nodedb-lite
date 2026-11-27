@@ -264,3 +264,78 @@ async fn graph_still_works_for_non_bitemporal_collections_after_reopen() {
         ranks.len()
     );
 }
+
+/// Open `path` with auto-flush off, so only an explicit flush writes the CSR
+/// checkpoints.
+async fn open_without_auto_flush(
+    path: &std::path::Path,
+) -> std::sync::Arc<NodeDbLite<PagedbStorageDefault>> {
+    let storage = PagedbStorageDefault::open(path, Encryption::Plaintext)
+        .await
+        .unwrap();
+    let config = nodedb_lite::LiteConfig {
+        auto_flush_ms: 0,
+        ..nodedb_lite::LiteConfig::default()
+    };
+    NodeDbLite::open_with_config(storage, config).await.unwrap()
+}
+
+/// The destinations of the live edges that leave `from`.
+async fn out_neighbors(db: &NodeDbLite<PagedbStorageDefault>, from: &NodeId) -> Vec<String> {
+    let mut neighbors: Vec<String> = db
+        .graph_traverse("plain", from, 1, nodedb_types::graph::Direction::Out, None)
+        .await
+        .unwrap()
+        .edges
+        .iter()
+        .filter(|edge| edge.from == *from)
+        .map(|edge| edge.to.as_str().to_owned())
+        .collect();
+    neighbors.sort();
+    neighbors
+}
+
+/// A reopen after edge commits made since the last flush holds every
+/// committed edge, and no deleted one. The stored CSR checkpoint predates
+/// those commits, so the open rebuilds the CSR from the edge rows.
+#[tokio::test]
+async fn edges_committed_after_the_last_flush_survive_reopen() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().to_path_buf();
+
+    let a = NodeId::from_validated("A".to_string());
+    let b = NodeId::from_validated("B".to_string());
+    let c = NodeId::from_validated("C".to_string());
+
+    {
+        let db = open_without_auto_flush(&path).await;
+        let ab = db
+            .graph_insert_edge("plain", &a, &b, "E", None)
+            .await
+            .unwrap();
+        db.graph_insert_edge("plain", &a, &c, "E", None)
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        // Commits after the last flush: one insert and one delete.
+        db.graph_insert_edge("plain", &b, &c, "E", None)
+            .await
+            .unwrap();
+        db.graph_delete_edge("plain", &ab).await.unwrap();
+        db.shutdown().await;
+    }
+
+    let db = open_without_auto_flush(&path).await;
+    assert_eq!(out_neighbors(&db, &a).await, vec!["C".to_string()]);
+    assert_eq!(out_neighbors(&db, &b).await, vec!["C".to_string()]);
+    let stats = db.graph_stats(Some("plain"), None).await.unwrap();
+    assert_eq!(stats.first().map(|s| s.edge_count), Some(2));
+
+    // A flush after the rebuild makes the checkpoint current again.
+    db.flush().await.unwrap();
+    db.shutdown().await;
+    drop(db);
+    let db = open_without_auto_flush(&path).await;
+    assert_eq!(out_neighbors(&db, &a).await, vec!["C".to_string()]);
+    assert_eq!(out_neighbors(&db, &b).await, vec!["C".to_string()]);
+}

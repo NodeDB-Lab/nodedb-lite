@@ -158,6 +158,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         field_name: &str,
         id: &str,
     ) -> NodeDbResult<()> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         self.vector_delete_slot(collection, field_name, id).await
     }
 

@@ -5,9 +5,6 @@
 //! Both match every `EngineType`. An engine Lite cannot read this way
 //! returns `Unsupported`, never an empty result.
 
-use std::cmp::Ordering;
-
-use nodedb_query::value_ops::compare_values;
 use nodedb_sql::types::*;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
@@ -18,7 +15,7 @@ use super::coerce::{sql_value_to_string, sql_value_to_value};
 use super::document_ops::history_reads;
 use super::document_rows;
 use super::engine::LiteQueryEngine;
-use super::kv_ops::sql_read::{kv_key_bytes, kv_select_all, kv_select_key};
+use super::kv_ops::sql_read::{kv_key_bytes, kv_select_all, kv_select_key, kv_select_keys};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -260,12 +257,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             let wanted = sql_value_to_value(key)?;
             result.rows.retain(|row| {
                 row.get(column)
-                    .is_some_and(|value| compare_values(value, &wanted) == Ordering::Equal)
+                    .is_some_and(|value| super::value_utils::key_equals(value, &wanted))
             });
             return Ok(result);
         }
+        // `key = NULL` is unknown for every row, so a NULL key reads no row.
+        let null_key = matches!(key, SqlValue::Null);
         let key_str = sql_value_to_string(key);
         match engine {
+            EngineType::DocumentSchemaless if null_key => Ok(QueryResult::empty()),
             EngineType::DocumentSchemaless => {
                 // A bitemporal collection answers from its history, as its
                 // scan does: a deleted document keeps its CRDT copy.
@@ -321,6 +321,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                             "collection '{collection}' has no key column '{key_column}'"
                         ),
                     })?;
+                if null_key {
+                    return Ok(QueryResult {
+                        columns,
+                        rows: Vec::new(),
+                        rows_affected: 0,
+                        command: None,
+                    });
+                }
                 let column = &schema.columns[column_index];
                 let pk_value = super::coerce::coerce_sql_value(key, &column.column_type)?;
                 if schema
@@ -333,9 +341,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 {
                     let mut rows = self.strict.list_rows(collection).await?;
                     rows.retain(|row| {
-                        row.get(column_index).is_some_and(|value| {
-                            compare_values(value, &pk_value) == Ordering::Equal
-                        })
+                        row.get(column_index)
+                            .is_some_and(|value| super::value_utils::key_equals(value, &pk_value))
                     });
                     return Ok(QueryResult {
                         columns,
@@ -359,6 +366,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     }),
                 }
             }
+            EngineType::KeyValue if null_key => kv_select_keys(self, collection, &[]).await,
             EngineType::KeyValue => kv_select_key(self, collection, &kv_key_bytes(key)?).await,
             // A columnar row is found by scanning for the key column's value.
             EngineType::Columnar | EngineType::Timeseries | EngineType::Spatial => {
@@ -375,7 +383,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 let wanted = sql_value_to_value(key)?;
                 result.rows.retain(|row| {
                     row.get(column)
-                        .is_some_and(|v| compare_values(v, &wanted) == Ordering::Equal)
+                        .is_some_and(|v| super::value_utils::key_equals(v, &wanted))
                 });
                 Ok(result)
             }

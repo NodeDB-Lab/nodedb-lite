@@ -4,6 +4,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::{LockExt, NodeDbLite};
 use super::identity::declaration_marker_key;
+use super::reserved::{check_user_collection, is_reserved_collection};
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 /// Collection metadata stored in the KV store.
@@ -46,6 +47,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         name: &str,
         fields: &[(String, String)],
     ) -> NodeDbResult<()> {
+        check_user_collection(name)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .create_collection_admitted(guard.permit(), name, fields)
@@ -96,6 +98,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         name: &str,
         config: &nodedb_types::KvConfig,
     ) -> NodeDbResult<()> {
+        check_user_collection(name)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .create_kv_collection_admitted(guard.permit(), name, config)
@@ -151,7 +154,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// collection — one that exists in CRDT state (created by a document upsert,
     /// a vector insert, or an FTS write, with no explicit `create_collection`)
     /// and therefore has no persisted `collection:` meta. Returns `None` if the
-    /// collection is not present in CRDT state (or is an internal `__` name).
+    /// collection is not present in CRDT state (or is a reserved name).
     ///
     /// Mirrors the synthetic entry [`list_collections`](Self::list_collections)
     /// already produces for implicit collections, so the outbound sync announce
@@ -160,7 +163,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Equivalent to the meta an explicit `create_collection` would persist
     /// (`collection_type = "document"`, no `descriptor_json`).
     pub(crate) fn implicit_collection_meta(&self, name: &str) -> Option<CollectionMeta> {
-        if name.starts_with("__") {
+        if is_reserved_collection(name) {
             return None;
         }
         let crdt = self.crdt.lock_or_recover();
@@ -185,6 +188,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// for all document removals). Also removes the secondary and text
     /// indexes.
     pub async fn drop_collection(&self, name: &str) -> NodeDbResult<()> {
+        check_user_collection(name)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             self.fts_state
@@ -265,7 +269,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let explicit: std::collections::HashSet<String> =
             result.iter().map(|m| m.name.clone()).collect();
         for name in crdt_names {
-            if !name.starts_with("__") && !explicit.contains(&name) {
+            if !is_reserved_collection(&name) && !explicit.contains(&name) {
                 result.push(CollectionMeta {
                     name,
                     collection_type: "document".to_string(),

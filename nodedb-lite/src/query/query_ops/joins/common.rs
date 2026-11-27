@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::JoinProjection;
+use nodedb_physical::physical_plan::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_LEFT_JOIN};
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
@@ -242,6 +243,17 @@ pub fn hash_join(
     Ok(output)
 }
 
+/// Whether the physical join `join_type` decides each outer row from every
+/// build row its key reaches: a scalar left join counts them, and a
+/// correlated `NOT IN` reads each group's NULL facts. The hash probe
+/// answers both.
+pub(super) fn reads_key_groups(join_type: &str) -> bool {
+    matches!(
+        join_type,
+        SCALAR_LEFT_JOIN | ANTI_NULL_AWARE_CORRELATED_JOIN
+    )
+}
+
 pub(super) fn hash_join_into(
     build: &[HashMap<String, Value>],
     probe: &[HashMap<String, Value>],
@@ -251,16 +263,35 @@ pub(super) fn hash_join_into(
     stage: &mut super::emission::JoinEmission<'_, '_>,
     emit: &mut impl FnMut(HashMap<String, Value>) -> bool,
 ) -> Result<(), LiteError> {
-    if stage.join_type() == super::null_aware::NULL_AWARE_ANTI {
-        return super::null_aware::hash_join_into(
-            build,
-            probe,
-            build_keys,
-            probe_keys,
-            right_alias,
-            stage,
-            emit,
-        );
+    match stage.join_type() {
+        super::null_aware::NULL_AWARE_ANTI => {
+            return super::null_aware::hash_join_into(
+                build,
+                probe,
+                build_keys,
+                probe_keys,
+                right_alias,
+                stage,
+                emit,
+            );
+        }
+        ANTI_NULL_AWARE_CORRELATED_JOIN => {
+            return super::null_aware_correlated::hash_join_into(
+                build, probe, build_keys, probe_keys, stage, emit,
+            );
+        }
+        SCALAR_LEFT_JOIN => {
+            return super::scalar_cross::scalar_left_into(
+                build,
+                probe,
+                build_keys,
+                probe_keys,
+                right_alias,
+                stage,
+                emit,
+            );
+        }
+        _ => {}
     }
     let mut buckets: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
     for (index, row) in build.iter().enumerate() {

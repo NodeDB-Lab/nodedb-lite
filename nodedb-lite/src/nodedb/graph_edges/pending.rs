@@ -105,12 +105,9 @@ impl PendingPasses {
         check_csr_growth(&live, &self.passes, &labeled)
     }
 
-    /// Apply every staged change to the live CSR, in staging order.
-    ///
-    /// The batch is durable, so a refusal leaves the live CSR behind it. The
-    /// first refusal fences source commits: the database takes no write
-    /// until it reopens. Every later change still applies.
-    fn apply(&self) {
+    /// Apply every staged change to the live CSR, in staging order. Every
+    /// change applies. Returns the first refusal.
+    fn apply_all(&self) -> Option<LiteError> {
         let mut first_error: Option<LiteError> = None;
         let mut map = self.csr.lock_or_recover();
         for staged in &self.passes {
@@ -130,7 +127,23 @@ impl PendingPasses {
             }
         }
         drop(map);
-        if let Some(error) = first_error {
+        first_error
+    }
+
+    /// Apply a change that has no source batch, such as a node label write
+    /// outside a block. The caller ran [`Self::check`] under the same gates.
+    /// Nothing durable is behind the change, so a refusal returns its error
+    /// and fences nothing.
+    pub(super) fn apply_now(self) -> Result<(), LiteError> {
+        self.apply_all().map_or(Ok(()), Err)
+    }
+
+    /// Apply every staged change to the live CSR once the batch is durable.
+    ///
+    /// A refusal leaves the live CSR behind the batch. The first refusal
+    /// fences source commits: the database takes no write until it reopens.
+    fn apply(&self) {
+        if let Some(error) = self.apply_all() {
             let detail = format!(
                 "the graph index refused a committed edge write: {error}. Reopen the database before writing"
             );

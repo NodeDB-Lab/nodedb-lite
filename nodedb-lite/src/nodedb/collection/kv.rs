@@ -15,6 +15,7 @@ use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::{LockExt, NodeDbLite};
+use super::reserved::check_user_collection;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 /// Flush the write buffer when it reaches this many operations.
@@ -58,6 +59,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         value: &[u8],
         deadline_ms: u64,
     ) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.kv_check_pressure()?;
         self.fts_state
             .commits
@@ -159,6 +161,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Checks the in-memory write buffer first (for uncommitted writes),
     /// then falls through to the KV store.
     pub async fn kv_get(&self, collection: &str, key: &str) -> NodeDbResult<Option<Vec<u8>>> {
+        check_user_collection(collection)?;
         self.fts_state
             .commits
             .check_readable()
@@ -312,6 +315,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// The delete is recorded for sync even when the key is absent here,
     /// because Origin can hold the key when this replica does not.
     pub async fn kv_delete(&self, collection: &str, key: &str) -> NodeDbResult<bool> {
+        check_user_collection(collection)?;
         self.fts_state
             .commits
             .check_writable("kv_delete")

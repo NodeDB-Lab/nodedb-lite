@@ -37,7 +37,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub(super) async fn rebuild_sparse_documents(&self) -> Result<(), LiteError> {
         let collections = self.crdt.lock_or_recover().collection_names();
         for collection in collections {
-            if collection.starts_with("__")
+            if crate::nodedb::collection::is_reserved_collection(&collection)
                 || self.is_authoritative_text_collection(&collection).await?
             {
                 continue;

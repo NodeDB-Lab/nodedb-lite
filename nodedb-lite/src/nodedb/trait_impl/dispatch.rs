@@ -6,6 +6,9 @@
 //! in a sibling module (`vector`, `graph`, `document`, `sql_lifecycle`).
 //! This keeps the trait surface in one place while the implementations
 //! stay split by concern.
+//!
+//! Every method that names a collection refuses a reserved one first, with
+//! [`check_user_collection`]. The helpers below it serve internal callers.
 
 use crate::engine::vector::VectorIndexKey;
 use std::collections::HashSet;
@@ -22,6 +25,7 @@ use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
 use crate::nodedb::NodeDbLite;
+use crate::nodedb::collection::check_user_collection;
 use crate::storage::engine::StorageEngine;
 
 use super::vector::{INTERNAL_FIELDS_BASE, INTERNAL_FIELDS_NAMED, TraitVectorSearch};
@@ -39,6 +43,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         filter: Option<&MetadataFilter>,
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
+        check_user_collection(collection)?;
         let index_key = VectorIndexKey::new(collection, "");
         self.vector_search_internal(TraitVectorSearch {
             index_key: &index_key,
@@ -59,11 +64,13 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         embedding: &[f32],
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.vector_insert_impl(collection, id, embedding, metadata)
             .await
     }
 
     async fn vector_delete(&self, collection: &str, id: &str) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.vector_delete_impl(collection, id).await
     }
 
@@ -75,6 +82,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         embedding: &[f32],
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.vector_insert_field_impl(collection, field_name, id, embedding, metadata)
             .await
     }
@@ -87,6 +95,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         k: usize,
         filter: Option<&MetadataFilter>,
     ) -> NodeDbResult<Vec<SearchResult>> {
+        check_user_collection(collection)?;
         let index_key = VectorIndexKey::new(collection, field_name);
         self.vector_search_internal(TraitVectorSearch {
             index_key: &index_key,
@@ -110,6 +119,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         index: usize,
         fields: &Value,
     ) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.list_insert_impl(collection, document_id, list_path, index, fields)
             .await
     }
@@ -121,6 +131,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         list_path: &str,
         index: usize,
     ) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.list_delete_impl(collection, document_id, list_path, index)
             .await
     }
@@ -133,6 +144,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         from_index: usize,
         to_index: usize,
     ) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.list_move_impl(collection, document_id, list_path, from_index, to_index)
             .await
     }
@@ -140,16 +152,19 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
     // ─── Document Operations ─────────────────────────────────────────
 
     async fn document_get(&self, collection: &str, id: &str) -> NodeDbResult<Option<Document>> {
+        check_user_collection(collection)?;
         self.fts_state.commits.check_readable()?;
 
         self.document_get_impl(collection, id).await
     }
 
     async fn document_put(&self, collection: &str, doc: Document) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.document_put_impl(collection, doc).await
     }
 
     async fn document_delete(&self, collection: &str, id: &str) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.document_delete_impl(collection, id).await
     }
 
@@ -161,6 +176,8 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         id: &str,
         embedding: &[f32],
     ) -> NodeDbResult<()> {
+        check_user_collection(doc_collection)?;
+        check_user_collection(vector_collection)?;
         self.document_put_with_vector_impl(doc_collection, doc, vector_collection, id, embedding)
             .await
     }
@@ -172,6 +189,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         as_of_ms: Option<i64>,
         valid_time_ms: Option<i64>,
     ) -> NodeDbResult<Option<Document>> {
+        check_user_collection(collection)?;
         self.fts_state.commits.check_readable()?;
 
         self.document_get_as_of_impl(collection, id, as_of_ms, valid_time_ms)
@@ -185,6 +203,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         valid_from_ms: Option<i64>,
         valid_until_ms: Option<i64>,
     ) -> NodeDbResult<()> {
+        check_user_collection(collection)?;
         self.document_put_with_valid_time_impl(collection, doc, valid_from_ms, valid_until_ms)
             .await
     }
@@ -204,6 +223,7 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         params: TextSearchParams,
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
+        check_user_collection(collection)?;
         self.fts_state.commits.check_readable()?;
 
         self.text_search_impl(collection, field, query, top_k, params, allowed_ids)

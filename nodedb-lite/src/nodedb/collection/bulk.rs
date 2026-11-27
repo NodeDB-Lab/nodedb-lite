@@ -10,6 +10,7 @@ use nodedb_types::value::Value;
 
 use super::super::convert::loro_fields;
 use super::super::{LockExt, NodeDbLite};
+use super::reserved::check_user_collection;
 use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::runtime::next_system_ordinal;
@@ -29,6 +30,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         filters: &[nodedb_query::ScanFilter],
         updates: &HashMap<String, Value>,
     ) -> NodeDbResult<u64> {
+        check_user_collection(collection)?;
         let guard = self
             .fts_state
             .try_admit_mutation("bulk_update")
@@ -86,6 +88,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         filters: &[nodedb_query::ScanFilter],
     ) -> NodeDbResult<u64> {
+        check_user_collection(collection)?;
         let guard = self
             .fts_state
             .try_admit_mutation("bulk_delete")

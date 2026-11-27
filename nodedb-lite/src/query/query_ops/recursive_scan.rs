@@ -21,7 +21,7 @@ use crate::storage::engine::StorageEngine;
 
 /// Inputs of a recursive collection scan.
 ///
-/// The filter fields hold msgpack-encoded `MetadataFilter` bytes. An empty
+/// The filter fields hold msgpack-encoded `Vec<ScanFilter>` bytes. An empty
 /// slice means no filter.
 pub struct RecursiveScanSpec<'a> {
     pub collection: &'a str,

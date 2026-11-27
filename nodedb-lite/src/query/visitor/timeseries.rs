@@ -7,15 +7,14 @@ use nodedb_physical::physical_plan::TimeseriesOp;
 use nodedb_sql::TimeseriesScanVisitArgs;
 use nodedb_sql::temporal::TemporalScope;
 use nodedb_sql::types::TimeseriesAggOutput;
-use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::query::AggregateExpr;
 use nodedb_sql::types_expr::SqlExpr;
 use nodedb_sql::types_expr::SqlValue;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::filter_convert::sql_filters_to_metadata;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
+use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::query::timeseries_ops;
 use crate::query::visitor::scan_post::sort_rows;
 use crate::storage::engine::StorageEngine;
@@ -23,20 +22,6 @@ use crate::storage::engine::StorageEngine;
 use super::adapter::LiteFut;
 use super::having_eval::{apply_having_result, make_agg_alias_map};
 use super::projection::projection_names;
-
-fn encode_filters(filters: &[Filter]) -> Result<Vec<u8>, LiteError> {
-    if filters.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Complex QExpr predicates are evaluated post-scan; only primitive conditions
-    // are pushed to the physical visitor via serialized MetadataFilter.
-    match sql_filters_to_metadata(filters, &[])?.meta {
-        None => Ok(Vec::new()),
-        Some(mf) => zerompk::to_msgpack_vec(&mf).map_err(|e| LiteError::Serialization {
-            detail: format!("encode timeseries filters: {e}"),
-        }),
-    }
-}
 
 /// Convert SQL `AggregateExpr` list to `(op, field)` pairs expected by `TimeseriesOp::Scan`.
 ///
@@ -111,7 +96,9 @@ pub(super) fn lower_timeseries_scan<'a, S: StorageEngine + 'a>(
         // marks a scan tiered.
         tiered: _,
     } = args;
-    let filter_bytes = encode_filters(filters)?;
+    // Every predicate encodes, so the scan refuses a WHERE it cannot
+    // evaluate and never drops one.
+    let filter_bytes = encode_scan_filters(filters)?;
     let proj_cols = projection_names(projection, "timeseries scan")?;
     let agg_pairs = convert_aggregates(aggregates)?;
     let output_columns = output_columns(output, aggregates)?;
@@ -170,7 +157,7 @@ pub(super) fn lower_timeseries_scan<'a, S: StorageEngine + 'a>(
     let agg_alias_map = make_agg_alias_map(aggregates);
     Ok(Box::pin(async move {
         let result = fut.await?;
-        let mut result = apply_having_result(result, &having, &agg_alias_map);
+        let mut result = apply_having_result(result, &having, &agg_alias_map)?;
         sort_rows(&mut result, &sort_keys, &engine.crs_context())?;
         if limit > 0 {
             result.rows.truncate(limit);

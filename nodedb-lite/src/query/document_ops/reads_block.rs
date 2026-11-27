@@ -85,9 +85,9 @@ pub(super) fn point_of<S: StorageEngine>(
             })
     });
     scoped.rows.retain(|row| match &wanted {
-        Some((index, pk)) => row.get(*index).is_some_and(|value| {
-            nodedb_query::value_ops::compare_values(value, pk) == std::cmp::Ordering::Equal
-        }),
+        Some((index, pk)) => row
+            .get(*index)
+            .is_some_and(|value| crate::query::value_utils::key_equals(value, pk)),
         None => matches!(row.first(), Some(Value::String(id)) if id == document_id),
     });
     scoped
