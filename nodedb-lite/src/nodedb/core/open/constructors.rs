@@ -432,8 +432,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
             db.fts_state.mark_checkpoint_trusted();
         }
 
-        if !spatial_checkpoint_present {
-            db.rebuild_spatial_indices()?;
+        // Rebuild every R-tree when no checkpoint exists, or when the stored
+        // checkpoint is behind the committed spatial source rows: a crash or
+        // a fence after a spatial commit leaves it so.
+        let spatial_current = spatial_checkpoint_present
+            && crate::engine::spatial::trust::is_complete(db.storage.as_ref()).await?;
+        if !spatial_current {
+            db.rebuild_spatial_indices().await?;
         }
 
         // Rewrite any edges left over from the legacy pre-EdgeId batch-insert

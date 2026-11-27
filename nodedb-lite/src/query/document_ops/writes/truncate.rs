@@ -7,7 +7,8 @@ use crate::engine::strict::prepared::PreparedStrictUnit;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::truncate::{clear_spatial, truncated};
+use crate::query::spatial_ops::writes::prepare_clear;
+use crate::query::truncate::truncated;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
 use std::sync::Arc;
@@ -54,16 +55,17 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
             collection,
         )?;
         source.delete_all().await?;
+        // The R-tree entries and their source rows clear in the same batch.
+        let spatial = prepare_clear(engine, permit, collection).await?;
         commit_strict_unit(
             engine,
             permit,
             collection,
             source,
-            locks,
+            locks.with_spatial_clear(spatial.mutation, spatial.queues),
             StrictVectorWrites::Clear,
         )
         .await?;
-        clear_spatial(engine, collection)?;
         return Ok(truncated());
     }
     // The rows and every vector bucket of the collection commit in one batch.
@@ -94,8 +96,22 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     let (writes, publications, lease) = vectors.into_parts();
     source.writes.extend(writes);
     source.retained_guards.push(Box::new(lease));
+    // The R-tree entries and their source rows clear in the same batch.
+    let spatial = prepare_clear(engine, permit, collection).await?;
+    let mut mutation = spatial.mutation;
+    source.writes.extend(mutation.take_writes()?);
+    source.chain_finalizer(Box::new(mutation));
+    #[cfg(not(target_arch = "wasm32"))]
+    source.native_queues.extend(
+        spatial
+            .queues
+            .into_iter()
+            .map(crate::storage::prepared_outbound::PreparedOutboundBatch::Native),
+    );
+    // Lite on wasm keeps no spatial outbound queue.
+    #[cfg(target_arch = "wasm32")]
+    drop(spatial.queues);
     source.with_publication(publications).execute().await?;
-    clear_spatial(engine, collection)?;
     Ok(truncated())
 }
 

@@ -30,14 +30,14 @@ pub struct SpatialIndexManager {
     /// (collection_name, field_name) → R-tree.
     pub(super) indices: HashMap<(String, String), RTree>,
     /// `(collection, field, doc_id)` → entry ID in that field's R-tree.
-    doc_to_entry: HashMap<DocKey, u64>,
+    pub(super) doc_to_entry: HashMap<DocKey, u64>,
     /// Inverse map: entry_id → (collection, doc_id) for scan result resolution.
     pub(super) entry_to_doc: HashMap<u64, (String, String)>,
     /// Next entry ID (monotonically increasing).
-    next_id: u64,
+    pub(super) next_id: u64,
     /// Governor handle bound to the spatial engine budget. Cloned into every
     /// R-tree this manager creates.
-    memory: ScopedMemory,
+    pub(super) memory: ScopedMemory,
 }
 
 impl SpatialIndexManager {
@@ -232,21 +232,35 @@ impl SpatialIndexManager {
     /// writes it out empty instead of leaving a stale blob behind. Returns
     /// the `(field, doc_id)` of every entry removed.
     pub fn truncate_collection(&mut self, collection: &str) -> Vec<(String, String)> {
+        let mut removed = Vec::new();
+        self.remove_collection_entries(collection, |field, doc_id| {
+            removed.push((field.to_owned(), doc_id.to_owned()));
+        });
+        removed
+    }
+
+    /// Remove every entry of every R-tree `collection` owns, as
+    /// [`Self::truncate_collection`] does, and return nothing.
+    pub fn clear_collection(&mut self, collection: &str) {
+        self.remove_collection_entries(collection, |_, _| {});
+    }
+
+    /// Empty every tree of `collection` and drop its document bindings.
+    /// `removed` sees the `(field, doc_id)` of each entry removed.
+    fn remove_collection_entries(&mut self, collection: &str, mut removed: impl FnMut(&str, &str)) {
         for ((coll, _), tree) in self.indices.iter_mut() {
             if coll == collection {
                 *tree = RTree::new(self.memory.clone(), tree.tree_srid());
             }
         }
-        let mut removed = Vec::new();
         self.doc_to_entry.retain(|(coll, field, doc_id), entry_id| {
             if coll != collection {
                 return true;
             }
             self.entry_to_doc.remove(entry_id);
-            removed.push((field.clone(), doc_id.clone()));
+            removed(field, doc_id);
             false
         });
-        removed
     }
 
     /// Range search: find all document entry IDs whose bbox intersects the query.
@@ -363,38 +377,6 @@ impl SpatialIndexManager {
         self.indices = indices;
         self.doc_to_entry = doc_to_entry;
         self.next_id = next_id;
-    }
-
-    /// Restore R-trees from raw checkpoint bytes only (no doc_to_entry).
-    ///
-    /// Used as a fallback when no docmap is available (e.g. legacy checkpoints
-    /// written before this field was introduced). After restoration, upserts
-    /// and deletes of already-indexed docs may not evict stale entries; a full
-    /// rebuild from documents is the reliable recovery path in that case.
-    pub fn restore_all(checkpoints: &[(String, String, Vec<u8>)], memory: ScopedMemory) -> Self {
-        let mut manager = Self::new(memory);
-        for (collection, field, bytes) in checkpoints {
-            match RTree::from_checkpoint(bytes, None, manager.memory.clone()) {
-                Ok(tree) => {
-                    let max_id = tree.entries().iter().map(|e| e.id).max().unwrap_or(0);
-                    if max_id >= manager.next_id {
-                        manager.next_id = max_id + 1;
-                    }
-                    manager
-                        .indices
-                        .insert((collection.clone(), field.clone()), tree);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        collection = %collection,
-                        field = %field,
-                        error = %e,
-                        "spatial index restore failed, will rebuild from documents"
-                    );
-                }
-            }
-        }
-        manager
     }
 
     /// Replace the tree of `collection.field` with one bulk-loaded from

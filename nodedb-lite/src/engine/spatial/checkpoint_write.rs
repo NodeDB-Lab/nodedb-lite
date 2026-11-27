@@ -116,26 +116,27 @@ async fn sweep_stale<S: StorageEngine>(storage: &S, ops: &mut Vec<WriteOp>) -> N
             _ => None,
         })
         .collect();
-    let mut start: Option<Vec<u8>> = None;
-    loop {
-        let keys = storage
-            .scan_keys_range(Namespace::Spatial, start.as_deref(), None, 128)
-            .await?;
-        if keys.is_empty() {
-            return Ok(());
-        }
-        for key in &keys {
-            identity::decode_key(key)?;
-            if !written.contains(key) {
-                ops.push(WriteOp::Delete {
-                    ns: Namespace::Spatial,
-                    key: key.clone(),
-                });
+    for (low, high) in identity::CHECKPOINT_RANGES {
+        let mut start = low.to_vec();
+        loop {
+            let keys = storage
+                .scan_keys_range(Namespace::Spatial, Some(&start), high, 128)
+                .await?;
+            let Some(last) = keys.last() else {
+                break;
+            };
+            start = last.clone();
+            start.push(0);
+            for key in keys {
+                identity::decode_key(&key)?;
+                if !written.contains(&key) {
+                    ops.push(WriteOp::Delete {
+                        ns: Namespace::Spatial,
+                        key,
+                    });
+                }
             }
         }
-        if let Some(mut last) = keys.into_iter().last() {
-            last.push(0);
-            start = Some(last);
-        }
     }
+    Ok(())
 }

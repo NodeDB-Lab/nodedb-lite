@@ -33,22 +33,58 @@ impl<S: StorageEngine> DurableOutboundQueue<S> {
         F: FnOnce(&[u64]) -> Result<Vec<Vec<u8>>, LiteError>,
     {
         let lease = self.enter().await?;
+        let prior_high_water = self.high_water();
+        prior_high_water
+            .checked_add(count as u64)
+            .ok_or_else(|| LiteError::Backpressure {
+                detail: "outbound ID counter exhausted: create a new database before writing"
+                    .into(),
+            })?;
+        let ids: Vec<_> = (0..count)
+            .map(|offset| prior_high_water + offset as u64 + 1)
+            .collect();
+        self.prepare_leased(lease, &ids, encode)
+    }
+
+    /// Wait for this queue's IO lease. A queue that shares one ID order with
+    /// another takes both leases before it reads either high water.
+    pub(crate) async fn lease(&self) -> Result<OwnedMutexGuard<()>, LiteError> {
+        self.enter().await
+    }
+
+    /// The highest ID this queue holds or held. Read it under the lease.
+    pub(crate) fn high_water(&self) -> u64 {
+        self.shared.state.lock_or_recover().high_water
+    }
+
+    /// Prepare one entry per ID of `ids` under `lease`, this queue's IO
+    /// lease. The IDs ascend and exceed the queue's high water. They need
+    /// not be contiguous, so two queues can share one ID order.
+    pub(crate) fn prepare_leased<F>(
+        &self,
+        lease: OwnedMutexGuard<()>,
+        ids: &[u64],
+        encode: F,
+    ) -> Result<PreparedQueueBatch<S>, LiteError>
+    where
+        F: FnOnce(&[u64]) -> Result<Vec<Vec<u8>>, LiteError>,
+    {
+        let count = ids.len();
         self.room(count)?;
         let (prior_high_water, current_count) = {
             let state = self.shared.state.lock_or_recover();
             (state.high_water, state.count)
         };
-        let next_high_water =
-            prior_high_water
-                .checked_add(count as u64)
-                .ok_or_else(|| LiteError::Backpressure {
-                    detail: "outbound ID counter exhausted: create a new database before writing"
-                        .into(),
-                })?;
-        let ids: Vec<_> = (0..count)
-            .map(|offset| prior_high_water + offset as u64 + 1)
-            .collect();
-        let payloads = encode(&ids)?;
+        let mut next_high_water = prior_high_water;
+        for &id in ids {
+            if id <= next_high_water {
+                return Err(invalid(
+                    "prepared outbound IDs must ascend above the queue's high water",
+                ));
+            }
+            next_high_water = id;
+        }
+        let payloads = encode(ids)?;
         if payloads.len() != count {
             return Err(invalid(
                 "prepared outbound payload count differs from reserved IDs",
@@ -56,7 +92,7 @@ impl<S: StorageEngine> DurableOutboundQueue<S> {
         }
         let metadata_key = codec::high_water_key(self.namespace)?;
         let mut writes = Vec::with_capacity(count + 1);
-        for (id, payload) in ids.into_iter().zip(payloads) {
+        for (id, payload) in ids.iter().zip(payloads) {
             let key = id.to_be_bytes().to_vec();
             let entry = codec::check(self.namespace, key, payload)?;
             if entry.seq != 0 {

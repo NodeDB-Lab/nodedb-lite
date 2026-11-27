@@ -43,52 +43,52 @@ pub(crate) async fn restore_spatial<S: StorageEngine>(
     let mut doc_to_entry = HashMap::new();
     let mut seen_docmaps = HashSet::new();
     let mut any = false;
-    let mut start: Option<Vec<u8>> = None;
-    loop {
-        let keys = storage
-            .scan_keys_range(Namespace::Spatial, start.as_deref(), None, 128)
-            .await?;
-        if keys.is_empty() {
-            break;
-        }
-        any = true;
-        for raw in &keys {
-            match identity::decode_key(raw)? {
-                StoredKey::Catalog | StoredKey::NextId => {}
-                StoredKey::DocMap(collection, field) => {
-                    let bytes = required_value(storage, raw).await?;
-                    let pairs = payload::docmap(raw, &bytes)?;
-                    let owner = (collection, field);
-                    if catalog.contains(&owner) {
-                        seen_docmaps.insert(owner.clone());
-                        for (document, entry) in pairs {
-                            doc_to_entry
-                                .insert((owner.0.clone(), owner.1.clone(), document), entry);
+    for (low, high) in identity::CHECKPOINT_RANGES {
+        let mut start = low.to_vec();
+        loop {
+            let keys = storage
+                .scan_keys_range(Namespace::Spatial, Some(&start), high, 128)
+                .await?;
+            let Some(last) = keys.last() else {
+                break;
+            };
+            start = last.clone();
+            start.push(0);
+            any = true;
+            for raw in &keys {
+                match identity::decode_key(raw)? {
+                    StoredKey::Catalog | StoredKey::NextId => {}
+                    StoredKey::DocMap(collection, field) => {
+                        let bytes = required_value(storage, raw).await?;
+                        let pairs = payload::docmap(raw, &bytes)?;
+                        let owner = (collection, field);
+                        if catalog.contains(&owner) {
+                            seen_docmaps.insert(owner.clone());
+                            for (document, entry) in pairs {
+                                doc_to_entry
+                                    .insert((owner.0.clone(), owner.1.clone(), document), entry);
+                            }
                         }
                     }
-                }
-                StoredKey::Tree(collection, field) => {
-                    let bytes = required_value(storage, raw).await?;
-                    let tree = match payload::tree_record(raw, &bytes)? {
-                        TreeRecord::Inline(envelope) => {
-                            payload::tree(raw, &envelope, memory.clone())?
+                    StoredKey::Tree(collection, field) => {
+                        let bytes = required_value(storage, raw).await?;
+                        let tree = match payload::tree_record(raw, &bytes)? {
+                            TreeRecord::Inline(envelope) => {
+                                payload::tree(raw, &envelope, memory.clone())?
+                            }
+                            TreeRecord::Native => {
+                                native_tree(storage, raw, &collection, &field, memory).await?
+                            }
+                        };
+                        let owner = (collection, field);
+                        if catalog.contains(&owner) {
+                            indices.insert(owner, tree);
+                        } else {
+                            payload::validate_tree(raw, &tree)?;
                         }
-                        TreeRecord::Native => {
-                            native_tree(storage, raw, &collection, &field, memory).await?
-                        }
-                    };
-                    let owner = (collection, field);
-                    if catalog.contains(&owner) {
-                        indices.insert(owner, tree);
-                    } else {
-                        payload::validate_tree(raw, &tree)?;
                     }
                 }
             }
-        }
-        if let Some(mut last) = keys.into_iter().last() {
-            last.push(0);
-            start = Some(last);
         }
     }
     if any && (catalog_bytes.is_none() || next_bytes.is_none()) {

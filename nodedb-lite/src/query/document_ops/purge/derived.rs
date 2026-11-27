@@ -52,6 +52,8 @@ impl<S: StorageEngine> PurgeDerived<S> {
     /// Each entry goes, the entries of a deleted bitemporal row included,
     /// and the row loses its tombstone mark. `spans` names the vector
     /// indexes whose spans of the document publication drops.
+    /// `spatial_sources` removes every spatial source row of the document,
+    /// as `source::document_deletes` reads them.
     ///
     /// The caller holds text mutation admission. Returns the removals, their
     /// batch writes and what they cover.
@@ -61,6 +63,7 @@ impl<S: StorageEngine> PurgeDerived<S> {
         doc_id: &str,
         document_indexes: bool,
         spans: Vec<VectorIndexKey>,
+        spatial_sources: Vec<WriteOp>,
     ) -> Result<(Self, Vec<WriteOp>, DerivedCounts), LiteError> {
         let removed = [(doc_id, None)];
         let mut counts = DerivedCounts::default();
@@ -93,6 +96,14 @@ impl<S: StorageEngine> PurgeDerived<S> {
             .lock_or_recover()
             .document_entries(collection, doc_id);
         counts.spatial_entries = u64::try_from(spatial_entries).unwrap_or(u64::MAX);
+        // The document's spatial source rows leave in the purge's batch. The
+        // stored checkpoint still holds the erased entries, so the batch
+        // marks it behind the source rows.
+        let spatial_changed = spatial_entries > 0 || !spatial_sources.is_empty();
+        writes.extend(spatial_sources);
+        if spatial_changed {
+            writes.push(crate::engine::spatial::trust::incomplete_op()?);
+        }
         writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
         let derived = Self {
             fts: Arc::clone(&engine.fts_state),
@@ -134,8 +145,9 @@ impl<S: StorageEngine> PreparedSourcePublication for PurgeDerived<S> {
                 "text purge publication failed after commit; reopen rebuilds the collection's text from stored rows"
             );
         }
-        // Each R-tree is derived state. The flush after the purge rewrites
-        // its checkpoint without the document.
+        // Each R-tree is derived state. The batch removed the document's
+        // source rows, and the flush after the purge rewrites the checkpoint
+        // without it.
         self.spatial
             .lock_or_recover()
             .purge_document(&self.collection, &self.doc_id);

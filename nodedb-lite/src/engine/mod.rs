@@ -1,5 +1,6 @@
 pub mod array;
 pub mod columnar;
+pub(crate) mod complete_state;
 pub mod crdt;
 pub mod document;
 pub mod fts;

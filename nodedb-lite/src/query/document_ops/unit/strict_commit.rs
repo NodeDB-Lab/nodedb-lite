@@ -4,9 +4,10 @@
 //!
 //! The batch holds the row puts and deletes, the history versions of a
 //! bitemporal collection, the secondary-index entries, the derived text and
-//! sparse writes, and the source rows and configs of the VECTOR columns. The
-//! index catalog, the text and sparse managers, and each live vector graph
-//! change only after that batch commits.
+//! sparse writes, the source rows and configs of the VECTOR columns, and the
+//! spatial source rows of the GEOMETRY columns. The index catalog, the text
+//! and sparse managers, each live vector graph and each live R-tree change
+//! only after that batch commits.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::index_integration::{
     RowVectorChange, has_vector_column, stage_row_vector_change,
 };
+use crate::engine::spatial::prepared::PreparedSpatialMutation;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictRowChange, public_row};
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
@@ -26,6 +28,7 @@ use crate::index::durable::{PreparedDurableRows, RowImage};
 use crate::index::{IndexCatalog, IndexEngine};
 use crate::query::engine::LiteQueryEngine;
 use crate::query::physical_visitor::stage_collection_clear;
+use crate::query::spatial_ops::writes::SpatialQueue;
 use crate::query::text_index::prepare_strict_derived_publication;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
@@ -47,6 +50,10 @@ pub(crate) struct StrictCommitLocks<S: StorageEngine> {
     build: OwnedRwLockReadGuard<()>,
     ddl: OwnedRwLockReadGuard<()>,
     rows: OwnedMutexGuard<()>,
+    /// The R-tree changes of the statement's rows, applied after the batch.
+    spatial: Option<PreparedSpatialMutation>,
+    /// The outbound entries of `spatial`, in the statement's batch.
+    spatial_queues: Vec<SpatialQueue<S>>,
 }
 
 impl<S: StorageEngine> StrictCommitLocks<S> {
@@ -81,7 +88,28 @@ impl<S: StorageEngine> StrictCommitLocks<S> {
             build,
             ddl,
             rows,
+            spatial: None,
+            spatial_queues: Vec::new(),
         })
+    }
+
+    /// Commit `spatial`, the checked R-tree changes of the statement's rows,
+    /// in the statement's batch. The live R-trees take them once it commits.
+    pub(crate) fn with_spatial(mut self, spatial: PreparedSpatialMutation) -> Self {
+        self.spatial = Some(spatial);
+        self
+    }
+
+    /// [`Self::with_spatial`] for a clear, with `queues`, the outbound
+    /// deletes of its source rows, in the same batch.
+    pub(crate) fn with_spatial_clear(
+        mut self,
+        spatial: PreparedSpatialMutation,
+        queues: Vec<SpatialQueue<S>>,
+    ) -> Self {
+        self.spatial = Some(spatial);
+        self.spatial_queues = queues;
+        self
     }
 }
 
@@ -185,6 +213,8 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         build,
         ddl,
         rows,
+        spatial,
+        spatial_queues,
     } = locks;
     let columns = source.schema().columns.clone();
     if group.is_none() && has_vector_column(&columns) {
@@ -205,6 +235,12 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
             )
             .await?;
             group.commit(Arc::clone(&engine.fts_state.commits)).await?;
+        }
+        // A clear of an empty collection still removes the R-tree entries
+        // other writes indexed under its name.
+        if let Some(spatial) = spatial.filter(|spatial| !spatial.is_empty()) {
+            crate::query::spatial_ops::writes::commit_spatial(engine, spatial, spatial_queues)
+                .await?;
         }
         return Ok(());
     }
@@ -273,12 +309,22 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         publication = sources;
         retained_guards.push(Box::new(lease));
     }
+    let spatial = match spatial {
+        Some(mut spatial) if !spatial.is_empty() => {
+            writes.extend(spatial.take_writes()?);
+            Some(spatial)
+        }
+        _ => None,
+    };
     source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
-    OwnedSourceCommit {
+    let mut commit = OwnedSourceCommit {
         publication: Some(publication),
         retained_guards,
         #[cfg(not(target_arch = "wasm32"))]
-        native_queues: Vec::new(),
+        native_queues: spatial_queues
+            .into_iter()
+            .map(crate::storage::prepared_outbound::PreparedOutboundBatch::Native)
+            .collect(),
         storage: Arc::clone(&engine.storage),
         crdt: Arc::clone(&engine.crdt),
         fts: Arc::clone(&engine.fts_state),
@@ -300,7 +346,9 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
             scalar,
             rows,
         ))),
+    };
+    if let Some(spatial) = spatial {
+        commit.chain_finalizer(Box::new(spatial));
     }
-    .execute()
-    .await
+    commit.execute().await
 }

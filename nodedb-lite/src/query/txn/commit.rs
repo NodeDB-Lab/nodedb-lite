@@ -15,6 +15,7 @@ use nodedb_mem::{EngineId, ScopedMemory};
 use nodedb_types::{DatabaseId, TenantId};
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::spatial::prepared::{PreparedSpatialMutation, SpatialStep};
 use crate::engine::vector::VectorIndexKey;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
@@ -55,6 +56,7 @@ pub(super) async fn publish<S: StorageEngine>(
         vector_lease,
         truncates,
         graph,
+        spatial,
     } = staged;
     // Every write of the block begins the history write first.
     let Some(mut history) = history else {
@@ -125,10 +127,11 @@ pub(super) async fn publish<S: StorageEngine>(
     if let Some(group) = group.as_mut() {
         changed |= stage_vector_primary(engine, &mut merged, group, vectors).await?;
     }
+    let mut removed = Vec::new();
     if !truncates.is_empty() {
         // A truncate stores no text history, so its ended text lives until the purge.
         let stamp = crate::engine::fts::manager::TextStamp::transient(history.ordinal());
-        super::truncate::commit::prepare(engine, &mut merged, &truncates, stamp).await?;
+        removed = super::truncate::commit::prepare(engine, &mut merged, &truncates, stamp).await?;
         changed = true;
     }
     if !graph.is_empty() {
@@ -136,6 +139,23 @@ pub(super) async fn publish<S: StorageEngine>(
         let GraphCommit { writes, steps } = graph.prepare_commit(engine).await?;
         merged.writes.extend(writes);
         merged.chain_finalizer(steps);
+        changed = true;
+    }
+    if !spatial.is_empty() || !removed.is_empty() {
+        // The live R-trees take the block's spatial writes once the batch
+        // commits, after the truncates of the block clear theirs.
+        let cleared: Vec<&str> = truncates
+            .iter()
+            .filter(|(_, marker)| marker.overlays != super::truncate::marker::Overlays::None)
+            .map(|(collection, _)| collection.as_str())
+            .collect();
+        let staged = StagedSpatial {
+            ordinal: history.ordinal(),
+            cleared: &cleared,
+            removed,
+            steps: spatial,
+        };
+        stage_spatial(engine, &mut merged, staged).await?;
         changed = true;
     }
     if let Some(group) = group {
@@ -231,6 +251,52 @@ async fn stage_vector_primary<S: StorageEngine>(
         let _ = (engine, &collection, &field, outbound, &merged);
     }
     Ok(changed)
+}
+
+/// The spatial writes a block stages for its COMMIT.
+struct StagedSpatial<'a> {
+    /// The ordinal every step stamps.
+    ordinal: i64,
+    /// The collections the block's truncates clear before the steps apply.
+    cleared: &'a [&'a str],
+    /// A removal for each source row the block's truncates remove.
+    removed: Vec<SpatialStep>,
+    steps: Vec<SpatialStep>,
+}
+
+/// Check the block's spatial writes against the live R-trees, after the
+/// block's truncates clear theirs, and join them to `merged`. The outbound
+/// entries of the truncates' removals and of the writes join in one order.
+async fn stage_spatial<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    merged: &mut OwnedSourceCommit<S, Vec<AnyPublication>>,
+    staged: StagedSpatial<'_>,
+) -> Result<(), LiteError> {
+    let StagedSpatial {
+        ordinal,
+        cleared,
+        mut removed,
+        steps,
+    } = staged;
+    let mut mutation = PreparedSpatialMutation::new(engine.spatial_handles(), ordinal);
+    for collection in cleared {
+        mutation.cleared_before(collection);
+    }
+    removed.extend(steps.iter().cloned());
+    mutation.stage(steps)?;
+    merged.writes.extend(mutation.take_writes()?);
+    let queues = engine.spatial_outbound_batches(&removed).await?;
+    #[cfg(not(target_arch = "wasm32"))]
+    merged.native_queues.extend(
+        queues
+            .into_iter()
+            .map(crate::storage::prepared_outbound::PreparedOutboundBatch::Native),
+    );
+    // Lite on wasm keeps no spatial outbound queue.
+    #[cfg(target_arch = "wasm32")]
+    drop(queues);
+    merged.chain_finalizer(Box::new(mutation));
+    Ok(())
 }
 
 /// An owned commit with no source of its own, for the other sources to join.

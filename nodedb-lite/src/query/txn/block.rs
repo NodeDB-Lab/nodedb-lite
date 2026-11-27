@@ -20,6 +20,7 @@ use tokio::sync::{MutexGuard, OwnedMutexGuard};
 use crate::engine::columnar::store::PreparedColumnarMutation;
 use crate::engine::fts::coordinator::{AdmissionRef, TextMutationPermit};
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
+use crate::engine::spatial::prepared::SpatialStep;
 use crate::engine::strict::prepared::StrictCandidate;
 use crate::engine::vector::VectorIndexKey;
 use crate::engine::vector::prepared_source::VectorPreparationLease;
@@ -99,6 +100,8 @@ pub(crate) struct BlockState {
     pub(crate) truncates: BTreeMap<String, TruncateMarker>,
     /// The CSR passes and edge history of the block's edge writes.
     pub(crate) graph: StagedGraph,
+    /// The R-tree changes of the block's spatial writes, in statement order.
+    pub(crate) spatial: Vec<SpatialStep>,
 }
 
 /// A savepoint copy of a block's staged state.
@@ -111,6 +114,7 @@ pub(crate) struct BlockCheckpoint {
     vectors: BTreeMap<VectorIndexKey, StagedVectors>,
     truncates: BTreeMap<String, TruncateMarker>,
     graph: StagedGraph,
+    spatial: Vec<SpatialStep>,
 }
 
 impl BlockState {
@@ -191,6 +195,7 @@ impl BlockState {
             vectors: self.vectors.clone(),
             truncates: self.truncates.clone(),
             graph: self.graph.clone(),
+            spatial: self.spatial.clone(),
         })
     }
 
@@ -231,11 +236,17 @@ impl BlockState {
         self.vectors = checkpoint.vectors.clone();
         self.truncates = checkpoint.truncates.clone();
         self.graph = checkpoint.graph.clone();
+        self.spatial = checkpoint.spatial.clone();
         Ok(())
     }
 
     /// Record a truncate of `collection`. A later truncate widens the marker.
+    /// A truncate that empties the R-tree entries drops every spatial write
+    /// the block staged before it on `collection`.
     pub(crate) fn mark_truncated(&mut self, collection: &str, marker: TruncateMarker) {
+        if marker.overlays != super::truncate::marker::Overlays::None {
+            self.spatial.retain(|step| step.collection != collection);
+        }
         match self.truncates.get_mut(collection) {
             Some(existing) => existing.merge(marker),
             None => {

@@ -269,6 +269,40 @@ async fn truncate_spatial_collection_empties_the_rtree() {
     assert_eq!(db.spatial_search_bbox(PLACES, LOCATION, &world).len(), 1);
 }
 
+/// A flushed R-tree checkpoint holds the entries a later TRUNCATE clears.
+/// The truncate removes their durable source rows in its own batch, so a
+/// reopen with no flush after it keeps the collection empty.
+#[tokio::test]
+async fn truncate_spatial_collection_holds_after_a_reopen_without_a_flush() {
+    let storage = PagedbStorageMem::open_in_memory()
+        .await
+        .expect("open_in_memory");
+    let config = nodedb_lite::LiteConfig {
+        auto_flush_ms: 0,
+        ..nodedb_lite::LiteConfig::default()
+    };
+    let world = BoundingBox::new(-180.0, -90.0, 180.0, 90.0);
+    {
+        let db = NodeDbLite::open_with_config(storage.clone(), config.clone())
+            .await
+            .expect("open");
+        put_place(&db, "p1", -0.1278, 51.5074).await;
+        put_place(&db, "p2", -0.09, 51.51).await;
+        db.flush().await.expect("flush");
+        run(&db, &format!("TRUNCATE {PLACES}")).await;
+        put_place(&db, "p9", -0.12, 51.5).await;
+        db.shutdown().await;
+    }
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .expect("reopen");
+    assert_eq!(
+        db.spatial_search_bbox(PLACES, LOCATION, &world).len(),
+        1,
+        "only the entry written after the truncate remains"
+    );
+}
+
 // ── Vector ───────────────────────────────────────────────────────────────────
 
 #[tokio::test]

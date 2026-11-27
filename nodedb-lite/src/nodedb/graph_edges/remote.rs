@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use nodedb_graph::GraphError;
 use nodedb_mem::ScopedMemory;
+#[cfg(not(target_arch = "wasm32"))]
 use nodedb_types::error::NodeDbResult;
 
 use crate::engine::crdt::CrdtEngine;
@@ -318,6 +319,7 @@ impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Replace adjacency from current remote rows while the collection's edge gate remains held.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn refresh_remote_edge_index(&self, collection: &str) -> NodeDbResult<()> {
         Ok(self
             .edge_unit_handles()

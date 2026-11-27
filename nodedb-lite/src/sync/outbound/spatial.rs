@@ -5,16 +5,19 @@
 //! Two [`DurableOutboundQueue`]s (one per op-kind) back this outbound:
 //! [`Namespace::SpatialInsertPending`] and [`Namespace::SpatialDeletePending`].
 //!
-//! # Staging + spill model (no `block_on`)
+//! # Source batches and the staging buffer
 //!
-//! `spatial_insert` and `spatial_delete` on `NodeDbLite` write no storage.
-//! They push to a bounded in-memory [`PendingQueue`] (staging buffer). The
-//! async `flush()` path drains the staging buffer and spills entries to the
-//! durable queues.
+//! `spatial_insert` and `spatial_delete` on `NodeDbLite`, the SQL spatial
+//! writes and the truncates prepare their entries in the write's own source
+//! batch. Inserts and deletes share one ID order across the two queues.
+//! [`stage_insert`](SpatialOutbound::stage_insert) and
+//! [`stage_delete`](SpatialOutbound::stage_delete) push to a bounded
+//! in-memory [`PendingQueue`] (staging buffer). The async `flush()` path
+//! spills staged entries to the durable queues in the same order.
 //!
 //! If the staging buffer reaches `STAGING_CAP` entries before the next flush,
-//! new enqueues are dropped with a `warn!` — the geometry is already durable
-//! in the local R-tree; Origin will see it on the next full catch-up.
+//! new enqueues are dropped with a `warn!`. Origin sees the change on the
+//! next full catch-up.
 //!
 //! The push transport calls [`drain_inserts`] / [`drain_deletes`] which reads
 //! from the durable queues. [`ack_insert_keys`] / [`ack_delete_keys`] delete
@@ -26,7 +29,7 @@ use std::sync::Arc;
 use nodedb_types::Namespace;
 use tokio::sync::Mutex;
 
-use super::durable_queue::{DurableOutboundQueue, PendingPayload};
+use super::durable_queue::DurableOutboundQueue;
 use super::queue::PendingQueue;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -223,28 +226,13 @@ impl<S: StorageEngine> SpatialOutbound<S> {
                 failed_inserts.push(entry);
                 continue;
             }
-            let persisted = async {
-                self.durable_inserts
-                    .prepare(1, |ids| {
-                        ids.iter()
-                            .map(|id| {
-                                let mut pending = entry.clone();
-                                pending.batch_id = *id;
-                                pending.encode()
-                            })
-                            .collect()
-                    })
-                    .await?
-                    .execute()
-                    .await
-            }
-            .await;
-            match persisted {
-                Ok(()) => {}
-                Err(e) => {
-                    failed_inserts.push(entry);
-                    backpressure = Some(e);
-                }
+            let operation = prepared::PendingSpatialOperation::Insert {
+                key: Vec::new(),
+                entry: entry.clone(),
+            };
+            if let Err(e) = self.spill(operation).await {
+                failed_inserts.push(entry);
+                backpressure = Some(e);
             }
         }
         for entry in failed_inserts.into_iter().rev() {
@@ -259,28 +247,13 @@ impl<S: StorageEngine> SpatialOutbound<S> {
                 failed_deletes.push(entry);
                 continue;
             }
-            let persisted = async {
-                self.durable_deletes
-                    .prepare(1, |ids| {
-                        ids.iter()
-                            .map(|id| {
-                                let mut pending = entry.clone();
-                                pending.batch_id = *id;
-                                pending.encode()
-                            })
-                            .collect()
-                    })
-                    .await?
-                    .execute()
-                    .await
-            }
-            .await;
-            match persisted {
-                Ok(()) => {}
-                Err(e) => {
-                    failed_deletes.push(entry);
-                    backpressure = Some(e);
-                }
+            let operation = prepared::PendingSpatialOperation::Delete {
+                key: Vec::new(),
+                entry: entry.clone(),
+            };
+            if let Err(e) = self.spill(operation).await {
+                failed_deletes.push(entry);
+                backpressure = Some(e);
             }
         }
         for entry in failed_deletes.into_iter().rev() {
@@ -291,6 +264,14 @@ impl<S: StorageEngine> SpatialOutbound<S> {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Persist one staged change in the shared insert and delete order.
+    async fn spill(&self, operation: prepared::PendingSpatialOperation) -> Result<(), LiteError> {
+        for batch in self.prepare_ordered(vec![operation]).await? {
+            batch.execute().await?;
+        }
+        Ok(())
     }
 
     /// Drain up to `limit` pending inserts in FIFO order, skipping in-flight
@@ -481,6 +462,9 @@ impl<S: StorageEngine> SpatialOutbound<S> {
 
 #[path = "spatial/payload.rs"]
 mod payload;
+#[path = "spatial/prepared.rs"]
+mod prepared;
+pub use prepared::{PendingSpatialOperation, merge_operations};
 
 #[cfg(test)]
 #[path = "spatial/tests.rs"]
@@ -489,3 +473,7 @@ mod tests;
 #[cfg(test)]
 #[path = "spatial/persistence_tests.rs"]
 mod persistence_tests;
+
+#[cfg(test)]
+#[path = "spatial/ordering_tests.rs"]
+mod ordering_tests;

@@ -128,6 +128,18 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
     /// Drop a collection after its durable catalog removal commits.
     pub async fn drop_collection(&self, name: &str) -> Result<(), LiteError> {
+        self.drop_collection_with(name, Vec::new(), ()).await
+    }
+
+    /// [`Self::drop_collection`] with `extra_writes` in the catalog
+    /// removal's batch. `publication` publishes after the catalog once the
+    /// batch commits.
+    pub(crate) async fn drop_collection_with<P: PreparedSourcePublication>(
+        &self,
+        name: &str,
+        extra_writes: Vec<WriteOp>,
+        publication: P,
+    ) -> Result<(), LiteError> {
         let catalog_lease = Arc::new(self.catalog_lease().await?);
         let collection_lease = self.preparation_lease(name).await?;
         let live = self.lookup(name)?;
@@ -143,7 +155,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             zerompk::to_msgpack_vec(&names).map_err(|error| LiteError::Serialization {
                 detail: error.to_string(),
             })?;
-        let writes = vec![
+        let mut writes = vec![
             WriteOp::Delete {
                 ns: Namespace::Columnar,
                 key: persist::state_key(name).into_bytes(),
@@ -162,16 +174,20 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 value: names_bytes,
             },
         ];
+        writes.extend(extra_writes);
         OwnedPreparedSource {
             storage: Arc::clone(&self.storage),
             registry: Arc::clone(&self.commits),
             writes,
-            publication: PreparedCatalog {
-                live: Arc::clone(&self.collections),
-                candidate,
-                _catalog: Arc::clone(&catalog_lease),
-                _collection: Some(collection_lease),
-            },
+            publication: (
+                PreparedCatalog {
+                    live: Arc::clone(&self.collections),
+                    candidate,
+                    _catalog: Arc::clone(&catalog_lease),
+                    _collection: Some(collection_lease),
+                },
+                publication,
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             queues: Vec::new(),
             guards: Vec::new(),

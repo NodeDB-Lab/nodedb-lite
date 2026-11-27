@@ -350,6 +350,70 @@ async fn upsert_and_delete_after_restart() {
     }
 }
 
+// ── Test 4b: Writes after the last flush survive a restart ──────────────────
+
+#[tokio::test]
+async fn spatial_writes_without_a_flush_survive_a_restart() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let path = dir.path().join("spatial_unflushed.db");
+    let config = nodedb_lite::LiteConfig {
+        auto_flush_ms: 0,
+        ..nodedb_lite::LiteConfig::default()
+    };
+
+    // One flushed entry, then an upsert, an insert and a delete that no
+    // flush covers.
+    {
+        let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+            .await
+            .expect("open storage");
+        let db = NodeDbLite::open_with_config(storage, config.clone())
+            .await
+            .expect("open db");
+        db.spatial_insert(COLLECTION, FIELD, "london", &wgs84(-0.1278, 51.5074))
+            .await
+            .expect("spatial_insert");
+        db.spatial_insert(COLLECTION, FIELD, "tokyo", &wgs84(139.6917, 35.6895))
+            .await
+            .expect("spatial_insert");
+        db.flush().await.expect("flush");
+        db.spatial_insert(COLLECTION, FIELD, "london", &wgs84(-25.0, -40.0))
+            .await
+            .expect("upsert");
+        db.spatial_insert(COLLECTION, FIELD, "nairobi", &wgs84(36.8219, -1.2921))
+            .await
+            .expect("insert");
+        db.spatial_delete(COLLECTION, FIELD, "tokyo")
+            .await
+            .expect("delete");
+        db.shutdown().await;
+    }
+
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("reopen storage");
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .expect("reopen db");
+    let everywhere = BoundingBox::new(-180.0, -90.0, 180.0, 90.0);
+    assert_eq!(
+        db.spatial_search_bbox(COLLECTION, FIELD, &everywhere).len(),
+        2,
+        "london and nairobi remain, tokyo is deleted"
+    );
+    assert!(
+        db.spatial_search_bbox(COLLECTION, FIELD, &europe_bbox())
+            .is_empty(),
+        "the upsert moved london out of Europe"
+    );
+    let south_atlantic = BoundingBox::new(-30.0, -50.0, -20.0, -30.0);
+    assert_eq!(
+        db.spatial_search_bbox(COLLECTION, FIELD, &south_atlantic)
+            .len(),
+        1
+    );
+}
+
 // ── Test 5: SRID-tagged geometries through SQL ───────────────────────────────
 
 const SITES: &str = "sites";

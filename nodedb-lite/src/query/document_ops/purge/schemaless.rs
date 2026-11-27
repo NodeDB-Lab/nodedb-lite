@@ -45,8 +45,16 @@ pub(crate) async fn purge_schemaless<S: StorageEngine>(
     let purged = stage_vector_removal(engine, &mut vectors, collection, id, ordinal).await?;
     let (history_writes, history_versions) =
         document_history_deletes(&*engine.storage, collection, id).await?;
-    let (derived, derived_writes, counts) =
-        PurgeDerived::prepare(engine, collection, id, true, purged.configured)?;
+    let spatial_sources =
+        crate::engine::spatial::source::document_deletes(&*engine.storage, collection, id).await?;
+    let (derived, derived_writes, counts) = PurgeDerived::prepare(
+        engine,
+        collection,
+        id,
+        true,
+        purged.configured,
+        spatial_sources,
+    )?;
     let mut source = history.prepare_purge(engine, collection)?;
     source.writes.extend(history_writes);
     source.writes.extend(derived_writes);

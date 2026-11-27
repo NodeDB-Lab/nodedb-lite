@@ -55,47 +55,6 @@ pub(crate) fn restart_identity_under<S: StorageEngine>(
     Ok(())
 }
 
-/// Empty every R-tree entry `collection` owns. Each removed entry is staged
-/// as a delete on the spatial outbound queue, the path `SpatialOp::Delete`
-/// takes, so Origin drops the same entries.
-pub(crate) fn clear_spatial<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-) -> Result<(), LiteError> {
-    let mut spatial = engine.spatial.lock().map_err(|_| LiteError::LockPoisoned)?;
-    clear_spatial_in(
-        &mut spatial,
-        #[cfg(not(target_arch = "wasm32"))]
-        engine.spatial_outbound.as_deref(),
-        collection,
-    );
-    Ok(())
-}
-
-/// [`clear_spatial`] over a held spatial index and its outbound queue.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn clear_spatial_in<S: StorageEngine>(
-    spatial: &mut crate::engine::spatial::SpatialIndexManager,
-    outbound: Option<&crate::sync::SpatialOutbound<S>>,
-    collection: &str,
-) {
-    let removed = spatial.truncate_collection(collection);
-    if let Some(q) = outbound {
-        for (field, doc_id) in &removed {
-            q.stage_delete(collection, field, doc_id);
-        }
-    }
-}
-
-/// [`clear_spatial`] over a held spatial index. Wasm keeps no outbound queue.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn clear_spatial_in(
-    spatial: &mut crate::engine::spatial::SpatialIndexManager,
-    collection: &str,
-) {
-    drop(spatial.truncate_collection(collection));
-}
-
 /// The message the planner refuses `TRUNCATE` on an array with. Reached
 /// only when a plan names the array engine directly.
 const ARRAY_REFUSAL: &str = "TRUNCATE is not supported on the array engine: \

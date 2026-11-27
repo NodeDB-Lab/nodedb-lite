@@ -268,10 +268,13 @@ fn checkpoint_restore_roundtrip() {
         );
     }
 
-    let checkpoints = mgr.checkpoint_all().expect("checkpoint");
+    let (checkpoints, documents, next_id) = mgr.checkpoint_data().expect("checkpoint");
     assert_eq!(checkpoints.len(), 1);
 
-    let restored = SpatialIndexManager::restore_all(&checkpoints, test_memory());
+    let mut restored = SpatialIndexManager::new(test_memory());
+    restored
+        .load_checkpoint(&checkpoints, documents, next_id)
+        .expect("restore");
     assert_eq!(restored.total_entries(), 50);
 
     let results = restored.search(

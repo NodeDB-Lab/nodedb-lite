@@ -7,14 +7,17 @@
 //! collection. Each step is a no-op on a collection the engine does not
 //! hold, so a repeated purge changes nothing.
 
+use std::sync::Arc;
+
 use nodedb_types::Namespace;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::spatial::prepared::PreparedSpatialMutation;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::{StorageEngine, WriteOp};
-use crate::storage::source_commit::PreparedSourcePublication;
+use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Drop `name`'s strict, columnar (with its timeseries and spatial
@@ -38,6 +41,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         name: &str,
     ) -> Result<(), LiteError> {
         let mut vectors_cleared = false;
+        // The R-tree entries and their source rows clear in the batch that
+        // removes the collection's rows, or with its metadata when no engine
+        // holds rows. A purge stages no delete for Origin, so the clear has
+        // no sync push.
+        let mut spatial = PreparedSpatialMutation::new(
+            self.spatial_handles(),
+            crate::runtime::next_system_ordinal(permit.ordinal_admission()),
+        );
+        drop(spatial.clear(self.storage.as_ref(), name).await?);
+        let mut spatial = Some(spatial);
         if self.strict.schema(name).is_some() {
             // The rows and every vector bucket of the collection commit in one batch.
             // The vector lease comes before the index DDL lock, as every vector source takes it.
@@ -50,6 +63,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             )
             .await?;
             let (vector_writes, publication, lease) = vectors.into_parts();
+            let mut rows_spatial = spatial.take();
+            let spatial_writes = match rows_spatial.as_mut() {
+                Some(mutation) => mutation.take_writes()?,
+                None => Vec::new(),
+            };
             let strict = &self.strict;
             let dropped = self
                 .indexes
@@ -60,12 +78,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     move || async move {
                         let mut ops = strict.drop_ops(name).await?;
                         ops.extend(vector_writes);
+                        ops.extend(spatial_writes);
                         Ok::<_, LiteError>(ops)
                     },
                 )
                 .await;
             match dropped {
-                Ok(()) => publication.publish(),
+                Ok(()) => {
+                    publication.publish();
+                    if let Some(mutation) = rows_spatial {
+                        mutation.publish();
+                    }
+                }
                 Err(error) => return Err(publication.abort(error)),
             }
             drop(lease);
@@ -73,16 +97,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             vectors_cleared = true;
         }
         if self.columnar.schema(name)?.is_some() {
-            self.columnar.drop_collection(name).await?;
+            match spatial.take() {
+                Some(mut mutation) => {
+                    let writes = mutation.take_writes()?;
+                    self.columnar
+                        .drop_collection_with(name, writes, mutation)
+                        .await?;
+                }
+                None => self.columnar.drop_collection(name).await?,
+            }
             self.remove_engine_collection_meta(name).await?;
         }
         self.timeseries
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .truncate_collection(name);
-        // Called on the R-tree directly: the truncate path stages deletes
-        // for Origin, and a purge sends none.
-        self.spatial
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
             .truncate_collection(name);
@@ -114,18 +140,34 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map_err(|_| LiteError::LockPoisoned)?
             .drop_collection(name)?;
 
-        self.storage
-            .batch_write(&[
-                WriteOp::Delete {
-                    ns: Namespace::Meta,
-                    key: format!("collection:{name}").into_bytes(),
-                },
-                WriteOp::Delete {
-                    ns: Namespace::Meta,
-                    key: crate::nodedb::collection::identity::declaration_marker_key(name),
-                },
-            ])
-            .await?;
+        let metadata = vec![
+            WriteOp::Delete {
+                ns: Namespace::Meta,
+                key: format!("collection:{name}").into_bytes(),
+            },
+            WriteOp::Delete {
+                ns: Namespace::Meta,
+                key: crate::nodedb::collection::identity::declaration_marker_key(name),
+            },
+        ];
+        match spatial {
+            Some(mut mutation) if !mutation.is_empty() => {
+                let mut writes = metadata;
+                writes.extend(mutation.take_writes()?);
+                OwnedPreparedSource {
+                    storage: Arc::clone(&self.storage),
+                    registry: Arc::clone(&self.fts_state.commits),
+                    writes,
+                    publication: mutation,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    queues: Vec::new(),
+                    guards: Vec::new(),
+                }
+                .execute()
+                .await?;
+            }
+            _ => self.storage.batch_write(&metadata).await?,
+        }
         Ok(())
     }
 }

@@ -7,6 +7,8 @@
 //!   single-statement truncate marks it;
 //! - the metric samples of each marked timeseries collection clear in a
 //!   candidate that joins the batch;
+//! - every spatial source row of each cleared collection leaves in the
+//!   batch, which marks the spatial checkpoint incomplete;
 //! - one publication clears the marked overlays. Every publication of the
 //!   batch publishes before its derived changes, so the block's own text
 //!   for rows it wrote after the truncate lands on the cleared index. Each
@@ -16,7 +18,6 @@
 //! bytes and each `RESTART IDENTITY` sequence restarts.
 
 use std::collections::BTreeMap;
-use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::OwnedMutexGuard;
@@ -24,6 +25,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::engine::fts::FtsState;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::spatial::SpatialIndexManager;
+use crate::engine::spatial::prepared::{SpatialStep, removals};
 use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
@@ -43,14 +45,19 @@ pub(crate) struct Retired {
 }
 
 /// Join the batch parts of `truncates` to `merged`. Each cleared text ends at `stamp`.
+///
+/// Returns a removal step for each spatial source row the batch removes.
+/// The caller queues their deletes for Origin in the same batch, in one
+/// order with the block's spatial writes.
 pub(crate) async fn prepare<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     merged: &mut OwnedSourceCommit<S, Vec<AnyPublication>>,
     truncates: &BTreeMap<String, TruncateMarker>,
     stamp: TextStamp,
-) -> Result<(), LiteError> {
+) -> Result<Vec<SpatialStep>, LiteError> {
+    let mut removed = Vec::new();
     if truncates.is_empty() {
-        return Ok(());
+        return Ok(removed);
     }
     merged
         .writes
@@ -60,7 +67,6 @@ pub(crate) async fn prepare<S: StorageEngine>(
         .filter(|(_, marker)| marker.metric)
         .map(|(collection, _)| collection)
         .collect();
-    let publications = merged.publication.get_or_insert_with(Vec::new);
     if !metric.is_empty() {
         let mut native = PreparedTimeseriesMutation::prepare(
             Arc::clone(&engine.timeseries),
@@ -73,7 +79,10 @@ pub(crate) async fn prepare<S: StorageEngine>(
         merged
             .writes
             .extend(native.source_writes(Arc::clone(&engine.governor))?);
-        publications.push(AnyPublication::new(native));
+        merged
+            .publication
+            .get_or_insert_with(Vec::new)
+            .push(AnyPublication::new(native));
     }
     let clears: Vec<(String, Overlays)> = truncates
         .iter()
@@ -81,17 +90,30 @@ pub(crate) async fn prepare<S: StorageEngine>(
         .map(|(collection, marker)| (collection.clone(), marker.overlays))
         .collect();
     if !clears.is_empty() {
-        publications.push(AnyPublication::new(OverlayClear {
-            spatial: Arc::clone(&engine.spatial),
-            #[cfg(not(target_arch = "wasm32"))]
-            outbound: engine.spatial_outbound.clone(),
-            fts: Arc::clone(&engine.fts_state),
-            clears,
-            stamp,
-            storage: PhantomData::<fn() -> S>,
-        }));
+        // Every spatial source row of a cleared collection leaves in the batch.
+        for (collection, _) in &clears {
+            let deletes = crate::engine::spatial::source::collection_deletes(
+                engine.storage.as_ref(),
+                collection,
+            )
+            .await?;
+            removed.extend(removals(&deletes));
+            merged.writes.extend(deletes);
+        }
+        merged
+            .writes
+            .push(crate::engine::spatial::trust::incomplete_op()?);
+        merged
+            .publication
+            .get_or_insert_with(Vec::new)
+            .push(AnyPublication::new(OverlayClear {
+                spatial: Arc::clone(&engine.spatial),
+                fts: Arc::clone(&engine.fts_state),
+                clears,
+                stamp,
+            }));
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Apply the effects of `truncates` that follow a durable batch.
@@ -121,38 +143,28 @@ pub(crate) async fn finish<S: StorageEngine>(
 }
 
 /// The publication that clears the overlays of every truncated collection.
-struct OverlayClear<S: StorageEngine> {
+/// The R-tree clear queues no delete: the batch queued one for each
+/// removed source row.
+struct OverlayClear {
     spatial: Arc<Mutex<SpatialIndexManager>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    outbound: Option<Arc<crate::sync::SpatialOutbound<S>>>,
     fts: Arc<FtsState>,
     clears: Vec<(String, Overlays)>,
     /// The stamp each cleared text ends at.
     stamp: TextStamp,
-    /// The storage engine of the outbound queue, named on every target.
-    storage: PhantomData<fn() -> S>,
 }
 
-impl<S: StorageEngine> PreparedSourcePublication for OverlayClear<S> {
+impl PreparedSourcePublication for OverlayClear {
     fn publish(self) {
         let Self {
             spatial,
-            #[cfg(not(target_arch = "wasm32"))]
-            outbound,
             fts,
             clears,
             stamp,
-            storage: _,
         } = self;
         {
             let mut spatial = spatial.lock_or_recover();
             for (collection, _) in &clears {
-                crate::query::truncate::clear_spatial_in(
-                    &mut spatial,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    outbound.as_deref(),
-                    collection,
-                );
+                spatial.clear_collection(collection);
             }
         }
         let text: Vec<&String> = clears

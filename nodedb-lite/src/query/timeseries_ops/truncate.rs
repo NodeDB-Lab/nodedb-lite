@@ -42,17 +42,31 @@ async fn truncate_admitted<S: StorageEngine>(
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
     let end = TruncateMode::Now.resolve(permit.ordinal_admission());
-    truncate_source(engine, collection, end).await?;
+    let spatial =
+        crate::query::spatial_ops::writes::prepare_clear(engine, permit, collection).await?;
+    truncate_source(engine, collection, end, spatial).await?;
     columnar_ops::writes::clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }
 
 /// Commit both native source snapshots before publishing either candidate.
+///
+/// `spatial`, the clear of the collection's R-tree entries, commits in the
+/// same batch as the columnar rows, or as the metric samples of a
+/// collection with no columnar schema.
 pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     end: TruncateEnd,
+    spatial: crate::query::spatial_ops::writes::PreparedClear<S>,
 ) -> Result<(), LiteError> {
+    let crate::query::spatial_ops::writes::PreparedClear {
+        mutation: mut spatial,
+        queues,
+    } = spatial;
+    // Lite on wasm keeps no spatial outbound queue.
+    #[cfg(target_arch = "wasm32")]
+    drop(queues);
     use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
     use crate::storage::source_commit::OwnedPreparedSource;
     use std::sync::Arc;
@@ -67,13 +81,14 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
         let _retirement_lease = columnar.retain_lease();
         let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
         writes.extend(columnar.source_writes(collection)?);
+        writes.extend(spatial.take_writes()?);
         OwnedPreparedSource {
             storage: Arc::clone(&engine.storage),
             registry: Arc::clone(&engine.fts_state.commits),
             writes,
-            publication: (native, columnar),
+            publication: ((native, columnar), spatial),
             #[cfg(not(target_arch = "wasm32"))]
-            queues: Vec::new(),
+            queues,
             guards: Vec::new(),
         }
         .execute()
@@ -83,15 +98,21 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
             .retire_truncated_segments(collection, &retired)
             .await?;
     } else {
-        native
-            .commit(
-                Arc::clone(&engine.storage),
-                Arc::clone(&engine.fts_state.commits),
-                #[cfg(not(target_arch = "wasm32"))]
-                Vec::new(),
-                Arc::clone(&engine.governor),
-            )
-            .await?;
+        // The metric samples and the spatial clear commit in one batch.
+        engine.fts_state.commits.check_available()?;
+        let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
+        writes.extend(spatial.take_writes()?);
+        OwnedPreparedSource {
+            storage: Arc::clone(&engine.storage),
+            registry: Arc::clone(&engine.fts_state.commits),
+            writes,
+            publication: (native, spatial),
+            #[cfg(not(target_arch = "wasm32"))]
+            queues,
+            guards: Vec::new(),
+        }
+        .execute()
+        .await?;
     }
     Ok(())
 }

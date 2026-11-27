@@ -121,8 +121,8 @@ async fn run_plans<S: StorageEngine>(
 /// Refuse `plan` unless every write in it stages into a block.
 ///
 /// Reads of every engine run. Writes stage through the document unit, the
-/// vector-primary statements, the edge units, the KV statements and the
-/// truncate markers. A KV write that cannot stage refuses itself when it
+/// vector-primary statements, the edge units, the KV statements, the
+/// spatial writes and the truncate markers. A KV write that cannot stage refuses itself when it
 /// runs, and the batch then drops every staged write.
 fn admit(plan: &PhysicalPlan) -> Result<(), LiteError> {
     let staged = match plan {
@@ -153,7 +153,8 @@ fn admit(plan: &PhysicalPlan) -> Result<(), LiteError> {
                 | GraphOp::NodeEdgeGuard { .. }
                 | GraphOp::NodePresenceGuard { .. }
         ),
-        PhysicalPlan::Kv(_) | PhysicalPlan::Query(_) => true,
+        // A spatial write stages into the block. A spatial scan reads.
+        PhysicalPlan::Kv(_) | PhysicalPlan::Query(_) | PhysicalPlan::Spatial(_) => true,
         PhysicalPlan::Columnar(op) => matches!(
             op,
             ColumnarOp::Scan { .. }
@@ -210,6 +211,7 @@ fn plan_label(plan: &PhysicalPlan) -> &'static str {
         PhysicalPlan::Crdt(_) => "CrdtOp",
         PhysicalPlan::Query(_) => "QueryOp",
         PhysicalPlan::Meta(_) => "MetaOp",
+        PhysicalPlan::Spatial(_) => "SpatialOp",
         _ => "of another engine",
     }
 }

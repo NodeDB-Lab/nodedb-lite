@@ -109,8 +109,17 @@ pub(crate) async fn purge_strict<S: StorageEngine>(
         crate::runtime::next_system_ordinal(permit.ordinal_admission()),
     )
     .await?;
-    let (derived, derived_writes, counts) =
-        PurgeDerived::prepare(engine, collection, &doc_id, false, purged.configured)?;
+    let spatial_sources =
+        crate::engine::spatial::source::document_deletes(&*engine.storage, collection, &doc_id)
+            .await?;
+    let (derived, derived_writes, counts) = PurgeDerived::prepare(
+        engine,
+        collection,
+        &doc_id,
+        false,
+        purged.configured,
+        spatial_sources,
+    )?;
     let outcome = PurgeOutcome {
         document: removed.is_some(),
         history_versions,

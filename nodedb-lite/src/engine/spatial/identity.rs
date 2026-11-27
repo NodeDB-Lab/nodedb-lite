@@ -14,6 +14,13 @@ const ROOT: &[u8] = b"\xFFspa";
 const DOCMAP_PREFIX: &[u8] = b"spatial:docmap:";
 const TREE_PREFIX: &[u8] = b"spatial:rtree:";
 
+/// The key ranges of the checkpoint records. The source rows sit between
+/// them, so a checkpoint scan never reads them.
+pub(super) const CHECKPOINT_RANGES: [(&[u8], Option<&[u8]>); 2] = [
+    (b"", Some(super::source::SOURCE_PREFIX)),
+    (super::source::SOURCE_END, None),
+];
+
 pub(super) enum StoredKey {
     Catalog,
     NextId,

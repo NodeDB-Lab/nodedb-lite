@@ -12,7 +12,7 @@ use crate::engine::columnar::{TruncateEnd, TruncateMode};
 use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::truncate::{clear_spatial, truncated};
+use crate::query::truncate::truncated;
 use crate::storage::engine::StorageEngine;
 
 /// Clear a columnar, timeseries, or spatial collection while keeping it
@@ -50,12 +50,16 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
         return Err(LiteError::collection_not_found("columnar", collection));
     }
     let end = mode.resolve(permit.ordinal_admission());
-    crate::query::timeseries_ops::truncate::truncate_source(engine, collection, end).await?;
+    let spatial =
+        crate::query::spatial_ops::writes::prepare_clear(engine, permit, collection).await?;
+    crate::query::timeseries_ops::truncate::truncate_source(engine, collection, end, spatial)
+        .await?;
     clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }
 
-/// Clear spatial and text indexes for `collection` after source publication.
+/// Clear the text indexes of `collection` after source publication. The
+/// R-tree entries clear in the truncate's own batch.
 ///
 /// A truncate that closes its rows at an ordinal ends every text there. The
 /// ended text keeps no history and lives until the purge. A truncate that
@@ -65,7 +69,6 @@ pub(crate) fn clear_overlays<S: StorageEngine>(
     collection: &str,
     end: TruncateEnd,
 ) -> Result<(), LiteError> {
-    clear_spatial(engine, collection)?;
     {
         let mut manager = engine
             .fts_state

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Spatial cold recovery from applied CRDT fields.
+//! Spatial recovery from durable source rows and applied CRDT fields.
 
 use nodedb_types::geometry::SridGeometry;
 
@@ -11,24 +11,42 @@ use crate::{
 };
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Rebuild spatial indices from CRDT state (cold start fallback).
+    /// Rebuild every spatial index from the durable spatial source rows,
+    /// then from CRDT state (cold start fallback).
     ///
-    /// Scans all collections for geometry-valued fields and indexes them.
-    /// Called when checkpoint restore produces empty spatial indices.
+    /// Every live entry of a committed spatial write has a source row. Each
+    /// row indexes at the ordinal of the write that stored it. The rebuild
+    /// keeps no ended entry, so a read at a cut before the reopen finds only
+    /// the entries that are live at the reopen.
     ///
-    /// A field holds a geometry in any stored form: native, a GeoJSON
-    /// string, or a GeoJSON object.
+    /// The CRDT pass scans all collections for geometry-valued fields. A
+    /// field holds a geometry in any stored form: native, a GeoJSON string,
+    /// or a GeoJSON object. A field a source row already indexed for the
+    /// document keeps that entry.
     ///
     /// A document write never runs the index SRID check, so a stored value
     /// can name an undefined SRID or a second SRID in one field. No index
     /// ever held such a value. The rebuild skips it and logs the document.
     ///
-    /// A row that does not read as a document fails the rebuild.
-    pub(crate) fn rebuild_spatial_indices(&self) -> Result<(), LiteError> {
+    /// A source row that does not decode or index fails the rebuild. A row
+    /// that does not read as a document fails the rebuild.
+    pub(crate) async fn rebuild_spatial_indices(&self) -> Result<(), LiteError> {
         let crs = self.query_engine.crs_context();
+        let rows = crate::engine::spatial::source::read_all(self.storage.as_ref()).await?;
         let crdt = self.crdt.lock_or_recover();
         let collections = crdt.collection_names();
         let mut spatial = self.spatial.lock_or_recover();
+        spatial.clear_all();
+        for row in &rows {
+            spatial.index_document(
+                &row.collection,
+                &row.field,
+                &row.doc_id,
+                &row.geometry,
+                &crs,
+                row.ordinal,
+            )?;
+        }
 
         for collection in &collections {
             if crate::nodedb::collection::is_reserved_collection(collection) {
@@ -41,6 +59,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 };
                 let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val)?;
                 for (field, value) in &doc.fields {
+                    if spatial.has_document(collection, field, id) {
+                        continue;
+                    }
                     let indexed = SridGeometry::from_value(value, &crs)
                         .map_err(LiteError::from)
                         .and_then(|geom| match geom {

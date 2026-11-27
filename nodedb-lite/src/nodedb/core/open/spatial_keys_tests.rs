@@ -211,7 +211,7 @@ async fn completed_empty_spatial_checkpoint_suppresses_source_geometry_rebuild()
         Value::String(r#"{"type":"Point","coordinates":[12.0,13.0]}"#.into()),
     );
     db.document_put("source", document).await.unwrap();
-    db.rebuild_spatial_indices().expect("spatial rebuild");
+    db.rebuild_spatial_indices().await.expect("spatial rebuild");
     let bounds = BoundingBox::new(11.0, 12.0, 13.0, 14.0);
     assert_eq!(db.spatial_search_bbox("source", "point", &bounds).len(), 1);
     db.flush().await.unwrap();

@@ -4,9 +4,9 @@
 
 use nodedb_types::error::NodeDbResult;
 
+use crate::engine::spatial::prepared::SpatialStep;
 use crate::nodedb::core::types::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
-use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -21,10 +21,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// Fails with a data exception when the field's index holds another
     /// SRID, or when no CRS defines the geometry's SRID. A refused insert
-    /// changes no index and stages no sync entry.
+    /// writes nothing and changes no index.
     ///
-    /// The insert waits for write admission and stamps its entry with an
-    /// ordinal drawn under it.
+    /// The insert waits for write admission and commits its source row and
+    /// its sync entry in one batch. The index takes the entry once the batch
+    /// commits, stamped with an ordinal drawn under the admission.
     pub async fn spatial_insert(
         &self,
         collection: &str,
@@ -34,24 +35,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         crate::nodedb::collection::check_user_collection(collection)?;
         self.require_writable("spatial_insert")?;
-        let permit = self.fts_state.admit_exclusive().await?;
-        let ordinal = next_system_ordinal(permit.ordinal_admission());
-        let crs = self.query_engine.crs_context();
-        let mut spatial = self.spatial.lock_or_recover();
-        spatial.index_document(collection, field, doc_id, geometry, &crs, ordinal)?;
-        drop(spatial);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(q) = &self.spatial_outbound {
-            q.stage_insert(collection, field, doc_id, geometry);
-        }
-        Ok(())
+        let step = SpatialStep::put(collection, field, doc_id, geometry.clone());
+        self.write_spatial_steps(vec![step]).await
     }
 
     /// Remove a document's geometry from the spatial index. A read-only
     /// database refuses the delete.
     ///
-    /// The delete waits for write admission and ends the entry at an
-    /// ordinal drawn under it.
+    /// The delete waits for write admission and commits the removal of its
+    /// source row and its sync entry in one batch. The index ends the entry
+    /// once the batch commits, at an ordinal drawn under the admission.
     pub async fn spatial_delete(
         &self,
         collection: &str,
@@ -60,16 +53,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         crate::nodedb::collection::check_user_collection(collection)?;
         self.require_writable("spatial_delete")?;
-        let permit = self.fts_state.admit_exclusive().await?;
-        let ordinal = next_system_ordinal(permit.ordinal_admission());
-        let mut spatial = self.spatial.lock_or_recover();
-        spatial.remove_document(collection, field, doc_id, ordinal);
-        drop(spatial);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(q) = &self.spatial_outbound {
-            q.stage_delete(collection, field, doc_id);
-        }
-        Ok(())
+        let step = SpatialStep::remove(collection, field, doc_id);
+        self.write_spatial_steps(vec![step]).await
+    }
+
+    /// Commit `steps` as one spatial write under a new write admission.
+    async fn write_spatial_steps(&self, steps: Vec<SpatialStep>) -> NodeDbResult<()> {
+        let guard = self.fts_state.admit_mutation().await?;
+        let result = crate::query::spatial_ops::writes::write_spatial(
+            &self.query_engine,
+            guard.permit(),
+            steps,
+        )
+        .await;
+        guard.finish(result).map_err(Into::into)
     }
 
     /// Bounding-box range search: returns all doc entry IDs whose bbox

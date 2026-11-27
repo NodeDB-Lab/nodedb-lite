@@ -215,6 +215,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             spatial_next_id,
         )
         .await?;
+        // The spatial checkpoint is stored. A fenced database keeps it untrusted.
+        if self.fts_state.commits.check_available().is_ok() {
+            crate::engine::spatial::trust::persist_complete(self.storage.as_ref())
+                .await
+                .map_err(NodeDbError::from)?;
+        }
 
         // ── Persist FTS indices (separate batch — potentially large) ──
         // Serialize is synchronous (no I/O); do it inside the lock so we don't

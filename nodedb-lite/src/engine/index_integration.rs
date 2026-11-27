@@ -9,11 +9,9 @@
 //! (HNSW indices, spatial manager, text indices) — the same indexes used
 //! by schemaless document collections.
 //!
-//! Callers: `NodeDbLite` indexes a row's geometries in the same spatial
-//! guard as their SRID check, so the stored row and the R-tree never
-//! disagree during ordinary indexed writes. Strict inserts use
-//! `PendingGeometries`. Columnar writes use a prepared source candidate
-//! and `PendingGeometryPatch` inside owned work. A columnar write's text
+//! Callers: `NodeDbLite` stages a row's R-tree changes in the row's own
+//! commit through `PreparedSpatialMutation`. The SRID check runs before the
+//! batch, and the live R-tree changes after it. A columnar write's text
 //! columns follow the write through `index_row_text`. A strict write commits
 //! its derived text in the row's own batch. A columnar write stages its vector
 //! columns with `stage_row_vectors` into the row's own commit. A strict write
@@ -145,71 +143,6 @@ pub(crate) fn store_with_geometries<T>(
     Ok(stored)
 }
 
-/// The spatial entries of a row indexed before its row is stored. Dropped
-/// before [`Self::keep`], it removes them, so a row write that fails or is
-/// cancelled leaves no entry behind.
-pub(crate) struct PendingGeometries<'a> {
-    spatial: &'a Mutex<SpatialIndexManager>,
-    collection: &'a str,
-    row_id: &'a str,
-    fields: Vec<&'a str>,
-    /// The ordinal the entries start at. A removal at it keeps no history.
-    ordinal: i64,
-}
-
-impl<'a> PendingGeometries<'a> {
-    /// Index `geometries` of the row `row_id` ahead of its write, as
-    /// [`index_geometries`] does. The SRID check and the entries take one
-    /// guard, so every later writer sees the entries.
-    ///
-    /// The caller must hold the row's primary key absent, so no stored row
-    /// owns an entry the index replaces. The entries stamp `ordinal`, the
-    /// row write's system-time ordinal.
-    pub(crate) fn index(
-        collection: &'a str,
-        row_id: &'a str,
-        geometries: &[(&'a str, SridGeometry)],
-        spatial: &'a Mutex<SpatialIndexManager>,
-        crs: &CrsContext<'_>,
-        ordinal: i64,
-    ) -> Result<Self, LiteError> {
-        if !geometries.is_empty() {
-            index_geometries(
-                collection,
-                row_id,
-                geometries,
-                &mut spatial.lock_or_recover(),
-                crs,
-                ordinal,
-            )?;
-        }
-        Ok(Self {
-            spatial,
-            collection,
-            row_id,
-            fields: geometries.iter().map(|(field, _)| *field).collect(),
-            ordinal,
-        })
-    }
-
-    /// Keep the entries: the row is stored.
-    pub(crate) fn keep(mut self) {
-        self.fields.clear();
-    }
-}
-
-impl Drop for PendingGeometries<'_> {
-    fn drop(&mut self) {
-        if self.fields.is_empty() {
-            return;
-        }
-        let mut spatial = self.spatial.lock_or_recover();
-        for field in &self.fields {
-            spatial.remove_document(self.collection, field, self.row_id, self.ordinal);
-        }
-    }
-}
-
 /// The geometries of a row's GEOMETRY columns, with their column names,
 /// each in an SRID `crs` defines. A value that holds no geometry is
 /// skipped.
@@ -327,28 +260,6 @@ pub(crate) fn deindex_row_text(
 ) -> Result<(), LiteError> {
     fts.lock_or_recover()
         .remove_document_fields_at(collection, row_id, stamp)
-}
-
-/// Remove the R-tree entry of every GEOMETRY column of the row `row_id`.
-/// Each entry ends at `ordinal`, the system-time ordinal of the delete.
-pub(crate) fn deindex_row_geometries(
-    collection: &str,
-    row_id: &str,
-    columns: &[nodedb_types::columnar::ColumnDef],
-    spatial: &Mutex<SpatialIndexManager>,
-    ordinal: i64,
-) {
-    let mut fields = columns
-        .iter()
-        .filter(|col| matches!(col.column_type, ColumnType::Geometry))
-        .peekable();
-    if fields.peek().is_none() {
-        return;
-    }
-    let mut spatial = spatial.lock_or_recover();
-    for col in fields {
-        spatial.remove_document(collection, &col.name, row_id, ordinal);
-    }
 }
 
 /// A public display label from primary-key values in schema order.
