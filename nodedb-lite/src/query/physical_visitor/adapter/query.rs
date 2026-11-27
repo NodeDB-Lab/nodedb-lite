@@ -24,14 +24,13 @@ use crate::query::query_ops::{
         sort_merge::{SortMergeSpec, execute_sort_merge_join},
         spec::{CollectionSide, JoinSpec},
     },
-    lateral_loop::{LateralLoopSpec, execute_lateral_loop},
-    lateral_top_k::{LateralTopKSpec, execute_lateral_top_k},
     recursive_scan::{RecursiveScanSpec, execute_recursive_scan},
     recursive_value::{RecursiveValueSpec, execute_recursive_value},
 };
 use crate::storage::engine::StorageEngine;
 
 use super::LitePhysicalFut;
+use super::lateral;
 use super::policy::deny_policy;
 use super::query_unsupported as unsupported;
 
@@ -415,44 +414,28 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             lateral_alias,
             projection,
             join_filters,
+            on_subqueries,
             left_join,
             inner_system_time,
-        } => {
-            let jf = join_filters.clone();
-            let op_clone = outer_plan.as_ref().clone();
-            let icomp = inner_computed.clone();
-            let oa = outer_alias.clone();
-            let ic = inner_collection.clone();
-            let inf = inner_filters.clone();
-            let iob = inner_order_by.clone();
-            let inner_scope = *inner_system_time;
-            let il = *inner_limit;
-            let ck = correlation_keys.clone();
-            let la = lateral_alias.clone();
-            let proj = projection.clone();
-            let lj = *left_join;
-            Ok(Box::pin(async move {
-                execute_lateral_top_k(
-                    engine,
-                    &op_clone,
-                    LateralTopKSpec {
-                        outer_alias: &oa,
-                        inner_collection: ic.as_str(),
-                        inner_filters: &inf,
-                        inner_order_by: &iob,
-                        inner_limit: il,
-                        inner_computed: &icomp,
-                        correlation_keys: &ck,
-                        lateral_alias: &la,
-                        projection: &proj,
-                        join_filters: &jf,
-                        left_join: lj,
-                    },
-                    inner_scope,
-                )
-                .await
-            }))
-        }
+        } => Ok(lateral::top_k(
+            engine,
+            lateral::TopKOp {
+                outer_plan,
+                outer_alias,
+                inner_collection,
+                inner_filters,
+                inner_order_by,
+                inner_limit,
+                inner_computed,
+                correlation_keys,
+                lateral_alias,
+                projection,
+                join_filters,
+                on_subqueries,
+                left_join,
+                inner_system_time,
+            },
+        )),
 
         QueryOp::LateralLoop {
             outer_plan,
@@ -466,46 +449,29 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             lateral_alias,
             projection,
             join_filters,
+            on_subqueries,
             left_join,
             outer_row_cap,
             inner_system_time,
-        } => {
-            let jf = join_filters.clone();
-            let iob = inner_order_by.clone();
-            let il = *inner_limit;
-            let icomp = inner_computed.clone();
-            let inner_scope = *inner_system_time;
-            let op_clone = outer_plan.as_ref().clone();
-            let oa = outer_alias.clone();
-            let ic = inner_collection.clone();
-            let inf = inner_filters.clone();
-            let cp = correlation_predicates.clone();
-            let la = lateral_alias.clone();
-            let proj = projection.clone();
-            let lj = *left_join;
-            let orc = *outer_row_cap;
-            Ok(Box::pin(async move {
-                execute_lateral_loop(
-                    engine,
-                    &op_clone,
-                    LateralLoopSpec {
-                        outer_alias: &oa,
-                        inner_collection: ic.as_str(),
-                        inner_filters: &inf,
-                        inner_order_by: &iob,
-                        inner_limit: il,
-                        inner_computed: &icomp,
-                        correlation_predicates: &cp,
-                        lateral_alias: &la,
-                        projection: &proj,
-                        join_filters: &jf,
-                        left_join: lj,
-                        outer_row_cap: orc,
-                    },
-                    inner_scope,
-                )
-                .await
-            }))
-        }
+        } => Ok(lateral::nested_loop(
+            engine,
+            lateral::LoopOp {
+                outer_plan,
+                outer_alias,
+                inner_collection,
+                inner_filters,
+                inner_order_by,
+                inner_limit,
+                inner_computed,
+                correlation_predicates,
+                lateral_alias,
+                projection,
+                join_filters,
+                on_subqueries,
+                left_join,
+                outer_row_cap,
+                inner_system_time,
+            },
+        )),
     }
 }

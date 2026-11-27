@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
-use nodedb_physical::physical_plan::PhysicalPlan;
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_physical::physical_plan::query::JoinProjection;
+use nodedb_physical::physical_plan::{LateralOnSubquery, PhysicalPlan};
 use nodedb_query::scan_filter::FilterOp;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::SystemTimeScope;
@@ -27,6 +27,7 @@ use crate::query::query_ops::lateral_columns::{
     InnerColumns, decode_inner_computed, extend_inner_row,
 };
 use crate::query::query_ops::lateral_inner_order::sort_inner_rows;
+use crate::query::query_ops::lateral_on::{SqlOnSubquery, physical_on_tests, sql_on_tests};
 use nodedb_sql::types::SqlPlan;
 
 use crate::storage::engine::StorageEngine;
@@ -50,6 +51,8 @@ pub struct LateralTopKSpec<'a> {
     /// The ON predicate over each merged row, as msgpack `ScanFilter`s keyed
     /// by qualified field. An empty slice keeps every row.
     pub join_filters: &'a [u8],
+    /// The ON subqueries each merged row passes after `join_filters`.
+    pub on_subqueries: &'a [LateralOnSubquery],
     pub left_join: bool,
 }
 
@@ -69,6 +72,8 @@ pub(crate) struct LateralTopKSqlSpec<'a> {
     pub inner_columns: Option<&'a InnerColumns>,
     /// The ON predicate over each merged row, keyed by qualified field.
     pub join_filters: &'a [ScanFilter],
+    /// The ON subqueries each merged row passes after `join_filters`.
+    pub on_subqueries: &'a [SqlOnSubquery],
     pub left_join: bool,
 }
 
@@ -106,6 +111,7 @@ pub(crate) async fn lateral_top_k_rows<S: StorageEngine>(
         lateral_alias,
         inner_columns,
         join_filters,
+        on_subqueries,
         left_join,
     } = spec;
     let outer_result = engine
@@ -132,6 +138,7 @@ pub(crate) async fn lateral_top_k_rows<S: StorageEngine>(
     } else {
         inner_rows_at(engine, inner_collection, inner_system_time).await?
     };
+    let on_tests = sql_on_tests(engine, context.clone(), on_subqueries).await?;
     let crs = engine.crs_context();
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
@@ -159,7 +166,7 @@ pub(crate) async fn lateral_top_k_rows<S: StorageEngine>(
                 None => inner_row,
             };
             let merged = merge_rows(&prefixed, &prefix_row(&shown, lateral_alias), None);
-            if passes_on(&merged, join_filters, &crs)? {
+            if passes_on(&merged, join_filters, &crs)? && on_tests.pass(&merged, &crs)? {
                 joined = true;
                 output.push(merged);
             }
@@ -234,6 +241,7 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
         lateral_alias,
         projection,
         join_filters,
+        on_subqueries,
         left_join,
     } = spec;
     let outer_rows = execute_nested_plan(engine, outer_plan).await?;
@@ -247,6 +255,7 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
         inner_limit
     };
     let (_, inner_all) = inner_rows_at(engine, inner_collection, inner_scope).await?;
+    let on_tests = physical_on_tests(engine, on_subqueries).await?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
@@ -284,7 +293,7 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
             extend_inner_row(&mut inner_row, outer_row, outer_alias, &computed, &crs)?;
             let inner_prefixed = prefix_row(&inner_row, lateral_alias);
             let merged = merge_rows(&outer_prefixed, &inner_prefixed, None);
-            if passes_on(&merged, &on, &crs)? {
+            if passes_on(&merged, &on, &crs)? && on_tests.pass(&merged, &crs)? {
                 joined = true;
                 output.push(merged);
             }

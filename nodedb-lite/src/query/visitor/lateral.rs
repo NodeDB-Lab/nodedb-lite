@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_sql::types::LateralOnSubquery;
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::query::SortKey;
@@ -17,6 +18,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::expr_convert::convert_sql_expr_qualified;
 use crate::query::query_ops::lateral_columns::{InnerColumns, unpruned_scan};
+use crate::query::query_ops::lateral_on::{SqlOnSubquery, on_test};
 use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::storage::engine::StorageEngine;
 
@@ -46,6 +48,22 @@ fn on_predicate(join_filters: &[Filter]) -> Result<Vec<ScanFilter>, LiteError> {
     super::join_predicate::compile(join_filters, &|key: &str| Ok(key.to_string()))
 }
 
+/// The ON subqueries of a `JOIN LATERAL`, each scalar comparison compiled
+/// over the merged row as the ON predicate is.
+fn on_subquery_tests(on_subqueries: &[LateralOnSubquery]) -> Result<Vec<SqlOnSubquery>, LiteError> {
+    on_subqueries
+        .iter()
+        .map(|on| {
+            Ok(SqlOnSubquery {
+                plan: on.plan.clone(),
+                keys: on.keys.clone(),
+                test: on_test(&on.kind),
+                comparisons: on_predicate(&on.filters)?,
+            })
+        })
+        .collect()
+}
+
 // ── LateralTopK ───────────────────────────────────────────────────────────────
 
 /// Execute `SqlPlan::LateralTopK` with the statement's lexical row bindings.
@@ -67,6 +85,7 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
         lateral_alias,
         projection,
         join_filters,
+        on_subqueries,
         left_join,
         temporal,
     } = args;
@@ -98,6 +117,7 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
     let lat_alias = lateral_alias.to_string();
     let projection = projection.to_vec();
     let on = on_predicate(join_filters)?;
+    let on_subqueries = on_subquery_tests(on_subqueries)?;
 
     Ok(Box::pin(async move {
         use crate::query::query_ops::lateral_top_k::{LateralTopKSqlSpec, lateral_top_k_rows};
@@ -116,6 +136,7 @@ pub(super) fn lower_lateral_top_k<'a, S: StorageEngine + 'a>(
                 lateral_alias: &lat_alias,
                 inner_columns: inner_columns.as_ref(),
                 join_filters: &on,
+                on_subqueries: &on_subqueries,
                 left_join,
             },
             inner_system_time,
@@ -166,6 +187,7 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
         projection,
         outer_row_cap,
         join_filters,
+        on_subqueries,
         left_join,
     } = args;
     join_projections(projection, "LATERAL")?;
@@ -219,6 +241,7 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
     let corr_preds = correlation_predicates.to_vec();
     let projection = projection.to_vec();
     let on = on_predicate(join_filters)?;
+    let on_subqueries = on_subquery_tests(on_subqueries)?;
 
     Ok(Box::pin(async move {
         use crate::query::query_ops::lateral_loop::{LateralLoopSqlSpec, lateral_loop_rows};
@@ -237,6 +260,7 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
                 lateral_alias: &lat_alias,
                 inner_columns: inner_columns.as_ref(),
                 join_filters: &on,
+                on_subqueries: &on_subqueries,
                 left_join,
                 outer_row_cap,
             },
@@ -364,6 +388,7 @@ mod tests {
                 lateral_alias: "o",
                 projection: &[],
                 join_filters: &[],
+                on_subqueries: &[],
                 left_join: false,
                 temporal: nodedb_sql::temporal::TemporalScope::default(),
             },
@@ -388,6 +413,7 @@ mod tests {
                 projection: &[],
                 outer_row_cap: 1000,
                 join_filters: &[],
+                on_subqueries: &[],
                 left_join: false,
             },
         );

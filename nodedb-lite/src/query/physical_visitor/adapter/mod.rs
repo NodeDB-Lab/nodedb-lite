@@ -10,6 +10,7 @@ mod document_index;
 mod graph;
 mod graph_resolve;
 mod kv;
+mod lateral;
 mod meta;
 pub(super) mod policy;
 mod query;

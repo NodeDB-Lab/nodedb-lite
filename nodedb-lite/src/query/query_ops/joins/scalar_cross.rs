@@ -49,7 +49,16 @@ pub(super) fn check_scalar_side(
     join_type: &str,
     right: &[HashMap<String, Value>],
 ) -> Result<(), LiteError> {
-    if is_scalar_cross(join_type) && right.len() > 1 {
+    if is_scalar_cross(join_type) {
+        check_scalar_rows(right)?;
+    }
+    Ok(())
+}
+
+/// Refuse the rows `rows` of a scalar subquery when they number more than
+/// one. SQLSTATE `21000`.
+pub(crate) fn check_scalar_rows(rows: &[HashMap<String, Value>]) -> Result<(), LiteError> {
+    if rows.len() > 1 {
         return Err(LiteError::CardinalityViolation {
             detail: MANY_ROWS.into(),
         });

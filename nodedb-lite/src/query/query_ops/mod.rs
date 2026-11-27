@@ -6,6 +6,7 @@ pub mod joins;
 pub(crate) mod lateral_columns;
 pub(crate) mod lateral_inner_order;
 pub mod lateral_loop;
+pub(crate) mod lateral_on;
 pub mod lateral_top_k;
 pub mod recursive_scan;
 pub mod recursive_value;

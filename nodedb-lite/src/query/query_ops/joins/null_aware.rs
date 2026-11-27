@@ -102,7 +102,7 @@ impl KeyTuple {
 /// non-NULL in both. The projection set of one `(mb, compared)` pair is
 /// built on first use, so a probe costs one lookup per build NULL pattern.
 #[derive(Debug, Default)]
-struct PossibleMatchIndex {
+pub(crate) struct PossibleMatchIndex {
     groups: HashMap<u64, Vec<KeyTuple>>,
     projections: RefCell<ProjectionCache>,
 }
@@ -141,7 +141,7 @@ impl PossibleMatchIndex {
 }
 
 /// What the build side of a `NOT IN` decides for every probe row.
-enum NotInBuild {
+pub(crate) enum NotInBuild {
     /// The build side is empty: every probe row is kept.
     Empty,
     /// A single-column key with a NULL in a non-empty build side: no probe
@@ -154,7 +154,10 @@ enum NotInBuild {
 }
 
 impl NotInBuild {
-    fn new(build: &[HashMap<String, Value>], build_keys: &[String]) -> Result<Self, LiteError> {
+    pub(crate) fn new(
+        build: &[HashMap<String, Value>],
+        build_keys: &[String],
+    ) -> Result<Self, LiteError> {
         if build.is_empty() {
             return Ok(Self::Empty);
         }
@@ -178,7 +181,7 @@ impl NotInBuild {
     /// Whether `x NOT IN (s)` is TRUE for the probe row `probe`.
     /// `matched` decides whether any of the build rows with an equal
     /// single-column key matches, the join's residual predicate included.
-    fn keeps(
+    pub(crate) fn keeps(
         &self,
         probe: &HashMap<String, Value>,
         probe_keys: &[String],

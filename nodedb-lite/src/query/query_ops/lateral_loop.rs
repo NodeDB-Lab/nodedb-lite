@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::query::JoinProjection;
-use nodedb_physical::physical_plan::{PhysicalPlan, SortKeySpec};
+use nodedb_physical::physical_plan::{LateralOnSubquery, PhysicalPlan, SortKeySpec};
 use nodedb_query::scan_filter::FilterOp;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::SystemTimeScope;
@@ -27,6 +27,7 @@ use crate::query::query_ops::lateral_columns::{
 use nodedb_sql::types::SqlPlan;
 
 use crate::query::query_ops::lateral_inner_order::sort_inner_rows;
+use crate::query::query_ops::lateral_on::{SqlOnSubquery, physical_on_tests, sql_on_tests};
 use crate::query::query_ops::lateral_top_k::{execute_nested_plan, passes_on, prefix_row};
 use crate::storage::engine::StorageEngine;
 
@@ -49,6 +50,8 @@ pub(crate) struct LateralLoopSqlSpec<'a> {
     pub inner_columns: Option<&'a InnerColumns>,
     /// The ON predicate over each merged row, keyed by qualified field.
     pub join_filters: &'a [ScanFilter],
+    /// The ON subqueries each merged row passes after `join_filters`.
+    pub on_subqueries: &'a [SqlOnSubquery],
     pub left_join: bool,
     pub outer_row_cap: usize,
 }
@@ -73,6 +76,8 @@ pub struct LateralLoopSpec<'a> {
     /// The ON predicate over each merged row, as msgpack `ScanFilter`s keyed
     /// by qualified field. An empty slice keeps every row.
     pub join_filters: &'a [u8],
+    /// The ON subqueries each merged row passes after `join_filters`.
+    pub on_subqueries: &'a [LateralOnSubquery],
     pub left_join: bool,
     pub outer_row_cap: usize,
 }
@@ -100,6 +105,7 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
         lateral_alias,
         inner_columns,
         join_filters,
+        on_subqueries,
         left_join,
         outer_row_cap,
     } = spec;
@@ -129,6 +135,7 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
         .relational()?;
     let inner_columns_read = inner_result.columns.clone();
     let inner_all = rows_to_maps(inner_result);
+    let on_tests = sql_on_tests(engine, context.clone(), on_subqueries).await?;
     let crs = engine.crs_context();
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
@@ -175,7 +182,7 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
             };
             let mut merged = outer_prefixed.clone();
             merged.extend(prefix_row(&shown, lateral_alias));
-            if passes_on(&merged, join_filters, &crs)? {
+            if passes_on(&merged, join_filters, &crs)? && on_tests.pass(&merged, &crs)? {
                 joined = true;
                 output.push(merged);
             }
@@ -217,6 +224,7 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
         lateral_alias,
         projection,
         join_filters,
+        on_subqueries,
         left_join,
         outer_row_cap,
     } = spec;
@@ -237,6 +245,7 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
     let crs = engine.crs_context();
     // No inner filter reads an outer value, so one scan serves every outer row.
     let inner_all = scan_collection(engine, inner_collection, inner_scope).await?;
+    let on_tests = physical_on_tests(engine, on_subqueries).await?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
@@ -270,7 +279,7 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
             extend_inner_row(&mut inner_row, outer_row, outer_alias, &computed, &crs)?;
             let mut merged = outer_prefixed.clone();
             merged.extend(prefix_row(&inner_row, lateral_alias));
-            if passes_on(&merged, &on, &crs)? {
+            if passes_on(&merged, &on, &crs)? && on_tests.pass(&merged, &crs)? {
                 joined = true;
                 output.push(merged);
             }

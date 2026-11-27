@@ -107,10 +107,20 @@ pub(crate) fn admit_plan(plan: &SqlPlan, engine_of: &EngineOf<'_>) -> Result<(),
         SqlPlan::Union { inputs, .. } => inputs
             .iter()
             .try_for_each(|input| admit_plan(input, engine_of)),
-        SqlPlan::LateralTopK(lateral) => admit_plan(&lateral.outer, engine_of),
+        SqlPlan::LateralTopK(lateral) => {
+            admit_plan(&lateral.outer, engine_of)?;
+            lateral
+                .on_subqueries
+                .iter()
+                .try_for_each(|on| admit_plan(&on.plan, engine_of))
+        }
         SqlPlan::LateralLoop(lateral) => {
             admit_plan(&lateral.outer, engine_of)?;
-            admit_plan(&lateral.inner, engine_of)
+            admit_plan(&lateral.inner, engine_of)?;
+            lateral
+                .on_subqueries
+                .iter()
+                .try_for_each(|on| admit_plan(&on.plan, engine_of))
         }
         SqlPlan::Cte(cte) => {
             for (_, definition) in &cte.definitions {

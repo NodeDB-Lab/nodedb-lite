@@ -493,9 +493,20 @@ pub(super) fn plan_mutates_source(plan: &SqlPlan) -> bool {
             plan_mutates_source(input)
         }
         SqlPlan::Union { inputs, .. } => inputs.iter().any(plan_mutates_source),
-        SqlPlan::LateralTopK(plan) => plan_mutates_source(&plan.outer),
+        SqlPlan::LateralTopK(plan) => {
+            plan_mutates_source(&plan.outer)
+                || plan
+                    .on_subqueries
+                    .iter()
+                    .any(|on| plan_mutates_source(&on.plan))
+        }
         SqlPlan::LateralLoop(plan) => {
-            plan_mutates_source(&plan.outer) || plan_mutates_source(&plan.inner)
+            plan_mutates_source(&plan.outer)
+                || plan_mutates_source(&plan.inner)
+                || plan
+                    .on_subqueries
+                    .iter()
+                    .any(|on| plan_mutates_source(&on.plan))
         }
         SqlPlan::Cte(plan) => {
             plan.definitions
