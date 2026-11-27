@@ -158,8 +158,12 @@ async fn schema_declared<S: StorageEngine>(
 /// its alias, else the collection it reads by name, as Origin qualifies a
 /// read with no alias slot. A derived table takes its body's qualifier.
 /// `None` for a plan that reads no collection by name.
+///
+/// A grouped timeseries scan emits group rows, as an aggregate does. Their
+/// keys are bare, so the side has no qualifier.
 pub(crate) fn row_qualifier(plan: &SqlPlan) -> Option<&str> {
     match plan {
+        SqlPlan::TimeseriesScan(scan) if emits_group_rows(scan) => None,
         SqlPlan::Scan {
             collection, alias, ..
         }
@@ -217,6 +221,12 @@ pub(crate) fn row_qualifier(plan: &SqlPlan) -> Option<&str> {
         | SqlPlan::CreateIndex { .. }
         | SqlPlan::DropIndex { .. } => None,
     }
+}
+
+/// Whether the timeseries scan `scan` emits group rows: it groups or
+/// aggregates. A raw scan emits the stored rows.
+fn emits_group_rows(scan: &TimeseriesScanPlan) -> bool {
+    !scan.aggregates.is_empty() || !scan.group_keys.is_empty()
 }
 
 /// The qualifier a LATERAL row keys its outer fields by: the outer alias,

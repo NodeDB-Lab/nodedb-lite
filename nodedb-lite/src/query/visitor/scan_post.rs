@@ -208,12 +208,18 @@ fn filter_mask_shaped(
 /// A clause over merged rows names each field by its qualifier.
 ///
 /// A tail over merged rows adds bare keys beside them, such as a window's
-/// alias, so one qualified key marks the rows. A working key never counts.
+/// alias, so one qualified key marks the rows. A working key counts only
+/// under a working qualifier. Only a join's working side, such as a scalar
+/// subquery's value, keys a field that way. Its outer side can be group
+/// rows or a constant row, whose keys are bare.
 pub(super) fn is_merged_rows(columns: &[String]) -> bool {
-    columns
-        .iter()
-        .filter(|column| super::working_keys::is_visible(column))
-        .any(|column| column.contains('.'))
+    columns.iter().any(|column| {
+        if super::working_keys::is_visible(column) {
+            column.contains('.')
+        } else {
+            super::working_keys::is_working_side_key(column)
+        }
+    })
 }
 
 /// A qualified column reference reads the merged-row key it names.
@@ -539,6 +545,16 @@ mod tests {
         assert!(is_merged_rows(&["u.id".into(), "rn".into()]));
         assert!(!is_merged_rows(&[rank.into()]));
         assert!(!is_merged_rows(&["id".into(), "rn".into()]));
+        assert!(!is_merged_rows(&["id".into(), format!("t.{rank}")]));
+    }
+
+    /// Group rows or a constant row joined to a scalar subquery's side key
+    /// the outer fields bare. The side's working qualifier marks them merged.
+    #[test]
+    fn a_scalar_sides_working_qualifier_marks_merged_rows() {
+        let value = "\0\0scalar_0_00ff.\0\0scalar_value".to_string();
+        assert!(is_merged_rows(&["cust_id".into(), value.clone()]));
+        assert!(is_merged_rows(std::slice::from_ref(&value)));
     }
 
     #[test]

@@ -7,12 +7,20 @@
 //! rows. The response boundary hides them, and row identity for DISTINCT
 //! and set operations skips them.
 
-use nodedb_query::working_field::is_working_field;
+use nodedb_query::working_field::{WORKING_FIELD_MARK, is_working_field};
 use nodedb_types::result::QueryResult;
 
 /// Whether the row key `column` is part of the row a client sees.
 pub(crate) fn is_visible(column: &str) -> bool {
     !is_working_field(column)
+}
+
+/// Whether the row key `column` is `<qualifier>.<column>` under a working
+/// qualifier, as a join keys the fields of a scalar subquery's side.
+pub(crate) fn is_working_side_key(column: &str) -> bool {
+    column
+        .split_once('.')
+        .is_some_and(|(qualifier, _)| qualifier.starts_with(WORKING_FIELD_MARK))
 }
 
 /// The positions of `columns` that count toward row identity.
@@ -76,6 +84,14 @@ mod tests {
         hide_working_columns(&mut result);
         assert_eq!(result.columns, ["a", "t.b"]);
         assert_eq!(result.rows, [vec![Value::Integer(1), Value::Integer(2)]]);
+    }
+
+    #[test]
+    fn a_working_side_key_sits_under_a_working_qualifier() {
+        assert!(is_working_side_key("\0\0scalar_0_00ff.\0\0scalar_value"));
+        assert!(!is_working_side_key(&format!("t.{RANK}")));
+        assert!(!is_working_side_key(RANK));
+        assert!(!is_working_side_key("u.id"));
     }
 
     #[test]
