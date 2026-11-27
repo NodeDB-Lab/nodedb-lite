@@ -55,7 +55,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         source_name: &str,
         target_schema: StrictSchema,
     ) -> Result<QueryResult, LiteError> {
-        let _permit = permit;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         // Read all documents from the source (CRDT/schemaless).
         let docs: Vec<nodedb_types::document::Document> = {
@@ -96,7 +95,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let mut inserted: Vec<Vec<Value>> = Vec::with_capacity(docs.len());
         for doc in &docs {
             let values = document_to_row(&doc.fields, &target_schema.columns);
-            if let Err(e) = self.strict.insert(source_name, &values).await {
+            if let Err(e) = self
+                .strict
+                .insert(permit.ordinal_admission(), source_name, &values)
+                .await
+            {
                 self.strict.drop_collection(source_name).await?;
                 self.restore_indexes(source_name, IndexEngine::Document)
                     .await?;
@@ -177,7 +180,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         source_name: &str,
         target_schema: StrictSchema,
     ) -> Result<QueryResult, LiteError> {
-        let _permit = permit;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         if self
             .fts_state
@@ -208,7 +210,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await?;
 
         // Insert rows. Row `n` stamps `first + n`.
-        let first = crate::runtime::reserve_system_ordinals(rows.len());
+        let first = crate::runtime::reserve_system_ordinals(permit.ordinal_admission(), rows.len());
         for (n, row) in rows.iter().enumerate() {
             if let Err(e) = self
                 .columnar

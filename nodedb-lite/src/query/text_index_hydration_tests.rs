@@ -2,6 +2,7 @@
 //! Native public labels never replace typed source fields or internal identities.
 
 use super::*;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::engine::fts::{TextSearchRequest, search::text_search_hits};
 use nodedb_types::columnar::{
     ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema, StrictSchema,
@@ -33,7 +34,11 @@ async fn strict_custom_primary_key_keeps_the_declared_id_field() {
     ];
     engine
         .strict
-        .insert_rows("typed", std::slice::from_ref(&values))
+        .insert_rows(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+            "typed",
+            std::slice::from_ref(&values),
+        )
         .await
         .unwrap();
     let id = engine.strict.storage_id_for_row("typed", &values).unwrap();
@@ -119,7 +124,7 @@ async fn colliding_composite_labels_keep_every_distinct_native_match() {
             ],
             true,
             false,
-            Some(100),
+            SystemStamp::At(100),
         )
         .unwrap();
     crate::query::document_ops::source_commit::commit_prepared_columnar(

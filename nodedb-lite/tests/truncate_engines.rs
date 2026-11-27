@@ -240,6 +240,7 @@ async fn put_place(db: &NodeDbLite<PagedbStorageMem>, id: &str, lng: f64, lat: f
     doc.set(LOCATION, Value::Geometry(geom.clone()));
     db.document_put(PLACES, doc).await.expect("document_put");
     db.spatial_insert(PLACES, LOCATION, id, &geom)
+        .await
         .expect("spatial_insert");
 }
 

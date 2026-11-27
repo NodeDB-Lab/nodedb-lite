@@ -7,10 +7,10 @@
 //!
 //! # Staging + spill model (no `block_on`)
 //!
-//! `spatial_insert` and `spatial_delete` are sync methods on `NodeDbLite`.
-//! They cannot `.await` a storage write. Instead they push to a bounded
-//! in-memory [`PendingQueue`] (staging buffer). The async `flush()` path
-//! drains the staging buffer and spills entries to the durable queues.
+//! `spatial_insert` and `spatial_delete` on `NodeDbLite` write no storage.
+//! They push to a bounded in-memory [`PendingQueue`] (staging buffer). The
+//! async `flush()` path drains the staging buffer and spills entries to the
+//! durable queues.
 //!
 //! If the staging buffer reaches `STAGING_CAP` entries before the next flush,
 //! new enqueues are dropped with a `warn!` — the geometry is already durable

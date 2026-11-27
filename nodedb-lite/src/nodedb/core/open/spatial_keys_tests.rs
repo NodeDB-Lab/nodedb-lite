@@ -151,6 +151,7 @@ async fn canonical_spatial_slash_pairs_restore_distinct_entries() {
             "row",
             &SridGeometry::wgs84(Geometry::point(coordinate, coordinate)),
         )
+        .await
         .unwrap();
         let bounds = BoundingBox::new(
             coordinate - 1.0,

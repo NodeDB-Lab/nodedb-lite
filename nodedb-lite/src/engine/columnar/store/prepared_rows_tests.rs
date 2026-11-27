@@ -2,6 +2,7 @@
 //! Candidate row selection, complete-key replacement, and source ownership.
 
 use super::{segment_test_storage::SegmentFaultStorage, state::ColumnarEngine};
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::{
     error::LiteError,
     query::engine::{test_governor, test_scoped_memory},
@@ -49,7 +50,7 @@ async fn setup() -> (
             vec![row("ab", "c", 10), row("a", "bc", 20)],
             false,
             false,
-            Some(10),
+            SystemStamp::At(10),
         )
         .await
         .expect("rows");
@@ -183,7 +184,7 @@ async fn inserted_postimages_and_effects_keep_native_values_and_original_offsets
             vec![row(1, 2), row(2, 3), row(2, 4), row(3, 5)],
             true,
             true,
-            Some(100),
+            SystemStamp::At(100),
         )
         .expect("insert rows");
     assert_eq!(actual, vec![stored(101, 2, 3.0), stored(103, 3, 5.0)]);
@@ -204,7 +205,13 @@ async fn inserted_postimages_and_effects_keep_native_values_and_original_offsets
         actual.iter().cloned().map(Some).collect::<Vec<_>>()
     );
     let repeated = candidate
-        .insert_rows("c", vec![row(2, 6), row(2, 7)], false, false, Some(200))
+        .insert_rows(
+            "c",
+            vec![row(2, 6), row(2, 7)],
+            false,
+            false,
+            SystemStamp::At(200),
+        )
         .expect("repeated rows");
     assert_eq!(repeated, vec![stored(200, 2, 6.0), stored(201, 2, 7.0)]);
     assert_eq!(candidate.effects[2].ordinal, 200);

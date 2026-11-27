@@ -428,4 +428,88 @@ mod tests {
         assert!(matches(&db, "rust").await);
         assert!(!matches(&db, "python").await);
     }
+
+    /// The ids `query` matches in `field` of `collection`, sorted.
+    async fn ids(
+        db: &NodeDbLite<PagedbStorageMem>,
+        collection: &str,
+        field: &str,
+        query: &str,
+    ) -> Vec<String> {
+        let mut ids: Vec<_> = db
+            .text_search(
+                collection,
+                field,
+                query,
+                1024,
+                TextSearchParams::default(),
+                None,
+            )
+            .await
+            .expect("search")
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// A row stored without its text, past the rebuild bound, refuses the
+    /// rebuild and keeps the previous search and declaration state.
+    #[tokio::test]
+    async fn oversized_strict_rebuild_preserves_previous_search_and_declaration_state() {
+        let db = NodeDbLite::open_with_config(
+            PagedbStorageMem::open_in_memory().await.expect("storage"),
+            config(),
+        )
+        .await
+        .expect("database");
+        db.execute_sql(
+            "CREATE COLLECTION large_rows (id TEXT NOT NULL PRIMARY KEY, title TEXT, body TEXT) WITH storage = 'strict'",
+            &[],
+        )
+        .await
+        .expect("create");
+        db.strict_insert(
+            "large_rows",
+            &[
+                Value::String("small".into()),
+                Value::String("rust".into()),
+                Value::String("python".into()),
+            ],
+        )
+        .await
+        .expect("small row");
+        // The engine write stores the row and indexes none of its text.
+        let admission = crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests();
+        db.strict_engine()
+            .insert(
+                admission,
+                "large_rows",
+                &[
+                    Value::String("large".into()),
+                    Value::String("rust".into()),
+                    Value::String("x".repeat(9 * 1024 * 1024)),
+                ],
+            )
+            .await
+            .expect("oversized source row");
+        let error = db
+            .execute_sql("CREATE SEARCH INDEX ON large_rows(title)", &[])
+            .await
+            .expect_err("bounded rebuild rejects oversized row");
+        assert!(error.to_string().contains("backpressure"), "{error}");
+        assert_eq!(
+            ids(&db, "large_rows", "body", "python").await,
+            vec!["small"]
+        );
+        db.strict_engine()
+            .delete(admission, "large_rows", &Value::String("large".into()))
+            .await
+            .expect("remove oversized source");
+        db.execute_sql("CREATE SEARCH INDEX ON large_rows(title)", &[])
+            .await
+            .expect("rebuild");
+        assert!(ids(&db, "large_rows", "", "python").await.is_empty());
+    }
 }

@@ -125,7 +125,7 @@ impl HistoryWrite {
             ordinal: if history.is_empty() {
                 UNVERSIONED
             } else {
-                next_system_ordinal()
+                next_system_ordinal(permit.ordinal_admission())
             },
             history,
             joined: collections.iter().map(|&name| name.to_owned()).collect(),

@@ -2,6 +2,7 @@
 //! Fresh SQL stamps and preserved physical version cells.
 
 use super::{segment_test_storage::SegmentFaultStorage, state::ColumnarEngine};
+use crate::engine::fts::ordinal_admission::{OrdinalAdmission, SystemStamp};
 use crate::{
     error::LiteError,
     query::engine::{test_governor, test_scoped_memory},
@@ -60,6 +61,7 @@ async fn fresh_upsert_refreshes_system_cells_before_generated_evaluation() {
             storage.as_ref(),
             "c",
             &[row(-1, 5), row(-2, 7)],
+            OrdinalAdmission::for_tests(),
             |_, incoming, stamp| {
                 let mut values = incoming.to_vec();
                 values[0] = Value::Integer(stamp);
@@ -99,7 +101,7 @@ async fn physical_upsert_stamps_the_system_cell_and_keeps_explicit_valid_bounds(
         .upsert_batch_with(
             "c",
             std::slice::from_ref(&values),
-            Some(100),
+            SystemStamp::At(100),
             |_, incoming, _| Ok(incoming.to_vec()),
         )
         .await
@@ -126,6 +128,7 @@ async fn fresh_upsert_rejects_exhausted_key_ordinal_before_resolving() {
             storage.as_ref(),
             "c",
             &[row(0, 5)],
+            OrdinalAdmission::for_tests(),
             |_, incoming, _| Ok(incoming.to_vec()),
             |_, incoming, _, _| {
                 calls += 1;
@@ -167,6 +170,7 @@ async fn generated_keys_materialize_once_above_deleted_flushed_highwater() {
             storage.as_ref(),
             "c",
             &[row(0, 5), row(0, 7)],
+            OrdinalAdmission::for_tests(),
             |index, incoming, stamp| {
                 generated += 1;
                 assert_eq!(stamp, i64::MAX - 6 + index as i64);
@@ -206,6 +210,7 @@ async fn fresh_run_offset_overflow_precedes_incoming_materialization() {
             storage.as_ref(),
             "c",
             &[row(0, 1), row(0, 2), row(0, 3)],
+            OrdinalAdmission::for_tests(),
             |_, incoming, _| {
                 calls += 1;
                 Ok(incoming.to_vec())

@@ -3,6 +3,7 @@
 
 use super::commit_prepared_columnar;
 use crate::engine::columnar::store::PreparedColumnarMutation;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::nodedb::LockExt;
 use crate::sync::outbound::durable_queue::test_storage::{InterruptedStorage, Interruption};
 use crate::{LiteConfig, NodeDbLite};
@@ -40,7 +41,7 @@ async fn candidate(
             ]],
             true,
             false,
-            Some(100),
+            SystemStamp::At(100),
         )
         .unwrap();
     let id = prepared

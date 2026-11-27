@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
+use crate::engine::fts::ordinal_admission::{OrdinalAdmission, SystemStamp};
 use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema};
 
 #[tokio::test]
@@ -47,15 +48,20 @@ async fn complete_key_conflicts_read_the_bound_row_before_and_after_flush() {
         }
         let proposed = row(2, 3);
         let written = engine
-            .upsert_with("composite", &proposed, None, |stored| {
-                let mut stored = stored.expect("stored complete key").to_vec();
-                assert_eq!(stored[4], Value::Integer(2));
-                let Value::Integer(n) = stored[5] else {
-                    panic!("integer n")
-                };
-                stored[5] = Value::Integer(n + 3);
-                Ok(stored)
-            })
+            .upsert_with(
+                "composite",
+                &proposed,
+                SystemStamp::Fresh(OrdinalAdmission::for_tests()),
+                |stored| {
+                    let mut stored = stored.expect("stored complete key").to_vec();
+                    assert_eq!(stored[4], Value::Integer(2));
+                    let Value::Integer(n) = stored[5] else {
+                        panic!("integer n")
+                    };
+                    stored[5] = Value::Integer(n + 3);
+                    Ok(stored)
+                },
+            )
             .await
             .expect("upsert");
         assert_eq!(
@@ -83,11 +89,16 @@ async fn complete_key_conflicts_read_the_bound_row_before_and_after_flush() {
     assert_eq!(rows[1][3..], row(2, 26)[3..]);
     assert_eq!(rows.len(), 2);
     let error = engine
-        .upsert_with("composite", &row(2, 0), None, |stored| {
-            let mut row = stored.expect("stored").to_vec();
-            row[3] = Value::String("changed".into());
-            Ok(row)
-        })
+        .upsert_with(
+            "composite",
+            &row(2, 0),
+            SystemStamp::Fresh(OrdinalAdmission::for_tests()),
+            |stored| {
+                let mut row = stored.expect("stored").to_vec();
+                row[3] = Value::String("changed".into());
+                Ok(row)
+            },
+        )
         .await
         .expect_err("complete key change");
     assert!(matches!(error, LiteError::Unsupported { .. }));
@@ -124,7 +135,7 @@ async fn segment_assignment_holds_the_collection_lease_until_publication() {
                 Value::Integer(1),
                 Value::Integer(10),
             ],
-            crate::runtime::next_system_ordinal(),
+            crate::runtime::next_system_ordinal(OrdinalAdmission::for_tests()),
         )
         .await
         .expect("initial row");
@@ -138,25 +149,30 @@ async fn segment_assignment_holds_the_collection_lease_until_publication() {
         Value::Integer(1),
         Value::Integer(0),
     ];
-    let upsert = engine.upsert_with("counts", &incoming, None, |stored| {
-        calls.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(
-            stored.map(|row| row[1..].to_vec()),
-            Some(vec![
-                Value::Integer(i64::MIN),
-                Value::Integer(i64::MAX),
+    let upsert = engine.upsert_with(
+        "counts",
+        &incoming,
+        SystemStamp::Fresh(OrdinalAdmission::for_tests()),
+        |stored| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                stored.map(|row| row[1..].to_vec()),
+                Some(vec![
+                    Value::Integer(i64::MIN),
+                    Value::Integer(i64::MAX),
+                    Value::Integer(1),
+                    Value::Integer(10)
+                ])
+            );
+            Ok(vec![
+                Value::Null,
+                Value::Null,
+                Value::Null,
                 Value::Integer(1),
-                Value::Integer(10)
+                Value::Integer(21),
             ])
-        );
-        Ok(vec![
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Integer(1),
-            Value::Integer(21),
-        ])
-    });
+        },
+    );
     let intervening = async {
         storage.read_entered.notified().await;
         let mut next = Box::pin(engine.prepare_mutation("counts"));

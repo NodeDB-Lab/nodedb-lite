@@ -3,6 +3,7 @@
 
 use super::direct::DirectUpdate;
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::assignments::{convert_typed_assignments, resolve_updates, row_object};
 use crate::query::document_ops::unit::DeclaredRowMaterializer;
@@ -32,7 +33,7 @@ pub(crate) async fn insert<S: StorageEngine>(
     let source_rows =
         nodedb_sql::valid_time::rows_with_valid_time(args.collection, args.rows, args.valid_time)?;
     let prepared = write.prepared();
-    let stamps = prepared.reserve_fresh_stamps(source_rows.len())?;
+    let stamps = prepared.reserve_fresh_stamps(permit.ordinal_admission(), source_rows.len())?;
     let rows = source_rows
         .iter()
         .zip(&stamps)
@@ -49,7 +50,7 @@ pub(crate) async fn insert<S: StorageEngine>(
         rows,
         identity.declared || args.if_absent,
         args.if_absent,
-        stamps.first().copied(),
+        SystemStamp::or_fresh(stamps.first().copied(), permit.ordinal_admission()),
     )?;
     finish(
         engine,
@@ -78,7 +79,7 @@ pub(crate) async fn update<S: StorageEngine>(
         .current_rows(engine.storage.as_ref(), request.collection)
         .await?;
     let targets = select_rows(engine, &schema, rows, request.filters, request.keys)?;
-    let stamps = prepared.reserve_fresh_stamps(targets.len())?;
+    let stamps = prepared.reserve_fresh_stamps(permit.ordinal_admission(), targets.len())?;
     let materializer = DeclaredRowMaterializer::new(engine, &schema.columns)?;
     let updates = convert_typed_assignments(request.assignments, &schema.columns)?;
     let mut written = Vec::with_capacity(targets.len());
@@ -124,7 +125,7 @@ pub(crate) async fn delete<S: StorageEngine>(
         .current_rows(engine.storage.as_ref(), collection)
         .await?;
     let removed = select_rows(engine, &schema, rows, filters, keys)?;
-    let stamps = prepared.reserve_fresh_stamps(removed.len())?;
+    let stamps = prepared.reserve_fresh_stamps(permit.ordinal_admission(), removed.len())?;
     for (row, stamp) in removed.iter().zip(stamps) {
         prepared.delete_row(collection, row, stamp)?;
     }

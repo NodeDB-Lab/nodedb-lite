@@ -3,6 +3,7 @@
 
 use super::segments::columnar_err_to_lite;
 use super::state::ColumnarEngine;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::columnar::ColumnarProfile;
@@ -16,9 +17,15 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         values: &[Value],
         stamp: i64,
     ) -> Result<(), LiteError> {
-        self.insert_durable_batch(collection, vec![values.to_vec()], false, false, Some(stamp))
-            .await
-            .map(|_| ())
+        self.insert_durable_batch(
+            collection,
+            vec![values.to_vec()],
+            false,
+            false,
+            SystemStamp::At(stamp),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// End the current row while retaining its history.

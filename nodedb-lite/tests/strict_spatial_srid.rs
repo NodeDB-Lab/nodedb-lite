@@ -127,7 +127,7 @@ async fn a_concurrent_srid_change_never_strands_a_stored_row() {
 
     let (inserted, other) = tokio::join!(db.strict_insert("places", &row), async {
         db.storage().strict_write.notified().await;
-        db.spatial_insert("places", "geom", "other", &utm)
+        db.spatial_insert("places", "geom", "other", &utm).await
     });
 
     let stored = db

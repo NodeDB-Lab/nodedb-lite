@@ -143,7 +143,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let ordinal = if history.keeps_history() {
                 history.ordinal()
             } else {
-                next_system_ordinal()
+                next_system_ordinal(guard.ordinal_admission())
             };
             let removed =
                 stage_vector_removal(&self.query_engine, &mut vectors, collection, id, ordinal)

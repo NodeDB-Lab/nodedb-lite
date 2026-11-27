@@ -39,7 +39,7 @@ pub(super) async fn stage_inserts<S: StorageEngine>(
     let permit = handles.permit.ok_or_else(|| LiteError::BadRequest {
         detail: "a staged edge write requires the block's mutation admission".into(),
     })?;
-    let system_from = next_system_ordinal();
+    let system_from = next_system_ordinal(permit.ordinal_admission());
     let mut edge_ids = Vec::new();
     let mut planned = Vec::new();
     for &(collection, edges) in groups {
@@ -110,7 +110,7 @@ pub(super) async fn stage_deletes<S: StorageEngine>(
     let permit = handles.permit.ok_or_else(|| LiteError::BadRequest {
         detail: "a staged edge delete requires the block's mutation admission".into(),
     })?;
-    let system_to = next_system_ordinal();
+    let system_to = next_system_ordinal(permit.ordinal_admission());
     let mut state = block.state()?;
     state.begin_write(handles.engine, permit).await?;
     let BlockState { history, graph, .. } = &mut *state;

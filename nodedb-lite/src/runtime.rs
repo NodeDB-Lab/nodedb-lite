@@ -11,6 +11,8 @@
 use std::future::Future;
 use std::time::Duration;
 
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
+
 /// Spawn a future on the runtime, returning a handle to the running task.
 ///
 /// - Native: `tokio::spawn` (runs on Tokio thread pool, requires `Send`).
@@ -231,13 +233,17 @@ static SYSTEM_CLOCK: std::sync::LazyLock<nodedb_types::OrdinalClock> =
 /// process. Two writes in one nanosecond still get distinct version keys.
 /// A cut `AS OF SYSTEM TIME <ms>` reads at `ms * 1e6 + 999_999`, the last
 /// ordinal of that millisecond, as in Origin.
-pub fn next_system_ordinal() -> i64 {
+///
+/// The draw takes proof of write admission. Admission serializes writes, so
+/// ordinals follow commit order. A draw outside admission breaks that order.
+pub(crate) fn next_system_ordinal(_admission: OrdinalAdmission<'_>) -> i64 {
     SYSTEM_CLOCK.next_ordinal()
 }
 
 /// Reserve `count` consecutive system-time ordinals and return the first.
-/// One statement stamps its rows from one run.
-pub fn reserve_system_ordinals(count: usize) -> i64 {
+/// One statement stamps its rows from one run. The draw takes proof of write
+/// admission, as [`next_system_ordinal`] does.
+pub(crate) fn reserve_system_ordinals(_admission: OrdinalAdmission<'_>, count: usize) -> i64 {
     SYSTEM_CLOCK.reserve(count)
 }
 
@@ -284,9 +290,10 @@ mod tests {
     /// clock, as Origin issues it.
     #[test]
     fn system_ordinals_are_monotonic_nanoseconds() {
-        let first = next_system_ordinal();
-        let run = reserve_system_ordinals(3);
-        let after = next_system_ordinal();
+        let admission = OrdinalAdmission::for_tests();
+        let first = next_system_ordinal(admission);
+        let run = reserve_system_ordinals(admission, 3);
+        let after = next_system_ordinal(admission);
         assert!(run > first && after > run + 2, "{first} < {run}..{after}");
         let ms = nodedb_types::ordinal_to_ms(after);
         let wall_ms = now_millis_i64();

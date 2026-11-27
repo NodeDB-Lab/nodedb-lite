@@ -7,32 +7,60 @@
 //! can never name a new segment by an old id.
 //!
 //! A bitemporal collection closes every current key at the truncate's
-//! ordinal and keeps its history, as Origin does. `erase_history` removes
-//! every row and version even there.
+//! ordinal and keeps its history, as Origin does. [`TruncateEnd::Erase`]
+//! removes every row and version even there.
 
 use nodedb_types::value::Value;
 
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 use super::store::{ColumnarEngine, PreparedColumnarMutation, remove_segment_bytes};
 
-/// How a `TRUNCATE` treats a collection's history.
+/// How a `TRUNCATE` treats a collection's history, as a plan names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TruncateMode {
-    /// The system-time ordinal a bitemporal truncate closes each key at.
-    pub stamp: i64,
+pub enum TruncateMode {
+    /// A plain `TRUNCATE`. A bitemporal collection keeps its history and
+    /// closes each current key at an ordinal the truncate draws under its
+    /// write admission.
+    Now,
+    /// A bitemporal collection keeps its history and closes each current
+    /// key at this system-time ordinal.
+    At(i64),
     /// Remove every row and version even on a bitemporal collection.
-    pub erase_history: bool,
+    EraseHistory,
+}
+
+/// A resolved `TRUNCATE`, as the columnar engine applies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruncateEnd {
+    /// A bitemporal collection closes each current key at this ordinal and
+    /// keeps its history. Any other collection removes every row.
+    CloseAt(i64),
+    /// Remove every row and version even on a bitemporal collection.
+    Erase,
 }
 
 impl TruncateMode {
-    /// A plain `TRUNCATE` at a fresh ordinal: a bitemporal collection keeps
-    /// its history.
-    pub fn at_now() -> Self {
-        Self {
-            stamp: crate::runtime::next_system_ordinal(),
-            erase_history: false,
+    /// Resolve the mode under write admission. [`TruncateMode::Now`] draws
+    /// its ordinal here.
+    pub(crate) fn resolve(self, admission: OrdinalAdmission<'_>) -> TruncateEnd {
+        match self {
+            Self::Now => TruncateEnd::CloseAt(crate::runtime::next_system_ordinal(admission)),
+            Self::At(stamp) => TruncateEnd::CloseAt(stamp),
+            Self::EraseHistory => TruncateEnd::Erase,
+        }
+    }
+}
+
+impl TruncateEnd {
+    /// The ordinal a bitemporal collection closes its current keys at.
+    /// `None` when the truncate erases history.
+    fn close_stamp(self) -> Option<i64> {
+        match self {
+            Self::CloseAt(stamp) => Some(stamp),
+            Self::Erase => None,
         }
     }
 }
@@ -41,14 +69,14 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     /// Truncate `collection`. Returns the number of current rows that
     /// existed.
     ///
-    /// A bitemporal collection without `erase_history` ends every current
-    /// row at `mode.stamp`. Its history stays readable `AS OF` a cut before
+    /// A bitemporal collection under [`TruncateEnd::CloseAt`] ends every
+    /// current row at its ordinal. Its history stays readable `AS OF` a cut before
     /// the truncate. Any other truncate removes the memtable, the primary-key
     /// index, every delete bitmap, every version, and every flushed segment.
     ///
     /// Errors when `collection` is not a columnar collection.
-    pub async fn truncate(&self, collection: &str, mode: TruncateMode) -> Result<usize, LiteError> {
-        let (prepared, truncated, retired) = self.prepare_truncate(collection, mode).await?;
+    pub async fn truncate(&self, collection: &str, end: TruncateEnd) -> Result<usize, LiteError> {
+        let (prepared, truncated, retired) = self.prepare_truncate(collection, end).await?;
         let _retirement_lease = prepared.retain_lease();
         self.commit_prepared(collection, prepared, &[]).await?;
         self.retire_truncated_segments(collection, &retired).await?;
@@ -76,9 +104,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         &self,
         collection: &str,
         prepared: &mut PreparedColumnarMutation,
-        mode: TruncateMode,
+        end: TruncateEnd,
     ) -> Result<Vec<u32>, LiteError> {
-        let segments = if prepared.candidate.is_bitemporal() && !mode.erase_history {
+        let close = end
+            .close_stamp()
+            .filter(|_| prepared.candidate.is_bitemporal());
+        let segments = if let Some(stamp) = close {
             let pk_idx = prepared
                 .candidate
                 .mutation
@@ -95,7 +126,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 prepared
                     .candidate
                     .mutation
-                    .delete(&pk, mode.stamp)
+                    .delete(&pk, stamp)
                     .map_err(|error| LiteError::BadRequest {
                         detail: error.to_string(),
                     })?;
@@ -116,11 +147,14 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     pub(crate) async fn prepare_truncate(
         &self,
         collection: &str,
-        mode: TruncateMode,
+        end: TruncateEnd,
     ) -> Result<(PreparedColumnarMutation, usize, Vec<u32>), LiteError> {
         let mut prepared = self.prepare_mutation(collection).await?;
         let truncated = prepared.candidate.mutation.live_row_count();
-        let segments = if prepared.candidate.is_bitemporal() && !mode.erase_history {
+        let close = end
+            .close_stamp()
+            .filter(|_| prepared.candidate.is_bitemporal());
+        let segments = if let Some(stamp) = close {
             let pk_idx = prepared
                 .candidate
                 .mutation
@@ -135,7 +169,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 prepared
                     .candidate
                     .mutation
-                    .delete(&pk, mode.stamp)
+                    .delete(&pk, stamp)
                     .map_err(|error| LiteError::BadRequest {
                         detail: error.to_string(),
                     })?;
@@ -206,10 +240,11 @@ mod tests {
         ]
     }
 
-    fn mode(stamp: i64, erase_history: bool) -> TruncateMode {
-        TruncateMode {
-            stamp,
-            erase_history,
+    fn mode(stamp: i64, erase_history: bool) -> TruncateEnd {
+        if erase_history {
+            TruncateEnd::Erase
+        } else {
+            TruncateEnd::CloseAt(stamp)
         }
     }
 

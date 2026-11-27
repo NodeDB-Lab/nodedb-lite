@@ -8,10 +8,10 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::text_index::{index_columnar_rows, remove_columnar_rows};
-use crate::runtime::{next_system_ordinal, reserve_system_ordinals};
 use crate::storage::engine::StorageEngine;
 
 use super::super::reads::row_to_object;
@@ -19,21 +19,21 @@ use super::payload::decode_payload;
 use super::rows::apply_conflict_updates;
 
 /// Parameters for a columnar insert operation.
-pub struct InsertParams<'a> {
-    pub payload: &'a [u8],
-    pub format: &'a str,
-    pub intent: ColumnarInsertIntent,
-    pub on_conflict_updates: &'a [(
+pub(crate) struct InsertParams<'a> {
+    pub(crate) payload: &'a [u8],
+    pub(crate) format: &'a str,
+    pub(crate) intent: ColumnarInsertIntent,
+    pub(crate) on_conflict_updates: &'a [(
         String,
         nodedb_physical::physical_plan::document::types::UpdateValue,
     )],
-    pub surrogates: &'a [nodedb_types::Surrogate],
-    pub schema_bytes: &'a [u8],
+    pub(crate) surrogates: &'a [nodedb_types::Surrogate],
+    pub(crate) schema_bytes: &'a [u8],
     /// System-time ordinal of the first row. Row `i` stamps
-    /// `system_from + i`. `None` reserves a fresh run on the Lite clock.
-    pub system_from: Option<i64>,
+    /// `system_from + i`. A fresh stamp reserves a run on the Lite clock.
+    pub(crate) system_from: SystemStamp<'a>,
     /// The stamps of a backup-restore re-issue. Lite refuses a non-empty one.
-    pub restored_versions: &'a [nodedb_types::columnar::RestoredVersion],
+    pub(crate) restored_versions: &'a [nodedb_types::columnar::RestoredVersion],
 }
 
 /// Insert rows into a columnar collection.
@@ -46,7 +46,7 @@ pub struct InsertParams<'a> {
 ///
 /// Returns the `QueryResult` together with the column-ordered rows that were
 /// committed with their outbound entries.
-pub async fn insert<S: StorageEngine>(
+pub(crate) async fn insert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     params: InsertParams<'_>,
@@ -95,7 +95,7 @@ pub async fn insert<S: StorageEngine>(
     for row in &mut rows {
         identity.materialize(row);
     }
-    let first_stamp = system_from.unwrap_or_else(|| reserve_system_ordinals(rows.len()));
+    let first_stamp = system_from.first_of(rows.len());
 
     if matches!(intent, ColumnarInsertIntent::Restore) {
         return Err(restore_refused(collection));
@@ -111,7 +111,7 @@ pub async fn insert<S: StorageEngine>(
                 engine.storage.as_ref(),
                 collection,
                 &rows,
-                Some(first_stamp),
+                SystemStamp::At(first_stamp),
                 |_, row_values, stored| match stored.filter(|_| !on_conflict_updates.is_empty()) {
                     Some(existing) => {
                         let incoming_obj = row_to_object(&col_names, row_values);
@@ -136,7 +136,7 @@ pub async fn insert<S: StorageEngine>(
                 ColumnarInsertIntent::InsertUnique | ColumnarInsertIntent::InsertIfAbsent
             ),
             matches!(intent, ColumnarInsertIntent::InsertIfAbsent),
-            Some(first_stamp),
+            SystemStamp::At(first_stamp),
         )?
     };
     engine
@@ -164,15 +164,14 @@ pub async fn insert<S: StorageEngine>(
 /// another. Every post-image is built before the first row changes, so an
 /// assignment that fails leaves every row as it was.
 ///
-/// Every new version stamps one system-time ordinal: `system_from`, or a
-/// fresh ordinal when `None`. Each old version ends there and stays as
-/// history.
-pub async fn update<S: StorageEngine>(
+/// Every new version stamps one system-time ordinal: the fixed one, or a
+/// fresh ordinal. Each old version ends there and stays as history.
+pub(crate) async fn update<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     filters_bytes: &[u8],
     updates: &[(String, UpdateValue)],
-    system_from: Option<i64>,
+    system_from: SystemStamp<'_>,
 ) -> Result<QueryResult, LiteError> {
     let schema = engine
         .columnar
@@ -236,7 +235,7 @@ pub async fn update<S: StorageEngine>(
         pending.push((pk, new_values));
     }
 
-    let stamp = system_from.unwrap_or_else(next_system_ordinal);
+    let stamp = system_from.one();
     let written = engine
         .columnar
         .update_durable_batch(collection, pending, stamp)
@@ -271,13 +270,13 @@ enum Assigned<'a> {
 
 /// Delete rows matching filter predicates.
 ///
-/// Every removed row ends at one system-time ordinal: `system_from`, or a
-/// fresh ordinal when `None`. It stays as history until a purge removes it.
-pub async fn delete<S: StorageEngine>(
+/// Every removed row ends at one system-time ordinal: the fixed one, or a
+/// fresh ordinal. It stays as history until a purge removes it.
+pub(crate) async fn delete<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     filters_bytes: &[u8],
-    system_from: Option<i64>,
+    system_from: SystemStamp<'_>,
 ) -> Result<QueryResult, LiteError> {
     let schema = engine
         .columnar
@@ -311,7 +310,7 @@ pub async fn delete<S: StorageEngine>(
         }
     }
 
-    let stamp = system_from.unwrap_or_else(next_system_ordinal);
+    let stamp = system_from.one();
     let removed = engine
         .columnar
         .delete_durable_batch(collection, pks_to_delete, stamp)

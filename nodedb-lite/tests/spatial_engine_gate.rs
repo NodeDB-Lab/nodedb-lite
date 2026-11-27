@@ -81,6 +81,7 @@ async fn bbox_query_returns_expected_subset() {
 
     for (id, geom) in sample_points() {
         db.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .await
             .expect("spatial_insert");
     }
 
@@ -224,6 +225,7 @@ async fn spatial_index_persists_across_restart() {
 
         for (id, geom) in sample_points() {
             db.spatial_insert(COLLECTION, FIELD, id, &geom)
+                .await
                 .expect("spatial_insert");
         }
 
@@ -313,6 +315,7 @@ async fn upsert_and_delete_after_restart() {
             .expect("open storage");
         let db = NodeDbLite::open(storage).await.expect("open db");
         db.spatial_insert(COLLECTION, FIELD, "london", &wgs84(-0.1278, 51.5074))
+            .await
             .expect("spatial_insert");
         db.flush().await.expect("flush");
         db.shutdown().await;
@@ -326,6 +329,7 @@ async fn upsert_and_delete_after_restart() {
 
         // Upsert london to a totally different location (south Atlantic).
         db.spatial_insert(COLLECTION, FIELD, "london", &wgs84(-25.0, -40.0))
+            .await
             .expect("spatial_insert");
 
         // Old European position should no longer be found.
@@ -368,6 +372,7 @@ async fn put_site(db: &NodeDbLite<PagedbStorageMem>, id: &str, geom: SridGeometr
     doc.set(FIELD, Value::Geometry(geom.clone()));
     db.document_put(SITES, doc).await.expect("document_put");
     db.spatial_insert(SITES, FIELD, id, &geom)
+        .await
         .expect("spatial_insert");
 }
 
@@ -414,6 +419,7 @@ async fn a_second_srid_in_one_index_is_refused() {
 
     let err = db
         .spatial_insert(SITES, FIELD, "b", &wgs84(105.0, 0.0))
+        .await
         .expect_err("a WGS 84 point in a UTM index is refused");
     assert_eq!(err.code(), ErrorCode::DATA_EXCEPTION, "{err}");
 

@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use nodedb_types::value::Value;
 
 use crate::engine::columnar::ColumnarEngine;
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -106,15 +107,17 @@ impl HtapBridge {
     }
 
     /// Replicate an INSERT from a source strict collection to all its
-    /// materialized columnar views.
-    pub async fn replicate_insert<S: StorageEngine>(
+    /// materialized columnar views. The replicated rows stamp an ordinal
+    /// drawn under `admission`, as do the deletes below.
+    pub(crate) async fn replicate_insert<S: StorageEngine>(
         &self,
+        admission: OrdinalAdmission<'_>,
         source: &str,
         values: &[Value],
         columnar: &ColumnarEngine<S>,
     ) -> Result<(), LiteError> {
         let targets = self.views_for_source(source);
-        let stamp = crate::runtime::next_system_ordinal();
+        let stamp = crate::runtime::next_system_ordinal(admission);
         for target in targets {
             columnar.insert(&target.target, values, stamp).await?;
             let mut views = self.lock_views();
@@ -130,14 +133,15 @@ impl HtapBridge {
     }
 
     /// Replicate a DELETE to each materialized view and return storage errors.
-    pub async fn replicate_delete<S: StorageEngine>(
+    pub(crate) async fn replicate_delete<S: StorageEngine>(
         &self,
+        admission: OrdinalAdmission<'_>,
         source: &str,
         pk: &Value,
         columnar: &ColumnarEngine<S>,
     ) -> Result<(), LiteError> {
         let targets = self.views_for_source(source);
-        let stamp = crate::runtime::next_system_ordinal();
+        let stamp = crate::runtime::next_system_ordinal(admission);
         for target in targets {
             if columnar.delete(&target.target, pk, stamp).await? {
                 let mut views = self.lock_views();
@@ -154,14 +158,15 @@ impl HtapBridge {
 
     /// Erase key `pk` from each materialized view of `source`: the current
     /// row and every stored version of it. Returns the view rows erased.
-    pub async fn erase<S: StorageEngine>(
+    pub(crate) async fn erase<S: StorageEngine>(
         &self,
+        admission: OrdinalAdmission<'_>,
         source: &str,
         pk: &Value,
         columnar: &ColumnarEngine<S>,
     ) -> Result<u64, LiteError> {
         let targets = self.views_for_source(source);
-        let stamp = crate::runtime::next_system_ordinal();
+        let stamp = crate::runtime::next_system_ordinal(admission);
         let mut erased = 0u64;
         for target in targets {
             columnar.delete(&target.target, pk, stamp).await?;
@@ -248,7 +253,12 @@ mod tests {
         bridge.register_view("source", "missing_target");
         assert!(
             bridge
-                .replicate_insert("source", &[Value::Integer(1)], &columnar)
+                .replicate_insert(
+                    OrdinalAdmission::for_tests(),
+                    "source",
+                    &[Value::Integer(1)],
+                    &columnar,
+                )
                 .await
                 .is_err()
         );
@@ -261,7 +271,12 @@ mod tests {
         );
         assert!(
             bridge
-                .replicate_delete("source", &Value::Integer(1), &columnar)
+                .replicate_delete(
+                    OrdinalAdmission::for_tests(),
+                    "source",
+                    &Value::Integer(1),
+                    &columnar,
+                )
                 .await
                 .is_err()
         );

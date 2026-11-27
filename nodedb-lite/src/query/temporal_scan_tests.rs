@@ -10,7 +10,7 @@ use nodedb_types::value::Value;
 use nodedb_types::{NANOS_PER_MS, SystemTimeScope};
 
 use crate::PagedbStorageMem;
-use crate::engine::columnar::{ColumnarEngine, TruncateMode};
+use crate::engine::columnar::{ColumnarEngine, TruncateEnd};
 use crate::error::LiteError;
 use crate::query::engine::{LiteQueryEngine, test_engine, test_scoped_memory};
 
@@ -265,13 +265,7 @@ async fn delete_truncate_reinsert_and_restore_keep_retained_cuts() {
         .expect("delete");
     engine
         .columnar
-        .truncate(
-            "history",
-            TruncateMode {
-                stamp: ordinal(4_000),
-                erase_history: false,
-            },
-        )
+        .truncate("history", TruncateEnd::CloseAt(ordinal(4_000)))
         .await
         .expect("truncate");
     engine

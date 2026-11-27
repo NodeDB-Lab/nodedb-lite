@@ -8,6 +8,7 @@ use nodedb_types::error::NodeDbResult;
 use nodedb_types::id::EdgeId;
 
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
 use crate::engine::graph::edge::edge_crdt_collection;
 use crate::engine::graph::history;
@@ -50,20 +51,21 @@ pub(crate) async fn delete_edges<S: StorageEngine>(
     statement: &str,
     groups: &[(&str, &[EdgeId])],
 ) -> Result<u64, LiteError> {
-    if handles.permit.is_some() {
-        return delete_edges_admitted(handles, statement, groups).await;
+    if let Some(permit) = handles.permit {
+        return delete_edges_admitted(handles, permit, statement, groups).await;
     }
     let guard = handles.admission.admit_mutation().await?;
     let handles = EdgeUnitHandles {
         permit: Some(guard.permit()),
         ..handles
     };
-    let result = delete_edges_admitted(handles, statement, groups).await;
+    let result = delete_edges_admitted(handles, guard.permit(), statement, groups).await;
     guard.finish(result)
 }
 
 async fn delete_edges_admitted<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
+    permit: &TextMutationPermit,
     statement: &str,
     groups: &[(&str, &[EdgeId])],
 ) -> Result<u64, LiteError> {
@@ -85,10 +87,7 @@ async fn delete_edges_admitted<S: StorageEngine>(
         return Ok(0);
     }
     // Inside a transaction block the deletes stage until the block's COMMIT.
-    if let Some(block) = handles
-        .permit
-        .and_then(|permit| handles.engine.txn_blocks.block_for(permit))
-    {
+    if let Some(block) = handles.engine.txn_blocks.block_for(permit) {
         return super::block::stage_deletes(handles, &block, &targets).await;
     }
 
@@ -96,7 +95,7 @@ async fn delete_edges_admitted<S: StorageEngine>(
     let collections: Vec<&str> = targets.iter().map(|&(collection, _)| collection).collect();
     handles.admission.commits.check_available()?;
     let gates = handles.gates.lock_all(&collections).await;
-    let system_to = next_system_ordinal();
+    let system_to = next_system_ordinal(permit.ordinal_admission());
     let mut history_ops = Vec::new();
     for &(collection, ref group) in &targets {
         if history::is_bitemporal(handles.storage.as_ref(), collection).await? {

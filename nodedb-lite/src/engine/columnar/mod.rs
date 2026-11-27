@@ -3,4 +3,4 @@ pub mod store;
 mod truncate;
 
 pub use store::{ColumnarEngine, MaintenanceOutcome, VersionedRow};
-pub use truncate::TruncateMode;
+pub use truncate::{TruncateEnd, TruncateMode};

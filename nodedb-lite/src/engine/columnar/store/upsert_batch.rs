@@ -8,6 +8,7 @@ use super::state::CollectionState;
 #[cfg(test)]
 use super::state::ColumnarEngine;
 use super::upsert_lookup::{checked_key, load_flushed_rows, stored_row};
+use crate::engine::fts::ordinal_admission::{OrdinalAdmission, SystemStamp};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -23,7 +24,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         &self,
         collection: &str,
         incoming: &[Vec<Value>],
-        system_from: Option<i64>,
+        system_from: SystemStamp<'_>,
         resolve: impl FnMut(usize, &[Value], Option<&[Value]>) -> Result<Vec<Value>, LiteError> + Send,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
         self.commits.check_available()?;
@@ -52,7 +53,7 @@ impl super::prepared::PreparedColumnarMutation {
         storage: &S,
         collection: &str,
         incoming: &[Vec<Value>],
-        system_from: Option<i64>,
+        system_from: SystemStamp<'_>,
         mut resolve: impl FnMut(usize, &[Value], Option<&[Value]>) -> Result<Vec<Value>, LiteError>
         + Send,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
@@ -72,11 +73,12 @@ impl super::prepared::PreparedColumnarMutation {
         storage: &S,
         collection: &str,
         incoming: &[Vec<Value>],
+        admission: OrdinalAdmission<'_>,
         mut materialize: impl FnMut(usize, &[Value], i64) -> Result<Vec<Value>, LiteError> + Send,
         mut resolve: impl FnMut(usize, &[Value], Option<&[Value]>, i64) -> Result<Vec<Value>, LiteError>
         + Send,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
-        let stamps = self.reserve_fresh_stamps(incoming.len())?;
+        let stamps = self.reserve_fresh_stamps(admission, incoming.len())?;
         let Some(&first) = stamps.first() else {
             return Ok(Vec::new());
         };
@@ -95,7 +97,7 @@ impl super::prepared::PreparedColumnarMutation {
             storage,
             collection,
             &materialized,
-            Some(first),
+            SystemStamp::At(first),
             |index, incoming, prior, stamp| {
                 let mut values = resolve(index, incoming, prior, stamp)?;
                 if let Some(index) = system_index {
@@ -111,11 +113,16 @@ impl super::prepared::PreparedColumnarMutation {
     }
 
     /// Reserve one run above every live, ended, and flushed candidate version.
-    pub(crate) fn reserve_fresh_stamps(&self, count: usize) -> Result<Vec<i64>, LiteError> {
+    /// The run is drawn under `admission`.
+    pub(crate) fn reserve_fresh_stamps(
+        &self,
+        admission: OrdinalAdmission<'_>,
+        count: usize,
+    ) -> Result<Vec<i64>, LiteError> {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let requested = crate::runtime::reserve_system_ordinals(count);
+        let requested = crate::runtime::reserve_system_ordinals(admission, count);
         let first = match self.candidate.mutation.newest_ordinal() {
             Some(newest) if newest >= requested => {
                 newest
@@ -135,7 +142,7 @@ impl super::prepared::PreparedColumnarMutation {
         storage: &S,
         collection: &str,
         incoming: &[Vec<Value>],
-        system_from: Option<i64>,
+        system_from: SystemStamp<'_>,
         mut resolve: impl FnMut(usize, &[Value], Option<&[Value]>, i64) -> Result<Vec<Value>, LiteError>
         + Send,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
@@ -146,8 +153,7 @@ impl super::prepared::PreparedColumnarMutation {
             .iter()
             .map(|row| checked_key(&self.candidate, collection, row))
             .collect::<Result<Vec<_>, _>>()?;
-        let first =
-            system_from.unwrap_or_else(|| crate::runtime::reserve_system_ordinals(incoming.len()));
+        let first = system_from.first_of(incoming.len());
         // Check the final offset before any resolver runs or candidate changes.
         row_stamp(first, incoming.len() - 1)?;
         let mut flushed = load_flushed_rows(storage, &self.candidate, collection, &keys).await?;

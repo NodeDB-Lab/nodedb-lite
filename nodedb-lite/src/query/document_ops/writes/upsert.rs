@@ -75,6 +75,7 @@ mod tests {
         engine
             .strict
             .insert(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
                 "typed",
                 &[
                     Value::Integer(1),

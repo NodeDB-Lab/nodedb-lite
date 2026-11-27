@@ -10,7 +10,10 @@ pub(crate) mod key;
 mod key_tests;
 mod key_validation;
 pub(crate) mod prepared;
+mod reads;
 pub mod schema;
+#[cfg(test)]
+mod test_writes;
 #[cfg(test)]
 mod tests;
 mod text_index;

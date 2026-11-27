@@ -169,7 +169,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 // A collection without history still gives its vector spans a fresh system time.
                 let ordinal = history.ordinal_of(item.vector_collection);
                 let ordinal = if ordinal == nodedb_fts::UNVERSIONED {
-                    next_system_ordinal()
+                    next_system_ordinal(guard.ordinal_admission())
                 } else {
                     ordinal
                 };

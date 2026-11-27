@@ -15,6 +15,7 @@ use nodedb_types::{DatabaseId, TenantId};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::index_integration::has_vector_column;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictCandidate};
 use crate::engine::vector::prepared_source::{
@@ -66,7 +67,12 @@ pub(super) async fn stage<S: StorageEngine>(
     state.hold_index_rows(engine).await;
     let candidate = match state.strict.remove(collection) {
         Some(candidate) => candidate,
-        None => PreparedStrictUnit::begin(Arc::clone(&engine.strict), collection)?.into_candidate(),
+        None => PreparedStrictUnit::begin(
+            Arc::clone(&engine.strict),
+            permit.ordinal_admission(),
+            collection,
+        )?
+        .into_candidate(),
     };
     let mut source = PreparedStrictUnit::resume(Arc::clone(&engine.strict), candidate);
     let projected =
@@ -136,6 +142,7 @@ pub(crate) async fn prepare_block_strict<S: StorageEngine>(
         let changed = statement_rows(source.changes());
         stage_vectors(
             engine,
+            permit.ordinal_admission(),
             vectors.as_deref_mut(),
             &collection,
             &source,
@@ -207,6 +214,7 @@ pub(crate) async fn prepare_block_strict<S: StorageEngine>(
 /// A bitemporal collection versions its vectors at the candidate's ordinal.
 async fn stage_vectors<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    admission: OrdinalAdmission<'_>,
     vectors: Option<&mut PreparedVectorGroup<S>>,
     collection: &str,
     source: &PreparedStrictUnit<S>,
@@ -228,7 +236,7 @@ async fn stage_vectors<S: StorageEngine>(
     let ordinal = if source.schema().bitemporal {
         source.ordinal()
     } else {
-        crate::runtime::next_system_ordinal()
+        crate::runtime::next_system_ordinal(admission)
     };
     for row in changed.values() {
         let change = RowVectorChange {

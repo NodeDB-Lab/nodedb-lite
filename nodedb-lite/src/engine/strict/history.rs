@@ -40,6 +40,7 @@ impl<S: StorageEngine> StrictEngine<S> {
     /// batch that overwrites or deletes the current row. The entry holds the
     /// old tuple bytes, keyed by their system-time ordinal, with the
     /// `system_to` ordinal trailer.
+    #[cfg(test)]
     pub(super) fn history_supersession_op(
         &self,
         collection: &str,

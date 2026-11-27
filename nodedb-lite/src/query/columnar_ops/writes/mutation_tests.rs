@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile};
 
 use super::*;
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::query::engine::test_engine;
 
 async fn seed(engine: &LiteQueryEngine<crate::PagedbStorageMem>) {
@@ -40,7 +41,7 @@ async fn run(
             on_conflict_updates: &[],
             surrogates: &[],
             schema_bytes: &[],
-            system_from: None,
+            system_from: SystemStamp::Fresh(OrdinalAdmission::for_tests()),
             restored_versions: &[],
         },
     )
@@ -97,7 +98,7 @@ async fn update_and_delete_keep_versions_at_their_stamps() {
             on_conflict_updates: &[],
             surrogates: &[],
             schema_bytes: &[],
-            system_from: Some(100),
+            system_from: SystemStamp::At(100),
             restored_versions: &[],
         },
     )
@@ -107,11 +108,17 @@ async fn update_and_delete_keep_versions_at_their_stamps() {
         "qty".to_string(),
         UpdateValue::Literal(nodedb_types::value_to_msgpack(&Value::Integer(2)).expect("v")),
     )];
-    let updated = update(&engine, "items", &filter_sku("a"), &set_qty, Some(200))
-        .await
-        .expect("update");
+    let updated = update(
+        &engine,
+        "items",
+        &filter_sku("a"),
+        &set_qty,
+        SystemStamp::At(200),
+    )
+    .await
+    .expect("update");
     assert_eq!(updated.rows_affected, 1);
-    let deleted = delete(&engine, "items", &filter_sku("a"), Some(300))
+    let deleted = delete(&engine, "items", &filter_sku("a"), SystemStamp::At(300))
         .await
         .expect("delete");
     assert_eq!(deleted.rows_affected, 1);

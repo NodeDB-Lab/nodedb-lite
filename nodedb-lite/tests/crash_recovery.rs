@@ -188,7 +188,7 @@ async fn columnar_delete_bitmap_persists() {
             .delete(
                 "items",
                 &Value::Integer(2),
-                nodedb_lite::runtime::next_system_ordinal(),
+                nodedb_lite::runtime::system_ordinal_now(),
             )
             .await
             .unwrap();
@@ -242,7 +242,7 @@ async fn compaction_produces_valid_segment() {
                 .delete(
                     "orders",
                     &Value::Integer(i),
-                    nodedb_lite::runtime::next_system_ordinal(),
+                    nodedb_lite::runtime::system_ordinal_now(),
                 )
                 .await
                 .unwrap();

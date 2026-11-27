@@ -41,8 +41,8 @@ pub(crate) async fn purge_schemaless<S: StorageEngine>(
         let mut crdt = engine.crdt.lock_or_recover();
         history.stage_purge(&mut crdt, collection, id, sync)?
     };
-    let purged =
-        stage_vector_removal(engine, &mut vectors, collection, id, next_system_ordinal()).await?;
+    let ordinal = next_system_ordinal(permit.ordinal_admission());
+    let purged = stage_vector_removal(engine, &mut vectors, collection, id, ordinal).await?;
     let (history_writes, history_versions) =
         document_history_deletes(&*engine.storage, collection, id).await?;
     let (derived, derived_writes, counts) =

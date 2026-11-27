@@ -111,6 +111,7 @@ async fn seed_records<S: StorageEngine>(storage: &S) {
             "saved",
             &SridGeometry::wgs84(Geometry::point(1.0, 2.0)),
             &CrsContext::builtin_only(),
+            1,
         )
         .unwrap();
     let (trees, documents, next) = spatial.checkpoint_data().unwrap();

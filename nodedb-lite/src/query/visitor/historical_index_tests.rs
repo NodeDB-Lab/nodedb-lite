@@ -413,6 +413,7 @@ async fn historical_strict_rows_preserve_literal_document_and_data_columns() {
     engine
         .strict
         .insert(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
             "typed",
             &[
                 Value::Integer(0),

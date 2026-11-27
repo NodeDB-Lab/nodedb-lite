@@ -123,7 +123,9 @@ pub(crate) async fn truncate_engine_coordinated<S: StorageEngine>(
         EngineType::Columnar | EngineType::Spatial => {
             columnar_ops::writes::truncate_coordinated(engine, permit, collection, mode).await
         }
-        EngineType::Timeseries => timeseries_ops::truncate::truncate(engine, collection).await,
+        EngineType::Timeseries => {
+            timeseries_ops::truncate::truncate_coordinated(engine, permit, collection).await
+        }
         EngineType::Array => Err(LiteError::Unsupported {
             detail: ARRAY_REFUSAL.into(),
         }),
@@ -180,7 +182,7 @@ mod tests {
             None,
             "grid",
             EngineType::Array,
-            crate::engine::columnar::TruncateMode::at_now(),
+            crate::engine::columnar::TruncateMode::Now,
         )
         .await
         .expect_err("array truncate is refused");

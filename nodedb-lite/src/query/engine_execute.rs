@@ -88,6 +88,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         };
         let mut shape = if vector_primary {
             RowShape::Relational
+        } else if super::visitor::subquery_envelope::emits_envelope(plan, &result) {
+            RowShape::NativeDocumentEnvelope
         } else {
             RowShape::for_plan(plan)
         };

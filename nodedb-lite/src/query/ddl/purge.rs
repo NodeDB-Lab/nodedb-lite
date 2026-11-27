@@ -9,6 +9,7 @@
 
 use nodedb_types::Namespace;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -23,7 +24,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ///
     /// CRDT documents and their pending deltas are not dropped here: the
     /// owning `NodeDbLite` drops them first, with their index entries.
+    ///
+    /// The purge runs under write admission from its first step.
     pub(crate) async fn purge_collection_local(&self, name: &str) -> Result<(), LiteError> {
+        let guard = self.fts_state.admit_mutation().await?;
+        let result = self.purge_collection_admitted(guard.permit(), name).await;
+        guard.finish(result)
+    }
+
+    async fn purge_collection_admitted(
+        &self,
+        permit: &TextMutationPermit,
+        name: &str,
+    ) -> Result<(), LiteError> {
         let mut vectors_cleared = false;
         if self.strict.schema(name).is_some() {
             // The rows and every vector bucket of the collection commit in one batch.
@@ -31,6 +44,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
             crate::query::physical_visitor::stage_collection_clear(
                 &mut vectors,
+                permit.ordinal_admission(),
                 &self.vector_state,
                 name,
             )
@@ -73,7 +87,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map_err(|_| LiteError::LockPoisoned)?
             .truncate_collection(name);
         if !vectors_cleared {
-            crate::query::physical_visitor::clear_collection_indexes(self, name).await?;
+            crate::query::physical_visitor::clear_collection_indexes(
+                self,
+                permit.ordinal_admission(),
+                name,
+            )
+            .await?;
         }
         self.sparse_state
             .manager
@@ -86,20 +105,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map_err(|_| LiteError::LockPoisoned)?
             .remove(name);
 
-        let guard = self.fts_state.admit_mutation().await?;
-        let text = async {
-            self.fts_state
-                .persist_collection_tombstone(&*self.storage, name, guard.permit())
-                .await?;
-            self.fts_state
-                .manager
-                .lock()
-                .map_err(|_| LiteError::LockPoisoned)?
-                .drop_collection(name)?;
-            Ok::<(), LiteError>(())
-        }
-        .await;
-        guard.finish(text)?;
+        self.fts_state
+            .persist_collection_tombstone(&*self.storage, name, permit)
+            .await?;
+        self.fts_state
+            .manager
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .drop_collection(name)?;
 
         self.storage
             .batch_write(&[

@@ -2,6 +2,7 @@
 //! Canonical native identities and exact point hydration across flush and reopen.
 
 use super::{segment_test_storage::SegmentFaultStorage, state::ColumnarEngine};
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::query::engine::{test_governor, test_scoped_memory};
 use nodedb_types::{
     Value,
@@ -62,7 +63,7 @@ async fn canonical_keys_separate_display_collisions_and_hydrate_exact_native_cel
         })
         .collect::<Vec<_>>();
     engine
-        .insert_durable_batch("c", rows.clone(), false, false, Some(100))
+        .insert_durable_batch("c", rows.clone(), false, false, SystemStamp::At(100))
         .await
         .expect("rows");
     let ids = rows

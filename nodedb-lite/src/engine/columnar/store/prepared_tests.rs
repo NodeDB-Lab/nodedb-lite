@@ -11,6 +11,7 @@ use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSch
 
 use super::segment_test_storage::SegmentFaultStorage;
 use super::state::ColumnarEngine;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::query::engine::{test_governor, test_scoped_memory};
 use crate::sync::outbound::ColumnarOutbound;
 
@@ -112,7 +113,13 @@ async fn queue_capacity_and_row_encoding_leave_the_source_unchanged() {
     let queue = queue.expect("queue");
     assert!(
         engine
-            .insert_durable_batch("c", vec![row(1, 10), row(2, 20)], false, false, Some(100))
+            .insert_durable_batch(
+                "c",
+                vec![row(1, 10), row(2, 20)],
+                false,
+                false,
+                SystemStamp::At(100)
+            )
             .await
             .is_err()
     );
@@ -134,7 +141,7 @@ async fn queue_capacity_and_row_encoding_leave_the_source_unchanged() {
                 ],
                 false,
                 false,
-                Some(100)
+                SystemStamp::At(100)
             )
             .await
             .is_err()
@@ -217,7 +224,7 @@ async fn accepted_rows_keep_input_ordinals_and_repeated_key_history() {
             vec![row(1, 11), row(2, 20), row(2, 21), row(3, 30)],
             true,
             true,
-            Some(100),
+            SystemStamp::At(100),
         )
         .await
         .expect("if absent");
@@ -237,7 +244,13 @@ async fn accepted_rows_keep_input_ordinals_and_repeated_key_history() {
             .any(|row| row.sys_from == 103 && row.values == stored(103, 3, 30))
     );
     engine
-        .insert_durable_batch("c", vec![row(2, 22), row(2, 23)], false, false, Some(200))
+        .insert_durable_batch(
+            "c",
+            vec![row(2, 22), row(2, 23)],
+            false,
+            false,
+            SystemStamp::At(200),
+        )
         .await
         .expect("repeated key");
     assert_eq!(queue.expect("queue").len().await.expect("count"), 5);
@@ -273,7 +286,7 @@ async fn candidate_preserves_flush_threshold_and_segment_history() {
     engine.insert("c", &row(1, 10), 100).await.expect("first");
     engine.flush_collection("c").await.expect("flush");
     engine
-        .upsert_with("c", &row(1, 20), Some(200), |_| Ok(row(1, 20)))
+        .upsert_with("c", &row(1, 20), SystemStamp::At(200), |_| Ok(row(1, 20)))
         .await
         .expect("upsert");
     {
@@ -341,7 +354,12 @@ async fn maintenance_and_schema_keep_the_published_source_after_absent_commits()
     assert_eq!(engine.list_rows("c").await.expect("rows"), expected);
     assert!(
         engine
-            .truncate("c", crate::engine::columnar::TruncateMode::at_now())
+            .truncate(
+                "c",
+                crate::engine::columnar::TruncateEnd::CloseAt(crate::runtime::next_system_ordinal(
+                    crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                )),
+            )
             .await
             .is_err()
     );

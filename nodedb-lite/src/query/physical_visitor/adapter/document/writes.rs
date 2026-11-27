@@ -339,7 +339,7 @@ async fn execute<S: StorageEngine>(
                 crate::query::txn::truncate::stage::TruncateTarget {
                     collection: collection.as_str(),
                     engine: nodedb_sql::types::query::EngineType::DocumentSchemaless,
-                    mode: crate::engine::columnar::TruncateMode::at_now(),
+                    mode: crate::engine::columnar::TruncateMode::Now,
                     restart_identity,
                 },
             )

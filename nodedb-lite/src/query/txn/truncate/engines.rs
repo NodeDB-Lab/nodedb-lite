@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::engine::columnar::TruncateMode;
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::index_integration::has_vector_column;
 use crate::engine::strict::prepared::PreparedStrictUnit;
 use crate::engine::vector::VectorIndexKey;
@@ -96,7 +97,7 @@ pub(super) async fn schemaless<S: StorageEngine>(
     for id in &ids {
         valid_times.end(id);
     }
-    clear_buckets(engine, vectors, collection).await?;
+    clear_buckets(engine, history.ordinal_admission(), vectors, collection).await?;
     Ok(TruncateMarker {
         overlays: Overlays::Spatial,
         ..TruncateMarker::default()
@@ -108,6 +109,7 @@ pub(super) async fn schemaless<S: StorageEngine>(
 /// bucket's graph empty when no later write leaves a vector in it.
 async fn clear_buckets<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    admission: OrdinalAdmission<'_>,
     vectors: &mut BTreeMap<VectorIndexKey, StagedVectors>,
     collection: &str,
 ) -> Result<(), LiteError> {
@@ -137,7 +139,7 @@ async fn clear_buckets<S: StorageEngine>(
                 None => ids.remove(&id),
             };
         }
-        let ordinal = crate::runtime::next_system_ordinal();
+        let ordinal = crate::runtime::next_system_ordinal(admission);
         staged.mutations.extend(
             ids.into_iter()
                 .map(|document_id| VectorSourceMutation::Delete {
@@ -170,7 +172,12 @@ pub(super) async fn strict<S: StorageEngine>(
     state.hold_index_rows(engine).await;
     let candidate = match state.strict.remove(collection) {
         Some(candidate) => candidate,
-        None => PreparedStrictUnit::begin(Arc::clone(&engine.strict), collection)?.into_candidate(),
+        None => PreparedStrictUnit::begin(
+            Arc::clone(&engine.strict),
+            state.ordinal_admission()?,
+            collection,
+        )?
+        .into_candidate(),
     };
     let mut source = PreparedStrictUnit::resume(Arc::clone(&engine.strict), candidate);
     let cleared = source.delete_current().await;
@@ -216,8 +223,8 @@ pub(super) async fn kv<S: StorageEngine>(
 }
 
 /// Clear the block's candidate of columnar or spatial collection
-/// `collection`. A bitemporal collection closes every current key at
-/// `mode.stamp` and keeps its history.
+/// `collection`. A bitemporal collection closes every current key at the
+/// ordinal `mode` resolves to and keeps its history.
 pub(super) async fn columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&TextMutationPermit>,
@@ -248,7 +255,7 @@ pub(super) async fn timeseries<S: StorageEngine>(
     let mut state = block.state()?;
     begin(&mut state, engine, permit).await?;
     if engine.columnar.schema(collection)?.is_some() {
-        clear_columnar(engine, &mut state, collection, TruncateMode::at_now()).await?;
+        clear_columnar(engine, &mut state, collection, TruncateMode::Now).await?;
     }
     Ok(TruncateMarker {
         overlays: Overlays::SpatialAndText,
@@ -263,13 +270,14 @@ async fn clear_columnar<S: StorageEngine>(
     collection: &str,
     mode: TruncateMode,
 ) -> Result<(), LiteError> {
+    let end = mode.resolve(state.ordinal_admission()?);
     let mut staged = match state.columnar.remove(collection) {
         Some(staged) => staged,
         None => StagedColumnar::new(engine.columnar.prepare_mutation(collection).await?),
     };
     let retired = engine
         .columnar
-        .truncate_candidate(collection, &mut staged.prepared, mode)
+        .truncate_candidate(collection, &mut staged.prepared, end)
         .await;
     if let Ok(retired) = &retired {
         staged.retired.extend_from_slice(retired);

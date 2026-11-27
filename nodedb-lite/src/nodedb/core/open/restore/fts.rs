@@ -124,9 +124,17 @@ mod tests {
             Some(&Value::String("retiredtoken".into()))
         );
         let strict = db.strict_engine();
-        strict.delete("articles", &Value::Integer(1)).await.unwrap();
+        strict
+            .delete(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                "articles",
+                &Value::Integer(1),
+            )
+            .await
+            .unwrap();
         strict
             .insert(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
                 "articles",
                 &[Value::Integer(2), Value::String("durabletoken".into())],
             )

@@ -46,7 +46,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let engine = &self.query_engine;
             let locks =
                 StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
-            let mut source = PreparedStrictUnit::begin(Arc::clone(&self.strict), collection)?;
+            let mut source = PreparedStrictUnit::begin(
+                Arc::clone(&self.strict),
+                guard.ordinal_admission(),
+                collection,
+            )?;
 
             // An entry indexed for a stored key would replace that row's
             // entry, so the duplicate refusal comes first.
@@ -60,6 +64,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 &geometries,
                 &self.spatial,
                 &crs,
+                crate::runtime::next_system_ordinal(guard.ordinal_admission()),
             )?;
             source
                 .put(values, StrictPutMode::Insert { if_absent: false })
@@ -77,7 +82,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // Replicate to materialized columnar views (HTAP CDC).
             self.htap
-                .replicate_insert(collection, values, &self.columnar)
+                .replicate_insert(
+                    guard.ordinal_admission(),
+                    collection,
+                    values,
+                    &self.columnar,
+                )
                 .await?;
 
             Ok(())
@@ -107,7 +117,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let engine = &self.query_engine;
             let locks =
                 StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
-            let mut source = PreparedStrictUnit::begin(Arc::clone(&self.strict), collection)?;
+            let mut source = PreparedStrictUnit::begin(
+                Arc::clone(&self.strict),
+                guard.ordinal_admission(),
+                collection,
+            )?;
             let key = source.key_from_value(pk)?;
             let deleted = source.delete(&key).await?.is_some();
             commit_strict_unit(
@@ -122,7 +136,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // Replicate delete to materialized columnar views (HTAP CDC).
             self.htap
-                .replicate_delete(collection, pk, &self.columnar)
+                .replicate_delete(guard.ordinal_admission(), collection, pk, &self.columnar)
                 .await?;
 
             // The R-tree entries leave once the row is gone, so no entry
@@ -133,6 +147,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     &row_id,
                     &schema.columns,
                     &self.spatial,
+                    crate::runtime::next_system_ordinal(guard.ordinal_admission()),
                 );
             }
             Ok(deleted)
@@ -148,6 +163,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         values: &[nodedb_types::value::Value],
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
+        // The row and its spatial entries stamp one ordinal, drawn under
+        // the admission the spawned write carries.
+        let ordinal = crate::runtime::next_system_ordinal(guard.ordinal_admission());
+        let stamp = crate::engine::fts::ordinal_admission::SystemStamp::At(ordinal);
         let registration = self.fts_state.commits.register()?;
         let columnar = std::sync::Arc::clone(&self.columnar);
         let storage = std::sync::Arc::clone(&self.storage);
@@ -170,7 +189,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let row_id = prepared.storage_id_for_row(&collection, &values)?;
                 let mut before = None;
                 prepared
-                    .upsert_with(storage.as_ref(), &collection, &values, None, |stored| {
+                    .upsert_with(storage.as_ref(), &collection, &values, stamp, |stored| {
                         before = stored.map(<[nodedb_types::Value]>::to_vec);
                         Ok(values.clone())
                     })
@@ -178,11 +197,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let before =
                     before.unwrap_or_else(|| vec![nodedb_types::Value::Null; schema.columns.len()]);
                 let pending = crate::engine::spatial::row_patch::PendingGeometryPatch::index(
-                    &collection,
-                    &row_id,
-                    &schema.columns,
-                    &before,
-                    &values,
+                    crate::engine::spatial::row_patch::GeometryPatch {
+                        collection: &collection,
+                        row_id: &row_id,
+                        columns: &schema.columns,
+                        old: &before,
+                        new: &values,
+                        ordinal,
+                    },
                     &spatial,
                     crs.fork(),
                 )?;
@@ -199,6 +221,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     &row_id,
                     &schema.columns,
                     &values,
+                    ordinal,
                 )
                 .await?;
                 let (vector_writes, vector_sources, vector_lease) = vectors.into_parts();
@@ -267,7 +290,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let engine = &self.query_engine;
             let locks =
                 StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
-            let mut source = PreparedStrictUnit::begin(Arc::clone(&self.strict), collection)?;
+            let mut source = PreparedStrictUnit::begin(
+                Arc::clone(&self.strict),
+                guard.ordinal_admission(),
+                collection,
+            )?;
 
             // Read existing tuple.
             let old_key = source.key_from_value(pk)?;
@@ -305,11 +332,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 return Err(NodeDbError::from(duplicate_primary_key(collection)));
             }
             let pending = crate::engine::spatial::row_patch::PendingGeometryPatch::index(
-                collection,
-                &row_id,
-                &schema.columns,
-                &existing,
-                &new_values,
+                crate::engine::spatial::row_patch::GeometryPatch {
+                    collection,
+                    row_id: &row_id,
+                    columns: &schema.columns,
+                    old: &existing,
+                    new: &new_values,
+                    ordinal: crate::runtime::next_system_ordinal(guard.ordinal_admission()),
+                },
                 &self.spatial,
                 self.query_engine.crs_context(),
             )?;

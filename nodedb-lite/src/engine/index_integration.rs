@@ -40,23 +40,25 @@ use crate::nodedb::lock_ext::LockExt;
 /// text indexes: GEOMETRY → R-tree, STRING → text/BM25 (see
 /// [`index_row_text`]). VECTOR columns go through [`stage_row_vectors`].
 ///
-/// `collection` is the collection name (used as the index key).
-/// `row_id` is the row's text-index id ([`row_id`]).
-/// `columns` are the column definitions from the schema.
-/// `values` are the row's values in schema order.
+/// The R-tree entries stamp `ordinal`, the system-time ordinal of the row
+/// write.
 ///
 /// Fails with `MixedSrid` or `DataException` as `row_geometries` and
 /// `index_geometries` do. Every geometry column is checked before any
 /// index changes.
 pub fn index_row(
-    collection: &str,
-    row_id: &str,
-    columns: &[nodedb_types::columnar::ColumnDef],
-    values: &[Value],
+    row: IndexedRow<'_>,
     spatial: &Mutex<SpatialIndexManager>,
     fts: &Mutex<FtsCollectionManager>,
     crs: &CrsContext<'_>,
+    ordinal: i64,
 ) -> Result<(), LiteError> {
+    let IndexedRow {
+        collection,
+        row_id,
+        columns,
+        values,
+    } = row;
     let geometries = row_geometries(columns, values, crs)?;
     if !geometries.is_empty() {
         index_geometries(
@@ -65,28 +67,43 @@ pub fn index_row(
             &geometries,
             &mut spatial.lock_or_recover(),
             crs,
+            ordinal,
         )?;
     }
     index_row_text(collection, row_id, columns, values, fts)
+}
+
+/// One row of a strict or columnar collection, as its indexes key it.
+#[derive(Clone, Copy)]
+pub struct IndexedRow<'a> {
+    /// The collection name, the index key.
+    pub collection: &'a str,
+    /// The row's text-index id ([`row_id`]).
+    pub row_id: &'a str,
+    /// The column definitions from the schema.
+    pub columns: &'a [nodedb_types::columnar::ColumnDef],
+    /// The row's values in schema order.
+    pub values: &'a [Value],
 }
 
 /// Index `geometries` of the row `row_id` under one held spatial guard.
 ///
 /// Fails with `MixedSrid` for a geometry in another SRID than its field's
 /// index. Every geometry is checked before any index changes, so a refusal
-/// changes no index.
+/// changes no index. Every entry stamps `ordinal`.
 pub(crate) fn index_geometries(
     collection: &str,
     row_id: &str,
     geometries: &[(&str, SridGeometry)],
     spatial: &mut SpatialIndexManager,
     crs: &CrsContext<'_>,
+    ordinal: i64,
 ) -> Result<(), LiteError> {
     for (field, geom) in geometries.iter().filter(|(_, g)| !g.is_empty()) {
         spatial.check_srid(collection, field, geom.srid)?;
     }
     for (field, geom) in geometries {
-        spatial.index_document(collection, field, row_id, geom, crs)?;
+        spatial.index_document(collection, field, row_id, geom, crs, ordinal)?;
     }
     Ok(())
 }
@@ -105,6 +122,7 @@ pub(crate) fn store_with_geometries<T>(
     geometries: &[(&str, SridGeometry)],
     spatial: &Mutex<SpatialIndexManager>,
     crs: &CrsContext<'_>,
+    ordinal: i64,
     store: impl FnOnce() -> Result<T, LiteError>,
 ) -> Result<T, LiteError> {
     if geometries.is_empty() {
@@ -115,7 +133,7 @@ pub(crate) fn store_with_geometries<T>(
         spatial.check_srid(collection, field, geom.srid)?;
     }
     let stored = store()?;
-    index_geometries(collection, row_id, geometries, &mut spatial, crs)?;
+    index_geometries(collection, row_id, geometries, &mut spatial, crs, ordinal)?;
     Ok(stored)
 }
 
@@ -127,6 +145,8 @@ pub(crate) struct PendingGeometries<'a> {
     collection: &'a str,
     row_id: &'a str,
     fields: Vec<&'a str>,
+    /// The ordinal the entries start at. A removal at it keeps no history.
+    ordinal: i64,
 }
 
 impl<'a> PendingGeometries<'a> {
@@ -135,13 +155,15 @@ impl<'a> PendingGeometries<'a> {
     /// guard, so every later writer sees the entries.
     ///
     /// The caller must hold the row's primary key absent, so no stored row
-    /// owns an entry the index replaces.
+    /// owns an entry the index replaces. The entries stamp `ordinal`, the
+    /// row write's system-time ordinal.
     pub(crate) fn index(
         collection: &'a str,
         row_id: &'a str,
         geometries: &[(&'a str, SridGeometry)],
         spatial: &'a Mutex<SpatialIndexManager>,
         crs: &CrsContext<'_>,
+        ordinal: i64,
     ) -> Result<Self, LiteError> {
         if !geometries.is_empty() {
             index_geometries(
@@ -150,6 +172,7 @@ impl<'a> PendingGeometries<'a> {
                 geometries,
                 &mut spatial.lock_or_recover(),
                 crs,
+                ordinal,
             )?;
         }
         Ok(Self {
@@ -157,6 +180,7 @@ impl<'a> PendingGeometries<'a> {
             collection,
             row_id,
             fields: geometries.iter().map(|(field, _)| *field).collect(),
+            ordinal,
         })
     }
 
@@ -173,7 +197,7 @@ impl Drop for PendingGeometries<'_> {
         }
         let mut spatial = self.spatial.lock_or_recover();
         for field in &self.fields {
-            spatial.remove_document(self.collection, field, self.row_id);
+            spatial.remove_document(self.collection, field, self.row_id, self.ordinal);
         }
     }
 }
@@ -287,11 +311,13 @@ pub fn deindex_row_text(
 }
 
 /// Remove the R-tree entry of every GEOMETRY column of the row `row_id`.
+/// Each entry ends at `ordinal`, the system-time ordinal of the delete.
 pub(crate) fn deindex_row_geometries(
     collection: &str,
     row_id: &str,
     columns: &[nodedb_types::columnar::ColumnDef],
     spatial: &Mutex<SpatialIndexManager>,
+    ordinal: i64,
 ) {
     let mut fields = columns
         .iter()
@@ -302,7 +328,7 @@ pub(crate) fn deindex_row_geometries(
     }
     let mut spatial = spatial.lock_or_recover();
     for col in fields {
-        spatial.remove_document(collection, &col.name, row_id);
+        spatial.remove_document(collection, &col.name, row_id, ordinal);
     }
 }
 

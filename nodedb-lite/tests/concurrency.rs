@@ -62,7 +62,7 @@ async fn concurrent_columnar_scan_and_delete() {
                 .delete(
                     "products",
                     &Value::Integer(i),
-                    nodedb_lite::runtime::next_system_ordinal(),
+                    nodedb_lite::runtime::system_ordinal_now(),
                 )
                 .await
                 .expect("delete product");
@@ -120,7 +120,7 @@ async fn concurrent_scan_and_compaction() {
                 .delete(
                     "logs",
                     &Value::Integer(i),
-                    nodedb_lite::runtime::next_system_ordinal(),
+                    nodedb_lite::runtime::system_ordinal_now(),
                 )
                 .await
                 .expect("delete log");

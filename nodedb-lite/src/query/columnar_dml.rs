@@ -13,6 +13,7 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::ordinal_admission::{OrdinalAdmission, SystemStamp};
 use crate::error::LiteError;
 use crate::query::assignments::{
     coerce_to_columns, convert_typed_assignments, has_expr, resolve_updates, row_object,
@@ -30,8 +31,29 @@ use super::visitor::scan_post::filter_mask;
 /// coerced to match the schema column type and ordered by schema position.
 /// Returns the result and stored rows for durable outbound enqueue.
 /// Declared duplicate keys are checked across the batch before writing.
+///
+/// The insert runs under write admission.
 pub async fn insert_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[Vec<(String, SqlValue)>],
+    if_absent: bool,
+) -> Result<(QueryResult, Vec<Vec<nodedb_types::Value>>), LiteError> {
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = insert_admitted(
+        engine,
+        guard.ordinal_admission(),
+        collection,
+        rows,
+        if_absent,
+    )
+    .await;
+    guard.finish(result)
+}
+
+async fn insert_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    admission: OrdinalAdmission<'_>,
     collection: &str,
     rows: &[Vec<(String, SqlValue)>],
     if_absent: bool,
@@ -61,7 +83,7 @@ pub async fn insert_columnar<S: StorageEngine>(
             values,
             identity.declared || if_absent,
             if_absent,
-            None,
+            SystemStamp::Fresh(admission),
         )
         .await?;
     let affected = written.len() as u64;
@@ -140,8 +162,31 @@ async fn target_rows<S: StorageEngine>(
 /// evaluates against each row's pre-image, so one assignment never sees
 /// another. Every post-image is built before the first row changes, so an
 /// assignment that fails leaves every row unchanged.
+///
+/// The update runs under write admission.
 pub async fn update_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    collection: &str,
+    assignments: &[(String, SqlExpr)],
+    filters: &[Filter],
+    target_keys: &[SqlValue],
+) -> Result<QueryResult, LiteError> {
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = update_admitted(
+        engine,
+        guard.ordinal_admission(),
+        collection,
+        assignments,
+        filters,
+        target_keys,
+    )
+    .await;
+    guard.finish(result)
+}
+
+async fn update_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    admission: OrdinalAdmission<'_>,
     collection: &str,
     assignments: &[(String, SqlExpr)],
     filters: &[Filter],
@@ -192,7 +237,7 @@ pub async fn update_columnar<S: StorageEngine>(
     }
 
     // One ordinal for the statement: each old version ends there.
-    let stamp = crate::runtime::next_system_ordinal();
+    let stamp = crate::runtime::next_system_ordinal(admission);
     let written = engine
         .columnar
         .update_durable_batch(collection, planned, stamp)
@@ -206,16 +251,35 @@ pub async fn update_columnar<S: StorageEngine>(
     })
 }
 
-/// Delete the targeted rows of a columnar collection.
+/// Delete the targeted rows of a columnar collection, under write admission.
 pub async fn delete_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     filters: &[Filter],
     target_keys: &[SqlValue],
 ) -> Result<QueryResult, LiteError> {
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = delete_admitted(
+        engine,
+        guard.ordinal_admission(),
+        collection,
+        filters,
+        target_keys,
+    )
+    .await;
+    guard.finish(result)
+}
+
+async fn delete_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    admission: OrdinalAdmission<'_>,
+    collection: &str,
+    filters: &[Filter],
+    target_keys: &[SqlValue],
+) -> Result<QueryResult, LiteError> {
     let (schema, pk_idx) = columnar_schema(engine, collection)?;
     // One ordinal for the statement: each removed row ends there.
-    let stamp = crate::runtime::next_system_ordinal();
+    let stamp = crate::runtime::next_system_ordinal(admission);
     let keys = target_rows(engine, collection, &schema, pk_idx, filters, target_keys)
         .await?
         .into_iter()

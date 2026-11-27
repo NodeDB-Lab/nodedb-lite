@@ -9,12 +9,35 @@ use nodedb_types::{DatabaseId, TenantId};
 
 use super::*;
 use crate::engine::fts::FtsCollectionManager;
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::engine::vector::{VectorIndexKey, VectorState};
 use crate::runtime::next_system_ordinal;
 
 fn crs() -> CrsContext<'static> {
     CrsContext::builtin_only()
+}
+
+/// The system-time ordinal of one test write.
+fn ordinal() -> i64 {
+    next_system_ordinal(OrdinalAdmission::for_tests())
+}
+
+/// Index row `row_id` of collection `test` at a fresh ordinal.
+fn index_test_row(
+    row_id: &str,
+    columns: &[ColumnDef],
+    values: &[Value],
+    spatial: &Mutex<SpatialIndexManager>,
+    text: &Mutex<FtsCollectionManager>,
+) -> Result<(), LiteError> {
+    let row = IndexedRow {
+        collection: "test",
+        row_id,
+        columns,
+        values,
+    };
+    index_row(row, spatial, text, &crs(), ordinal())
 }
 
 /// A commit registry for vector index writes that run without a database.
@@ -60,8 +83,7 @@ fn index_row_routes_geometry() {
     let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
     let text = Mutex::new(FtsCollectionManager::new(test_governor()));
 
-    index_row("test", "1", &columns, &values, &spatial, &text, &crs())
-        .expect("index update must succeed");
+    index_test_row("1", &columns, &values, &spatial, &text).expect("index update must succeed");
 
     let spatial = spatial.lock().expect("lock");
     assert!(!spatial.is_empty());
@@ -88,18 +110,26 @@ fn a_row_in_another_srid_is_refused() {
     ];
     let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
     let text = Mutex::new(FtsCollectionManager::new(test_governor()));
-    index_row("test", "1", &columns, &wgs, &spatial, &text, &crs()).expect("first row");
+    index_test_row("1", &columns, &wgs, &spatial, &text).expect("first row");
 
     let geometries = row_geometries(&columns, &utm, &crs()).expect("geometries");
     let mut stored = false;
-    let err = store_with_geometries("test", "2", &geometries, &spatial, &crs(), || {
-        stored = true;
-        Ok(())
-    })
+    let err = store_with_geometries(
+        "test",
+        "2",
+        &geometries,
+        &spatial,
+        &crs(),
+        ordinal(),
+        || {
+            stored = true;
+            Ok(())
+        },
+    )
     .expect_err("the check refuses the second SRID");
     assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
     assert!(!stored, "a refused row is never stored");
-    let err = index_row("test", "2", &columns, &utm, &spatial, &text, &crs())
+    let err = index_test_row("2", &columns, &utm, &spatial, &text)
         .expect_err("indexing refuses the second SRID");
     assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
     assert_eq!(spatial.lock().expect("lock").total_entries(), 1);
@@ -122,7 +152,7 @@ fn a_geojson_string_keeps_its_srid() {
     ];
     let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
     let text = Mutex::new(FtsCollectionManager::new(test_governor()));
-    index_row("test", "1", &columns, &values, &spatial, &text, &crs()).expect("indexes");
+    index_test_row("1", &columns, &values, &spatial, &text).expect("indexes");
     let guard = spatial.lock().expect("lock");
     guard
         .check_srid("test", "geom", Srid::new(32650).expect("valid code"))
@@ -175,7 +205,8 @@ async fn commit_row_change(
         before,
         after,
     };
-    stage_row_vector_change(&mut group, &**state, change, next_system_ordinal()).await?;
+    let ordinal = next_system_ordinal(OrdinalAdmission::for_tests());
+    stage_row_vector_change(&mut group, &**state, change, ordinal).await?;
     group.commit(registry()).await
 }
 
@@ -252,8 +283,7 @@ fn index_row_routes_text() {
     let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
     let text = Mutex::new(FtsCollectionManager::new(test_governor()));
 
-    index_row("test", "1", &columns, &values, &spatial, &text, &crs())
-        .expect("index update must succeed");
+    index_test_row("1", &columns, &values, &spatial, &text).expect("index update must succeed");
 
     let text = text.lock().expect("lock");
     assert!(
@@ -273,8 +303,7 @@ fn index_row_skips_non_indexable() {
     let spatial = Mutex::new(SpatialIndexManager::new(test_spatial_memory()));
     let text = Mutex::new(FtsCollectionManager::new(test_governor()));
 
-    index_row("test", "1", &columns, &values, &spatial, &text, &crs())
-        .expect("index update must succeed");
+    index_test_row("1", &columns, &values, &spatial, &text).expect("index update must succeed");
 
     // No indexes should be populated for Int64 columns.
     assert!(spatial.lock().expect("lock").is_empty());

@@ -354,16 +354,16 @@ async fn every_write_on_a_read_only_database_returns_read_only() {
         assert!(is_read_only(error), "{operation} returned {error}");
     }
 
-    // The strict engine handle writes storage directly. The storage itself
-    // refuses, so the write fails typed as read-only.
-    let direct = db
-        .strict_engine()
-        .insert(
-            "customers",
-            &[Value::Integer(4), Value::String("Dan".into())],
-        )
-        .await
-        .expect_err("direct strict insert");
+    // The storage handle writes directly. The storage itself refuses, so
+    // the write fails typed as read-only.
+    let direct = nodedb_lite::storage::engine::StorageEngine::put(
+        db.storage(),
+        nodedb_types::Namespace::Strict,
+        b"customers:direct",
+        b"row",
+    )
+    .await
+    .expect_err("direct storage write");
     assert!(matches!(direct, LiteError::ReadOnly { .. }), "{direct:?}");
 
     #[cfg(feature = "sync")]

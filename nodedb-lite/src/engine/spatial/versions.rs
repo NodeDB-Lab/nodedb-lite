@@ -91,6 +91,13 @@ mod tests {
         ))
     }
 
+    /// A fresh system-time ordinal for one test write.
+    fn tick() -> i64 {
+        crate::runtime::next_system_ordinal(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+        )
+    }
+
     fn point(x: f64, y: f64) -> SridGeometry {
         SridGeometry::wgs84(Geometry::point(x, y))
     }
@@ -99,16 +106,16 @@ mod tests {
     fn a_cut_reads_the_entry_visible_there_and_the_purge_drops_it() {
         let crs = CrsContext::builtin_only();
         let mut mgr = manager();
-        mgr.index_document("c", "loc", "a", &point(1.0, 1.0), &crs)
+        mgr.index_document("c", "loc", "a", &point(1.0, 1.0), &crs, tick())
             .expect("index");
-        let cut = crate::runtime::next_system_ordinal();
-        mgr.index_document("c", "loc", "b", &point(1.1, 1.1), &crs)
+        let cut = tick();
+        mgr.index_document("c", "loc", "b", &point(1.1, 1.1), &crs, tick())
             .expect("index");
-        mgr.remove_document("c", "loc", "a");
+        mgr.remove_document("c", "loc", "a", tick());
         let everywhere = BoundingBox::new(-10.0, -10.0, 10.0, 10.0);
 
         assert_eq!(mgr.search_at("c", "loc", &everywhere, cut), vec!["a"]);
-        let now = crate::runtime::next_system_ordinal();
+        let now = tick();
         assert_eq!(mgr.search_at("c", "loc", &everywhere, now), vec!["b"]);
         assert_eq!(mgr.ended_len("c", "loc"), 1);
         assert_eq!(mgr.purge_versions_below("c", "loc", now), 1);
@@ -123,19 +130,19 @@ mod tests {
     fn a_purge_erases_the_live_and_ended_entries_of_one_document() {
         let crs = CrsContext::builtin_only();
         let mut mgr = manager();
-        let before = crate::runtime::next_system_ordinal();
-        mgr.index_document("c", "loc", "a", &point(1.0, 1.0), &crs)
+        let before = tick();
+        mgr.index_document("c", "loc", "a", &point(1.0, 1.0), &crs, tick())
             .expect("index");
-        let first = crate::runtime::next_system_ordinal();
-        mgr.index_document("c", "loc", "a", &point(2.0, 2.0), &crs)
+        let first = tick();
+        mgr.index_document("c", "loc", "a", &point(2.0, 2.0), &crs, tick())
             .expect("move");
-        mgr.index_document("c", "loc", "b", &point(3.0, 3.0), &crs)
+        mgr.index_document("c", "loc", "b", &point(3.0, 3.0), &crs, tick())
             .expect("neighbor");
         let everywhere = BoundingBox::new(-10.0, -10.0, 10.0, 10.0);
         assert_eq!(mgr.search_at("c", "loc", &everywhere, first), vec!["a"]);
 
         assert_eq!(mgr.purge_document("c", "a"), 2);
-        let now = crate::runtime::next_system_ordinal();
+        let now = tick();
         for at in [before, first, now] {
             assert!(
                 !mgr.search_at("c", "loc", &everywhere, at)

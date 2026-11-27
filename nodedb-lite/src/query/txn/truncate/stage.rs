@@ -32,8 +32,8 @@ pub(crate) struct TruncateTarget<'a> {
 /// Truncate `target` under `permit`.
 ///
 /// The block is the one `permit` admits, else the block of the statement
-/// running on this task. A physical KV or timeseries truncate carries no
-/// permit and finds its block in task-local scope.
+/// running on this task. A physical KV truncate carries no permit and finds
+/// its block in task-local scope.
 pub(crate) async fn truncate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&TextMutationPermit>,

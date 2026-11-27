@@ -14,6 +14,7 @@ use super::policy::deny_policy;
 
 pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     op: &TimeseriesOp,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     match op {
@@ -151,11 +152,11 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             Ok(Box::pin(async move {
                 crate::query::txn::truncate::stage::truncate(
                     engine,
-                    None,
+                    permit,
                     crate::query::txn::truncate::stage::TruncateTarget {
                         collection: col.as_str(),
                         engine: nodedb_sql::types::query::EngineType::Timeseries,
-                        mode: crate::engine::columnar::TruncateMode::at_now(),
+                        mode: crate::engine::columnar::TruncateMode::Now,
                         restart_identity: restart,
                     },
                 )

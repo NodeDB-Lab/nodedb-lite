@@ -10,12 +10,12 @@ use nodedb_types::value::Value;
 use super::{PreparedVectorGroup, VectorSourceMutation, index_configured};
 use crate::engine::vector::{VectorIndexKey, VectorState};
 use crate::error::LiteError;
-use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 /// Stage a row's VECTOR column values into `group`: each column holding a
 /// vector upserts it as the node of `row_id`, replacing the node `row_id`
-/// held before. A NULL value stages nothing.
+/// held before. A NULL value stages nothing. Every mutation carries
+/// `ordinal`, the row write's system-time ordinal.
 ///
 /// Fails with `DataException` for a value that is not a vector of the
 /// column's width, before any column stages.
@@ -25,6 +25,7 @@ pub(crate) async fn stage_row_vectors<S: StorageEngine>(
     row_id: &str,
     columns: &[nodedb_types::columnar::ColumnDef],
     values: &[Value],
+    ordinal: i64,
 ) -> Result<(), LiteError> {
     let mut staged = Vec::new();
     for (col, value) in columns.iter().zip(values) {
@@ -39,7 +40,7 @@ pub(crate) async fn stage_row_vectors<S: StorageEngine>(
         let mutation = VectorSourceMutation::Upsert {
             document_id: row_id.to_owned(),
             vector,
-            ordinal: next_system_ordinal(),
+            ordinal,
         };
         group.push(key, vec![mutation], false).await?;
     }

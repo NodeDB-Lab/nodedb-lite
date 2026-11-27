@@ -2,6 +2,7 @@
 //! Retained segment schema witnesses across schema changes and reopen.
 
 use super::{segment_test_storage::SegmentFaultStorage, state::ColumnarEngine};
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::{
     error::LiteError,
     query::engine::{test_governor, test_scoped_memory},
@@ -75,7 +76,7 @@ async fn flushed_preimage_uses_retained_schema_after_add_and_reopen() {
         .upsert_batch_with(
             "c",
             std::slice::from_ref(&row),
-            Some(20),
+            SystemStamp::At(20),
             |_, incoming, prior| {
                 assert_eq!(
                     prior,
@@ -132,7 +133,7 @@ async fn contradictory_retained_schema_precedes_resolver_and_source_writes() {
                 Value::Integer(1),
                 Value::Integer(15),
             ]],
-            Some(20),
+            SystemStamp::At(20),
             |_, incoming, _| {
                 calls += 1;
                 Ok(incoming.to_vec())

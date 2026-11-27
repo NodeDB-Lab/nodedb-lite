@@ -7,6 +7,7 @@ use nodedb_types::Namespace;
 use nodedb_types::columnar::{ColumnDef, ColumnType};
 use nodedb_types::value::Value;
 
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
@@ -256,6 +257,7 @@ async fn create_collection_and_insert() {
     // Insert a row.
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -283,6 +285,7 @@ async fn get_by_pk() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(42),
@@ -317,6 +320,7 @@ async fn get_projected() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -352,6 +356,7 @@ async fn update_row() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -371,7 +376,12 @@ async fn update_row() {
         Value::Decimal(rust_decimal::Decimal::new(600, 0)),
     );
     let updated = engine
-        .update("customers", &Value::Integer(1), &updates)
+        .update(
+            OrdinalAdmission::for_tests(),
+            "customers",
+            &Value::Integer(1),
+            &updates,
+        )
         .await
         .expect("update");
     assert!(updated);
@@ -398,6 +408,7 @@ async fn delete_row() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -412,13 +423,21 @@ async fn delete_row() {
 
     assert!(
         engine
-            .delete("customers", &Value::Integer(1))
+            .delete(
+                OrdinalAdmission::for_tests(),
+                "customers",
+                &Value::Integer(1)
+            )
             .await
             .expect("delete")
     );
     assert!(
         !engine
-            .delete("customers", &Value::Integer(1))
+            .delete(
+                OrdinalAdmission::for_tests(),
+                "customers",
+                &Value::Integer(1)
+            )
             .await
             .expect("delete again")
     );
@@ -449,10 +468,12 @@ async fn duplicate_pk_rejected() {
     ];
 
     engine
-        .insert("customers", &row)
+        .insert(OrdinalAdmission::for_tests(), "customers", &row)
         .await
         .expect("first insert");
-    let err = engine.insert("customers", &row).await;
+    let err = engine
+        .insert(OrdinalAdmission::for_tests(), "customers", &row)
+        .await;
     assert!(err.is_err());
 }
 
@@ -468,6 +489,7 @@ async fn scan_and_count() {
     for i in 0..5 {
         engine
             .insert(
+                OrdinalAdmission::for_tests(),
                 "customers",
                 &[
                     Value::Integer(i),
@@ -500,6 +522,7 @@ async fn restore_from_storage() {
             .expect("create");
         engine
             .insert(
+                OrdinalAdmission::for_tests(),
                 "customers",
                 &[
                     Value::Integer(1),
@@ -550,7 +573,7 @@ async fn batch_insert() {
         .collect();
 
     engine
-        .insert_batch("customers", &rows)
+        .insert_batch(OrdinalAdmission::for_tests(), "customers", &rows)
         .await
         .expect("batch_insert");
 
@@ -607,7 +630,10 @@ async fn batch_insert_writes_birth_history_on_a_bitemporal_collection() {
         .await
         .expect("create");
     for values in &rows {
-        engine.insert("h", values).await.expect("insert");
+        engine
+            .insert(OrdinalAdmission::for_tests(), "h", values)
+            .await
+            .expect("insert");
     }
 
     let batched = Arc::new(MemStorage::new());
@@ -616,7 +642,10 @@ async fn batch_insert_writes_birth_history_on_a_bitemporal_collection() {
         .create_collection("h", schema())
         .await
         .expect("create");
-    engine.insert_batch("h", &rows).await.expect("batch insert");
+    engine
+        .insert_batch(OrdinalAdmission::for_tests(), "h", &rows)
+        .await
+        .expect("batch insert");
 
     let expected = history_entries(&single, "h").await;
     assert_eq!(expected.len(), 3);
@@ -635,6 +664,7 @@ async fn drop_collection() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -665,6 +695,7 @@ async fn alter_add_column() {
     // Insert a row with the original 5-column schema.
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),

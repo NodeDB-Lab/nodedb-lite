@@ -9,6 +9,7 @@ use nodedb_types::columnar::StrictSchema;
 use nodedb_types::columnar::schema::is_reserved_bitemporal_column;
 use nodedb_types::{Namespace, Value};
 
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
@@ -102,10 +103,16 @@ impl<S: StorageEngine> PreparedStrictUnit<S> {
         }
     }
 
-    pub(crate) fn begin(engine: Arc<StrictEngine<S>>, collection: &str) -> Result<Self, LiteError> {
+    /// Begin a candidate of `collection`. A bitemporal collection draws the
+    /// candidate's history ordinal under `admission`.
+    pub(crate) fn begin(
+        engine: Arc<StrictEngine<S>>,
+        admission: OrdinalAdmission<'_>,
+        collection: &str,
+    ) -> Result<Self, LiteError> {
         let state = engine.get_state(collection)?;
         let ordinal = if state.schema.bitemporal {
-            crate::runtime::next_system_ordinal()
+            crate::runtime::next_system_ordinal(admission)
         } else {
             nodedb_fts::UNVERSIONED
         };

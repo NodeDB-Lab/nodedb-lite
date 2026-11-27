@@ -13,6 +13,7 @@ use super::checked_insert::insert_rows;
 use super::persist::state_ops;
 use super::segments::columnar_err_to_lite;
 use super::state::{CollectionState, ColumnarEngine};
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
@@ -108,7 +109,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         rows: Vec<Vec<Value>>,
         check_duplicates: bool,
         if_absent: bool,
-        system_from: Option<i64>,
+        system_from: SystemStamp<'_>,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
         let mut prepared = self.prepare_mutation(collection).await?;
         let written =
@@ -293,7 +294,7 @@ impl PreparedColumnarMutation {
         rows: Vec<Vec<Value>>,
         check_duplicates: bool,
         if_absent: bool,
-        system_from: Option<i64>,
+        system_from: SystemStamp<'_>,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
         let (rows, effects) = insert_rows(
             &mut self.candidate,

@@ -306,12 +306,24 @@ mod tests {
             Value::Integer(42),            // id
             Value::String("alice".into()), // name
         ];
-        engine.strict.insert("users", &row).await.unwrap();
+        engine
+            .strict
+            .insert(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                "users",
+                &row,
+            )
+            .await
+            .unwrap();
 
         // Delete the row — records a history supersession entry.
         engine
             .strict
-            .delete("users", &Value::Integer(42))
+            .delete(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                "users",
+                &Value::Integer(42),
+            )
             .await
             .unwrap();
 
@@ -511,10 +523,22 @@ mod tests {
             Value::Integer(i64::MAX),
             Value::Integer(99),
         ];
-        engine.strict.insert("users2", &row).await.unwrap();
         engine
             .strict
-            .delete("users2", &Value::Integer(99))
+            .insert(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                "users2",
+                &row,
+            )
+            .await
+            .unwrap();
+        engine
+            .strict
+            .delete(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                "users2",
+                &Value::Integer(99),
+            )
             .await
             .unwrap();
 

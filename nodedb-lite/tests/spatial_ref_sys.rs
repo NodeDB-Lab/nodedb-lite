@@ -57,6 +57,7 @@ async fn put_site<S: StorageEngine>(db: &NodeDbLite<S>, id: &str, geom: SridGeom
     doc.set(FIELD, Value::Geometry(geom.clone()));
     db.document_put(SITES, doc).await.expect("document_put");
     db.spatial_insert(SITES, FIELD, id, &geom)
+        .await
         .expect("spatial_insert");
 }
 
@@ -98,6 +99,7 @@ async fn core_epsg_codes_remain_available() {
             "site",
             &at(code, 0.0, 0.0),
         )
+        .await
         .unwrap_or_else(|error| panic!("core SRID {code}: {error}"));
     }
 }
@@ -105,7 +107,9 @@ async fn core_epsg_codes_remain_available() {
 #[tokio::test]
 async fn non_core_epsg_code_requires_the_epsg_feature() {
     let db = open_in_memory().await;
-    let result = db.spatial_insert(SITES, FIELD, "site", &at(3375, 804_671.0, 0.0));
+    let result = db
+        .spatial_insert(SITES, FIELD, "site", &at(3375, 804_671.0, 0.0))
+        .await;
 
     #[cfg(feature = "epsg")]
     result.expect("EPSG 3375 resolves from the full table");
@@ -124,6 +128,7 @@ async fn a_defined_srid_indexes_and_queries() {
     let db = open_in_memory().await;
     let err = db
         .spatial_insert(SITES, FIELD, "early", &at(910_101, 123_456.0, 0.0))
+        .await
         .expect_err("an undefined SRID is refused");
     assert_eq!(err.code(), ErrorCode::DATA_EXCEPTION, "{err}");
 
@@ -240,12 +245,14 @@ async fn a_drop_refuses_while_a_definition_names_the_code() {
     );
     assert!(!message.contains("by_amount"), "{message}");
     db.spatial_insert(SITES, FIELD, "still", &at(910_105, 123_500.0, 0.0))
+        .await
         .expect("the refused drop leaves the code live");
 
     exec(&db, "DROP INDEX by_x").await;
     exec(&db, "DROP SPATIAL_REF_SYS 910105").await;
     let err = db
         .spatial_insert(SITES, FIELD, "late", &at(910_105, 123_456.0, 0.0))
+        .await
         .expect_err("a dropped code no longer resolves");
     assert_eq!(err.code(), ErrorCode::DATA_EXCEPTION, "{err}");
     let err = db

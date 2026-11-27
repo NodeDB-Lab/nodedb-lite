@@ -19,6 +19,7 @@ use tokio::sync::{MutexGuard, OwnedMutexGuard};
 
 use crate::engine::columnar::store::PreparedColumnarMutation;
 use crate::engine::fts::coordinator::{AdmissionRef, TextMutationPermit};
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::strict::prepared::StrictCandidate;
 use crate::engine::vector::VectorIndexKey;
 use crate::engine::vector::prepared_source::VectorPreparationLease;
@@ -113,6 +114,19 @@ pub(crate) struct BlockCheckpoint {
 }
 
 impl BlockState {
+    /// The proof of the block's admission, for a system-time draw of its
+    /// statements. Errors before the block's first write takes its guards.
+    pub(crate) fn ordinal_admission(&self) -> Result<OrdinalAdmission<'_>, LiteError> {
+        self.history
+            .as_ref()
+            .map(HistoryWrite::ordinal_admission)
+            .ok_or_else(|| LiteError::Corrupted {
+                detail: "a transaction block drew a system-time ordinal before its first write \
+                         took the block's guards"
+                    .into(),
+            })
+    }
+
     /// Take the guards every write of the block holds, before its first write.
     ///
     /// The KV write-order lock comes first. Public KV writes take it before

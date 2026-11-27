@@ -16,7 +16,6 @@ use nodedb_types::geometry::{Srid, SridGeometry};
 use nodedb_types::{BoundingBox, geometry_bbox_in};
 
 use crate::error::LiteError;
-use crate::runtime::next_system_ordinal;
 
 /// `(collection, field, doc_id)` of one indexed geometry.
 pub type DocKey = (String, String, String);
@@ -59,29 +58,6 @@ impl SpatialIndexManager {
             .map(|(_, doc_id)| doc_id.as_str())
     }
 
-    /// Index a document's geometry in `field`, replacing the entry the
-    /// document held there. An EMPTY geometry removes the entry and indexes
-    /// nothing.
-    ///
-    /// The write stamps one system-time ordinal: the new entry is live from
-    /// it, and the replaced entry ends at it. A read at an earlier cut still
-    /// finds the replaced entry.
-    ///
-    /// Fails with `DataException` when `crs` does not define the SRID. Fails
-    /// with `MixedSrid` when the field's tree holds another SRID. A refused
-    /// call changes no index.
-    pub fn index_document(
-        &mut self,
-        collection: &str,
-        field: &str,
-        doc_id: &str,
-        geometry: &SridGeometry,
-        crs: &CrsContext<'_>,
-    ) -> Result<(), LiteError> {
-        let ordinal = next_system_ordinal();
-        self.index_at(collection, field, doc_id, geometry, crs, ordinal)
-    }
-
     /// [`Self::index_document`] for a rebuild from stored rows: the entry is
     /// visible at every cut, and the replaced entry keeps no history.
     pub fn index_document_unversioned(
@@ -92,10 +68,22 @@ impl SpatialIndexManager {
         geometry: &SridGeometry,
         crs: &CrsContext<'_>,
     ) -> Result<(), LiteError> {
-        self.index_at(collection, field, doc_id, geometry, crs, UNVERSIONED)
+        self.index_document(collection, field, doc_id, geometry, crs, UNVERSIONED)
     }
 
-    fn index_at(
+    /// Index a document's geometry in `field`, replacing the entry the
+    /// document held there. An EMPTY geometry removes the entry and indexes
+    /// nothing.
+    ///
+    /// The write stamps the system-time ordinal `ordinal`, which the caller
+    /// draws under its write admission: the new entry is live from it, and
+    /// the replaced entry ends at it. A read at an earlier cut still finds
+    /// the replaced entry.
+    ///
+    /// Fails with `DataException` when `crs` does not define the SRID. Fails
+    /// with `MixedSrid` when the field's tree holds another SRID. A refused
+    /// call changes no index.
+    pub fn index_document(
         &mut self,
         collection: &str,
         field: &str,
@@ -150,11 +138,11 @@ impl SpatialIndexManager {
         Ok(())
     }
 
-    /// Remove a document's geometry from the index. The entry ends at this
-    /// write's system-time ordinal, so a read at an earlier cut still finds
-    /// it.
-    pub fn remove_document(&mut self, collection: &str, field: &str, doc_id: &str) {
-        self.end_document(collection, field, doc_id, next_system_ordinal());
+    /// Remove a document's geometry from the index. The entry ends at the
+    /// write's system-time ordinal `ordinal`, so a read at an earlier cut
+    /// still finds it. An end at the entry's own start keeps no history.
+    pub fn remove_document(&mut self, collection: &str, field: &str, doc_id: &str, ordinal: i64) {
+        self.end_document(collection, field, doc_id, ordinal);
     }
 
     /// The live and ended entries of `doc_id` in every tree of `collection`.

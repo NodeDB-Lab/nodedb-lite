@@ -8,6 +8,7 @@ use nodedb_types::Value;
 use super::prepared::ColumnarRowEffect;
 use super::segments::columnar_err_to_lite;
 use super::state::CollectionState;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 
 pub(super) fn insert_rows(
@@ -16,7 +17,7 @@ pub(super) fn insert_rows(
     rows: Vec<Vec<Value>>,
     check_duplicates: bool,
     if_absent: bool,
-    system_from: Option<i64>,
+    system_from: SystemStamp<'_>,
 ) -> Result<(Vec<Vec<Value>>, Vec<ColumnarRowEffect>), LiteError> {
     let requested_rows = rows.len();
     let mut keys = HashSet::with_capacity(requested_rows);
@@ -59,8 +60,7 @@ pub(super) fn insert_rows(
         written.push(row);
         row_indices.push(index);
     }
-    let first =
-        system_from.unwrap_or_else(|| crate::runtime::reserve_system_ordinals(requested_rows));
+    let first = system_from.first_of(requested_rows);
     if requested_rows > 0 {
         super::upsert_batch::row_stamp(first, requested_rows - 1)?;
     }

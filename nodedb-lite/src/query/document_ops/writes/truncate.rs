@@ -48,7 +48,11 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
         // of the collection resets in the same batch.
         let locks =
             StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Clear).await?;
-        let mut source = PreparedStrictUnit::begin(Arc::clone(&engine.strict), collection)?;
+        let mut source = PreparedStrictUnit::begin(
+            Arc::clone(&engine.strict),
+            permit.ordinal_admission(),
+            collection,
+        )?;
         let bitemporal = source.schema().bitemporal;
         source.delete_all().await?;
         commit_strict_unit(
@@ -81,6 +85,7 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     }
     crate::query::physical_visitor::stage_collection_clear(
         &mut vectors,
+        permit.ordinal_admission(),
         &engine.vector_state,
         collection,
     )

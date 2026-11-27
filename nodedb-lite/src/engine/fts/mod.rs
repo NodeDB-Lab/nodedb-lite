@@ -6,6 +6,7 @@ pub(crate) mod critical;
 pub mod key;
 pub(crate) mod maintain;
 pub mod manager;
+pub(crate) mod ordinal_admission;
 pub(crate) mod rebuild;
 pub mod search;
 pub mod state;

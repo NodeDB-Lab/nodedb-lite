@@ -5,6 +5,7 @@ use nodedb_physical::physical_plan::ColumnarOp;
 use nodedb_types::SystemTimeScope;
 
 use crate::engine::columnar::TruncateMode;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::columnar_ops;
 use crate::query::engine::LiteQueryEngine;
@@ -32,17 +33,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         }
         .into());
     }
-    if permit.is_some()
-        || !matches!(
-            op,
-            ColumnarOp::Insert { .. }
-                | ColumnarOp::Update { .. }
-                | ColumnarOp::Delete { .. }
-                | ColumnarOp::Truncate { .. }
-        )
-    {
-        return dispatch_admitted(engine, permit, op);
-    }
+    dispatch_admitted(engine, permit, op)
+}
+
+/// Run the write `op` under fresh write admission.
+fn admitted<'a, S: StorageEngine + 'a>(
+    engine: &'a LiteQueryEngine<S>,
+    op: &ColumnarOp,
+) -> Result<LitePhysicalFut<'a>, LiteError> {
     let op = op.clone();
     Ok(Box::pin(async move {
         let guard = engine.fts_state.admit_mutation().await?;
@@ -54,6 +52,8 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     }))
 }
 
+/// Dispatch `op` under `permit`. A write with no permit takes write
+/// admission first, so every write draws its ordinals under admission.
 pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
@@ -116,6 +116,9 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             returning,
             rls_filters,
         } => {
+            let Some(permit) = permit else {
+                return admitted(engine, op);
+            };
             deny_policy(
                 "ColumnarOp::Insert",
                 returning.as_ref(),
@@ -142,7 +145,7 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
                         on_conflict_updates: &ocu,
                         surrogates: &surr,
                         schema_bytes: &sb,
-                        system_from: first_stamp,
+                        system_from: SystemStamp::or_fresh(first_stamp, permit.ordinal_admission()),
                         restored_versions: &restored,
                     },
                 )
@@ -159,6 +162,9 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             rls_write_check,
             system_time,
         } => {
+            let Some(permit) = permit else {
+                return admitted(engine, op);
+            };
             deny_policy("ColumnarOp::Update", None, &[], rls_write_check)?;
             dml_match_current("ColumnarOp::Update", collection.as_str(), system_time)?;
             let col = collection.clone();
@@ -166,6 +172,7 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             let upd = updates.clone();
             let stamp = *system_from;
             Ok(Box::pin(async move {
+                let stamp = SystemStamp::or_fresh(stamp, permit.ordinal_admission());
                 columnar_ops::writes::update(engine, col.as_str(), &filt, &upd, stamp).await
             }))
         }
@@ -177,12 +184,16 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             rls_write_check,
             system_time,
         } => {
+            let Some(permit) = permit else {
+                return admitted(engine, op);
+            };
             deny_policy("ColumnarOp::Delete", None, &[], rls_write_check)?;
             dml_match_current("ColumnarOp::Delete", collection.as_str(), system_time)?;
             let col = collection.clone();
             let filt = filters.clone();
             let stamp = *system_from;
             Ok(Box::pin(async move {
+                let stamp = SystemStamp::or_fresh(stamp, permit.ordinal_admission());
                 columnar_ops::writes::delete(engine, col.as_str(), &filt, stamp).await
             }))
         }
@@ -193,16 +204,20 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             system_from,
             erase_history,
         } => {
+            let Some(permit) = permit else {
+                return admitted(engine, op);
+            };
             let col = collection.clone();
             let restart = *restart_identity;
-            let mode = TruncateMode {
-                stamp: system_from.unwrap_or_else(crate::runtime::next_system_ordinal),
-                erase_history: *erase_history,
+            let mode = match (*erase_history, *system_from) {
+                (true, _) => TruncateMode::EraseHistory,
+                (false, Some(stamp)) => TruncateMode::At(stamp),
+                (false, None) => TruncateMode::Now,
             };
             Ok(Box::pin(async move {
                 crate::query::txn::truncate::stage::truncate(
                     engine,
-                    permit,
+                    Some(permit),
                     crate::query::txn::truncate::stage::TruncateTarget {
                         collection: col.as_str(),
                         engine: nodedb_sql::types::query::EngineType::Columnar,

@@ -6,6 +6,7 @@ use nodedb_types::error::NodeDbResult;
 
 use crate::nodedb::core::types::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -21,7 +22,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Fails with a data exception when the field's index holds another
     /// SRID, or when no CRS defines the geometry's SRID. A refused insert
     /// changes no index and stages no sync entry.
-    pub fn spatial_insert(
+    ///
+    /// The insert waits for write admission and stamps its entry with an
+    /// ordinal drawn under it.
+    pub async fn spatial_insert(
         &self,
         collection: &str,
         field: &str,
@@ -29,9 +33,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         geometry: &nodedb_types::geometry::SridGeometry,
     ) -> NodeDbResult<()> {
         self.require_writable("spatial_insert")?;
+        let permit = self.fts_state.admit_exclusive().await?;
+        let ordinal = next_system_ordinal(permit.ordinal_admission());
         let crs = self.query_engine.crs_context();
         let mut spatial = self.spatial.lock_or_recover();
-        spatial.index_document(collection, field, doc_id, geometry, &crs)?;
+        spatial.index_document(collection, field, doc_id, geometry, &crs, ordinal)?;
         drop(spatial);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(q) = &self.spatial_outbound {
@@ -42,10 +48,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Remove a document's geometry from the spatial index. A read-only
     /// database refuses the delete.
-    pub fn spatial_delete(&self, collection: &str, field: &str, doc_id: &str) -> NodeDbResult<()> {
+    ///
+    /// The delete waits for write admission and ends the entry at an
+    /// ordinal drawn under it.
+    pub async fn spatial_delete(
+        &self,
+        collection: &str,
+        field: &str,
+        doc_id: &str,
+    ) -> NodeDbResult<()> {
         self.require_writable("spatial_delete")?;
+        let permit = self.fts_state.admit_exclusive().await?;
+        let ordinal = next_system_ordinal(permit.ordinal_admission());
         let mut spatial = self.spatial.lock_or_recover();
-        spatial.remove_document(collection, field, doc_id);
+        spatial.remove_document(collection, field, doc_id, ordinal);
         drop(spatial);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(q) = &self.spatial_outbound {

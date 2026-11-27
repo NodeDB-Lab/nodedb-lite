@@ -109,7 +109,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let (mut outcome, pk) =
                 purge_strict(&self.query_engine, permit, collection, id).await?;
             // A materialized view holds a copy of the row and of its history.
-            outcome.view_rows = self.htap.erase(collection, &pk, &self.columnar).await?;
+            outcome.view_rows = self
+                .htap
+                .erase(permit.ordinal_admission(), collection, &pk, &self.columnar)
+                .await?;
             return Ok(outcome);
         }
         if self.columnar.schema(collection)?.is_some() || self.is_kv_collection(collection).await? {

@@ -26,10 +26,17 @@ fn test_memory() -> ScopedMemory {
     )
 }
 
+/// A fresh system-time ordinal for one test write.
+fn tick() -> i64 {
+    crate::runtime::next_system_ordinal(
+        crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+    )
+}
+
 /// Index a WGS 84 point.
 fn put(mgr: &mut SpatialIndexManager, coll: &str, field: &str, id: &str, x: f64, y: f64) {
     let crs = CrsContext::builtin_only();
-    mgr.index_document(coll, field, id, &wgs(x, y), &crs)
+    mgr.index_document(coll, field, id, &wgs(x, y), &crs, tick())
         .expect("a WGS 84 point indexes");
 }
 
@@ -92,8 +99,15 @@ fn truncated_tree_accepts_a_new_srid() {
     let mut mgr = SpatialIndexManager::new(test_memory());
     put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
     mgr.truncate_collection("places");
-    mgr.index_document("places", "loc", "doc2", &in_srid(32650, 500.0, 600.0), &crs)
-        .expect("an emptied tree takes the SRID of its next entry");
+    mgr.index_document(
+        "places",
+        "loc",
+        "doc2",
+        &in_srid(32650, 500.0, 600.0),
+        &crs,
+        tick(),
+    )
+    .expect("an emptied tree takes the SRID of its next entry");
 }
 
 #[test]
@@ -115,7 +129,7 @@ fn upsert_replaces_old_entry() {
 fn remove_document() {
     let mut mgr = SpatialIndexManager::new(test_memory());
     put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
-    mgr.remove_document("places", "loc", "doc1");
+    mgr.remove_document("places", "loc", "doc1", tick());
 
     let results = mgr.search("places", "loc", &BoundingBox::new(0.0, 0.0, 180.0, 90.0));
     assert!(results.is_empty());
@@ -132,7 +146,7 @@ fn two_fields_of_one_document_index_apart() {
     assert_eq!(mgr.search("places", "home", &everywhere).len(), 1);
     assert_eq!(mgr.search("places", "work", &everywhere).len(), 1);
 
-    mgr.remove_document("places", "home", "doc1");
+    mgr.remove_document("places", "home", "doc1", tick());
     assert!(mgr.search("places", "home", &everywhere).is_empty());
     assert_eq!(mgr.search("places", "work", &everywhere).len(), 1);
 }
@@ -148,6 +162,7 @@ fn a_projected_srid_indexes_in_its_grid() {
         "a",
         &in_srid(32650, 500_000.0, 4_000_000.0),
         &crs,
+        tick(),
     )
     .expect("UTM 50N indexes");
     let hits = mgr.search(
@@ -169,7 +184,14 @@ fn a_mixed_srid_write_is_refused() {
     put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
 
     let err = mgr
-        .index_document("places", "loc", "doc2", &in_srid(32650, 1.0, 2.0), &crs)
+        .index_document(
+            "places",
+            "loc",
+            "doc2",
+            &in_srid(32650, 1.0, 2.0),
+            &crs,
+            tick(),
+        )
         .expect_err("a UTM point in a WGS 84 tree is refused");
     assert!(
         matches!(
@@ -184,7 +206,14 @@ fn a_mixed_srid_write_is_refused() {
     );
     // Replacing the only entry with another SRID is refused too.
     let err = mgr
-        .index_document("places", "loc", "doc1", &in_srid(32650, 1.0, 2.0), &crs)
+        .index_document(
+            "places",
+            "loc",
+            "doc1",
+            &in_srid(32650, 1.0, 2.0),
+            &crs,
+            tick(),
+        )
         .expect_err("the tree keeps its SRID while it holds an entry");
     assert!(matches!(err, LiteError::MixedSrid { .. }), "{err:?}");
     let everywhere = BoundingBox::new(-180.0, -90.0, 180.0, 90.0);
@@ -201,7 +230,14 @@ fn an_undefined_srid_is_a_data_exception() {
     let crs = CrsContext::builtin_only();
     let mut mgr = SpatialIndexManager::new(test_memory());
     let err = mgr
-        .index_document("places", "loc", "doc1", &in_srid(999, 1.0, 2.0), &crs)
+        .index_document(
+            "places",
+            "loc",
+            "doc1",
+            &in_srid(999, 1.0, 2.0),
+            &crs,
+            tick(),
+        )
         .expect_err("SRID 999 is not defined");
     assert!(matches!(err, LiteError::DataException { .. }), "{err:?}");
     assert!(mgr.is_empty());
@@ -213,7 +249,7 @@ fn an_empty_geometry_removes_the_entry() {
     let mut mgr = SpatialIndexManager::new(test_memory());
     put(&mut mgr, "places", "loc", "doc1", 10.0, 20.0);
     let empty = SridGeometry::wgs84(Geometry::empty_point());
-    mgr.index_document("places", "loc", "doc1", &empty, &crs)
+    mgr.index_document("places", "loc", "doc1", &empty, &crs, tick())
         .expect("an EMPTY geometry is accepted");
     assert_eq!(mgr.total_entries(), 0);
 }
@@ -252,7 +288,14 @@ fn exhausted_entry_ids_preserve_the_replaced_geometry() {
     put(&mut manager, "c", "f", "d", 1.0, 1.0);
     manager.next_id = u64::MAX;
     let error = manager
-        .index_document("c", "f", "d", &wgs(50.0, 50.0), &CrsContext::builtin_only())
+        .index_document(
+            "c",
+            "f",
+            "d",
+            &wgs(50.0, 50.0),
+            &CrsContext::builtin_only(),
+            tick(),
+        )
         .unwrap_err();
     assert!(matches!(error, LiteError::ProgramLimitExceeded { .. }));
     assert_eq!(

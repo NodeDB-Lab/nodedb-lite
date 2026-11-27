@@ -7,6 +7,7 @@ use nodedb_types::error::NodeDbResult;
 use nodedb_types::id::{EdgeId, NodeId};
 
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
 use crate::engine::graph::edge::{edge_crdt_collection, edge_crdt_fields, edge_history_value};
 use crate::engine::graph::history::{self, EdgeValidTime};
@@ -58,20 +59,21 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
     statement: &str,
     groups: &[(&str, &[EdgeInsert<'_>])],
 ) -> Result<Vec<EdgeId>, LiteError> {
-    if handles.permit.is_some() {
-        return insert_edges_admitted(handles, statement, groups).await;
+    if let Some(permit) = handles.permit {
+        return insert_edges_admitted(handles, permit, statement, groups).await;
     }
     let guard = handles.admission.admit_mutation().await?;
     let handles = EdgeUnitHandles {
         permit: Some(guard.permit()),
         ..handles
     };
-    let result = insert_edges_admitted(handles, statement, groups).await;
+    let result = insert_edges_admitted(handles, guard.permit(), statement, groups).await;
     guard.finish(result)
 }
 
 async fn insert_edges_admitted<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
+    permit: &TextMutationPermit,
     statement: &str,
     groups: &[(&str, &[EdgeInsert<'_>])],
 ) -> Result<Vec<EdgeId>, LiteError> {
@@ -85,10 +87,7 @@ async fn insert_edges_admitted<S: StorageEngine>(
         });
     }
     // Inside a transaction block the edges stage until the block's COMMIT.
-    if let Some(block) = handles
-        .permit
-        .and_then(|permit| handles.engine.txn_blocks.block_for(permit))
-    {
+    if let Some(block) = handles.engine.txn_blocks.block_for(permit) {
         return super::block::stage_inserts(handles, &block, statement, groups).await;
     }
 
@@ -98,7 +97,7 @@ async fn insert_edges_admitted<S: StorageEngine>(
     let collections: Vec<&str> = groups.iter().map(|&(collection, _)| collection).collect();
     handles.admission.commits.check_available()?;
     let gates = handles.gates.lock_all(&collections).await;
-    let system_from = next_system_ordinal();
+    let system_from = next_system_ordinal(permit.ordinal_admission());
     let mut edge_ids: Vec<EdgeId> = Vec::with_capacity(edge_count);
     let mut valid_times: Vec<EdgeValidTime> = Vec::with_capacity(edge_count);
     for edge in groups.iter().flat_map(|(_, edges)| edges.iter()) {

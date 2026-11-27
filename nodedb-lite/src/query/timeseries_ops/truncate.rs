@@ -3,6 +3,8 @@
 
 use nodedb_types::result::QueryResult;
 
+use crate::engine::columnar::{TruncateEnd, TruncateMode};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::columnar_ops;
 use crate::query::engine::LiteQueryEngine;
@@ -17,12 +19,30 @@ pub async fn truncate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    truncate_source(
-        engine,
-        collection,
-        crate::engine::columnar::TruncateMode::at_now(),
-    )
-    .await?;
+    truncate_coordinated(engine, None, collection).await
+}
+
+/// [`truncate`] under `permit`. With no permit it takes write admission.
+pub(crate) async fn truncate_coordinated<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    collection: &str,
+) -> Result<QueryResult, LiteError> {
+    if let Some(permit) = permit {
+        return truncate_admitted(engine, permit, collection).await;
+    }
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = truncate_admitted(engine, guard.permit(), collection).await;
+    guard.finish(result)
+}
+
+async fn truncate_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    collection: &str,
+) -> Result<QueryResult, LiteError> {
+    let end = TruncateMode::Now.resolve(permit.ordinal_admission());
+    truncate_source(engine, collection, end).await?;
     columnar_ops::writes::clear_overlays(engine, collection)?;
     Ok(truncated())
 }
@@ -31,7 +51,7 @@ pub async fn truncate<S: StorageEngine>(
 pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
-    mode: crate::engine::columnar::TruncateMode,
+    end: TruncateEnd,
 ) -> Result<(), LiteError> {
     use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
     use crate::storage::source_commit::OwnedPreparedSource;
@@ -43,7 +63,7 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     .await?;
     native.candidate.truncate_collection(collection);
     if engine.columnar.schema(collection)?.is_some() {
-        let (columnar, _, retired) = engine.columnar.prepare_truncate(collection, mode).await?;
+        let (columnar, _, retired) = engine.columnar.prepare_truncate(collection, end).await?;
         let _retirement_lease = columnar.retain_lease();
         let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
         writes.extend(columnar.source_writes(collection)?);

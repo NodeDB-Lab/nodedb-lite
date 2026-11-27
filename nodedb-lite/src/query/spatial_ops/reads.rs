@@ -331,7 +331,10 @@ mod tests {
 
     fn put(mgr: &mut SpatialIndexManager, id: &str, x: f64, y: f64) {
         let g = SridGeometry::wgs84(Geometry::point(x, y));
-        mgr.index_document("col", "geom", id, &g, &CrsContext::builtin_only())
+        let ordinal = crate::runtime::next_system_ordinal(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+        );
+        mgr.index_document("col", "geom", id, &g, &CrsContext::builtin_only(), ordinal)
             .expect("a WGS 84 point indexes");
     }
 

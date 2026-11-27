@@ -21,7 +21,7 @@ pub async fn truncate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    truncate_coordinated(engine, None, collection, TruncateMode::at_now()).await
+    truncate_coordinated(engine, None, collection, TruncateMode::Now).await
 }
 
 pub(crate) async fn truncate_coordinated<S: StorageEngine>(
@@ -44,12 +44,12 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     collection: &str,
     mode: TruncateMode,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
     crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*engine.storage).await?;
     if engine.columnar.schema(collection)?.is_none() {
         return Err(LiteError::collection_not_found("columnar", collection));
     }
-    crate::query::timeseries_ops::truncate::truncate_source(engine, collection, mode).await?;
+    let end = mode.resolve(permit.ordinal_admission());
+    crate::query::timeseries_ops::truncate::truncate_source(engine, collection, end).await?;
     clear_overlays(engine, collection)?;
     Ok(truncated())
 }
@@ -117,6 +117,7 @@ mod tests {
                 "1",
                 &SridGeometry::wgs84(Geometry::point(1.0, 1.0)),
                 &engine.crs_context(),
+                1,
             )
             .expect("index");
         engine.timeseries.lock().expect("ts").ingest_metric(

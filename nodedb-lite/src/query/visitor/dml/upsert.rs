@@ -260,6 +260,7 @@ async fn columnar_upsert<S: StorageEngine>(
             engine.storage.as_ref(),
             collection,
             &incoming,
+            permit.ordinal_admission(),
             |_, incoming, stamp| {
                 let mut values = incoming.to_vec();
                 super::columnar::stamp_row(&schema, &mut values, stamp)?;

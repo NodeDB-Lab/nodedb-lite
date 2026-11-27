@@ -227,6 +227,7 @@ mod tests {
                     .expect("vector");
                 let point = SridGeometry::wgs84(Geometry::point(f64::from(v), 1.0));
                 db.spatial_insert(collection, "loc", "a", &point)
+                    .await
                     .expect("geometry");
             }
         }

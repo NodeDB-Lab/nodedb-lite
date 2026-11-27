@@ -40,8 +40,16 @@ fn point(manager: &mut SpatialIndexManager, collection: &str, field: &str, id: &
             id,
             &SridGeometry::wgs84(Geometry::point(x, 1.0)),
             &CrsContext::builtin_only(),
+            tick(),
         )
         .unwrap();
+}
+
+/// A fresh system-time ordinal for one test write.
+fn tick() -> i64 {
+    crate::runtime::next_system_ordinal(
+        crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+    )
 }
 
 async fn flush<S: StorageEngine>(storage: &S, manager: &SpatialIndexManager) {
@@ -77,7 +85,7 @@ async fn identity_roundtrip<S: StorageEngine>(storage: &S) {
             10.0 * position as f64,
         );
     }
-    let cut = crate::runtime::next_system_ordinal();
+    let cut = tick();
     point(&mut source, "a", "b:c", "same", 99.0);
     let projected = SridGeometry::new(
         Srid::new(32650).unwrap(),
@@ -90,6 +98,7 @@ async fn identity_roundtrip<S: StorageEngine>(storage: &S) {
             "p",
             &projected,
             &CrsContext::builtin_only(),
+            tick(),
         )
         .unwrap();
     flush(storage, &source).await;

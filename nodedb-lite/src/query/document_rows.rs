@@ -7,9 +7,15 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::nodedb::convert::{decode_document_fields, encode_document_fields, loro_value_to_value};
 
+/// The envelope column that holds a document's id.
+pub(crate) const ID_COLUMN: &str = "id";
+
+/// The envelope column that holds a document's fields as MessagePack.
+pub(crate) const DOCUMENT_COLUMN: &str = "document";
+
 /// Column header of a schemaless document read.
 pub(crate) fn columns() -> Vec<String> {
-    vec!["id".into(), "document".into()]
+    vec![ID_COLUMN.into(), DOCUMENT_COLUMN.into()]
 }
 
 /// One materialized CRDT document in the native envelope.

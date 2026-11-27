@@ -78,7 +78,9 @@ async fn scoped_typed_document_and_data_fields_stay_literal() {
         .insert(
             "typed_rows",
             &[Value::Integer(1), document.clone(), data.clone()],
-            crate::runtime::next_system_ordinal(),
+            crate::runtime::next_system_ordinal(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+            ),
         )
         .await
         .expect("seed");

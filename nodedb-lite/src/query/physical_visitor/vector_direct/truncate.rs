@@ -12,6 +12,7 @@
 use crate::engine::vector::VectorIndexKey;
 use std::sync::Arc;
 
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::vector::VectorState;
 use crate::engine::vector::prepared_source::{
     PreparedVectorGroup, VectorSourceMutation, index_configured,
@@ -70,11 +71,12 @@ where
 /// params. Its config stays registered.
 pub(crate) async fn stage_collection_clear<S: StorageEngine>(
     group: &mut PreparedVectorGroup<S>,
+    admission: OrdinalAdmission<'_>,
     vector_state: &Arc<VectorState<S>>,
     collection: &str,
 ) -> Result<(), LiteError> {
     for key in configured_buckets(vector_state, collection).await? {
-        let ordinal = next_system_ordinal();
+        let ordinal = next_system_ordinal(admission);
         let mutations =
             crate::engine::vector::durable::load_collection(&*vector_state.storage, &key)
                 .await?
@@ -129,10 +131,11 @@ pub(crate) async fn configured_buckets<S: StorageEngine>(
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    admission: OrdinalAdmission<'_>,
     collection: &str,
 ) -> Result<(), LiteError> {
     let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
-    stage_collection_clear(&mut group, &engine.vector_state, collection).await?;
+    stage_collection_clear(&mut group, admission, &engine.vector_state, collection).await?;
     group.commit(Arc::clone(&engine.fts_state.commits)).await
 }
 
@@ -230,7 +233,7 @@ mod tests {
         let mutation = VectorSourceMutation::Upsert {
             document_id: id.into(),
             vector: vector.to_vec(),
-            ordinal: next_system_ordinal(),
+            ordinal: next_system_ordinal(OrdinalAdmission::for_tests()),
         };
         group
             .push(key, vec![mutation], false)
@@ -263,7 +266,7 @@ mod tests {
         )
         .await;
 
-        clear_collection_indexes(&engine, "docs")
+        clear_collection_indexes(&engine, OrdinalAdmission::for_tests(), "docs")
             .await
             .expect("clear");
 

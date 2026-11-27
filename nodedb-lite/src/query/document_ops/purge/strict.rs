@@ -75,7 +75,11 @@ pub(crate) async fn purge_strict<S: StorageEngine>(
         .await;
     let ddl = Arc::clone(&engine.indexes.durable_ddl).read_owned().await;
     let rows = Arc::clone(&engine.indexes.durable_rows).lock_owned().await;
-    let mut source = PreparedStrictUnit::begin(Arc::clone(&engine.strict), collection)?;
+    let mut source = PreparedStrictUnit::begin(
+        Arc::clone(&engine.strict),
+        permit.ordinal_admission(),
+        collection,
+    )?;
     let key = source.key_from_value(&pk)?;
     let doc_id = key.storage_id()?;
     let (removed, history_versions) = source.purge(&key).await?;
@@ -102,7 +106,7 @@ pub(crate) async fn purge_strict<S: StorageEngine>(
         &mut vectors,
         collection,
         &doc_id,
-        crate::runtime::next_system_ordinal(),
+        crate::runtime::next_system_ordinal(permit.ordinal_admission()),
     )
     .await?;
     let (derived, derived_writes, counts) =

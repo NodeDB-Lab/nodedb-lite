@@ -196,7 +196,11 @@ mod tests {
             .expect("dst");
         engine
             .strict
-            .insert("src", &[Value::String("a".into()), Value::Integer(5)])
+            .insert(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                "src",
+                &[Value::String("a".into()), Value::Integer(5)],
+            )
             .await
             .expect("row");
     }

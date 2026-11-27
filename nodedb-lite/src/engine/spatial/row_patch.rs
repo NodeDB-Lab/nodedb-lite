@@ -33,24 +33,44 @@ pub(crate) struct PendingGeometryPatch<'a> {
     /// Each changed field that holds no geometry after the patch.
     cleared: Vec<&'a str>,
     crs: CrsContext<'static>,
+    /// The patch's system-time ordinal. Every entry it changes stamps it.
+    ordinal: i64,
     kept: bool,
 }
 
+/// One patch of a stored row, as its R-tree entries see it.
+pub(crate) struct GeometryPatch<'a, 'v> {
+    pub(crate) collection: &'a str,
+    pub(crate) row_id: &'a str,
+    /// The column definitions, in schema order.
+    pub(crate) columns: &'a [ColumnDef],
+    /// The row before the patch, in schema order.
+    pub(crate) old: &'v [Value],
+    /// The row after the patch, in schema order.
+    pub(crate) new: &'v [Value],
+    /// The patch's system-time ordinal, drawn under its write admission.
+    pub(crate) ordinal: i64,
+}
+
 impl<'a> PendingGeometryPatch<'a> {
-    /// Index the GEOMETRY columns whose value differs between `old` and
-    /// `new`, both in schema order of `columns`.
+    /// Index the GEOMETRY columns whose value differs between the patch's
+    /// `old` and `new` rows.
     ///
     /// Fails with `MixedSrid` or `DataException` as [`index_geometries`]
     /// and [`row_geometries`] do. A refusal changes no index.
     pub(crate) fn index(
-        collection: &'a str,
-        row_id: &'a str,
-        columns: &'a [ColumnDef],
-        old: &[Value],
-        new: &[Value],
+        patch: GeometryPatch<'a, '_>,
         spatial: &'a Mutex<SpatialIndexManager>,
         crs: CrsContext<'static>,
     ) -> Result<Self, LiteError> {
+        let GeometryPatch {
+            collection,
+            row_id,
+            columns,
+            old,
+            new,
+            ordinal,
+        } = patch;
         let changed: Vec<&'a str> = columns
             .iter()
             .zip(old.iter().zip(new))
@@ -66,6 +86,7 @@ impl<'a> PendingGeometryPatch<'a> {
             restore: Vec::new(),
             cleared: Vec::new(),
             crs,
+            ordinal,
             kept: true,
         };
         if changed.is_empty() {
@@ -82,6 +103,7 @@ impl<'a> PendingGeometryPatch<'a> {
             &after,
             &mut spatial.lock_or_recover(),
             &pending.crs,
+            ordinal,
         )?;
         for field in changed {
             match after.iter().find(|(f, _)| *f == field) {
@@ -107,7 +129,7 @@ impl<'a> PendingGeometryPatch<'a> {
         }
         let mut spatial = self.spatial.lock_or_recover();
         for field in &self.cleared {
-            spatial.remove_document(self.collection, field, self.row_id);
+            spatial.remove_document(self.collection, field, self.row_id, self.ordinal);
         }
     }
 }
@@ -119,15 +141,22 @@ impl Drop for PendingGeometryPatch<'_> {
         }
         let mut spatial = self.spatial.lock_or_recover();
         for (field, held) in &self.restore {
+            // The patch's own entry ends at its start and keeps no history.
             let Some(geom) = held else {
-                spatial.remove_document(self.collection, field, self.row_id);
+                spatial.remove_document(self.collection, field, self.row_id, self.ordinal);
                 continue;
             };
             // The old geometry held its entry under the same tree SRID, so
-            // the restore passes the check it passed before.
-            if let Err(e) =
-                spatial.index_document(self.collection, field, self.row_id, geom, &self.crs)
-            {
+            // the restore passes the check it passed before. Its entry
+            // returns at the patch's ordinal, where the patch ended it.
+            if let Err(e) = spatial.index_document(
+                self.collection,
+                field,
+                self.row_id,
+                geom,
+                &self.crs,
+                self.ordinal,
+            ) {
                 tracing::warn!(
                     collection = self.collection,
                     field = *field,

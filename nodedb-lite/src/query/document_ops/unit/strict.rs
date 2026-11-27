@@ -42,7 +42,11 @@ pub(super) async fn execute<S: StorageEngine>(
         .await;
     }
     let locks = StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
-    let mut source = PreparedStrictUnit::begin(Arc::clone(&engine.strict), collection)?;
+    let mut source = PreparedStrictUnit::begin(
+        Arc::clone(&engine.strict),
+        permit.ordinal_admission(),
+        collection,
+    )?;
     let projected = apply(engine, &mut source, mutations, &policy).await?;
     let result = statement_result(engine, source.schema(), &projected, options)?;
     commit_strict_unit(

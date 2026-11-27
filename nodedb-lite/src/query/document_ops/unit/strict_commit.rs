@@ -197,7 +197,13 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
     if source.changes().is_empty() {
         // A clear of an empty collection still resets its vector buckets.
         if let (StrictVectorWrites::Clear, Some(mut group)) = (vectors, group) {
-            stage_collection_clear(&mut group, &engine.vector_state, collection).await?;
+            stage_collection_clear(
+                &mut group,
+                permit.ordinal_admission(),
+                &engine.vector_state,
+                collection,
+            )
+            .await?;
             group.commit(Arc::clone(&engine.fts_state.commits)).await?;
         }
         return Ok(());
@@ -238,7 +244,7 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
                 let ordinal = if source.schema().bitemporal {
                     source.ordinal()
                 } else {
-                    next_system_ordinal()
+                    next_system_ordinal(permit.ordinal_admission())
                 };
                 for row in statement_rows.values() {
                     let change = RowVectorChange {
@@ -253,7 +259,13 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
                 }
             }
             StrictVectorWrites::Clear => {
-                stage_collection_clear(&mut group, &engine.vector_state, collection).await?;
+                stage_collection_clear(
+                    &mut group,
+                    permit.ordinal_admission(),
+                    &engine.vector_state,
+                    collection,
+                )
+                .await?;
             }
         }
         let (vector_writes, sources, lease) = group.into_parts();

@@ -126,6 +126,7 @@ async fn spatial_inserts_replicate_to_origin() {
     for (id, lng, lat) in points {
         let geom = SridGeometry::wgs84(Geometry::point(*lng, *lat));
         lite.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .await
             .expect("spatial_insert");
     }
 
@@ -176,10 +177,12 @@ async fn spatial_delete_replicates_to_origin() {
     for (id, lng, lat) in bg_points {
         let geom = SridGeometry::wgs84(Geometry::point(*lng, *lat));
         lite.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .await
             .expect("spatial_insert");
     }
     let target_geom = SridGeometry::wgs84(Geometry::point(-0.13, 51.51));
     lite.spatial_insert(COLLECTION, FIELD, "target_pt", &target_geom)
+        .await
         .expect("spatial_insert");
 
     // Wait for all 3 points to appear on Origin.
@@ -205,6 +208,7 @@ async fn spatial_delete_replicates_to_origin() {
 
     // Delete the target point on Lite.
     lite.spatial_delete(COLLECTION, FIELD, "target_pt")
+        .await
         .expect("spatial_delete");
 
     // Query specifically for target_pt by using a very tight 100 m radius
@@ -261,6 +265,7 @@ async fn spatial_pre_connection_inserts_sync_after_connect() {
     for (id, lng, lat) in pre_points {
         let geom = SridGeometry::wgs84(Geometry::point(*lng, *lat));
         lite.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .await
             .expect("spatial_insert");
     }
 
@@ -325,6 +330,7 @@ async fn spatial_collection_registers_on_origin_via_announce() {
     for (id, lng, lat) in points {
         let geom = SridGeometry::wgs84(Geometry::point(*lng, *lat));
         lite.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .await
             .expect("spatial_insert");
     }
 

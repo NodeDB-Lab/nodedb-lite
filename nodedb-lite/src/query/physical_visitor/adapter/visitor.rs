@@ -140,12 +140,12 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn timeseries(&mut self, op: &TimeseriesOp) -> Result<LitePhysicalFut<'a>, LiteError> {
-        timeseries::dispatch(self.engine, op)
+        timeseries::dispatch(self.engine, self.permit, op)
     }
 
     fn spatial(&mut self, op: &SpatialOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         read_operation(self.engine, matches!(op, SpatialOp::Scan { .. }), || {
-            spatial::dispatch(self.engine, op)
+            spatial::dispatch(self.engine, self.permit, op)
         })
     }
 

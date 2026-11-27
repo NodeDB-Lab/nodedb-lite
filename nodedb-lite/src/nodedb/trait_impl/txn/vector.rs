@@ -46,12 +46,14 @@ pub(super) struct StagedAttach<'a> {
 }
 
 /// The ordinal a vector change of `collection` takes: the block's history
-/// ordinal on a bitemporal collection, else a fresh system time.
-fn change_ordinal(state: &BlockState, collection: &str) -> i64 {
-    match &state.history {
+/// ordinal on a bitemporal collection, else a fresh system time drawn under
+/// the block's admission.
+fn change_ordinal(state: &BlockState, collection: &str) -> Result<i64, LiteError> {
+    let admission = state.ordinal_admission()?;
+    Ok(match &state.history {
         Some(history) if history.keeps_history_of(collection) => history.ordinal_of(collection),
-        Some(_) | None => next_system_ordinal(),
-    }
+        Some(_) | None => next_system_ordinal(admission),
+    })
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -111,7 +113,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 true,
             )?;
         }
-        let ordinal = change_ordinal(&state, collection);
+        let ordinal = change_ordinal(&state, collection)?;
         let staged = staged_index(&mut state.vectors, &index_key, primary);
         staged.mutations.push(VectorSourceMutation::Upsert {
             document_id: id.to_owned(),
@@ -199,7 +201,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             };
             history.attach(&mut crdt, collection, &rows, true)?;
         }
-        let ordinal = change_ordinal(&state, collection);
+        let ordinal = change_ordinal(&state, collection)?;
         let staged = staged_index(&mut state.vectors, &index_key, primary);
         if configured {
             staged.mutations.push(VectorSourceMutation::Delete {

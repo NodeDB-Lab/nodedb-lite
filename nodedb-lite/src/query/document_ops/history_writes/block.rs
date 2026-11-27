@@ -8,6 +8,7 @@ use nodedb_fts::UNVERSIONED;
 
 use crate::engine::crdt::engine::PreparedCrdtUnit;
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::runtime::next_system_ordinal;
@@ -74,12 +75,18 @@ impl HistoryWrite {
                 });
             }
             if self.ordinal == UNVERSIONED {
-                self.ordinal = next_system_ordinal();
+                self.ordinal = next_system_ordinal(self.permit.ordinal_admission());
             }
             self.history.push(collection.to_owned());
         }
         self.joined.push(collection.to_owned());
         Ok(())
+    }
+
+    /// The proof of the admission the write runs under, for a system-time
+    /// draw of its statements.
+    pub(crate) fn ordinal_admission(&self) -> OrdinalAdmission<'_> {
+        self.permit.ordinal_admission()
     }
 
     /// The candidate image of row `id` of `collection`. `None` when no

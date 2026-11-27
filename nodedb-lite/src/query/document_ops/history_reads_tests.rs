@@ -206,20 +206,33 @@ async fn a_strict_collection_reads_its_row_history_at_a_cut() {
     };
     engine
         .strict
-        .insert("people", &row("ann"))
+        .insert(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+            "people",
+            &row("ann"),
+        )
         .await
         .expect("insert");
     let inserted = cut_ms().await;
     let rename = HashMap::from([("name".to_string(), Value::String("bea".into()))]);
     engine
         .strict
-        .update("people", &Value::String("p1".into()), &rename)
+        .update(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+            "people",
+            &Value::String("p1".into()),
+            &rename,
+        )
         .await
         .expect("update");
     let updated = cut_ms().await;
     engine
         .strict
-        .delete("people", &Value::String("p1".into()))
+        .delete(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+            "people",
+            &Value::String("p1".into()),
+        )
         .await
         .expect("delete");
     let deleted = cut_ms().await;

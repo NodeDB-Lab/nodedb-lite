@@ -7,6 +7,7 @@ use nodedb_types::Value;
 use super::state::ColumnarEngine;
 use super::upsert_batch::commit_row;
 use super::upsert_lookup::{checked_key, load_flushed_rows, stored_row};
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -20,7 +21,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         &self,
         collection: &str,
         incoming: &[Value],
-        system_from: Option<i64>,
+        system_from: SystemStamp<'_>,
         resolve: impl FnOnce(Option<&[Value]>) -> Result<Vec<Value>, LiteError>,
     ) -> Result<Vec<Value>, LiteError> {
         let mut prepared = self.prepare_mutation(collection).await?;
@@ -45,7 +46,7 @@ impl super::prepared::PreparedColumnarMutation {
         storage: &S,
         collection: &str,
         incoming: &[Value],
-        system_from: Option<i64>,
+        system_from: SystemStamp<'_>,
         resolve: impl FnOnce(Option<&[Value]>) -> Result<Vec<Value>, LiteError>,
     ) -> Result<Vec<Value>, LiteError> {
         let key = checked_key(&self.candidate, collection, incoming)?;
@@ -63,7 +64,7 @@ impl super::prepared::PreparedColumnarMutation {
             collection,
             &key,
             values,
-            system_from.unwrap_or_else(crate::runtime::next_system_ordinal),
+            system_from.one(),
         )?;
         self.record_written(collection, &values)?;
         Ok(values)

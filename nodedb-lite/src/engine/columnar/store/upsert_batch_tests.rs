@@ -11,6 +11,7 @@ use nodedb_types::{
 };
 
 use super::{segment_test_storage::SegmentFaultStorage, state::ColumnarEngine};
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::{
     error::LiteError,
     query::engine::{test_governor, test_scoped_memory},
@@ -79,7 +80,13 @@ fn add_incoming(incoming: &[Value], stored: Option<&[Value]>) -> Result<Vec<Valu
 async fn mixed_upsert_batch_reads_each_segment_once_and_observes_earlier_rows() {
     let (storage, engine) = setup().await;
     engine
-        .insert_durable_batch("c", vec![row(1, 10), row(2, 20)], false, false, Some(10))
+        .insert_durable_batch(
+            "c",
+            vec![row(1, 10), row(2, 20)],
+            false,
+            false,
+            SystemStamp::At(10),
+        )
         .await
         .expect("initial rows");
     engine.flush_collection("c").await.expect("flush");
@@ -87,13 +94,18 @@ async fn mixed_upsert_batch_reads_each_segment_once_and_observes_earlier_rows() 
     let calls = AtomicUsize::new(0);
     let incoming = vec![row(1, 3), row(2, 4), row(3, 30), row(1, 5)];
     let written = engine
-        .upsert_batch_with("c", &incoming, Some(100), |index, proposed, prior| {
-            assert_eq!(calls.fetch_add(1, Ordering::SeqCst), index);
-            if index == 3 {
-                assert_eq!(prior, Some(stored(100, 1, 13).as_slice()));
-            }
-            add_incoming(proposed, prior)
-        })
+        .upsert_batch_with(
+            "c",
+            &incoming,
+            SystemStamp::At(100),
+            |index, proposed, prior| {
+                assert_eq!(calls.fetch_add(1, Ordering::SeqCst), index);
+                if index == 3 {
+                    assert_eq!(prior, Some(stored(100, 1, 13).as_slice()));
+                }
+                add_incoming(proposed, prior)
+            },
+        )
         .await
         .expect("batch");
     assert_eq!(
@@ -155,15 +167,20 @@ async fn late_upsert_resolver_error_preserves_the_entire_source_and_handle() {
     let input = [row(1, 3), row(2, 20), row(3, 30)];
     let calls = AtomicUsize::new(0);
     let error = engine
-        .upsert_batch_with("c", &input, Some(100), |index, incoming, stored| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            if index == 2 {
-                return Err(LiteError::BadRequest {
-                    detail: "third row resolver refused its incoming value".into(),
-                });
-            }
-            add_incoming(incoming, stored)
-        })
+        .upsert_batch_with(
+            "c",
+            &input,
+            SystemStamp::At(100),
+            |index, incoming, stored| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if index == 2 {
+                    return Err(LiteError::BadRequest {
+                        detail: "third row resolver refused its incoming value".into(),
+                    });
+                }
+                add_incoming(incoming, stored)
+            },
+        )
         .await
         .expect_err("late error");
     assert!(matches!(error, LiteError::BadRequest { .. }));
@@ -188,9 +205,12 @@ async fn late_upsert_resolver_error_preserves_the_entire_source_and_handle() {
         1
     );
     engine
-        .upsert_batch_with("c", &[row(2, 20)], Some(200), |_, incoming, _| {
-            Ok(incoming.to_vec())
-        })
+        .upsert_batch_with(
+            "c",
+            &[row(2, 20)],
+            SystemStamp::At(200),
+            |_, incoming, _| Ok(incoming.to_vec()),
+        )
         .await
         .expect("healthy retry");
     assert_eq!(engine.live_row_count("c").expect("count"), 2);
@@ -207,7 +227,7 @@ async fn complete_key_assignment_error_rolls_back_earlier_upsert_rows() {
         .upsert_batch_with(
             "c",
             &[row(1, 1), row(2, 2)],
-            Some(100),
+            SystemStamp::At(100),
             |index, incoming, prior| {
                 let mut next = add_incoming(incoming, prior)?;
                 if index == 1 {
@@ -233,7 +253,7 @@ async fn upsert_batch_ordinal_overflow_precedes_resolvers_and_mutation() {
         .upsert_batch_with(
             "c",
             &[row(1, 1), row(2, 2)],
-            Some(i64::MAX),
+            SystemStamp::At(i64::MAX),
             |_, incoming, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(incoming.to_vec())
@@ -288,10 +308,15 @@ async fn flushed_upsert_preimages_preserve_declared_native_cell_types() {
     incoming[4] = Value::Decimal(rust_decimal::Decimal::new(200, 2));
     let stored_original = with_stamp(&original, 10);
     let values = engine
-        .upsert_batch_with("typed", &[incoming.clone()], Some(100), |_, _, stored| {
-            assert_eq!(stored, Some(stored_original.as_slice()));
-            Ok(incoming.clone())
-        })
+        .upsert_batch_with(
+            "typed",
+            &[incoming.clone()],
+            SystemStamp::At(100),
+            |_, _, stored| {
+                assert_eq!(stored, Some(stored_original.as_slice()));
+                Ok(incoming.clone())
+            },
+        )
         .await
         .expect("upsert");
     assert_eq!(values, [with_stamp(&incoming, 100)]);
@@ -310,7 +335,7 @@ async fn mixed_upsert_source_receipt_covers_every_row() {
             .upsert_batch_with(
                 "c",
                 &[row(1, 5), row(2, 20)],
-                Some(100),
+                SystemStamp::At(100),
                 |_, incoming, prior| add_incoming(incoming, prior),
             )
             .await;
@@ -362,7 +387,7 @@ async fn mixed_upsert_queue_admission_precedes_source_publication() {
         .upsert_batch_with(
             "c",
             &[row(1, 5), row(2, 20)],
-            Some(100),
+            SystemStamp::At(100),
             |_, incoming, prior| add_incoming(incoming, prior),
         )
         .await;
@@ -395,7 +420,7 @@ async fn canceled_flushed_preimage_read_releases_the_batch_candidate() {
     let mut work = Box::pin(engine.upsert_batch_with(
         "c",
         &input,
-        Some(100),
+        SystemStamp::At(100),
         |_, incoming, prior| add_incoming(incoming, prior),
     ));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -432,7 +457,7 @@ async fn unknown_mixed_upsert_outcome_fences_the_collection_until_reopen() {
     let input = [row(1, 5), row(2, 20)];
     assert!(
         engine
-            .upsert_batch_with("c", &input, Some(100), |_, incoming, prior| {
+            .upsert_batch_with("c", &input, SystemStamp::At(100), |_, incoming, prior| {
                 add_incoming(incoming, prior)
             })
             .await
@@ -441,7 +466,7 @@ async fn unknown_mixed_upsert_outcome_fences_the_collection_until_reopen() {
     assert!(engine.list_rows("c").await.is_err());
     assert!(
         engine
-            .upsert_batch_with("c", &input, Some(200), |_, incoming, _| {
+            .upsert_batch_with("c", &input, SystemStamp::At(200), |_, incoming, _| {
                 Ok(incoming.to_vec())
             })
             .await

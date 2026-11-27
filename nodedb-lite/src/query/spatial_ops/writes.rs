@@ -5,8 +5,10 @@ use nodedb_types::Surrogate;
 use nodedb_types::geometry::SridGeometry;
 use nodedb_types::result::QueryResult;
 
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 /// `SpatialOp::Insert` — index a geometry for a document surrogate.
@@ -17,9 +19,10 @@ use crate::storage::engine::StorageEngine;
 ///
 /// Fails with `MixedSrid` when the field's index holds another SRID, and
 /// with `DataException` for an undefined SRID. A refused insert stages no
-/// sync entry.
-pub fn spatial_insert<S: StorageEngine>(
+/// sync entry. The entry stamps an ordinal drawn under `admission`.
+pub(crate) fn spatial_insert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    admission: OrdinalAdmission<'_>,
     collection: &str,
     field: &str,
     surrogate: Surrogate,
@@ -27,12 +30,13 @@ pub fn spatial_insert<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let doc_id = surrogate.0.to_string();
     let crs = engine.crs_context();
+    let ordinal = next_system_ordinal(admission);
     engine
         .spatial
         .lock()
         .map_err(|_| LiteError::LockPoisoned)?
-        .index_document(collection, field, &doc_id, geometry, &crs)?;
-    // Stage for durable sync outbound (sync method — no await needed).
+        .index_document(collection, field, &doc_id, geometry, &crs, ordinal)?;
+    // Stage for durable sync outbound. Staging writes no storage.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(q) = &engine.spatial_outbound {
         q.stage_insert(collection, field, &doc_id, geometry);
@@ -46,8 +50,10 @@ pub fn spatial_insert<S: StorageEngine>(
 }
 
 /// `SpatialOp::Delete` — remove a document's geometry from the R-tree index.
-pub fn spatial_delete<S: StorageEngine>(
+/// The entry ends at an ordinal drawn under `admission`.
+pub(crate) fn spatial_delete<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    admission: OrdinalAdmission<'_>,
     collection: &str,
     field: &str,
     surrogate: Option<Surrogate>,
@@ -62,11 +68,12 @@ pub fn spatial_delete<S: StorageEngine>(
         });
     };
     let doc_id = surrogate.0.to_string();
+    let ordinal = next_system_ordinal(admission);
     engine
         .spatial
         .lock()
         .map_err(|_| LiteError::LockPoisoned)?
-        .remove_document(collection, field, &doc_id);
+        .remove_document(collection, field, &doc_id, ordinal);
     // Stage for durable sync outbound.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(q) = &engine.spatial_outbound {
@@ -114,6 +121,7 @@ mod tests {
                 &doc_id,
                 &point(10.0, 20.0),
                 &CrsContext::builtin_only(),
+                1,
             )
             .unwrap();
         let guard = mgr.lock().unwrap();
@@ -133,9 +141,12 @@ mod tests {
                 &doc_id,
                 &point(10.0, 20.0),
                 &CrsContext::builtin_only(),
+                1,
             )
             .unwrap();
-        mgr.lock().unwrap().remove_document("col", "geom", &doc_id);
+        mgr.lock()
+            .unwrap()
+            .remove_document("col", "geom", &doc_id, 2);
         let guard = mgr.lock().unwrap();
         let hits = guard.search("col", "geom", &BoundingBox::new(0.0, 0.0, 180.0, 90.0));
         assert!(hits.is_empty());

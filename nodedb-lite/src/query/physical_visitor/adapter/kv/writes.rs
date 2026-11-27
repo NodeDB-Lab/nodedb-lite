@@ -280,7 +280,7 @@ pub(super) fn truncate<'a, S: StorageEngine + 'a>(
             crate::query::txn::truncate::stage::TruncateTarget {
                 collection: col.as_str(),
                 engine: nodedb_sql::types::query::EngineType::KeyValue,
-                mode: crate::engine::columnar::TruncateMode::at_now(),
+                mode: crate::engine::columnar::TruncateMode::Now,
                 restart_identity,
             },
         )

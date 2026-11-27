@@ -134,12 +134,16 @@ async fn spatial_scan_at_a_cut_reads_the_entries_visible_there() {
     let point = |x: f64| SridGeometry::wgs84(Geometry::point(x, 1.0));
     put(&db, "st", "gone", &[("loc", geojson(1.0, 1.0))]).await;
     db.spatial_insert("st", "loc", "gone", &point(1.0))
+        .await
         .expect("index");
     let cut = cut_between().await;
     put(&db, "st", "late", &[("loc", geojson(1.01, 1.0))]).await;
     db.spatial_insert("st", "loc", "late", &point(1.01))
+        .await
         .expect("index");
-    db.spatial_delete("st", "loc", "gone").expect("unindex");
+    db.spatial_delete("st", "loc", "gone")
+        .await
+        .expect("unindex");
     db.document_delete("st", "gone").await.expect("delete");
 
     assert_eq!(ids(&db, &spatial_sql("st", "")).await, ["late"]);

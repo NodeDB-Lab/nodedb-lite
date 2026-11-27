@@ -315,7 +315,9 @@ async fn composite_primary_keys_use_every_declared_column() {
         .insert(
             "composite",
             &[Value::Integer(1), Value::Integer(1), Value::Integer(90)],
-            crate::runtime::next_system_ordinal(),
+            crate::runtime::next_system_ordinal(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+            ),
         )
         .await
         .expect("direct keyed overwrite");
@@ -407,7 +409,9 @@ async fn physical_composite_duplicates_leave_the_batch_unchanged() {
         on_conflict_updates: &[],
         surrogates: &[],
         schema_bytes: &[],
-        system_from: None,
+        system_from: crate::engine::fts::ordinal_admission::SystemStamp::Fresh(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+        ),
         restored_versions: &[],
     };
     let error = insert(
@@ -498,7 +502,7 @@ async fn physical_skip_preserves_payload_row_stamp() {
             on_conflict_updates: &[],
             surrogates: &[],
             schema_bytes: &[],
-            system_from: Some(100),
+            system_from: crate::engine::fts::ordinal_admission::SystemStamp::At(100),
             restored_versions: &[],
         },
     )

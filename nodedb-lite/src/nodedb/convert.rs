@@ -64,13 +64,16 @@ pub(crate) fn document_to_msgpack(doc: &Document) -> Result<Vec<u8>, crate::erro
 }
 
 /// Encode one fields-only document map with the canonical native codec.
+/// The top-level fields go in byte order of their names, so one map always
+/// encodes to the same bytes.
 pub(crate) fn encode_document_fields(
     fields: &std::collections::HashMap<String, Value>,
 ) -> Result<Vec<u8>, crate::error::LiteError> {
-    let fields: Vec<_> = fields
+    let mut fields: Vec<_> = fields
         .iter()
         .map(|(name, value)| (name.as_str(), value))
         .collect();
+    fields.sort_unstable_by_key(|(name, _)| *name);
     nodedb_types::json_msgpack::ordered_map_to_msgpack(&fields).map_err(|error| {
         crate::error::LiteError::Serialization {
             detail: format!("encode document fields: {error}"),

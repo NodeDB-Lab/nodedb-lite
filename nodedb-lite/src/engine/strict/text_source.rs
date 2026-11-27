@@ -138,7 +138,11 @@ mod tests {
         engine.create_collection("rows", schema).await.unwrap();
         for id in [1, 2] {
             engine
-                .insert("rows", &[Value::Integer(id), Value::String("alpha".into())])
+                .insert(
+                    crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                    "rows",
+                    &[Value::Integer(id), Value::String("alpha".into())],
+                )
                 .await
                 .unwrap();
         }

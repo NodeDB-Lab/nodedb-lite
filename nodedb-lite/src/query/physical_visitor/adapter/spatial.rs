@@ -3,7 +3,10 @@
 
 use nodedb_physical::physical_plan::SpatialOp;
 use nodedb_types::RlsWriteCheck;
+use nodedb_types::result::QueryResult;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::spatial_ops;
@@ -14,6 +17,7 @@ use super::policy::deny_policy;
 
 pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a TextMutationPermit>,
     op: &SpatialOp,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     match op {
@@ -29,7 +33,17 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let sur = *surrogate;
             let geom = geometry.clone();
             Ok(Box::pin(async move {
-                spatial_ops::writes::spatial_insert(engine, col.as_str(), &fld, sur, &geom)
+                admitted(engine, permit, |admission| {
+                    spatial_ops::writes::spatial_insert(
+                        engine,
+                        admission,
+                        col.as_str(),
+                        &fld,
+                        sur,
+                        &geom,
+                    )
+                })
+                .await
             }))
         }
 
@@ -43,7 +57,10 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let fld = field.clone();
             let sur = *surrogate;
             Ok(Box::pin(async move {
-                spatial_ops::writes::spatial_delete(engine, col.as_str(), &fld, sur)
+                admitted(engine, permit, |admission| {
+                    spatial_ops::writes::spatial_delete(engine, admission, col.as_str(), &fld, sur)
+                })
+                .await
             }))
         }
 
@@ -83,6 +100,22 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             Ok(Box::pin(async move {
                 spatial_ops::reads::spatial_scan(engine, params).await
             }))
+        }
+    }
+}
+
+/// Run the spatial write `write` under `permit`. With no permit the write
+/// waits for write admission and holds it for the write.
+async fn admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    write: impl FnOnce(OrdinalAdmission<'_>) -> Result<QueryResult, LiteError>,
+) -> Result<QueryResult, LiteError> {
+    match permit {
+        Some(permit) => write(permit.ordinal_admission()),
+        None => {
+            let permit = engine.fts_state.admit_exclusive().await?;
+            write(permit.ordinal_admission())
         }
     }
 }

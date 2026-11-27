@@ -7,6 +7,7 @@ use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
 use nodedb_types::{Namespace, Value};
 
 use super::engine::{CollectionState, StrictEngine};
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::pagedb_storage::PagedbStorageMem;
@@ -142,7 +143,11 @@ async fn composite_crud_and_internal_hydration_survive_restore() {
     let row1 = vec![text("ab"), text("c"), text("one")];
     let row2 = vec![text("a"), text("bc"), text("two")];
     engine
-        .insert_rows("rows", &[row1.clone(), row2.clone()])
+        .insert_rows(
+            OrdinalAdmission::for_tests(),
+            "rows",
+            &[row1.clone(), row2.clone()],
+        )
         .await
         .unwrap();
     let id = engine.storage_id_for_row("rows", &row2).unwrap();
@@ -153,6 +158,7 @@ async fn composite_crud_and_internal_hydration_survive_restore() {
     assert!(
         engine
             .update(
+                OrdinalAdmission::for_tests(),
                 "rows",
                 &composite("ab", "c"),
                 &HashMap::from([("body".into(), text("changed"))])
@@ -171,7 +177,7 @@ async fn composite_crud_and_internal_hydration_survive_restore() {
     );
     assert!(
         restored
-            .delete("rows", &composite("ab", "c"))
+            .delete(OrdinalAdmission::for_tests(), "rows", &composite("ab", "c"))
             .await
             .unwrap()
     );
@@ -242,12 +248,20 @@ async fn collection_authority_isolates_colon_names_and_their_history() {
             .create_collection(collection, schema.clone())
             .await
             .unwrap();
-        engine.insert(collection, &row).await.unwrap();
+        engine
+            .insert(OrdinalAdmission::for_tests(), collection, &row)
+            .await
+            .unwrap();
     }
     let restored = StrictEngine::restore(storage.clone()).await.unwrap();
     assert_eq!(restored.count("a").await.unwrap(), 1);
     assert_eq!(restored.count("a:b").await.unwrap(), 1);
-    assert!(restored.delete("a", &text("same")).await.unwrap());
+    assert!(
+        restored
+            .delete(OrdinalAdmission::for_tests(), "a", &text("same"))
+            .await
+            .unwrap()
+    );
     assert!(restored.get("a:b", &text("same")).await.unwrap().is_some());
     assert_eq!(
         restored
@@ -282,6 +296,7 @@ async fn named_field_ranges_on_composite_rows_sort_before_limit_and_exclude_uppe
         .unwrap();
     strict
         .insert_rows(
+            OrdinalAdmission::for_tests(),
             "ranges",
             &[
                 vec![text("a"), text("a"), Value::Integer(30)],

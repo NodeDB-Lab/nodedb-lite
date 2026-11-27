@@ -132,7 +132,7 @@ impl VectorSourceCommit {
         let ordinal = if self.history.keeps_history() {
             self.history.ordinal()
         } else {
-            next_system_ordinal()
+            next_system_ordinal(self.history.ordinal_admission())
         };
         let vector = if changes.is_empty() {
             None

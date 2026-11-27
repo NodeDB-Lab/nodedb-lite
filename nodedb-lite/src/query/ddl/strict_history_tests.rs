@@ -35,7 +35,10 @@ async fn system_ordinal(db: &NodeDbLite<PagedbStorageDefault>, collection: &str)
 }
 
 fn reserve_next_millisecond() {
-    crate::runtime::reserve_system_ordinals((2 * NANOS_PER_MS) as usize);
+    crate::runtime::reserve_system_ordinals(
+        crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+        (2 * NANOS_PER_MS) as usize,
+    );
 }
 
 #[tokio::test]
@@ -77,7 +80,9 @@ async fn strict_sql_mutations_retain_versions_after_flush_and_reopen() {
         db.execute_sql(&format!("DELETE FROM records WHERE {key} = 1"), &[])
             .await
             .expect("SQL delete");
-        let deleted = crate::runtime::next_system_ordinal();
+        let deleted = crate::runtime::next_system_ordinal(
+            crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+        );
         assert!(deleted / NANOS_PER_MS > updated / NANOS_PER_MS);
         db.flush().await.expect("flush");
         db.shutdown().await;
