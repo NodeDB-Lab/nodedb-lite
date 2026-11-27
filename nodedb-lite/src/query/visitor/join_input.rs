@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::query::statement_rows::RowShape;
+use nodedb_query::working_field::is_working_field;
 use nodedb_sql::types::SqlPlan;
 use nodedb_types::Value;
 use nodedb_types::result::QueryResult;
@@ -11,6 +12,7 @@ use crate::error::LiteError;
 use crate::query::query_ops::lateral_columns::InnerColumns;
 
 use super::join_star::{SideStar, is_star_column};
+use super::projection::is_star;
 use super::side_catalog::Declared;
 
 pub(super) struct JoinInput {
@@ -106,7 +108,9 @@ impl JoinInput {
             }
         }
         if let Some((qualifier, _)) = key.split_once('.') {
-            if self.dynamic_qualifiers.contains(qualifier) {
+            // A working qualifier names a plan's own side, such as a scalar
+            // subquery's value. An empty side holds none of its keys.
+            if self.dynamic_qualifiers.contains(qualifier) || is_working_field(qualifier) {
                 return Ok(key.to_string());
             }
         } else if let Some(qualifier) = &self.qualifier
@@ -233,6 +237,18 @@ impl JoinInput {
             .map(|(_, qualified)| qualified.to_string())
     }
 
+    /// The working keys the side's rows hold, in byte order.
+    pub(super) fn working_fields(&self) -> Vec<String> {
+        let mut working: Vec<String> = self
+            .fields
+            .iter()
+            .filter(|field| is_working_field(field))
+            .cloned()
+            .collect();
+        working.sort();
+        working
+    }
+
     pub(super) fn encode(&self) -> Result<Vec<u8>, LiteError> {
         zerompk::to_msgpack_vec(&self.rows).map_err(|error| LiteError::Serialization {
             detail: format!("encode JOIN input rows: {error}"),
@@ -261,6 +277,26 @@ fn collect_dynamic_qualifiers(plan: &SqlPlan, names: &mut HashSet<String>) {
         SqlPlan::Join { left, right, .. } => {
             collect_dynamic_qualifiers(left, names);
             collect_dynamic_qualifiers(right, names);
+        }
+        // A LATERAL's rows key the outer fields by the outer plan's own
+        // qualifiers, and the inner fields by the lateral alias.
+        SqlPlan::LateralTopK(plan) => {
+            collect_dynamic_qualifiers(&plan.outer, names);
+            // The plan names no engine for the inner collection, so an inner
+            // side that keeps every stored field holds any key.
+            let keeps_every_field =
+                plan.inner_projection.is_empty() || plan.inner_projection.iter().any(is_star);
+            if keeps_every_field {
+                names.insert(plan.lateral_alias.clone());
+            }
+        }
+        SqlPlan::LateralLoop(plan) => {
+            collect_dynamic_qualifiers(&plan.outer, names);
+            let mut inner = HashSet::new();
+            collect_dynamic_qualifiers(&plan.inner, &mut inner);
+            if !inner.is_empty() {
+                names.insert(plan.lateral_alias.clone());
+            }
         }
         SqlPlan::Cte(plan) => collect_dynamic_qualifiers(&plan.outer, names),
         SqlPlan::Subquery { input, .. } => collect_dynamic_qualifiers(input, names),
@@ -302,8 +338,6 @@ fn collect_dynamic_qualifiers(plan: &SqlPlan, names: &mut HashSet<String>) {
         | SqlPlan::ArrayFlush { .. }
         | SqlPlan::ArrayCompact { .. }
         | SqlPlan::Merge { .. }
-        | SqlPlan::LateralTopK { .. }
-        | SqlPlan::LateralLoop { .. }
         | SqlPlan::VectorPrimaryInsert { .. }
         | SqlPlan::VectorPrimaryDelete { .. }
         | SqlPlan::VectorPrimaryTruncate { .. }

@@ -5,12 +5,15 @@
 //! accepts no undeclared field: a strict, columnar-family or KV collection.
 //! Its star lists the declared columns in schema order. A read with a
 //! SELECT list of named entries lists those entries in their order. A
-//! nested join is closed when every collection it reads is. A statement
-//! binding, a schemaless collection and any other plan are open.
+//! nested join or a LATERAL is closed when every collection it reads is. A
+//! statement binding, a schemaless collection and any other plan are open.
 
+use std::collections::HashSet;
+
+use super::projection::is_star;
 use nodedb_sql::types::query::Projection;
 use nodedb_sql::types::{
-    DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, RangeScanPlan,
+    DocumentIndexLookupPlan, HybridSearchPlan, HybridSearchTriplePlan, JoinType, RangeScanPlan,
     RecursiveScanPlan, SqlPlan, TextSearchPlan, TimeseriesScanPlan,
 };
 use nodedb_types::columnar::schema::is_reserved_bitemporal_column;
@@ -233,13 +236,85 @@ pub(crate) fn lateral_outer_qualifier(alias: Option<&str>, outer: &SqlPlan) -> S
     collection.clone()
 }
 
+/// Insert into `out` each qualifier a merged row of `plan` keys its fields
+/// by: the qualifier of every relation a join reads, and of a LATERAL its
+/// outer qualifier and its alias.
+pub(crate) fn merged_qualifiers(plan: &SqlPlan, out: &mut HashSet<String>) {
+    match plan {
+        SqlPlan::Join { left, right, .. } => {
+            merged_qualifiers(left, out);
+            merged_qualifiers(right, out);
+        }
+        SqlPlan::LateralTopK(lateral) => lateral_qualifiers(
+            lateral.outer_alias.as_deref(),
+            &lateral.outer,
+            &lateral.lateral_alias,
+            out,
+        ),
+        SqlPlan::LateralLoop(lateral) => lateral_qualifiers(
+            lateral.outer_alias.as_deref(),
+            &lateral.outer,
+            &lateral.lateral_alias,
+            out,
+        ),
+        other => {
+            if let Some(qualifier) = row_qualifier(other) {
+                out.insert(qualifier.to_string());
+            }
+        }
+    }
+}
+
+/// Insert into `out` the qualifiers of a LATERAL row: its outer side's,
+/// then its alias `alias`.
+fn lateral_qualifiers(
+    outer_alias: Option<&str>,
+    outer: &SqlPlan,
+    alias: &str,
+    out: &mut HashSet<String>,
+) {
+    let qualifier = lateral_outer_qualifier(outer_alias, outer);
+    if qualifier.is_empty() {
+        merged_qualifiers(outer, out);
+    } else {
+        out.insert(qualifier);
+    }
+    out.insert(alias.to_string());
+}
+
 /// Push what each leaf of `plan` reads onto `out`. A join contributes the
 /// leaves of both its sides.
 fn collect_leaves<'p>(plan: &'p SqlPlan, out: &mut Vec<Leaf<'p>>) {
     match plan {
+        // A scalar cross join emits its outer rows, and its star lists the
+        // outer side alone, in star order.
+        SqlPlan::Join {
+            left,
+            join_type: JoinType::ScalarCross,
+            ..
+        } => {
+            collect_leaves(left, out);
+            out.push(Leaf::Listed);
+        }
         SqlPlan::Join { left, right, .. } => {
             collect_leaves(left, out);
             collect_leaves(right, out);
+        }
+        // A LATERAL lists its outer side, then its inner side, in star
+        // order. A SELECT list of named entries lists them.
+        SqlPlan::LateralTopK(plan) if lists_named_entries(&plan.projection) => {
+            out.push(Leaf::Listed)
+        }
+        SqlPlan::LateralLoop(plan) if lists_named_entries(&plan.projection) => {
+            out.push(Leaf::Listed)
+        }
+        SqlPlan::LateralTopK(plan) => {
+            collect_leaves(&plan.outer, out);
+            out.push(read_leaf(&plan.inner_collection, &plan.inner_projection));
+        }
+        SqlPlan::LateralLoop(plan) => {
+            collect_leaves(&plan.outer, out);
+            collect_leaves(&plan.inner, out);
         }
         SqlPlan::Scan {
             collection,
@@ -298,8 +373,6 @@ fn collect_leaves<'p>(plan: &'p SqlPlan, out: &mut Vec<Leaf<'p>>) {
         | SqlPlan::ArrayFlush { .. }
         | SqlPlan::ArrayCompact { .. }
         | SqlPlan::Merge { .. }
-        | SqlPlan::LateralTopK { .. }
-        | SqlPlan::LateralLoop { .. }
         | SqlPlan::VectorPrimaryInsert { .. }
         | SqlPlan::VectorPrimaryDelete { .. }
         | SqlPlan::VectorPrimaryTruncate { .. }
@@ -309,14 +382,17 @@ fn collect_leaves<'p>(plan: &'p SqlPlan, out: &mut Vec<Leaf<'p>>) {
     }
 }
 
+/// Whether the SELECT list `projection` names each of its entries: no star
+/// and at least one entry.
+fn lists_named_entries(projection: &[Projection]) -> bool {
+    !projection.is_empty() && !projection.iter().any(is_star)
+}
+
 /// The leaf a read of `collection` through `projection` is. An empty list
 /// reads the whole row. A list of named entries lists them. A star beside
 /// named entries lists no closed set of columns.
 fn read_leaf<'p>(collection: &'p str, projection: &[Projection]) -> Leaf<'p> {
-    let stars = projection
-        .iter()
-        .filter(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
-        .count();
+    let stars = projection.iter().filter(|p| is_star(p)).count();
     if stars == projection.len() {
         Leaf::Collection(collection)
     } else if stars == 0 {

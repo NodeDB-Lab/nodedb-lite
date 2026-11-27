@@ -2,18 +2,26 @@
 
 //! The column names a statement's rows leave with.
 //!
-//! A WHERE subquery becomes a semi or anti join that emits one relation's
-//! rows. The join keys each field `<relation>.<column>`, so every clause
-//! over those rows names it that way. The client reads the relation alone,
-//! so each column shows its bare name, as without the subquery.
+//! A WHERE subquery becomes a semi, anti or scalar cross join that emits
+//! one relation's rows. The join keys each field `<relation>.<column>`, so
+//! every clause over those rows names it that way. The client reads the
+//! relation alone, so each column shows its bare name, as without the
+//! subquery.
 
-use nodedb_sql::types::SqlPlan;
+use nodedb_sql::types::{JoinType, SqlPlan};
 use nodedb_types::result::QueryResult;
 
-use crate::query::query_ops::joins::null_aware::emits_left_only;
+use crate::query::query_ops::joins::scalar_cross::{emits_relation_rows, physical_join_type};
+
+/// Whether a join of `join_type` emits only its left side's rows: a semi
+/// or anti join, or a scalar cross join, which attaches a working value.
+fn emits_left_rows(join_type: JoinType) -> bool {
+    emits_relation_rows(physical_join_type(join_type))
+}
 
 /// Show each column of `result`, the rows of the statement `plan`, under
-/// its bare name when `plan` reads one relation through semi or anti joins.
+/// its bare name when `plan` reads one relation through semi, anti or
+/// scalar cross joins.
 pub(crate) fn show_relation_names(plan: &SqlPlan, result: &mut QueryResult) {
     let Some(qualifier) = semi_joined_relation(plan) else {
         return;
@@ -26,24 +34,25 @@ pub(crate) fn show_relation_names(plan: &SqlPlan, result: &mut QueryResult) {
     }
 }
 
-/// The qualifier of the one relation a chain of semi or anti joins reads,
-/// below any tails over it. `None` for any other plan.
+/// The qualifier of the one relation a chain of semi, anti or scalar cross
+/// joins reads, below any tails over it. `None` for any other plan.
 fn semi_joined_relation(plan: &SqlPlan) -> Option<&str> {
     match plan {
         SqlPlan::Subquery { input, .. } => semi_joined_relation(input),
         SqlPlan::Join {
             left, join_type, ..
-        } if emits_left_only(join_type.as_str()) => joined_relation(left),
+        } if emits_left_rows(*join_type) => joined_relation(left),
         _ => None,
     }
 }
 
-/// The relation the left side `plan` of a semi or anti join reads.
+/// The relation the left side `plan` of a semi, anti or scalar cross join
+/// reads.
 fn joined_relation(plan: &SqlPlan) -> Option<&str> {
     match plan {
         SqlPlan::Join {
             left, join_type, ..
-        } if emits_left_only(join_type.as_str()) => joined_relation(left),
+        } if emits_left_rows(*join_type) => joined_relation(left),
         SqlPlan::Scan { .. } | SqlPlan::PointGet { .. } | SqlPlan::DocumentIndexLookup(_) => {
             super::side_catalog::row_qualifier(plan)
         }
@@ -101,6 +110,25 @@ mod tests {
     fn a_semi_joined_relation_shows_bare_names() {
         let semi = join(join(scan("items"), JoinType::Anti), JoinType::Semi);
         assert_eq!(names(&semi), ["k", "qty", "k"]);
+    }
+
+    #[test]
+    fn a_scalar_cross_joined_relation_shows_bare_names() {
+        let scalar = join(
+            join(scan("items"), JoinType::ScalarCross),
+            JoinType::ScalarCross,
+        );
+        assert_eq!(names(&scalar), ["k", "qty", "k"]);
+        let mixed = join(join(scan("items"), JoinType::Semi), JoinType::ScalarCross);
+        assert_eq!(names(&mixed), ["k", "qty", "k"]);
+    }
+
+    #[test]
+    fn a_cross_join_keeps_its_qualifiers() {
+        assert_eq!(
+            names(&join(scan("items"), JoinType::Cross)),
+            ["items.k", "items.qty", "k"]
+        );
     }
 
     #[test]

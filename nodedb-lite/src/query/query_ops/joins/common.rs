@@ -298,7 +298,7 @@ pub(super) fn hash_join_into(
             return Ok(());
         }
         if !matched
-            && matches!(stage.join_type(), "left" | "full" | "anti")
+            && super::scalar_cross::emits_unmatched_left(stage.join_type())
             && stage.emit(left.clone(), emit)?
         {
             return Ok(());

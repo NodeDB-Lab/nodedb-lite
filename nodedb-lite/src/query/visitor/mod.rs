@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 mod adapter;
+mod aggregate;
 mod array;
 mod cte;
 pub(in crate::query) mod dml;
@@ -7,6 +8,7 @@ mod having_eval;
 mod index_lookup;
 mod index_range;
 mod join_input;
+mod join_open;
 mod join_outputs;
 mod join_predicate;
 mod join_star;
@@ -23,6 +25,7 @@ mod scan_rows;
 mod search;
 mod set_ops;
 mod side_catalog;
+pub(in crate::query) mod subquery_envelope;
 mod timeseries;
 mod vector_primary;
 mod window_keys;

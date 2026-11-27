@@ -4,9 +4,9 @@ mod from_crdt;
 mod from_crs;
 mod from_engines;
 mod from_sql;
+mod to_wire;
 mod txn;
 
-use from_crs::custom_crs_error;
 pub use txn::TxnError;
 
 /// Errors specific to the Lite embedded engine.
@@ -59,6 +59,16 @@ pub enum LiteError {
     /// SQLSTATE `42P10` or `42803`. Maps to `BAD_REQUEST`, as on Origin.
     #[error("{detail}")]
     InvalidReference { detail: String },
+
+    /// A clause names a FROM-clause entry outside its scope, such as an ON
+    /// inside a comma item that reads another item. SQLSTATE `42P01`.
+    #[error("invalid reference to FROM-clause entry for table \"{table}\"")]
+    InvalidFromReference { table: String },
+
+    /// A statement names a column no relation in its scope has. SQLSTATE
+    /// `42703`.
+    #[error("column \"{column}\" does not exist")]
+    UndefinedColumn { column: String },
 
     #[error("Arrow type conversion: expected {expected}, got {got}")]
     ArrowTypeConversion { expected: String, got: String },
@@ -183,6 +193,11 @@ pub enum LiteError {
     /// SQLSTATE `54000`.
     #[error("{detail}")]
     ProgramLimitExceeded { detail: String },
+
+    /// A scalar subquery used as an expression returned more than one row.
+    /// SQLSTATE `21000`.
+    #[error("{detail}")]
+    CardinalityViolation { detail: String },
 
     /// A statement or CRDT operation named an object that does not exist,
     /// such as a document absent at the requested version. SQLSTATE `42704`.
@@ -400,107 +415,6 @@ impl From<nodedb_types::columnar::SchemaError> for LiteError {
     fn from(e: nodedb_types::columnar::SchemaError) -> Self {
         Self::BadRequest {
             detail: e.to_string(),
-        }
-    }
-}
-
-impl From<LiteError> for nodedb_types::error::NodeDbError {
-    fn from(e: LiteError) -> Self {
-        use nodedb_types::error::{ErrorCode, NodeDbError};
-        match e {
-            // The same public errors Origin builds for the same faults.
-            LiteError::CounterFault { collection, fault } => {
-                NodeDbError::kv_counter_fault(collection, fault, fault.is_out_of_range())
-            }
-            LiteError::TypeMismatch { collection, detail } if collection.is_empty() => {
-                NodeDbError::from_wire(ErrorCode::TYPE_MISMATCH, detail)
-            }
-            LiteError::TypeMismatch { collection, detail } => {
-                NodeDbError::type_mismatch(collection, detail)
-            }
-            LiteError::DataException { detail } => NodeDbError::data_exception(detail),
-            e @ LiteError::MixedSrid { .. } => NodeDbError::data_exception(e.to_string()),
-            LiteError::NumericValueOutOfRange { detail } => {
-                NodeDbError::numeric_value_out_of_range(detail)
-            }
-            LiteError::InvalidArgumentForLogarithm { detail } => {
-                NodeDbError::invalid_argument_for_logarithm(detail)
-            }
-            LiteError::InvalidArgumentForPowerFunction { detail } => {
-                NodeDbError::invalid_argument_for_power_function(detail)
-            }
-            LiteError::InvalidTextRepresentation { detail } => {
-                NodeDbError::invalid_text_representation(detail)
-            }
-            LiteError::InvalidDatetimeFormat { detail } => {
-                NodeDbError::invalid_datetime_format(detail)
-            }
-            LiteError::ProgramLimitExceeded { detail } => {
-                NodeDbError::program_limit_exceeded(detail)
-            }
-            LiteError::UndefinedObject { object } => NodeDbError::undefined_object(object),
-            LiteError::CustomCrs(e) => custom_crs_error(e),
-            LiteError::DependentObjectsExist { object, detail } => {
-                NodeDbError::dependent_objects_exist(object, detail)
-            }
-            LiteError::ObjectNotReady { object, detail } => {
-                NodeDbError::object_not_ready(object, detail)
-            }
-            LiteError::CollectionNotFound { collection, .. } => {
-                NodeDbError::collection_not_found(collection)
-            }
-            LiteError::UniqueViolation { collection, detail } => {
-                NodeDbError::constraint_violation(collection, "unique", detail)
-            }
-            LiteError::NotNullViolation { collection, column } => {
-                NodeDbError::constraint_violation(
-                    collection,
-                    "not_null",
-                    format!("null value in column '{column}'"),
-                )
-            }
-            LiteError::ConstraintViolation {
-                collection,
-                constraint,
-                detail,
-            } => NodeDbError::constraint_violation(collection, constraint, detail),
-            // Nothing the caller asked for took effect, and the same request
-            // succeeds later: the retriable class, as Origin renders it.
-            e @ LiteError::RetryableRefusal { .. } => {
-                NodeDbError::from_wire(ErrorCode::WRITE_CONFLICT, e.to_string())
-            }
-            LiteError::AuthorizationDenied { resource } => {
-                NodeDbError::authorization_denied(resource)
-            }
-            LiteError::PrevalidationRejected { reason } => {
-                NodeDbError::prevalidation_rejected("crdt", reason)
-            }
-            LiteError::Transaction(e) => txn::txn_error(e),
-            e @ LiteError::StoreNotFound { .. } => {
-                NodeDbError::from_wire(ErrorCode::DATABASE_NOT_FOUND, e.to_string())
-            }
-            e @ LiteError::ReadOnly { .. } => {
-                NodeDbError::from_wire(ErrorCode::MIRROR_READ_ONLY, e.to_string())
-            }
-            e @ LiteError::WritableOpenRequired { .. } => {
-                NodeDbError::object_not_ready("store", e.to_string())
-            }
-            LiteError::Query(detail) => NodeDbError::plan_error(detail),
-            // The message is the planner's text alone, as Origin sends it.
-            LiteError::InvalidReference { detail } => {
-                NodeDbError::from_wire(ErrorCode::BAD_REQUEST, detail)
-            }
-            LiteError::BadRequest { detail } => NodeDbError::bad_request(detail),
-            // SQLSTATE `0A000`: `SQL_NOT_ENABLED` is the class every
-            // feature-not-supported refusal carries.
-            LiteError::Unsupported { detail } => {
-                NodeDbError::from_wire(ErrorCode::SQL_NOT_ENABLED, detail)
-            }
-            e @ (LiteError::TextIndexMissing { .. } | LiteError::FtsQueryInvalid { .. }) => {
-                NodeDbError::bad_request(e)
-            }
-            e if is_corruption(&e) => NodeDbError::segment_corrupted(e.to_string()),
-            e => NodeDbError::storage(e),
         }
     }
 }

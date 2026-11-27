@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use nodedb_physical::physical_plan::query::JoinProjection;
 use nodedb_query::{
     expr::{BinaryOp, SqlExpr},
     scan_filter::FilterOp,
@@ -270,7 +271,6 @@ fn schema_survives_empty_inputs_and_zero_limit() {
 
 #[test]
 fn duplicate_projection_labels_preserve_order_and_missing_values() {
-    use nodedb_physical::physical_plan::query::JoinProjection;
     let projection = [
         JoinProjection {
             source: "r.value".into(),
@@ -380,6 +380,102 @@ fn semi_and_anti_without_residual_use_existence_and_filter_before_limit() {
             result.rows,
             [vec![Value::Integer(key), Value::Integer(2)]],
             "{kind}"
+        );
+    }
+}
+
+fn scalar_cross(
+    right: Vec<HashMap<String, Value>>,
+    filters: &[u8],
+    sql_limit: Option<usize>,
+) -> Result<QueryResult, LiteError> {
+    let projection = [
+        JoinProjection {
+            source: "l.amount".into(),
+            output: "amount".into(),
+        },
+        JoinProjection {
+            source: "s.v".into(),
+            output: "v".into(),
+        },
+    ];
+    execute(
+        vec![
+            row(&[("l.amount", Value::Integer(10))]),
+            row(&[("l.amount", Value::Integer(30))]),
+        ],
+        right,
+        None,
+        None,
+        &JoinSpec {
+            join_type: nodedb_physical::physical_plan::SCALAR_CROSS_JOIN,
+            projection: &projection,
+            post_filters: filters,
+            sql_limit,
+            ..Default::default()
+        },
+        &CrsContext::builtin_only(),
+    )
+}
+
+/// `l.amount > s.v` as the planner lowers a column comparison over merged
+/// rows: a column filter, which matches nothing over an absent value.
+fn above_scalar() -> Vec<u8> {
+    zerompk::to_msgpack_vec(&vec![ScanFilter {
+        field: "l.amount".into(),
+        op: FilterOp::GtColumn,
+        value: Value::String("s.v".into()),
+        clauses: Vec::new(),
+        expr: None,
+    }])
+    .expect("filters")
+}
+
+#[test]
+fn a_scalar_cross_join_attaches_one_value_to_every_outer_row() {
+    let scalar = vec![row(&[("s.v", Value::Integer(20))])];
+    let all = scalar_cross(scalar.clone(), &[], None).expect("scalar cross join");
+    assert_eq!(all.columns, ["amount", "v"]);
+    assert_eq!(
+        all.rows,
+        [
+            vec![Value::Integer(10), Value::Integer(20)],
+            vec![Value::Integer(30), Value::Integer(20)],
+        ]
+    );
+    let kept = scalar_cross(scalar, &above_scalar(), None).expect("scalar cross join");
+    assert_eq!(kept.rows, [vec![Value::Integer(30), Value::Integer(20)]]);
+}
+
+#[test]
+fn an_empty_scalar_side_attaches_null_and_keeps_outer_rows() {
+    let all = scalar_cross(Vec::new(), &[], None).expect("scalar cross join");
+    assert_eq!(
+        all.rows,
+        [
+            vec![Value::Integer(10), Value::Null],
+            vec![Value::Integer(30), Value::Null],
+        ]
+    );
+    let compared = scalar_cross(Vec::new(), &above_scalar(), None).expect("scalar cross join");
+    assert!(compared.rows.is_empty());
+}
+
+#[test]
+fn a_scalar_side_of_many_rows_is_a_cardinality_violation() {
+    let scalar = vec![
+        row(&[("s.v", Value::Integer(1))]),
+        row(&[("s.v", Value::Integer(2))]),
+    ];
+    for limit in [None, Some(0)] {
+        let error = scalar_cross(scalar.clone(), &[], limit).expect_err("two scalar rows");
+        assert!(
+            matches!(
+                &error,
+                LiteError::CardinalityViolation { detail }
+                    if detail == "more than one row returned by a subquery used as an expression"
+            ),
+            "{error:?}"
         );
     }
 }

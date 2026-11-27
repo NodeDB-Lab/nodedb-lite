@@ -109,3 +109,70 @@ fn a_lite_error_keeps_its_class_through_the_public_conversion() {
     });
     assert_class(&undefined, ErrorCode::UNDEFINED_OBJECT);
 }
+
+#[tokio::test]
+async fn a_scalar_subquery_of_many_rows_is_a_cardinality_violation() {
+    let db = open_lite().await;
+    for statement in [
+        "CREATE COLLECTION scores",
+        "INSERT INTO scores (id, points) VALUES ('a', 1), ('b', 2)",
+    ] {
+        db.execute_sql(statement, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    let error = db
+        .execute_sql(
+            "SELECT id FROM scores WHERE points > (SELECT points FROM scores)",
+            &[],
+        )
+        .await
+        .expect_err("a scalar subquery of two rows");
+    assert_class(&error, ErrorCode::CARDINALITY_VIOLATION);
+    assert_eq!(
+        error.message(),
+        "more than one row returned by a subquery used as an expression"
+    );
+
+    let converted = NodeDbError::from(LiteError::CardinalityViolation {
+        detail: "two rows".into(),
+    });
+    assert_class(&converted, ErrorCode::CARDINALITY_VIOLATION);
+}
+
+#[tokio::test]
+async fn an_on_clause_reading_another_from_item_is_an_undefined_table() {
+    let db = open_with_customers().await;
+    let error = db
+        .execute_sql(
+            "SELECT c.id FROM customers c, LATERAL (SELECT d.name FROM customers d \
+             WHERE d.id = c.id LIMIT 1) x JOIN customers e ON e.id = c.id",
+            &[],
+        )
+        .await
+        .expect_err("an ON clause reading an earlier comma item");
+    assert_class(&error, ErrorCode::COLLECTION_NOT_FOUND);
+    assert_eq!(
+        error.message(),
+        "invalid reference to FROM-clause entry for table \"c\""
+    );
+
+    let converted = NodeDbError::from(LiteError::InvalidFromReference { table: "c".into() });
+    assert_class(&converted, ErrorCode::COLLECTION_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_unknown_column_is_an_undefined_column() {
+    let db = open_with_customers().await;
+    let error = db
+        .execute_sql("SELECT missing FROM customers", &[])
+        .await
+        .expect_err("a column the collection does not declare");
+    assert_class(&error, ErrorCode::UNDEFINED_COLUMN);
+
+    let converted = NodeDbError::from(LiteError::UndefinedColumn {
+        column: "missing".into(),
+    });
+    assert_class(&converted, ErrorCode::UNDEFINED_COLUMN);
+    assert_eq!(converted.message(), "column \"missing\" does not exist");
+}

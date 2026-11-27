@@ -173,7 +173,9 @@ impl InnerColumns {
 }
 
 /// The document an inner expression reads: the inner fields under their
-/// own names, and each outer field keyed `<outer_alias>.<name>`.
+/// own names, and each outer field keyed `<outer_alias>.<name>`. An empty
+/// `outer_alias` marks a merged outer row, whose keys are already
+/// qualified, so each outer field keeps its own key.
 fn eval_scope(
     inner: &HashMap<String, Value>,
     outer: &HashMap<String, Value>,
@@ -181,7 +183,12 @@ fn eval_scope(
 ) -> Value {
     let mut fields = inner.clone();
     for (name, value) in outer {
-        fields.insert(format!("{outer_alias}.{name}"), value.clone());
+        let key = if outer_alias.is_empty() {
+            name.clone()
+        } else {
+            format!("{outer_alias}.{name}")
+        };
+        fields.insert(key, value.clone());
     }
     Value::Object(fields)
 }

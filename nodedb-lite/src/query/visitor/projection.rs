@@ -23,6 +23,11 @@ use crate::query::expr_convert::{convert_sql_expr, convert_sql_expr_qualified};
 use crate::query::statement_rows::{RowShape, StatementResult};
 use crate::sequence::LiteSequenceRegistry;
 
+/// Whether `p` is `*` or `<qualifier>.*`.
+pub(crate) fn is_star(p: &Projection) -> bool {
+    matches!(p, Projection::Star | Projection::QualifiedStar(_))
+}
+
 /// The output names of a target list for a path whose executor reshapes
 /// rows by name (join, lateral, spatial, timeseries). A named column keeps
 /// its name and a `Computed` item its alias; a star is inherited from the
@@ -58,7 +63,7 @@ pub(super) fn join_projections(
 ) -> Result<Vec<JoinProjection>, LiteError> {
     projection
         .iter()
-        .filter(|item| !matches!(item, Projection::Star | Projection::QualifiedStar(_)))
+        .filter(|item| !is_star(item))
         .map(|item| match item {
             Projection::Column(name) => Ok(JoinProjection {
                 source: name.clone(),
@@ -135,18 +140,10 @@ pub(crate) fn project_scan_result_shaped(
     crs: &CrsContext<'_>,
     mut shape: RowShape,
 ) -> Result<(), LiteError> {
-    if projection.is_empty()
-        || projection
-            .iter()
-            .all(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)))
-    {
+    if projection.is_empty() || projection.iter().all(is_star) {
         return Ok(());
     }
-    if shape != RowShape::Relational
-        && projection
-            .iter()
-            .any(|item| matches!(item, Projection::Star | Projection::QualifiedStar(_)))
-    {
+    if shape != RowShape::Relational && projection.iter().any(is_star) {
         *result = StatementResult {
             result: std::mem::replace(result, QueryResult::empty()),
             shape,

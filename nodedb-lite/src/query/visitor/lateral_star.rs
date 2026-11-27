@@ -2,7 +2,8 @@
 //! The columns a `*` over LATERAL rows lists.
 //!
 //! A LATERAL row merges the outer row, keyed `<outer alias>.<column>`, and
-//! one inner row, keyed `<lateral alias>.<column>`. When both sides are
+//! one inner row, keyed `<lateral alias>.<column>`. A merged outer row, such
+//! as a join's, keeps its own qualified keys. When both sides are
 //! closed, a star lists the outer columns in declared order, then the inner
 //! ones, then every unlisted key in byte order. An inner SELECT list of
 //! named entries closes the inner side in its own order. Over any open side
@@ -38,11 +39,19 @@ pub(super) fn shape(
     projection: &[Projection],
     sides: LateralSides<'_>,
 ) -> Result<QueryResult, LiteError> {
+    // An empty alias marks a merged outer side, whose keys are qualified
+    // already.
     let qualify = |alias: &str, columns: &[String]| -> Vec<String> {
         columns
             .iter()
             .filter(|column| is_star_column(column))
-            .map(|column| format!("{alias}.{column}"))
+            .map(|column| {
+                if alias.is_empty() {
+                    column.clone()
+                } else {
+                    format!("{alias}.{column}")
+                }
+            })
             .collect()
     };
     let mut covered: Vec<String> = Vec::new();

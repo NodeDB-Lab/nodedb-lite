@@ -18,7 +18,10 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
-use super::join_star::expand_join_projection;
+use crate::query::query_ops::lateral_columns::InnerColumns;
+
+use super::join_input::{JoinInput, resolve_column};
+use super::join_star::{expand_join_projection, join_star_order};
 
 /// Lowers an evaluated entry over the merged row.
 pub(super) type ConvertEntry<'a> = dyn Fn(&SqlExpr) -> Result<QExpr, LiteError> + 'a;
@@ -45,6 +48,113 @@ impl JoinOutput {
             Self::Field(column) => Some(column),
             Self::Evaluated { .. } => None,
         }
+    }
+}
+
+/// The two sides of a join and the target list to resolve over them.
+pub(super) struct JoinSides<'a> {
+    pub(super) left: &'a JoinInput,
+    pub(super) right: &'a JoinInput,
+    pub(super) left_shown: Option<&'a InnerColumns>,
+    pub(super) right_shown: Option<&'a InnerColumns>,
+    pub(super) join_type: &'a str,
+    pub(super) projection: &'a [Projection],
+}
+
+/// The output columns of a join: star columns, outer-source and key
+/// resolution, and the working keys of a join with no target list.
+pub(super) fn resolve_join_outputs(sides: JoinSides<'_>) -> Result<Vec<JoinOutput>, LiteError> {
+    let JoinSides {
+        left: left_input,
+        right: right_input,
+        left_shown,
+        right_shown,
+        join_type,
+        projection,
+    } = sides;
+    // A semi or anti join emits only left rows, so a star lists only
+    // the left side. A scalar cross join emits the outer rows with the
+    // scalar's value attached, so its star lists the outer side alone.
+    let left_only = crate::query::query_ops::joins::null_aware::emits_left_only(join_type);
+    let star_left_only =
+        crate::query::query_ops::joins::scalar_cross::emits_relation_rows(join_type);
+    let mut star_sides = vec![left_input.star_columns(left_shown)];
+    if !star_left_only {
+        star_sides.push(right_input.star_columns(right_shown));
+    }
+    let shown_columns = join_star_order(&star_sides);
+    // The SELECT list of a WHERE subquery's join names the one relation's
+    // columns bare. Its rows key them `<relation>.<column>`.
+    let resolve_output = |key: &str| {
+        if left_only {
+            left_input.resolve_key(key, "left")
+        } else {
+            resolve_column(left_input, right_input, key)
+        }
+    };
+    let convert = |expr: &SqlExpr| {
+        crate::query::expr_convert::convert_sql_expr_qualified(expr, &resolve_output)
+    };
+    let mut outputs = join_outputs(projection, &shown_columns, "JOIN", &convert)?;
+    for output in &mut outputs {
+        let JoinOutput::Field(column) = output else {
+            continue;
+        };
+        let outer = [(left_input, left_shown), (right_input, right_shown)]
+            .into_iter()
+            .find_map(|(input, shown)| input.outer_source(shown?, &column.source));
+        if let Some(outer) = outer {
+            column.source = outer;
+        } else if star_left_only
+            && !left_input.fields.contains(&column.source)
+            && let Ok(key) = resolve_output(&column.source)
+        {
+            // A column no row holds stays unresolved and reads NULL.
+            column.source = key;
+        }
+    }
+    if projection.is_empty() {
+        // A join with no SELECT list feeds a later plan node, which can
+        // read a working key, such as an outer scalar comparison over an
+        // inner scalar's value. The response boundary hides them.
+        let mut working = left_input.working_fields();
+        if !left_only {
+            working.extend(right_input.working_fields());
+        }
+        outputs.extend(working.into_iter().map(|key| {
+            JoinOutput::Field(JoinProjection {
+                source: key.clone(),
+                output: key,
+            })
+        }));
+    }
+    Ok(outputs)
+}
+
+/// The projection the join executor emits and the outputs evaluated over
+/// its merged rows. An evaluated entry reads no single field, so the join
+/// then emits every merged field and the list is built over those rows.
+pub(super) fn emitted_outputs(
+    outputs: Vec<JoinOutput>,
+    join_type: &str,
+    projection: &[Projection],
+    left_fields: &std::collections::HashSet<String>,
+) -> (Vec<JoinProjection>, Option<Vec<JoinOutput>>) {
+    let evaluates = outputs
+        .iter()
+        .any(|output| matches!(output, JoinOutput::Evaluated { .. }));
+    if let Some(envelope) =
+        super::subquery_envelope::envelope_projection(join_type, projection, left_fields)
+    {
+        (envelope, None)
+    } else if evaluates {
+        (Vec::new(), Some(outputs))
+    } else {
+        let fields = outputs
+            .into_iter()
+            .filter_map(JoinOutput::into_field)
+            .collect();
+        (fields, None)
     }
 }
 

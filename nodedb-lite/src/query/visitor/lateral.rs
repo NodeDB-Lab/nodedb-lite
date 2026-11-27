@@ -2,6 +2,8 @@
 //! SQL-visitor lowering for lateral SqlPlan variants:
 //! LateralTopK, LateralLoop.
 
+use std::collections::HashSet;
+
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_sql::types::SqlPlan;
@@ -27,7 +29,7 @@ use super::projection::join_projections;
 fn sort_key_to_spec(k: &SortKey) -> Result<SortKeySpec, LiteError> {
     let expr = match &k.expr {
         SqlExpr::Column { table, name } => {
-            nodedb_query::expr::SqlExpr::Column(super::queries::row_key(table.as_deref(), name))
+            nodedb_query::expr::SqlExpr::Column(super::aggregate::row_key(table.as_deref(), name))
         }
         other => convert_sql_expr_qualified(other, &|key| Ok(key.to_string()))?,
     };
@@ -188,24 +190,27 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
         None => (unsorted, None),
     };
     // The inner WHERE can read the outer row, so it runs over each merged
-    // row. An outer column resolves under the outer alias, and every other
-    // column under the lateral alias.
+    // row. A column an outer qualifier names keeps its key. Every other
+    // column, such as one the inner alias names, resolves under the
+    // lateral alias.
     let SqlPlan::Scan { filters, .. } = &mut inner_sql else {
         return Err(LiteError::Unsupported {
             detail: "LATERAL nested loop over an inner plan that is not a collection scan".into(),
         });
     };
     let outer_alias_str = super::side_catalog::lateral_outer_qualifier(outer_alias, outer);
+    // A merged outer row, such as a join's, keys each field by the
+    // qualifier of the relation it comes from.
+    let mut outer_qualifiers = HashSet::new();
+    if outer_alias_str.is_empty() {
+        super::side_catalog::merged_qualifiers(outer, &mut outer_qualifiers);
+    } else {
+        outer_qualifiers.insert(outer_alias_str.clone());
+    }
     let lat_alias = lateral_alias.to_string();
     let resolve = |key: &str| -> Result<String, LiteError> {
         Ok(match key.split_once('.') {
-            // An outer join's rows carry their own qualifiers.
-            Some((table, _))
-                if table == outer_alias_str
-                    || (outer_alias_str.is_empty() && table != lat_alias) =>
-            {
-                key.to_string()
-            }
+            Some((table, _)) if outer_qualifiers.contains(table) => key.to_string(),
             Some((_, name)) => format!("{lat_alias}.{name}"),
             None => format!("{lat_alias}.{key}"),
         })

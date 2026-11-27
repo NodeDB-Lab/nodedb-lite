@@ -8,6 +8,7 @@
 //! The star then never lists the value twice, and a stored column of the
 //! alias's name keeps its own value.
 
+use super::projection::is_star;
 use nodedb_query::working_field::{WORKING_FIELD_MARK, is_working_field};
 use nodedb_sql::types::query::{Projection, SortKey, WindowSpec};
 use nodedb_sql::types_expr::SqlExpr;
@@ -26,9 +27,7 @@ pub(super) fn key_windows_beside_a_star(
     projection: &[Projection],
     sort_keys: &[SortKey],
 ) -> Option<WindowClauses> {
-    let has_star = projection
-        .iter()
-        .any(|p| matches!(p, Projection::Star | Projection::QualifiedStar(_)));
+    let has_star = projection.iter().any(is_star);
     if !has_star {
         return None;
     }

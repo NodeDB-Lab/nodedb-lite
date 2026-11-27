@@ -10,6 +10,7 @@ use nodedb_types::result::QueryResult;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::txn::block::TxnBlock;
+use crate::query::visitor::projection::is_star;
 
 #[derive(Clone, Default)]
 pub(crate) struct StatementRows(Option<Arc<Binding>>);
@@ -70,11 +71,7 @@ impl RowShape {
     }
 
     pub(crate) fn projected(self, projection: &[Projection]) -> Self {
-        if projection.is_empty()
-            || projection
-                .iter()
-                .all(|item| matches!(item, Projection::Star | Projection::QualifiedStar(_)))
-        {
+        if projection.is_empty() || projection.iter().all(is_star) {
             self
         } else {
             Self::Relational

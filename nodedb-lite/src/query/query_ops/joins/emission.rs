@@ -89,6 +89,7 @@ pub(super) fn execute(
     spec: &JoinSpec<'_>,
     crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
+    super::scalar_cross::check_scalar_side(spec.join_type, &right)?;
     let mut columns = common::columns_with_rows(spec.left_columns, &left);
     let right_columns = common::columns_with_rows(spec.right_columns, &right);
     if !super::null_aware::emits_left_only(spec.join_type) {

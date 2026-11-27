@@ -6,7 +6,8 @@ use nodedb_sql::{AggregateVisitArgs, JoinVisitArgs, SubqueryVisitArgs};
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::visitor::queries::{lower_aggregate, lower_join, lower_subquery};
+use crate::query::visitor::aggregate::lower_aggregate;
+use crate::query::visitor::queries::{lower_join, lower_subquery};
 use crate::query::visitor::set_ops::{lower_except, lower_intersect, lower_union};
 use crate::storage::engine::StorageEngine;
 

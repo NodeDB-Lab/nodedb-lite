@@ -68,6 +68,10 @@ impl From<SqlError> for LiteError {
             | SqlError::ConflictingEngineClause { .. }) => Self::Unsupported {
                 detail: refused.to_string(),
             },
+            // A clause reads a FROM-clause entry outside its scope. `42P01`.
+            SqlError::InvalidFromReference { table } => Self::InvalidFromReference { table },
+            // A column no relation in scope has. `42703`.
+            SqlError::UnknownColumn { column, .. } => Self::UndefinedColumn { column },
             retry @ SqlError::RetryableSchemaChanged { .. } => Self::RetryableRefusal {
                 detail: retry.to_string(),
             },
@@ -75,9 +79,7 @@ impl From<SqlError> for LiteError {
             // Statement errors the caller must fix.
             plan @ (SqlError::Parse { .. }
             | SqlError::UnknownTable { .. }
-            | SqlError::InvalidFromReference { .. }
             | SqlError::UndefinedFunction { .. }
-            | SqlError::UnknownColumn { .. }
             | SqlError::TextColumn { .. }
             | SqlError::AmbiguousColumn { .. }
             | SqlError::Arity { .. }
@@ -219,6 +221,26 @@ mod tests {
             NodeDbError::from(LiteError::Query("x".into())).code(),
             ErrorCode::PLAN_ERROR
         );
+    }
+
+    #[test]
+    fn a_from_reference_outside_its_item_is_an_undefined_table() {
+        let mapped = public(SqlError::InvalidFromReference { table: "u".into() });
+        assert_eq!(mapped.code(), ErrorCode::COLLECTION_NOT_FOUND);
+        assert_eq!(
+            mapped.message(),
+            "invalid reference to FROM-clause entry for table \"u\""
+        );
+    }
+
+    #[test]
+    fn an_unknown_column_is_an_undefined_column() {
+        let mapped = public(SqlError::UnknownColumn {
+            table: "u".into(),
+            column: "name".into(),
+        });
+        assert_eq!(mapped.code(), ErrorCode::UNDEFINED_COLUMN);
+        assert_eq!(mapped.message(), "column \"name\" does not exist");
     }
 
     #[test]
