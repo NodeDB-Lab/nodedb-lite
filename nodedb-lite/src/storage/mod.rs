@@ -27,6 +27,7 @@ pub mod spatial_segment_ext;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod vector_segment_ext;
 
+pub(crate) mod prefix_deletes;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod prepared_outbound;
 pub(crate) mod source_commit;

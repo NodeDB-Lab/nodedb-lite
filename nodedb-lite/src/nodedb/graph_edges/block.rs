@@ -4,8 +4,10 @@
 //!
 //! An edge write of a block stages its CRDT row in the block's native
 //! candidate, and its CSR pass and edge history in the block's graph
-//! state. The block's COMMIT checks every pass under the edge gates, and
-//! the live CSR takes them once the block's batch commits.
+//! state. A node label change of a block stages in the same graph state.
+//! The block's COMMIT checks every change under the edge gates, writes the
+//! node label source rows in the block's batch, and the live CSR takes the
+//! changes once that batch commits.
 
 use nodedb_types::id::EdgeId;
 
@@ -15,9 +17,8 @@ use crate::engine::graph::edge::{edge_crdt_collection, edge_crdt_fields, edge_hi
 use crate::engine::graph::history::{self, EdgeValidTime};
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
-use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::query::txn::block::{BlockState, TxnBlock};
-use crate::query::txn::graph::StagedLabels;
+use crate::query::txn::graph::{GraphCommit, StagedLabels};
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
@@ -160,14 +161,15 @@ pub(super) async fn stage_deletes<S: StorageEngine>(
 /// Stage a block's `passes` and node `labels` for its COMMIT, under the
 /// edge gates of every collection they write.
 ///
-/// Every change is checked against the live CSR here. The returned
-/// finalizer holds the gates and applies the changes, in order, once the
-/// block's batch commits. An absent or unknown batch drops them.
+/// Every change is checked against the live CSR here. The returned commit
+/// holds the node label source rows the block's batch carries, and a
+/// finalizer that holds the gates and applies the changes, in order, once
+/// the batch commits. An absent or unknown batch drops them.
 pub(crate) async fn apply_block_passes<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
     passes: Vec<StagedPass>,
     labels: Vec<StagedLabels>,
-) -> Result<Box<dyn SourceCommitFinalizer>, LiteError> {
+) -> Result<GraphCommit, LiteError> {
     let collections: Vec<&str> = passes
         .iter()
         .map(|pass| pass.collection.as_str())
@@ -184,7 +186,10 @@ pub(crate) async fn apply_block_passes<S: StorageEngine>(
     for staged in passes {
         steps.stage_pass(staged)?;
     }
-    steps.stage_labels(labels);
+    let writes = steps.stage_labels(handles.storage.as_ref(), labels).await?;
     steps.check()?;
-    Ok(Box::new(steps))
+    Ok(GraphCommit {
+        writes,
+        steps: Box::new(steps),
+    })
 }

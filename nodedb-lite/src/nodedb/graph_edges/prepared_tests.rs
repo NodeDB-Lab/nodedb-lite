@@ -494,3 +494,50 @@ async fn a_label_write_racing_an_edge_unit_waits_for_its_publication() {
         "no apply refused, so nothing is fenced"
     );
 }
+
+/// A label batch that does not commit changes no live label and interns no
+/// node. The write returns the storage error and fences nothing.
+#[tokio::test]
+async fn a_failed_label_batch_leaves_the_csr_unchanged() {
+    use crate::query::txn::graph::StagedLabels;
+
+    let db = database().await;
+    db.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
+        .await
+        .unwrap();
+    let write = |node: &str| {
+        super::write_node_labels(
+            db.edge_unit_handles(),
+            StagedLabels {
+                collection: "g".into(),
+                node: node.into(),
+                labels: vec!["Person".into()],
+                set: true,
+            },
+        )
+    };
+    db.storage.fail_next_graph.store(true, Ordering::SeqCst);
+    assert!(write("a").await.is_err());
+    db.storage.fail_next_graph.store(true, Ordering::SeqCst);
+    assert!(write("z").await.is_err());
+
+    {
+        let map = db.csr.lock_or_recover();
+        let csr = map.get("g").unwrap();
+        assert!(csr.labeled_nodes().is_empty(), "no label applied");
+        assert!(!csr.contains_node("z"), "no node interned");
+    }
+    assert!(
+        crate::engine::graph::node_labels::read_all(db.storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty(),
+        "no label source row committed"
+    );
+    assert!(
+        db.fts_state.commits.check_available().is_ok(),
+        "an absent batch fences nothing"
+    );
+    write("a").await.unwrap();
+    assert!(!db.csr.lock_or_recover()["g"].labeled_nodes().is_empty());
+}

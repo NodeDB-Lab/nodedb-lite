@@ -19,13 +19,13 @@ use nodedb_types::geometry::SridGeometry;
 
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::prefix_deletes::deletes_under;
 
 /// The prefix of every source row. Every checkpoint key sorts before it.
 pub(crate) const SOURCE_PREFIX: &[u8] = b"spatial:source:";
 /// The first key past every source row.
 pub(crate) const SOURCE_END: &[u8] = b"spatial:source;";
 const FORMAT: u32 = 1;
-const PAGE: usize = 128;
 
 #[derive(zerompk::ToMessagePack, zerompk::FromMessagePack)]
 struct SourceRow {
@@ -129,48 +129,12 @@ pub(crate) fn delete_op(collection: &str, field: &str, doc_id: &str) -> Result<W
     })
 }
 
-/// The first key past every key that starts with `prefix`. `None` when no
-/// such key exists.
-fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut end = prefix.to_vec();
-    while let Some(last) = end.pop() {
-        if last < u8::MAX {
-            end.push(last + 1);
-            return Some(end);
-        }
-    }
-    None
-}
-
-async fn deletes_under<S: StorageEngine>(
-    storage: &S,
-    prefix: &[u8],
-) -> Result<Vec<WriteOp>, LiteError> {
-    let end = prefix_end(prefix);
-    let mut deletes = Vec::new();
-    let mut start = prefix.to_vec();
-    loop {
-        let keys = storage
-            .scan_keys_range(Namespace::Spatial, Some(&start), end.as_deref(), PAGE)
-            .await?;
-        let Some(last) = keys.last() else {
-            return Ok(deletes);
-        };
-        start = last.clone();
-        start.push(0);
-        deletes.extend(keys.into_iter().map(|key| WriteOp::Delete {
-            ns: Namespace::Spatial,
-            key,
-        }));
-    }
-}
-
 /// The writes that remove every source row of `collection`.
 pub(crate) async fn collection_deletes<S: StorageEngine>(
     storage: &S,
     collection: &str,
 ) -> Result<Vec<WriteOp>, LiteError> {
-    deletes_under(storage, &collection_prefix(collection)?).await
+    deletes_under(storage, Namespace::Spatial, &collection_prefix(collection)?).await
 }
 
 /// The writes that remove every source row of `doc_id` in `collection`.
@@ -179,7 +143,12 @@ pub(crate) async fn document_deletes<S: StorageEngine>(
     collection: &str,
     doc_id: &str,
 ) -> Result<Vec<WriteOp>, LiteError> {
-    deletes_under(storage, &document_prefix(collection, doc_id)?).await
+    deletes_under(
+        storage,
+        Namespace::Spatial,
+        &document_prefix(collection, doc_id)?,
+    )
+    .await
 }
 
 /// Every stored source row, in key order.

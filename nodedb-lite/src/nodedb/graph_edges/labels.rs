@@ -2,20 +2,27 @@
 
 //! Node label writes outside a transaction block.
 //!
-//! Node labels live only in the CSR. The flush stores them in the node
-//! label checkpoint. A label write takes source admission and the edge gate
-//! of its collection, as an edge unit does. It checks its change and applies
-//! it through [`PendingPasses`], as a block's label changes do. So a label
+//! A label write takes source admission and the edge gate of its
+//! collection, as an edge unit does. It stages its change through
+//! [`PendingPasses`], as a block's label changes do, and commits the label
+//! source rows of the changed node in one source batch. The live CSR takes
+//! the change once the batch commits, under the same gate. So a label
 //! write never interns a node between an edge unit's check and its apply.
+
+use std::sync::Arc;
 
 use crate::error::LiteError;
 use crate::query::txn::graph::StagedLabels;
 use crate::storage::engine::StorageEngine;
+use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::handles::EdgeUnitHandles;
 use super::pending::PendingPasses;
 
-/// Apply the node label change `change` to the live CSR.
+/// Commit the node label change `change` and apply it to the live CSR.
+///
+/// The batch is durable before the CSR changes. A CSR refusal after the
+/// commit fences source commits until the database reopens.
 pub(crate) async fn write_node_labels<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
     change: StagedLabels,
@@ -47,7 +54,20 @@ async fn write_admitted<S: StorageEngine>(
         gates,
         handles.graph_memory(),
     );
-    steps.stage_labels(vec![change]);
+    let writes = steps
+        .stage_labels(handles.storage.as_ref(), vec![change])
+        .await?;
     steps.check()?;
-    steps.apply_now()
+    // The source rows commit first. The publication applies the change.
+    OwnedPreparedSource {
+        storage: Arc::clone(handles.storage),
+        registry: Arc::clone(&handles.admission.commits),
+        writes,
+        publication: steps,
+        #[cfg(not(target_arch = "wasm32"))]
+        queues: Vec::new(),
+        guards: Vec::new(),
+    }
+    .execute()
+    .await
 }

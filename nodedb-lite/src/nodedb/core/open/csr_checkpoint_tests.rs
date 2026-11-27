@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A reopen rebuilds the CSR when its stored checkpoints are behind the
-//! committed edge rows, and keeps the node labels they hold.
+//! committed edge rows. Every reopen installs the node labels from their
+//! source rows.
 
 use std::sync::Arc;
 
@@ -100,10 +101,30 @@ async fn a_fenced_database_rebuilds_its_csr_on_reopen() {
     );
 }
 
-/// Node labels live only in the CSR, and each flush stores them. A rebuild
-/// after an unflushed edge commit keeps the labels of the last flush.
+/// Commit the node label change `set` of `labels` on `name` in `g`.
+async fn write_labels(
+    db: &NodeDbLite<PagedbStorageDefault>,
+    name: &str,
+    labels: &[&str],
+    set: bool,
+) {
+    crate::nodedb::graph_edges::write_node_labels(
+        db.edge_unit_handles(),
+        StagedLabels {
+            collection: "g".into(),
+            node: name.into(),
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+            set,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// Labels written after the last flush survive a reopen that rebuilds the
+/// CSR from the edge rows. A label batch leaves the checkpoints untrusted.
 #[tokio::test]
-async fn a_rebuild_keeps_the_node_labels_of_the_last_flush() {
+async fn labels_after_the_last_flush_survive_a_rebuild() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("labels.db");
     {
@@ -111,18 +132,17 @@ async fn a_rebuild_keeps_the_node_labels_of_the_last_flush() {
         db.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
             .await
             .unwrap();
-        crate::nodedb::graph_edges::write_node_labels(
-            db.edge_unit_handles(),
-            StagedLabels {
-                collection: "g".into(),
-                node: "a".into(),
-                labels: vec!["Person".into()],
-                set: true,
-            },
-        )
-        .await
-        .unwrap();
+        write_labels(&db, "a", &["Person", "Admin"], true).await;
         db.flush().await.unwrap();
+        write_labels(&db, "a", &["Admin"], false).await;
+        write_labels(&db, "b", &["Tag"], true).await;
+        write_labels(&db, "lonely", &["Tag"], true).await;
+        assert!(
+            !crate::engine::graph::checkpoint::is_complete(db.storage.as_ref())
+                .await
+                .unwrap(),
+            "a label batch marks the checkpoints incomplete"
+        );
         db.graph_insert_edge("g", &node("b"), &node("c"), "E", None)
             .await
             .unwrap();
@@ -133,4 +153,82 @@ async fn a_rebuild_keeps_the_node_labels_of_the_last_flush() {
     assert_eq!(out_neighbors(&db, "a").await, vec!["b".to_string()]);
     assert_eq!(out_neighbors(&db, "b").await, vec!["c".to_string()]);
     assert_eq!(labels_of(&db, "a"), vec!["Person".to_string()]);
+    assert_eq!(labels_of(&db, "b"), vec!["Tag".to_string()]);
+    assert_eq!(labels_of(&db, "lonely"), vec!["Tag".to_string()]);
+}
+
+/// Labels written after the last flush survive a reopen that restores the
+/// trusted checkpoints. The checkpoints hold no labels, so they come from
+/// the source rows.
+#[tokio::test]
+async fn labels_after_the_last_flush_survive_a_restore() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("restore.db");
+    {
+        let db = open(&path).await;
+        db.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
+            .await
+            .unwrap();
+        db.flush().await.unwrap();
+        write_labels(&db, "a", &["Person"], true).await;
+        // An edge the checkpoints lack shows whether the reopen rebuilt.
+        db.graph_insert_edge("g", &node("a"), &node("c"), "E", None)
+            .await
+            .unwrap();
+        crate::engine::graph::checkpoint::persist_complete(db.storage.as_ref())
+            .await
+            .unwrap();
+        db.shutdown().await;
+    }
+
+    let db = open(&path).await;
+    assert_eq!(
+        out_neighbors(&db, "a").await,
+        vec!["b".to_string()],
+        "the reopen restored the checkpoints and did not rebuild"
+    );
+    assert_eq!(labels_of(&db, "a"), vec!["Person".to_string()]);
+}
+
+/// Dropping the local state of a graph collection removes its label source
+/// rows, so no label comes back on reopen.
+#[tokio::test]
+async fn a_drop_removes_the_label_rows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("drop.db");
+    {
+        let db = open(&path).await;
+        db.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
+            .await
+            .unwrap();
+        write_labels(&db, "a", &["Person"], true).await;
+        db.graph_insert_edge("other", &node("x"), &node("y"), "E", None)
+            .await
+            .unwrap();
+        crate::nodedb::graph_edges::write_node_labels(
+            db.edge_unit_handles(),
+            StagedLabels {
+                collection: "other".into(),
+                node: "x".into(),
+                labels: vec!["Kept".into()],
+                set: true,
+            },
+        )
+        .await
+        .unwrap();
+        db.drop_collection_local_state("g").await.unwrap();
+        assert!(labels_of(&db, "a").is_empty());
+        db.shutdown().await;
+    }
+
+    let db = open(&path).await;
+    assert!(labels_of(&db, "a").is_empty());
+    let stored = crate::engine::graph::node_labels::read_all(db.storage.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1, "only the other collection keeps a row");
+    let map = db.csr.lock_or_recover();
+    let csr = map.get("other").unwrap();
+    let id = csr.node_id_raw("x").unwrap();
+    assert_eq!(csr.node_labels(id), vec!["Kept"]);
 }

@@ -9,14 +9,17 @@
 //! the collection name is the whole key. An empty value requires another schema announcement.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::hlc::Hlc;
 
+use crate::engine::graph::label_clear::ClearLabels;
 use crate::nodedb::core::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
+use crate::storage::source_commit::OwnedPreparedSource;
 
 /// Key prefix of a persisted incarnation in the `Meta` namespace.
 const INCARNATION_PREFIX: &[u8] = b"sync.incarnation:";
@@ -130,6 +133,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// then flush, so a restart does not bring them back. Queues no delta.
     ///
     /// The index entries and text postings of the dropped rows go too. The
+    /// edge rows of a graph collection take its node labels with them. The
     /// collection metadata stays: Origin still holds a collection of this
     /// name. Returns the number of pending deltas dropped.
     pub(crate) async fn drop_collection_sync_state(&self, collection: &str) -> NodeDbResult<usize> {
@@ -145,6 +149,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .forget_collection(collection)
                 .map_err(NodeDbError::from)?;
             self.refresh_remote_edge_index(collection)?;
+            if let Some(graph) = collection.strip_prefix("__edges__") {
+                self.drop_node_labels(graph).await?;
+            }
             // The forgotten rows store no document version, so their text keeps no history.
             let stamp = crate::engine::fts::manager::TextStamp::transient(
                 crate::runtime::next_system_ordinal(guard.ordinal_admission()),
@@ -160,6 +167,30 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         .await;
         guard.finish(result)
+    }
+
+    /// Remove every node label of graph collection `graph`: its source rows
+    /// in one batch, then its live labels once that batch commits. The
+    /// caller holds source admission and the edge gate of `graph`.
+    async fn drop_node_labels(&self, graph: &str) -> NodeDbResult<()> {
+        let writes =
+            crate::engine::graph::label_clear::collection_deletes(self.storage.as_ref(), graph)
+                .await?;
+        if writes.is_empty() {
+            return Ok(());
+        }
+        OwnedPreparedSource {
+            storage: Arc::clone(&self.storage),
+            registry: Arc::clone(&self.fts_state.commits),
+            writes,
+            publication: ClearLabels::new(Arc::clone(&self.csr), graph),
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: Vec::new(),
+            guards: Vec::new(),
+        }
+        .execute()
+        .await?;
+        Ok(())
     }
 }
 

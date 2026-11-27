@@ -56,7 +56,13 @@ pub(super) fn set_node_labels<'a, S: StorageEngine + 'a>(
         // SetNodeLabels carries no collection field; resolve via node presence.
         let view = crate::query::txn::graph::live_view(&csr_map, &memory)?;
         let collection = resolve_collection_for_nodes(&view, std::slice::from_ref(&node_id));
-        if stage_labels(&collection, &node_id, &labels, true)? {
+        let change = crate::query::txn::graph::StagedLabels {
+            collection: collection.clone(),
+            node: node_id.clone(),
+            labels: labels.clone(),
+            set: true,
+        };
+        if stage_labels(engine, permit, change).await? {
             return Ok(labels_result(&labels));
         }
         let target = labels::NodeLabels {
@@ -68,26 +74,26 @@ pub(super) fn set_node_labels<'a, S: StorageEngine + 'a>(
     })
 }
 
-/// Stage a node label change in the block of this task. Returns `false`
-/// outside a block, so the change applies at once.
-fn stage_labels(
-    collection: &str,
-    node_id: &str,
-    labels: &[String],
-    set: bool,
+/// Stage a node label change in the block of this task under `permit`, the
+/// block's mutation admission. Returns `false` outside a block, so the
+/// change commits at once.
+///
+/// The change begins the block's write, so the block's COMMIT writes its
+/// label source rows even when the block holds no other write.
+async fn stage_labels<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    change: crate::query::txn::graph::StagedLabels,
 ) -> Result<bool, LiteError> {
     let Some(block) = crate::query::txn::scope::scoped_block() else {
         return Ok(false);
     };
-    block
-        .state()?
-        .graph
-        .record_labels(crate::query::txn::graph::StagedLabels {
-            collection: collection.to_owned(),
-            node: node_id.to_owned(),
-            labels: labels.to_vec(),
-            set,
-        });
+    let permit = permit.ok_or_else(|| LiteError::BadRequest {
+        detail: "a staged node label write requires the block's mutation admission".into(),
+    })?;
+    let mut state = block.state()?;
+    state.begin_write(engine, permit).await?;
+    state.graph.record_labels(change);
     Ok(true)
 }
 
@@ -116,7 +122,13 @@ pub(super) fn remove_node_labels<'a, S: StorageEngine + 'a>(
     Box::pin(async move {
         let view = crate::query::txn::graph::live_view(&csr_map, &memory)?;
         let collection = resolve_collection_for_nodes(&view, std::slice::from_ref(&node_id));
-        if stage_labels(&collection, &node_id, &labels, false)? {
+        let change = crate::query::txn::graph::StagedLabels {
+            collection: collection.clone(),
+            node: node_id.clone(),
+            labels: labels.clone(),
+            set: false,
+        };
+        if stage_labels(engine, permit, change).await? {
             return Ok(labels_result(&labels));
         }
         let target = labels::NodeLabels {
@@ -204,4 +216,99 @@ pub(super) fn graph_stats<'a, S: StorageEngine + 'a>(
         };
         stats::graph_stats(&storage, &csr_map, &memory, collection.as_deref(), as_of).await
     })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+
+    use nodedb_client::NodeDbGraph;
+    use nodedb_physical::physical_plan::GraphOp;
+    use nodedb_types::id::NodeId;
+
+    use super::super::dispatch::dispatch_admitted;
+    use crate::nodedb::LockExt;
+    use crate::query::txn::stage::TxnStage;
+    use crate::{Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault};
+
+    async fn open(path: &std::path::Path) -> Arc<NodeDbLite<PagedbStorageDefault>> {
+        let config = LiteConfig {
+            auto_flush_ms: 0,
+            sync_enabled: false,
+            ..LiteConfig::default()
+        };
+        NodeDbLite::open_at_path_with_config(path, Encryption::Plaintext, config)
+            .await
+            .unwrap()
+    }
+
+    fn labels_of(db: &NodeDbLite<PagedbStorageDefault>, name: &str) -> Vec<String> {
+        let map = db.csr.lock_or_recover();
+        let Some(csr) = map.get("g") else {
+            return Vec::new();
+        };
+        let Some(id) = csr.node_id_raw(name) else {
+            return Vec::new();
+        };
+        csr.node_labels(id).into_iter().map(str::to_owned).collect()
+    }
+
+    /// Stage `SetNodeLabels` of `label` on `node` in a new block of `db`.
+    async fn staged_block(
+        db: &NodeDbLite<PagedbStorageDefault>,
+        node: &str,
+        label: &str,
+    ) -> TxnStage {
+        let engine = &db.query_engine;
+        let mut stage = TxnStage::begin(engine);
+        let permit = stage.admit(engine).await.unwrap().clone();
+        let op = GraphOp::SetNodeLabels {
+            node_id: node.into(),
+            labels: vec![label.into()],
+        };
+        crate::query::txn::scope::scope(stage.block_arc(), async {
+            dispatch_admitted(engine, Some(&permit), &op).unwrap().await
+        })
+        .await
+        .unwrap();
+        stage
+    }
+
+    /// A block's label change commits in the block's batch, and the live
+    /// CSR takes it only then. A block that does not commit leaves no
+    /// label, live or after a reopen.
+    #[tokio::test]
+    async fn block_labels_survive_a_reopen_only_after_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("block.db");
+        {
+            let db = open(&path).await;
+            let (a, b) = (
+                NodeId::from_validated("a".to_owned()),
+                NodeId::from_validated("b".to_owned()),
+            );
+            db.graph_insert_edge("g", &a, &b, "E", None).await.unwrap();
+            db.flush().await.unwrap();
+
+            let rolled_back = staged_block(&db, "a", "Draft").await;
+            rolled_back.rollback().unwrap();
+            assert!(labels_of(&db, "a").is_empty());
+
+            let committed = staged_block(&db, "b", "Person").await;
+            assert!(
+                labels_of(&db, "b").is_empty(),
+                "the live CSR takes no label before COMMIT"
+            );
+            committed.commit(&db.query_engine).await.unwrap();
+            assert_eq!(labels_of(&db, "b"), vec!["Person".to_string()]);
+
+            let abandoned = staged_block(&db, "a", "Pending").await;
+            drop(abandoned);
+            db.shutdown().await;
+        }
+
+        let db = open(&path).await;
+        assert!(labels_of(&db, "a").is_empty());
+        assert_eq!(labels_of(&db, "b"), vec!["Person".to_string()]);
+    }
 }

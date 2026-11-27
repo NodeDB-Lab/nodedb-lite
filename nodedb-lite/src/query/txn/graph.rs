@@ -26,7 +26,7 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 
 use super::block::TxnBlock;
 
-/// One node label change of a block. Node labels live in the CSR only.
+/// One node label change. Its batch stores the node's label source row.
 #[derive(Clone, Debug)]
 pub(crate) struct StagedLabels {
     pub(crate) collection: String,
@@ -93,7 +93,8 @@ impl StagedGraph {
         self.ends.insert(slot, ends);
     }
 
-    /// The edge history writes and the live CSR change of the block's COMMIT.
+    /// The edge history writes, the node label source rows and the live CSR
+    /// change of the block's COMMIT.
     ///
     /// The CSR passes and node label changes are checked now, under the
     /// edge gates of every written collection. The returned finalizer
@@ -108,18 +109,16 @@ impl StagedGraph {
             inserts,
             ends,
         } = self;
-        let steps = crate::nodedb::graph_edges::apply_block_passes(
+        let mut commit = crate::nodedb::graph_edges::apply_block_passes(
             engine.edge_unit_handles(),
             passes,
             labels,
         )
         .await?;
-        let writes = ends
-            .into_values()
-            .chain(inserts.into_values())
-            .flatten()
-            .collect();
-        Ok(GraphCommit { writes, steps })
+        commit
+            .writes
+            .extend(ends.into_values().chain(inserts.into_values()).flatten());
+        Ok(commit)
     }
 
     /// A private copy of `live`, the CSR of `collection`, with the block's
@@ -160,22 +159,34 @@ impl StagedGraph {
     }
 }
 
-/// The parts of a block's COMMIT its edge writes add.
+/// The parts of a block's COMMIT its edge and node label writes add.
 pub(crate) struct GraphCommit {
-    /// The edge history writes the batch carries.
+    /// The edge history writes and node label source rows the batch carries.
     pub(crate) writes: Vec<WriteOp>,
     /// The checked CSR changes, applied once the batch commits.
     pub(crate) steps: Box<dyn SourceCommitFinalizer>,
 }
 
 /// Apply one node label change to `csr`.
+///
+/// Fails with `ProgramLimitExceeded` for a label past the distinct node
+/// label bitset of the CSR, which stores no such label.
 pub(crate) fn apply_labels(csr: &mut CsrIndex, change: &StagedLabels) -> Result<(), LiteError> {
     for label in &change.labels {
         if change.set {
-            csr.add_node_label(&change.node, label)
-                .map_err(|error| LiteError::Storage {
-                    detail: error.to_string(),
-                })?;
+            let installed =
+                csr.add_node_label(&change.node, label)
+                    .map_err(|error| LiteError::Storage {
+                        detail: error.to_string(),
+                    })?;
+            if !installed {
+                return Err(LiteError::ProgramLimitExceeded {
+                    detail: format!(
+                        "label '{label}' of node '{}' passes the distinct node labels of its CSR. Reuse an existing label",
+                        change.node
+                    ),
+                });
+            }
         } else {
             csr.remove_node_label(&change.node, label);
         }

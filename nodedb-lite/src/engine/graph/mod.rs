@@ -5,6 +5,8 @@ pub(crate) mod checkpoint;
 pub(crate) mod csr_unit;
 pub(crate) mod edge;
 pub mod history;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod label_clear;
 pub(crate) mod node_labels;
 pub(crate) mod properties;
 

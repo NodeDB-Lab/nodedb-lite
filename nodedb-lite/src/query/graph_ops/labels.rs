@@ -3,7 +3,8 @@
 //! SetNodeLabels and RemoveNodeLabels handlers.
 //!
 //! A change outside a block takes source admission and the edge gate of its
-//! collection, then applies to the live CSR through the edge unit path.
+//! collection. It commits the node's label source row, then applies to the
+//! live CSR through the edge unit path.
 
 use nodedb_types::result::QueryResult;
 
@@ -151,5 +152,47 @@ mod tests {
         drop(held);
         write.await.unwrap();
         assert_eq!(alice_labels(&engine), vec!["Person".to_string()]);
+    }
+
+    /// A label name past the label bitset of the CSR is refused before its
+    /// source row commits, so a reopen installs every stored label.
+    #[tokio::test]
+    async fn a_label_past_the_bitset_is_refused_before_commit() {
+        let engine = engine_with_node().await;
+        let held: Vec<String> = (0..crate::engine::graph::node_labels::MAX_NODE_LABEL_NAMES)
+            .map(|index| format!("L{index}"))
+            .collect();
+        set_node_labels(&engine, None, target(&held)).await.unwrap();
+        let rows_before = crate::engine::graph::node_labels::read_all(engine.storage.as_ref())
+            .await
+            .unwrap()
+            .len();
+
+        let extra = ["Extra".to_string()];
+        let error = set_node_labels(&engine, None, target(&extra))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, LiteError::ProgramLimitExceeded { .. }));
+        assert!(!alice_labels(&engine).iter().any(|label| label == "Extra"));
+        assert_eq!(
+            crate::engine::graph::node_labels::read_all(engine.storage.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            rows_before
+        );
+        let stored = crate::engine::graph::node_labels::read_all(engine.storage.as_ref())
+            .await
+            .unwrap();
+        let mut map = std::collections::HashMap::new();
+        crate::engine::graph::node_labels::install(
+            &mut map,
+            stored,
+            &crate::query::graph_ops::test_memory(),
+        )
+        .unwrap();
+        let csr = &map["social"];
+        let id = csr.node_id_raw("alice").unwrap();
+        assert_eq!(csr.node_labels(id).len(), held.len());
     }
 }

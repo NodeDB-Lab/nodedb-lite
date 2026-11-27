@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The CSR changes of an edge unit, held until its durable commit.
+//! The CSR changes of an edge or node label unit, held until its durable
+//! commit.
 //!
-//! A unit stages each CSR pass here and checks the set before handoff. The
-//! live CSR takes the passes only when the source batch commits, so a
-//! reader outside the unit never sees an uncommitted edge. An absent or
-//! unknown batch drops them, and the live CSR stays as it was.
+//! A unit stages each CSR pass and node label change here and checks the
+//! set before handoff. The live CSR takes them only when the source batch
+//! commits, so a reader outside the unit never sees an uncommitted edge or
+//! label. An absent or unknown batch drops them, and the live CSR stays as
+//! it was.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use nodedb_mem::{ReservationToken, ScopedMemory};
@@ -15,10 +17,13 @@ use nodedb_mem::{ReservationToken, ScopedMemory};
 use crate::engine::fts::FtsState;
 use crate::engine::graph::csr_unit::{CsrPass, StagedPass, check_csr_growth};
 use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::node_labels::{MAX_NODE_LABEL_NAMES, NodeLabelRows};
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::query::txn::graph::{StagedLabels, apply_labels};
+use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::gate::EdgeWriteGuard;
 
@@ -88,8 +93,29 @@ impl PendingPasses {
     }
 
     /// Stage the node label changes `labels`, applied after the passes.
-    pub(super) fn stage_labels(&mut self, labels: Vec<StagedLabels>) {
+    ///
+    /// Returns the source row writes of the batch: the whole label set of
+    /// each changed node, read from `storage` and changed in order. The
+    /// unit holds the edge gates of every changed collection, so no other
+    /// label write changes a row between this read and the commit.
+    pub(super) async fn stage_labels<S: StorageEngine>(
+        &mut self,
+        storage: &S,
+        labels: Vec<StagedLabels>,
+    ) -> Result<Vec<WriteOp>, LiteError> {
+        let mut rows = NodeLabelRows::default();
+        for change in &labels {
+            rows.change(
+                storage,
+                &change.collection,
+                &change.node,
+                &change.labels,
+                change.set,
+            )
+            .await?;
+        }
         self.labels = labels;
+        rows.into_writes()
     }
 
     /// Check that every staged change applies to the live CSR. The unit
@@ -102,7 +128,8 @@ impl PendingPasses {
             .map(|change| (change.collection.as_str(), change.node.as_str()))
             .collect();
         let live = self.csr.lock_or_recover();
-        check_csr_growth(&live, &self.passes, &labeled)
+        check_csr_growth(&live, &self.passes, &labeled)?;
+        check_label_names(&live, &self.labels)
     }
 
     /// Apply every staged change to the live CSR, in staging order. Every
@@ -130,14 +157,6 @@ impl PendingPasses {
         first_error
     }
 
-    /// Apply a change that has no source batch, such as a node label write
-    /// outside a block. The caller ran [`Self::check`] under the same gates.
-    /// Nothing durable is behind the change, so a refusal returns its error
-    /// and fences nothing.
-    pub(super) fn apply_now(self) -> Result<(), LiteError> {
-        self.apply_all().map_or(Ok(()), Err)
-    }
-
     /// Apply every staged change to the live CSR once the batch is durable.
     ///
     /// A refusal leaves the live CSR behind the batch. The first refusal
@@ -145,12 +164,24 @@ impl PendingPasses {
     fn apply(&self) {
         if let Some(error) = self.apply_all() {
             let detail = format!(
-                "the graph index refused a committed edge write: {error}. Reopen the database before writing"
+                "the graph index refused a committed edge or node label write: {error}. Reopen the database before writing"
             );
             tracing::error!(%detail, "fenced source commits after a graph index refusal");
             self.fts.commits.fence(detail);
         }
     }
+}
+
+impl PreparedSourcePublication for PendingPasses {
+    fn publish(self) {
+        self.apply();
+    }
+
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+
+    fn abandon(self) {}
 }
 
 impl SourceCommitFinalizer for PendingPasses {
@@ -163,4 +194,40 @@ impl SourceCommitFinalizer for PendingPasses {
     fn abort(self: Box<Self>, error: LiteError) -> LiteError {
         error
     }
+}
+
+/// Check that the node label names `labels` add fit the label bitset of
+/// each live CSR.
+///
+/// A CSR interns each distinct node label name once and keeps it. A name
+/// past the bitset is not stored, so the check refuses it before its
+/// source row commits.
+fn check_label_names(
+    live: &HashMap<String, CsrIndex>,
+    labels: &[StagedLabels],
+) -> Result<(), LiteError> {
+    let mut added: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for change in labels.iter().filter(|change| change.set) {
+        let csr = live.get(&change.collection);
+        let names = added.entry(change.collection.as_str()).or_default();
+        for label in &change.labels {
+            if !csr.is_some_and(|csr| csr.has_node_label_name(label)) {
+                names.insert(label.as_str());
+            }
+        }
+    }
+    for (collection, names) in added {
+        let held = live
+            .get(collection)
+            .map_or(0, CsrIndex::node_label_name_count);
+        if held.saturating_add(names.len()) > MAX_NODE_LABEL_NAMES {
+            return Err(LiteError::ProgramLimitExceeded {
+                detail: format!(
+                    "graph collection '{collection}' holds {held} distinct node labels and the write adds {}, over {MAX_NODE_LABEL_NAMES}. Reuse an existing label",
+                    names.len()
+                ),
+            });
+        }
+    }
+    Ok(())
 }

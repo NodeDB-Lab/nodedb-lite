@@ -82,8 +82,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 key: META_CSR_COLLECTIONS.to_vec(),
                 value: names_bytes,
             });
-            // A CSR checkpoint holds no node labels. They commit with the catalog.
-            ops.push(crate::engine::graph::node_labels::checkpoint_op(&csr_map)?);
 
             // Mutated only via the native segment-ext path, compiled out on wasm32.
             #[cfg(not(target_arch = "wasm32"))]

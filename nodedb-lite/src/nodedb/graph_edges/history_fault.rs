@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Storage that fails edge history batches on demand, for edge unit tests.
+//! Storage that fails edge history and node label batches on demand, for
+//! edge unit tests.
 //!
 //! It mirrors `HistoryFaultStorage` in `tests/graph_edge_unit.rs`. An
 //! integration test cannot reach the SQL edge handlers, and a unit test
@@ -16,13 +17,15 @@ use crate::storage::engine::{KvPair, StorageEngine, WriteOp};
 use crate::storage::pagedb_storage::PagedbStorageMem;
 
 /// In-memory storage that refuses the next batch write touching edge
-/// history once `fail_next_history` is set.
+/// history once `fail_next_history` is set, and the next batch write
+/// touching `Namespace::Graph` once `fail_next_graph` is set.
 ///
 /// A history batch yields once before it completes, so another task runs
 /// while a unit waits on its history write.
 pub(crate) struct HistoryFaultStorage {
     inner: PagedbStorageMem,
     pub(crate) fail_next_history: AtomicBool,
+    pub(crate) fail_next_graph: AtomicBool,
     pub(crate) pause_next_history: AtomicBool,
     pub(crate) history_entered: tokio::sync::Notify,
     pub(crate) history_release: tokio::sync::Notify,
@@ -35,6 +38,7 @@ impl HistoryFaultStorage {
                 .await
                 .expect("in-memory pagedb"),
             fail_next_history: AtomicBool::new(false),
+            fail_next_graph: AtomicBool::new(false),
             pause_next_history: AtomicBool::new(false),
             history_entered: tokio::sync::Notify::new(),
             history_release: tokio::sync::Notify::new(),
@@ -112,6 +116,14 @@ impl StorageEngine for HistoryFaultStorage {
                     detail: "injected edge history write error".into(),
                 });
             }
+        }
+        let touches_graph = ops.iter().any(|op| match op {
+            WriteOp::Put { ns, .. } | WriteOp::Delete { ns, .. } => *ns == Namespace::Graph,
+        });
+        if touches_graph && self.fail_next_graph.swap(false, Ordering::SeqCst) {
+            return Err(LiteError::Storage {
+                detail: "injected graph write error".into(),
+            });
         }
         self.inner.batch_write(ops).await
     }

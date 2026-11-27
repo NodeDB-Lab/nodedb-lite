@@ -3,8 +3,8 @@
 //! Whether the stored CSR checkpoints cover every committed edge row.
 //!
 //! A CSR checkpoint is written only by a flush. Each source batch that
-//! persists an `__edges__` row carries the incomplete state, so the state
-//! and the rows commit together. A flush writes the incomplete state in its
+//! persists an `__edges__` row or a node label source row carries the
+//! incomplete state, so the state and the rows commit together. A flush writes the incomplete state in its
 //! own batch, then the complete state once every CSR checkpoint is stored.
 //! An open rebuilds the CSR from the edge rows when the state is not
 //! complete. A fenced database never flushes, so it rebuilds on reopen.

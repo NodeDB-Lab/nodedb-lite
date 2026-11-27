@@ -22,8 +22,8 @@ use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublicati
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Drop `name`'s strict, columnar (with its timeseries and spatial
     /// profiles), timeseries, key-value, vector, sparse-vector, R-tree, text
-    /// and graph state, and its collection metadata, durably and without queueing any
-    /// write for Origin.
+    /// and graph state with its node label source rows, and its collection
+    /// metadata, durably and without queueing any write for Origin.
     ///
     /// CRDT documents and their pending deltas are not dropped here: the
     /// owning `NodeDbLite` drops them first, with their index entries.
@@ -126,10 +126,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map_err(|_| LiteError::LockPoisoned)?
             .drop_collection(name);
         crate::query::kv_ops::indexes::kv_drop_collection(self, name).await?;
-        self.csr
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .remove(name);
+        // The edge gate keeps every label write of the collection out until
+        // its CSR leaves. The node label source rows go in the metadata batch.
+        let _edge_gate = self.edge_write_gates.lock(name).await;
+        let label_deletes =
+            crate::engine::graph::label_clear::collection_deletes(self.storage.as_ref(), name)
+                .await?;
 
         self.fts_state
             .persist_collection_tombstone(&*self.storage, name, permit)
@@ -140,7 +142,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map_err(|_| LiteError::LockPoisoned)?
             .drop_collection(name)?;
 
-        let metadata = vec![
+        let mut metadata = vec![
             WriteOp::Delete {
                 ns: Namespace::Meta,
                 key: format!("collection:{name}").into_bytes(),
@@ -150,6 +152,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 key: crate::nodedb::collection::identity::declaration_marker_key(name),
             },
         ];
+        metadata.extend(label_deletes);
         match spatial {
             Some(mut mutation) if !mutation.is_empty() => {
                 let mut writes = metadata;
@@ -168,6 +171,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             }
             _ => self.storage.batch_write(&metadata).await?,
         }
+        // The CSR and its node labels leave once their source rows are gone.
+        self.csr
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .remove(name);
         Ok(())
     }
 }

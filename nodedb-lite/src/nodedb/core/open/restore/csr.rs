@@ -22,9 +22,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// for databases written by older builds).  On WASM, only the B+ tree path
     /// is used.
     ///
-    /// Returns the restored indices with their stored node labels, and
-    /// whether every collection the catalog names restored. The open
-    /// rebuilds the CSR from the edge rows when one did not.
+    /// Returns the restored indices with the node labels of their label
+    /// source rows, and whether every collection the catalog names
+    /// restored. The open rebuilds the CSR from the edge rows when one did
+    /// not.
     pub(in crate::nodedb::core::open) async fn restore_csr_indices(
         storage: &Arc<S>,
         memory: &ScopedMemory,

@@ -452,7 +452,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // behind the committed edge rows: a crash or a fence after an edge
         // commit leaves them so. Pass 1 reads CRDT edge documents. Pass 2
         // reads Namespace::GraphHistory for bitemporal collections. The
-        // rebuild keeps the node labels of the checkpoints.
+        // rebuild installs the node labels from their source rows.
         // The guard is a statement temporary, so it is released before the
         // rebuild awaits. `db` is not shared yet, so the check cannot go
         // stale before the rebuild runs.
