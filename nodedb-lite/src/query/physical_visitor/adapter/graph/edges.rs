@@ -196,7 +196,7 @@ mod tests {
 
     /// A SQL unit and an API unit write one edge. The unit polled first
     /// fails at its history write, and the other unit runs while it waits.
-    /// The failed unit's revert must not undo the committed unit's edge.
+    /// The failed unit must not remove the committed unit's edge.
     ///
     /// The storage yields inside each history batch, so on one
     /// current-thread runtime the second unit runs during the first's await.

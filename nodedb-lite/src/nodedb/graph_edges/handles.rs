@@ -52,7 +52,7 @@ impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
         )
     }
 
-    /// New CSR indexes and owned undo identifiers charge graph-scoped memory.
+    /// New CSR indexes and staged edge identifiers charge graph-scoped memory.
     pub(super) fn graph_memory(&self) -> ScopedMemory {
         ScopedMemory::new(
             Arc::clone(self.governor),

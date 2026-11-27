@@ -5,7 +5,7 @@
 //! Each handler runs its edges through the edge unit the `NodeDbLite` graph
 //! API runs: the same write gates, CSR pass, CRDT unit and history batch.
 //! So a SQL edge and an API edge are one edge, and a unit on one path never
-//! reverts over a unit on the other.
+//! overwrites a unit on the other.
 
 use nodedb_physical::physical_plan::BatchEdge;
 use nodedb_types::document::Document;

@@ -9,7 +9,7 @@ use nodedb_types::id::EdgeId;
 
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
+use crate::engine::graph::csr_unit::CsrPass;
 use crate::engine::graph::edge::edge_crdt_collection;
 use crate::engine::graph::history;
 use crate::error::LiteError;
@@ -19,7 +19,7 @@ use crate::storage::engine::StorageEngine;
 
 use super::check::checked_edge_id;
 use super::handles::EdgeUnitHandles;
-use super::revert::MemorySteps;
+use super::pending::PendingPasses;
 
 /// The distinct edges of one collection a delete unit removes, each with
 /// the key its CRDT row and history rows sit under.
@@ -91,7 +91,7 @@ async fn delete_edges_admitted<S: StorageEngine>(
         return super::block::stage_deletes(handles, &block, &targets).await;
     }
 
-    // Held to the unit's commit or revert, and dropped after `steps`.
+    // Held until the unit's commit resolves.
     let collections: Vec<&str> = targets.iter().map(|&(collection, _)| collection).collect();
     handles.admission.commits.check_available()?;
     let gates = handles.gates.lock_all(&collections).await;
@@ -108,7 +108,7 @@ async fn delete_edges_admitted<S: StorageEngine>(
         }
     }
 
-    let mut steps = MemorySteps::new(
+    let mut steps = PendingPasses::new(
         handles.csr.clone(),
         handles.admission.clone(),
         gates,
@@ -121,44 +121,29 @@ async fn delete_edges_admitted<S: StorageEngine>(
             .iter()
             .map(|(e, _)| (e.src.as_str(), e.label.as_str(), e.dst.as_str()))
             .collect();
-        if let Err(error) = steps.reserve_pass(collection, &csr_edges) {
-            return Err(steps.revert(error));
-        }
-        let csr_changes = match handles.csr.lock_or_recover().get_mut(collection) {
-            Some(csr) => apply_csr_pass(csr, &csr_edges, CsrPass::Remove),
-            None => Ok(Vec::new()),
-        };
-        match csr_changes {
-            Ok(changes) => steps.push_csr(collection, changes),
-            Err(error) => return Err(steps.revert_csr(error)),
-        }
+        steps.stage(collection, &csr_edges, CsrPass::Remove)?;
 
         let edge_coll = edge_crdt_collection(collection);
         let rows: Vec<(&str, CrdtUnitWrite<'_>)> = group
             .iter()
             .map(|(_, key)| (key.as_str(), CrdtUnitWrite::Delete))
             .collect();
-        let applied = {
-            let mut crdt = handles.crdt.lock_or_recover();
-            if let Some(unit) = units.iter_mut().find(|unit| unit.collection() == edge_coll) {
-                live += group
-                    .iter()
-                    .filter(|(_, key)| unit.read_deep(key).is_some())
-                    .count() as u64;
-                crdt.extend_prepared_unit(unit, &rows)
-            } else {
-                live += group
-                    .iter()
-                    .filter(|(_, key)| crdt.exists(&edge_coll, key))
-                    .count() as u64;
-                crdt.prepare_unit(&edge_coll, &rows, true, handles.crdt_memory())
-                    .map(|unit| units.push(unit))
-            }
-        };
-        if let Err(error) = applied {
-            return Err(steps.revert(error));
+        let mut crdt = handles.crdt.lock_or_recover();
+        if let Some(unit) = units.iter_mut().find(|unit| unit.collection() == edge_coll) {
+            live += group
+                .iter()
+                .filter(|(_, key)| unit.read_deep(key).is_some())
+                .count() as u64;
+            crdt.extend_prepared_unit(unit, &rows)?;
+        } else {
+            live += group
+                .iter()
+                .filter(|(_, key)| crdt.exists(&edge_coll, key))
+                .count() as u64;
+            units.push(crdt.prepare_unit(&edge_coll, &rows, true, handles.crdt_memory())?);
         }
     }
+    steps.check()?;
 
     super::publication::publish(handles, units, history_ops, steps, system_to).await?;
     Ok(live)

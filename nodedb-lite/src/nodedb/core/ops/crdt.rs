@@ -12,6 +12,7 @@ use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::RemoteRow;
 use crate::nodedb::core::types::{NodeDbLite, SyncGate};
+use crate::nodedb::graph_edges::EdgeWriteGuard;
 use crate::nodedb::lock_ext::LockExt;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::remote_intervals;
@@ -101,19 +102,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
         row_intervals: &[RowValidInterval],
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
-        let _edge_guard = match collection.strip_prefix("__edges__") {
+        let edge_gate = match collection.strip_prefix("__edges__") {
             Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
             None => None,
         };
         let result = self
-            .import_remote_deltas_admitted(guard.permit(), collection, data, row_intervals)
+            .import_remote_deltas_admitted(
+                guard.permit(),
+                edge_gate,
+                collection,
+                data,
+                row_intervals,
+            )
             .await;
         guard.finish(result)
     }
 
+    /// `edge_gate` holds the graph collection's edge gate until the import's
+    /// batch resolves.
     async fn import_remote_deltas_admitted(
         &self,
         permit: &TextMutationPermit,
+        edge_gate: Option<EdgeWriteGuard>,
         collection: &str,
         data: &[u8],
         row_intervals: &[RowValidInterval],
@@ -123,15 +133,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let mut crdt = self.crdt.lock_or_recover();
             history.import_remote(&mut crdt, collection, data)?
         };
+        let changed: BTreeSet<String> = changed.into_iter().collect();
+        // The CSR takes the imported edges as the batch's last publication step.
+        let (refresh, outcome) =
+            self.remote_edge_publication(self.remote_edge_delta(collection, &changed), edge_gate);
         history
-            .record_remote(
+            .record_remote_then(
                 &self.query_engine,
                 collection,
                 &remote_intervals::row_intervals(row_intervals),
+                refresh,
             )
             .await?;
-        let changed: BTreeSet<String> = changed.into_iter().collect();
-        self.refresh_remote_edge_delta(collection, &changed)
+        outcome.into_result()
     }
 
     /// Apply a server-originated row post-image from Origin.
@@ -157,7 +171,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         row: RemoteRow<'_>,
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
-        let _edge_guard = match collection.strip_prefix("__edges__") {
+        let edge_gate = match collection.strip_prefix("__edges__") {
             Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
             None => None,
         };
@@ -171,7 +185,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .kv_apply_remote_row(collection, document_id, payload, delete)
                     .await;
             }
-            self.apply_remote_document_row(guard.permit(), collection, document_id, row)
+            self.apply_remote_document_row(guard.permit(), edge_gate, collection, document_id, row)
                 .await
         }
         .await;
@@ -185,10 +199,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// does. A failed commit leaves the live document unchanged. The row
     /// gains a version when the post-image differs from the live row, or
     /// when Origin moved its interval. Origin already judged the row, so no
-    /// local unique index refuses it.
+    /// local unique index refuses it. `edge_gate` holds the graph
+    /// collection's edge gate until the batch resolves.
     async fn apply_remote_document_row(
         &self,
         permit: &TextMutationPermit,
+        edge_gate: Option<EdgeWriteGuard>,
         collection: &str,
         document_id: &str,
         row: RemoteRow<'_>,
@@ -249,11 +265,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
             history.apply_remote(&mut crdt, collection, &[(document_id, write)])?;
             prior_edge
         };
+        // The row came from Origin, so nothing is staged back to it. The CSR
+        // takes its edge as the batch's last publication step.
+        let (refresh, outcome) = self.remote_edge_publication(
+            self.remote_edge_row(collection, document_id, prior_edge),
+            edge_gate,
+        );
         history
-            .record_remote(&self.query_engine, collection, &named)
+            .record_remote_then(&self.query_engine, collection, &named, refresh)
             .await?;
-        // The row came from Origin, so nothing is staged back to it.
-        self.refresh_remote_edge_rows(collection, [document_id], prior_edge.into_iter().collect())
+        outcome.into_result()
     }
 
     /// Reject a specific delta, rolling its row back to the state before it.

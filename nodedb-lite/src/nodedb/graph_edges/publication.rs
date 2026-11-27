@@ -11,13 +11,13 @@ use crate::query::document_ops::source_commit::OwnedSourceCommit;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 use super::handles::EdgeUnitHandles;
-use super::revert::MemorySteps;
+use super::pending::PendingPasses;
 
 pub(super) async fn publish<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
     units: Vec<PreparedCrdtUnit>,
     writes: Vec<WriteOp>,
-    steps: MemorySteps,
+    steps: PendingPasses,
     ordinal: i64,
 ) -> Result<(), LiteError> {
     let permit = handles.permit.ok_or_else(|| LiteError::BadRequest {

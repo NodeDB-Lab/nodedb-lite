@@ -18,9 +18,7 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::vector::VectorIndexKey;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
-use crate::query::document_ops::source_commit::{
-    OwnedSourceCommit, SourceCommitFinalizer, prepare_columnar_commit,
-};
+use crate::query::document_ops::source_commit::{OwnedSourceCommit, prepare_columnar_commit};
 use crate::query::document_ops::unit::{BlockStrict, prepare_block_strict};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -133,20 +131,11 @@ pub(super) async fn publish<S: StorageEngine>(
         super::truncate::commit::prepare(engine, &mut merged, &truncates, stamp).await?;
         changed = true;
     }
-    let mut labels = Vec::new();
     if !graph.is_empty() {
-        let GraphCommit {
-            writes,
-            steps,
-            labels: staged_labels,
-        } = graph.prepare_commit(engine).await?;
+        // The live CSR takes the block's edge writes once the batch commits.
+        let GraphCommit { writes, steps } = graph.prepare_commit(engine).await?;
         merged.writes.extend(writes);
-        let finalizer: Box<dyn SourceCommitFinalizer> = match merged.finalizer.take() {
-            Some(first) => Box::new(vec![first, steps]),
-            None => steps,
-        };
-        merged.finalizer = Some(finalizer);
-        labels = staged_labels;
+        merged.chain_finalizer(steps);
         changed = true;
     }
     if let Some(group) = group {
@@ -168,18 +157,6 @@ pub(super) async fn publish<S: StorageEngine>(
     drop(history);
     drop(kv_order);
     result?;
-    if !labels.is_empty() {
-        GraphCommit::apply_labels(
-            &labels,
-            &engine.csr,
-            &ScopedMemory::new(
-                Arc::clone(&engine.governor),
-                DatabaseId::DEFAULT,
-                TenantId::new(0),
-                EngineId::Graph,
-            ),
-        )?;
-    }
     super::truncate::commit::finish(engine, &truncates, retired).await
 }
 

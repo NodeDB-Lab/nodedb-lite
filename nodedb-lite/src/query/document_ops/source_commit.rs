@@ -105,6 +105,15 @@ impl<S: StorageEngine> OwnedSourceCommit<S, Vec<AnyPublication>> {
 }
 
 impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
+    /// Resolve `next` with this commit's batch, after any finalizer it holds.
+    pub(crate) fn chain_finalizer(&mut self, next: Box<dyn SourceCommitFinalizer>) {
+        let finalizer: Box<dyn SourceCommitFinalizer> = match self.finalizer.take() {
+            Some(first) => Box::new(vec![first, next]),
+            None => next,
+        };
+        self.finalizer = Some(finalizer);
+    }
+
     /// Move every part of `other` but its publication into this commit.
     /// Returns that publication.
     ///

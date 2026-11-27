@@ -24,11 +24,16 @@ use nodedb_types::value::Value;
 ///
 /// A history batch also yields once before it completes, so another task
 /// runs while a unit waits on its history write. The first history batch
-/// to arrive after `fail_next_history` is set fails after its yield.
+/// to arrive after `fail_next_history` is set fails after its yield. The
+/// first to arrive after `pause_next_history` is set signals
+/// `history_entered`, then waits for `history_release`.
 struct HistoryFaultStorage {
     inner: PagedbStorageMem,
     fail_history: Arc<AtomicBool>,
     fail_next_history: AtomicBool,
+    pause_next_history: AtomicBool,
+    history_entered: tokio::sync::Notify,
+    history_release: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -90,6 +95,10 @@ impl StorageEngine for HistoryFaultStorage {
             WriteOp::Put { ns, .. } | WriteOp::Delete { ns, .. } => *ns == Namespace::GraphHistory,
         });
         if touches_history {
+            if self.pause_next_history.swap(false, Ordering::SeqCst) {
+                self.history_entered.notify_one();
+                self.history_release.notified().await;
+            }
             let fail_this = self.fail_next_history.swap(false, Ordering::SeqCst);
             tokio::task::yield_now().await;
             if fail_this || self.fail_history.load(Ordering::SeqCst) {
@@ -130,6 +139,9 @@ async fn open_faulty(collection: &str) -> (Arc<NodeDbLite<HistoryFaultStorage>>,
         inner: PagedbStorageMem::open_in_memory().await.unwrap(),
         fail_history: Arc::clone(&fail_history),
         fail_next_history: AtomicBool::new(false),
+        pause_next_history: AtomicBool::new(false),
+        history_entered: tokio::sync::Notify::new(),
+        history_release: tokio::sync::Notify::new(),
     };
     history::set_bitemporal(&storage, collection, true)
         .await
@@ -256,8 +268,8 @@ async fn a_refused_edge_mid_batch_writes_nothing() {
     assert_eq!(out_degree(&db, "g", "a").await, 0);
 }
 
-/// The history batch is the unit's last step. When it fails, the CRDT rows
-/// and the CSR edges the unit wrote before it are reverted.
+/// The history batch is the unit's durable commit. When it fails, the CRDT
+/// rows and the CSR stay as they were before the unit.
 #[tokio::test]
 async fn a_failed_history_write_leaves_no_edge_written_or_removed() {
     let (db, fail_history) = open_faulty("h").await;
@@ -303,7 +315,8 @@ async fn a_failed_history_write_leaves_no_edge_written_or_removed() {
 }
 
 /// Two units write one edge. The first fails at its history write, after
-/// the second unit runs. Its revert must not undo the second unit's edge.
+/// the second unit runs. The failed unit must not remove the second unit's
+/// edge.
 ///
 /// The storage yields inside each history batch, so on one current-thread
 /// runtime the second unit runs while the first awaits its history write.
@@ -325,6 +338,46 @@ async fn a_failed_unit_does_not_revert_a_concurrent_write_to_the_same_edge() {
     assert_eq!(edge_count(&db, "h").await, 1, "the committed edge stays");
     assert_eq!(out_degree(&db, "h", "a").await, 1);
     assert_eq!(history_rows(&db, "h").await, 1);
+}
+
+/// A reader on another task runs while a unit waits on its durable commit.
+/// It sees the edges as they were before the unit until the commit ends.
+#[tokio::test]
+async fn a_concurrent_reader_sees_no_uncommitted_edge() {
+    let (db, _) = open_faulty("h").await;
+    db.graph_insert_edges("h", &[edge("a", "x", "E")])
+        .await
+        .unwrap();
+
+    db.storage()
+        .pause_next_history
+        .store(true, Ordering::SeqCst);
+    let writer = Arc::clone(&db);
+    let write = tokio::spawn(async move {
+        writer
+            .graph_insert_edges("h", &[edge("a", "b", "E"), edge("a", "c", "E")])
+            .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        db.storage().history_entered.notified(),
+    )
+    .await
+    .unwrap();
+    let reader = Arc::clone(&db);
+    let seen = tokio::spawn(async move {
+        (
+            out_degree(&reader, "h", "a").await,
+            edge_count(&reader, "h").await,
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen, (1, 1), "the pending unit's edges stay private");
+    db.storage().history_release.notify_one();
+    assert_eq!(write.await.unwrap().unwrap(), 2);
+    assert_eq!(out_degree(&db, "h", "a").await, 3);
+    assert_eq!(edge_count(&db, "h").await, 3);
 }
 
 #[tokio::test]

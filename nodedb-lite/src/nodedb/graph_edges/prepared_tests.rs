@@ -257,3 +257,188 @@ async fn repeated_collection_groups_share_one_native_candidate() {
         );
     }
 }
+
+/// The edges that leave `from` in the live CSR, read on another task.
+async fn live_out_edges(db: &Arc<NodeDbLite<HistoryFaultStorage>>, from: &str) -> usize {
+    let reader = Arc::clone(db);
+    let from = node(from);
+    tokio::spawn(async move {
+        reader
+            .graph_traverse("g", &from, 1, Direction::Out, None)
+            .await
+            .unwrap()
+            .edges
+            .iter()
+            .filter(|edge| edge.from == from)
+            .count()
+    })
+    .await
+    .unwrap()
+}
+
+/// Whether the live CSR of `g` holds node `name`.
+fn live_node(db: &NodeDbLite<HistoryFaultStorage>, name: &str) -> bool {
+    db.csr
+        .lock_or_recover()
+        .get("g")
+        .is_some_and(|csr| csr.contains_node(name))
+}
+
+async fn wait_for_history(db: &NodeDbLite<HistoryFaultStorage>) {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        db.storage.history_entered.notified(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reader_sees_no_edge_change_before_the_unit_commits() {
+    let db = database().await;
+    db.graph_insert_edge("g", &node("a"), &node("x"), "E", None)
+        .await
+        .unwrap();
+
+    db.storage.pause_next_history.store(true, Ordering::SeqCst);
+    let writer = Arc::clone(&db);
+    let insert = tokio::spawn(async move {
+        writer
+            .graph_insert_edge("g", &node("a"), &node("b"), "E", None)
+            .await
+    });
+    wait_for_history(&db).await;
+    assert_eq!(live_out_edges(&db, "a").await, 1, "the insert is pending");
+    assert!(!live_node(&db, "b"), "a pending insert interns no node");
+    db.storage.history_release.notify_one();
+    let inserted = insert.await.unwrap().unwrap();
+    assert_eq!(live_out_edges(&db, "a").await, 2);
+
+    db.storage.pause_next_history.store(true, Ordering::SeqCst);
+    let writer = Arc::clone(&db);
+    let delete = tokio::spawn(async move { writer.graph_delete_edge("g", &inserted).await });
+    wait_for_history(&db).await;
+    assert_eq!(live_out_edges(&db, "a").await, 2, "the delete is pending");
+    db.storage.history_release.notify_one();
+    delete.await.unwrap().unwrap();
+    assert_eq!(live_out_edges(&db, "a").await, 1);
+}
+
+#[tokio::test]
+async fn a_failed_unit_leaves_the_live_csr_unchanged() {
+    let db = database().await;
+    db.graph_insert_edge("g", &node("a"), &node("x"), "E", None)
+        .await
+        .unwrap();
+    db.storage.fail_next_history.store(true, Ordering::SeqCst);
+    assert!(
+        db.graph_insert_edge("g", &node("a"), &node("b"), "F", None)
+            .await
+            .is_err()
+    );
+    assert!(!live_node(&db, "b"), "the failed insert interns no node");
+    assert!(
+        db.csr
+            .lock_or_recover()
+            .get("g")
+            .is_some_and(|csr| csr.label_id("F").is_none()),
+        "the failed insert interns no label"
+    );
+    assert_eq!(live_out_edges(&db, "a").await, 1);
+}
+
+#[tokio::test]
+async fn a_block_publishes_its_edges_only_after_its_batch_commits() {
+    let db = database().await;
+    db.graph_insert_edge("g", &node("a"), &node("x"), "E", None)
+        .await
+        .unwrap();
+    let mut tx = db.begin();
+    tx.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        live_out_edges(&db, "a").await,
+        1,
+        "a staged edge stays private"
+    );
+
+    db.storage.pause_next_history.store(true, Ordering::SeqCst);
+    let (committed, ()) = tokio::join!(tx.commit(), async {
+        wait_for_history(&db).await;
+        assert_eq!(
+            live_out_edges(&db, "a").await,
+            1,
+            "a committing block's edge stays private until its batch commits"
+        );
+        assert!(!live_node(&db, "b"));
+        db.storage.history_release.notify_one();
+    });
+    committed.unwrap();
+    assert_eq!(live_out_edges(&db, "a").await, 2);
+}
+
+#[tokio::test]
+async fn a_failed_or_rolled_back_block_leaves_the_live_csr_unchanged() {
+    let db = database().await;
+    db.graph_insert_edge("g", &node("a"), &node("x"), "E", None)
+        .await
+        .unwrap();
+
+    let mut tx = db.begin();
+    tx.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
+        .await
+        .unwrap();
+    db.storage.fail_next_history.store(true, Ordering::SeqCst);
+    assert!(tx.commit().await.is_err());
+    assert!(!live_node(&db, "b"), "the failed block interns no node");
+    assert_eq!(live_out_edges(&db, "a").await, 1);
+
+    let mut tx = db.begin();
+    tx.graph_insert_edge("g", &node("a"), &node("c"), "E", None)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(
+        !live_node(&db, "c"),
+        "the rolled back block interns no node"
+    );
+    assert_eq!(live_out_edges(&db, "a").await, 1);
+}
+
+#[tokio::test]
+async fn a_block_applies_its_edge_writes_in_statement_order() {
+    let db = database().await;
+    let seeded = db
+        .graph_insert_edge("g", &node("a"), &node("x"), "E", None)
+        .await
+        .unwrap();
+    let mut tx = db.begin();
+    tx.graph_delete_edge("g", &seeded).await.unwrap();
+    tx.graph_insert_edge("g", &node("a"), &node("x"), "E", None)
+        .await
+        .unwrap();
+    let added = tx
+        .graph_insert_edge("g", &node("a"), &node("c"), "E", None)
+        .await
+        .unwrap();
+    tx.graph_delete_edge("g", &added).await.unwrap();
+    let own = tx
+        .graph_traverse("g", &node("a"), 1, Direction::Out, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        own.edges.len(),
+        1,
+        "the block reads its own writes in order"
+    );
+    assert_eq!(own.edges[0].to, node("x"));
+    tx.commit().await.unwrap();
+
+    let live = db
+        .graph_traverse("g", &node("a"), 1, Direction::Out, None)
+        .await
+        .unwrap();
+    assert_eq!(live.edges.len(), 1, "delete then insert keeps the edge");
+    assert_eq!(live.edges[0].to, node("x"));
+}

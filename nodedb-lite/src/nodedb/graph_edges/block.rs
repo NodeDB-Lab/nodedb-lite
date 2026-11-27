@@ -4,21 +4,20 @@
 //!
 //! An edge write of a block stages its CRDT row in the block's native
 //! candidate, and its CSR pass and edge history in the block's graph
-//! state. The block's COMMIT applies every pass to the live CSR under the
-//! edge gates, with the undo [`MemorySteps`] keeps for a single unit.
+//! state. The block's COMMIT checks every pass under the edge gates, and
+//! the live CSR takes them once the block's batch commits.
 
 use nodedb_types::id::EdgeId;
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
-use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
+use crate::engine::graph::csr_unit::{CsrPass, StagedPass};
 use crate::engine::graph::edge::{edge_crdt_collection, edge_crdt_fields, edge_history_value};
 use crate::engine::graph::history::{self, EdgeValidTime};
-use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::query::txn::block::{BlockState, TxnBlock};
-use crate::query::txn::graph::StagedPass;
+use crate::query::txn::graph::StagedLabels;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
@@ -26,7 +25,7 @@ use super::check::checked_edge_id;
 use super::delete::DeleteGroup;
 use super::handles::EdgeUnitHandles;
 use super::insert::{EdgeInsert, refuse_valid_time_without_history};
-use super::revert::MemorySteps;
+use super::pending::PendingPasses;
 
 /// Stage every `(collection, edges)` insert group into `block`. Returns
 /// each edge's id, in group order, then input order.
@@ -158,53 +157,34 @@ pub(super) async fn stage_deletes<S: StorageEngine>(
     Ok(live)
 }
 
-/// Apply a block's staged `passes` to the live CSR, in order, under the
+/// Stage a block's `passes` and node `labels` for its COMMIT, under the
 /// edge gates of every collection they write.
 ///
-/// The returned finalizer holds the gates and the undo of each pass until
-/// the block's batch resolves. An absent batch reverts every pass.
+/// Every change is checked against the live CSR here. The returned
+/// finalizer holds the gates and applies the changes, in order, once the
+/// block's batch commits. An absent or unknown batch drops them.
 pub(crate) async fn apply_block_passes<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
-    passes: &[StagedPass],
+    passes: Vec<StagedPass>,
+    labels: Vec<StagedLabels>,
 ) -> Result<Box<dyn SourceCommitFinalizer>, LiteError> {
-    let collections: Vec<&str> = passes.iter().map(|pass| pass.collection.as_str()).collect();
+    let collections: Vec<&str> = passes
+        .iter()
+        .map(|pass| pass.collection.as_str())
+        .chain(labels.iter().map(|change| change.collection.as_str()))
+        .collect();
     handles.admission.commits.check_available()?;
     let gates = handles.gates.lock_all(&collections).await;
-    let memory = handles.graph_memory();
-    let mut steps = MemorySteps::new(
+    let mut steps = PendingPasses::new(
         handles.csr.clone(),
         handles.admission.clone(),
         gates,
         handles.graph_memory(),
     );
     for staged in passes {
-        let edges: Vec<(&str, &str, &str)> = staged
-            .edges
-            .iter()
-            .map(|(src, label, dst)| (src.as_str(), label.as_str(), dst.as_str()))
-            .collect();
-        if let Err(error) = steps.reserve_pass(&staged.collection, &edges) {
-            return Err(steps.revert(error));
-        }
-        let changes = {
-            let mut csr_map = handles.csr.lock_or_recover();
-            match staged.pass {
-                CsrPass::Add => {
-                    let csr = csr_map
-                        .entry(staged.collection.clone())
-                        .or_insert_with(|| CsrIndex::new(memory.clone()));
-                    apply_csr_pass(csr, &edges, CsrPass::Add)
-                }
-                CsrPass::Remove => match csr_map.get_mut(&staged.collection) {
-                    Some(csr) => apply_csr_pass(csr, &edges, CsrPass::Remove),
-                    None => Ok(Vec::new()),
-                },
-            }
-        };
-        match changes {
-            Ok(changes) => steps.push_csr(&staged.collection, changes),
-            Err(error) => return Err(steps.revert_csr(error)),
-        }
+        steps.stage_pass(staged)?;
     }
+    steps.stage_labels(labels);
+    steps.check()?;
     Ok(Box::new(steps))
 }

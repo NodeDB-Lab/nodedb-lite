@@ -3,10 +3,10 @@
 //! The per-collection write gate of the edge units.
 //!
 //! An edge unit holds the gate of each collection it writes, from its first
-//! history read to its commit or its revert. No other unit on the collection
-//! runs between them. So a revert puts back the state before its own unit,
-//! never over a concurrent unit's write, and a history read always sees the
-//! history the unit's batch extends.
+//! history read until its commit resolves. No other unit on the collection
+//! runs between them. So the CSR check a unit makes before its commit still
+//! holds when the live CSR takes its passes, and a history read always sees
+//! the history the unit's batch extends.
 //!
 //! The graph API and the SQL edge handlers share one set of gates.
 //!

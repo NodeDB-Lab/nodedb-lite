@@ -12,6 +12,7 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
+use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::query::engine::LiteQueryEngine;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
@@ -419,6 +420,31 @@ impl HistoryWrite {
     ) -> Result<(), LiteError> {
         self.record_intervals(engine, collection, VersionIntervals::PerRow(named))
             .await
+    }
+
+    /// Record a remote change as [`Self::record_remote`] does. `after`
+    /// resolves with the change's batch, after every other publication. A
+    /// change that writes nothing commits `after` at once.
+    pub(crate) async fn record_remote_then<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        named: &RowIntervals,
+        after: Box<dyn SourceCommitFinalizer>,
+    ) -> Result<(), LiteError> {
+        match self
+            .prepare_with_intervals(engine, collection, VersionIntervals::PerRow(named))
+            .await?
+        {
+            Some(mut source) => {
+                source.chain_finalizer(after);
+                source.execute().await
+            }
+            None => {
+                after.commit();
+                Ok(())
+            }
+        }
     }
 
     async fn record_intervals<S: StorageEngine>(

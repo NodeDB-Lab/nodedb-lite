@@ -8,10 +8,9 @@ use nodedb_types::id::{EdgeId, NodeId};
 
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::graph::csr_unit::{CsrPass, apply_csr_pass};
+use crate::engine::graph::csr_unit::CsrPass;
 use crate::engine::graph::edge::{edge_crdt_collection, edge_crdt_fields, edge_history_value};
 use crate::engine::graph::history::{self, EdgeValidTime};
-use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
 use crate::nodedb::{LockExt, NodeDbLite};
 use crate::runtime::next_system_ordinal;
@@ -19,7 +18,7 @@ use crate::storage::engine::StorageEngine;
 
 use super::check::checked_edge_id;
 use super::handles::EdgeUnitHandles;
-use super::revert::MemorySteps;
+use super::pending::PendingPasses;
 
 /// One edge of an insert unit.
 pub(crate) struct EdgeInsert<'a> {
@@ -91,9 +90,8 @@ async fn insert_edges_admitted<S: StorageEngine>(
         return super::block::stage_inserts(handles, &block, statement, groups).await;
     }
 
-    // Held to the unit's commit or revert, and dropped after `steps`. The
-    // ordinal comes after them, so units on one collection take their
-    // ordinals in commit order.
+    // Held until the unit's commit resolves. The ordinal comes after them,
+    // so units on one collection take their ordinals in commit order.
     let collections: Vec<&str> = groups.iter().map(|&(collection, _)| collection).collect();
     handles.admission.commits.check_available()?;
     let gates = handles.gates.lock_all(&collections).await;
@@ -131,8 +129,7 @@ async fn insert_edges_admitted<S: StorageEngine>(
         }
     }
 
-    let memory = handles.graph_memory();
-    let mut steps = MemorySteps::new(
+    let mut steps = PendingPasses::new(
         handles.csr.clone(),
         handles.admission.clone(),
         gates,
@@ -148,48 +145,26 @@ async fn insert_edges_admitted<S: StorageEngine>(
             .iter()
             .map(|e| (e.from.as_str(), e.label, e.to.as_str()))
             .collect();
-        if let Err(error) = steps.reserve_pass(collection, &csr_edges) {
-            return Err(steps.revert(error));
-        }
-        let csr_changes = {
-            let mut csr_map = handles.csr.lock_or_recover();
-            let csr = csr_map
-                .entry(collection.to_string())
-                .or_insert_with(|| CsrIndex::new(memory.clone()));
-            apply_csr_pass(csr, &csr_edges, CsrPass::Add)
-        };
-        match csr_changes {
-            Ok(changes) => steps.push_csr(collection, changes),
-            Err(error) => return Err(steps.revert_csr(error)),
-        }
+        steps.stage(collection, &csr_edges, CsrPass::Add)?;
 
         let edge_coll = edge_crdt_collection(collection);
-        let field_lists = match edges
+        let field_lists = edges
             .iter()
             .map(|e| edge_crdt_fields(e.from, e.to, e.label, &e.properties))
-            .collect::<Result<Vec<Vec<(&str, loro::LoroValue)>>, LiteError>>()
-        {
-            Ok(field_lists) => field_lists,
-            Err(error) => return Err(steps.revert(error)),
-        };
+            .collect::<Result<Vec<Vec<(&str, loro::LoroValue)>>, LiteError>>()?;
         let rows: Vec<(&str, CrdtUnitWrite<'_>)> = keys
             .iter()
             .zip(&field_lists)
             .map(|(key, fields)| (key.as_str(), CrdtUnitWrite::Upsert(fields.as_slice())))
             .collect();
-        let applied = {
-            let mut crdt = handles.crdt.lock_or_recover();
-            if let Some(unit) = units.iter_mut().find(|unit| unit.collection() == edge_coll) {
-                crdt.extend_prepared_unit(unit, &rows)
-            } else {
-                crdt.prepare_unit(&edge_coll, &rows, true, handles.crdt_memory())
-                    .map(|unit| units.push(unit))
-            }
-        };
-        if let Err(error) = applied {
-            return Err(steps.revert(error));
+        let mut crdt = handles.crdt.lock_or_recover();
+        if let Some(unit) = units.iter_mut().find(|unit| unit.collection() == edge_coll) {
+            crdt.extend_prepared_unit(unit, &rows)?;
+        } else {
+            units.push(crdt.prepare_unit(&edge_coll, &rows, true, handles.crdt_memory())?);
         }
     }
+    steps.check()?;
 
     super::publication::publish(handles, units, history_ops, steps, system_from).await?;
     Ok(edge_ids)
