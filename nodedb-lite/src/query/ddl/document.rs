@@ -90,11 +90,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             self.fts_state
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())
                 .await?;
-            self.crdt
-                .lock()
-                .map_err(|_| LiteError::LockPoisoned)?
-                .clear_collection(name)
-                .map_err(|e| LiteError::Query(e.to_string()))?;
+            crate::query::document_ops::history_writes::HistoryWrite::commit_clear(
+                self,
+                guard.permit(),
+                name,
+            )
+            .await
+            .map_err(|e| LiteError::Query(e.to_string()))?;
             crate::query::kv_ops::indexes::kv_drop_collection(self, name).await?;
 
             self.fts_state

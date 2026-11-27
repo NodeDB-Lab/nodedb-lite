@@ -16,6 +16,7 @@ use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_types::sync::wire::{DeltaPushMsg, SyncFrame, SyncMessageType};
 use tokio_tungstenite::tungstenite::Message;
 
+use common::crdt_unit::upsert_delta;
 use common::origin::{OriginServer, announce_collection, connect_and_handshake};
 
 async fn push_delta(
@@ -126,15 +127,13 @@ async fn replay_dedup_returns_ack() {
     let peer_id = 3001u64;
 
     let mut engine = CrdtEngine::new(peer_id).expect("create engine");
-    engine
-        .upsert(
-            "reconnect_test",
-            "doc-replay",
-            &[("v", loro::LoroValue::I64(1))],
-        )
-        .expect("upsert");
-
-    let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+    let delta_bytes = upsert_delta(
+        &mut engine,
+        "reconnect_test",
+        "doc-replay",
+        &[("v", loro::LoroValue::I64(1))],
+    )
+    .delta_bytes;
 
     // First connection: send the delta, receive ack.
     {
@@ -197,14 +196,13 @@ async fn new_mutations_after_reconnect_are_processed() {
 
     // First connection: push mutation 1.
     {
-        engine
-            .upsert(
-                "reconnect_progress",
-                "doc-1",
-                &[("v", loro::LoroValue::I64(1))],
-            )
-            .expect("upsert");
-        let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+        let delta_bytes = upsert_delta(
+            &mut engine,
+            "reconnect_progress",
+            "doc-1",
+            &[("v", loro::LoroValue::I64(1))],
+        )
+        .delta_bytes;
 
         let mut ws = connect_and_handshake(_server.ws_url).await;
         let incarnation = announce_collection(&mut ws, "reconnect_progress").await;
@@ -224,20 +222,13 @@ async fn new_mutations_after_reconnect_are_processed() {
 
     // Second connection: push mutation 2.
     {
-        engine
-            .upsert(
-                "reconnect_progress",
-                "doc-2",
-                &[("v", loro::LoroValue::I64(2))],
-            )
-            .expect("upsert");
-
-        let pending = engine.pending_deltas();
-        let delta_bytes = pending
-            .iter()
-            .find(|d| d.document_id == "doc-2")
-            .map(|d| d.delta_bytes.clone())
-            .expect("delta for doc-2");
+        let delta_bytes = upsert_delta(
+            &mut engine,
+            "reconnect_progress",
+            "doc-2",
+            &[("v", loro::LoroValue::I64(2))],
+        )
+        .delta_bytes;
 
         let mut ws = connect_and_handshake(_server.ws_url).await;
         let incarnation = announce_collection(&mut ws, "reconnect_progress").await;

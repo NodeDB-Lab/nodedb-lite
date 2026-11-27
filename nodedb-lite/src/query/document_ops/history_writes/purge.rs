@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Stage the purge of one document and turn it into an owned durable commit.
+//! Stage the purge of one document, and commit a candidate with no derived change.
 
 use crate::engine::crdt::CrdtEngine;
 use crate::error::LiteError;
@@ -44,12 +44,13 @@ impl HistoryWrite {
         Ok(existed)
     }
 
-    /// The owned commit of the purge staged in `collection`.
+    /// The owned commit of the candidate staged in `collection`: a purge or
+    /// a clear.
     ///
     /// The commit holds the CRDT candidate and this write's guards. It holds
     /// no history version and no derived change: the caller adds the
     /// removals. A collection with no staged candidate commits no CRDT change.
-    pub(crate) fn prepare_purge<S: StorageEngine>(
+    pub(crate) fn prepare_without_derived<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
         collection: &str,

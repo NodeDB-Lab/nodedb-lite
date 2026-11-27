@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BUSL-1.1
 
 //! Immediate row mutations and the shared delta-capture envelope.
+//!
+//! Test fixtures only. A production write stages a `PreparedCrdtUnit`,
+//! which replaces the live document after its durable commit.
 
 use std::sync::atomic::Ordering;
 

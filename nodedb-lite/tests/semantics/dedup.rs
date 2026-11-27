@@ -23,6 +23,7 @@ use nodedb_types::sync::wire::{
 use tokio_tungstenite::tungstenite::Message;
 
 use super::helpers::{Ws, minimal_hs, raw_connect, recv_ack, send_hs};
+use crate::common::crdt_unit::upsert_delta;
 use crate::common::origin::{OriginServer, announce_collection};
 
 /// Send a `DeltaPush` frame and read until the matching `DeltaAck` (failing
@@ -90,10 +91,13 @@ async fn fenced_resend_same_seq_is_deduped_by_gate() {
 
     // Build a real Loro delta.
     let mut engine = CrdtEngine::new(7001).expect("create CrdtEngine");
-    engine
-        .upsert("dedup_col", "doc-1", &[("x", loro::LoroValue::I64(1))])
-        .expect("upsert");
-    let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+    let delta_bytes = upsert_delta(
+        &mut engine,
+        "dedup_col",
+        "doc-1",
+        &[("x", loro::LoroValue::I64(1))],
+    )
+    .delta_bytes;
     // Origin checks CRC32C on every non-empty delta.
     let checksum = crc32c::crc32c(&delta_bytes);
 

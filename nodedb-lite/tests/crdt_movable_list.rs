@@ -28,8 +28,8 @@ use std::collections::HashMap;
 
 use nodedb_client::NodeDb;
 use nodedb_crdt::CrdtState;
-use nodedb_lite::NodeDbLite;
 use nodedb_lite::storage::pagedb_storage::PagedbStorageMem;
+use nodedb_lite::{Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault};
 use nodedb_types::document::Document;
 use nodedb_types::value::Value;
 
@@ -160,4 +160,79 @@ async fn list_insert_auto_vivifies_nested_path() {
         .list_length("pages", "page-2", "content.blocks")
         .expect("list_length on replayed nested state");
     assert_eq!(len, 1);
+}
+
+async fn open_at(path: &std::path::Path) -> std::sync::Arc<NodeDbLite<PagedbStorageDefault>> {
+    let storage = PagedbStorageDefault::open(path, Encryption::Plaintext)
+        .await
+        .expect("open storage");
+    NodeDbLite::open_with_config(
+        storage,
+        LiteConfig {
+            auto_flush_ms: 0,
+            sync_enabled: true,
+            ..LiteConfig::default()
+        },
+    )
+    .await
+    .expect("open NodeDbLite")
+}
+
+/// Each list edit commits durably before it returns, with its queued delta.
+/// The edits survive a reopen with no flush.
+#[tokio::test]
+async fn list_edits_survive_a_reopen_without_a_flush() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("lists.pagedb");
+    let db = open_at(&path).await;
+    let mut doc = Document::new("page-1");
+    doc.set("title", Value::String("Durable Page".to_string()));
+    db.document_put("pages", doc).await.expect("document_put");
+    for (index, (id, content)) in [("blk-a", "Alpha"), ("blk-b", "Beta")]
+        .into_iter()
+        .enumerate()
+    {
+        db.list_insert(
+            "pages",
+            "page-1",
+            "blocks",
+            index,
+            &block_fields(id, content),
+        )
+        .await
+        .expect("list_insert");
+    }
+    db.list_move("pages", "page-1", "blocks", 1, 0)
+        .await
+        .expect("list_move");
+    let queued = db.pending_crdt_deltas().expect("pending").len();
+    db.shutdown().await;
+    drop(db);
+
+    let reopened = open_at(&path).await;
+    assert_eq!(
+        reopened.pending_crdt_deltas().expect("pending").len(),
+        queued,
+        "every committed edit keeps its queued delta"
+    );
+    let replay = replay_deltas(&reopened);
+    let contents: Vec<loro::LoroValue> = (0..2)
+        .map(|index| {
+            let Some(loro::LoroValue::Map(block)) = replay
+                .list_get("pages", "page-1", "blocks", index)
+                .expect("list_get")
+            else {
+                panic!("block {index} must exist");
+            };
+            block.get("content").cloned().expect("content")
+        })
+        .collect();
+    assert_eq!(
+        contents,
+        [
+            loro::LoroValue::String("Beta".into()),
+            loro::LoroValue::String("Alpha".into())
+        ]
+    );
+    reopened.shutdown().await;
 }

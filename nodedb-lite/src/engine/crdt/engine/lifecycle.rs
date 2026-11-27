@@ -12,6 +12,7 @@ use nodedb_crdt::{CrdtState, ImportAdmission};
 
 use crate::error::LiteError;
 
+#[cfg(test)]
 use super::rollback::Rollback;
 use super::types::CrdtEngine;
 
@@ -75,7 +76,6 @@ impl CrdtEngine {
             acked_versions: HashMap::new(),
             policies: nodedb_crdt::PolicyRegistry::new(),
             registered_collections: std::collections::HashSet::new(),
-            deferred: Vec::new(),
             unpersisted_deltas: HashMap::new(),
             retired_deltas: HashMap::new(),
             pending_max_mutation_id: 0,
@@ -160,17 +160,13 @@ impl CrdtEngine {
         self.peer_id
     }
 
-    /// Import remote deltas for a collection (received via sync).
+    /// Import a remote update into the live document, in place.
     ///
-    /// Returns the [`ImportAdmission`] so callers can tell "this delta advanced
-    /// the document" from "every operation in it was already known". The two are
-    /// indistinguishable from a bare `Ok(())`: Loro trims operations the
-    /// document already has, so a fully-trimmed import succeeds while
-    /// contributing nothing — which is also what a peer-id collision looks like
-    /// when it discards a healthy client's writes.
-    ///
-    /// Also returns the rows whose applied state the import changed, so
-    /// derived indexes can follow them without rescanning the collection.
+    /// Test fixture only. A production remote import stages through
+    /// [`Self::prepare_remote_import`]. Returns the [`ImportAdmission`] and
+    /// the rows whose applied state the import changed. Derived indexes
+    /// follow those rows.
+    #[cfg(test)]
     pub fn import_remote(
         &mut self,
         collection: &str,
@@ -201,8 +197,9 @@ impl CrdtEngine {
     /// Import a full Loro snapshot this device wrote itself — a collection
     /// restored from durable storage at cold start.
     ///
-    /// Admitted as local. The size ceilings on [`Self::import_remote`] bound
-    /// how much work an untrusted peer may cause; applied to a store's own
+    /// Admitted as local. The size ceilings on
+    /// [`Self::prepare_remote_import`] bound how much work an untrusted peer
+    /// can cause; applied to a store's own
     /// snapshot they instead cap how large a document this device may reload
     /// after writing it, and the export side has no such bound. A store that
     /// grew past the ceiling by succeeding at writes would refuse to open, with
@@ -211,10 +208,11 @@ impl CrdtEngine {
     /// metadata, per-peer ranges that do not regress, pending dependencies.
     ///
     /// Peer snapshots do not come through here — sync routes them to
-    /// [`Self::import_remote`], which stays capped.
+    /// [`Self::prepare_remote_import`], which stays capped.
     ///
-    /// See [`Self::import_remote`] for why the admission is returned rather
-    /// than discarded.
+    /// The admission is returned because Loro trims operations the document
+    /// already has. A fully trimmed import succeeds and contributes nothing,
+    /// which is also what a peer-id collision looks like.
     pub fn import_snapshot(
         &mut self,
         collection: &str,
@@ -231,8 +229,10 @@ impl CrdtEngine {
         Ok(admission)
     }
 
-    /// Import an update this device persisted itself — one replayed at cold
-    /// open, or a re-issued RESTORE — and report the rows it changed.
+    /// Import an update this device persisted itself, in place, and report
+    /// the rows it changed. Only the replay at cold open calls this, before
+    /// any reader exists. A re-issued RESTORE stages through
+    /// [`Self::prepare_local_import`].
     ///
     /// Admitted as local, like [`Self::import_snapshot`]. The changed rows let
     /// derived indexes follow an update written after their own checkpoint.
@@ -331,11 +331,13 @@ impl CrdtEngine {
     }
 
     /// Restore one document to its state at `version` with a forward
-    /// mutation.
+    /// mutation, in place.
     ///
-    /// The restore is a local write: its delta joins the sync queue like any
-    /// other, and the row's derived indexes follow it. Returns the restore
-    /// delta, or an empty vector when the live row already matches.
+    /// Test fixture only. A production restore stages through
+    /// [`Self::stage_restore_to_version`]. The delta joins the sync queue,
+    /// and the row's derived indexes follow it. Returns the restore delta,
+    /// or an empty vector when the live row already matches.
+    #[cfg(test)]
     pub fn restore_to_version(
         &mut self,
         collection: &str,
@@ -395,6 +397,7 @@ impl CrdtEngine {
 #[cfg(test)]
 mod tests {
     use super::CrdtEngine;
+    use crate::engine::crdt::engine::test_support::{crdt_memory, publish};
     use crate::error::LiteError;
     use loro::LoroValue;
 
@@ -441,13 +444,22 @@ mod tests {
         // Export engine1's state as a snapshot and import into engine2.
         let snapshot = engine1.export_snapshot("items").unwrap();
         let mut engine2 = CrdtEngine::new(2).unwrap();
-        let imported = engine2.import_remote("items", &snapshot).unwrap();
-
-        assert!(engine2.exists("items", "i1"));
+        let unit = engine2
+            .prepare_remote_import("items", &snapshot, crdt_memory())
+            .unwrap();
         assert!(
-            imported.changed_rows.contains("i1"),
+            unit.changed_ids().eq(["i1"]),
             "the import must report the row it created"
         );
+        assert!(
+            !engine2.exists("items", "i1"),
+            "the fork leaves the row unpublished"
+        );
+        assert_eq!(engine2.pending_count(), 0, "a remote import queues nothing");
+        publish(&mut engine2, unit);
+
+        assert!(engine2.exists("items", "i1"));
+        assert_eq!(engine2.pending_count(), 0);
     }
 
     #[test]

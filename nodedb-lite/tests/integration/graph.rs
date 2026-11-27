@@ -218,7 +218,8 @@ async fn legacy_batch_edge_keys_are_migrated_on_open() {
         // "__edges__{collection}", with src/dst/label as its fields. The
         // public document API refuses the reserved edge collection.
         let mut peer = nodedb_lite::engine::crdt::CrdtEngine::new(4242).unwrap();
-        peer.upsert(
+        let delta = crate::crdt_unit::upsert_delta(
+            &mut peer,
             "__edges__social",
             "a--KNOWS-->b",
             &[
@@ -227,20 +228,15 @@ async fn legacy_batch_edge_keys_are_migrated_on_open() {
                 ("label", loro::LoroValue::String("KNOWS".into())),
                 ("weight", loro::LoroValue::I64(3)),
             ],
-        )
-        .unwrap();
+        );
         let interval = [nodedb_types::sync::wire::RowValidInterval {
             document_id: "a--KNOWS-->b".to_owned(),
             valid_from_ms: i64::MIN,
             valid_until_ms: i64::MAX,
         }];
-        db.import_remote_deltas(
-            "__edges__social",
-            &peer.pending_deltas()[0].delta_bytes,
-            &interval,
-        )
-        .await
-        .unwrap();
+        db.import_remote_deltas("__edges__social", &delta.delta_bytes, &interval)
+            .await
+            .unwrap();
 
         db.flush().await.unwrap();
         db.shutdown().await;

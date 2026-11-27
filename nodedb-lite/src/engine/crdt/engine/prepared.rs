@@ -178,7 +178,6 @@ impl CrdtEngine {
                     .into(),
             });
         }
-        self.flush_deltas()?;
         let bytes = self
             .states
             .get(collection)
@@ -271,36 +270,43 @@ impl CrdtEngine {
             }
             .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
             let after = unit.state.local_op_counter();
-            // A candidate that publishes nothing to Origin stages no delta.
-            if unit.sync && after != before {
-                let bytes = unit
-                    .state
-                    .export_local_range(before, after)
-                    .map_err(|error| LiteError::crdt("prepared row delta export", error))?;
-                unit.reserve(bytes.len().saturating_add(id.len()).saturating_add(128))?;
-                unit.pending.push(PendingDelta {
-                    mutation_id: self.next_mutation_id.fetch_add(1, Ordering::Relaxed),
-                    collection: unit.collection.clone(),
-                    document_id: id.to_owned(),
-                    delta_bytes: bytes,
-                    seq: 0,
-                    valid_from_ms: None,
-                    valid_until_ms: None,
-                    interval_only: false,
-                    history_ordinal: None,
-                });
-            }
-            let body = unit.state.read_row_deep(&unit.collection, id);
-            let bytes = body.as_ref().map_or(0, encoded_value_estimate);
-            unit.reserve(bytes.saturating_add(id.len()).saturating_add(256))?;
-            if body.is_some() {
-                unit.live_ids.insert(id.to_owned());
-            } else {
-                unit.live_ids.remove(id);
-            }
-            unit.rows.insert(id.to_owned(), body);
+            self.stage_local_range(unit, id, before, after, "prepared row delta export")?;
+            unit.track_row(id.to_owned())?;
         }
         unit.valid = true;
+        Ok(())
+    }
+
+    /// Stage the fork's own operations in `[before, after)` as one outbound
+    /// delta of row `id`. A candidate that publishes nothing to Origin, or
+    /// an empty range, stages nothing.
+    pub(super) fn stage_local_range(
+        &self,
+        unit: &mut PreparedCrdtUnit,
+        id: &str,
+        before: i32,
+        after: i32,
+        what: &str,
+    ) -> Result<(), LiteError> {
+        if !unit.sync || after == before {
+            return Ok(());
+        }
+        let bytes = unit
+            .state
+            .export_local_range(before, after)
+            .map_err(|error| LiteError::crdt(what, error))?;
+        unit.reserve(bytes.len().saturating_add(id.len()).saturating_add(128))?;
+        unit.pending.push(PendingDelta {
+            mutation_id: self.next_mutation_id.fetch_add(1, Ordering::Relaxed),
+            collection: unit.collection.clone(),
+            document_id: id.to_owned(),
+            delta_bytes: bytes,
+            seq: 0,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            history_ordinal: None,
+        });
         Ok(())
     }
 
@@ -322,7 +328,7 @@ impl CrdtEngine {
 }
 
 // Encoded-size proxy. Container identity stays native and requires no JSON conversion.
-fn encoded_value_estimate(value: &LoroValue) -> usize {
+pub(super) fn encoded_value_estimate(value: &LoroValue) -> usize {
     match value {
         LoroValue::Null | LoroValue::Bool(_) => 1,
         LoroValue::I64(_) | LoroValue::Double(_) => 9,

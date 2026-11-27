@@ -23,6 +23,7 @@ use nodedb_types::sync::wire::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
+use common::crdt_unit::{import_remote, upsert_delta};
 use common::origin::{OriginServer, connect_and_handshake};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -312,10 +313,11 @@ async fn sequence_gap_detection_and_resync_on_real_connection() {
 /// Approach:
 ///   1. Create a "remote" CrdtEngine that simulates Origin's state.
 ///   2. Export a snapshot from the remote engine.
-///   3. Import the snapshot into a "local" CrdtEngine (as import_remote does).
+///   3. Import the snapshot into a "local" CrdtEngine through a prepared
+///      remote import.
 ///   4. Query the local engine to confirm the document is accessible.
 ///
-/// This test calls synchronous `CrdtEngine::import_remote` directly.
+/// This test stages the import with `CrdtEngine::prepare_remote_import`.
 /// The ShapeSnapshot dispatch awaits `SyncDelegate::import_remote` before updating client state.
 /// The full SQL surface (execute_sql) is exercised in `sync_interop_delta_ack.rs`
 /// via the nodedb-client trait; here we verify the CRDT layer that backs it.
@@ -323,16 +325,15 @@ async fn sequence_gap_detection_and_resync_on_real_connection() {
 async fn shape_snapshot_data_queryable_after_import() {
     // Build a "remote" engine and write a known document.
     let mut remote = CrdtEngine::new(9004).expect("remote CRDT engine");
-    remote
-        .upsert(
-            "query_test",
-            "doc-q1",
-            &[
-                ("name", loro::LoroValue::String("Alice".into())),
-                ("active", loro::LoroValue::Bool(true)),
-            ],
-        )
-        .expect("remote upsert");
+    upsert_delta(
+        &mut remote,
+        "query_test",
+        "doc-q1",
+        &[
+            ("name", loro::LoroValue::String("Alice".into())),
+            ("active", loro::LoroValue::Bool(true)),
+        ],
+    );
 
     // Export a full snapshot — this is what Origin would encode into
     // ShapeSnapshotMsg::data before sending to Lite.
@@ -343,9 +344,8 @@ async fn shape_snapshot_data_queryable_after_import() {
 
     // Create a fresh local engine (no prior state) and import the snapshot.
     let mut local = CrdtEngine::new(9005).expect("local CRDT engine");
-    local
-        .import_remote("query_test", &snapshot_bytes)
-        .expect("import_remote must succeed on valid snapshot bytes");
+    let changed = import_remote(&mut local, "query_test", &snapshot_bytes);
+    assert_eq!(changed, ["doc-q1"], "the import reports the row it wrote");
 
     // Verify the document is accessible and contains the expected data.
     assert!(

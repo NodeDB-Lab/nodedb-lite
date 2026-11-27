@@ -172,7 +172,7 @@ fn prepared_content_excludes_raw_mutations_and_releases_on_drop() {
         Err(LiteError::Backpressure { .. })
     ));
     assert!(matches!(
-        engine.import_remote("pages", &[]),
+        engine.prepare_remote_import("pages", &[], memory()),
         Err(LiteError::Backpressure { .. })
     ));
     assert!(matches!(
@@ -188,11 +188,11 @@ fn prepared_content_excludes_raw_mutations_and_releases_on_drop() {
         Err(LiteError::Backpressure { .. })
     ));
     assert!(matches!(
-        engine.reject_delta(rejected),
+        engine.prepare_reject_rollback(rejected, memory()),
         Err(LiteError::Backpressure { .. })
     ));
     assert!(matches!(
-        engine.reject_delta_with_policy(
+        engine.decide_reject_with_policy(
             rejected,
             &nodedb_types::sync::compensation::CompensationHint::IntegrityViolation
         ),

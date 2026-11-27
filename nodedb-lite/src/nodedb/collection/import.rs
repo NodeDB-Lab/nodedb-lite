@@ -2,10 +2,12 @@
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use super::super::NodeDbLite;
 use super::super::convert::value_to_loro;
-use super::super::{LockExt, NodeDbLite};
 use super::reserved::check_user_collection;
+use crate::engine::crdt::engine::{CrdtField, CrdtUnitWrite};
 use crate::error::LiteError;
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -46,10 +48,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 docs.push((id, fields));
             }
 
-            let mut crdt = self.crdt.lock_or_recover();
             let count = docs.len() as u64;
-
-            use crate::engine::crdt::engine::CrdtField;
             let borrowed_fields: Vec<Vec<CrdtField<'_>>> = docs
                 .iter()
                 .map(|(_, fields)| {
@@ -59,24 +58,24 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         .collect()
                 })
                 .collect();
-
-            let ops: Vec<(&str, &str, &[CrdtField<'_>])> = docs
+            let rows: Vec<(&str, CrdtUnitWrite<'_>)> = docs
                 .iter()
                 .zip(borrowed_fields.iter())
-                .map(|((id, _), fields)| (collection, id.as_str(), fields.as_slice()))
+                .map(|((id, _), fields)| (id.as_str(), CrdtUnitWrite::Upsert(fields)))
                 .collect();
 
-            crdt.batch_upsert(&ops).map_err(NodeDbError::from)?;
-            drop(crdt);
-            // The import stores no document version, so its text keeps no history.
-            let stamp = crate::engine::fts::manager::TextStamp::transient(
-                crate::runtime::next_system_ordinal(guard.ordinal_admission()),
-            );
-            self.reindex_documents_local(
+            // Every document stages in one candidate and commits with its
+            // history versions and derived entries. A replaced row keeps its
+            // valid interval. The live documents change only after the commit.
+            let ids: Vec<&str> = rows.iter().map(|&(id, _)| id).collect();
+            HistoryWrite::commit_keeping_intervals(
+                &self.query_engine,
+                guard.permit(),
                 collection,
-                docs.iter().map(|(id, _)| id.as_str()),
-                stamp,
-            )?;
+                &ids,
+                |history, crdt| history.apply(crdt, collection, &rows),
+            )
+            .await?;
             Ok(count)
         }
         .await;

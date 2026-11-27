@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! LoroMovableList block operations.
+//! Immediate LoroMovableList block operations.
+//!
+//! Test fixtures only. A production list edit stages through
+//! `CrdtEngine::stage_list_edit`.
 
 use std::collections::HashMap;
 

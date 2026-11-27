@@ -173,12 +173,12 @@ fn local_only_candidate_persists_without_outbound_publication() {
 }
 
 #[test]
-fn prepared_persistence_captures_deferred_prerequisites_for_replay() {
+fn prepared_persistence_captures_unpersisted_prerequisites_for_replay() {
     let owner = Arc::new(Mutex::new(CrdtEngine::new(7).unwrap()));
     let commit = {
         let mut engine = owner.lock_or_recover();
         engine
-            .upsert_deferred("docs", "a", &[("first", LoroValue::I64(1))])
+            .upsert("docs", "a", &[("first", LoroValue::I64(1))])
             .unwrap();
         let fields = [("second", LoroValue::I64(2))];
         let unit = engine

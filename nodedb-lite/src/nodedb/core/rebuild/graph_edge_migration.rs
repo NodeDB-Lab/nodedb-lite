@@ -16,25 +16,21 @@
 //! already in `EdgeId` `Display` form parses successfully and is left
 //! untouched.
 //!
-//! The rewrite for one edge is two CRDT ops on two different document ids
-//! (an upsert under the new key, a delete of the old key) — the CRDT engine
-//! has no primitive that commits an upsert and a delete of two different
-//! rows as a single atomic delta, so a crash between them is possible. The
-//! upserts of every migrated edge's new key are issued first, as one
-//! `batch_upsert` (one delta per row) call; the old keys are deleted only
-//! after every upsert has succeeded. A crash after some deletes but before
-//! others leaves the corresponding old keys still present — never a lost
-//! edge, since their new-key upsert already landed — and the next open's
-//! scan finds those old keys again (they still fail `EdgeId::from_str`),
-//! redoes the now-idempotent upsert, and retries the delete. The marker is
-//! written only once every upsert and every delete for this run has
-//! succeeded.
+//! The rewrite for one edge is two CRDT ops on two different document ids:
+//! an upsert under the new key, then a delete of the old key. Every rewrite
+//! of one edge collection stages in one private candidate, which replaces
+//! the collection's live document at once. The migration runs at open,
+//! before any reader exists, and the next flush stores the result. A crash
+//! before that flush leaves the old keys stored, and the next open's scan
+//! finds them again (they still fail `EdgeId::from_str`) and redoes the
+//! rewrite. The marker is written only once every rewrite of this run is
+//! installed.
 
 use nodedb_types::Namespace;
 use nodedb_types::document::Document;
 use nodedb_types::id::{EdgeId, NodeId};
 
-use crate::engine::crdt::engine::CrdtBatchOp;
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::graph::edge::{edge_crdt_fields, edge_id_for};
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
@@ -166,36 +162,49 @@ impl<S: StorageEngine> NodeDbLite<S> {
             return Ok(());
         }
 
-        // Pass 2: upsert every new key as one batch_upsert (one delta per
-        // row) call, propagating any failure instead of leaving some edges
-        // migrated and others silently not.
+        // Pass 2: stage every rewrite of one collection in one candidate: the
+        // upsert under the new key, then the delete of the old key. Each
+        // candidate replaces the collection's live document at once, so no
+        // state holds an edge under neither key.
         {
+            let memory = nodedb_mem::ScopedMemory::new(
+                self.governor.clone(),
+                nodedb_types::DatabaseId::DEFAULT,
+                nodedb_types::TenantId::new(0),
+                nodedb_mem::EngineId::Crdt,
+            );
+            let mut collections: Vec<&str> =
+                rewrites.iter().map(|r| r.collection.as_str()).collect();
+            collections.sort_unstable();
+            collections.dedup();
             let mut crdt = self.crdt.lock_or_recover();
-            let field_refs: Vec<Vec<(&str, loro::LoroValue)>> = rewrites
-                .iter()
-                .map(|r| {
-                    r.fields
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.clone()))
-                        .collect()
-                })
-                .collect();
-            let ops: Vec<CrdtBatchOp<'_>> = rewrites
-                .iter()
-                .zip(field_refs.iter())
-                .map(|(r, fields)| (r.collection.as_str(), r.new_key.as_str(), fields.as_slice()))
-                .collect();
-            crdt.batch_upsert(&ops)?;
-        }
-
-        // Pass 3: delete every old key now that its new key is durable. A
-        // failure here still propagates (failing the open), but every
-        // upsert from pass 2 already landed, so no edge is lost — the next
-        // open's scan finds the still-present old keys and retries.
-        {
-            let mut crdt = self.crdt.lock_or_recover();
-            for r in &rewrites {
-                crdt.delete(&r.collection, &r.old_key)?;
+            for collection in collections {
+                let staged: Vec<&LegacyEdgeRewrite> = rewrites
+                    .iter()
+                    .filter(|r| r.collection == collection)
+                    .collect();
+                let field_refs: Vec<Vec<(&str, loro::LoroValue)>> = staged
+                    .iter()
+                    .map(|r| {
+                        r.fields
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.clone()))
+                            .collect()
+                    })
+                    .collect();
+                let rows: Vec<(&str, CrdtUnitWrite<'_>)> = staged
+                    .iter()
+                    .zip(field_refs.iter())
+                    .map(|(r, fields)| (r.new_key.as_str(), CrdtUnitWrite::Upsert(fields)))
+                    .chain(
+                        staged
+                            .iter()
+                            .map(|r| (r.old_key.as_str(), CrdtUnitWrite::Delete)),
+                    )
+                    .collect();
+                let unit = crdt.prepare_unit(collection, &rows, true, memory.clone())?;
+                // The migration runs at open, before any reader exists.
+                crdt.install_at_open(unit)?;
             }
         }
 

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Secondary-index upkeep on every row write.
+//! Secondary-index upkeep on every in-place row write.
 //!
-//! Every path that changes a row — a local upsert, merge or delete, a batch, a
-//! deferred write, a list edit, an imported remote delta, a rolled-back
-//! rejection — passes through this engine. Hooking the index here keeps it
-//! current for all of them, under the same borrow that makes the row change,
-//! so no write path can skip it and a flush never sees one without the other.
+//! An in-place write changes the live document directly: an update replayed
+//! at open, or an open-time install. Hooking the index here keeps it current
+//! for each of them, under the same borrow that makes the row change, so a
+//! flush never sees one without the other. A prepared
+//! candidate takes its index entries from its derived publication instead.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -90,6 +90,7 @@ impl CrdtEngine {
     }
 
     /// Remove every index entry of `collection`, keeping the definitions.
+    #[cfg(test)]
     pub(in crate::engine::crdt) fn clear_index_entries(&self, collection: &str) {
         if let Some(catalog) = &self.indexes {
             catalog.clear_document_entries(collection);

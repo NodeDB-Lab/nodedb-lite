@@ -2,8 +2,6 @@
 
 //! Stage the removal of one document and every trace of it.
 
-use std::sync::atomic::Ordering;
-
 use nodedb_mem::ScopedMemory;
 
 use crate::error::LiteError;
@@ -11,7 +9,7 @@ use crate::error::LiteError;
 use super::prepared::PreparedCrdtUnit;
 use super::purge_clear::purge_update;
 use super::row_write::CrdtUnitWrite;
-use super::types::{CrdtEngine, PendingDelta};
+use super::types::CrdtEngine;
 
 impl CrdtEngine {
     /// Stage the purge of document `doc_id` of `collection` in a private
@@ -82,29 +80,7 @@ impl CrdtEngine {
                 .import_local(&update)
                 .map_err(|error| LiteError::crdt("purge clear import", error))?;
             let after = unit.state.local_op_counter();
-            if unit.sync && after != before {
-                let delta_bytes = unit
-                    .state
-                    .export_local_range(before, after)
-                    .map_err(|error| LiteError::crdt("purge delta export", error))?;
-                unit.reserve(
-                    delta_bytes
-                        .len()
-                        .saturating_add(doc_id.len())
-                        .saturating_add(128),
-                )?;
-                unit.pending.push(PendingDelta {
-                    mutation_id: self.next_mutation_id.fetch_add(1, Ordering::Relaxed),
-                    collection: collection.to_owned(),
-                    document_id: doc_id.to_owned(),
-                    delta_bytes,
-                    seq: 0,
-                    valid_from_ms: None,
-                    valid_until_ms: None,
-                    interval_only: false,
-                    history_ordinal: None,
-                });
-            }
+            self.stage_local_range(&mut unit, doc_id, before, after, "purge delta export")?;
         }
         unit.track_row(doc_id.to_owned())?;
         unit.valid = true;

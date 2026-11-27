@@ -10,6 +10,7 @@ use nodedb_client::NodeDb;
 use nodedb_lite::storage::engine::{KvPair, PrefixScan};
 use nodedb_lite::{LiteConfig, LiteError, NodeDbLite, PagedbStorageMem, StorageEngine, WriteOp};
 
+pub mod common;
 #[path = "support/history_fault_storage.rs"]
 mod history_fault_storage;
 use history_fault_storage::{HistoryFaultControl, HistoryFaultStorage};
@@ -209,8 +210,7 @@ async fn assert_restored(db: &NodeDbLite<HistoryFaultStorage>) {
     assert_eq!(doc.fields.get("v"), Some(&text("original")));
     let mut peer = nodedb_lite::engine::crdt::CrdtEngine::new(987).expect("peer");
     for delta in db.pending_crdt_deltas().expect("deltas") {
-        peer.import_remote(&delta.collection, &delta.delta_bytes)
-            .expect("replay");
+        common::crdt_unit::import_remote(&mut peer, &delta.collection, &delta.delta_bytes);
     }
     let loro::LoroValue::Map(original) = peer.read("docs", "d1").expect("peer row") else {
         panic!("peer row excludes its field map");

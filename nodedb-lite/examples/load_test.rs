@@ -11,10 +11,43 @@ use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use nodedb_lite::engine::crdt::CrdtEngine;
+use nodedb_lite::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use nodedb_types::sync::wire::*;
 
 const ORIGIN_WS: &str = "ws://127.0.0.1:9090";
 const NUM_CLIENTS: u32 = 100;
+
+/// A private candidate that writes `fields` to row `id` of `collection`.
+///
+/// The candidate stages one Loro delta. It is never published: the example
+/// only sends the delta to Origin.
+fn row_delta(
+    engine: &mut CrdtEngine,
+    collection: &str,
+    id: &str,
+    fields: &[(&str, loro::LoroValue)],
+) -> Result<PreparedCrdtUnit, String> {
+    let per_engine = 64 << 20;
+    let governor = nodedb_mem::MemoryGovernor::new(nodedb_mem::GovernorConfig {
+        global_ceiling: per_engine * nodedb_mem::EngineId::ALL.len(),
+        engine_limits: nodedb_mem::EngineLimits::uniform(per_engine),
+    })
+    .map_err(|e| format!("memory governor: {e}"))?;
+    let memory = nodedb_mem::ScopedMemory::new(
+        std::sync::Arc::new(governor),
+        nodedb_types::DatabaseId::DEFAULT,
+        nodedb_types::TenantId::new(0),
+        nodedb_mem::EngineId::Crdt,
+    );
+    engine
+        .prepare_unit(
+            collection,
+            &[(id, CrdtUnitWrite::Upsert(fields))],
+            true,
+            memory,
+        )
+        .map_err(|e| format!("stage row: {e}"))
+}
 
 #[tokio::main]
 async fn main() {
@@ -166,13 +199,20 @@ async fn run_client(
             return;
         }
     };
-    let _ = engine.upsert(
+    let unit = match row_delta(
+        &mut engine,
         "load_test",
         &format!("doc-{id}"),
         &[("client_id", loro::LoroValue::I64(id as i64))],
-    );
+    ) {
+        Ok(unit) => unit,
+        Err(_) => {
+            errors.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
 
-    let deltas = engine.pending_deltas();
+    let deltas = unit.pending_deltas();
     if let Some(delta) = deltas.first() {
         let msg = DeltaPushMsg {
             collection: "load_test".into(),

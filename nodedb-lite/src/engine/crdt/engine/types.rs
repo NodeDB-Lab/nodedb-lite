@@ -120,9 +120,6 @@ pub struct CrdtEngine {
     /// yet (i.e. no row has been inserted).  Merged into
     /// `collection_names()` so that SQL SELECT works before the first insert.
     pub(super) registered_collections: std::collections::HashSet<String>,
-    /// Deferred writes awaiting `flush_deltas()`, in the order they were
-    /// applied.
-    pub(super) deferred: Vec<DeferredOp>,
     /// Oplog frontier each collection had when its snapshot was last written to
     /// storage.
     ///
@@ -208,15 +205,6 @@ pub struct CrdtEngine {
     pub(in crate::engine::crdt) local_marked: std::collections::HashSet<String>,
     /// Local operation count of each collection right after its last rebuild.
     pub(in crate::engine::crdt) local_rebuilt_ops: HashMap<String, i32>,
-}
-
-/// One deferred write awaiting `flush_deltas`, with the exact counter range
-/// its operations occupy in its collection's document.
-pub(super) struct DeferredOp {
-    pub(super) collection: String,
-    pub(super) document_id: String,
-    pub(super) from_counter: i32,
-    pub(super) to_counter: i32,
 }
 
 /// A pending (unsent) delta waiting to be synced to Origin.

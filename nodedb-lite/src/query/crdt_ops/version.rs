@@ -9,10 +9,9 @@ use loro::VersionVector;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
-use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
-use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 /// Parse a JSON `{"<peer_hex>": counter}` object into a Loro `VersionVector`.
@@ -135,7 +134,9 @@ pub async fn handle_export_delta<S: StorageEngine>(
 
 /// Restore a document to a historical version via a forward mutation.
 ///
-/// The restore delta joins the sync queue. Returns its bytes.
+/// The restore stages in a private candidate. It commits with the row's
+/// history version and derived entries, its text stamped with the write's
+/// ordinal. Its delta then joins the sync queue. Returns the delta's bytes.
 pub async fn handle_restore_to_version<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -189,19 +190,24 @@ pub(crate) async fn handle_restore_to_version_admitted<S: StorageEngine>(
     target_version_json: &str,
 ) -> Result<QueryResult, LiteError> {
     let vv = parse_version_vector(target_version_json)?;
-
-    let delta_bytes = {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    {
+        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         crdt.check_history_available("RestoreToVersion")?;
         if crdt.state(collection).is_none() {
             return Err(missing_collection("RestoreToVersion", collection));
         }
-        crdt.restore_to_version(collection, document_id, &vv)?
-    };
-    // The restore is a local write: the text index follows the restored row.
-    // It stores no document version, so its ended text lives until the purge.
-    let stamp = TextStamp::transient(next_system_ordinal(permit.ordinal_admission()));
-    crate::query::text_index::reindex_documents(engine, collection, [document_id], stamp)?;
+    }
+
+    // The restore is a local write. The row's text and index entries follow
+    // the restored row in the same commit, stamped with the write's ordinal.
+    let delta_bytes = HistoryWrite::commit_keeping_intervals(
+        engine,
+        permit,
+        collection,
+        &[document_id],
+        |history, crdt| history.restore_to_version(crdt, collection, document_id, &vv),
+    )
+    .await?;
 
     Ok(QueryResult {
         columns: vec!["delta_bytes".to_string()],

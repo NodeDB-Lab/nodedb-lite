@@ -256,12 +256,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // the segments it thinned, so segments do not grow without bound.
         self.maintain_columnar().await?;
 
-        // ── Spill FTS + spatial staging buffers to durable queues ────────────
-        // These queues accumulate sync entries written synchronously by
-        // `index_document_text`, `remove_document_text`, `spatial_insert`, and
-        // `spatial_delete`. Spilling here (async, ~every second) keeps the
-        // staging buffers bounded and ensures entries are durable before the
-        // next sync transport drain.
+        // ── Spill the FTS staging buffer to its durable queue ────────────────
+        // Spilling here keeps the staging buffer bounded and makes its
+        // entries durable before the next sync transport drain.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(q) = &self.fts_outbound {
             q.flush_staging().await.map_err(NodeDbError::from)?;

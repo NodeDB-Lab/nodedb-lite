@@ -79,7 +79,6 @@ pub(crate) async fn handle_unregister_collection_admitted<S: StorageEngine>(
     name: &str,
     _purge_lsn: u64,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
     engine
         .fts_state
         .persist_collection_tombstone(&*engine.storage, name, permit)
@@ -94,15 +93,10 @@ pub(crate) async fn handle_unregister_collection_admitted<S: StorageEngine>(
         engine.storage.delete(Namespace::Meta, key).await?;
         deleted += 1;
     }
-    // Also drop from CRDT engine if present.
-    {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let ids = crdt.list_ids(name);
-        for id in &ids {
-            crdt.delete(name, id)
-                .map_err(|e| e.within(&format!("UnregisterCollection: delete CRDT doc '{id}'")))?;
-        }
-    }
+    // Also drop the CRDT documents, in one durable commit.
+    crate::query::document_ops::history_writes::HistoryWrite::commit_clear(engine, permit, name)
+        .await
+        .map_err(|e| e.within("UnregisterCollection: delete CRDT documents"))?;
     // The collection's documents and key-value rows are gone, and so is
     // every index over them.
     crate::query::kv_ops::indexes::kv_drop_collection(engine, name).await?;

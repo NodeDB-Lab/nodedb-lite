@@ -10,9 +10,42 @@ use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use nodedb_lite::engine::crdt::CrdtEngine;
+use nodedb_lite::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use nodedb_types::sync::wire::*;
 
 const ORIGIN_WS: &str = "ws://127.0.0.1:9090";
+
+/// A private candidate that writes `fields` to row `id` of `collection`.
+///
+/// The candidate stages one Loro delta. It is never published: the example
+/// only sends the delta to Origin.
+fn row_delta(
+    engine: &mut CrdtEngine,
+    collection: &str,
+    id: &str,
+    fields: &[(&str, loro::LoroValue)],
+) -> Result<PreparedCrdtUnit, String> {
+    let per_engine = 64 << 20;
+    let governor = nodedb_mem::MemoryGovernor::new(nodedb_mem::GovernorConfig {
+        global_ceiling: per_engine * nodedb_mem::EngineId::ALL.len(),
+        engine_limits: nodedb_mem::EngineLimits::uniform(per_engine),
+    })
+    .map_err(|e| format!("memory governor: {e}"))?;
+    let memory = nodedb_mem::ScopedMemory::new(
+        std::sync::Arc::new(governor),
+        nodedb_types::DatabaseId::DEFAULT,
+        nodedb_types::TenantId::new(0),
+        nodedb_mem::EngineId::Crdt,
+    );
+    engine
+        .prepare_unit(
+            collection,
+            &[(id, CrdtUnitWrite::Upsert(fields))],
+            true,
+            memory,
+        )
+        .map_err(|e| format!("stage row: {e}"))
+}
 
 async fn connect_and_handshake()
 -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
@@ -384,15 +417,14 @@ async fn test_real_loro_delta() -> Result<(), String> {
 
     // Generate a real Loro delta using the CRDT engine.
     let mut engine = CrdtEngine::new(100).map_err(|e| format!("crdt engine: {e}"))?;
-    engine
-        .upsert(
-            "users",
-            "alice",
-            &[("name", loro::LoroValue::String("Alice".into()))],
-        )
-        .map_err(|e| format!("upsert: {e}"))?;
+    let unit = row_delta(
+        &mut engine,
+        "users",
+        "alice",
+        &[("name", loro::LoroValue::String("Alice".into()))],
+    )?;
 
-    let deltas = engine.pending_deltas();
+    let deltas = unit.pending_deltas();
     if deltas.is_empty() {
         return Err("no deltas generated".into());
     }
@@ -449,27 +481,25 @@ async fn test_concurrent_deltas() -> Result<(), String> {
 
     // Peer 1 writes.
     let mut engine1 = CrdtEngine::new(201).map_err(|e| format!("engine1: {e}"))?;
-    engine1
-        .upsert(
-            "notes",
-            "n1",
-            &[("author", loro::LoroValue::String("peer1".into()))],
-        )
-        .map_err(|e| format!("upsert1: {e}"))?;
+    let unit1 = row_delta(
+        &mut engine1,
+        "notes",
+        "n1",
+        &[("author", loro::LoroValue::String("peer1".into()))],
+    )?;
 
     // Peer 2 writes to different doc.
     let mut engine2 = CrdtEngine::new(202).map_err(|e| format!("engine2: {e}"))?;
-    engine2
-        .upsert(
-            "notes",
-            "n2",
-            &[("author", loro::LoroValue::String("peer2".into()))],
-        )
-        .map_err(|e| format!("upsert2: {e}"))?;
+    let unit2 = row_delta(
+        &mut engine2,
+        "notes",
+        "n2",
+        &[("author", loro::LoroValue::String("peer2".into()))],
+    )?;
 
     // Send both deltas.
-    for (i, engine) in [&engine1, &engine2].iter().enumerate() {
-        let deltas = engine.pending_deltas();
+    for (i, unit) in [&unit1, &unit2].iter().enumerate() {
+        let deltas = unit.pending_deltas();
         if deltas.is_empty() {
             return Err(format!("no deltas from engine {i}"));
         }
@@ -590,10 +620,13 @@ async fn test_shape_snapshot_lsn() -> Result<(), String> {
 
     // First push a delta so the WAL advances beyond LSN 0.
     let mut engine = CrdtEngine::new(300).map_err(|e| format!("engine: {e}"))?;
-    engine
-        .upsert("lsn_test", "d1", &[("x", loro::LoroValue::I64(1))])
-        .map_err(|e| format!("upsert: {e}"))?;
-    let deltas = engine.pending_deltas();
+    let unit = row_delta(
+        &mut engine,
+        "lsn_test",
+        "d1",
+        &[("x", loro::LoroValue::I64(1))],
+    )?;
+    let deltas = unit.pending_deltas();
     if let Some(d) = deltas.first() {
         let msg = DeltaPushMsg {
             collection: "lsn_test".into(),

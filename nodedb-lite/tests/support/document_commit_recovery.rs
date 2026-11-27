@@ -65,7 +65,7 @@ async fn assert_recovered(
     assert_eq!(&pending[..before.len()], before);
     let mut peer = nodedb_lite::engine::crdt::CrdtEngine::new(987).expect("peer");
     for (_, delta) in &pending {
-        peer.import_remote("docs", delta).expect("replay");
+        crate::common::crdt_unit::import_remote(&mut peer, "docs", delta);
     }
     let Some(loro::LoroValue::Map(row)) = peer.read_document("docs", "d1") else {
         panic!("peer row")

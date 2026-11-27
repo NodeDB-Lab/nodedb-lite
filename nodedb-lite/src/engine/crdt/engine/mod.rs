@@ -12,16 +12,17 @@
 //!   document, and documents rebuilt without history
 //!
 //! Every mutation on Lite (vector insert, graph edge, document put) flows
-//! through this engine. It wraps each as a Loro operation, generating a
-//! delta that will eventually sync to Origin.
+//! through this engine. Each stages Loro operations in a private fork, and
+//! the fork replaces the live document only after its durable commit. Its
+//! deltas then wait to sync to Origin.
 
 mod bound;
 mod checkpoint;
-mod deferred;
 mod durability;
 mod forget;
 mod index_hook;
 mod lifecycle;
+#[cfg(test)]
 mod list_ops;
 mod live_ids;
 mod local_only;
@@ -29,6 +30,7 @@ mod local_plan;
 pub(crate) mod local_resync;
 pub(crate) mod local_rows;
 mod maintenance;
+#[cfg(test)]
 mod mutate;
 mod pending;
 mod persist;
@@ -36,6 +38,8 @@ mod prepared;
 mod prepared_fork;
 mod prepared_import;
 mod prepared_interval;
+mod prepared_native;
+mod prepared_open;
 mod prepared_persist;
 mod prepared_purge;
 mod prepared_reject;
@@ -43,9 +47,12 @@ mod purge_clear;
 mod queue_tracking;
 mod read;
 mod reserved_fields;
+#[cfg(test)]
 mod rollback;
 mod rotate;
 mod row_write;
+#[cfg(test)]
+mod test_support;
 pub mod types;
 
 pub(crate) use bound::{BoundPreparedCrdtCommit, PublishedCrdtLease};
@@ -53,6 +60,7 @@ pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind, LocalRowWrite};
 pub use forget::ForgottenCollection;
 pub use lifecycle::TrackedImport;
 pub use prepared::PreparedCrdtUnit;
+pub use prepared_native::CrdtListEdit;
 pub use prepared_persist::PreparedCrdtCommit;
 pub use row_write::CrdtUnitWrite;
 pub use types::{CrdtBatchOp, CrdtEngine, CrdtField, CrdtRowOp, CrdtRowWrite, PendingDelta};

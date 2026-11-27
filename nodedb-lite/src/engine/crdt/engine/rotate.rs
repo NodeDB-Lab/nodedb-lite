@@ -45,12 +45,6 @@ impl CrdtEngine {
             });
         }
 
-        // Deferred writes are applied to the current documents but not yet
-        // exported. Exporting them first keeps their counter ranges meaningful;
-        // after the rebuild those ranges refer to a document that no longer
-        // exists.
-        self.flush_deltas()?;
-
         let mut rotated = std::collections::BTreeMap::new();
         let mut pending = Vec::new();
         let mut live_ids = std::collections::BTreeMap::new();
@@ -145,8 +139,8 @@ impl CrdtEngine {
         }
 
         drop(named_valid_time);
-        // Deferred export can update the queue. Native state and peer identity
-        // remain unchanged until every collection rebuild succeeds.
+        // Native state and peer identity remain unchanged until every
+        // collection rebuild succeeds.
         self.states = rotated;
         self.live_ids = live_ids;
         self.live_id_bytes = live_id_bytes;
@@ -273,33 +267,6 @@ mod tests {
             engine.acked_version("users"),
             0,
             "the rebuilt document shares no version history with what Origin acked"
-        );
-    }
-
-    #[test]
-    fn rotation_exports_deferred_writes_before_rebuilding() {
-        let mut engine = CrdtEngine::new(11).expect("engine");
-        engine
-            .upsert_deferred(
-                "users",
-                "u1",
-                &[("name", LoroValue::String("alice".into()))],
-            )
-            .expect("deferred");
-
-        engine.rotate_peer_id(22).expect("rotate");
-
-        assert_eq!(
-            engine.read_field("users", "u1", "name"),
-            Some(LoroValue::String("alice".into())),
-            "a deferred write must survive the rotation"
-        );
-        assert!(
-            engine
-                .pending_deltas()
-                .iter()
-                .any(|d| d.document_id == "u1"),
-            "a deferred write must be queued for push after the rotation"
         );
     }
 

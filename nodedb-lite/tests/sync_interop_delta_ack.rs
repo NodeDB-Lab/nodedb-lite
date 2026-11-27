@@ -19,6 +19,7 @@ use nodedb_types::sync::wire::{
 use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
 use tokio_tungstenite::tungstenite::Message;
 
+use common::crdt_unit::upsert_delta;
 use common::origin::{OriginServer, announce_collection, connect_and_handshake};
 
 // ── helper ────────────────────────────────────────────────────────────────────
@@ -71,15 +72,13 @@ async fn real_loro_delta_gets_acked() {
     let incarnation = announce_collection(&mut ws, "interop_test").await;
 
     let mut engine = CrdtEngine::new(1001).expect("create CrdtEngine");
-    engine
-        .upsert(
-            "interop_test",
-            "doc-ack",
-            &[("field", loro::LoroValue::String("value".into()))],
-        )
-        .expect("upsert");
-
-    let deltas = engine.pending_deltas();
+    let delta = upsert_delta(
+        &mut engine,
+        "interop_test",
+        "doc-ack",
+        &[("field", loro::LoroValue::String("value".into()))],
+    );
+    let deltas = [delta];
     assert!(!deltas.is_empty(), "engine must produce at least one delta");
 
     let msg = DeltaPushMsg {
@@ -230,20 +229,13 @@ async fn sequential_deltas_all_acked() {
     let mut engine = CrdtEngine::new(1004).expect("create CrdtEngine");
 
     for i in 1u64..=3 {
-        engine
-            .upsert(
-                "interop_seq",
-                &format!("doc-{i}"),
-                &[("idx", loro::LoroValue::I64(i as i64))],
-            )
-            .expect("upsert");
-
-        let deltas = engine.pending_deltas();
-        let delta_bytes = deltas
-            .iter()
-            .find(|d| d.document_id == format!("doc-{i}"))
-            .map(|d| d.delta_bytes.clone())
-            .unwrap_or_else(|| deltas[0].delta_bytes.clone());
+        let delta_bytes = upsert_delta(
+            &mut engine,
+            "interop_seq",
+            &format!("doc-{i}"),
+            &[("idx", loro::LoroValue::I64(i as i64))],
+        )
+        .delta_bytes;
 
         let checksum = crc32c::crc32c(&delta_bytes);
         let msg = DeltaPushMsg {

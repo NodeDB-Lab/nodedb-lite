@@ -18,7 +18,7 @@ pub struct ForgottenCollection {
 
 impl CrdtEngine {
     /// Replace `collection`'s document with an empty one, and drop its
-    /// pending and deferred deltas. Queues no delta.
+    /// pending deltas. Queues no delta.
     ///
     /// The next flush writes the empty document as a fresh base and deletes
     /// the updates stored on top of the old one. It also deletes the stored
@@ -52,7 +52,6 @@ impl CrdtEngine {
             }
         });
         self.mark_deltas_retired(forgotten.mutation_ids.iter().copied());
-        self.deferred.retain(|op| op.collection != collection);
         self.acked_versions.remove(collection);
 
         if let Some(fresh) = fresh {

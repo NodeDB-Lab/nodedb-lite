@@ -8,7 +8,7 @@
 
 use nodedb_types::value::Value;
 
-use crate::engine::fts::maintain;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::fts::maintain::FtsOutbound;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::index_integration::{
@@ -202,36 +202,9 @@ async fn prepare_collection_publication<S: StorageEngine>(
 
 /// The queue a SQL write's text is staged on for Origin, like the CRDT delta
 /// the same write produces.
+#[cfg(not(target_arch = "wasm32"))]
 fn outbound<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> Option<&FtsOutbound<S>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        engine.fts_outbound.as_deref()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = engine;
-        None
-    }
-}
-
-/// Bring the text entries of SQL-written schemaless documents in line with
-/// their current CRDT state: a document that exists is re-indexed, one that
-/// does not is removed. Each replaced text ends at `stamp`, so a text search
-/// at an earlier cut still finds it.
-pub(crate) fn reindex_documents<'a, S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    doc_ids: impl IntoIterator<Item = &'a str>,
-    stamp: TextStamp,
-) -> Result<(), LiteError> {
-    maintain::reindex_crdt_documents(
-        &engine.fts_state,
-        &engine.crdt,
-        outbound(engine),
-        collection,
-        doc_ids,
-        stamp,
-    )
+    engine.fts_outbound.as_deref()
 }
 
 /// Index strict rows a SQL insert wrote, given their values in schema order,

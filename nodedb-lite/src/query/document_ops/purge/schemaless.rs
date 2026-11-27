@@ -55,7 +55,7 @@ pub(crate) async fn purge_schemaless<S: StorageEngine>(
         purged.configured,
         spatial_sources,
     )?;
-    let mut source = history.prepare_purge(engine, collection)?;
+    let mut source = history.prepare_without_derived(engine, collection)?;
     source.writes.extend(history_writes);
     source.writes.extend(derived_writes);
     #[cfg(not(target_arch = "wasm32"))]

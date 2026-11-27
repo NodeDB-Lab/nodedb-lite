@@ -24,6 +24,7 @@ use nodedb_types::sync::wire::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
+use common::crdt_unit::upsert_delta;
 use common::origin::{ORIGIN_WS, announce_collection, find_origin_binary};
 
 const NUM_CLIENTS: u32 = 100;
@@ -190,14 +191,15 @@ async fn run_client(
             return;
         }
     };
-    let _ = engine.upsert(
+    let staged = upsert_delta(
+        &mut engine,
         "load_test",
         &format!("doc-{id}"),
         &[("client_id", loro::LoroValue::I64(id as i64))],
     );
 
-    let deltas = engine.pending_deltas();
-    if let Some(delta) = deltas.first() {
+    {
+        let delta = &staged;
         let msg = DeltaPushMsg {
             collection: "load_test".into(),
             document_id: format!("doc-{id}"),

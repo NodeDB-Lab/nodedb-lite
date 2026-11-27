@@ -20,6 +20,7 @@ use crate::storage::engine::StorageEngine;
 use super::remote_intervals::{RowIntervals, VersionIntervals};
 
 mod block;
+mod native;
 mod prepare;
 mod purge;
 
@@ -409,8 +410,9 @@ impl HistoryWrite {
             .await
     }
 
-    /// Record a remote change from Origin, a peer, or a rejected delta. Each
-    /// live row's version takes the stored interval `named` gives it. A row
+    /// Record a remote change from Origin, a peer, or a rejected delta, or a
+    /// local import. Each live row's version takes the interval `named`
+    /// gives it. A row
     /// whose body stays as it is still takes a version when Origin moved its
     /// interval. `after` resolves with the change's batch, after every other
     /// publication. A change that writes nothing commits `after` at once.

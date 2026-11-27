@@ -93,9 +93,9 @@ impl CrdtEngine {
 
     /// Drop a single pending delta by `mutation_id` without touching CRDT state.
     ///
-    /// Unlike [`reject_delta`](Self::reject_delta), this does **not** delete the
-    /// document — the row stays in local CRDT state (so local reads/search work);
-    /// it is simply never pushed to Origin. Used to keep a document local-only
+    /// Unlike a rejection rollback ([`Self::prepare_reject_rollback`]), this
+    /// does **not** change the row. The row stays in local CRDT state, so local
+    /// reads and search work. It is never pushed to Origin. Used to keep a document local-only
     /// when the host's `SyncGate` rejects it for sync.
     pub fn drop_pending(&mut self, mutation_id: u64) {
         if let Some(position) = self
@@ -143,36 +143,6 @@ impl CrdtEngine {
         self.drop_pending(acked_id);
     }
 
-    /// Roll back a specific pending delta (after DeltaReject with CompensationHint).
-    ///
-    /// This is a best-effort operation — Loro CRDTs don't support true undo.
-    /// For document mutations, we delete the affected row and let the
-    /// application re-create it with corrected values.
-    ///
-    /// Returns the rejected delta if found.
-    pub fn reject_delta(
-        &mut self,
-        mutation_id: u64,
-    ) -> Result<Option<PendingDelta>, crate::error::LiteError> {
-        if let Some(pos) = self
-            .pending_deltas
-            .iter()
-            .position(|d| d.mutation_id == mutation_id)
-        {
-            self.check_preparation_lease(&self.pending_deltas[pos].collection)?;
-            let delta = self.remove_pending_at(pos);
-            // Best-effort rollback: delete the affected document from its own
-            // collection's document. The application should handle the
-            // CompensationHint and re-create with corrected values.
-            if let Some(state) = self.states.get(&delta.collection) {
-                let _ = state.delete(&delta.collection, &delta.document_id);
-            }
-            self.sync_indexes(&delta.collection, [delta.document_id.as_str()])?;
-            Ok(Some(delta))
-        } else {
-            Ok(None)
-        }
-    }
     // ─── Vector Clock ────────────────────────────────────────────────
 
     /// Export the current vector clock as a serializable map.
@@ -243,7 +213,9 @@ mod tests {
     }
 
     #[test]
-    fn reject_delta_rolls_back() {
+    fn a_published_reject_rollback_removes_a_row_the_delta_created() {
+        use crate::engine::crdt::engine::test_support::{crdt_memory, publish};
+
         let mut engine = CrdtEngine::new(1).unwrap();
         let mid = engine
             .upsert(
@@ -254,8 +226,14 @@ mod tests {
             .unwrap();
 
         assert!(engine.exists("users", "u1"));
-        let rejected = engine.reject_delta(mid).unwrap().unwrap();
-        assert_eq!(rejected.collection, "users");
+        let unit = engine
+            .prepare_reject_rollback(mid, crdt_memory())
+            .unwrap()
+            .unwrap();
+        assert_eq!(unit.collection(), "users");
+        assert!(engine.exists("users", "u1"), "the fork leaves the row live");
+        publish(&mut engine, unit);
+        engine.drop_pending(mid);
         assert!(!engine.exists("users", "u1"));
         assert_eq!(engine.pending_count(), 0);
     }

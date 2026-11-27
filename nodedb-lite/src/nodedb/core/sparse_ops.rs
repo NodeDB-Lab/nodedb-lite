@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sparse-vector index maintenance and the public sparse search API.
-//!
-//! Prepared document commits publish sparse changes with their native source.
-//! Other writers retain explicit index maintenance hooks.
+//! The public sparse-vector API. Prepared document commits publish the
+//! sparse changes of document writes with their native source.
 
 use nodedb_types::SparseVector;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
@@ -14,32 +12,6 @@ use crate::storage::engine::StorageEngine;
 use super::types::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Update the sparse-vector inverted index after a document write.
-    ///
-    /// Every string field is offered to the sparse-vector literal parser; the
-    /// ones that parse (`'{12: 0.5, 88: 0.3}'`) are indexed under their own
-    /// field name. Fields that do not parse are simply not sparse columns and
-    /// are skipped silently.
-    pub(crate) fn index_document_sparse(
-        &self,
-        collection: &str,
-        doc_id: &str,
-        fields: &std::collections::HashMap<String, nodedb_types::Value>,
-    ) {
-        self.sparse_state
-            .manager
-            .lock_or_recover()
-            .index_document_fields(collection, doc_id, fields);
-    }
-
-    /// Remove a document from every sparse index of `collection`.
-    pub(crate) fn remove_document_sparse(&self, collection: &str, doc_id: &str) {
-        self.sparse_state
-            .manager
-            .lock_or_recover()
-            .remove_document_all_fields(collection, doc_id);
-    }
-
     /// Index a sparse vector under `(collection, field)`.
     ///
     /// `entries` are `(dimension, weight)` pairs; they are sorted, deduplicated

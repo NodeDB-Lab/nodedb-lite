@@ -17,6 +17,10 @@ use nodedb_types::document::Document;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+pub mod common;
+
+use common::crdt_unit::import_remote;
+
 const STALE_BYTES: &[u8] = b"stale-bytes-1f6e0c9a5b7d3e21";
 const FRESH_BYTES: &[u8] = b"fresh-bytes-8a2c4e6f0b1d3a57";
 const DOOMED_API: &str = "doomed-api-c41f2b";
@@ -410,9 +414,7 @@ async fn re_enabled_sync_keeps_the_local_only_value_over_origin() {
         .await
         .expect("v1");
     for delta in db.pending_crdt_deltas().expect("pending") {
-        origin
-            .import_remote(&delta.collection, &delta.delta_bytes)
-            .expect("origin import");
+        import_remote(&mut origin, &delta.collection, &delta.delta_bytes);
     }
     db.shutdown().await;
     drop(db);
@@ -426,9 +428,7 @@ async fn re_enabled_sync_keeps_the_local_only_value_over_origin() {
 
     let db = open(&path, true).await;
     for delta in db.pending_crdt_deltas().expect("pending") {
-        origin
-            .import_remote(&delta.collection, &delta.delta_bytes)
-            .expect("origin import of the rebuilt rows");
+        import_remote(&mut origin, &delta.collection, &delta.delta_bytes);
     }
     assert_eq!(
         origin.read_field("notes", "shared", "body"),

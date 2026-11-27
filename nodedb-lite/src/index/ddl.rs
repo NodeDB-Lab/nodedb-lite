@@ -156,6 +156,7 @@ impl IndexCatalog {
     /// Remove every entry of every document index on `collection`, keeping
     /// the definitions: what clearing the collection's CRDT rows does to its
     /// indexes.
+    #[cfg(test)]
     pub(crate) fn clear_document_entries(&self, collection: &str) {
         let mut state = self.lock();
         for def in state.defs_on(collection, IndexEngine::Document) {

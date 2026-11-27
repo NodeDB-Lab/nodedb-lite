@@ -301,20 +301,6 @@ impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
         };
         (Box::new(publication), RemoteEdgeOutcome(outcome))
     }
-
-    /// Refresh the CSR of the rows `changed` names at once. The caller
-    /// holds the collection's edge gate, and the rows are not a source
-    /// commit: the next flush persists them with the CSR checkpoints.
-    pub(crate) fn refresh_remote_edge_rows(
-        &self,
-        collection: &str,
-        changed: &BTreeSet<String>,
-    ) -> Result<(), LiteError> {
-        match self.remote_edge_delta(collection, changed) {
-            Some(refresh) => refresh.run_fencing(self.admission),
-            None => Ok(()),
-        }
-    }
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {

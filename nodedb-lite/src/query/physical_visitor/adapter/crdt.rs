@@ -81,7 +81,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         // against a per-collection constraint set). Lite has no local
         // validator wiring today — it only uses `nodedb_crdt::validator`'s
         // `Violation`/`Constraint` *types* to interpret Origin-issued
-        // rejections in `reject_delta_with_policy`, not to validate writes
+        // rejections in `decide_reject_with_policy`, not to validate writes
         // itself. Building constraint enforcement locally is a real feature,
         // not a compile fix, so these are unsupported until that lands.
         // `ApplyAuthenticated` carries catalog-owned signing enforcement

@@ -10,6 +10,7 @@ use crate::engine::document::history::ops::versioned_get_current;
 use crate::error::LiteError;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::remote_intervals::RowIntervals;
+use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
@@ -154,6 +155,11 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
 /// The snapshot is merged into the target collection's own document. Loro's
 /// import is monotonic, idempotent and commutative, so a re-issued snapshot
 /// converges with whatever that document already holds.
+///
+/// The import stages in a private candidate. It commits with the history
+/// versions and derived entries of the rows it changed, and the live
+/// document changes only after that commit. A failed commit leaves the
+/// document unchanged.
 pub async fn handle_import_snapshot<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -185,27 +191,29 @@ pub(crate) async fn handle_import_snapshot_admitted<S: StorageEngine>(
     // The edge gate of an `__edges__` collection holds until the CSR takes the
     // imported edges, so no edge unit runs between its check and its apply.
     let edges = engine.edge_unit_handles();
-    let _edge_gate = edges.remote_edge_gate(collection).await;
-    let imported = engine
-        .crdt
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?
-        .import_local_tracked(collection, bytes)?;
-    edges.refresh_remote_edge_rows(collection, &imported.changed_rows)?;
-    // Re-index the rows the snapshot changed. It is this device's own state,
-    // so nothing is staged for Origin. A snapshot stores no document version,
-    // so its ended text lives until the purge.
-    let stamp = crate::engine::fts::manager::TextStamp::transient(
-        crate::runtime::next_system_ordinal(permit.ordinal_admission()),
-    );
-    crate::engine::fts::maintain::reindex_crdt_documents(
-        &engine.fts_state,
-        &engine.crdt,
-        None::<&crate::engine::fts::maintain::FtsOutbound<S>>,
-        collection,
-        imported.changed_rows.iter().map(String::as_str),
-        stamp,
-    )?;
+    let edge_gate = edges.remote_edge_gate(collection).await;
+    let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    // The snapshot is this device's own state, so nothing is staged for Origin.
+    let changed: BTreeSet<String> = {
+        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        history.import_local(&mut crdt, collection, bytes)?
+    }
+    .into_iter()
+    .collect();
+    // Each changed row keeps its stored valid interval.
+    let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
+    for id in &changed {
+        valid_times
+            .resolve(&*engine.storage, id, ValidTimeChange::default())
+            .await?;
+    }
+    // The CSR takes the imported edges as the batch's last publication step.
+    let (refresh, outcome) =
+        edges.remote_edge_publication(edges.remote_edge_delta(collection, &changed), edge_gate);
+    history
+        .record_remote_then(engine, collection, valid_times.intervals(), refresh)
+        .await?;
+    outcome.into_result()?;
     Ok(QueryResult {
         columns: vec![],
         rows: vec![],

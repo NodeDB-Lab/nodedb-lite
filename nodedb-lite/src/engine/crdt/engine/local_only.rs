@@ -162,6 +162,8 @@ impl CrdtEngine {
 #[cfg(test)]
 mod tests {
     use super::CrdtEngine;
+    use crate::engine::crdt::engine::CrdtUnitWrite;
+    use crate::engine::crdt::engine::test_support::{crdt_memory, publish};
     use crate::error::LiteError;
     use loro::LoroValue;
 
@@ -183,8 +185,19 @@ mod tests {
         engine
             .set_fields("docs", "a", &[("w", LoroValue::I64(2))])
             .unwrap();
-        engine.upsert_deferred("docs", "b", &[]).unwrap();
-        engine.flush_deltas().unwrap();
+        let unit = engine
+            .prepare_unit(
+                "docs",
+                &[("b", CrdtUnitWrite::Upsert(&[]))],
+                true,
+                crdt_memory(),
+            )
+            .unwrap();
+        assert!(
+            unit.pending_deltas().is_empty(),
+            "local-only stages no delta"
+        );
+        publish(&mut engine, unit);
         engine.delete("docs", "a").unwrap();
         assert_eq!(engine.pending_count(), 0);
         assert!(!engine.has_unpersisted_deltas());

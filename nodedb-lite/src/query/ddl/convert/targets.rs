@@ -9,9 +9,11 @@ use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema, StrictSchema};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::index::IndexEngine;
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
@@ -110,13 +112,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             inserted.push(values);
         }
 
-        // Drop the old schemaless collection from CRDT in one step, so the
+        // Drop the old schemaless documents in one durable commit, so the
         // documents are either all rows now or all still documents.
-        let cleared = self
-            .crdt
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .clear_collection(source_name);
+        let cleared = HistoryWrite::commit_clear(self, permit, source_name).await;
         if let Err(e) = cleared {
             self.strict.drop_collection(source_name).await?;
             self.restore_indexes(source_name, IndexEngine::Document)
@@ -292,6 +290,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         if let Some(schema) = self.strict.schema(source_name) {
             let rows = self.decode_strict_rows(source_name, &schema).await?;
+            // The text of each strict row is indexed under its storage id.
+            let strict_ids = rows
+                .iter()
+                .map(|values| self.strict.storage_id_for_row(source_name, values))
+                .collect::<Result<Vec<_>, LiteError>>()?;
             // The collection's indexes cover documents from here on, so each
             // document written below enters them, unique checks included.
             self.indexes
@@ -302,7 +305,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     IndexEngine::Document,
                 )
                 .await?;
-            let upserted = {
+            // Every document stages in one candidate and commits with its
+            // index entries and text, unique checks included. The live
+            // documents change only after that commit.
+            let mut history = HistoryWrite::begin(self, permit, source_name).await?;
+            let staged = {
                 let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
                 let mut result = Ok(());
                 for values in &rows {
@@ -320,20 +327,27 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                             break;
                         }
                     };
-                    if let Err(e) = crdt.upsert(source_name, &doc_id, &fields) {
+                    let write = [(doc_id.as_str(), CrdtUnitWrite::Upsert(&fields))];
+                    if let Err(e) = history.apply(&mut crdt, source_name, &write) {
                         result = Err(conversion_refused(source_name, "document", &doc_id, e));
                         break;
                     }
                     written.push(doc_id);
                 }
-                if result.is_err() {
-                    for doc_id in &written {
-                        crdt.delete(source_name, doc_id)?;
-                    }
-                }
                 result
             };
-            if let Err(e) = upserted {
+            let recorded = match staged {
+                Ok(()) => {
+                    history
+                        .record(self, source_name, written.iter().map(String::as_str))
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            let stamp = history.text_stamp_of(source_name);
+            // The write's guards go before the index move takes its own.
+            drop(history);
+            if let Err(e) = recorded {
                 self.restore_indexes(source_name, IndexEngine::Strict)
                     .await?;
                 return Err(e);
@@ -342,23 +356,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             // Drop the strict collection.
             self.strict.drop_collection(source_name).await?;
 
-            // The rows are documents now: their text is indexed under the
-            // new document ids.
-            self.fts_state
+            // The rows are documents: the commit indexed their text
+            // under the new document ids, so the text under each strict
+            // row's id ends at the write's stamp. The documents store no
+            // version, so their text keeps no history.
+            let mut manager = self
+                .fts_state
                 .manager
                 .lock()
-                .map_err(|_| LiteError::LockPoisoned)?
-                .remove_collection_postings(source_name)?;
-            // The documents store no version, so their text keeps no history.
-            let stamp = TextStamp::transient(crate::runtime::next_system_ordinal(
-                permit.ordinal_admission(),
-            ));
-            crate::query::text_index::reindex_documents(
-                self,
-                source_name,
-                written.iter().map(String::as_str),
-                stamp,
-            )?;
+                .map_err(|_| LiteError::LockPoisoned)?;
+            for id in &strict_ids {
+                manager.remove_document_fields_at(source_name, id, stamp)?;
+            }
         }
 
         self.register_collection(source_name);

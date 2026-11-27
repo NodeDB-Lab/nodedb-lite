@@ -18,6 +18,7 @@ use nodedb_types::sync::wire::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
+use common::crdt_unit::upsert_delta;
 use common::origin::{OriginServer, announce_collection, connect_and_handshake};
 
 // ── handshake ─────────────────────────────────────────────────────────────────
@@ -270,24 +271,20 @@ async fn live_real_loro_delta_push() {
     let incarnation = announce_collection(&mut ws, "users").await;
 
     let mut engine = CrdtEngine::new(100).expect("crdt engine");
-    engine
-        .upsert(
-            "users",
-            "alice",
-            &[("name", loro::LoroValue::String("Alice".into()))],
-        )
-        .expect("upsert");
-
-    let deltas = engine.pending_deltas();
-    assert!(!deltas.is_empty(), "no deltas generated");
+    let delta = upsert_delta(
+        &mut engine,
+        "users",
+        "alice",
+        &[("name", loro::LoroValue::String("Alice".into()))],
+    );
 
     let msg = DeltaPushMsg {
         collection: "users".into(),
         document_id: "alice".into(),
-        delta: deltas[0].delta_bytes.clone(),
+        delta: delta.delta_bytes.clone(),
         peer_id: 100,
         mutation_id: 1,
-        checksum: crc32c::crc32c(&deltas[0].delta_bytes),
+        checksum: crc32c::crc32c(&delta.delta_bytes),
         valid_from_ms: None,
         valid_until_ms: None,
         interval_only: false,
@@ -335,33 +332,29 @@ async fn live_concurrent_delta_push() {
     let incarnation = announce_collection(&mut ws, "notes").await;
 
     let mut engine1 = CrdtEngine::new(201).expect("engine1");
-    engine1
-        .upsert(
-            "notes",
-            "n1",
-            &[("author", loro::LoroValue::String("peer1".into()))],
-        )
-        .expect("upsert1");
+    let delta1 = upsert_delta(
+        &mut engine1,
+        "notes",
+        "n1",
+        &[("author", loro::LoroValue::String("peer1".into()))],
+    );
 
     let mut engine2 = CrdtEngine::new(202).expect("engine2");
-    engine2
-        .upsert(
-            "notes",
-            "n2",
-            &[("author", loro::LoroValue::String("peer2".into()))],
-        )
-        .expect("upsert2");
+    let delta2 = upsert_delta(
+        &mut engine2,
+        "notes",
+        "n2",
+        &[("author", loro::LoroValue::String("peer2".into()))],
+    );
 
-    for (i, (engine, doc_id)) in [(engine1, "n1"), (engine2, "n2")].iter().enumerate() {
-        let deltas = engine.pending_deltas();
-        assert!(!deltas.is_empty(), "no deltas from engine {i}");
+    for (i, (delta, doc_id)) in [(delta1, "n1"), (delta2, "n2")].iter().enumerate() {
         let msg = DeltaPushMsg {
             collection: "notes".into(),
             document_id: doc_id.to_string(),
-            delta: deltas[0].delta_bytes.clone(),
+            delta: delta.delta_bytes.clone(),
             peer_id: 200 + i as u64 + 1,
             mutation_id: i as u64 + 1,
-            checksum: crc32c::crc32c(&deltas[0].delta_bytes),
+            checksum: crc32c::crc32c(&delta.delta_bytes),
             valid_from_ms: None,
             valid_until_ms: None,
             interval_only: false,
@@ -418,10 +411,14 @@ async fn live_shape_snapshot_with_wal_lsn() {
     let incarnation = announce_collection(&mut ws, "lsn_test").await;
 
     let mut engine = CrdtEngine::new(300).expect("engine");
-    engine
-        .upsert("lsn_test", "d1", &[("x", loro::LoroValue::I64(1))])
-        .expect("upsert");
-    if let Some(d) = engine.pending_deltas().first() {
+    let staged = upsert_delta(
+        &mut engine,
+        "lsn_test",
+        "d1",
+        &[("x", loro::LoroValue::I64(1))],
+    );
+    {
+        let d = &staged;
         let msg = DeltaPushMsg {
             collection: "lsn_test".into(),
             document_id: "d1".into(),

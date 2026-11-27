@@ -166,6 +166,48 @@ async fn an_escalated_policy_rejection_rolls_back_history() {
     assert!(!is_pending(&db, mutation_id));
 }
 
+/// A renaming policy rejection sets the conflicting field to its suffixed
+/// value through one commit, and the delta retires.
+#[tokio::test]
+async fn a_renaming_policy_rejection_commits_the_renamed_field() {
+    let db = open_db(BITEMPORAL).await;
+    let mutation_id = local_write(&db, "local").await;
+
+    SyncDelegate::reject_with_policy(
+        db.as_ref(),
+        mutation_id,
+        &CompensationHint::UniqueViolation {
+            field: "v".into(),
+            conflicting_value: "local".into(),
+        },
+    )
+    .await;
+
+    assert_eq!(values(&db, "SELECT v FROM docs").await, text("local_1"));
+    assert!(!is_pending(&db, mutation_id));
+}
+
+/// A deferring policy rejection keeps the row and keeps the delta queued
+/// for retry.
+#[tokio::test]
+async fn a_deferring_policy_rejection_keeps_the_row_and_the_delta() {
+    let db = open_db(BITEMPORAL).await;
+    let mutation_id = local_write(&db, "local").await;
+
+    SyncDelegate::reject_with_policy(
+        db.as_ref(),
+        mutation_id,
+        &CompensationHint::ForeignKeyMissing {
+            referenced_id: "parent".into(),
+        },
+    )
+    .await;
+
+    assert_eq!(values(&db, "SELECT v FROM docs").await, text("local"));
+    assert!(db.crdt.lock_or_recover().exists("docs", "d1"));
+    assert!(is_pending(&db, mutation_id));
+}
+
 /// A failed history write leaves Loro, history and the pending queue as
 /// they were, and the error surfaces from the reject. A retry then commits.
 #[tokio::test]

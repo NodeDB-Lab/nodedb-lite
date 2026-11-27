@@ -6,6 +6,7 @@
 
 pub mod array_wire;
 pub mod clock;
+pub mod crdt_unit;
 pub mod harness;
 pub mod mock_array;
 pub mod mock_delegate;

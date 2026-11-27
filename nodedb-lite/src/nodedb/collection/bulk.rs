@@ -1,30 +1,34 @@
 //! Bulk update and delete by predicate (ScanFilter-based).
 //!
-//! Holds CRDT lock across scan+write to prevent concurrent modification
-//! between the filter evaluation and the mutation application.
+//! The scan and the write run under one write admission, so no other write
+//! lands between the filter evaluation and the mutation. The matched rows
+//! commit through the document write unit, with their history versions and
+//! derived entries, before the live documents change.
 
 use std::collections::HashMap;
 
+use nodedb_physical::physical_plan::{UpdateValue, ValidTimeChange};
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
-use super::super::convert::loro_fields;
 use super::super::{LockExt, NodeDbLite};
 use super::reserved::check_user_collection;
-use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
-use crate::runtime::next_system_ordinal;
+use crate::query::document_ops::unit::{
+    DocumentMutation, DocumentTarget, DocumentWriteOptions, execute_admitted,
+};
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Bulk update documents matching a predicate.
     ///
-    /// Scans all documents, evaluates `ScanFilter` predicates, and applies
-    /// `updates` to matching documents — all under a single CRDT lock to
-    /// prevent concurrent writes from being lost between scan and update.
+    /// Scans all documents, evaluates `ScanFilter` predicates, and merges
+    /// `updates` into the matching documents: fields the update does not
+    /// name keep their values. A busy write admission refuses the call with
+    /// `Backpressure` and changes nothing.
     ///
     /// Returns the number of documents updated.
-    pub fn bulk_update(
+    pub async fn bulk_update(
         &self,
         collection: &str,
         filters: &[nodedb_query::ScanFilter],
@@ -35,55 +39,38 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .fts_state
             .try_admit_mutation("bulk_update")
             .map_err(NodeDbError::from)?;
-        // The update stores no document version, so its text keeps no history.
-        let stamp = TextStamp::transient(next_system_ordinal(guard.ordinal_admission()));
-        let crs = self.query_engine.crs_context();
-        let result = (|| {
-            // Single lock for scan + write: no gap for concurrent modifications.
-            let mut crdt = self.crdt.lock_or_recover();
-            let ids = crdt.list_ids(collection);
-
-            let mut matching_ids = Vec::new();
-            for id in ids {
-                if let Some(loro_val) = crdt.read(collection, &id)
-                    && matches_filters(filters, &id, &loro_val, &crs)?
-                {
-                    matching_ids.push(id);
-                }
-            }
-
-            let update_fields: Vec<(&str, loro::LoroValue)> = loro_fields(updates)?;
-
-            let mut count = 0u64;
-            for id in &matching_ids {
-                // A merge: fields the update does not name keep their values.
-                crdt.set_fields(collection, id, &update_fields)
-                    .map_err(NodeDbError::from)?;
-                count += 1;
-            }
-            drop(crdt);
-
-            // Update text index outside the CRDT lock (text index has its own lock).
-            for id in &matching_ids {
-                let crdt = self.crdt.lock_or_recover();
-                if let Some(loro_val) = crdt.read(collection, id) {
-                    let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val)?;
-                    drop(crdt);
-                    self.index_document_text(collection, id, &doc.fields, stamp)?;
-                    self.index_document_sparse(collection, id, &doc.fields);
-                }
-            }
-
-            Ok(count)
-        })();
+        let result = async {
+            let updates = updates
+                .iter()
+                .map(|(name, value)| {
+                    let bytes =
+                        zerompk::to_msgpack_vec(value).map_err(|e| LiteError::Serialization {
+                            detail: format!("encode bulk update field '{name}': {e}"),
+                        })?;
+                    Ok((name.clone(), UpdateValue::Literal(bytes)))
+                })
+                .collect::<Result<Vec<_>, LiteError>>()?;
+            let mutations = self
+                .matching_ids(collection, filters)?
+                .into_iter()
+                .map(|id| DocumentMutation::Update {
+                    id: DocumentTarget::DocumentId(id),
+                    updates: updates.clone(),
+                    valid_time: ValidTimeChange::default(),
+                })
+                .collect();
+            self.commit_bulk(guard.permit(), collection, mutations, "UPDATE")
+                .await
+        }
+        .await;
         guard.finish(result)
     }
 
     /// Bulk delete documents matching a predicate.
     ///
-    /// Same single-lock pattern as `bulk_update`.
+    /// Same admission and commit as `bulk_update`.
     /// Returns the number of documents deleted.
-    pub fn bulk_delete(
+    pub async fn bulk_delete(
         &self,
         collection: &str,
         filters: &[nodedb_query::ScanFilter],
@@ -93,37 +80,61 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .fts_state
             .try_admit_mutation("bulk_delete")
             .map_err(NodeDbError::from)?;
-        // The delete stores no document version, so its text keeps no history.
-        let stamp = TextStamp::transient(next_system_ordinal(guard.ordinal_admission()));
-        let crs = self.query_engine.crs_context();
-        let result = (|| {
-            let mut crdt = self.crdt.lock_or_recover();
-            let ids = crdt.list_ids(collection);
-
-            let mut matching_ids = Vec::new();
-            for id in ids {
-                if let Some(loro_val) = crdt.read(collection, &id)
-                    && matches_filters(filters, &id, &loro_val, &crs)?
-                {
-                    matching_ids.push(id);
-                }
-            }
-
-            let mut count = 0u64;
-            for id in &matching_ids {
-                crdt.delete(collection, id)?;
-                count += 1;
-            }
-            drop(crdt);
-
-            for id in &matching_ids {
-                self.remove_document_text(collection, id, stamp)?;
-                self.remove_document_sparse(collection, id);
-            }
-
-            Ok(count)
-        })();
+        let result = async {
+            let mutations = self
+                .matching_ids(collection, filters)?
+                .into_iter()
+                .map(|id| DocumentMutation::Delete {
+                    id: DocumentTarget::DocumentId(id),
+                })
+                .collect();
+            self.commit_bulk(guard.permit(), collection, mutations, "DELETE")
+                .await
+        }
+        .await;
         guard.finish(result)
+    }
+
+    /// The ids of the documents of `collection` that pass every filter.
+    fn matching_ids(
+        &self,
+        collection: &str,
+        filters: &[nodedb_query::ScanFilter],
+    ) -> NodeDbResult<Vec<String>> {
+        let crs = self.query_engine.crs_context();
+        let crdt = self.crdt.lock_or_recover();
+        let mut matching = Vec::new();
+        for id in crdt.list_ids(collection) {
+            if let Some(row) = crdt.read(collection, &id)
+                && matches_filters(filters, &id, &row, &crs)?
+            {
+                matching.push(id);
+            }
+        }
+        Ok(matching)
+    }
+
+    /// Commit `mutations` of `collection` in one source transaction under
+    /// `permit`. Returns the number of documents changed.
+    async fn commit_bulk(
+        &self,
+        permit: &crate::engine::fts::coordinator::TextMutationPermit,
+        collection: &str,
+        mutations: Vec<DocumentMutation>,
+        command: &'static str,
+    ) -> NodeDbResult<u64> {
+        if mutations.is_empty() {
+            return Ok(0);
+        }
+        let result = execute_admitted(
+            &self.query_engine,
+            permit,
+            collection,
+            mutations,
+            DocumentWriteOptions::local(command),
+        )
+        .await?;
+        Ok(result.rows_affected)
     }
 }
 
@@ -173,7 +184,7 @@ mod tests {
         db.fts_state.mark_checkpoint_trusted();
         let permit = db.fts_state.admit_exclusive().await.unwrap();
         let updates = HashMap::from([("value".into(), Value::Integer(2))]);
-        let result = db.bulk_update("docs", &[], &updates);
+        let result = db.bulk_update("docs", &[], &updates).await;
         assert!(result.is_err());
         assert_eq!(
             db.crdt.lock_or_recover().read_field("docs", "a", "value"),
@@ -181,6 +192,6 @@ mod tests {
         );
         assert!(db.fts_state.checkpoint_trusted());
         drop(permit);
-        assert_eq!(db.bulk_update("docs", &[], &updates).unwrap(), 1);
+        assert_eq!(db.bulk_update("docs", &[], &updates).await.unwrap(), 1);
     }
 }

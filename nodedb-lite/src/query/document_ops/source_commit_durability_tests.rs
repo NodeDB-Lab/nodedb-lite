@@ -73,7 +73,8 @@ impl SyncGate for KeepLocal {
 }
 
 #[tokio::test]
-async fn local_only_commit_captures_unrelated_native_index_sparse_deferred_and_ack_prerequisites() {
+async fn local_only_commit_captures_unrelated_native_index_sparse_collection_and_ack_prerequisites()
+{
     let directory = tempfile::tempdir().unwrap();
     let db = open(directory.path()).await;
     let mut initial = document("a", "before");
@@ -108,7 +109,7 @@ async fn local_only_commit_captures_unrelated_native_index_sparse_deferred_and_a
                     ("terms".to_owned(), Value::String("{2: 5.0}".into())),
                 ]),
             );
-        crdt.upsert_deferred("deferred", "b", &[("v", LoroValue::from("deferred"))])
+        crdt.upsert("other", "b", &[("v", LoroValue::from("other"))])
             .unwrap();
         crdt.set_pending_delta_seq(raw_id, 55);
         raw_id
@@ -133,12 +134,8 @@ async fn local_only_commit_captures_unrelated_native_index_sparse_deferred_and_a
         Value::String("raw".into())
     );
     assert_eq!(
-        db.document_get("deferred", "b")
-            .await
-            .unwrap()
-            .unwrap()
-            .fields["v"],
-        Value::String("deferred".into())
+        db.document_get("other", "b").await.unwrap().unwrap().fields["v"],
+        Value::String("other".into())
     );
     assert_eq!(
         db.document_get("local", "c").await.unwrap().unwrap().fields["v"],
