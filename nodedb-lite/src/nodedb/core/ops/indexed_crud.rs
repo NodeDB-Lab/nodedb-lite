@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::fts::manager::TextStamp;
+use crate::engine::index_integration::GeohashRow;
 use crate::engine::strict::crud::duplicate_primary_key;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::error::LiteError;
@@ -245,21 +247,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .execute()
                 .await?;
                 pending.keep();
+                // Columnar text keeps no history: its ended text lives until the purge.
+                let text = TextStamp::transient(ordinal);
                 crate::engine::index_integration::index_row_text(
                     &collection,
                     &row_id,
                     &schema.columns,
                     &values,
                     &fts_state.manager,
+                    text,
                 )?;
+                let profile = columnar.profile(&collection)?;
                 crate::engine::index_integration::index_geohash(
-                    &collection,
-                    &row_id,
-                    &schema,
-                    columnar.profile(&collection)?.as_ref(),
-                    &values,
+                    GeohashRow {
+                        collection: &collection,
+                        row_id: &row_id,
+                        schema: &schema,
+                        profile: profile.as_ref(),
+                        values: &values,
+                    },
                     &fts_state.manager,
                     &crs,
+                    text,
                 )?;
                 Ok(())
             }

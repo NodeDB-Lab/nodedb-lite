@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 use loro::LoroValue;
-use nodedb_fts::UNVERSIONED;
 
 use crate::engine::crdt::engine::PreparedCrdtUnit;
 use crate::engine::fts::coordinator::TextMutationPermit;
@@ -28,6 +27,8 @@ pub(crate) struct HistoryCheckpoint {
 impl HistoryWrite {
     /// A write that collects the statements of one transaction block.
     ///
+    /// It draws the block's ordinal under `permit`. Every statement stamps it.
+    ///
     /// It holds the bitemporal build guard and the DDL guard until COMMIT,
     /// ROLLBACK or Drop. Both are taken in the order every write takes them,
     /// so a collection that joins later never takes a guard out of order.
@@ -41,7 +42,7 @@ impl HistoryWrite {
         Ok(Self {
             build: Some(build),
             ddl: Some(ddl),
-            ordinal: UNVERSIONED,
+            ordinal: next_system_ordinal(permit.ordinal_admission()),
             history: Vec::new(),
             joined: Vec::new(),
             attached: Vec::new(),
@@ -55,8 +56,7 @@ impl HistoryWrite {
 
     /// Resolve the history flag of `collection` before its first staged row.
     ///
-    /// The first history-keeping collection takes the write's ordinal. Every
-    /// later one shares it.
+    /// Every history-keeping collection versions at the write's ordinal.
     pub(crate) async fn join<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
@@ -73,9 +73,6 @@ impl HistoryWrite {
                          bitemporal build guard. Begin the write with the collection"
                     ),
                 });
-            }
-            if self.ordinal == UNVERSIONED {
-                self.ordinal = next_system_ordinal(self.permit.ordinal_admission());
             }
             self.history.push(collection.to_owned());
         }

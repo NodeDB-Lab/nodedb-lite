@@ -4,6 +4,8 @@
 use super::*;
 
 /// Prepare actual columnar effects, preserving each native history ordinal.
+///
+/// Columnar text keeps no history: each ended text lives until the purge.
 pub(crate) async fn prepare_columnar_derived_publication<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -59,7 +61,7 @@ pub(crate) async fn prepare_columnar_derived_publication<S: StorageEngine>(
             |(id, body, ordinal, geohash)| crate::engine::fts::manager::PreparedTextRow {
                 id,
                 body: body.as_ref(),
-                ordinal: *ordinal,
+                stamp: TextStamp::transient(*ordinal),
                 geohash: profile.is_spatial().then_some(geohash.as_deref()),
             },
         )

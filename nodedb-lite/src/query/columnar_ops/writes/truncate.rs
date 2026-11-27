@@ -8,7 +8,8 @@
 
 use nodedb_types::result::QueryResult;
 
-use crate::engine::columnar::TruncateMode;
+use crate::engine::columnar::{TruncateEnd, TruncateMode};
+use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::truncate::{clear_spatial, truncated};
@@ -50,14 +51,19 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     }
     let end = mode.resolve(permit.ordinal_admission());
     crate::query::timeseries_ops::truncate::truncate_source(engine, collection, end).await?;
-    clear_overlays(engine, collection)?;
+    clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }
 
 /// Clear spatial and text indexes for `collection` after source publication.
+///
+/// A truncate that closes its rows at an ordinal ends every text there. The
+/// ended text keeps no history and lives until the purge. A truncate that
+/// erases history drops every posting with no history.
 pub(crate) fn clear_overlays<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
+    end: TruncateEnd,
 ) -> Result<(), LiteError> {
     clear_spatial(engine, collection)?;
     {
@@ -66,8 +72,15 @@ pub(crate) fn clear_overlays<S: StorageEngine>(
             .manager
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?;
-        manager.remove_collection_postings(collection)?;
-        manager.ensure_declaration_indices()?;
+        match end {
+            TruncateEnd::CloseAt(ordinal) => {
+                manager.end_collection_text(collection, TextStamp::transient(ordinal))?;
+            }
+            TruncateEnd::Erase => {
+                manager.remove_collection_postings(collection)?;
+                manager.ensure_declaration_indices()?;
+            }
+        }
     }
     Ok(())
 }

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Prepare native document state and derived data before one owned durable commit.
 
-use nodedb_fts::UNVERSIONED;
 use nodedb_mem::{EngineId, ScopedMemory};
 use nodedb_types::{DatabaseId, TenantId};
 use tokio::sync::OwnedRwLockReadGuard;
@@ -10,6 +9,7 @@ use crate::engine::crdt::CrdtEngine;
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::document::history::ops::is_bitemporal;
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -56,6 +56,7 @@ fn crdt_memory<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> ScopedMemory {
 pub(crate) struct HistoryWrite {
     build: Option<OwnedRwLockReadGuard<()>>,
     ddl: Option<OwnedRwLockReadGuard<()>>,
+    /// The system-time ordinal every row and derived entry of the write stamps.
     ordinal: i64,
     /// Collections whose rows append history versions at `ordinal`.
     history: Vec<String>,
@@ -87,7 +88,8 @@ impl HistoryWrite {
 
     /// One candidate that commits writes to every collection of `collections` together.
     ///
-    /// The versions of every history-keeping collection share one ordinal.
+    /// The write draws one ordinal under `permit`. Every collection stamps it,
+    /// and the versions of every history-keeping collection share it.
     ///
     /// A write under the admission of an open transaction block stages into
     /// the block's own candidate. A write path that reaches here under that
@@ -122,11 +124,7 @@ impl HistoryWrite {
         Ok(Self {
             build,
             ddl: Some(ddl),
-            ordinal: if history.is_empty() {
-                UNVERSIONED
-            } else {
-                next_system_ordinal(permit.ordinal_admission())
-            },
+            ordinal: next_system_ordinal(permit.ordinal_admission()),
             history,
             joined: collections.iter().map(|&name| name.to_owned()).collect(),
             attached: Vec::new(),
@@ -353,17 +351,15 @@ impl HistoryWrite {
             .cloned()
     }
 
+    /// The ordinal every collection of the write stamps.
     pub(crate) fn ordinal(&self) -> i64 {
         self.ordinal
     }
 
-    /// The ordinal a write to `collection` takes. A collection without history takes none.
-    pub(crate) fn ordinal_of(&self, collection: &str) -> i64 {
-        if self.keeps_history_of(collection) {
-            self.ordinal
-        } else {
-            UNVERSIONED
-        }
+    /// The stamp of `collection`'s derived text. Only a history-keeping
+    /// collection keeps the ended text, as its history keeps the versions.
+    pub(crate) fn text_stamp_of(&self, collection: &str) -> TextStamp {
+        TextStamp::new(self.ordinal, self.keeps_history_of(collection))
     }
 
     pub(crate) fn keeps_history_of(&self, collection: &str) -> bool {

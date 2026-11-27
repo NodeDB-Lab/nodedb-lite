@@ -168,7 +168,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
         let keeps_history = history.keeps_history_of(doc_collection);
-        let ordinal = history.ordinal_of(vector_collection);
+        let ordinal = history.ordinal();
         // The put replaces the whole document, so the row is valid for all time.
         state
             .valid_times

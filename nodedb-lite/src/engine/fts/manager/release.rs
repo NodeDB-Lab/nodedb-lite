@@ -149,6 +149,7 @@ mod tests {
     use nodedb_types::Value;
 
     use super::super::registry::test_governor;
+    use super::super::stamp::TextStamp;
     use super::*;
 
     fn row(text: &str) -> Value {
@@ -166,7 +167,7 @@ mod tests {
         ordinal: i64,
     ) {
         let (prepared, _) = manager
-            .prepare_collection_documents(collection, &[(id, body)], ordinal)
+            .prepare_collection_documents(collection, &[(id, body)], TextStamp::kept(ordinal))
             .expect("prepare");
         manager
             .publish_collection_documents(prepared)
@@ -245,7 +246,7 @@ mod tests {
         );
 
         manager
-            .purge_versions_below(&|collection| (collection == "docs").then_some(15))
+            .purge_versions_below(&|collection| (collection == "docs").then_some(15), i64::MIN)
             .expect("purge below the end");
         assert!(
             manager.lookup_surrogate("a").is_some(),
@@ -253,7 +254,7 @@ mod tests {
         );
 
         manager
-            .purge_versions_below(&|collection| (collection == "docs").then_some(25))
+            .purge_versions_below(&|collection| (collection == "docs").then_some(25), i64::MIN)
             .expect("purge");
         assert!(manager.lookup_surrogate("a").is_none());
     }
@@ -270,13 +271,13 @@ mod tests {
         );
         let surrogate = manager.lookup_surrogate("a").expect("mapped");
         let (delete, _) = manager
-            .prepare_collection_documents("docs", &[("a", None)], nodedb_fts::UNVERSIONED)
+            .prepare_collection_documents("docs", &[("a", None)], TextStamp::UNVERSIONED)
             .expect("prepare delete");
         let (insert, _) = manager
             .prepare_collection_documents(
                 "notes",
                 &[("a", Some(row("beta")))],
-                nodedb_fts::UNVERSIONED,
+                TextStamp::UNVERSIONED,
             )
             .expect("prepare insert");
         manager

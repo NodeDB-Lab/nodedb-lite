@@ -422,7 +422,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 {
                     continue;
                 }
-                db.reindex_documents_local(collection, rows.iter().map(String::as_str))?;
+                // The replay runs at open, before any reader exists.
+                db.reindex_documents_local(
+                    collection,
+                    rows.iter().map(String::as_str),
+                    crate::engine::fts::manager::TextStamp::UNVERSIONED,
+                )?;
             }
             db.fts_state.mark_checkpoint_trusted();
         }

@@ -160,7 +160,7 @@ pub(crate) async fn prepare_block_strict<S: StorageEngine>(
                 engine,
                 &collection,
                 &public_changes,
-                source.ordinal(),
+                source.text_stamp(),
                 false,
             )
             .await?,

@@ -168,21 +168,24 @@ pub(crate) async fn handle_import_snapshot_admitted<S: StorageEngine>(
     collection: &str,
     bytes: &[u8],
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
     let imported = engine
         .crdt
         .lock()
         .map_err(|_| LiteError::LockPoisoned)?
         .import_local_tracked(collection, bytes)?;
     // Re-index the rows the snapshot changed. It is this device's own state,
-    // so nothing is staged for Origin. A snapshot stores no document version.
+    // so nothing is staged for Origin. A snapshot stores no document version,
+    // so its ended text lives until the purge.
+    let stamp = crate::engine::fts::manager::TextStamp::transient(
+        crate::runtime::next_system_ordinal(permit.ordinal_admission()),
+    );
     crate::engine::fts::maintain::reindex_crdt_documents(
         &engine.fts_state,
         &engine.crdt,
         None::<&crate::engine::fts::maintain::FtsOutbound<S>>,
         collection,
         imported.changed_rows.iter().map(String::as_str),
-        nodedb_fts::UNVERSIONED,
+        stamp,
     )?;
     Ok(QueryResult {
         columns: vec![],

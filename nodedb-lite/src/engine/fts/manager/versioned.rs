@@ -7,9 +7,12 @@
 //! tokens, so a read at an earlier cut still matches it. A write at
 //! [`UNVERSIONED`] keeps no history. The logic lives in
 //! `nodedb_fts::history`. This module runs it over a resident index.
+//!
+//! A transient ended version lives until the purge horizon passes the
+//! ordinal that ended it, in a collection of any kind.
 
 use crate::engine::fts::FtsIndexKey;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_fts::StagedView;
 use nodedb_fts::backend::{FtsBackend, FtsHistoryRead, FtsHistoryWrite};
@@ -30,30 +33,77 @@ fn history_doc(key: &FtsIndexKey, surrogate: Surrogate) -> HistoryDoc<'_> {
     }
 }
 
+/// Terms of one document in position order. A posting without positions adds
+/// its term once per occurrence, after the placed tokens.
+#[derive(Default)]
+struct DocTerms<'a> {
+    placed: Vec<(u32, &'a str)>,
+    unplaced: Vec<&'a str>,
+}
+
+impl<'a> DocTerms<'a> {
+    /// Add one posting of `term`: its positions, or `term_freq` unplaced
+    /// copies when it records no positions.
+    fn add(&mut self, term: &'a str, positions: &[u32], term_freq: u32) {
+        if positions.is_empty() {
+            self.unplaced
+                .extend(std::iter::repeat_n(term, term_freq as usize));
+        } else {
+            self.placed.extend(positions.iter().map(|&p| (p, term)));
+        }
+    }
+
+    fn into_tokens(mut self) -> Vec<String> {
+        self.placed.sort_unstable();
+        self.placed
+            .into_iter()
+            .map(|(_, term)| term)
+            .chain(self.unplaced)
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 /// The analyzed tokens `surrogate` holds in index `key`, in position order.
-/// A posting without positions adds its term once per occurrence, after the
-/// placed tokens.
-fn indexed_tokens(idx: &LiteFtsIndex, key: &FtsIndexKey, surrogate: Surrogate) -> Vec<String> {
+pub(super) fn indexed_tokens(
+    idx: &LiteFtsIndex,
+    key: &FtsIndexKey,
+    surrogate: Surrogate,
+) -> Vec<String> {
     idx.memtable()
         .with_scope_postings(0, 0, key.scope(), |postings| {
-            let mut placed: Vec<(u32, &str)> = Vec::new();
-            let mut unplaced: Vec<&str> = Vec::new();
+            let mut terms = DocTerms::default();
             for (term, list) in postings {
                 for posting in list.iter().filter(|p| p.doc_id == surrogate) {
-                    if posting.positions.is_empty() {
-                        let count = posting.term_freq as usize;
-                        unplaced.extend(std::iter::repeat_n(term.as_str(), count));
-                    } else {
-                        placed.extend(posting.positions.iter().map(|&p| (p, term.as_str())));
-                    }
+                    terms.add(term.as_str(), &posting.positions, posting.term_freq);
                 }
             }
-            placed.sort_unstable();
-            placed
+            terms.into_tokens()
+        })
+        .unwrap_or_default()
+}
+
+/// [`indexed_tokens`] for every document index `key` holds, from one pass
+/// over the scope's postings.
+pub(super) fn indexed_tokens_by_surrogate(
+    idx: &LiteFtsIndex,
+    key: &FtsIndexKey,
+) -> HashMap<u32, Vec<String>> {
+    idx.memtable()
+        .with_scope_postings(0, 0, key.scope(), |postings| {
+            let mut by_surrogate: HashMap<u32, DocTerms> = HashMap::new();
+            for (term, list) in postings {
+                for posting in list.iter() {
+                    by_surrogate.entry(posting.doc_id.0).or_default().add(
+                        term.as_str(),
+                        &posting.positions,
+                        posting.term_freq,
+                    );
+                }
+            }
+            by_surrogate
                 .into_iter()
-                .map(|(_, term)| term)
-                .chain(unplaced)
-                .map(str::to_owned)
+                .map(|(surrogate, terms)| (surrogate, terms.into_tokens()))
                 .collect()
         })
         .unwrap_or_default()
@@ -68,16 +118,56 @@ pub(super) fn retract_at(
     surrogate: Surrogate,
     ordinal: i64,
 ) -> Result<(), LiteError> {
-    let held = idx
+    if !holds(collection, idx, key, surrogate)? {
+        return Ok(());
+    }
+    let tokens = if ordinal != UNVERSIONED {
+        indexed_tokens(idx, key, surrogate)
+    } else {
+        Vec::new()
+    };
+    end_and_remove(collection, idx, key, surrogate, ordinal, tokens)
+}
+
+/// [`retract_at`] for a caller that already read the document's `tokens`
+/// from [`indexed_tokens_by_surrogate`]. An unversioned `ordinal` ignores them.
+pub(super) fn retract_with_tokens(
+    collection: &str,
+    idx: &mut LiteFtsIndex,
+    key: &FtsIndexKey,
+    surrogate: Surrogate,
+    ordinal: i64,
+    tokens: Vec<String>,
+) -> Result<(), LiteError> {
+    if !holds(collection, idx, key, surrogate)? {
+        return Ok(());
+    }
+    end_and_remove(collection, idx, key, surrogate, ordinal, tokens)
+}
+
+/// Whether index `key` records a length for `surrogate`.
+fn holds(
+    collection: &str,
+    idx: &LiteFtsIndex,
+    key: &FtsIndexKey,
+    surrogate: Surrogate,
+) -> Result<bool, LiteError> {
+    Ok(idx
         .backend()
         .read_doc_length(0, 0, key.scope(), surrogate)
         .map_err(|e| fts_err(collection, e))?
-        .is_some();
-    if !held {
-        return Ok(());
-    }
+        .is_some())
+}
+
+fn end_and_remove(
+    collection: &str,
+    idx: &mut LiteFtsIndex,
+    key: &FtsIndexKey,
+    surrogate: Surrogate,
+    ordinal: i64,
+    tokens: Vec<String>,
+) -> Result<(), LiteError> {
     if ordinal != UNVERSIONED {
-        let tokens = indexed_tokens(idx, key, surrogate);
         history::end_version(
             idx.backend_mut(),
             history_doc(key, surrogate),
@@ -191,6 +281,36 @@ fn purge_below(collection: &str, idx: &mut LiteFtsIndex, horizon: i64) -> Result
         .map_err(|e| fts_err(collection, e))
 }
 
+/// Drop the ended versions of index `key` that `ends` names as
+/// `(surrogate, ending ordinal)`, and add each dropped document to
+/// `surrogates`. Returns the number of ended versions dropped.
+fn drop_ended(
+    collection: &str,
+    idx: &mut LiteFtsIndex,
+    key: &FtsIndexKey,
+    ends: &[(u32, i64)],
+    surrogates: &mut HashSet<u32>,
+) -> Result<usize, LiteError> {
+    if ends.is_empty() {
+        return Ok(0);
+    }
+    let named: HashSet<(u32, i64)> = ends.iter().copied().collect();
+    let scope = key.scope();
+    let mut dropped = Vec::new();
+    idx.backend()
+        .scan_ended(&mut |row| {
+            if row.index == scope && named.contains(&(row.surrogate.0, row.sys_to)) {
+                surrogates.insert(row.surrogate.0);
+                dropped.push(row.to_key());
+            }
+        })
+        .map_err(|e| fts_err(collection, e))?;
+    idx.backend_mut()
+        .remove_ended(&dropped)
+        .map_err(|e| fts_err(collection, e))?;
+    Ok(dropped.len())
+}
+
 impl FtsCollectionManager {
     /// Every collection with a text index.
     pub(crate) fn text_collections(&self) -> HashSet<String> {
@@ -202,19 +322,30 @@ impl FtsCollectionManager {
 
     /// Drop the text history no retained cut reads. `horizon_of(collection)`
     /// names each collection's horizon, `None` to keep its whole history.
-    /// Returns the number of ended versions dropped.
+    /// Each transient ended version at or below `transient_horizon` drops in
+    /// every collection, and its memory reservation is released. Returns the
+    /// number of ended versions dropped.
     ///
     /// The id of each document whose last history row the purge drops is then
     /// released, unless an index of any collection still holds the document.
     pub(crate) fn purge_versions_below(
         &mut self,
         horizon_of: &dyn Fn(&str) -> Option<i64>,
+        transient_horizon: i64,
     ) -> Result<usize, LiteError> {
         let mut dropped = 0;
         let mut purged = HashSet::new();
         for (key, index) in self.indices.iter_mut() {
             let collection = key.collection();
-            if let Some(horizon) = horizon_of(collection) {
+            let horizon = horizon_of(collection);
+            let through = horizon.map_or(transient_horizon, |h| h.max(transient_horizon));
+            let ends = self
+                .retained
+                .get_mut(key)
+                .map(|lease| lease.take_transient_through(through))
+                .unwrap_or_default();
+            dropped += drop_ended(collection, index, key, &ends, &mut purged)?;
+            if let Some(horizon) = horizon {
                 purged_surrogates(collection, index, horizon, &mut purged)?;
                 dropped += purge_below(collection, index, horizon)?;
             }
@@ -308,8 +439,13 @@ mod tests {
         for collection in ["plain", "kept"] {
             for (round, text) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
                 let ordinal = 10 * (round as i64 + 1);
-                mgr.index_document_fields_at(collection, "d1", &body(text), ordinal)
-                    .expect("index");
+                mgr.index_document_fields_at(
+                    collection,
+                    "d1",
+                    &body(text),
+                    crate::engine::fts::manager::TextStamp::kept(ordinal),
+                )
+                .expect("index");
             }
         }
         let ended_at = |mgr: &FtsCollectionManager, collection: &str, at: i64| {
@@ -323,7 +459,10 @@ mod tests {
         };
         assert!(ended_at(&mgr, "plain", 15));
         let dropped = mgr
-            .purge_versions_below(&|collection| (collection == "plain").then_some(30))
+            .purge_versions_below(
+                &|collection| (collection == "plain").then_some(30),
+                i64::MIN,
+            )
             .expect("purge");
         assert_eq!(dropped, 4, "two ended versions in each plain index");
         assert!(!ended_at(&mgr, "plain", 15), "the plain history is purged");

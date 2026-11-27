@@ -3,6 +3,7 @@
 //! Freeze graph source candidates and history into one owned durable commit.
 
 use crate::engine::crdt::engine::PreparedCrdtUnit;
+use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::index::document::row_value;
 use crate::nodedb::LockExt;
@@ -44,7 +45,8 @@ pub(super) async fn publish<S: StorageEngine>(
                 handles.engine,
                 &collection,
                 &rows,
-                ordinal,
+                // Edge writes store their history versions at `ordinal`.
+                TextStamp::kept(ordinal),
                 sync_enabled,
                 |id| {
                     handles

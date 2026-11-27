@@ -8,6 +8,7 @@ use nodedb_types::Namespace;
 
 use super::{engine::StrictEngine, text_source::decode_text_version};
 use crate::engine::fts::FtsState;
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::index_integration::row_text_fields;
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
@@ -59,10 +60,14 @@ impl<S: StorageEngine> StrictEngine<S> {
                     collection,
                     &id,
                     &row_text_fields(&state.schema.columns, &version.values),
-                    version.system_from,
+                    TextStamp::kept(version.system_from),
                 )?;
             } else {
-                manager.remove_document_fields_at(collection, &id, version.system_to)?;
+                manager.remove_document_fields_at(
+                    collection,
+                    &id,
+                    TextStamp::kept(version.system_to),
+                )?;
             }
         }
         Ok(())

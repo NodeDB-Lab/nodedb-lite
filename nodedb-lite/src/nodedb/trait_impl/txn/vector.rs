@@ -51,7 +51,7 @@ pub(super) struct StagedAttach<'a> {
 fn change_ordinal(state: &BlockState, collection: &str) -> Result<i64, LiteError> {
     let admission = state.ordinal_admission()?;
     Ok(match &state.history {
-        Some(history) if history.keeps_history_of(collection) => history.ordinal_of(collection),
+        Some(history) if history.keeps_history_of(collection) => history.ordinal(),
         Some(_) | None => next_system_ordinal(admission),
     })
 }

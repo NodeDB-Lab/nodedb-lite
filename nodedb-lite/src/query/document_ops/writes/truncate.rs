@@ -53,7 +53,6 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
             permit.ordinal_admission(),
             collection,
         )?;
-        let bitemporal = source.schema().bitemporal;
         source.delete_all().await?;
         commit_strict_unit(
             engine,
@@ -64,9 +63,6 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
             StrictVectorWrites::Clear,
         )
         .await?;
-        if !bitemporal {
-            clear_text(engine, collection, None)?;
-        }
         clear_spatial(engine, collection)?;
         return Ok(truncated());
     }
@@ -101,32 +97,6 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     source.with_publication(publications).execute().await?;
     clear_spatial(engine, collection)?;
     Ok(truncated())
-}
-
-/// Remove the text entries of a truncated collection.
-///
-/// `closed` names each truncated document and the ordinal its history closes
-/// at. Each text then ends at that ordinal, so a text search at an earlier
-/// cut still finds it. `None` drops every posting of the collection.
-fn clear_text<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    closed: Option<(&[String], i64)>,
-) -> Result<(), LiteError> {
-    let mut manager = engine
-        .fts_state
-        .manager
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?;
-    match closed {
-        Some((ids, ordinal)) => {
-            for id in ids {
-                manager.remove_document_fields_at(collection, id, ordinal)?;
-            }
-        }
-        None => manager.remove_collection_postings(collection)?,
-    }
-    manager.ensure_declaration_indices()
 }
 
 #[cfg(test)]

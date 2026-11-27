@@ -25,6 +25,7 @@ pub mod search;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
+mod stamp;
 mod versioned;
 
 pub(crate) use block::{BlockDocuments, BlockSearch};
@@ -37,3 +38,4 @@ pub(crate) use registry::resident_index;
 pub(crate) use registry::test_governor;
 pub use registry::{FtsCollectionManager, FtsResult, index_key};
 pub(crate) use replacement::CollectionReplacement;
+pub(crate) use stamp::TextStamp;

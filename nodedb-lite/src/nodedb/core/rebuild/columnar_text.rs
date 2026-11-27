@@ -2,6 +2,8 @@
 
 //! Legacy automatic columnar text and system geohash recovery.
 
+use crate::engine::fts::manager::TextStamp;
+use crate::engine::index_integration::GeohashRow;
 use crate::{error::LiteError, nodedb::core::types::NodeDbLite, storage::engine::StorageEngine};
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -20,15 +22,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     &schema.columns,
                     &values,
                     &self.fts_state.manager,
+                    TextStamp::UNVERSIONED,
                 )?;
                 crate::engine::index_integration::index_geohash(
-                    &collection,
-                    &row_id,
-                    &schema,
-                    profile.as_ref(),
-                    &values,
+                    GeohashRow {
+                        collection: &collection,
+                        row_id: &row_id,
+                        schema: &schema,
+                        profile: profile.as_ref(),
+                        values: &values,
+                    },
                     &self.fts_state.manager,
                     &crs,
+                    TextStamp::UNVERSIONED,
                 )?;
             }
         }

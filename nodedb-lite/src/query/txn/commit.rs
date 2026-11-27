@@ -128,7 +128,9 @@ pub(super) async fn publish<S: StorageEngine>(
         changed |= stage_vector_primary(engine, &mut merged, group, vectors).await?;
     }
     if !truncates.is_empty() {
-        super::truncate::commit::prepare(engine, &mut merged, &truncates).await?;
+        // A truncate stores no text history, so its ended text lives until the purge.
+        let stamp = crate::engine::fts::manager::TextStamp::transient(history.ordinal());
+        super::truncate::commit::prepare(engine, &mut merged, &truncates, stamp).await?;
         changed = true;
     }
     let mut labels = Vec::new();

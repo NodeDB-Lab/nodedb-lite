@@ -9,7 +9,8 @@
 //!   candidate that joins the batch;
 //! - one publication clears the marked overlays. Every publication of the
 //!   batch publishes before its derived changes, so the block's own text
-//!   for rows it wrote after the truncate lands on the cleared index.
+//!   for rows it wrote after the truncate lands on the cleared index. Each
+//!   cleared text ends at the block's stamp and lives until the purge.
 //!
 //! After the batch is durable, the retired columnar segments lose their
 //! bytes and each `RESTART IDENTITY` sequence restarts.
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::FtsState;
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::spatial::SpatialIndexManager;
 use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
 use crate::error::LiteError;
@@ -40,11 +42,12 @@ pub(crate) struct Retired {
     pub(crate) lease: Arc<OwnedMutexGuard<()>>,
 }
 
-/// Join the batch parts of `truncates` to `merged`.
+/// Join the batch parts of `truncates` to `merged`. Each cleared text ends at `stamp`.
 pub(crate) async fn prepare<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     merged: &mut OwnedSourceCommit<S, Vec<AnyPublication>>,
     truncates: &BTreeMap<String, TruncateMarker>,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
     if truncates.is_empty() {
         return Ok(());
@@ -84,6 +87,7 @@ pub(crate) async fn prepare<S: StorageEngine>(
             outbound: engine.spatial_outbound.clone(),
             fts: Arc::clone(&engine.fts_state),
             clears,
+            stamp,
             storage: PhantomData::<fn() -> S>,
         }));
     }
@@ -123,6 +127,8 @@ struct OverlayClear<S: StorageEngine> {
     outbound: Option<Arc<crate::sync::SpatialOutbound<S>>>,
     fts: Arc<FtsState>,
     clears: Vec<(String, Overlays)>,
+    /// The stamp each cleared text ends at.
+    stamp: TextStamp,
     /// The storage engine of the outbound queue, named on every target.
     storage: PhantomData<fn() -> S>,
 }
@@ -135,6 +141,7 @@ impl<S: StorageEngine> PreparedSourcePublication for OverlayClear<S> {
             outbound,
             fts,
             clears,
+            stamp,
             storage: _,
         } = self;
         {
@@ -157,15 +164,15 @@ impl<S: StorageEngine> PreparedSourcePublication for OverlayClear<S> {
             return;
         }
         let mut manager = fts.manager.lock_or_recover();
-        // Each collection's postings leave even when an earlier id release fails.
+        // Each collection's text ends even when an earlier one fails.
         let mut released: Result<(), LiteError> = Ok(());
         for collection in text {
-            let cleared = manager.remove_collection_postings(collection);
+            let cleared = manager.end_collection_text(collection, stamp);
             released = released.and(cleared);
         }
         // The batch is durable and marked the text checkpoint incomplete, so
         // a reopen rebuilds the index. The live index must not serve meanwhile.
-        if let Err(error) = released.and_then(|()| manager.ensure_declaration_indices()) {
+        if let Err(error) = released {
             drop(manager);
             fts.commits.fence(format!(
                 "a committed TRUNCATE could not clear or restore its text indexes: {error}"

@@ -55,6 +55,7 @@ mod tests {
 
     use super::super::index_key;
     use super::super::registry::test_governor;
+    use super::super::stamp::TextStamp;
     use super::super::versioned::cut_view_at;
     use super::*;
 
@@ -88,16 +89,21 @@ mod tests {
         let first = fields(&[("title", "alpha"), ("body", "beta")]);
         let second = fields(&[("title", "gamma"), ("body", "delta")]);
         manager
-            .index_document_fields_at("docs", "a", &first, 10)
+            .index_document_fields_at("docs", "a", &first, TextStamp::kept(10))
             .expect("index");
         manager
-            .index_document_fields_at("docs", "a", &second, 20)
+            .index_document_fields_at("docs", "a", &second, TextStamp::kept(20))
             .expect("update");
         manager
             .index_field("docs", "_geohash", "a", "u4pruy")
             .expect("geohash");
         manager
-            .index_document_fields_at("docs", "b", &fields(&[("title", "gamma")]), 10)
+            .index_document_fields_at(
+                "docs",
+                "b",
+                &fields(&[("title", "gamma")]),
+                TextStamp::kept(10),
+            )
             .expect("neighbor");
         let surrogate = manager.lookup_surrogate("a").expect("mapped");
         for field in ["", "title", "body"] {
@@ -139,10 +145,20 @@ mod tests {
     fn a_purge_keeps_the_id_another_collection_holds() {
         let mut manager = FtsCollectionManager::new(test_governor());
         manager
-            .index_document_fields_at("docs", "a", &fields(&[("body", "alpha")]), 10)
+            .index_document_fields_at(
+                "docs",
+                "a",
+                &fields(&[("body", "alpha")]),
+                TextStamp::kept(10),
+            )
             .expect("docs");
         manager
-            .index_document_fields_at("notes", "a", &fields(&[("body", "beta")]), 10)
+            .index_document_fields_at(
+                "notes",
+                "a",
+                &fields(&[("body", "beta")]),
+                TextStamp::kept(10),
+            )
             .expect("notes");
         let surrogate = manager.lookup_surrogate("a");
 
@@ -165,7 +181,12 @@ mod tests {
     fn an_abandoned_purge_changes_nothing() {
         let mut manager = FtsCollectionManager::new(test_governor());
         manager
-            .index_document_fields_at("docs", "a", &fields(&[("body", "alpha")]), 10)
+            .index_document_fields_at(
+                "docs",
+                "a",
+                &fields(&[("body", "alpha")]),
+                TextStamp::kept(10),
+            )
             .expect("index");
         drop(manager.purge_document("docs", "a").expect("stage"));
         assert_eq!(hits(&manager, "docs", "", "alpha"), 1);

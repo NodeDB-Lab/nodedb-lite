@@ -270,12 +270,20 @@ async fn released_surrogates_round_trip_as_gaps() {
     for (id, text) in [("a", "alpha"), ("b", "beta"), ("c", "gamma")] {
         let body = Value::Object(HashMap::from([("body".into(), Value::String(text.into()))]));
         let (prepared, _) = manager
-            .prepare_collection_documents("docs", &[(id, Some(body))], nodedb_fts::UNVERSIONED)
+            .prepare_collection_documents(
+                "docs",
+                &[(id, Some(body))],
+                crate::engine::fts::manager::TextStamp::UNVERSIONED,
+            )
             .unwrap();
         manager.publish_collection_documents(prepared).unwrap();
     }
     let (prepared, _) = manager
-        .prepare_collection_documents("docs", &[("b", None)], nodedb_fts::UNVERSIONED)
+        .prepare_collection_documents(
+            "docs",
+            &[("b", None)],
+            crate::engine::fts::manager::TextStamp::UNVERSIONED,
+        )
         .unwrap();
     manager.publish_collection_documents(prepared).unwrap();
     capture(&storage, &manager).await;
@@ -314,7 +322,11 @@ async fn released_surrogates_round_trip_as_gaps() {
         Value::String("beta".into()),
     )]));
     let (prepared, _) = reopened
-        .prepare_collection_documents("docs", &[("b", Some(body))], nodedb_fts::UNVERSIONED)
+        .prepare_collection_documents(
+            "docs",
+            &[("b", Some(body))],
+            crate::engine::fts::manager::TextStamp::UNVERSIONED,
+        )
         .unwrap();
     reopened.publish_collection_documents(prepared).unwrap();
     let (_, ids, next) = reopened.checkpoint_data();
@@ -364,7 +376,11 @@ async fn an_id_held_only_by_history_leaves_on_restore() {
         ("ended", None, 20),
     ] {
         let (prepared, _) = manager
-            .prepare_collection_documents("docs", &[(id, row)], ordinal)
+            .prepare_collection_documents(
+                "docs",
+                &[(id, row)],
+                crate::engine::fts::manager::TextStamp::kept(ordinal),
+            )
             .unwrap();
         manager.publish_collection_documents(prepared).unwrap();
     }

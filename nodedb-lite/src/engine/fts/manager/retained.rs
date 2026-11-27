@@ -7,14 +7,25 @@ use crate::engine::fts::LiteFtsIndex;
 use crate::error::LiteError;
 use nodedb_mem::{EngineId, MemoryGovernor, ReservationToken, ScopedMemory};
 use nodedb_types::{DatabaseId, Surrogate, TenantId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+use super::stamp::TextStamp;
+
+/// One ended version a write keeps only until the purge horizon passes it.
+struct TransientEnd {
+    surrogate: u32,
+    /// The history bytes of the version. The purge that drops it releases them.
+    _memory: Option<ReservationToken>,
+}
 
 #[derive(Default)]
 pub(super) struct RetainedIndex {
     chunks: Vec<ReservationToken>,
     dense_slots: usize,
     row_estimated_bytes: HashMap<u32, usize>,
+    /// Transient ended versions by the ordinal that ended them.
+    transient: BTreeMap<i64, Vec<TransientEnd>>,
 }
 
 fn memory(governor: Arc<MemoryGovernor>) -> ScopedMemory {
@@ -50,6 +61,15 @@ fn estimate_row(key: &FtsIndexKey, tokens: &[String]) -> Result<usize, LiteError
     })
 }
 
+/// Add the 512 bytes of the ended row to occurrence bytes. No occurrences add nothing.
+fn with_ended_row(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes.saturating_add(512)
+    }
+}
+
 /// Bytes the text `surrogate` holds in index `key` add to its history when they end.
 ///
 /// Each occurrence costs as a live posting does, plus 512 bytes for the ended row.
@@ -73,11 +93,34 @@ pub(super) fn history_bytes_in(
             bytes
         })
         .unwrap_or_default();
-    if bytes == 0 {
-        0
-    } else {
-        bytes.saturating_add(512)
+    with_ended_row(bytes)
+}
+
+/// [`history_bytes_in`] for every document `index` holds under `key`, from
+/// one pass over the scope's postings. A document the map lacks adds nothing.
+pub(super) fn history_bytes_by_surrogate(
+    key: &FtsIndexKey,
+    index: &LiteFtsIndex,
+) -> HashMap<u32, usize> {
+    let mut by_surrogate = index
+        .memtable()
+        .with_scope_postings(0, 0, key.scope(), |postings| {
+            let mut by_surrogate: HashMap<u32, usize> = HashMap::new();
+            for (term, list) in postings {
+                let cost = occurrence_cost(key.name_bytes(), term.len()).unwrap_or(usize::MAX);
+                for posting in list.iter() {
+                    let occurrences = posting.positions.len().max(posting.term_freq as usize);
+                    let bytes = by_surrogate.entry(posting.doc_id.0).or_default();
+                    *bytes = bytes.saturating_add(cost.saturating_mul(occurrences));
+                }
+            }
+            by_surrogate
+        })
+        .unwrap_or_default();
+    for bytes in by_surrogate.values_mut() {
+        *bytes = with_ended_row(*bytes);
     }
+    by_surrogate
 }
 
 /// [`history_bytes_in`] for text a statement staged as `tokens`.
@@ -85,11 +128,7 @@ pub(super) fn history_bytes_of(key: &FtsIndexKey, tokens: &[String]) -> usize {
     let bytes = tokens.iter().fold(0usize, |bytes, token| {
         bytes.saturating_add(occurrence_cost(key.name_bytes(), token.len()).unwrap_or(usize::MAX))
     });
-    if bytes == 0 {
-        0
-    } else {
-        bytes.saturating_add(512)
-    }
+    with_ended_row(bytes)
 }
 
 fn reserve_history_bytes(
@@ -174,6 +213,8 @@ pub(super) struct LeaseGrowth {
     dense_slots: usize,
     /// Row estimates the staged writes set.
     rows: HashMap<u32, usize>,
+    /// Transient ended versions the staged writes add, with their ending ordinal.
+    transient: Vec<(i64, TransientEnd)>,
 }
 
 impl LeaseGrowth {
@@ -195,15 +236,32 @@ impl LeaseGrowth {
         Ok(())
     }
 
-    /// Reserve `bytes` of history a staged retraction keeps.
-    pub(super) fn reserve_history(
+    /// Reserve `bytes` of history a staged retraction of `surrogate` at
+    /// `stamp` ends. An unversioned stamp, or zero bytes, ends nothing and
+    /// reserves nothing.
+    pub(super) fn reserve_ended(
         &mut self,
         governor: Arc<MemoryGovernor>,
         key: &FtsIndexKey,
+        surrogate: Surrogate,
         bytes: usize,
+        stamp: TextStamp,
     ) -> Result<(), LiteError> {
-        self.chunks
-            .extend(reserve_history_bytes(governor, key, bytes)?);
+        if !stamp.is_versioned() || bytes == 0 {
+            return Ok(());
+        }
+        let memory = reserve_history_bytes(governor, key, bytes)?;
+        if stamp.keep_history {
+            self.chunks.extend(memory);
+        } else {
+            self.transient.push((
+                stamp.ordinal,
+                TransientEnd {
+                    surrogate: surrogate.0,
+                    _memory: memory,
+                },
+            ));
+        }
         Ok(())
     }
 
@@ -248,6 +306,9 @@ impl RetainedIndex {
         self.chunks.extend(growth.chunks);
         self.dense_slots = self.dense_slots.max(growth.dense_slots);
         self.row_estimated_bytes.extend(growth.rows);
+        for (ordinal, end) in growth.transient {
+            self.transient.entry(ordinal).or_default().push(end);
+        }
     }
 
     pub(super) fn reserve_history(
@@ -261,6 +322,70 @@ impl RetainedIndex {
         self.chunks
             .extend(reserve_history_bytes(governor, key, bytes)?);
         Ok(())
+    }
+
+    /// Reserve the history the text `surrogate` holds in `index` adds when a
+    /// write at `stamp` ends it. An unversioned stamp, or a document the
+    /// index does not hold, reserves nothing.
+    pub(super) fn reserve_ended(
+        &mut self,
+        governor: Arc<MemoryGovernor>,
+        key: &FtsIndexKey,
+        index: &LiteFtsIndex,
+        surrogate: Surrogate,
+        stamp: TextStamp,
+    ) -> Result<(), LiteError> {
+        if !stamp.is_versioned() {
+            return Ok(());
+        }
+        let bytes = history_bytes_in(key, index, surrogate);
+        self.reserve_ended_bytes(governor, key, surrogate, bytes, stamp)
+    }
+
+    /// [`Self::reserve_ended`] for history `bytes` the caller already priced,
+    /// as [`history_bytes_in`] or [`history_bytes_by_surrogate`] returns them.
+    pub(super) fn reserve_ended_bytes(
+        &mut self,
+        governor: Arc<MemoryGovernor>,
+        key: &FtsIndexKey,
+        surrogate: Surrogate,
+        bytes: usize,
+        stamp: TextStamp,
+    ) -> Result<(), LiteError> {
+        if !stamp.is_versioned() {
+            return Ok(());
+        }
+        if stamp.keep_history {
+            self.chunks
+                .extend(reserve_history_bytes(governor, key, bytes)?);
+            return Ok(());
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        let memory = reserve_history_bytes(governor, key, bytes)?;
+        self.transient
+            .entry(stamp.ordinal)
+            .or_default()
+            .push(TransientEnd {
+                surrogate: surrogate.0,
+                _memory: memory,
+            });
+        Ok(())
+    }
+
+    /// Take every transient ended version ended at or below `horizon`, and
+    /// release its memory. Returns each version as `(surrogate, ending ordinal)`.
+    pub(super) fn take_transient_through(&mut self, horizon: i64) -> Vec<(u32, i64)> {
+        let kept = match horizon.checked_add(1) {
+            Some(above) => self.transient.split_off(&above),
+            None => BTreeMap::new(),
+        };
+        let taken = std::mem::replace(&mut self.transient, kept);
+        taken
+            .into_iter()
+            .flat_map(|(ordinal, ends)| ends.into_iter().map(move |end| (end.surrogate, ordinal)))
+            .collect()
     }
 
     pub(super) fn reserve_base(
@@ -328,6 +453,7 @@ impl RetainedIndex {
             chunks: vec![memory(governor).charge(bytes)],
             dense_slots,
             row_estimated_bytes,
+            transient: BTreeMap::new(),
         }
     }
 }

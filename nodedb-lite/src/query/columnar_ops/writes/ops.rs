@@ -8,6 +8,7 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -145,7 +146,13 @@ pub(crate) async fn insert<S: StorageEngine>(
         .await?;
     let affected = inserted_rows.len() as u64;
 
-    index_columnar_rows(engine, collection, inserted_rows.iter().map(Vec::as_slice))?;
+    // Columnar text keeps no history. The statement's text stamps its first ordinal.
+    index_columnar_rows(
+        engine,
+        collection,
+        inserted_rows.iter().map(Vec::as_slice),
+        TextStamp::transient(first_stamp),
+    )?;
     Ok((
         QueryResult {
             columns: Vec::new(),
@@ -240,7 +247,12 @@ pub(crate) async fn update<S: StorageEngine>(
         .columnar
         .update_durable_batch(collection, pending, stamp)
         .await?;
-    index_columnar_rows(engine, collection, written.iter().map(Vec::as_slice))?;
+    index_columnar_rows(
+        engine,
+        collection,
+        written.iter().map(Vec::as_slice),
+        TextStamp::transient(stamp),
+    )?;
     let affected = written.len() as u64;
 
     Ok(QueryResult {
@@ -315,7 +327,7 @@ pub(crate) async fn delete<S: StorageEngine>(
         .columnar
         .delete_durable_batch(collection, pks_to_delete, stamp)
         .await?;
-    remove_columnar_rows(engine, collection, &removed)?;
+    remove_columnar_rows(engine, collection, &removed, TextStamp::transient(stamp))?;
     let affected = removed.len() as u64;
 
     Ok(QueryResult {

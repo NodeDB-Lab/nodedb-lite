@@ -272,6 +272,7 @@ mod tests {
     use nodedb_types::value::Value;
 
     use super::super::registry::test_governor;
+    use super::super::stamp::TextStamp;
     use super::{CutScope, FtsCollectionManager};
 
     fn body(text: &str) -> HashMap<String, Value> {
@@ -288,15 +289,15 @@ mod tests {
     /// from 30. `d3` holds "alpha" from 5 to 25.
     fn history() -> FtsCollectionManager {
         let mut mgr = FtsCollectionManager::new(test_governor());
-        mgr.index_document_fields_at("c", "d3", &body("alpha"), 5)
+        mgr.index_document_fields_at("c", "d3", &body("alpha"), TextStamp::kept(5))
             .expect("index");
-        mgr.index_document_fields_at("c", "d1", &body("alpha"), 10)
+        mgr.index_document_fields_at("c", "d1", &body("alpha"), TextStamp::kept(10))
             .expect("index");
-        mgr.index_document_fields_at("c", "d1", &body("beta"), 20)
+        mgr.index_document_fields_at("c", "d1", &body("beta"), TextStamp::kept(20))
             .expect("index");
-        mgr.remove_document_fields_at("c", "d3", 25)
+        mgr.remove_document_fields_at("c", "d3", TextStamp::kept(25))
             .expect("remove");
-        mgr.index_document_fields_at("c", "d2", &body("alpha"), 30)
+        mgr.index_document_fields_at("c", "d2", &body("alpha"), TextStamp::kept(30))
             .expect("index");
         mgr
     }
@@ -362,9 +363,9 @@ mod tests {
     #[test]
     fn a_phrase_at_a_cut_matches_an_ended_version() {
         let mut mgr = FtsCollectionManager::new(test_governor());
-        mgr.index_document_fields_at("c", "d1", &body("quick brown fox"), 10)
+        mgr.index_document_fields_at("c", "d1", &body("quick brown fox"), TextStamp::kept(10))
             .expect("index");
-        mgr.index_document_fields_at("c", "d1", &body("slow green turtle"), 20)
+        mgr.index_document_fields_at("c", "d1", &body("slow green turtle"), TextStamp::kept(20))
             .expect("index");
         let allowed = HashSet::from(["d1".to_owned()]);
         let phrase = |words: &[&str], t: i64| {

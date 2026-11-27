@@ -15,6 +15,7 @@ use nodedb_types::Value;
 
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
+use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
 use crate::nodedb::lock_ext::LockExt;
@@ -50,20 +51,19 @@ impl<S> FtsOutbound<S> {
 /// with no indexable string field stages a removal.
 /// Source and local index changes precede outbound Backpressure. Errors do not roll them back.
 ///
-/// The write runs at system-time ordinal `ordinal`: the version ordinal of
-/// a bitemporal document write, [`UNVERSIONED`] for any other write.
+/// The write runs at `stamp`.
 pub(crate) fn index_document<S: StorageEngine>(
     fts: &FtsState,
     outbound: Option<&FtsOutbound<S>>,
     collection: &str,
     doc_id: &str,
     fields: &HashMap<String, Value>,
-    ordinal: i64,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
     let pairs = fts
         .manager
         .lock_or_recover()
-        .index_document_fields_at(collection, doc_id, fields, ordinal)?;
+        .index_document_fields_at(collection, doc_id, fields, stamp)?;
     if let Some(q) = outbound {
         if pairs.is_empty() {
             q.stage_delete(collection, doc_id)?;
@@ -78,18 +78,17 @@ pub(crate) fn index_document<S: StorageEngine>(
 /// removal on `outbound`.
 /// Source and local index changes precede outbound Backpressure. Errors do not roll them back.
 ///
-/// The removal runs at system-time ordinal `ordinal`, as
-/// [`index_document`] runs.
+/// The removal runs at `stamp`, as [`index_document`] runs.
 pub(crate) fn remove_document<S: StorageEngine>(
     fts: &FtsState,
     outbound: Option<&FtsOutbound<S>>,
     collection: &str,
     doc_id: &str,
-    ordinal: i64,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
     fts.manager
         .lock_or_recover()
-        .remove_document_fields_at(collection, doc_id, ordinal)?;
+        .remove_document_fields_at(collection, doc_id, stamp)?;
     if let Some(q) = outbound {
         q.stage_delete(collection, doc_id)?;
     }
@@ -101,15 +100,14 @@ pub(crate) fn remove_document<S: StorageEngine>(
 /// removed.
 ///
 /// System collections (`__` prefix) carry no text index, as in the
-/// cold-start rebuild. The writes run at system-time ordinal `ordinal`, as
-/// [`index_document`] runs.
+/// cold-start rebuild. The writes run at `stamp`, as [`index_document`] runs.
 pub(crate) fn reindex_crdt_documents<'a, S: StorageEngine>(
     fts: &FtsState,
     crdt: &Mutex<CrdtEngine>,
     outbound: Option<&FtsOutbound<S>>,
     collection: &str,
     doc_ids: impl IntoIterator<Item = &'a str>,
-    ordinal: i64,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
     if collection.starts_with("__") {
         return Ok(());
@@ -121,8 +119,8 @@ pub(crate) fn reindex_crdt_documents<'a, S: StorageEngine>(
             .map(|loro_val| loro_value_to_document(doc_id, &loro_val).map(|doc| doc.fields))
             .transpose()?;
         match current {
-            Some(fields) => index_document(fts, outbound, collection, doc_id, &fields, ordinal)?,
-            None => remove_document(fts, outbound, collection, doc_id, ordinal)?,
+            Some(fields) => index_document(fts, outbound, collection, doc_id, &fields, stamp)?,
+            None => remove_document(fts, outbound, collection, doc_id, stamp)?,
         }
     }
     Ok(())
@@ -132,7 +130,6 @@ pub(crate) fn reindex_crdt_documents<'a, S: StorageEngine>(
 mod tests {
     use super::*;
     use crate::storage::pagedb_storage::PagedbStorageMem;
-    use nodedb_fts::UNVERSIONED;
     use std::sync::Arc;
 
     async fn outbound() -> FtsOutbound<PagedbStorageMem> {
@@ -153,7 +150,15 @@ mod tests {
             ("body".to_owned(), Value::String("alpha beta".into())),
             ("rank".to_owned(), Value::Integer(3)),
         ]);
-        index_document(&fts, Some(&q), "docs", "d1", &fields, UNVERSIONED).unwrap();
+        index_document(
+            &fts,
+            Some(&q),
+            "docs",
+            "d1",
+            &fields,
+            TextStamp::UNVERSIONED,
+        )
+        .unwrap();
         q.flush_staging().await.unwrap();
 
         let indexes = q.drain_indexes(10).await.unwrap();
@@ -173,7 +178,15 @@ mod tests {
         let fts = state();
         let q = outbound().await;
         let fields = HashMap::from([("rank".to_owned(), Value::Integer(3))]);
-        index_document(&fts, Some(&q), "docs", "d1", &fields, UNVERSIONED).unwrap();
+        index_document(
+            &fts,
+            Some(&q),
+            "docs",
+            "d1",
+            &fields,
+            TextStamp::UNVERSIONED,
+        )
+        .unwrap();
         q.flush_staging().await.unwrap();
 
         assert_eq!(q.pending_index_count().await.unwrap(), 0);

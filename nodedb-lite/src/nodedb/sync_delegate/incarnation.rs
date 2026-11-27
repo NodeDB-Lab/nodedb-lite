@@ -145,8 +145,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .forget_collection(collection)
                 .map_err(NodeDbError::from)?;
             self.refresh_remote_edge_index(collection)?;
-            self.reindex_documents_local(collection, forgotten.doc_ids.iter().map(String::as_str))
-                .map_err(NodeDbError::from)?;
+            // The forgotten rows store no document version, so their text keeps no history.
+            let stamp = crate::engine::fts::manager::TextStamp::transient(
+                crate::runtime::next_system_ordinal(guard.ordinal_admission()),
+            );
+            self.reindex_documents_local(
+                collection,
+                forgotten.doc_ids.iter().map(String::as_str),
+                stamp,
+            )
+            .map_err(NodeDbError::from)?;
             self.flush_admitted(guard.permit()).await?;
             Ok(forgotten.mutation_ids.len())
         }

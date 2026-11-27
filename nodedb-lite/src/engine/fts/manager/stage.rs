@@ -10,7 +10,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nodedb_fts::UNVERSIONED;
 use nodedb_fts::backend::FtsBackend;
 use nodedb_types::{Surrogate, Value};
 
@@ -19,6 +18,7 @@ use super::registry::{
     FtsCollectionManager, fts_err, index_key, key_of_collection, resident_index,
 };
 use super::retained::{LeaseGrowth, history_bytes_in, history_bytes_of};
+use super::stamp::TextStamp;
 use crate::engine::fts::catalog::SearchDeclaration;
 use crate::engine::fts::{FtsIndexKey, LiteFtsIndex};
 use crate::error::LiteError;
@@ -123,48 +123,48 @@ impl<'m> Stage<'m> {
         }
     }
 
-    /// Stage a live version of `surrogate` at `ordinal`: its text replaces the
-    /// document's text in every index, and the replaced text ends at `ordinal`.
+    /// Stage a live version of `surrogate` at `stamp`: its text replaces the
+    /// document's text in every index, and the replaced text ends at the stamp.
     pub(super) fn index_version(
         &mut self,
         surrogate: Surrogate,
         fields: &HashMap<String, Value>,
-        ordinal: i64,
+        stamp: TextStamp,
     ) -> Result<(), LiteError> {
         let texts = super::fields::selected_texts(fields, self.declaration);
         let whole = super::fields::joined_text(&texts);
-        self.index_text("", surrogate, &whole, ordinal)?;
+        self.index_text("", surrogate, &whole, stamp)?;
         let mut written: HashSet<FtsIndexKey> = HashSet::from([index_key(&self.collection, "")]);
         for (field, text) in texts {
             if !field.is_empty() {
-                self.index_text(field, surrogate, text, ordinal)?;
+                self.index_text(field, surrogate, text, stamp)?;
                 written.insert(index_key(&self.collection, field));
             }
         }
-        self.retract_except(surrogate, &written, ordinal)
+        self.retract_except(surrogate, &written, stamp)
     }
 
-    /// Stage a tombstone of `surrogate` at `ordinal`: its text ends there in every index.
+    /// Stage a tombstone of `surrogate` at `stamp`: its text ends there in every index.
     pub(super) fn remove_version(
         &mut self,
         surrogate: Surrogate,
-        ordinal: i64,
+        stamp: TextStamp,
     ) -> Result<(), LiteError> {
-        self.retract_except(surrogate, &HashSet::new(), ordinal)
+        self.retract_except(surrogate, &HashSet::new(), stamp)
     }
 
-    /// Stage `text` as the text of `surrogate` in the `field` index at `ordinal`.
+    /// Stage `text` as the text of `surrogate` in the `field` index at `stamp`.
     /// Empty text ends the document's text there.
     pub(super) fn index_text(
         &mut self,
         field: &str,
         surrogate: Surrogate,
         text: &str,
-        ordinal: i64,
+        stamp: TextStamp,
     ) -> Result<(), LiteError> {
         let key = index_key(&self.collection, field);
         if text.is_empty() {
-            return self.retract(key, surrogate, ordinal);
+            return self.retract(key, surrogate, stamp);
         }
         self.ensure_index(&key)?;
         let tokens = self
@@ -186,52 +186,59 @@ impl<'m> Stage<'m> {
             surrogate,
             &tokens,
         )?;
-        if ordinal != UNVERSIONED {
-            growth.reserve_history(governor, &key, history)?;
-        }
+        growth.reserve_ended(governor, &key, surrogate, history, stamp)?;
         self.held
             .insert((key.clone(), surrogate.0), history_bytes_of(&key, &tokens));
         self.steps.push(TextStep {
             key,
             surrogate,
-            change: StepChange::Write { tokens, ordinal },
+            change: StepChange::Write {
+                tokens,
+                ordinal: stamp.ordinal,
+            },
         });
         Ok(())
     }
 
-    /// End the text of `surrogate` at `ordinal` in every index outside `kept`.
+    /// End the text of `surrogate` at `stamp` in every index outside `kept`.
     fn retract_except(
         &mut self,
         surrogate: Surrogate,
         kept: &HashSet<FtsIndexKey>,
-        ordinal: i64,
+        stamp: TextStamp,
     ) -> Result<(), LiteError> {
         for key in self.collection_keys() {
             if !kept.contains(&key) {
-                self.retract(key, surrogate, ordinal)?;
+                self.retract(key, surrogate, stamp)?;
             }
         }
         Ok(())
     }
 
-    /// Stage the end of `surrogate`'s text in `key` at `ordinal`. A document the index
+    /// Stage the end of `surrogate`'s text in `key` at `stamp`. A document the index
     /// does not hold stages nothing.
     fn retract(
         &mut self,
         key: FtsIndexKey,
         surrogate: Surrogate,
-        ordinal: i64,
+        stamp: TextStamp,
     ) -> Result<(), LiteError> {
         if !self.holds(&key, surrogate)? {
             return Ok(());
         }
-        if ordinal != UNVERSIONED {
+        if stamp.is_versioned() {
             let history = self.held_history(&key, surrogate)?;
             let manager = self.manager;
             self.growth
                 .entry(key.clone())
                 .or_insert_with(|| LeaseGrowth::over(manager.retained.get(&key)))
-                .reserve_history(Arc::clone(&manager.governor), &key, history)?;
+                .reserve_ended(
+                    Arc::clone(&manager.governor),
+                    &key,
+                    surrogate,
+                    history,
+                    stamp,
+                )?;
         }
         self.held.insert((key.clone(), surrogate.0), 0);
         self.steps.push(TextStep {
@@ -239,7 +246,7 @@ impl<'m> Stage<'m> {
             surrogate,
             change: StepChange::Write {
                 tokens: Vec::new(),
-                ordinal,
+                ordinal: stamp.ordinal,
             },
         });
         Ok(())

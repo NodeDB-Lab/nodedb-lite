@@ -9,8 +9,10 @@ use loro::VersionVector;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 /// Parse a JSON `{"<peer_hex>": counter}` object into a Loro `VersionVector`.
@@ -186,7 +188,6 @@ pub(crate) async fn handle_restore_to_version_admitted<S: StorageEngine>(
     document_id: &str,
     target_version_json: &str,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
     let vv = parse_version_vector(target_version_json)?;
 
     let delta_bytes = {
@@ -198,7 +199,9 @@ pub(crate) async fn handle_restore_to_version_admitted<S: StorageEngine>(
         crdt.restore_to_version(collection, document_id, &vv)?
     };
     // The restore is a local write: the text index follows the restored row.
-    crate::query::text_index::reindex_documents(engine, collection, [document_id])?;
+    // It stores no document version, so its ended text lives until the purge.
+    let stamp = TextStamp::transient(next_system_ordinal(permit.ordinal_admission()));
+    crate::query::text_index::reindex_documents(engine, collection, [document_id], stamp)?;
 
     Ok(QueryResult {
         columns: vec!["delta_bytes".to_string()],

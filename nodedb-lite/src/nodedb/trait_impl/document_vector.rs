@@ -108,7 +108,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     let mutation = VectorSourceMutation::Upsert {
                         document_id: id.to_owned(),
                         vector: embedding.to_vec(),
-                        ordinal: history.ordinal_of(vector_collection),
+                        ordinal: history.ordinal(),
                     };
                     Some(
                         PreparedVectorSource::prepare(

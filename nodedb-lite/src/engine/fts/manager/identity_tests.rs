@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::index_key;
-use super::{CutScope, FtsCollectionManager, test_governor};
+use super::{CutScope, FtsCollectionManager, TextStamp, test_governor};
 use nodedb_types::{Value, text_search::TextSearchParams};
 use std::collections::{HashMap, HashSet};
 
@@ -48,16 +48,16 @@ fn hits_at(
 fn field_and_neighboring_collection_keep_independent_writes_and_history() {
     let mut manager = FtsCollectionManager::new(test_governor());
     manager
-        .index_document_fields_at("a", "same", &fields("alpha"), 10)
+        .index_document_fields_at("a", "same", &fields("alpha"), TextStamp::kept(10))
         .unwrap();
     manager
-        .index_document_fields_at("a:b", "same", &fields("omega"), 10)
+        .index_document_fields_at("a:b", "same", &fields("omega"), TextStamp::kept(10))
         .unwrap();
     manager
-        .index_document_fields_at("a", "same", &fields("beta"), 20)
+        .index_document_fields_at("a", "same", &fields("beta"), TextStamp::kept(20))
         .unwrap();
     manager
-        .index_document_fields_at("a:b", "same", &fields("sigma"), 20)
+        .index_document_fields_at("a:b", "same", &fields("sigma"), TextStamp::kept(20))
         .unwrap();
     assert_eq!(manager.collection_count(), 2);
     assert_eq!(
@@ -71,12 +71,14 @@ fn field_and_neighboring_collection_keep_independent_writes_and_history() {
     assert_eq!(hits_at(&manager, "a", "b", "alpha", 15), ["same"]);
     assert_eq!(hits_at(&manager, "a:b", "", "omega", 15), ["same"]);
 
-    manager.remove_document_fields_at("a", "same", 30).unwrap();
+    manager
+        .remove_document_fields_at("a", "same", TextStamp::kept(30))
+        .unwrap();
     assert!(hits(&manager, "a", "b", "beta").is_empty());
     assert_eq!(hits(&manager, "a:b", "", "sigma"), ["same"]);
     assert_eq!(
         manager
-            .purge_versions_below(&|name| (name == "a").then_some(30))
+            .purge_versions_below(&|name| (name == "a").then_some(30), i64::MIN)
             .unwrap(),
         4
     );

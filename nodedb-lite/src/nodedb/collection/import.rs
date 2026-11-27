@@ -66,7 +66,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             crdt.batch_upsert(&ops).map_err(NodeDbError::from)?;
             drop(crdt);
-            self.reindex_documents_local(collection, docs.iter().map(|(id, _)| id.as_str()))?;
+            // The import stores no document version, so its text keeps no history.
+            let stamp = crate::engine::fts::manager::TextStamp::transient(
+                crate::runtime::next_system_ordinal(guard.ordinal_admission()),
+            );
+            self.reindex_documents_local(
+                collection,
+                docs.iter().map(|(id, _)| id.as_str()),
+                stamp,
+            )?;
             Ok(count)
         }
         .await;

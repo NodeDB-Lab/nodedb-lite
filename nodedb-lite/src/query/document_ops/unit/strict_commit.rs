@@ -229,7 +229,7 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         engine,
         collection,
         &public_changes,
-        source.ordinal(),
+        source.text_stamp(),
         false,
     )
     .await?;

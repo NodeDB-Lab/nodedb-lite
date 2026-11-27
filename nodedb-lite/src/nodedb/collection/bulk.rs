@@ -10,7 +10,9 @@ use nodedb_types::value::Value;
 
 use super::super::convert::loro_fields;
 use super::super::{LockExt, NodeDbLite};
+use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -31,6 +33,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .fts_state
             .try_admit_mutation("bulk_update")
             .map_err(NodeDbError::from)?;
+        // The update stores no document version, so its text keeps no history.
+        let stamp = TextStamp::transient(next_system_ordinal(guard.ordinal_admission()));
         let crs = self.query_engine.crs_context();
         let result = (|| {
             // Single lock for scan + write: no gap for concurrent modifications.
@@ -63,7 +67,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 if let Some(loro_val) = crdt.read(collection, id) {
                     let doc = crate::nodedb::convert::loro_value_to_document(id, &loro_val)?;
                     drop(crdt);
-                    self.index_document_text(collection, id, &doc.fields)?;
+                    self.index_document_text(collection, id, &doc.fields, stamp)?;
                     self.index_document_sparse(collection, id, &doc.fields);
                 }
             }
@@ -86,6 +90,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .fts_state
             .try_admit_mutation("bulk_delete")
             .map_err(NodeDbError::from)?;
+        // The delete stores no document version, so its text keeps no history.
+        let stamp = TextStamp::transient(next_system_ordinal(guard.ordinal_admission()));
         let crs = self.query_engine.crs_context();
         let result = (|| {
             let mut crdt = self.crdt.lock_or_recover();
@@ -108,7 +114,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             drop(crdt);
 
             for id in &matching_ids {
-                self.remove_document_text(collection, id)?;
+                self.remove_document_text(collection, id, stamp)?;
                 self.remove_document_sparse(collection, id);
             }
 

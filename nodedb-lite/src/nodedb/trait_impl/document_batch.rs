@@ -37,7 +37,6 @@ use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_fields;
 use crate::query::document_ops::history_writes::HistoryWrite;
-use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 /// One item in a batch ingest call.
@@ -166,13 +165,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let Some(emb) = nonempty_embedding(item) else {
                     continue;
                 };
-                // A collection without history still gives its vector spans a fresh system time.
-                let ordinal = history.ordinal_of(item.vector_collection);
-                let ordinal = if ordinal == nodedb_fts::UNVERSIONED {
-                    next_system_ordinal(guard.ordinal_admission())
-                } else {
-                    ordinal
-                };
+                // Every collection of the batch versions its vector spans at the write's ordinal.
+                let ordinal = history.ordinal();
                 let mutation = VectorSourceMutation::Upsert {
                     document_id: item.id.to_owned(),
                     vector: emb.to_vec(),

@@ -51,7 +51,7 @@ async fn strict_custom_primary_key_keeps_the_declared_id_field() {
         &engine,
         "typed",
         &[(id.as_str(), Some(body))],
-        100,
+        crate::engine::fts::manager::TextStamp::transient(100),
         false,
     )
     .await

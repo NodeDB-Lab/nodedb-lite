@@ -30,7 +30,7 @@ async fn multiple_graph_candidates_have_no_text_contributions() {
                 &engine,
                 collection,
                 &[("edge", Some(Value::String("label".into())))],
-                UNVERSIONED,
+                TextStamp::UNVERSIONED,
                 true,
                 |_| Ok(None),
             )
@@ -64,7 +64,7 @@ async fn a_local_candidate_keeps_text_without_an_outbound_contribution() {
         &engine,
         "docs",
         &[("d", Some(row))],
-        UNVERSIONED,
+        TextStamp::UNVERSIONED,
         false,
         |_| Ok(None),
     )
@@ -118,7 +118,7 @@ async fn strict_text_publication_preserves_document_engine_unique_claims() {
         &engine,
         "rows",
         &[("strict", Some(fields("strictfresh")))],
-        UNVERSIONED,
+        TextStamp::UNVERSIONED,
         false,
     )
     .await

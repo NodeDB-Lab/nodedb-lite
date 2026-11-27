@@ -77,7 +77,8 @@ impl HistoryWrite {
         };
         let mut unit = self.units.remove(position);
         let keeps_history = self.keeps_history_of(collection);
-        let ordinal = self.ordinal_of(collection);
+        let ordinal = self.ordinal;
+        let stamp = self.text_stamp_of(collection);
         if keeps_history {
             unit.name_history_ordinal(ordinal);
         }
@@ -137,7 +138,7 @@ impl HistoryWrite {
                 engine,
                 collection,
                 &rows,
-                ordinal,
+                stamp,
                 sync_enabled,
             )
             .await?
@@ -146,7 +147,7 @@ impl HistoryWrite {
                 engine,
                 collection,
                 &rows,
-                ordinal,
+                stamp,
                 sync_enabled,
                 |id| {
                     engine

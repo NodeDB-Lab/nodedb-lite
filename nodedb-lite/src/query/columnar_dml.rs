@@ -13,6 +13,7 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::{OrdinalAdmission, SystemStamp};
 use crate::error::LiteError;
 use crate::query::assignments::{
@@ -242,7 +243,12 @@ async fn update_admitted<S: StorageEngine>(
         .columnar
         .update_durable_batch(collection, planned, stamp)
         .await?;
-    index_columnar_rows(engine, collection, written.iter().map(Vec::as_slice))?;
+    index_columnar_rows(
+        engine,
+        collection,
+        written.iter().map(Vec::as_slice),
+        TextStamp::transient(stamp),
+    )?;
     Ok(QueryResult {
         columns: Vec::new(),
         rows: Vec::new(),
@@ -289,7 +295,7 @@ async fn delete_admitted<S: StorageEngine>(
         .columnar
         .delete_durable_batch(collection, keys, stamp)
         .await?;
-    remove_columnar_rows(engine, collection, &removed)?;
+    remove_columnar_rows(engine, collection, &removed, TextStamp::transient(stamp))?;
     Ok(QueryResult {
         columns: Vec::new(),
         rows: Vec::new(),

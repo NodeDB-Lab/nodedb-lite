@@ -29,6 +29,7 @@ use nodedb_types::geometry::SridGeometry;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::FtsCollectionManager;
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::spatial::SpatialIndexManager;
 pub(crate) use crate::engine::vector::prepared_source::{
     RowVectorChange, has_vector_column, stage_row_vector_change, stage_row_vectors,
@@ -40,8 +41,8 @@ use crate::nodedb::lock_ext::LockExt;
 /// text indexes: GEOMETRY → R-tree, STRING → text/BM25 (see
 /// [`index_row_text`]). VECTOR columns go through [`stage_row_vectors`].
 ///
-/// The R-tree entries stamp `ordinal`, the system-time ordinal of the row
-/// write.
+/// The R-tree entries and the text stamp `ordinal`, the system-time ordinal
+/// of the row write. The ended text lives until the version purge.
 ///
 /// Fails with `MixedSrid` or `DataException` as `row_geometries` and
 /// `index_geometries` do. Every geometry column is checked before any
@@ -70,7 +71,14 @@ pub fn index_row(
             ordinal,
         )?;
     }
-    index_row_text(collection, row_id, columns, values, fts)
+    index_row_text(
+        collection,
+        row_id,
+        columns,
+        values,
+        fts,
+        TextStamp::transient(ordinal),
+    )
 }
 
 /// One row of a strict or columnar collection, as its indexes key it.
@@ -227,20 +235,22 @@ pub(crate) fn row_geometries<'c>(
 
 /// Index a row's STRING columns: each under `"{collection}:{column}"`, and
 /// all of them together in the whole-document index, replacing what the row
-/// held before. A column that is NULL or empty stops matching.
+/// held before. A column that is NULL or empty stops matching. The write runs
+/// at `stamp`.
 ///
-/// Shares [`FtsCollectionManager::index_document_fields`] with schemaless
+/// Shares [`FtsCollectionManager::index_document_fields_at`] with schemaless
 /// documents, so a strict row and a document are searched the same way.
-pub fn index_row_text(
+pub(crate) fn index_row_text(
     collection: &str,
     row_id: &str,
     columns: &[nodedb_types::columnar::ColumnDef],
     values: &[Value],
     fts: &Mutex<FtsCollectionManager>,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
     let text_columns = row_text_fields(columns, values);
     fts.lock_or_recover()
-        .index_document_fields(collection, row_id, &text_columns)
+        .index_document_fields_at(collection, row_id, &text_columns, stamp)
         .map(|_| ())
 }
 
@@ -256,26 +266,34 @@ pub(crate) fn row_text_fields(
         .collect()
 }
 
+/// One columnar row whose geohash [`index_geohash`] indexes.
+#[derive(Clone, Copy)]
+pub(crate) struct GeohashRow<'a> {
+    pub(crate) collection: &'a str,
+    pub(crate) row_id: &'a str,
+    pub(crate) schema: &'a nodedb_types::columnar::ColumnarSchema,
+    pub(crate) profile: Option<&'a nodedb_types::columnar::ColumnarProfile>,
+    /// The row's values in schema order.
+    pub(crate) values: &'a [Value],
+}
+
 /// Index a spatial-profile columnar row's Point geometry as a geohash in
-/// the `"{collection}:_geohash"` text index, for prefix proximity queries.
-/// A row with no geographic Point geometry, or a collection with no spatial
-/// profile, indexes nothing.
+/// the `"{collection}:_geohash"` text index, for prefix proximity queries,
+/// as a write at `stamp`. A row with no geographic Point geometry, or a
+/// collection with no spatial profile, indexes nothing.
 ///
 /// Fails with `DataException` for an SRID `crs` does not define.
-pub fn index_geohash(
-    collection: &str,
-    row_id: &str,
-    schema: &nodedb_types::columnar::ColumnarSchema,
-    profile: Option<&nodedb_types::columnar::ColumnarProfile>,
-    values: &[Value],
+pub(crate) fn index_geohash(
+    row: GeohashRow<'_>,
     fts: &Mutex<FtsCollectionManager>,
     crs: &CrsContext<'_>,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
-    let Some(hash) = geohash_text(schema, profile, values, crs)? else {
+    let Some(hash) = geohash_text(row.schema, row.profile, row.values, crs)? else {
         return Ok(());
     };
     fts.lock_or_recover()
-        .index_field(collection, "_geohash", row_id, &hash)
+        .index_field_at(row.collection, "_geohash", row.row_id, &hash, stamp)
 }
 
 pub(crate) fn geohash_text(
@@ -295,19 +313,20 @@ pub(crate) fn geohash_text(
     crate::engine::columnar::spatial_profile::compute_geohash(&geom, crs)
 }
 
-/// Remove a row from every text index of its collection.
+/// Remove a row from every text index of its collection, as a write at `stamp`.
 ///
 /// R-tree spatial removal requires the original geometry (uses
 /// `SpatialIndexManager.remove_document` directly). HNSW uses soft-delete
 /// (tombstone) which doesn't need the original vector — call
 /// `HnswIndex.delete(node_id)` directly when the node ID is known.
-pub fn deindex_row_text(
+pub(crate) fn deindex_row_text(
     collection: &str,
     row_id: &str,
     fts: &Mutex<FtsCollectionManager>,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
     fts.lock_or_recover()
-        .remove_document_fields(collection, row_id)
+        .remove_document_fields_at(collection, row_id, stamp)
 }
 
 /// Remove the R-tree entry of every GEOMETRY column of the row `row_id`.

@@ -43,7 +43,7 @@ async fn truncate_admitted<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let end = TruncateMode::Now.resolve(permit.ordinal_admission());
     truncate_source(engine, collection, end).await?;
-    columnar_ops::writes::clear_overlays(engine, collection)?;
+    columnar_ops::writes::clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }
 

@@ -9,6 +9,7 @@ use nodedb_types::columnar::StrictSchema;
 use nodedb_types::columnar::schema::is_reserved_bitemporal_column;
 use nodedb_types::{Namespace, Value};
 
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -103,19 +104,16 @@ impl<S: StorageEngine> PreparedStrictUnit<S> {
         }
     }
 
-    /// Begin a candidate of `collection`. A bitemporal collection draws the
-    /// candidate's history ordinal under `admission`.
+    /// Begin a candidate of `collection`. The candidate draws its system-time
+    /// ordinal under `admission`. A bitemporal collection versions its
+    /// history there. Every collection stamps its derived text there.
     pub(crate) fn begin(
         engine: Arc<StrictEngine<S>>,
         admission: OrdinalAdmission<'_>,
         collection: &str,
     ) -> Result<Self, LiteError> {
         let state = engine.get_state(collection)?;
-        let ordinal = if state.schema.bitemporal {
-            crate::runtime::next_system_ordinal(admission)
-        } else {
-            nodedb_fts::UNVERSIONED
-        };
+        let ordinal = crate::runtime::next_system_ordinal(admission);
         Ok(Self {
             engine,
             collection: collection.to_owned(),
@@ -137,6 +135,12 @@ impl<S: StorageEngine> PreparedStrictUnit<S> {
 
     pub(crate) fn ordinal(&self) -> i64 {
         self.ordinal
+    }
+
+    /// The stamp of the candidate's derived text. Only a bitemporal
+    /// collection keeps the ended text, as its row history keeps the rows.
+    pub(crate) fn text_stamp(&self) -> TextStamp {
+        TextStamp::new(self.ordinal, self.state.schema.bitemporal)
     }
 
     pub(crate) fn check_owner(

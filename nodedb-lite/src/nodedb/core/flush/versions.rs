@@ -13,6 +13,11 @@
 //! writes ended. The purge drops them below the same horizon: the current
 //! ordinal for a collection that is not bitemporal, and none for a
 //! bitemporal one, which keeps its whole history as its columnar rows do.
+//!
+//! A text write that stores no durable document version ends its text
+//! transiently. The purge drops each transient ended text at or below the
+//! current ordinal in every collection, bitemporal ones included, and
+//! releases its memory.
 
 use std::collections::HashMap;
 
@@ -52,7 +57,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .fts_state
             .manager
             .lock_or_recover()
-            .purge_versions_below(&|collection| purges(collection).then_some(horizon))
+            .purge_versions_below(&|collection| purges(collection).then_some(horizon), horizon)
             .map_err(NodeDbError::from)?;
         if vector_purged > 0 || tree_purged > 0 || text_purged > 0 {
             tracing::debug!(
@@ -251,5 +256,98 @@ mod tests {
             "a bitemporal collection keeps its history"
         );
         assert_eq!(ended("kept"), 4);
+    }
+
+    /// A text write on a collection that is not bitemporal stamps its
+    /// ordinal: a cut before it misses the new text, and a cut between two
+    /// writes reads the replaced text. The flush purges the replaced text.
+    /// A bitemporal collection keeps it.
+    #[tokio::test]
+    async fn flush_purges_the_text_a_plain_write_ended() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+
+        use nodedb_types::document::Document;
+        use nodedb_types::text_search::TextSearchParams;
+
+        use crate::engine::fts::manager::CutScope;
+        use crate::nodedb::lock_ext::LockExt;
+        use crate::runtime::system_ordinal_now;
+
+        let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
+        let db = NodeDbLite::open_with_config(
+            storage,
+            LiteConfig {
+                auto_flush_ms: 0,
+                sync_enabled: false,
+                ..LiteConfig::default()
+            },
+        )
+        .await
+        .expect("open");
+        db.execute_sql("CREATE COLLECTION kept WITH (bitemporal=true)", &[])
+            .await
+            .expect("create");
+        let put = |collection: &'static str, body: &'static str| {
+            let mut doc = Document::new("a");
+            doc.set("body", Value::String(body.into()));
+            db.document_put(collection, doc)
+        };
+        let pause = || tokio::time::sleep(Duration::from_millis(2));
+        let before = system_ordinal_now();
+        pause().await;
+        for collection in ["plain", "kept"] {
+            put(collection, "alpha").await.expect("put");
+        }
+        pause().await;
+        let cut = system_ordinal_now();
+        pause().await;
+        for collection in ["plain", "kept"] {
+            put(collection, "beta").await.expect("put");
+        }
+        let found = |collection: &str, query: &str, at: i64| -> Vec<String> {
+            let allowed = HashSet::from(["a".to_owned()]);
+            let params = TextSearchParams::default();
+            db.fts_state
+                .manager
+                .lock_or_recover()
+                .search_at(
+                    collection,
+                    "",
+                    query,
+                    10,
+                    CutScope {
+                        params: &params,
+                        allowed: &allowed,
+                        at,
+                    },
+                )
+                .expect("search")
+                .into_iter()
+                .map(|hit| hit.doc_id)
+                .collect()
+        };
+        for collection in ["plain", "kept"] {
+            assert!(
+                found(collection, "alpha", before).is_empty(),
+                "{collection}: a cut before the write misses its text"
+            );
+            assert_eq!(found(collection, "alpha", cut), ["a"], "{collection}");
+            assert!(found(collection, "beta", cut).is_empty(), "{collection}");
+        }
+
+        db.flush().await.expect("flush");
+        let now = system_ordinal_now();
+        assert!(
+            found("plain", "alpha", cut).is_empty(),
+            "the flush purges the replaced text"
+        );
+        assert_eq!(found("plain", "beta", now), ["a"]);
+        assert_eq!(
+            found("kept", "alpha", cut),
+            ["a"],
+            "a bitemporal collection keeps its text history"
+        );
+        assert_eq!(found("kept", "beta", now), ["a"]);
     }
 }

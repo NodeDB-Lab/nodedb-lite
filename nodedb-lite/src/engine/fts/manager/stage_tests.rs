@@ -6,7 +6,7 @@ use std::sync::Arc;
 use nodedb_mem::{EngineId, MemoryGovernor};
 use nodedb_types::{Value, text_search::TextSearchParams};
 
-use super::{FtsCollectionManager, index_key, test_governor};
+use super::{FtsCollectionManager, TextStamp, index_key, test_governor};
 
 fn fields(text: &str) -> HashMap<String, Value> {
     HashMap::from([("body".into(), Value::String(text.into()))])
@@ -45,7 +45,11 @@ fn per_write_reservation_does_not_grow_with_the_collection() {
         let id = format!("d{n:05}");
         let before = allocated(&governor);
         let (prepared, _) = manager
-            .prepare_collection_documents("docs", &[(id.as_str(), Some(row(&text.join(" "))))], 10)
+            .prepare_collection_documents(
+                "docs",
+                &[(id.as_str(), Some(row(&text.join(" "))))],
+                TextStamp::kept(10),
+            )
             .unwrap();
         reserved.push(allocated(&governor) - before);
         manager.publish_collection_documents(prepared).unwrap();
@@ -69,11 +73,11 @@ fn failed_publication_refuses_the_collection_until_a_rebuild() {
     let governor = test_governor();
     let mut manager = FtsCollectionManager::new(Arc::clone(&governor));
     let (first, _) = manager
-        .prepare_collection_documents("docs", &[("old", Some(row("alpha")))], 10)
+        .prepare_collection_documents("docs", &[("old", Some(row("alpha")))], TextStamp::kept(10))
         .unwrap();
     manager.publish_collection_documents(first).unwrap();
     let (second, _) = manager
-        .prepare_collection_documents("docs", &[("new", Some(row("beta")))], 20)
+        .prepare_collection_documents("docs", &[("new", Some(row("beta")))], TextStamp::kept(20))
         .unwrap();
     // The fault: the live whole-document index disappears between commit and publication.
     let whole = manager.indices.remove(&index_key("docs", "")).unwrap();
@@ -86,7 +90,11 @@ fn failed_publication_refuses_the_collection_until_a_rebuild() {
     );
     assert!(
         manager
-            .prepare_collection_documents("docs", &[("later", Some(row("gamma")))], 30)
+            .prepare_collection_documents(
+                "docs",
+                &[("later", Some(row("gamma")))],
+                TextStamp::kept(30)
+            )
             .is_err(),
         "a collection missing a committed row refuses staged writes"
     );
@@ -111,18 +119,18 @@ fn failed_publication_refuses_the_collection_until_a_rebuild() {
 fn unpublished_statements_never_stage_against_each_other() {
     let mut manager = FtsCollectionManager::new(test_governor());
     let (docs, _) = manager
-        .prepare_collection_documents("docs", &[("a", Some(row("alpha")))], 10)
+        .prepare_collection_documents("docs", &[("a", Some(row("alpha")))], TextStamp::kept(10))
         .unwrap();
     assert!(
         manager
-            .prepare_collection_documents("docs", &[("b", Some(row("beta")))], 10)
+            .prepare_collection_documents("docs", &[("b", Some(row("beta")))], TextStamp::kept(10))
             .is_err()
     );
     let (notes, _) = manager
         .prepare_collection_documents(
             "notes",
             &[("a", Some(row("gamma"))), ("c", Some(row("delta")))],
-            10,
+            TextStamp::kept(10),
         )
         .unwrap();
     manager.publish_collection_documents(docs).unwrap();
@@ -137,7 +145,7 @@ fn unpublished_statements_never_stage_against_each_other() {
     assert_ne!(surrogates[0], surrogates[1]);
 
     let (later, _) = manager
-        .prepare_collection_documents("docs", &[("b", Some(row("beta")))], 20)
+        .prepare_collection_documents("docs", &[("b", Some(row("beta")))], TextStamp::kept(20))
         .unwrap();
     manager.publish_collection_documents(later).unwrap();
     assert_eq!(hits(&manager, "docs", "beta"), ["b"]);

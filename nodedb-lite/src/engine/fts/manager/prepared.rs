@@ -19,6 +19,7 @@ use nodedb_types::{Surrogate, Value};
 use super::registry::{FtsCollectionManager, fts_err};
 use super::retained::{LeaseGrowth, RetainedIndex};
 use super::stage::Stage;
+use super::stamp::TextStamp;
 use crate::error::LiteError;
 
 pub(crate) type OutboundDocumentTexts = Vec<(String, Vec<(String, String)>)>;
@@ -70,7 +71,7 @@ pub(crate) struct PreparedCollectionMutation {
 pub(crate) struct PreparedTextRow<'a> {
     pub(crate) id: &'a str,
     pub(crate) body: Option<&'a Value>,
-    pub(crate) ordinal: i64,
+    pub(crate) stamp: TextStamp,
     /// An explicit spatial contribution, including removal. None leaves ordinary field behavior.
     pub(crate) geohash: Option<Option<&'a str>>,
 }
@@ -81,14 +82,14 @@ impl FtsCollectionManager {
         &mut self,
         collection: &str,
         rows: &[(&str, Option<Value>)],
-        ordinal: i64,
+        stamp: TextStamp,
     ) -> Result<(PreparedCollectionMutation, OutboundDocumentTexts), LiteError> {
         let versions: Vec<_> = rows
             .iter()
             .map(|(id, body)| PreparedTextRow {
                 id,
                 body: body.as_ref(),
-                ordinal,
+                stamp,
                 geohash: None,
             })
             .collect();
@@ -120,7 +121,7 @@ impl FtsCollectionManager {
             let pairs = match version.body {
                 Some(Value::Object(fields)) => {
                     if let Some(surrogate) = surrogate {
-                        stage.index_version(surrogate, fields, version.ordinal)?;
+                        stage.index_version(surrogate, fields, version.stamp)?;
                     }
                     super::fields::selected_texts(fields, stage.declaration())
                         .into_iter()
@@ -136,7 +137,7 @@ impl FtsCollectionManager {
                 }
                 None => {
                     if let Some(surrogate) = surrogate {
-                        stage.remove_version(surrogate, version.ordinal)?;
+                        stage.remove_version(surrogate, version.stamp)?;
                     }
                     Vec::new()
                 }
@@ -146,7 +147,7 @@ impl FtsCollectionManager {
                     "_geohash",
                     surrogate,
                     geohash.unwrap_or_default(),
-                    version.ordinal,
+                    version.stamp,
                 )?;
             }
             outbound.push((id.to_owned(), pairs));

@@ -9,6 +9,7 @@ use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema, StrictSchema};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::index::IndexEngine;
 use crate::query::engine::LiteQueryEngine;
@@ -128,10 +129,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
             .remove_collection_postings(source_name)?;
+        // The rows store no version, so their text keeps no history.
+        let stamp = TextStamp::transient(crate::runtime::next_system_ordinal(
+            permit.ordinal_admission(),
+        ));
         crate::query::text_index::index_strict_rows(
             self,
             source_name,
             inserted.iter().map(Vec::as_slice),
+            stamp,
         )?;
 
         self.register_strict_collection(source_name);
@@ -278,7 +284,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         permit: &crate::engine::fts::coordinator::TextMutationPermit,
         source_name: &str,
     ) -> Result<QueryResult, LiteError> {
-        let _permit = permit;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         let mut written: Vec<String> = Vec::new();
 
@@ -341,10 +346,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .lock()
                 .map_err(|_| LiteError::LockPoisoned)?
                 .remove_collection_postings(source_name)?;
+            // The documents store no version, so their text keeps no history.
+            let stamp = TextStamp::transient(crate::runtime::next_system_ordinal(
+                permit.ordinal_admission(),
+            ));
             crate::query::text_index::reindex_documents(
                 self,
                 source_name,
                 written.iter().map(String::as_str),
+                stamp,
             )?;
         }
 
