@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The ON subqueries of a LEFT JOIN LATERAL: run once, tested per merged row.
 //!
-//! Each subquery runs once, before the outer loop. A semi or anti test keeps
-//! the encoded inner keys of the subquery's rows and probes each merged row
-//! by its merged keys. A `NOT IN` test follows SQL null semantics. A scalar
-//! test reads the one value and attaches it to the merged row before the
-//! scalar comparisons run.
+//! Each subquery runs once, before the outer loop. A correlated subquery
+//! runs decorrelated: its rows carry each correlation column under a working
+//! key. Each test then reads the subquery's rows in one of these forms:
+//! - A semi or anti test keeps the encoded inner keys of the rows and probes
+//!   each merged row by its merged keys.
+//! - A `NOT IN` test follows SQL null semantics over every row.
+//! - A correlated `NOT IN` groups the rows by correlation identity and
+//!   applies the null semantics within the merged row's group.
+//! - An uncorrelated scalar reads its one value once.
+//! - A correlated scalar indexes the rows by correlation keys and reads the
+//!   merged row's one row when the row reaches the comparisons.
+//!
+//! A merged row takes the IN, NOT IN and EXISTS tests first. The scalar
+//! comparisons then run over the merged row with every scalar value
+//! attached under its row field.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,7 +32,8 @@ use crate::storage::engine::StorageEngine;
 
 use super::joins::common::{decode_filters, encoded_join_key, rows_to_maps};
 use super::joins::null_aware::NotInBuild;
-use super::joins::scalar_cross::check_scalar_rows;
+use super::joins::null_aware_correlated::CorrelatedNotIn;
+use super::joins::scalar_cross::{ScalarKeyIndex, check_scalar_rows};
 use super::lateral_top_k::{execute_nested_plan, passes_on};
 
 /// How a keyed test reads its probe.
@@ -33,6 +44,9 @@ enum Keyed {
     Anti(HashSet<Vec<u8>>),
     /// `NOT IN`: no subquery row matches or possibly matches through a NULL.
     AntiNullAware(NotInBuild),
+    /// Correlated `NOT IN`: the null semantics of `NOT IN` within the merged
+    /// row's group. The merged keys end with the value key.
+    AntiNullAwareCorrelated(CorrelatedNotIn),
 }
 
 /// One keyed test: the subquery's rows by their inner keys.
@@ -42,11 +56,57 @@ struct KeyedTest {
     keyed: Keyed,
 }
 
+/// One correlated scalar: the subquery's rows by their correlation keys.
+struct KeyedScalar {
+    /// The merged-row fields each probe reads, in key order.
+    merged_keys: Vec<String>,
+    rows: Vec<HashMap<String, Value>>,
+    index: ScalarKeyIndex,
+    /// The field each subquery row carries the value under.
+    value_field: String,
+    /// The field the comparisons read the value from.
+    row_field: String,
+    /// The field each subquery row carries its group's `count(*)` under.
+    present_field: String,
+    /// The field the comparisons read the presence marker from.
+    present_row_field: String,
+}
+
+impl KeyedScalar {
+    /// Attach to `row` the value and presence marker of the one subquery row
+    /// that `merged` matches. No match attaches NULL to both. Two or more
+    /// matches are a `LiteError::CardinalityViolation`.
+    fn attach(
+        &self,
+        merged: &HashMap<String, Value>,
+        row: &mut HashMap<String, Value>,
+    ) -> Result<(), LiteError> {
+        let matched = self.index.matched(&self.rows, merged, &self.merged_keys)?;
+        let (value, present) = match matched {
+            Some(found) => (
+                field_or_null(found, &self.value_field),
+                field_or_null(found, &self.present_field),
+            ),
+            None => (Value::Null, Value::Null),
+        };
+        row.insert(self.row_field.clone(), value);
+        row.insert(self.present_row_field.clone(), present);
+        Ok(())
+    }
+}
+
+/// The value of `field` in `row`. A missing field is NULL.
+fn field_or_null(row: &HashMap<String, Value>, field: &str) -> Value {
+    row.get(field).cloned().unwrap_or(Value::Null)
+}
+
 /// The ON subqueries of one LATERAL join, ready to test merged rows.
 #[derive(Default)]
 pub(crate) struct OnSubqueryTests {
     keyed: Vec<KeyedTest>,
-    /// Every scalar value, keyed by the field each comparison reads it from.
+    keyed_scalars: Vec<KeyedScalar>,
+    /// Every uncorrelated scalar value, keyed by the field each comparison
+    /// reads it from.
     scalars: HashMap<String, Value>,
     /// The scalar comparisons, over the merged row with `scalars` attached.
     comparisons: Vec<ScanFilter>,
@@ -63,8 +123,8 @@ pub(crate) struct OnSubqueryRows<'a> {
 }
 
 impl OnSubqueryTests {
-    /// The tests of `results`. A scalar subquery of more than one row is a
-    /// `LiteError::CardinalityViolation`.
+    /// The tests of `results`. An uncorrelated scalar subquery of more than
+    /// one row is a `LiteError::CardinalityViolation`.
     pub(crate) fn build<'a>(
         results: impl IntoIterator<Item = OnSubqueryRows<'a>>,
     ) -> Result<Self, LiteError> {
@@ -79,12 +139,33 @@ impl OnSubqueryTests {
                 LateralOnTest::AntiNullAware => {
                     Keyed::AntiNullAware(NotInBuild::new(&result.rows, &inner_keys)?)
                 }
+                LateralOnTest::AntiNullAwareCorrelated => Keyed::AntiNullAwareCorrelated(
+                    CorrelatedNotIn::build(&result.rows, &inner_keys)?,
+                ),
                 LateralOnTest::Scalar {
                     value_field,
                     row_field,
                 } => {
                     let value = scalar_value(&result.rows, value_field)?;
                     tests.scalars.insert(row_field.clone(), value);
+                    continue;
+                }
+                LateralOnTest::ScalarKeyed {
+                    value_field,
+                    row_field,
+                    present_field,
+                    present_row_field,
+                } => {
+                    let index = ScalarKeyIndex::build(&result.rows, &inner_keys)?;
+                    tests.keyed_scalars.push(KeyedScalar {
+                        merged_keys,
+                        rows: result.rows,
+                        index,
+                        value_field: value_field.clone(),
+                        row_field: row_field.clone(),
+                        present_field: present_field.clone(),
+                        present_row_field: present_row_field.clone(),
+                    });
                     continue;
                 }
             };
@@ -94,6 +175,10 @@ impl OnSubqueryTests {
     }
 
     /// Whether the merged row `merged` passes every ON subquery.
+    ///
+    /// A correlated scalar whose key matches two or more subquery rows is a
+    /// `LiteError::CardinalityViolation`. Only a merged row that reaches the
+    /// comparisons reads its key.
     pub(crate) fn pass(
         &self,
         merged: &HashMap<String, Value>,
@@ -107,6 +192,7 @@ impl OnSubqueryTests {
                 Keyed::AntiNullAware(build) => {
                     build.keeps(merged, keys, |indices| Ok(!indices.is_empty()))?
                 }
+                Keyed::AntiNullAwareCorrelated(groups) => groups.keeps(merged, keys)?,
             };
             if !passes {
                 return Ok(false);
@@ -115,11 +201,14 @@ impl OnSubqueryTests {
         if self.comparisons.is_empty() {
             return Ok(true);
         }
-        if self.scalars.is_empty() {
+        if self.scalars.is_empty() && self.keyed_scalars.is_empty() {
             return passes_on(merged, &self.comparisons, crs);
         }
         let mut row = merged.clone();
         row.extend(self.scalars.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for scalar in &self.keyed_scalars {
+            scalar.attach(merged, &mut row)?;
+        }
         passes_on(&row, &self.comparisons, crs)
     }
 }
@@ -218,12 +307,24 @@ pub(crate) fn on_test(kind: &LateralOnKind) -> LateralOnTest {
         LateralOnKind::Semi => LateralOnTest::Semi,
         LateralOnKind::Anti => LateralOnTest::Anti,
         LateralOnKind::AntiNullAware => LateralOnTest::AntiNullAware,
+        LateralOnKind::AntiNullAwareCorrelated => LateralOnTest::AntiNullAwareCorrelated,
         LateralOnKind::Scalar {
             value_field,
             row_field,
         } => LateralOnTest::Scalar {
             value_field: value_field.clone(),
             row_field: row_field.clone(),
+        },
+        LateralOnKind::ScalarKeyed {
+            value_field,
+            row_field,
+            present_field,
+            present_row_field,
+        } => LateralOnTest::ScalarKeyed {
+            value_field: value_field.clone(),
+            row_field: row_field.clone(),
+            present_field: present_field.clone(),
+            present_row_field: present_row_field.clone(),
         },
     }
 }
@@ -398,6 +499,282 @@ mod tests {
         );
     }
 
+    fn text(s: &str) -> Value {
+        Value::String(s.into())
+    }
+
+    /// A merged row of user `id` with lateral amount `amount`.
+    fn user_row(id: Value, amount: Value) -> HashMap<String, Value> {
+        row(&[("u.id", id), ("x.amount", amount)])
+    }
+
+    /// A subquery row of correlation `c` and value `v`.
+    fn grouped(c: Value, v: Value) -> HashMap<String, Value> {
+        row(&[("c", c), ("v", v)])
+    }
+
+    /// `x.amount NOT IN (SELECT v ... WHERE c = u.id)`: correlation key
+    /// first, value key last.
+    fn correlated_not_in_keys() -> Vec<(String, String)> {
+        vec![
+            ("u.id".to_string(), "c".to_string()),
+            ("x.amount".to_string(), "v".to_string()),
+        ]
+    }
+
+    fn correlated_not_in(rows: Vec<HashMap<String, Value>>) -> OnSubqueryTests {
+        let keys = correlated_not_in_keys();
+        tests_of(
+            rows,
+            &keys,
+            &LateralOnTest::AntiNullAwareCorrelated,
+            Vec::new(),
+        )
+        .expect("build")
+    }
+
+    #[test]
+    fn a_correlated_not_in_reads_the_merged_rows_own_group() {
+        let tests = correlated_not_in(vec![
+            grouped(text("u1"), Value::Integer(10)),
+            grouped(text("u2"), Value::Integer(20)),
+        ]);
+        assert!(!passes(&tests, &user_row(text("u1"), Value::Integer(10))));
+        assert!(
+            passes(&tests, &user_row(text("u1"), Value::Integer(20))),
+            "u2's value is outside u1's group"
+        );
+    }
+
+    #[test]
+    fn a_correlated_not_in_passes_a_null_correlation_key() {
+        let tests = correlated_not_in(vec![
+            grouped(text("u1"), Value::Integer(10)),
+            grouped(Value::Null, Value::Integer(5)),
+        ]);
+        assert!(
+            passes(&tests, &user_row(Value::Null, Value::Integer(10))),
+            "a NULL correlation key reads an empty group"
+        );
+        assert!(
+            passes(&tests, &user_row(text("u3"), Value::Integer(5))),
+            "a subquery row with a NULL correlation key joins no group"
+        );
+    }
+
+    #[test]
+    fn a_correlated_not_in_passes_an_empty_group_even_for_a_null_value() {
+        let tests = correlated_not_in(vec![grouped(text("u1"), Value::Integer(10))]);
+        assert!(passes(&tests, &user_row(text("u3"), Value::Null)));
+        let empty = correlated_not_in(Vec::new());
+        assert!(passes(&empty, &user_row(text("u1"), Value::Integer(10))));
+    }
+
+    #[test]
+    fn a_correlated_not_in_rejects_a_null_value_or_a_group_holding_a_null() {
+        let tests = correlated_not_in(vec![
+            grouped(text("u1"), Value::Integer(10)),
+            grouped(text("u2"), Value::Null),
+            grouped(text("u2"), Value::Integer(20)),
+        ]);
+        assert!(
+            !passes(&tests, &user_row(text("u1"), Value::Null)),
+            "a NULL value against a non-empty group is unknown"
+        );
+        assert!(
+            !passes(&tests, &user_row(text("u2"), Value::Integer(5))),
+            "a NULL in the group makes NOT IN unknown"
+        );
+    }
+
+    #[test]
+    fn a_correlated_not_in_without_keys_is_refused() {
+        let built = tests_of(
+            Vec::new(),
+            &[],
+            &LateralOnTest::AntiNullAwareCorrelated,
+            Vec::new(),
+        );
+        assert!(matches!(built, Err(LiteError::BadRequest { .. })));
+    }
+
+    #[test]
+    fn a_correlated_in_is_a_semi_test_on_the_correlation_and_value_keys() {
+        let keys = correlated_not_in_keys();
+        let rows = vec![
+            grouped(text("u1"), Value::Integer(30)),
+            grouped(text("u2"), Value::Null),
+        ];
+        let tests = tests_of(rows, &keys, &LateralOnTest::Semi, Vec::new()).expect("build");
+        assert!(passes(&tests, &user_row(text("u1"), Value::Integer(30))));
+        assert!(
+            !passes(&tests, &user_row(text("u3"), Value::Integer(30))),
+            "u1's value is outside u3's group"
+        );
+        assert!(!passes(&tests, &user_row(text("u2"), Value::Integer(5))));
+    }
+
+    fn keyed_scalar_test() -> LateralOnTest {
+        LateralOnTest::ScalarKeyed {
+            value_field: "v".into(),
+            row_field: "q.v".into(),
+            present_field: "p".into(),
+            present_row_field: "q.p".into(),
+        }
+    }
+
+    fn user_key() -> Vec<(String, String)> {
+        vec![("u.id".to_string(), "c".to_string())]
+    }
+
+    /// `x.amount < q.v`.
+    fn below_keyed() -> Vec<ScanFilter> {
+        vec![ScanFilter {
+            field: "x.amount".into(),
+            op: FilterOp::LtColumn,
+            value: Value::String("q.v".into()),
+            clauses: Vec::new(),
+            expr: None,
+        }]
+    }
+
+    /// `q.p IS NULL`: the merged row's group has no subquery row.
+    fn absent_keyed() -> Vec<ScanFilter> {
+        vec![ScanFilter {
+            field: "q.p".into(),
+            op: FilterOp::IsNull,
+            value: Value::Null,
+            clauses: Vec::new(),
+            expr: None,
+        }]
+    }
+
+    /// The subquery rows: u1's maximum is 30 with presence 2, and u2 holds
+    /// two rows.
+    fn keyed_rows() -> Vec<HashMap<String, Value>> {
+        vec![
+            row(&[
+                ("c", text("u1")),
+                ("v", Value::Integer(30)),
+                ("p", Value::Integer(2)),
+            ]),
+            grouped(text("u2"), Value::Integer(1)),
+            grouped(text("u2"), Value::Integer(2)),
+        ]
+    }
+
+    #[test]
+    fn a_keyed_scalar_compares_each_row_with_its_own_value() {
+        let keys = user_key();
+        let tests =
+            tests_of(keyed_rows(), &keys, &keyed_scalar_test(), below_keyed()).expect("build");
+        assert!(passes(&tests, &user_row(text("u1"), Value::Integer(10))));
+        assert!(!passes(&tests, &user_row(text("u1"), Value::Integer(30))));
+    }
+
+    #[test]
+    fn a_keyed_scalar_with_no_row_for_its_key_attaches_null() {
+        let keys = user_key();
+        let below =
+            tests_of(keyed_rows(), &keys, &keyed_scalar_test(), below_keyed()).expect("build");
+        assert!(
+            !passes(&below, &user_row(text("u3"), Value::Integer(10))),
+            "a NULL value makes the comparison unknown"
+        );
+        let absent =
+            tests_of(keyed_rows(), &keys, &keyed_scalar_test(), absent_keyed()).expect("build");
+        assert!(passes(&absent, &user_row(text("u3"), Value::Integer(10))));
+        assert!(
+            passes(&absent, &user_row(Value::Null, Value::Integer(10))),
+            "a NULL key matches no subquery row"
+        );
+        assert!(
+            !passes(&absent, &user_row(text("u1"), Value::Integer(10))),
+            "u1's row carries its presence marker"
+        );
+    }
+
+    #[test]
+    fn a_keyed_scalar_row_without_a_presence_field_attaches_null() {
+        let keys = user_key();
+        let rows = vec![grouped(text("u1"), Value::Integer(30))];
+        let absent = tests_of(rows, &keys, &keyed_scalar_test(), absent_keyed()).expect("build");
+        assert!(passes(&absent, &user_row(text("u1"), Value::Integer(10))));
+    }
+
+    #[test]
+    fn a_keyed_scalar_of_several_rows_fails_only_for_a_key_a_row_reads() {
+        let keys = user_key();
+        let tests =
+            tests_of(keyed_rows(), &keys, &keyed_scalar_test(), below_keyed()).expect("build");
+        let error = tests
+            .pass(
+                &user_row(text("u2"), Value::Integer(0)),
+                &CrsContext::builtin_only(),
+            )
+            .expect_err("u2 holds two subquery rows");
+        assert!(
+            matches!(&error, LiteError::CardinalityViolation { detail }
+                if detail == "more than one row returned by a subquery used as an expression"),
+            "{error:?}"
+        );
+        assert!(passes(&tests, &user_row(text("u1"), Value::Integer(10))));
+    }
+
+    #[test]
+    fn a_keyed_scalar_is_not_read_by_a_row_an_earlier_test_rejects() {
+        let tests = OnSubqueryTests::build([
+            OnSubqueryRows {
+                rows: amounts(&[Value::Integer(10)]),
+                keys: &amount_keys(),
+                test: &LateralOnTest::Semi,
+                comparisons: Vec::new(),
+            },
+            OnSubqueryRows {
+                rows: keyed_rows(),
+                keys: &user_key(),
+                test: &keyed_scalar_test(),
+                comparisons: below_keyed(),
+            },
+        ])
+        .expect("build");
+        assert!(
+            !passes(&tests, &user_row(text("u2"), Value::Integer(0))),
+            "the IN test rejects the row before its scalar key is read"
+        );
+    }
+
+    #[test]
+    fn a_keyed_scalar_and_an_uncorrelated_scalar_both_reach_the_comparisons() {
+        let mut comparisons = below_keyed();
+        // `x.amount > s.v`.
+        comparisons.push(ScanFilter {
+            field: "x.amount".into(),
+            op: FilterOp::GtColumn,
+            value: Value::String("s.v".into()),
+            clauses: Vec::new(),
+            expr: None,
+        });
+        let tests = OnSubqueryTests::build([
+            OnSubqueryRows {
+                rows: vec![row(&[("v", Value::Integer(5))])],
+                keys: &[],
+                test: &scalar_test(),
+                comparisons: Vec::new(),
+            },
+            OnSubqueryRows {
+                rows: keyed_rows(),
+                keys: &user_key(),
+                test: &keyed_scalar_test(),
+                comparisons,
+            },
+        ])
+        .expect("build");
+        assert!(passes(&tests, &user_row(text("u1"), Value::Integer(10))));
+        assert!(!passes(&tests, &user_row(text("u1"), Value::Integer(5))));
+        assert!(!passes(&tests, &user_row(text("u1"), Value::Integer(30))));
+    }
+
     #[test]
     fn on_test_maps_each_planner_kind() {
         assert_eq!(on_test(&LateralOnKind::Semi), LateralOnTest::Semi);
@@ -407,11 +784,24 @@ mod tests {
             LateralOnTest::AntiNullAware
         );
         assert_eq!(
+            on_test(&LateralOnKind::AntiNullAwareCorrelated),
+            LateralOnTest::AntiNullAwareCorrelated
+        );
+        assert_eq!(
             on_test(&LateralOnKind::Scalar {
                 value_field: "v".into(),
                 row_field: "s.v".into(),
             }),
             scalar_test()
+        );
+        assert_eq!(
+            on_test(&LateralOnKind::ScalarKeyed {
+                value_field: "v".into(),
+                row_field: "q.v".into(),
+                present_field: "p".into(),
+                present_row_field: "q.p".into(),
+            }),
+            keyed_scalar_test()
         );
     }
 }

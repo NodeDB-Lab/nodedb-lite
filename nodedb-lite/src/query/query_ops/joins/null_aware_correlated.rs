@@ -40,13 +40,6 @@ pub(super) fn hash_join_into(
     stage: &mut JoinEmission<'_, '_>,
     emit: &mut impl FnMut(HashMap<String, Value>) -> bool,
 ) -> Result<(), LiteError> {
-    let (Some((build_value, build_corr)), Some((probe_value, probe_corr))) =
-        (build_keys.split_last(), probe_keys.split_last())
-    else {
-        return Err(LiteError::BadRequest {
-            detail: "a correlated NOT IN join carries no value key".into(),
-        });
-    };
     // The planner gives a correlated `NOT IN` no residual predicate. One
     // that carries it is refused, never answered without it.
     if stage.has_residual() {
@@ -56,57 +49,77 @@ pub(super) fn hash_join_into(
                 .into(),
         });
     }
-    let groups = group_facts(build, build_corr, std::slice::from_ref(build_value))?;
-    let probe_value = std::slice::from_ref(probe_value);
+    let groups = CorrelatedNotIn::build(build, build_keys)?;
     for row in probe {
-        if keeps(row, probe_corr, probe_value, &groups)? && stage.emit(row.clone(), emit)? {
+        if groups.keeps(row, probe_keys)? && stage.emit(row.clone(), emit)? {
             return Ok(());
         }
     }
     Ok(())
 }
 
-/// The facts of every group of `rows`, keyed by encoded correlation
-/// identity. `value_key` holds the one value column.
-fn group_facts(
-    rows: &[HashMap<String, Value>],
-    corr_keys: &[String],
-    value_key: &[String],
-) -> Result<HashMap<Vec<u8>, GroupFacts>, LiteError> {
-    let mut groups: HashMap<Vec<u8>, GroupFacts> = HashMap::new();
-    for row in rows {
-        let Some(corr) = encoded_join_key(row, corr_keys)? else {
-            continue;
-        };
-        let facts = groups.entry(corr).or_default();
-        match encoded_join_key(row, value_key)? {
-            Some(value) => {
-                facts.values.insert(value);
-            }
-            None => facts.has_null = true,
-        }
-    }
-    Ok(groups)
+/// The `NOT IN` facts of every group of a correlated build side, keyed by
+/// encoded correlation identity. The hash join and the LATERAL ON test
+/// share it.
+#[derive(Debug)]
+pub(crate) struct CorrelatedNotIn {
+    groups: HashMap<Vec<u8>, GroupFacts>,
 }
 
-/// Whether `NOT IN` holds for the outer row `row`. `value_key` holds the
-/// one value column.
-fn keeps(
-    row: &HashMap<String, Value>,
-    corr_keys: &[String],
-    value_key: &[String],
-    groups: &HashMap<Vec<u8>, GroupFacts>,
-) -> Result<bool, LiteError> {
-    let Some(corr) = encoded_join_key(row, corr_keys)? else {
-        return Ok(true);
-    };
-    let Some(group) = groups.get(&corr) else {
-        return Ok(true);
-    };
-    let Some(value) = encoded_join_key(row, value_key)? else {
-        return Ok(false);
-    };
-    Ok(!group.has_null && !group.values.contains(&value))
+impl CorrelatedNotIn {
+    /// The groups of `rows` by `build_keys`: correlation keys, value key
+    /// last.
+    pub(crate) fn build(
+        rows: &[HashMap<String, Value>],
+        build_keys: &[String],
+    ) -> Result<Self, LiteError> {
+        let (value_key, corr_keys) = split_value_key(build_keys)?;
+        let mut groups: HashMap<Vec<u8>, GroupFacts> = HashMap::new();
+        for row in rows {
+            let Some(corr) = encoded_join_key(row, corr_keys)? else {
+                continue;
+            };
+            let facts = groups.entry(corr).or_default();
+            match encoded_join_key(row, value_key)? {
+                Some(value) => {
+                    facts.values.insert(value);
+                }
+                None => facts.has_null = true,
+            }
+        }
+        Ok(Self { groups })
+    }
+
+    /// Whether `NOT IN` holds for the outer row `row`. `probe_keys` are its
+    /// correlation keys, value key last, in the order of the build keys.
+    pub(crate) fn keeps(
+        &self,
+        row: &HashMap<String, Value>,
+        probe_keys: &[String],
+    ) -> Result<bool, LiteError> {
+        let (value_key, corr_keys) = split_value_key(probe_keys)?;
+        let Some(corr) = encoded_join_key(row, corr_keys)? else {
+            return Ok(true);
+        };
+        let Some(group) = self.groups.get(&corr) else {
+            return Ok(true);
+        };
+        let Some(value) = encoded_join_key(row, value_key)? else {
+            return Ok(false);
+        };
+        Ok(!group.has_null && !group.values.contains(&value))
+    }
+}
+
+/// The value key, last, as a one-key slice, and the correlation keys before
+/// it.
+fn split_value_key(keys: &[String]) -> Result<(&[String], &[String]), LiteError> {
+    match keys.split_last() {
+        Some((value, corr)) => Ok((std::slice::from_ref(value), corr)),
+        None => Err(LiteError::BadRequest {
+            detail: "a correlated NOT IN join carries no value key".into(),
+        }),
+    }
 }
 
 #[cfg(test)]

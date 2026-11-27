@@ -7,7 +7,7 @@ pub mod hash;
 pub mod inline_hash;
 pub mod nested_loop;
 pub(crate) mod null_aware;
-mod null_aware_correlated;
+pub(crate) mod null_aware_correlated;
 pub(crate) mod scalar_cross;
 pub mod shuffle;
 pub mod sort_merge;

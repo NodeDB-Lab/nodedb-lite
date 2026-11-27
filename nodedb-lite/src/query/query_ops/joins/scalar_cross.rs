@@ -101,6 +101,50 @@ fn too_many_rows() -> LiteError {
     }
 }
 
+/// The rows of a correlated scalar subquery by encoded key. A row with a
+/// NULL key holds no bucket. The scalar left join and the LATERAL ON test
+/// share it.
+#[derive(Debug)]
+pub(crate) struct ScalarKeyIndex {
+    buckets: HashMap<Vec<u8>, Vec<usize>>,
+}
+
+impl ScalarKeyIndex {
+    /// The positions of `rows` by their key over `keys`.
+    pub(crate) fn build(
+        rows: &[HashMap<String, Value>],
+        keys: &[String],
+    ) -> Result<Self, LiteError> {
+        let mut buckets: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(key) = encoded_join_key(row, keys)? {
+                buckets.entry(key).or_default().push(index);
+            }
+        }
+        Ok(Self { buckets })
+    }
+
+    /// The one row of `rows` whose key matches `probe` over `probe_keys`.
+    /// `None` for no match, a NULL key included. Two or more matches are a
+    /// `LiteError::CardinalityViolation`. `rows` are the rows the index was
+    /// built from.
+    pub(crate) fn matched<'r>(
+        &self,
+        rows: &'r [HashMap<String, Value>],
+        probe: &HashMap<String, Value>,
+        probe_keys: &[String],
+    ) -> Result<Option<&'r HashMap<String, Value>>, LiteError> {
+        let candidates = encoded_join_key(probe, probe_keys)?
+            .and_then(|key| self.buckets.get(&key))
+            .map_or(&[][..], Vec::as_slice);
+        match candidates {
+            [] => Ok(None),
+            [only] => Ok(rows.get(*only)),
+            [_, _, ..] => Err(too_many_rows()),
+        }
+    }
+}
+
 /// Run a scalar left join: emit each probe row with the one build row its
 /// key matches, or alone when none does, through `stage`.
 ///
@@ -117,22 +161,10 @@ pub(super) fn scalar_left_into(
     stage: &mut JoinEmission<'_, '_>,
     emit: &mut impl FnMut(HashMap<String, Value>) -> bool,
 ) -> Result<(), LiteError> {
-    let mut buckets: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
-    for (index, row) in build.iter().enumerate() {
-        if let Some(key) = encoded_join_key(row, build_keys)? {
-            buckets.entry(key).or_default().push(index);
-        }
-    }
+    let index = ScalarKeyIndex::build(build, build_keys)?;
     let mut full = false;
     for left in probe {
-        let candidates = encoded_join_key(left, probe_keys)?
-            .and_then(|key| buckets.get(&key))
-            .map_or(&[][..], Vec::as_slice);
-        let matched = match candidates {
-            [] => None,
-            [only] => build.get(*only),
-            [_, _, ..] => return Err(too_many_rows()),
-        };
+        let matched = index.matched(build, left, probe_keys)?;
         if full {
             continue;
         }
