@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Durable row mutations on private collection candidates.
+//! Durable row mutations on private collection candidates, for tests that
+//! write a candidate directly.
+//!
+//! These writes derive no R-tree entry and no vector node. A user
+//! collection writes through `columnar_ops::writes`, which derives both.
 
 use super::segments::columnar_err_to_lite;
 use super::state::ColumnarEngine;
@@ -76,8 +80,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
     /// End the current row of each key in `keys` at `stamp`, under `permit`
     /// when one is given. The caller draws `stamp` under that admission.
-    /// Derived index entries stay. A user collection deletes through
-    /// `columnar_ops::writes::delete_rows`, which removes them.
+    /// Derived index entries stay.
     pub(crate) async fn delete_durable_batch_admitted(
         &self,
         collection: &str,

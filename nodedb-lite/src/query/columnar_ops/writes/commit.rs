@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The one batch of a columnar write and the entries its rows derive.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nodedb_types::value::Value;
@@ -9,11 +10,13 @@ use crate::engine::columnar::ColumnarEngine;
 use crate::engine::columnar::store::PreparedColumnarMutation;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::spatial::prepared::{PreparedSpatialMutation, SpatialHandles};
-use crate::engine::vector::VectorState;
-use crate::engine::vector::prepared_source::PreparedVectorGroup;
+use crate::engine::vector::prepared_source::{
+    PreparedVectorGroup, PreparedVectorSource, VectorSourceMutation,
+};
+use crate::engine::vector::{VectorIndexKey, VectorState};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::storage::engine::StorageEngine;
+use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::derived::RowDerived;
@@ -33,6 +36,46 @@ impl<'a, S: StorageEngine> SourceParts<'a, S> {
             spatial: engine.spatial_handles(),
             vector_state: &engine.vector_state,
         }
+    }
+}
+
+/// The vector part of one columnar write batch.
+pub(crate) struct VectorParts<S: StorageEngine> {
+    /// The batch writes of every staged vector source.
+    pub(crate) writes: Vec<WriteOp>,
+    /// The vector sources the batch publishes once it commits.
+    pub(crate) sources: Vec<PreparedVectorSource<S>>,
+    /// The vector lease, held until the batch resolves. Empty when no node
+    /// changes.
+    pub(crate) guards: Vec<Box<dyn Send>>,
+}
+
+impl RowDerived {
+    /// Stage `vectors`, the node changes of a write's rows, as the vector
+    /// part of the write's batch.
+    ///
+    /// A part with node changes takes the vector lease. The caller holds
+    /// the collection's preparation lease first, as every columnar row
+    /// write does. A part with no node change takes no lease.
+    pub(crate) async fn vector_parts<S: StorageEngine>(
+        vector_state: &Arc<VectorState<S>>,
+        vectors: BTreeMap<VectorIndexKey, Vec<VectorSourceMutation>>,
+    ) -> Result<VectorParts<S>, LiteError> {
+        if vectors.is_empty() {
+            return Ok(VectorParts {
+                writes: Vec::new(),
+                sources: Vec::new(),
+                guards: Vec::new(),
+            });
+        }
+        let mut group = PreparedVectorGroup::begin(vector_state).await;
+        Self::stage_vectors(vector_state, vectors, &mut group).await?;
+        let (writes, sources, lease) = group.into_parts();
+        Ok(VectorParts {
+            writes,
+            sources,
+            guards: vec![Box::new(lease)],
+        })
     }
 }
 
@@ -65,23 +108,18 @@ pub(crate) async fn commit_derived<S: StorageEngine>(
     let mut spatial = PreparedSpatialMutation::new(spatial, ordinal);
     spatial.stage(steps)?;
     let _index_lease = prepared.retain_lease();
-    let mut guards: Vec<Box<dyn Send>> = Vec::new();
-    let mut vector_writes = Vec::new();
-    let mut vector_sources = Vec::new();
-    if !vectors.is_empty() {
-        let mut group = PreparedVectorGroup::begin(vector_state).await;
-        RowDerived::stage_vectors(vector_state, vectors, &mut group).await?;
-        let (writes, sources, lease) = group.into_parts();
-        vector_writes = writes;
-        vector_sources = sources;
-        guards.push(Box::new(lease));
-    }
+    let VectorParts {
+        writes: vector_writes,
+        sources: vector_sources,
+        guards: vector_guards,
+    } = RowDerived::vector_parts(vector_state, vectors).await?;
     let source = columnar
         .prepare_source_commit(collection, prepared, written, vector_writes)
         .await?;
     let mut writes = source.writes;
     writes.extend(spatial.take_writes()?);
-    guards.insert(0, Box::new(source.lease));
+    let mut guards: Vec<Box<dyn Send>> = vec![Box::new(source.lease)];
+    guards.extend(vector_guards);
     OwnedPreparedSource {
         storage: source.storage,
         registry: source.registry,

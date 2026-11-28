@@ -107,7 +107,6 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     }
 
     /// Encode every typed primary-key component in schema order.
-    #[cfg(test)]
     pub(crate) fn storage_id_for_key(
         &self,
         collection: &str,

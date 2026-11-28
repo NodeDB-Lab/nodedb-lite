@@ -26,6 +26,7 @@ mod identity;
 #[cfg(test)]
 mod identity_tests;
 mod lifecycle;
+#[cfg(test)]
 mod mutate;
 mod persist;
 mod prepared;

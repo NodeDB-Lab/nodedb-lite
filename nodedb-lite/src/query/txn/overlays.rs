@@ -99,7 +99,7 @@ struct StagedSpatial<'a> {
 /// block's truncates clear theirs, and join them to `merged`.
 ///
 /// The outbound entries of the truncates' removals and of the writes join
-/// in one order. An entry a columnar row derives queues none, as
+/// in one order. An entry a columnar or strict row derives queues none, as
 /// [`LiteQueryEngine::spatial_outbound_batches`] decides.
 async fn stage_spatial<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,

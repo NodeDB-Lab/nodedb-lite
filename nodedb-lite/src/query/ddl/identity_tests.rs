@@ -407,7 +407,6 @@ async fn physical_composite_duplicates_leave_the_batch_unchanged() {
         format: "json",
         intent,
         on_conflict_updates: &[],
-        surrogates: &[],
         schema_bytes: &[],
         system_from: crate::engine::fts::ordinal_admission::SystemStamp::Fresh(
             crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
@@ -506,7 +505,6 @@ async fn physical_skip_preserves_payload_row_stamp() {
             format: "json",
             intent: ColumnarInsertIntent::InsertIfAbsent,
             on_conflict_updates: &[],
-            surrogates: &[],
             schema_bytes: &[],
             system_from: crate::engine::fts::ordinal_admission::SystemStamp::At(100),
             restored_versions: &[],

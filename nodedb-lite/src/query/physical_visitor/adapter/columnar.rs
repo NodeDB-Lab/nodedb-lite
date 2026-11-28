@@ -14,28 +14,6 @@ use crate::storage::engine::StorageEngine;
 use super::LitePhysicalFut;
 use super::policy::deny_policy;
 
-pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
-    engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
-    op: &ColumnarOp,
-) -> Result<LitePhysicalFut<'a>, LiteError> {
-    // A physical columnar row write commits its own candidate. Under the
-    // admission of an open transaction block it would commit outside it.
-    if let Some(admitted) = permit
-        && engine.txn_blocks.block_for(admitted).is_some()
-        && matches!(
-            op,
-            ColumnarOp::Insert { .. } | ColumnarOp::Update { .. } | ColumnarOp::Delete { .. }
-        )
-    {
-        return Err(crate::error::TxnError::NotInTransactionBlock {
-            statement: "a physical columnar row write".into(),
-        }
-        .into());
-    }
-    dispatch_admitted(engine, permit, op)
-}
-
 /// Run the write `op` under fresh write admission.
 fn admitted<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
@@ -44,7 +22,7 @@ fn admitted<'a, S: StorageEngine + 'a>(
     let op = op.clone();
     Ok(Box::pin(async move {
         let guard = engine.fts_state.admit_mutation().await?;
-        let result = match dispatch_admitted(engine, Some(guard.permit()), &op) {
+        let result = match dispatch(engine, Some(guard.permit()), &op) {
             Ok(future) => future.await,
             Err(error) => Err(error),
         };
@@ -53,8 +31,10 @@ fn admitted<'a, S: StorageEngine + 'a>(
 }
 
 /// Dispatch `op` under `permit`. A write with no permit takes write
-/// admission first, so every write draws its ordinals under admission.
-pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
+/// admission first, so every write draws its ordinals under admission. A
+/// row write under the admission of an open transaction block stages into
+/// the block, as a SQL write does.
+pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     op: &ColumnarOp,
@@ -106,7 +86,8 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             format,
             intent,
             on_conflict_updates,
-            surrogates,
+            // Lite rows carry no global surrogate.
+            surrogates: _,
             schema_bytes,
             wal_lsn: _,
             provenance: _,
@@ -130,7 +111,6 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             let fmt = format.clone();
             let int = *intent;
             let ocu = on_conflict_updates.clone();
-            let surr = surrogates.clone();
             let sb = schema_bytes.clone();
             let first_stamp = *system_from;
             let restored = restored_versions.clone();
@@ -144,7 +124,6 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
                         format: &fmt,
                         intent: int,
                         on_conflict_updates: &ocu,
-                        surrogates: &surr,
                         schema_bytes: &sb,
                         system_from: SystemStamp::or_fresh(first_stamp, permit.ordinal_admission()),
                         restored_versions: &restored,
@@ -277,9 +256,10 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
     }
 }
 
-/// An UPDATE or DELETE matches the newest version of each key. Lite runs no
-/// transaction block, so a `TxnSnapshot` match, or any other scope, answers
-/// `Unsupported`.
+/// An UPDATE or DELETE matches the newest version of each key. Lite keeps
+/// no transaction snapshot, so a `TxnSnapshot` match, or any other scope,
+/// answers `Unsupported`. Inside a block the newest version is the block's
+/// own.
 fn dml_match_current(op: &str, collection: &str, scope: &SystemTimeScope) -> Result<(), LiteError> {
     if scope.is_current() {
         return Ok(());

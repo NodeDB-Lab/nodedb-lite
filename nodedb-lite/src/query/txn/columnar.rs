@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The columnar candidate of one SQL write, inside or outside a block.
+//! The columnar candidate of one SQL or physical-plan write, inside or
+//! outside a block.
 //!
 //! Outside a block the statement prepares its own candidate and commits it.
 //! Inside a block the block keeps one candidate per collection. The block
@@ -17,9 +18,8 @@ use tokio::sync::OwnedMutexGuard;
 use crate::engine::columnar::store::PreparedColumnarMutation;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
-use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
-use crate::query::columnar_ops::writes::RowDerived;
+use crate::query::columnar_ops::writes::{RowDerived, VectorParts};
 use crate::query::document_ops::source_commit::{
     commit_prepared_columnar, prepare_columnar_commit,
 };
@@ -228,16 +228,18 @@ async fn commit_deriving<S: StorageEngine>(
     merged.writes.extend(spatial.take_writes()?);
     merged.chain_finalizer(Box::new(spatial));
 
-    if !vectors.is_empty() {
-        let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
-        RowDerived::stage_vectors(&engine.vector_state, vectors, &mut group).await?;
-        let (writes, sources, lease) = group.into_parts();
-        merged.writes.extend(writes);
+    let VectorParts {
+        writes,
+        sources,
+        guards,
+    } = RowDerived::vector_parts(&engine.vector_state, vectors).await?;
+    merged.writes.extend(writes);
+    if !sources.is_empty() {
         merged
             .publication
             .get_or_insert_with(Vec::new)
             .extend(sources.into_iter().map(AnyPublication::new));
-        merged.retained_guards.push(Box::new(lease));
     }
+    merged.retained_guards.extend(guards);
     merged.execute().await
 }

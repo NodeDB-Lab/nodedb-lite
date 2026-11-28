@@ -226,6 +226,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// No-op — collections are auto-discovered via catalog.
     pub fn register_columnar_collection(&self, _name: &str) {}
 
+    /// The columnar engine this query engine writes through.
+    pub(crate) fn columnar_engine(&self) -> &ColumnarEngine<S> {
+        &self.columnar
+    }
+
     /// Execute a SQL query and return results.
     pub async fn execute_sql(&self, sql: &str) -> Result<QueryResult, LiteError> {
         self.execute_sql_with_params(sql, &[]).await

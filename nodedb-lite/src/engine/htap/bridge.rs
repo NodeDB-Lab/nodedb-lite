@@ -20,9 +20,11 @@ use std::sync::Mutex;
 
 use nodedb_types::value::Value;
 
-use crate::engine::columnar::ColumnarEngine;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
+use crate::query::LiteQueryEngine;
+use crate::query::columnar_ops::writes::{delete_rows, insert_row};
+use crate::query::document_ops::purge::purge_columnar_derived;
 use crate::storage::engine::StorageEngine;
 
 /// Metadata for a single materialized view.
@@ -110,19 +112,19 @@ impl HtapBridge {
     /// materialized columnar views, one commit per view under `permit`. Each
     /// view's row stamps an ordinal drawn right before its own commit, as do
     /// the deletes below, so no commit publishes another view's ordinal.
+    ///
+    /// Each view row commits with its R-tree entries and vector nodes.
     pub(crate) async fn replicate_insert<S: StorageEngine>(
         &self,
         permit: &TextMutationPermit,
         source: &str,
         values: &[Value],
-        columnar: &ColumnarEngine<S>,
+        engine: &LiteQueryEngine<S>,
     ) -> Result<(), LiteError> {
         let targets = self.views_for_source(source);
         for target in targets {
             let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
-            columnar
-                .insert_admitted(&target.target, values, stamp, Some(permit))
-                .await?;
+            insert_row(engine, permit, &target.target, values.to_vec(), stamp).await?;
             let mut views = self.lock_views();
             if let Some(view) = views
                 .get_mut(source)
@@ -136,25 +138,28 @@ impl HtapBridge {
     }
 
     /// Replicate a DELETE to each materialized view and return storage errors.
+    ///
+    /// Each view row's R-tree entries and vector nodes leave in the batch
+    /// that ends the row.
     pub(crate) async fn replicate_delete<S: StorageEngine>(
         &self,
         permit: &TextMutationPermit,
         source: &str,
         pk: &Value,
-        columnar: &ColumnarEngine<S>,
+        engine: &LiteQueryEngine<S>,
     ) -> Result<(), LiteError> {
         let targets = self.views_for_source(source);
         for target in targets {
             let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
-            let removed = columnar
-                .delete_durable_batch_admitted(
-                    &target.target,
-                    vec![pk.clone()],
-                    stamp,
-                    Some(permit),
-                )
-                .await?;
-            if !removed.is_empty() {
+            let removed = delete_rows(
+                engine,
+                permit,
+                &target.target,
+                std::slice::from_ref(pk),
+                stamp,
+            )
+            .await?;
+            if removed > 0 {
                 let mut views = self.lock_views();
                 if let Some(view) = views
                     .get_mut(source)
@@ -169,26 +174,35 @@ impl HtapBridge {
 
     /// Erase key `pk` from each materialized view of `source`: the current
     /// row and every stored version of it. Returns the view rows erased.
+    ///
+    /// The current row's R-tree entries and vector nodes leave in the batch
+    /// that ends it. A later batch removes every entry the row derived, its
+    /// ended history included.
     pub(crate) async fn erase<S: StorageEngine>(
         &self,
         permit: &TextMutationPermit,
         source: &str,
         pk: &Value,
-        columnar: &ColumnarEngine<S>,
+        engine: &LiteQueryEngine<S>,
     ) -> Result<u64, LiteError> {
+        let columnar = engine.columnar_engine();
         let targets = self.views_for_source(source);
         let mut erased = 0u64;
         for target in targets {
             let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
-            columnar
-                .delete_durable_batch_admitted(
-                    &target.target,
-                    vec![pk.clone()],
-                    stamp,
-                    Some(permit),
-                )
-                .await?;
+            delete_rows(
+                engine,
+                permit,
+                &target.target,
+                std::slice::from_ref(pk),
+                stamp,
+            )
+            .await?;
             let view_erased = columnar.erase_key(&target.target, pk, permit).await?;
+            // The row's derived entries keep their ended history until the
+            // purge removes it with the row's versions.
+            let row_id = columnar.storage_id_for_key(&target.target, std::slice::from_ref(pk))?;
+            purge_columnar_derived(engine, permit, &target.target, &row_id).await?;
             erased = erased.saturating_add(view_erased);
         }
         Ok(erased)
@@ -259,24 +273,13 @@ mod tests {
 
     #[tokio::test]
     async fn replication_propagates_source_storage_errors() {
-        let storage = std::sync::Arc::new(
-            crate::PagedbStorageMem::open_in_memory()
-                .await
-                .expect("storage"),
-        );
-        let governor = crate::query::engine::test_governor();
-        let memory =
-            crate::query::engine::test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar);
-        let columnar = ColumnarEngine::new(storage, memory);
-        let fts = std::sync::Arc::new(crate::engine::fts::FtsState::new(std::sync::Arc::clone(
-            &governor,
-        )));
-        let permit = fts.admit_exclusive().await.expect("admit");
+        let engine = crate::query::engine::test_engine().await;
+        let permit = engine.fts_state.admit_exclusive().await.expect("admit");
         let bridge = HtapBridge::new();
         bridge.register_view("source", "missing_target");
         assert!(
             bridge
-                .replicate_insert(&permit, "source", &[Value::Integer(1)], &columnar,)
+                .replicate_insert(&permit, "source", &[Value::Integer(1)], &engine)
                 .await
                 .is_err()
         );
@@ -289,7 +292,7 @@ mod tests {
         );
         assert!(
             bridge
-                .replicate_delete(&permit, "source", &Value::Integer(1), &columnar,)
+                .replicate_delete(&permit, "source", &Value::Integer(1), &engine)
                 .await
                 .is_err()
         );

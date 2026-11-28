@@ -94,7 +94,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // Replicate to materialized columnar views (HTAP CDC).
             self.htap
-                .replicate_insert(guard.permit(), collection, values, &self.columnar)
+                .replicate_insert(guard.permit(), collection, values, engine)
                 .await?;
 
             Ok(())
@@ -161,7 +161,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // Replicate delete to materialized columnar views (HTAP CDC).
             self.htap
-                .replicate_delete(guard.permit(), collection, pk, &self.columnar)
+                .replicate_delete(guard.permit(), collection, pk, engine)
                 .await?;
             Ok(deleted)
         }

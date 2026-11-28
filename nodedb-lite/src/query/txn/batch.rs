@@ -122,7 +122,8 @@ async fn run_plans<S: StorageEngine>(
 ///
 /// Reads of every engine run. Writes stage through the document unit, the
 /// vector-primary statements, the edge units, the KV statements, the
-/// spatial and public sparse writes and the truncate markers. A KV write that cannot stage refuses itself when it
+/// columnar row candidate, the spatial and public sparse writes and the
+/// truncate markers. A KV write that cannot stage refuses itself when it
 /// runs, and the batch then drops every staged write.
 fn admit(plan: &PhysicalPlan) -> Result<(), LiteError> {
     let staged = match plan {
@@ -161,6 +162,9 @@ fn admit(plan: &PhysicalPlan) -> Result<(), LiteError> {
             op,
             ColumnarOp::Scan { .. }
                 | ColumnarOp::MaterializeScan { .. }
+                | ColumnarOp::Insert { .. }
+                | ColumnarOp::Update { .. }
+                | ColumnarOp::Delete { .. }
                 | ColumnarOp::Truncate { .. }
         ),
         PhysicalPlan::Timeseries(op) => {
@@ -336,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn a_columnar_row_write_and_a_meta_op_are_refused() {
+    fn a_meta_op_is_refused() {
         let checkpoint = PhysicalPlan::Meta(MetaOp::Checkpoint);
         let refused = admit(&checkpoint).expect_err("a checkpoint does not stage");
         assert!(matches!(

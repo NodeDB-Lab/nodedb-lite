@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Conversion between document, strict, and columnar storage.
 
+mod columnar;
 mod schema;
 mod source;
 mod targets;

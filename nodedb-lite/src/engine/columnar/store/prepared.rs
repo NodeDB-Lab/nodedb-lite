@@ -144,6 +144,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     }
 
     /// [`Self::insert_durable_batch`] that commits under `permit`, when one is given.
+    #[cfg(test)]
     pub(crate) async fn insert_durable_batch_admitted(
         &self,
         collection: &str,

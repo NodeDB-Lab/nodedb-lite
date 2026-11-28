@@ -168,6 +168,86 @@ impl PreparedColumnarMutation {
         Ok(values)
     }
 
+    /// Replace the selected current row `prior` with `values` at `stamp`,
+    /// recording each row effect. The old version ends at `stamp` and stays
+    /// as history.
+    ///
+    /// Values that name another one-column key move the row there: its old
+    /// key ends at `stamp`, and a row the new key bound ends with it. A
+    /// composite key stays in place.
+    ///
+    /// Fails with `BadRequest` on a timeseries collection, which is
+    /// append-only, or when no current row binds `prior`. Fails with
+    /// `Unsupported` when the values change a composite key.
+    pub(crate) fn update_row(
+        &mut self,
+        collection: &str,
+        prior: &[Value],
+        values: Vec<Value>,
+        stamp: i64,
+    ) -> Result<Vec<Value>, LiteError> {
+        self.check_mutable(collection, "UPDATE")?;
+        let old_key = checked_key(&self.candidate, collection, prior)?;
+        let moves = checked_key(&self.candidate, collection, &values)? != old_key;
+        let single = {
+            let mut components = self
+                .candidate
+                .mutation
+                .schema()
+                .columns
+                .iter()
+                .zip(prior)
+                .filter(|(column, _)| column.primary_key)
+                .map(|(_, value)| value);
+            match (components.next(), components.next()) {
+                (Some(key), None) => Some(key.clone()),
+                _ => None,
+            }
+        };
+        let Some(key) = single else {
+            if moves {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "UPDATE on columnar collection '{collection}' changes a composite \
+                         primary key. Delete the row and insert it under the new key"
+                    ),
+                });
+            }
+            return self.replace_row(collection, prior, values, stamp);
+        };
+        let written = self
+            .update_rows(collection, vec![(key, values)], stamp)?
+            .pop()
+            .flatten()
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!(
+                    "columnar candidate for '{collection}' does not bind its selected row"
+                ),
+            })?;
+        if moves {
+            self.effects.push(ColumnarRowEffect {
+                ordinal: stamp,
+                encoded_key: old_key,
+                values: None,
+            });
+        }
+        self.record_written(collection, &written)?;
+        Ok(written)
+    }
+
+    /// Refuse `statement` on a timeseries collection, which is append-only,
+    /// with `BadRequest`.
+    pub(crate) fn check_mutable(&self, collection: &str, statement: &str) -> Result<(), LiteError> {
+        if matches!(self.candidate.profile, ColumnarProfile::Timeseries { .. }) {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "{statement} not allowed on timeseries collection '{collection}' (append-only)"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// End a selected complete key without losing its history.
     pub(crate) fn delete_row(
         &mut self,

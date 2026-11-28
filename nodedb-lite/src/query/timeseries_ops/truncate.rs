@@ -71,7 +71,6 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     drop(queues);
     use crate::engine::sparse_vector::clear::PreparedSparseClear;
     use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
-    use crate::engine::vector::prepared_source::PreparedVectorGroup;
     use crate::storage::source_commit::OwnedPreparedSource;
     use std::sync::Arc;
     let mut native = PreparedTimeseriesMutation::prepare(
@@ -105,22 +104,12 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
         let (columnar, _, retired) = engine.columnar.prepare_truncate(collection, end).await?;
         let _retirement_lease = columnar.retain_lease();
         // The vector lease follows the collection's preparation lease.
-        let mut guards: Vec<Box<dyn Send>> = Vec::new();
-        let mut vector_writes = Vec::new();
-        let mut vector_sources = Vec::new();
-        if !derived.vectors.is_empty() {
-            let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
-            columnar_ops::writes::RowDerived::stage_vectors(
-                &engine.vector_state,
-                derived.vectors,
-                &mut group,
-            )
+        let columnar_ops::writes::VectorParts {
+            writes: vector_writes,
+            sources: vector_sources,
+            guards,
+        } = columnar_ops::writes::RowDerived::vector_parts(&engine.vector_state, derived.vectors)
             .await?;
-            let (writes, sources, lease) = group.into_parts();
-            vector_writes = writes;
-            vector_sources = sources;
-            guards.push(Box::new(lease));
-        }
         let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
         writes.extend(columnar.source_writes(collection)?);
         writes.extend(spatial.take_writes()?);

@@ -51,10 +51,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// The outbound entries of `steps` in the spatial queues' shared order,
     /// for a source batch. Without sync, and on wasm, none.
     ///
-    /// A step on a GEOMETRY column of a columnar collection queues no entry.
-    /// Its entry derives from the row, and Origin indexes the GEOMETRY
-    /// columns of every columnar row it receives. Every other step queues
-    /// one, in order.
+    /// A step on a GEOMETRY column of a columnar or strict collection queues
+    /// no entry. Its entry derives from the row, and Origin derives the
+    /// R-tree entries of those columns from the rows it holds: a columnar
+    /// row write and a document put each index the row's geometry, and a
+    /// truncate clears them. Every other step queues one, in order.
     pub(crate) async fn spatial_outbound_batches(
         &self,
         steps: &[SpatialStep],
@@ -76,7 +77,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     /// The steps of `steps` Origin receives as spatial changes, in order:
-    /// every step but those on a GEOMETRY column of a columnar collection.
+    /// every step but those on a GEOMETRY column of a columnar or strict
+    /// collection.
     #[cfg(not(target_arch = "wasm32"))]
     fn synced_spatial_steps(&self, steps: &[SpatialStep]) -> Result<Vec<SpatialStep>, LiteError> {
         let mut derived: HashMap<&str, Vec<String>> = HashMap::new();
@@ -84,18 +86,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         for step in steps {
             let collection = step.collection.as_str();
             if !derived.contains_key(collection) {
-                let fields = self
-                    .columnar
-                    .schema(collection)?
-                    .map(|schema| {
-                        schema
-                            .columns
-                            .into_iter()
-                            .filter(|column| matches!(column.column_type, ColumnType::Geometry))
-                            .map(|column| column.name)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let columns = match self.columnar.schema(collection)? {
+                    Some(schema) => schema.columns,
+                    None => self
+                        .strict
+                        .schema(collection)
+                        .map(|schema| schema.columns)
+                        .unwrap_or_default(),
+                };
+                let fields = columns
+                    .into_iter()
+                    .filter(|column| matches!(column.column_type, ColumnType::Geometry))
+                    .map(|column| column.name)
+                    .collect();
                 derived.insert(collection, fields);
             }
             let from_row = derived
@@ -144,7 +147,8 @@ pub(crate) struct PreparedClear<S: StorageEngine> {
 
 /// The prepared removal of every R-tree entry and every source row of
 /// `collection`, for the batch of a truncate under `permit`. Each removed
-/// source row queues its delete for Origin in the same batch.
+/// source row Origin received as a spatial change queues its delete in the
+/// same batch, as [`LiteQueryEngine::spatial_outbound_batches`] decides.
 pub(crate) async fn prepare_clear<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
