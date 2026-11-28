@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Removal of every node label of one graph collection: its source rows in
-//! one batch, then its live labels once the batch commits. Purge and the
-//! sync re-incarnation path use it, and neither exists on wasm32.
+//! one batch, then its live labels once the batch commits. A purge drops
+//! the collection's whole CSR the same way. Purge and the sync
+//! re-incarnation path use it, and neither exists on wasm32.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -59,6 +60,39 @@ impl PreparedSourcePublication for ClearLabels {
             remove_all(csr);
         }
         PublishNotes::new()
+    }
+
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+
+    fn abandon(self) {}
+}
+
+/// The publication of a batch that removes every source row of one graph
+/// collection. It removes the collection's live CSR, with its nodes, edges
+/// and labels, once the batch commits.
+pub(crate) struct DropCsr {
+    csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    collection: String,
+}
+
+impl DropCsr {
+    pub(crate) fn new(csr: Arc<Mutex<HashMap<String, CsrIndex>>>, collection: &str) -> Self {
+        Self {
+            csr,
+            collection: collection.to_owned(),
+        }
+    }
+}
+
+impl PreparedSourcePublication for DropCsr {
+    /// The removed CSR drops after the gate.
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let removed = self.csr.lock_or_recover().remove(&self.collection);
+        let mut notes = PublishNotes::new();
+        notes.defer_drop(removed);
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {

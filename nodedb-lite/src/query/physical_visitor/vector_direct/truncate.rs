@@ -12,8 +12,6 @@
 use crate::engine::vector::VectorIndexKey;
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::vector::VectorState;
 use crate::engine::vector::prepared_source::{
@@ -21,7 +19,7 @@ use crate::engine::vector::prepared_source::{
 };
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 use crate::query::engine::LiteQueryEngine;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
@@ -126,27 +124,6 @@ pub(crate) async fn configured_buckets<S: StorageEngine>(
         }
     }
     Ok(configured)
-}
-
-/// Clear every vector bucket `collection` owns in one storage batch, as
-/// [`stage_collection_clear`] stages it under `permit`, for a caller whose rows commit elsewhere.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    permit: &TextMutationPermit,
-    collection: &str,
-) -> Result<(), LiteError> {
-    let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
-    stage_collection_clear(
-        &mut group,
-        permit.ordinal_admission(),
-        &engine.vector_state,
-        collection,
-    )
-    .await?;
-    group
-        .commit(Arc::clone(&engine.fts_state.commits), permit)
-        .await
 }
 
 #[cfg(test)]
@@ -257,7 +234,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_collection_indexes_covers_base_and_named_buckets_only() {
+    async fn collection_clear_covers_base_and_named_buckets_only() {
         let engine = test_engine().await;
         let state = &engine.vector_state;
         seed(&engine, VectorIndexKey::new("docs", ""), "a", &[1.0, 0.0]).await;
@@ -278,7 +255,17 @@ mod tests {
         .await;
 
         let permit = engine.fts_state.admit_exclusive().await.expect("admit");
-        clear_collection_indexes(&engine, &permit, "docs")
+        let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
+        stage_collection_clear(
+            &mut group,
+            permit.ordinal_admission(),
+            &engine.vector_state,
+            "docs",
+        )
+        .await
+        .expect("stage");
+        group
+            .commit(Arc::clone(&engine.fts_state.commits), &permit)
             .await
             .expect("clear");
         drop(permit);

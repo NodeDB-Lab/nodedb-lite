@@ -5,9 +5,10 @@
 //! The batch holds the row puts and deletes, the history versions of a
 //! bitemporal collection, the secondary-index entries, the derived text and
 //! sparse writes, the source rows and configs of the VECTOR columns, and the
-//! spatial source rows of the GEOMETRY columns. The index catalog, the text
-//! and sparse managers, each live vector graph and each live R-tree change
-//! only after that batch commits.
+//! spatial source rows of the GEOMETRY columns. The vector nodes and R-tree
+//! entries derive from the rows' images. The index catalog, the text and
+//! sparse managers, each live vector graph and each live R-tree change only
+//! after that batch commits.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,9 +18,7 @@ use nodedb_types::{DatabaseId, TenantId, Value};
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard};
 
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::index_integration::{
-    RowVectorChange, has_vector_column, stage_row_vector_change,
-};
+use crate::engine::index_integration::has_vector_column;
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictRowChange, public_row};
@@ -27,15 +26,16 @@ use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::index::durable::{PreparedDurableRows, RowImage};
 use crate::index::{IndexCatalog, IndexEngine};
+use crate::query::columnar_ops::writes::RowDerived;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::physical_visitor::stage_collection_clear;
 use crate::query::spatial_ops::writes::SpatialQueue;
 use crate::query::text_index::prepare_strict_derived_publication;
-use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::super::source_commit::{OwnedSourceCommit, SourceCommitFinalizer};
+use super::strict_derived::{DerivedEntries, derived_ordinal, strict_derived};
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
 
@@ -54,7 +54,8 @@ pub(crate) struct StrictCommitLocks<S: StorageEngine> {
     build: OwnedRwLockReadGuard<()>,
     ddl: OwnedRwLockReadGuard<()>,
     rows: OwnedMutexGuard<()>,
-    /// The R-tree changes of the statement's rows, applied after the batch.
+    /// The R-tree clear of a clear statement, applied after the batch. The
+    /// R-tree entries of changed rows derive from the rows.
     spatial: Option<PreparedSpatialMutation>,
     /// The outbound entries of `spatial`, in the statement's batch.
     spatial_queues: Vec<SpatialQueue<S>>,
@@ -100,15 +101,9 @@ impl<S: StorageEngine> StrictCommitLocks<S> {
         })
     }
 
-    /// Commit `spatial`, the checked R-tree changes of the statement's rows,
-    /// in the statement's batch. The live R-trees take them once it commits.
-    pub(crate) fn with_spatial(mut self, spatial: PreparedSpatialMutation) -> Self {
-        self.spatial = Some(spatial);
-        self
-    }
-
-    /// [`Self::with_spatial`] for a clear, with `queues`, the outbound
-    /// deletes of its source rows, in the same batch.
+    /// Commit `spatial`, the checked R-tree clear of a clear statement, with
+    /// `queues`, the outbound deletes of its source rows, in the statement's
+    /// batch. The live R-trees take the clear once the batch commits.
     pub(crate) fn with_spatial_clear(
         mut self,
         spatial: PreparedSpatialMutation,
@@ -166,14 +161,14 @@ impl SourceCommitFinalizer for StrictPublication {
 }
 
 /// One row's images around the whole statement.
-pub(super) struct StatementRow {
+pub(crate) struct StatementRow {
     pub(super) document_id: String,
     pub(super) before: Option<Value>,
     pub(super) after: Option<Value>,
 }
 
 /// The first and last image of each row `changes` touched, by storage id.
-pub(super) fn statement_rows(changes: &[StrictRowChange]) -> BTreeMap<String, StatementRow> {
+pub(crate) fn statement_rows(changes: &[StrictRowChange]) -> BTreeMap<String, StatementRow> {
     let mut rows: BTreeMap<String, StatementRow> = BTreeMap::new();
     for change in changes {
         rows.entry(change.storage_id.clone())
@@ -299,28 +294,29 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
     .await?;
     let mut writes = scalar.take_writes();
     writes.extend(derived.take_writes());
+    // Each changed row moves the R-tree entries and vector nodes it derives.
+    // A clear resets the collection's overlays instead.
+    let RowDerived {
+        spatial: steps,
+        vectors: nodes,
+        ordinal,
+    } = match vectors {
+        StrictVectorWrites::Rows => strict_derived(
+            &engine.crs_context(),
+            collection,
+            &columns,
+            &statement_rows,
+            DerivedEntries::All,
+            || derived_ordinal(&source, permit.ordinal_admission()),
+        )?,
+        StrictVectorWrites::Clear => RowDerived::default(),
+    };
     let mut publication = Vec::new();
     let mut retained_guards: Vec<Box<dyn Send>> = Vec::new();
     if let Some(mut group) = group {
         match vectors {
             StrictVectorWrites::Rows => {
-                // A bitemporal collection versions its vectors at the history ordinal.
-                let ordinal = if source.schema().bitemporal {
-                    source.ordinal()
-                } else {
-                    next_system_ordinal(permit.ordinal_admission())
-                };
-                for row in statement_rows.values() {
-                    let change = RowVectorChange {
-                        collection,
-                        row_id: &row.document_id,
-                        columns: &columns,
-                        before: row.before.as_ref(),
-                        after: row.after.as_ref(),
-                    };
-                    stage_row_vector_change(&mut group, &*engine.vector_state, change, ordinal)
-                        .await?;
-                }
+                RowDerived::stage_vectors(&engine.vector_state, nodes, &mut group).await?;
             }
             StrictVectorWrites::Clear => {
                 stage_collection_clear(
@@ -337,6 +333,19 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         publication = sources;
         retained_guards.push(Box::new(lease));
     }
+    // A strict R-tree entry queues no sync entry: Origin derives it from the row.
+    let spatial = match (spatial, steps.is_empty()) {
+        (spatial, true) => spatial,
+        (Some(mut spatial), false) => {
+            spatial.stage(steps)?;
+            Some(spatial)
+        }
+        (None, false) => {
+            let mut rows = PreparedSpatialMutation::new(engine.spatial_handles(), ordinal);
+            rows.stage(steps)?;
+            Some(rows)
+        }
+    };
     let spatial = match spatial {
         Some(mut spatial) if !spatial.is_empty() => {
             writes.extend(spatial.take_writes()?);

@@ -117,36 +117,6 @@ pub(crate) fn kv_images(
     Ok(images)
 }
 
-/// Delete every KV row `collection` holds and drop every index on it,
-/// secondary and sorted, definitions and entries, in one storage batch:
-/// what dropping the collection does to its key-value state.
-///
-/// The public KV API's buffered writes and cached values of the collection
-/// are forgotten first, under the write-order lock, so no pending put
-/// resurrects a row after the drop.
-///
-/// A sync purge calls it, and wasm32 builds have no sync client.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn kv_drop_collection<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-) -> Result<(), LiteError> {
-    let _order = super::source::order(&engine.kv_local, &engine.fts_state.commits).await?;
-    engine.kv_local.forget_collection(collection);
-    let storage = &*engine.storage;
-    engine
-        .indexes
-        .drop_collection_with(
-            storage,
-            &engine.fts_state.commits,
-            collection,
-            || kv_row_deletes(storage, collection),
-            (),
-            None,
-        )
-        .await
-}
-
 /// A delete of every row `collection` holds in storage.
 pub(crate) async fn kv_row_deletes<S: StorageEngine>(
     storage: &S,

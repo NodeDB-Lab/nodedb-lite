@@ -535,8 +535,11 @@ async fn shutdown_releases_buffer_flush_waiting_behind_ddl_when_source_becomes_u
     assert_eq!(db.kv_local.write_buf.lock().unwrap().ops.len(), 1);
 }
 
+/// A purge waits for the KV write-order lock. A close while it waits
+/// refuses the purge, and every buffered row stays.
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn queued_collection_drop_rejects_closed_admission_before_forgetting_buffered_rows() {
+async fn queued_collection_purge_rejects_closed_admission_before_forgetting_buffered_rows() {
     let db = NodeDbLite::open_with_config(
         InterruptedStorage::new().await,
         LiteConfig {
@@ -550,9 +553,8 @@ async fn queued_collection_drop_rejects_closed_admission_before_forgetting_buffe
     db.kv_put("cfg", "buffered", b"value").await.unwrap();
     let order = Arc::clone(&db.kv_local.write_order).lock_owned().await;
     let drop_db = Arc::clone(&db);
-    let mut drop_task = tokio::spawn(async move {
-        super::super::indexes::kv_drop_collection(&drop_db.query_engine, "cfg").await
-    });
+    let mut drop_task =
+        tokio::spawn(async move { drop_db.query_engine.purge_collection_local("cfg").await });
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut drop_task)
             .await

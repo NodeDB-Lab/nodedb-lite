@@ -5,7 +5,8 @@
 //! Each non-NULL VECTOR column is one node of the column's vector index.
 //! Both are keyed by the row's storage id. Every columnar write derives its
 //! changes here, from the image of each row before and after the write, and
-//! stages them into the batch that writes the rows.
+//! stages them into the batch that writes the rows. A strict write derives
+//! its changes here too, through the strict unit's `strict_derived`.
 
 use std::collections::{BTreeMap, HashMap};
 

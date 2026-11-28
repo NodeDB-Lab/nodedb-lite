@@ -7,6 +7,7 @@ mod request;
 mod strict;
 mod strict_block;
 mod strict_commit;
+mod strict_derived;
 
 pub(crate) use dispatch::{execute_admitted, execute_coordinated};
 pub(crate) use materialize::DeclaredRowMaterializer;
@@ -14,7 +15,10 @@ pub(crate) use request::{DocumentMutation, DocumentTarget, DocumentWriteOptions}
 pub(crate) use strict_block::{
     BlockStrict, prepare_block_strict, staged_row_images, staged_row_vectors,
 };
-pub(crate) use strict_commit::{StrictCommitLocks, StrictVectorWrites, commit_strict_unit};
+pub(crate) use strict_commit::{
+    StrictCommitLocks, StrictVectorWrites, commit_strict_unit, statement_rows,
+};
+pub(crate) use strict_derived::{DerivedEntries, derives, strict_derived};
 
 #[cfg(test)]
 mod tests;

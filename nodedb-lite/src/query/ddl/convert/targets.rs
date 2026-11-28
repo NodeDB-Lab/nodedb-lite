@@ -22,12 +22,13 @@ use nodedb_types::value::Value;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::manager::TextStamp;
-use crate::engine::spatial::row_steps::{RowWrite, row_steps};
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::error::LiteError;
 use crate::index::IndexEngine;
 use crate::query::document_ops::history_writes::HistoryWrite;
-use crate::query::document_ops::unit::{BlockStrict, prepare_block_strict};
+use crate::query::document_ops::unit::{
+    BlockStrict, DerivedEntries, derives, prepare_block_strict, statement_rows, strict_derived,
+};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::AnyPublication;
@@ -216,21 +217,28 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let mut source =
             PreparedStrictUnit::begin(Arc::clone(&self.strict), permit.ordinal_admission(), name)?;
         let crs = self.crs_context();
+        let geometry = derives(&schema.columns, DerivedEntries::Spatial);
         let mut steps = Vec::new();
-        for ((doc, values), id) in docs.iter().zip(rows).zip(&ids) {
-            source
+        for (doc, values) in docs.iter().zip(rows) {
+            let landed = source
                 .put(values, StrictPutMode::Insert { if_absent: false })
                 .await
                 .map_err(|e| conversion_refused(name, "strict", &doc.id, e))?;
-            let row = RowWrite {
-                collection: name,
-                columns: &schema.columns,
-                before: None,
-                after: Some((id.as_str(), values.as_slice())),
-            };
-            steps.extend(
-                row_steps(row, &crs).map_err(|e| conversion_refused(name, "strict", &doc.id, e))?,
-            );
+            // The row's R-tree entries derive as every strict write derives
+            // them. Its vector nodes derive with the candidate below.
+            if !geometry {
+                continue;
+            }
+            let derived = strict_derived(
+                &crs,
+                name,
+                &schema.columns,
+                &statement_rows(landed.as_slice()),
+                DerivedEntries::Spatial,
+                || ordinal,
+            )
+            .map_err(|e| conversion_refused(name, "strict", &doc.id, e))?;
+            steps.extend(derived.spatial);
         }
         // The R-tree takes each row's geometries after the documents' entries leave.
         spatial.stage(steps)?;

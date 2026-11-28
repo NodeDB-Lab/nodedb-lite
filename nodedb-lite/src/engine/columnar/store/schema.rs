@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Collection schema creation, alteration, and removal.
+//! Collection schema creation and alteration. The sibling `removal`
+//! module drops a collection.
 
 use super::lifecycle::{META_COLUMNAR_COLLECTIONS, META_COLUMNAR_SCHEMA_PREFIX};
-use super::persist;
-use super::segments::{columnar_err_to_lite, remove_segment_bytes};
+use super::segments::columnar_err_to_lite;
 use super::state::{CollectionMap, CollectionState, ColumnarEngine};
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
@@ -26,7 +26,7 @@ struct StoredSchema<'a> {
 }
 
 impl<S: StorageEngine> ColumnarEngine<S> {
-    async fn catalog_lease(&self) -> Result<OwnedMutexGuard<()>, LiteError> {
+    pub(super) async fn catalog_lease(&self) -> Result<OwnedMutexGuard<()>, LiteError> {
         self.commits.check_writable("columnar ddl")?;
         tokio::select! {
             lease = Arc::clone(&self.catalog_preparation).lock_owned() => {
@@ -140,92 +140,6 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         }
         .execute_under(permit)
         .await
-    }
-
-    /// Drop a collection after its durable catalog removal commits.
-    pub async fn drop_collection(&self, name: &str) -> Result<(), LiteError> {
-        self.drop_collection_admitted(name, None).await
-    }
-
-    /// [`Self::drop_collection`] that commits under `permit`, when one is given.
-    pub(crate) async fn drop_collection_admitted(
-        &self,
-        name: &str,
-        permit: Option<&TextMutationPermit>,
-    ) -> Result<(), LiteError> {
-        self.drop_collection_with(name, Vec::new(), (), permit)
-            .await
-    }
-
-    /// [`Self::drop_collection`] with `extra_writes` in the catalog
-    /// removal's batch. `publication` publishes after the catalog once the
-    /// batch commits. Under `permit`, the batch holds the caller's write
-    /// admission until it resolves and publishes its draws.
-    pub(crate) async fn drop_collection_with<P: PreparedSourcePublication>(
-        &self,
-        name: &str,
-        extra_writes: Vec<WriteOp>,
-        publication: P,
-        permit: Option<&TextMutationPermit>,
-    ) -> Result<(), LiteError> {
-        let catalog_lease = Arc::new(self.catalog_lease().await?);
-        let collection_lease = self.preparation_lease(name).await?;
-        let live = self.lookup(name)?;
-        let segments = Self::lock_state(&live)?.segments.clone();
-        let mut candidate = self
-            .collections
-            .read()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .clone();
-        candidate.remove(name);
-        let names = candidate.keys().cloned().collect::<Vec<_>>();
-        let names_bytes =
-            zerompk::to_msgpack_vec(&names).map_err(|error| LiteError::Serialization {
-                detail: error.to_string(),
-            })?;
-        let mut writes = vec![
-            WriteOp::Delete {
-                ns: Namespace::Columnar,
-                key: persist::state_key(name).into_bytes(),
-            },
-            WriteOp::Delete {
-                ns: Namespace::Columnar,
-                key: persist::meta_key(name).into_bytes(),
-            },
-            WriteOp::Delete {
-                ns: Namespace::Meta,
-                key: format!("{META_COLUMNAR_SCHEMA_PREFIX}{name}").into_bytes(),
-            },
-            WriteOp::Put {
-                ns: Namespace::Meta,
-                key: META_COLUMNAR_COLLECTIONS.to_vec(),
-                value: names_bytes,
-            },
-        ];
-        writes.extend(extra_writes);
-        OwnedPreparedSource {
-            storage: Arc::clone(&self.storage),
-            registry: Arc::clone(&self.commits),
-            writes,
-            publication: (
-                PreparedCatalog {
-                    live: Arc::clone(&self.collections),
-                    candidate,
-                    _catalog: Arc::clone(&catalog_lease),
-                    _collection: Some(collection_lease),
-                },
-                publication,
-            ),
-            #[cfg(not(target_arch = "wasm32"))]
-            queues: Vec::new(),
-            guards: Vec::new(),
-        }
-        .execute_under(permit)
-        .await?;
-        for segment in segments {
-            remove_segment_bytes(self.storage.as_ref(), name, segment.blob_id).await?;
-        }
-        Ok(())
     }
 
     /// Add a column to an existing columnar collection.
@@ -346,11 +260,14 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     }
 }
 
-struct PreparedCatalog {
-    live: Arc<RwLock<CollectionMap>>,
-    candidate: CollectionMap,
-    _catalog: Arc<OwnedMutexGuard<()>>,
-    _collection: Option<OwnedMutexGuard<()>>,
+/// A candidate collection map, swapped in for the live one once its batch
+/// commits. It holds the catalog lease, and the collection's preparation
+/// lease for a drop, until then.
+pub(crate) struct PreparedCatalog {
+    pub(super) live: Arc<RwLock<CollectionMap>>,
+    pub(super) candidate: CollectionMap,
+    pub(super) _catalog: Arc<OwnedMutexGuard<()>>,
+    pub(super) _collection: Option<OwnedMutexGuard<()>>,
 }
 
 impl PreparedSourcePublication for PreparedCatalog {

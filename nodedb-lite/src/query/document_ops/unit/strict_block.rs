@@ -18,11 +18,10 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::index_integration::has_vector_column;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictCandidate};
-use crate::engine::vector::prepared_source::{
-    PreparedVectorGroup, RowVectorChange, stage_row_vector_change, vector_value,
-};
+use crate::engine::vector::prepared_source::{PreparedVectorGroup, vector_value};
 use crate::error::LiteError;
 use crate::index::IndexEngine;
+use crate::query::columnar_ops::writes::RowDerived;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::text_index::prepare_strict_derived_publication;
 use crate::query::txn::block::TxnBlock;
@@ -35,6 +34,7 @@ use super::request::{DocumentMutation, DocumentWriteOptions};
 use super::strict_commit::{
     StatementRow, StrictPublication, published_row, row_images, statement_rows,
 };
+use super::strict_derived::{DerivedEntries, derived_ordinal, derives, strict_derived};
 
 /// The rows and policy of one strict statement.
 pub(super) struct StrictStatement<'a> {
@@ -47,6 +47,10 @@ pub(super) struct StrictStatement<'a> {
 ///
 /// Primary-key checks read the candidate. Unique checks run against every
 /// row the block staged in `collection`, so a violation fails this statement.
+///
+/// The R-tree steps of the statement's rows stage with the block's spatial
+/// writes, in statement order, so a later `TRUNCATE` of the block drops
+/// them. The block's COMMIT checks them against the live R-trees.
 pub(super) async fn stage<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
@@ -75,14 +79,32 @@ pub(super) async fn stage<S: StorageEngine>(
         .into_candidate(),
     };
     let mut source = PreparedStrictUnit::resume(Arc::clone(&engine.strict), candidate);
+    let mark = source.changes().len();
     let projected =
         super::strict::apply(engine, &mut source, statement.mutations, &statement.policy).await?;
     check_unique(engine, collection, &source).await?;
+    // Each change of the statement starts from the image the candidate held,
+    // so its steps move the entries the block's earlier steps left.
+    // A collection without a GEOMETRY column copies no row image.
+    let spatial = if derives(&source.schema().columns, DerivedEntries::Spatial) {
+        strict_derived(
+            &engine.crs_context(),
+            collection,
+            &source.schema().columns,
+            &statement_rows(source.changes().get(mark..).unwrap_or_default()),
+            DerivedEntries::Spatial,
+            || source.ordinal(),
+        )?
+        .spatial
+    } else {
+        Vec::new()
+    };
     let result =
         super::strict::statement_result(engine, source.schema(), &projected, statement.options)?;
     state
         .strict
         .insert(collection.to_owned(), source.into_candidate());
+    state.spatial.extend(spatial);
     Ok(result)
 }
 
@@ -209,7 +231,8 @@ pub(crate) async fn prepare_block_strict<S: StorageEngine>(
     })))
 }
 
-/// Stage the vector change of each `changed` row of `collection` into `vectors`.
+/// Stage the vector nodes each `changed` row of `collection` derives into
+/// `vectors`.
 ///
 /// A bitemporal collection versions its vectors at the candidate's ordinal.
 async fn stage_vectors<S: StorageEngine>(
@@ -221,7 +244,7 @@ async fn stage_vectors<S: StorageEngine>(
     changed: &BTreeMap<String, StatementRow>,
 ) -> Result<(), LiteError> {
     let columns = &source.schema().columns;
-    if !has_vector_column(columns) {
+    if !derives(columns, DerivedEntries::Vectors) {
         return Ok(());
     }
     // A write to a VECTOR column takes the block's vector lease when it stages.
@@ -233,22 +256,16 @@ async fn stage_vectors<S: StorageEngine>(
             ),
         });
     };
-    let ordinal = if source.schema().bitemporal {
-        source.ordinal()
-    } else {
-        crate::runtime::next_system_ordinal(admission)
-    };
-    for row in changed.values() {
-        let change = RowVectorChange {
-            collection,
-            row_id: &row.document_id,
-            columns,
-            before: row.before.as_ref(),
-            after: row.after.as_ref(),
-        };
-        stage_row_vector_change(vectors, &*engine.vector_state, change, ordinal).await?;
-    }
-    Ok(())
+    let nodes = strict_derived(
+        &engine.crs_context(),
+        collection,
+        columns,
+        changed,
+        DerivedEntries::Vectors,
+        || derived_ordinal(source, admission),
+    )?
+    .vectors;
+    RowDerived::stage_vectors(&engine.vector_state, nodes, vectors).await
 }
 
 /// The final vector in VECTOR column `column` of each row `candidate` wrote.

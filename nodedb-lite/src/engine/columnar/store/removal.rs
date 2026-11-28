@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Collection removal.
+//!
+//! One batch removes a collection from the catalog: its mutation state, its
+//! segment metadata, its schema, and its place in the collection list. The
+//! live catalog changes once the batch commits. The segment bytes live
+//! outside the batch, so they go once the batch is durable.
+
+use std::sync::Arc;
+
+use nodedb_types::Namespace;
+
+use super::lifecycle::{META_COLUMNAR_COLLECTIONS, META_COLUMNAR_SCHEMA_PREFIX};
+use super::persist;
+use super::schema::PreparedCatalog;
+use super::segments::remove_segment_bytes;
+use super::state::ColumnarEngine;
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::error::LiteError;
+use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
+
+/// The staged catalog removal of one columnar collection, for a batch the
+/// caller commits.
+pub(crate) struct PreparedColumnarDrop {
+    /// The batch writes of the removal.
+    pub(crate) writes: Vec<WriteOp>,
+    /// The live catalog change, exposed once the batch commits. It holds the
+    /// catalog lease and the collection's preparation lease until then.
+    pub(crate) catalog: PreparedCatalog,
+    /// The segments whose bytes go once the batch is durable.
+    pub(crate) segments: DroppedSegments,
+}
+
+/// The segments of a dropped collection.
+pub(crate) struct DroppedSegments {
+    collection: String,
+    blob_ids: Vec<u32>,
+}
+
+impl<S: StorageEngine> ColumnarEngine<S> {
+    /// Drop a collection after its durable catalog removal commits.
+    pub async fn drop_collection(&self, name: &str) -> Result<(), LiteError> {
+        self.drop_collection_admitted(name, None).await
+    }
+
+    /// [`Self::drop_collection`] that commits under `permit`, when one is given.
+    pub(crate) async fn drop_collection_admitted(
+        &self,
+        name: &str,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<(), LiteError> {
+        self.drop_collection_with(name, Vec::new(), (), permit)
+            .await
+    }
+
+    /// [`Self::drop_collection`] with `extra_writes` in the catalog
+    /// removal's batch. `publication` publishes after the catalog once the
+    /// batch commits. Under `permit`, the batch holds the caller's write
+    /// admission until it resolves and publishes its draws.
+    pub(crate) async fn drop_collection_with<P: PreparedSourcePublication>(
+        &self,
+        name: &str,
+        extra_writes: Vec<WriteOp>,
+        publication: P,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<(), LiteError> {
+        let PreparedColumnarDrop {
+            mut writes,
+            catalog,
+            segments,
+        } = self.prepare_drop(name).await?;
+        writes.extend(extra_writes);
+        OwnedPreparedSource {
+            storage: Arc::clone(&self.storage),
+            registry: Arc::clone(&self.commits),
+            writes,
+            publication: (catalog, publication),
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: Vec::new(),
+            guards: Vec::new(),
+        }
+        .execute_under(permit)
+        .await?;
+        self.remove_dropped_segments(segments).await
+    }
+
+    /// Stage the catalog removal of `name` for a batch the caller commits.
+    ///
+    /// Takes the catalog lease, then the collection's preparation lease. The
+    /// prepared catalog holds both until it exposes, so no write of the
+    /// collection and no other catalog change runs in between.
+    pub(crate) async fn prepare_drop(&self, name: &str) -> Result<PreparedColumnarDrop, LiteError> {
+        let catalog_lease = Arc::new(self.catalog_lease().await?);
+        let collection_lease = self.preparation_lease(name).await?;
+        let live = self.lookup(name)?;
+        let blob_ids = Self::lock_state(&live)?
+            .segments
+            .iter()
+            .map(|segment| segment.blob_id)
+            .collect();
+        let mut candidate = self
+            .collections
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .clone();
+        candidate.remove(name);
+        let names = candidate.keys().cloned().collect::<Vec<_>>();
+        let names_bytes =
+            zerompk::to_msgpack_vec(&names).map_err(|error| LiteError::Serialization {
+                detail: error.to_string(),
+            })?;
+        let writes = vec![
+            WriteOp::Delete {
+                ns: Namespace::Columnar,
+                key: persist::state_key(name).into_bytes(),
+            },
+            WriteOp::Delete {
+                ns: Namespace::Columnar,
+                key: persist::meta_key(name).into_bytes(),
+            },
+            WriteOp::Delete {
+                ns: Namespace::Meta,
+                key: format!("{META_COLUMNAR_SCHEMA_PREFIX}{name}").into_bytes(),
+            },
+            WriteOp::Put {
+                ns: Namespace::Meta,
+                key: META_COLUMNAR_COLLECTIONS.to_vec(),
+                value: names_bytes,
+            },
+        ];
+        Ok(PreparedColumnarDrop {
+            writes,
+            catalog: PreparedCatalog {
+                live: Arc::clone(&self.collections),
+                candidate,
+                _catalog: catalog_lease,
+                _collection: Some(collection_lease),
+            },
+            segments: DroppedSegments {
+                collection: name.to_owned(),
+                blob_ids,
+            },
+        })
+    }
+
+    /// Remove the bytes of `segments`. Call once the batch that dropped
+    /// their collection is durable.
+    pub(crate) async fn remove_dropped_segments(
+        &self,
+        segments: DroppedSegments,
+    ) -> Result<(), LiteError> {
+        for blob_id in segments.blob_ids {
+            remove_segment_bytes(self.storage.as_ref(), &segments.collection, blob_id).await?;
+        }
+        Ok(())
+    }
+}

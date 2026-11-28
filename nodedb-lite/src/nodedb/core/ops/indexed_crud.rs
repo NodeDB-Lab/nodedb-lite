@@ -10,8 +10,6 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::index_integration::GeohashRow;
-use crate::engine::spatial::prepared::PreparedSpatialMutation;
-use crate::engine::spatial::row_steps::{RowWrite, row_steps};
 use crate::engine::strict::crud::duplicate_primary_key;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::error::LiteError;
@@ -20,7 +18,6 @@ use crate::query::columnar_ops::writes::{
     RowChange, RowDerived, RowImage, SourceParts, commit_derived,
 };
 use crate::query::document_ops::unit::{StrictCommitLocks, StrictVectorWrites, commit_strict_unit};
-use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -29,13 +26,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Insert a row into a strict collection and update secondary indexes:
     /// geometry, vector, and text columns.
     ///
-    /// The row, its history, its index entries, its derived text and its
-    /// VECTOR column sources commit in one storage batch.
+    /// The row, its history, its index entries, its derived text, its
+    /// VECTOR column sources and the spatial source rows of its GEOMETRY
+    /// columns commit in one storage batch.
     ///
     /// The row's geometries are checked against their fields' trees before
-    /// the batch, under the write admission. Their source rows commit in the
-    /// row's batch, and the R-tree takes them once the batch commits. A
-    /// failed batch leaves the R-tree unchanged.
+    /// the batch, under the write admission. The R-tree takes them once the
+    /// batch commits. A failed batch leaves the R-tree unchanged.
     pub async fn strict_insert(
         &self,
         collection: &str,
@@ -44,21 +41,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         crate::nodedb::collection::check_user_collection(collection)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let schema = self
-                .strict
+            self.strict
                 .schema(collection)
                 .ok_or_else(|| NodeDbError::collection_not_found(collection))?;
-            let crs = self.query_engine.crs_context();
-            let row_id = self.strict.storage_id_for_row(collection, values)?;
-            let steps = row_steps(
-                RowWrite {
-                    collection,
-                    columns: &schema.columns,
-                    before: None,
-                    after: Some((row_id.as_str(), values)),
-                },
-                &crs,
-            )?;
             let engine = &self.query_engine;
             let locks =
                 StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
@@ -74,11 +59,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             if source.read(&key).await?.is_some() {
                 return Err(NodeDbError::from(duplicate_primary_key(collection)));
             }
-            let mut spatial = PreparedSpatialMutation::new(
-                engine.spatial_handles(),
-                next_system_ordinal(guard.ordinal_admission()),
-            );
-            spatial.stage(steps)?;
             source
                 .put(values, StrictPutMode::Insert { if_absent: false })
                 .await?;
@@ -87,7 +67,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 guard.permit(),
                 collection,
                 source,
-                locks.with_spatial(spatial),
+                locks,
                 StrictVectorWrites::Rows,
             )
             .await?;
@@ -105,8 +85,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Delete a row from a strict collection and clean up its indexes.
     ///
-    /// The row, its history end, its index entries, its derived text and its
-    /// VECTOR column sources commit in one storage batch.
+    /// The row, its history end, its index entries, its derived text, its
+    /// VECTOR column sources and its R-tree entries commit in one storage
+    /// batch, so no entry outlives its row.
     pub async fn strict_delete(
         &self,
         collection: &str,
@@ -115,13 +96,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         crate::nodedb::collection::check_user_collection(collection)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let schema = self
-                .strict
+            self.strict
                 .schema(collection)
                 .ok_or_else(|| NodeDbError::collection_not_found(collection))?;
-
-            // The same row id the insert indexed the row under.
-            let row_id = self.strict.storage_id_for_key(collection, pk)?;
             let engine = &self.query_engine;
             let locks =
                 StrictCommitLocks::acquire(engine, collection, StrictVectorWrites::Rows).await?;
@@ -132,29 +109,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             )?;
             let key = source.key_from_value(pk)?;
             let deleted = source.delete(&key).await?.is_some();
-            // The R-tree entries leave once the row's batch commits, so no
-            // entry outlives its row.
-            let mut spatial = PreparedSpatialMutation::new(
-                engine.spatial_handles(),
-                next_system_ordinal(guard.ordinal_admission()),
-            );
-            if deleted {
-                spatial.stage(row_steps(
-                    RowWrite {
-                        collection,
-                        columns: &schema.columns,
-                        before: Some((row_id.as_str(), &[][..])),
-                        after: None,
-                    },
-                    &engine.crs_context(),
-                )?)?;
-            }
             commit_strict_unit(
                 engine,
                 guard.permit(),
                 collection,
                 source,
-                locks.with_spatial(spatial),
+                locks,
                 StrictVectorWrites::Rows,
             )
             .await?;
@@ -328,27 +288,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(|e| NodeDbError::from(crate::error::LiteError::from(e)))?;
 
             // A changed geometry is checked before the batch and indexed once
-            // it commits, as a strict insert indexes its own.
-            let old_row_id = self.strict.storage_id_for_row(collection, &existing)?;
-            let row_id = self.strict.storage_id_for_row(collection, &new_values)?;
+            // it commits, as every strict write indexes its own.
             let new_key = source.key_from_row(&new_values)?;
             // A patch that changes the primary key moves the row to its new key.
             if new_key != old_key && source.read(&new_key).await?.is_some() {
                 return Err(NodeDbError::from(duplicate_primary_key(collection)));
             }
-            let mut spatial = PreparedSpatialMutation::new(
-                engine.spatial_handles(),
-                next_system_ordinal(guard.ordinal_admission()),
-            );
-            spatial.stage(row_steps(
-                RowWrite {
-                    collection,
-                    columns: &schema.columns,
-                    before: Some((old_row_id.as_str(), existing.as_slice())),
-                    after: Some((row_id.as_str(), new_values.as_slice())),
-                },
-                &engine.crs_context(),
-            )?)?;
             if new_key == old_key {
                 source.put(&new_values, StrictPutMode::Update).await?;
             } else {
@@ -362,7 +307,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 guard.permit(),
                 collection,
                 source,
-                locks.with_spatial(spatial),
+                locks,
                 StrictVectorWrites::Rows,
             )
             .await?;

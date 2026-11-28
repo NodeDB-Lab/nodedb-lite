@@ -1,6 +1,9 @@
 pub mod analyzer;
 pub(crate) mod catalog;
 pub mod checkpoint;
+// A sync purge drops a collection's text, and wasm32 builds have no sync client.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod collection_drop;
 pub(crate) mod coordinator;
 pub(crate) mod critical;
 pub mod key;

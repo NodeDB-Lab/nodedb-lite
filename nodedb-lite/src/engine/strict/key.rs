@@ -203,6 +203,7 @@ impl<S: StorageEngine> StrictEngine<S> {
         self.key_from_row(collection, values)?.storage_id()
     }
 
+    #[cfg(test)]
     pub(crate) fn storage_id_for_key(
         &self,
         collection: &str,

@@ -24,3 +24,5 @@ mod remote_history_tests;
 mod remote_import_tests;
 #[cfg(test)]
 mod remote_valid_time_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod strict_derived_tests;

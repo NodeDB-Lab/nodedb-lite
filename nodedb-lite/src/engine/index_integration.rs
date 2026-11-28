@@ -13,11 +13,10 @@
 //! commit through `PreparedSpatialMutation`. The SRID check runs before the
 //! batch, and the live R-tree changes after it. A columnar write's text
 //! columns follow the write through `index_row_text`. A strict write commits
-//! its derived text in the row's own batch. A columnar write derives its
-//! R-tree steps and vector node changes through `RowDerived` in the query
-//! layer, and stages them into the row's own commit. A strict write stages
-//! its vector columns with `stage_row_vector_change` into the row's own commit.
-//! Each vector index is loaded back first when eviction dropped it.
+//! its derived text in the row's own batch. A columnar or strict write
+//! derives its R-tree steps and vector node changes through `RowDerived` in
+//! the query layer, and stages them into the row's own commit. Each vector
+//! index is loaded back first when eviction dropped it.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -30,9 +29,7 @@ use nodedb_types::value::Value;
 use crate::engine::fts::FtsCollectionManager;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::spatial::SpatialIndexManager;
-pub(crate) use crate::engine::vector::prepared_source::{
-    RowVectorChange, has_vector_column, stage_row_vector_change,
-};
+pub(crate) use crate::engine::vector::prepared_source::has_vector_column;
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
 

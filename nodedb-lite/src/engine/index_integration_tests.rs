@@ -10,8 +10,6 @@ use nodedb_types::{DatabaseId, TenantId};
 use super::*;
 use crate::engine::fts::FtsCollectionManager;
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
-use crate::engine::vector::prepared_source::PreparedVectorGroup;
-use crate::engine::vector::{VectorIndexKey, VectorState};
 use crate::runtime::next_system_ordinal;
 
 fn crs() -> CrsContext<'static> {
@@ -153,117 +151,6 @@ fn a_geojson_string_keeps_its_srid() {
         .check_srid("test", "geom", Srid::new(32650).expect("valid code"))
         .expect("the tree is in EPSG:32650");
     assert!(guard.check_srid("test", "geom", Srid::WGS84).is_err());
-}
-
-async fn vector_state() -> Arc<VectorState<crate::storage::pagedb_storage::PagedbStorageMem>> {
-    let storage = Arc::new(
-        crate::storage::pagedb_storage::PagedbStorageMem::open_in_memory()
-            .await
-            .expect("in-memory pagedb"),
-    );
-    let memory = crate::query::engine::test_scoped_memory(
-        &crate::query::engine::test_governor(),
-        EngineId::Vector,
-    );
-    Arc::new(VectorState::new(storage, 64, memory))
-}
-
-fn vector_columns() -> Vec<ColumnDef> {
-    vec![
-        ColumnDef::required("id", ColumnType::Int64),
-        ColumnDef::nullable("emb", ColumnType::Vector(3)),
-    ]
-}
-
-fn row_object(columns: &[ColumnDef], values: &[Value]) -> Value {
-    Value::Object(
-        columns
-            .iter()
-            .zip(values)
-            .map(|(column, value)| (column.name.clone(), value.clone()))
-            .collect(),
-    )
-}
-
-/// Stage `before` to `after` for row "1" and commit it alone.
-async fn commit_row_change(
-    state: &Arc<VectorState<crate::storage::pagedb_storage::PagedbStorageMem>>,
-    before: Option<&Value>,
-    after: Option<&Value>,
-) -> Result<(), LiteError> {
-    let columns = vector_columns();
-    let mut group = PreparedVectorGroup::begin(state).await;
-    let change = RowVectorChange {
-        collection: "test",
-        row_id: "1",
-        columns: &columns,
-        before,
-        after,
-    };
-    let fts = Arc::new(crate::engine::fts::FtsState::new(test_governor()));
-    let permit = fts.admit_exclusive().await?;
-    let ordinal = next_system_ordinal(permit.ordinal_admission());
-    stage_row_vector_change(&mut group, &**state, change, ordinal).await?;
-    group.commit(Arc::clone(&fts.commits), &permit).await
-}
-
-#[tokio::test]
-async fn staged_row_vectors_index_bind_and_deindex() {
-    let state = vector_state().await;
-    let values = vec![
-        Value::Integer(1),
-        Value::Array(vec![
-            Value::Float(1.0),
-            Value::Float(2.0),
-            Value::Float(3.0),
-        ]),
-    ];
-    let row = row_object(&vector_columns(), &values);
-
-    commit_row_change(&state, None, Some(&row))
-        .await
-        .expect("index update must succeed");
-    {
-        let hnsw = state.hnsw_indices.lock().expect("lock");
-        assert_eq!(
-            hnsw.get(&VectorIndexKey::new("test", "emb"))
-                .map(|i| i.live_count()),
-            Some(1)
-        );
-    }
-    assert_eq!(
-        state
-            .vector_id_map
-            .lock()
-            .expect("lock")
-            .doc_id(&VectorIndexKey::new("test", "emb"), 0),
-        Some("1")
-    );
-
-    commit_row_change(&state, Some(&row), None)
-        .await
-        .expect("deindex must succeed");
-    let hnsw = state.hnsw_indices.lock().expect("lock");
-    assert_eq!(
-        hnsw.get(&VectorIndexKey::new("test", "emb"))
-            .map(|i| i.live_count()),
-        Some(0)
-    );
-}
-
-#[tokio::test]
-async fn staged_row_vectors_refuse_a_value_of_the_wrong_width() {
-    let state = vector_state().await;
-    let values = vec![
-        Value::Integer(1),
-        Value::Array(vec![Value::Float(1.0), Value::Float(2.0)]),
-    ];
-    let row = row_object(&vector_columns(), &values);
-    let err = commit_row_change(&state, None, Some(&row))
-        .await
-        .expect_err("a 2-wide value in a 3-wide column must fail");
-    assert!(matches!(err, LiteError::DataException { .. }), "{err:?}");
-    assert!(state.hnsw_indices.lock().expect("lock").is_empty());
 }
 
 #[test]

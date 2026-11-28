@@ -37,6 +37,7 @@ mod prepared_rows_tests;
 #[cfg(test)]
 mod prepared_tests;
 mod read;
+mod removal;
 mod reserved_cells;
 mod schema;
 mod schema_witness;
