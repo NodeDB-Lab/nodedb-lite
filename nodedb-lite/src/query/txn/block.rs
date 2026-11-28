@@ -50,9 +50,10 @@ pub(crate) struct StagedColumnar {
     /// The flushed segments a truncate of the block retired. COMMIT removes
     /// their bytes once the batch is durable.
     pub(crate) retired: Vec<u32>,
-    /// The vector node deletes of the rows the block's statements deleted,
-    /// per index. COMMIT stages them into the block's vector group.
-    pub(crate) vector_removals: BTreeMap<VectorIndexKey, Vec<VectorSourceMutation>>,
+    /// The vector node changes of the rows the block's statements wrote and
+    /// ended, per index, in statement order. COMMIT stages them into the
+    /// block's vector group.
+    pub(crate) derived_vectors: BTreeMap<VectorIndexKey, Vec<VectorSourceMutation>>,
 }
 
 impl StagedColumnar {
@@ -63,7 +64,7 @@ impl StagedColumnar {
             written: Vec::new(),
             changed: false,
             retired: Vec::new(),
-            vector_removals: BTreeMap::new(),
+            derived_vectors: BTreeMap::new(),
         }
     }
 
@@ -73,7 +74,7 @@ impl StagedColumnar {
             written: self.written.clone(),
             changed: self.changed,
             retired: self.retired.clone(),
-            vector_removals: self.vector_removals.clone(),
+            derived_vectors: self.derived_vectors.clone(),
         })
     }
 }
@@ -106,7 +107,8 @@ pub(crate) struct BlockState {
     pub(crate) truncates: BTreeMap<String, TruncateMarker>,
     /// The CSR passes and edge history of the block's edge writes.
     pub(crate) graph: StagedGraph,
-    /// The R-tree changes of the block's spatial writes, in statement order.
+    /// The R-tree changes of the block's spatial writes and columnar rows,
+    /// in statement order.
     pub(crate) spatial: Vec<SpatialStep>,
     /// The block's public sparse writes, in statement order.
     pub(crate) sparse: Vec<StagedSparse>,

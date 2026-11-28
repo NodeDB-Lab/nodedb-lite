@@ -57,7 +57,7 @@ impl TruncateMode {
 impl TruncateEnd {
     /// The ordinal a bitemporal collection closes its current keys at.
     /// `None` when the truncate erases history.
-    fn close_stamp(self) -> Option<i64> {
+    pub(crate) fn close_stamp(self) -> Option<i64> {
         match self {
             Self::CloseAt(stamp) => Some(stamp),
             Self::Erase => None,

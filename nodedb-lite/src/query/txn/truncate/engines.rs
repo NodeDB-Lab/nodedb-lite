@@ -20,8 +20,10 @@ use crate::engine::vector::VectorIndexKey;
 use crate::engine::vector::prepared_source::VectorSourceMutation;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
+use crate::query::columnar_ops::writes::RowDerived;
 use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::timeseries_ops::truncate::ended_rows;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 use super::super::block::{BlockState, StagedColumnar, TxnBlock};
@@ -275,6 +277,13 @@ async fn clear_columnar<S: StorageEngine>(
         Some(staged) => staged,
         None => StagedColumnar::new(engine.columnar.prepare_mutation(collection).await?),
     };
+    let ended = match ended_vectors(engine, state, collection, end).await {
+        Ok(ended) => ended,
+        Err(error) => {
+            state.columnar.insert(collection.to_owned(), staged);
+            return Err(error);
+        }
+    };
     let retired = engine
         .columnar
         .truncate_candidate(collection, &mut staged.prepared, end)
@@ -284,7 +293,47 @@ async fn clear_columnar<S: StorageEngine>(
         // A truncated row never reaches the outbound queue.
         staged.written.clear();
         staged.changed = true;
+        // No row the block wrote before the truncate keeps a vector node,
+        // and every published node of the collection leaves.
+        staged.derived_vectors = ended;
     }
     state.columnar.insert(collection.to_owned(), staged);
     retired.map(drop)
+}
+
+/// The vector node deletes of every published row of columnar collection
+/// `collection`, for a truncate of the block that ends at `end`.
+///
+/// The R-tree entries are not among them: COMMIT clears every entry of the
+/// collection. A delete stamps the truncate's close ordinal, or an ordinal
+/// drawn under the block's admission for a truncate that erases history.
+/// A delete that stages takes the block's vector lease.
+async fn ended_vectors<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    state: &mut BlockState,
+    collection: &str,
+    end: crate::engine::columnar::TruncateEnd,
+) -> Result<BTreeMap<VectorIndexKey, Vec<VectorSourceMutation>>, LiteError> {
+    let Some(schema) = engine.columnar.schema(collection)? else {
+        return Err(LiteError::collection_not_found("columnar", collection));
+    };
+    let ended = ended_rows(engine, collection, &schema.columns).await?;
+    if ended.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ordinal = match end.close_stamp() {
+        Some(ordinal) => ordinal,
+        None => crate::runtime::next_system_ordinal(state.ordinal_admission()?),
+    };
+    let derived = RowDerived::of_ended(
+        &engine.crs_context(),
+        collection,
+        &schema.columns,
+        &ended,
+        ordinal,
+    )?;
+    if !derived.vectors.is_empty() {
+        state.hold_vector_lease(engine).await;
+    }
+    Ok(derived.vectors)
 }

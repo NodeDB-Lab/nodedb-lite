@@ -3,8 +3,8 @@
 //! INSERT for columnar collections converts SQL values to `nodedb_types::Value`
 //! in schema column order, then commits them under write admission.
 //! UPDATE and DELETE target the rows the WHERE names by key, or else every
-//! row it matches, and keep the text index in step. DELETE also removes the
-//! rows' R-tree entries and vector nodes.
+//! row it matches. Every statement keeps the text index, the R-tree entries
+//! and the vector nodes of its rows in step.
 
 use std::collections::HashMap;
 
@@ -24,6 +24,9 @@ use crate::query::assignments::{
 use crate::storage::engine::StorageEngine;
 
 use super::coerce::{build_row, coerce_sql_value};
+use super::columnar_ops::writes::{
+    Replacement, RowDerived, SourceParts, commit_derived, replace_rows,
+};
 use super::engine::LiteQueryEngine;
 use super::text_index::index_columnar_rows;
 use super::visitor::scan_post::filter_mask;
@@ -47,7 +50,9 @@ pub async fn insert_columnar<S: StorageEngine>(
     guard.finish(result)
 }
 
-/// The insert under `permit`. Its one batch commits and publishes the rows' ordinals.
+/// The insert under `permit`. Its one batch commits the rows, their R-tree
+/// entries and their vector nodes, and publishes the rows' ordinals. The
+/// rows' text follows once the batch commits.
 async fn insert_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
@@ -55,10 +60,8 @@ async fn insert_admitted<S: StorageEngine>(
     rows: &[Vec<(String, SqlValue)>],
     if_absent: bool,
 ) -> Result<(QueryResult, Vec<Vec<nodedb_types::Value>>), LiteError> {
-    let columnar = &engine.columnar;
-    let schema = columnar
-        .schema(collection)?
-        .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
+    let mut prepared = engine.columnar.prepare_mutation(collection).await?;
+    let schema = prepared.schema().clone();
 
     let identity = super::columnar_identity::IdentityPolicy::load(
         engine.storage.as_ref(),
@@ -74,16 +77,42 @@ async fn insert_admitted<S: StorageEngine>(
             Ok(values)
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
-    let written = columnar
-        .insert_durable_batch_admitted(
-            collection,
-            values,
-            identity.declared || if_absent,
-            if_absent,
-            SystemStamp::Fresh(permit.ordinal_admission()),
-            Some(permit),
-        )
+    // A write with no declared key replaces a stored row of the same key.
+    let priors = prepared
+        .current_images(engine.storage.as_ref(), collection, &values)
         .await?;
+    let mark = prepared.effects().len();
+    let written = prepared.insert_rows(
+        collection,
+        values,
+        identity.declared || if_absent,
+        if_absent,
+        SystemStamp::Fresh(permit.ordinal_admission()),
+    )?;
+    let derived = RowDerived::of_effects(
+        &engine.crs_context(),
+        collection,
+        &schema.columns,
+        prepared.effects().get(mark..).unwrap_or_default(),
+        &priors,
+    )?;
+    let stamp = derived.ordinal;
+    commit_derived(
+        SourceParts::of(engine),
+        permit,
+        collection,
+        prepared,
+        &written,
+        derived,
+    )
+    .await?;
+    // Columnar text keeps no history. The statement's text stamps its last ordinal.
+    index_columnar_rows(
+        engine,
+        collection,
+        written.iter().map(Vec::as_slice),
+        TextStamp::transient(stamp),
+    )?;
     let affected = written.len() as u64;
 
     Ok((
@@ -218,9 +247,9 @@ async fn update_admitted<S: StorageEngine>(
         Some(coerce_to_columns(resolved, &schema.columns)?)
     };
 
-    let mut planned: Vec<(Value, Vec<Value>)> = Vec::new();
+    let mut planned: Vec<Replacement> = Vec::new();
     for row in target_rows(engine, collection, &schema, pk_idx, filters, target_keys).await? {
-        let Some(pk) = row.get(pk_idx).cloned() else {
+        let Some(key) = row.get(pk_idx).cloned() else {
             continue;
         };
         let resolved = match &shared {
@@ -231,23 +260,25 @@ async fn update_admitted<S: StorageEngine>(
                 coerce_to_columns(resolved, &schema.columns)?
             }
         };
-        let mut new_values = row;
+        let mut values = row.clone();
         for (field, value) in resolved {
             if let Some(idx) = schema.columns.iter().position(|c| c.name == field)
-                && let Some(slot) = new_values.get_mut(idx)
+                && let Some(slot) = values.get_mut(idx)
             {
                 *slot = value;
             }
         }
-        planned.push((pk, new_values));
+        planned.push(Replacement {
+            prior: row,
+            key,
+            values,
+        });
     }
 
-    // One ordinal for the statement: each old version ends there.
+    // One ordinal for the statement: each old version ends there. The rows'
+    // R-tree entries and vector nodes move in the rows' batch.
     let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
-    let written = engine
-        .columnar
-        .update_durable_batch_admitted(collection, planned, stamp, Some(permit))
-        .await?;
+    let written = replace_rows(engine, permit, collection, planned, stamp).await?;
     index_columnar_rows(
         engine,
         collection,

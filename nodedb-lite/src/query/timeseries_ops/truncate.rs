@@ -71,6 +71,7 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     drop(queues);
     use crate::engine::sparse_vector::clear::PreparedSparseClear;
     use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
+    use crate::engine::vector::prepared_source::PreparedVectorGroup;
     use crate::storage::source_commit::OwnedPreparedSource;
     use std::sync::Arc;
     let mut native = PreparedTimeseriesMutation::prepare(
@@ -82,21 +83,57 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     let mut sparse =
         PreparedSparseClear::prepare(&engine.sparse_state, engine.storage.as_ref(), &[collection])
             .await?;
-    if engine.columnar.schema(collection)?.is_some() {
+    if let Some(schema) = engine.columnar.schema(collection)? {
+        // Every current row ends, so its vector nodes leave in the batch. The
+        // R-tree entries leave with the spatial clear.
+        let ended = ended_rows(engine, collection, &schema.columns).await?;
+        let derived = if ended.is_empty() {
+            columnar_ops::writes::RowDerived::default()
+        } else {
+            let ordinal = match end.close_stamp() {
+                Some(ordinal) => ordinal,
+                None => crate::runtime::next_system_ordinal(permit.ordinal_admission()),
+            };
+            columnar_ops::writes::RowDerived::of_ended(
+                &engine.crs_context(),
+                collection,
+                &schema.columns,
+                &ended,
+                ordinal,
+            )?
+        };
         let (columnar, _, retired) = engine.columnar.prepare_truncate(collection, end).await?;
         let _retirement_lease = columnar.retain_lease();
+        // The vector lease follows the collection's preparation lease.
+        let mut guards: Vec<Box<dyn Send>> = Vec::new();
+        let mut vector_writes = Vec::new();
+        let mut vector_sources = Vec::new();
+        if !derived.vectors.is_empty() {
+            let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
+            columnar_ops::writes::RowDerived::stage_vectors(
+                &engine.vector_state,
+                derived.vectors,
+                &mut group,
+            )
+            .await?;
+            let (writes, sources, lease) = group.into_parts();
+            vector_writes = writes;
+            vector_sources = sources;
+            guards.push(Box::new(lease));
+        }
         let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
         writes.extend(columnar.source_writes(collection)?);
         writes.extend(spatial.take_writes()?);
         writes.extend(sparse.take_writes());
+        writes.extend(vector_writes);
         OwnedPreparedSource {
             storage: Arc::clone(&engine.storage),
             registry: Arc::clone(&engine.fts_state.commits),
             writes,
-            publication: (((native, columnar), spatial), sparse),
+            publication: ((((native, columnar), spatial), sparse), vector_sources),
             #[cfg(not(target_arch = "wasm32"))]
             queues,
-            guards: Vec::new(),
+            guards,
         }
         .execute_admitted(permit)
         .await?;
@@ -123,6 +160,26 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
         .await?;
     }
     Ok(())
+}
+
+/// Every current row of columnar collection `collection`, whose schema
+/// columns are `columns`, with its storage id. A collection with no VECTOR
+/// column derives no node, so it reads none.
+pub(in crate::query) async fn ended_rows<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    columns: &[nodedb_types::columnar::ColumnDef],
+) -> Result<Vec<(String, Vec<nodedb_types::Value>)>, LiteError> {
+    if !crate::engine::index_integration::has_vector_column(columns) {
+        return Ok(Vec::new());
+    }
+    engine
+        .columnar
+        .list_rows(collection)
+        .await?
+        .into_iter()
+        .map(|row| Ok((engine.columnar.storage_id_for_row(collection, &row)?, row)))
+        .collect()
 }
 
 #[cfg(test)]

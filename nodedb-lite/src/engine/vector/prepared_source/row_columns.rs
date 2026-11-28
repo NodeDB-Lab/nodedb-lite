@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Vector source mutations of a typed row's VECTOR columns.
 //!
-//! Strict and columnar writes stage these into a [`PreparedVectorGroup`], so
-//! the row and its vectors commit in one storage batch.
+//! Strict writes stage these into a [`PreparedVectorGroup`], so the row and
+//! its vectors commit in one storage batch. Columnar writes derive theirs in
+//! the query layer and check each value with [`vector_value`].
 
 use nodedb_types::columnar::ColumnType;
 use nodedb_types::value::Value;
@@ -11,41 +12,6 @@ use super::{PreparedVectorGroup, VectorSourceMutation, index_configured};
 use crate::engine::vector::{VectorIndexKey, VectorState};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
-
-/// Stage a row's VECTOR column values into `group`: each column holding a
-/// vector upserts it as the node of `row_id`, replacing the node `row_id`
-/// held before. A NULL value stages nothing. Every mutation carries
-/// `ordinal`, the row write's system-time ordinal.
-///
-/// Fails with `DataException` for a value that is not a vector of the
-/// column's width, before any column stages.
-pub(crate) async fn stage_row_vectors<S: StorageEngine>(
-    group: &mut PreparedVectorGroup<S>,
-    collection: &str,
-    row_id: &str,
-    columns: &[nodedb_types::columnar::ColumnDef],
-    values: &[Value],
-    ordinal: i64,
-) -> Result<(), LiteError> {
-    let mut staged = Vec::new();
-    for (col, value) in columns.iter().zip(values) {
-        let ColumnType::Vector(dim) = &col.column_type else {
-            continue;
-        };
-        if let Some(vector) = vector_value(collection, &col.name, value, *dim as usize)? {
-            staged.push((VectorIndexKey::new(collection, &col.name), vector));
-        }
-    }
-    for (key, vector) in staged {
-        let mutation = VectorSourceMutation::Upsert {
-            document_id: row_id.to_owned(),
-            vector,
-            ordinal,
-        };
-        group.push(key, vec![mutation], false).await?;
-    }
-    Ok(())
-}
 
 /// Stage the vector change of one strict row into `group`, from its image
 /// `before` the statement to its image `after` it.

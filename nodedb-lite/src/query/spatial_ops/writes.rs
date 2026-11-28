@@ -7,9 +7,13 @@
 //! transaction block the change stages into the block and commits with the
 //! block's COMMIT.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nodedb_types::Surrogate;
+#[cfg(not(target_arch = "wasm32"))]
+use nodedb_types::columnar::ColumnType;
 use nodedb_types::geometry::SridGeometry;
 use nodedb_types::result::QueryResult;
 
@@ -46,6 +50,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
     /// The outbound entries of `steps` in the spatial queues' shared order,
     /// for a source batch. Without sync, and on wasm, none.
+    ///
+    /// A step on a GEOMETRY column of a columnar collection queues no entry.
+    /// Its entry derives from the row, and Origin indexes the GEOMETRY
+    /// columns of every columnar row it receives. Every other step queues
+    /// one, in order.
     pub(crate) async fn spatial_outbound_batches(
         &self,
         steps: &[SpatialStep],
@@ -54,12 +63,49 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if let Some(queue) = &self.spatial_outbound
             && !steps.is_empty()
         {
-            return queue.prepare_steps(steps).await;
+            let synced = self.synced_spatial_steps(steps)?;
+            if synced.is_empty() {
+                return Ok(Vec::new());
+            }
+            return queue.prepare_steps(&synced).await;
         }
         // Lite on wasm keeps no spatial outbound queue.
         #[cfg(target_arch = "wasm32")]
         let _ = steps;
         Ok(Vec::new())
+    }
+
+    /// The steps of `steps` Origin receives as spatial changes, in order:
+    /// every step but those on a GEOMETRY column of a columnar collection.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn synced_spatial_steps(&self, steps: &[SpatialStep]) -> Result<Vec<SpatialStep>, LiteError> {
+        let mut derived: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut synced = Vec::with_capacity(steps.len());
+        for step in steps {
+            let collection = step.collection.as_str();
+            if !derived.contains_key(collection) {
+                let fields = self
+                    .columnar
+                    .schema(collection)?
+                    .map(|schema| {
+                        schema
+                            .columns
+                            .into_iter()
+                            .filter(|column| matches!(column.column_type, ColumnType::Geometry))
+                            .map(|column| column.name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                derived.insert(collection, fields);
+            }
+            let from_row = derived
+                .get(collection)
+                .is_some_and(|fields| fields.contains(&step.field));
+            if !from_row {
+                synced.push(step.clone());
+            }
+        }
+        Ok(synced)
     }
 }
 

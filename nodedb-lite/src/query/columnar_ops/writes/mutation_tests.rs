@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile};
 
 use super::*;
-use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::query::engine::test_engine;
 
 async fn seed(engine: &LiteQueryEngine<crate::PagedbStorageMem>) {
@@ -31,9 +30,10 @@ async fn run(
     intent: ColumnarInsertIntent,
     bytes: &[u8],
 ) -> Result<u64, LiteError> {
-    insert(
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = insert(
         engine,
-        None,
+        guard.permit(),
         "items",
         InsertParams {
             payload: bytes,
@@ -42,12 +42,13 @@ async fn run(
             on_conflict_updates: &[],
             surrogates: &[],
             schema_bytes: &[],
-            system_from: SystemStamp::Fresh(OrdinalAdmission::for_tests()),
+            system_from: SystemStamp::Fresh(guard.permit().ordinal_admission()),
             restored_versions: &[],
         },
     )
     .await
-    .map(|(r, _)| r.rows_affected)
+    .map(|(r, _)| r.rows_affected);
+    guard.finish(result)
 }
 
 /// Only Origin's backup restore emits a RESTORE re-issue. Lite refuses
@@ -89,9 +90,10 @@ async fn update_and_delete_keep_versions_at_their_stamps() {
 
     let engine = test_engine().await;
     seed(&engine).await;
+    let guard = engine.fts_state.admit_mutation().await.expect("admit");
     insert(
         &engine,
-        None,
+        guard.permit(),
         "items",
         InsertParams {
             payload: &payload("a", 1),
@@ -112,7 +114,7 @@ async fn update_and_delete_keep_versions_at_their_stamps() {
     )];
     let updated = update(
         &engine,
-        None,
+        guard.permit(),
         "items",
         &filter_sku("a"),
         &set_qty,
@@ -121,7 +123,6 @@ async fn update_and_delete_keep_versions_at_their_stamps() {
     .await
     .expect("update");
     assert_eq!(updated.rows_affected, 1);
-    let guard = engine.fts_state.admit_mutation().await.expect("admit");
     let deleted = delete(
         &engine,
         guard.permit(),
@@ -192,6 +193,116 @@ async fn insert_unique_duplicate_pk_is_a_unique_violation() {
     let rows = engine.columnar.list_rows("items").await.expect("rows");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][1], Value::Integer(1), "the first row is kept");
+}
+
+/// A physical PUT of a row adds its R-tree entry and vector node, and a
+/// PUT that replaces the row moves both in the row's batch.
+#[tokio::test]
+async fn a_put_moves_the_rows_r_tree_entry_and_vector_node() {
+    use crate::engine::vector::VectorIndexKey;
+    use nodedb_types::BoundingBox;
+
+    let engine = test_engine().await;
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::nullable("loc", ColumnType::Geometry),
+        ColumnDef::nullable("emb", ColumnType::Vector(2)),
+    ])
+    .expect("schema");
+    engine
+        .columnar
+        .create_collection("spots", schema, ColumnarProfile::Plain, false)
+        .await
+        .expect("create");
+    let put = |x: f64, y: f64, emb: [f64; 2]| {
+        let mut row = HashMap::new();
+        row.insert("id".to_string(), Value::Integer(1));
+        row.insert(
+            "loc".to_string(),
+            Value::String(format!(
+                "{{\"type\":\"Point\",\"coordinates\":[{x:.1},{y:.1}]}}"
+            )),
+        );
+        row.insert(
+            "emb".to_string(),
+            Value::Array(emb.iter().map(|v| Value::Float(*v)).collect()),
+        );
+        zerompk::to_msgpack_vec(&Value::Object(row)).expect("encode")
+    };
+    let write = |bytes: Vec<u8>| {
+        let engine = &engine;
+        async move {
+            let guard = engine.fts_state.admit_mutation().await.expect("admit");
+            let result = insert(
+                engine,
+                guard.permit(),
+                "spots",
+                InsertParams {
+                    payload: &bytes,
+                    format: "msgpack",
+                    intent: ColumnarInsertIntent::Put,
+                    on_conflict_updates: &[],
+                    surrogates: &[],
+                    schema_bytes: &[],
+                    system_from: SystemStamp::Fresh(guard.permit().ordinal_admission()),
+                    restored_versions: &[],
+                },
+            )
+            .await;
+            guard.finish(result).expect("put");
+        }
+    };
+    let spatial_hits = |x: f64, y: f64| {
+        let spatial = engine.spatial.lock().expect("spatial lock");
+        let bbox = BoundingBox::new(x - 1.0, y - 1.0, x + 1.0, y + 1.0);
+        spatial
+            .search("spots", "loc", &bbox)
+            .into_iter()
+            .filter_map(|entry| spatial.doc_id_for_entry(entry.id).map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let nearest = |query: [f32; 2]| {
+        let key = VectorIndexKey::new("spots", "emb");
+        let indices = engine.vector_state.hnsw_indices.lock().expect("hnsw lock");
+        let ids = engine
+            .vector_state
+            .vector_id_map
+            .lock()
+            .expect("id map lock");
+        indices
+            .get(&key)
+            .map(|index| {
+                index
+                    .search(&query, 10, 64)
+                    .expect("search")
+                    .into_iter()
+                    .filter_map(|hit| {
+                        ids.doc_id(&key, hit.id)
+                            .map(|id| (id.to_owned(), hit.distance))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let id = engine
+        .columnar
+        .storage_id_for_key("spots", &[Value::Integer(1)])
+        .expect("storage id");
+
+    write(put(10.0, 20.0, [1.0, 0.0])).await;
+    assert_eq!(spatial_hits(10.0, 20.0), vec![id.clone()]);
+    let hits = nearest([1.0, 0.0]);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, id);
+    assert!(hits[0].1 < 1e-4, "{hits:?}");
+
+    write(put(50.0, 60.0, [0.0, 1.0])).await;
+    assert!(spatial_hits(10.0, 20.0).is_empty(), "the old entry is gone");
+    assert_eq!(spatial_hits(50.0, 60.0), vec![id.clone()]);
+    let hits = nearest([0.0, 1.0]);
+    assert_eq!(hits.len(), 1, "the old node is gone: {hits:?}");
+    assert_eq!(hits[0].0, id);
+    assert!(hits[0].1 < 1e-4, "{hits:?}");
 }
 
 #[tokio::test]

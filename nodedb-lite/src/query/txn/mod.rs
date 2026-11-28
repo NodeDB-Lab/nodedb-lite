@@ -7,6 +7,7 @@ mod commit;
 pub(crate) mod execute;
 pub(crate) mod graph;
 pub(crate) mod kv;
+mod overlays;
 pub(crate) mod routing;
 pub(crate) mod scope;
 pub(crate) mod sparse;

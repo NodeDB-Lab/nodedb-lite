@@ -254,6 +254,8 @@ async fn columnar_upsert<S: StorageEngine>(
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
 
+    let mark = write.mark();
+    let mut observed = Vec::with_capacity(incoming.len());
     let values = write
         .prepared()
         .upsert_fresh_batch_with(
@@ -267,6 +269,7 @@ async fn columnar_upsert<S: StorageEngine>(
                 materializer.finish_generated(values, &engine.crs_context())
             },
             |_, incoming, stored, stamp| {
+                observed.push(stored.map(<[nodedb_types::Value]>::to_vec));
                 let Some(stored) = stored.filter(|_| !updates.is_empty()) else {
                     return Ok(incoming.to_vec());
                 };
@@ -285,6 +288,16 @@ async fn columnar_upsert<S: StorageEngine>(
                 materializer.update(stored, resolved, &engine.crs_context())
             },
         )
+        .await?;
+    // Each resolved row read the image it replaces. The rows' R-tree
+    // entries and vector nodes move in the rows' batch.
+    let priors = crate::query::columnar_ops::writes::observed_priors(
+        collection,
+        write.prepared().effects().get(mark..).unwrap_or_default(),
+        observed,
+    )?;
+    write
+        .stage_effects(engine, collection, mark, &priors)
         .await?;
     super::columnar::finish(
         engine,

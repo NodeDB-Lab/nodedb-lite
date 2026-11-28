@@ -17,8 +17,11 @@ use crate::query::text_index::index_columnar_rows;
 use crate::storage::engine::StorageEngine;
 
 use super::super::reads::row_to_object;
+use super::commit::{SourceParts, commit_derived};
+use super::derived::{RowDerived, observed_priors};
 use super::payload::decode_payload;
 use super::remove::{delete_rows, row_key};
+use super::replace::{Replacement, replace_rows};
 use super::rows::apply_conflict_updates;
 
 /// Parameters for a columnar insert operation.
@@ -50,11 +53,12 @@ pub(crate) struct InsertParams<'a> {
 /// Returns the `QueryResult` together with the column-ordered rows that were
 /// committed with their outbound entries.
 ///
-/// Under `permit`, the one batch holds the caller's write admission until it
-/// resolves and publishes the rows' ordinals.
+/// The rows, their R-tree entries and their vector nodes commit in one
+/// batch under `permit`. The batch holds the caller's write admission until
+/// it resolves and publishes the rows' ordinals.
 pub(crate) async fn insert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: Option<&TextMutationPermit>,
+    permit: &TextMutationPermit,
     collection: &str,
     params: InsertParams<'_>,
 ) -> Result<(QueryResult, Vec<Vec<Value>>), LiteError> {
@@ -108,37 +112,45 @@ pub(crate) async fn insert<S: StorageEngine>(
         return Err(restore_refused(collection));
     }
     let _ = surrogates;
-    let mut prepared = engine
-        .columnar
-        .prepare_mutation_admitted(collection, permit)
-        .await?;
-    let inserted_rows = if matches!(intent, ColumnarInsertIntent::Put) {
+    let mut prepared = engine.columnar.prepare_mutation(collection).await?;
+    let mark = prepared.effects().len();
+    let (inserted_rows, priors) = if matches!(intent, ColumnarInsertIntent::Put) {
         // One candidate resolves the batch: a later row sees an earlier one,
         // row `i` stamps `first_stamp + i`, and a stamp past i64 is refused
         // before any row changes.
-        prepared
+        let mut observed = Vec::with_capacity(rows.len());
+        let written = prepared
             .upsert_batch_with(
                 engine.storage.as_ref(),
                 collection,
                 &rows,
                 SystemStamp::At(first_stamp),
-                |_, row_values, stored| match stored.filter(|_| !on_conflict_updates.is_empty()) {
-                    Some(existing) => {
-                        let incoming_obj = row_to_object(&col_names, row_values);
-                        apply_conflict_updates(
-                            existing.to_vec(),
-                            &incoming_obj,
-                            on_conflict_updates,
-                            &effective_schema.columns,
-                            &engine.crs_context(),
-                        )
+                |_, row_values, stored| {
+                    observed.push(stored.map(<[Value]>::to_vec));
+                    match stored.filter(|_| !on_conflict_updates.is_empty()) {
+                        Some(existing) => {
+                            let incoming_obj = row_to_object(&col_names, row_values);
+                            apply_conflict_updates(
+                                existing.to_vec(),
+                                &incoming_obj,
+                                on_conflict_updates,
+                                &effective_schema.columns,
+                                &engine.crs_context(),
+                            )
+                        }
+                        None => Ok(row_values.to_vec()),
                     }
-                    None => Ok(row_values.to_vec()),
                 },
             )
-            .await?
+            .await?;
+        let staged = prepared.effects().get(mark..).unwrap_or_default();
+        (written, observed_priors(collection, staged, observed)?)
     } else {
-        prepared.insert_rows(
+        // A plain INSERT replaces a stored row of the same key.
+        let priors = prepared
+            .current_images(engine.storage.as_ref(), collection, &rows)
+            .await?;
+        let written = prepared.insert_rows(
             collection,
             rows,
             matches!(
@@ -147,12 +159,27 @@ pub(crate) async fn insert<S: StorageEngine>(
             ),
             matches!(intent, ColumnarInsertIntent::InsertIfAbsent),
             SystemStamp::At(first_stamp),
-        )?
+        )?;
+        (written, priors)
     };
-    engine
-        .columnar
-        .commit_prepared(collection, prepared, &inserted_rows)
-        .await?;
+    // The rows and the R-tree entries and vector nodes they derive commit in
+    // one batch.
+    let derived = RowDerived::of_effects(
+        &engine.crs_context(),
+        collection,
+        &prepared.schema().columns,
+        prepared.effects().get(mark..).unwrap_or_default(),
+        &priors,
+    )?;
+    commit_derived(
+        SourceParts::of(engine),
+        permit,
+        collection,
+        prepared,
+        &inserted_rows,
+        derived,
+    )
+    .await?;
     let affected = inserted_rows.len() as u64;
 
     // Columnar text keeps no history. The statement's text stamps its first ordinal.
@@ -181,10 +208,11 @@ pub(crate) async fn insert<S: StorageEngine>(
 /// assignment that fails leaves every row as it was.
 ///
 /// Every new version stamps one system-time ordinal: the fixed one, or a
-/// fresh ordinal. Each old version ends there and stays as history.
+/// fresh ordinal. Each old version ends there and stays as history. The
+/// rows' R-tree entries and vector nodes move in the rows' batch.
 pub(crate) async fn update<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: Option<&TextMutationPermit>,
+    permit: &TextMutationPermit,
     collection: &str,
     filters_bytes: &[u8],
     updates: &[(String, UpdateValue)],
@@ -232,31 +260,32 @@ pub(crate) async fn update<S: StorageEngine>(
     let all_rows = engine.columnar.list_rows(collection).await?;
     let crs = engine.crs_context();
 
-    let mut pending: Vec<(Value, Vec<Value>)> = Vec::new();
+    let mut pending: Vec<Replacement> = Vec::new();
     for row in all_rows {
         let doc = row_to_object(&col_names, &row);
         if !ScanFilter::all_match_value(&filters, &doc, &crs)? {
             continue;
         }
-        let pk = row.get(pk_idx).cloned().unwrap_or(Value::Null);
-        let mut new_values = row;
+        let key = row.get(pk_idx).cloned().unwrap_or(Value::Null);
+        let mut values = row.clone();
         for (col_idx, assigned) in &assignments {
             let value = match assigned {
                 Assigned::Literal(value) => value.clone(),
                 Assigned::Expr(expr) => expr.eval(&doc, &crs)?,
             };
-            if let Some(slot) = new_values.get_mut(*col_idx) {
+            if let Some(slot) = values.get_mut(*col_idx) {
                 *slot = value;
             }
         }
-        pending.push((pk, new_values));
+        pending.push(Replacement {
+            prior: row,
+            key,
+            values,
+        });
     }
 
     let stamp = system_from.one();
-    let written = engine
-        .columnar
-        .update_durable_batch_admitted(collection, pending, stamp, permit)
-        .await?;
+    let written = replace_rows(engine, permit, collection, pending, stamp).await?;
     index_columnar_rows(
         engine,
         collection,

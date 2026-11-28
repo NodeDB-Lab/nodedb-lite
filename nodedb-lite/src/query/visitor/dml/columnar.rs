@@ -2,11 +2,11 @@
 //! SQL columnar candidates prepare rows and results before one source publication.
 
 use super::direct::DirectUpdate;
+use crate::engine::columnar::store::PreparedColumnarMutation;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::assignments::{convert_typed_assignments, resolve_updates, row_object};
-use crate::query::columnar_ops::writes::{EndedRow, RowRemovals};
 use crate::query::document_ops::unit::DeclaredRowMaterializer;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::txn::columnar::ColumnarWrite;
@@ -46,13 +46,22 @@ pub(crate) async fn insert<S: StorageEngine>(
             materializer.finish_generated(values, &engine.crs_context())
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
-    let written = prepared.insert_rows(
+    // A write with no declared key replaces a stored row of the same key.
+    let priors = prepared
+        .current_images(engine.storage.as_ref(), args.collection, &rows)
+        .await?;
+    let mark = write.mark();
+    let written = write.prepared().insert_rows(
         args.collection,
         rows,
         identity.declared || args.if_absent,
         args.if_absent,
         SystemStamp::or_fresh(stamps.first().copied(), permit.ordinal_admission()),
     )?;
+    // The rows' R-tree entries and vector nodes commit in the rows' batch.
+    write
+        .stage_effects(engine, args.collection, mark, &priors)
+        .await?;
     finish(
         engine,
         permit,
@@ -83,6 +92,8 @@ pub(crate) async fn update<S: StorageEngine>(
     let stamps = prepared.reserve_fresh_stamps(permit.ordinal_admission(), targets.len())?;
     let materializer = DeclaredRowMaterializer::new(engine, &schema.columns)?;
     let updates = convert_typed_assignments(request.assignments, &schema.columns)?;
+    let priors = images_by_id(prepared, request.collection, &targets)?;
+    let mark = prepared.effects().len();
     let mut written = Vec::with_capacity(targets.len());
     for (row, stamp) in targets.iter().zip(stamps) {
         let mut assigned = resolve_updates(
@@ -96,6 +107,10 @@ pub(crate) async fn update<S: StorageEngine>(
         let values = materializer.update(row, assigned, &engine.crs_context())?;
         written.push(prepared.replace_row(request.collection, row, values, stamp)?);
     }
+    // The rows' R-tree entries and vector nodes move in the rows' batch.
+    write
+        .stage_effects(engine, request.collection, mark, &priors)
+        .await?;
     finish(
         engine,
         permit,
@@ -127,25 +142,16 @@ pub(crate) async fn delete<S: StorageEngine>(
         .await?;
     let removed = select_rows(engine, &schema, rows, filters, keys)?;
     let stamps = prepared.reserve_fresh_stamps(permit.ordinal_admission(), removed.len())?;
-    let mut ids = Vec::with_capacity(removed.len());
+    let priors = images_by_id(prepared, collection, &removed)?;
+    let mark = prepared.effects().len();
     for (row, stamp) in removed.iter().zip(&stamps) {
         prepared.delete_row(collection, row, *stamp)?;
-        ids.push(prepared.storage_id_for_row(collection, row)?);
     }
     // The rows' R-tree entries and vector nodes leave in the batch that
     // ends the rows.
-    let ended: Vec<EndedRow<'_>> = ids
-        .iter()
-        .zip(&removed)
-        .zip(&stamps)
-        .map(|((id, values), ordinal)| EndedRow {
-            id,
-            values,
-            ordinal: *ordinal,
-        })
-        .collect();
-    let removals = RowRemovals::of(engine, collection, &schema.columns, &ended).await?;
-    write.stage_removals(engine, removals).await;
+    write
+        .stage_effects(engine, collection, mark, &priors)
+        .await?;
     finish(
         engine,
         permit,
@@ -159,6 +165,17 @@ pub(crate) async fn delete<S: StorageEngine>(
         },
     )
     .await
+}
+
+/// Each of `rows`, current rows of `collection` in `prepared`, by storage id.
+fn images_by_id(
+    prepared: &PreparedColumnarMutation,
+    collection: &str,
+    rows: &[Vec<Value>],
+) -> Result<HashMap<String, Vec<Value>>, LiteError> {
+    rows.iter()
+        .map(|row| Ok((prepared.storage_id_for_row(collection, row)?, row.clone())))
+        .collect()
 }
 
 fn select_rows<S: StorageEngine>(

@@ -16,8 +16,6 @@ use nodedb_types::{DatabaseId, TenantId};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::sparse_vector::clear::PreparedSparseClear;
-use crate::engine::spatial::prepared::{PreparedSpatialMutation, SpatialStep};
 use crate::engine::strict::prepared::StrictCandidate;
 use crate::engine::vector::VectorIndexKey;
 use crate::engine::vector::prepared_source::{PreparedVectorGroup, VectorPreparationLease};
@@ -31,10 +29,9 @@ use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::AnyPublication;
 
 use super::block::{BlockState, StagedColumnar};
-use super::graph::{GraphCommit, StagedGraph};
 use super::kv::{StagedKv, prepare_kv_commit};
+use super::overlays::{OverlayParts, join_overlays};
 use super::truncate::commit::Retired;
-use super::truncate::marker::TruncateMarker;
 use super::vector::StagedVectors;
 
 /// Publish everything `staged` holds in one storage batch under one receipt.
@@ -129,9 +126,9 @@ pub(super) async fn publish<S: StorageEngine>(
 }
 
 /// The one commit every part of a block joins, and whether a part changed.
-struct Assembly<S: StorageEngine> {
-    merged: OwnedSourceCommit<S, Vec<AnyPublication>>,
-    changed: bool,
+pub(super) struct Assembly<S: StorageEngine> {
+    pub(super) merged: OwnedSourceCommit<S, Vec<AnyPublication>>,
+    pub(super) changed: bool,
 }
 
 /// Prepare the block's schemaless documents as the commit the other parts
@@ -215,7 +212,7 @@ async fn join_kv_and_strict<S: StorageEngine>(
 /// segments the block's truncates retired, for removal once the batch is
 /// durable.
 ///
-/// The vector node deletes of each candidate's deleted rows stage into
+/// The vector node changes each candidate's rows derive stage into
 /// `group`, which the block's vector lease backs.
 async fn join_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
@@ -229,19 +226,23 @@ async fn join_columnar<S: StorageEngine>(
         if !staged.changed {
             continue;
         }
-        let vector_removals = std::mem::take(&mut staged.vector_removals);
-        if !vector_removals.is_empty() {
-            // A delete that stages a node delete takes the block's vector lease.
+        let derived_vectors = std::mem::take(&mut staged.derived_vectors);
+        if !derived_vectors.is_empty() {
+            // A write that stages a node change takes the block's vector lease.
             let Some(group) = group.as_deref_mut() else {
                 return Err(LiteError::Corrupted {
                     detail: format!(
-                        "columnar collection '{collection}' staged a vector node delete \
+                        "columnar collection '{collection}' staged a vector node change \
                          without the block's vector lease"
                     ),
                 });
             };
-            crate::query::columnar_ops::writes::RowRemovals::stage_vectors(vector_removals, group)
-                .await?;
+            crate::query::columnar_ops::writes::RowDerived::stage_vectors(
+                &engine.vector_state,
+                derived_vectors,
+                group,
+            )
+            .await?;
             block.changed = true;
         }
         if !staged.retired.is_empty() {
@@ -265,73 +266,6 @@ async fn join_columnar<S: StorageEngine>(
         block.changed = true;
     }
     Ok(retired)
-}
-
-/// The block's truncates and overlay writes.
-struct OverlayParts<'a> {
-    /// The ordinal of the block's history write.
-    ordinal: i64,
-    truncates: &'a BTreeMap<String, TruncateMarker>,
-    /// The sparse clear of each truncated collection.
-    sparse_clear: Option<PreparedSparseClear>,
-    graph: StagedGraph,
-    spatial: Vec<SpatialStep>,
-}
-
-/// Join the block's truncates, then its edge writes, then its spatial
-/// writes to `block`. The spatial part publishes after the truncates clear
-/// their R-trees.
-async fn join_overlays<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    block: &mut Assembly<S>,
-    overlays: OverlayParts<'_>,
-) -> Result<(), LiteError> {
-    let OverlayParts {
-        ordinal,
-        truncates,
-        sparse_clear,
-        graph,
-        spatial,
-    } = overlays;
-    let mut removed = Vec::new();
-    if !truncates.is_empty() {
-        // A truncate stores no text history, so its ended text lives until the purge.
-        let stamp = crate::engine::fts::manager::TextStamp::transient(ordinal);
-        removed = super::truncate::commit::prepare(
-            engine,
-            &mut block.merged,
-            truncates,
-            stamp,
-            sparse_clear,
-        )
-        .await?;
-        block.changed = true;
-    }
-    if !graph.is_empty() {
-        // The live CSR takes the block's edge writes once the batch commits.
-        let GraphCommit { writes, steps } = graph.prepare_commit(engine).await?;
-        block.merged.writes.extend(writes);
-        block.merged.chain_finalizer(steps);
-        block.changed = true;
-    }
-    if !spatial.is_empty() || !removed.is_empty() {
-        // The live R-trees take the block's spatial writes once the batch
-        // commits, after the truncates of the block clear theirs.
-        let cleared: Vec<&str> = truncates
-            .iter()
-            .filter(|(_, marker)| marker.overlays != super::truncate::marker::Overlays::None)
-            .map(|(collection, _)| collection.as_str())
-            .collect();
-        let staged = StagedSpatial {
-            ordinal,
-            cleared: &cleared,
-            removed,
-            steps: spatial,
-        };
-        stage_spatial(engine, &mut block.merged, staged).await?;
-        block.changed = true;
-    }
-    Ok(())
 }
 
 /// Join the vector group's writes and publications to `block`. The commit
@@ -419,52 +353,6 @@ async fn stage_vector_primary<S: StorageEngine>(
         let _ = (engine, &collection, &field, outbound, &merged);
     }
     Ok(changed)
-}
-
-/// The spatial writes a block stages for its COMMIT.
-struct StagedSpatial<'a> {
-    /// The ordinal every step stamps.
-    ordinal: i64,
-    /// The collections the block's truncates clear before the steps apply.
-    cleared: &'a [&'a str],
-    /// A removal for each source row the block's truncates remove.
-    removed: Vec<SpatialStep>,
-    steps: Vec<SpatialStep>,
-}
-
-/// Check the block's spatial writes against the live R-trees, after the
-/// block's truncates clear theirs, and join them to `merged`. The outbound
-/// entries of the truncates' removals and of the writes join in one order.
-async fn stage_spatial<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    merged: &mut OwnedSourceCommit<S, Vec<AnyPublication>>,
-    staged: StagedSpatial<'_>,
-) -> Result<(), LiteError> {
-    let StagedSpatial {
-        ordinal,
-        cleared,
-        mut removed,
-        steps,
-    } = staged;
-    let mut mutation = PreparedSpatialMutation::new(engine.spatial_handles(), ordinal);
-    for collection in cleared {
-        mutation.cleared_before(collection);
-    }
-    removed.extend(steps.iter().cloned());
-    mutation.stage(steps)?;
-    merged.writes.extend(mutation.take_writes()?);
-    let queues = engine.spatial_outbound_batches(&removed).await?;
-    #[cfg(not(target_arch = "wasm32"))]
-    merged.native_queues.extend(
-        queues
-            .into_iter()
-            .map(crate::storage::prepared_outbound::PreparedOutboundBatch::Native),
-    );
-    // Lite on wasm keeps no spatial outbound queue.
-    #[cfg(target_arch = "wasm32")]
-    drop(queues);
-    merged.chain_finalizer(Box::new(mutation));
-    Ok(())
 }
 
 /// An owned commit with no source of its own, for the other sources to join.

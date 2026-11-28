@@ -16,6 +16,9 @@ use crate::engine::strict::crud::duplicate_primary_key;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::error::LiteError;
 use crate::nodedb::core::types::NodeDbLite;
+use crate::query::columnar_ops::writes::{
+    RowChange, RowDerived, RowImage, SourceParts, commit_derived,
+};
 use crate::query::document_ops::unit::{StrictCommitLocks, StrictVectorWrites, commit_strict_unit};
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
@@ -201,60 +204,43 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let mut prepared = columnar.prepare_mutation(&collection).await?;
                 let row_id = prepared.storage_id_for_row(&collection, &values)?;
                 let mut before = None;
-                prepared
+                let stored = prepared
                     .upsert_with(storage.as_ref(), &collection, &values, stamp, |stored| {
                         before = stored.map(<[nodedb_types::Value]>::to_vec);
                         Ok(values.clone())
                     })
                     .await?;
-                // The R-tree takes the row's geometries once its batch commits.
-                let mut spatial = PreparedSpatialMutation::new(spatial, ordinal);
-                spatial.stage(row_steps(
-                    RowWrite {
-                        collection: &collection,
-                        columns: &schema.columns,
-                        before: before.as_deref().map(|row| (row_id.as_str(), row)),
-                        after: Some((row_id.as_str(), values.as_slice())),
-                    },
-                    &crs,
-                )?)?;
-                let _index_lease = prepared.retain_lease();
-                // The row and its vector columns commit in one batch.
-                let mut vectors =
-                    crate::engine::vector::prepared_source::PreparedVectorGroup::begin(
-                        &vector_state,
-                    )
-                    .await;
-                crate::engine::index_integration::stage_row_vectors(
-                    &mut vectors,
-                    &collection,
-                    &row_id,
-                    &schema.columns,
-                    &values,
+                // The row, its R-tree entries and its vector nodes commit in
+                // one batch. The live R-tree and graphs change once it commits.
+                let change = RowChange {
+                    before: before.as_deref().map(|row| RowImage {
+                        id: &row_id,
+                        values: row,
+                    }),
+                    after: Some(RowImage {
+                        id: &row_id,
+                        values: &stored,
+                    }),
                     ordinal,
+                };
+                let derived = RowDerived::of(
+                    &crs,
+                    &collection,
+                    &schema.columns,
+                    std::slice::from_ref(&change),
+                )?;
+                commit_derived(
+                    SourceParts {
+                        columnar: &columnar,
+                        spatial,
+                        vector_state: &vector_state,
+                    },
+                    &permit,
+                    &collection,
+                    prepared,
+                    std::slice::from_ref(&stored),
+                    derived,
                 )
-                .await?;
-                let (vector_writes, vector_sources, vector_lease) = vectors.into_parts();
-                let source = columnar
-                    .prepare_source_commit(
-                        &collection,
-                        prepared,
-                        std::slice::from_ref(&values),
-                        vector_writes,
-                    )
-                    .await?;
-                let mut writes = source.writes;
-                writes.extend(spatial.take_writes()?);
-                crate::storage::source_commit::OwnedPreparedSource {
-                    storage: source.storage,
-                    registry: source.registry,
-                    writes,
-                    publication: ((source.publication, vector_sources), spatial),
-                    #[cfg(not(target_arch = "wasm32"))]
-                    queues: source.queues,
-                    guards: vec![Box::new(source.lease), Box::new(vector_lease)],
-                }
-                .execute_admitted(&permit)
                 .await?;
                 // Columnar text keeps no history: its ended text lives until the purge.
                 let text = TextStamp::transient(ordinal);

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Checked row selection and complete-key mutations on a retained candidate.
 
-use nodedb_types::{Value, columnar::ColumnarSchema};
+use std::collections::{HashMap, HashSet};
 
+use nodedb_types::Value;
+use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
+
+use super::identity::storage_id_for_encoded_key;
 use super::prepared::{ColumnarRowEffect, PreparedColumnarMutation};
 use super::segments::columnar_err_to_lite;
 use super::upsert_lookup::{checked_key, load_flushed_rows, stored_row};
@@ -38,6 +42,81 @@ impl PreparedColumnarMutation {
 
     pub(crate) fn schema(&self) -> &ColumnarSchema {
         self.candidate.mutation.schema()
+    }
+
+    /// The current image of each row of this candidate that one of `rows`
+    /// names by primary key, by storage id. A key with no current row has
+    /// no entry.
+    ///
+    /// A write reads these before it changes the rows, so a derived index
+    /// moves its entries from them. Fails with `NotNullViolation` for a row
+    /// with a NULL key component.
+    pub(crate) async fn current_images<S: StorageEngine>(
+        &self,
+        storage: &S,
+        collection: &str,
+        rows: &[Vec<Value>],
+    ) -> Result<HashMap<String, Vec<Value>>, LiteError> {
+        let mut seen = HashSet::with_capacity(rows.len());
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key = checked_key(&self.candidate, collection, row)?;
+            if seen.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+        let mut flushed = load_flushed_rows(storage, &self.candidate, collection, &keys).await?;
+        let mut images = HashMap::with_capacity(keys.len());
+        for key in &keys {
+            if let Some(row) = stored_row(&self.candidate, collection, key, &mut flushed)? {
+                images.insert(storage_id_for_encoded_key(key), row);
+            }
+        }
+        Ok(images)
+    }
+
+    /// Replace the current row of each key in `rows` with its new values,
+    /// stamped at `stamp`. The old version ends there and stays as history.
+    ///
+    /// A key is the one primary-key value of the row. Returns, in `rows`
+    /// order, the stored values of each replaced row. A key with no current
+    /// row replaces nothing and returns `None`.
+    ///
+    /// Fails with `BadRequest` on a timeseries collection, which is
+    /// append-only.
+    pub(crate) fn update_rows(
+        &mut self,
+        collection: &str,
+        rows: Vec<(Value, Vec<Value>)>,
+        stamp: i64,
+    ) -> Result<Vec<Option<Vec<Value>>>, LiteError> {
+        let state = &mut self.candidate;
+        if matches!(state.profile, ColumnarProfile::Timeseries { .. }) {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "UPDATE not allowed on timeseries collection '{collection}' (append-only)"
+                ),
+            });
+        }
+        let mut written = Vec::with_capacity(rows.len());
+        for (key, mut values) in rows {
+            super::reserved_cells::stamp_audit_cells(
+                state.mutation.schema(),
+                state.bitemporal,
+                collection,
+                &mut values,
+                stamp,
+            )?;
+            match state.mutation.update(&key, &values, None, stamp) {
+                Ok(_) => {
+                    state.memtable_changed();
+                    written.push(Some(values));
+                }
+                Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => written.push(None),
+                Err(error) => return Err(columnar_err_to_lite(error)),
+            }
+        }
+        Ok(written)
     }
 
     /// Read this private candidate while retaining its collection lease.

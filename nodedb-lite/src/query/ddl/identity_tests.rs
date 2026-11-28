@@ -414,9 +414,10 @@ async fn physical_composite_duplicates_leave_the_batch_unchanged() {
         ),
         restored_versions: &[],
     };
+    let guard = engine.fts_state.admit_mutation().await.expect("admit");
     let error = insert(
         &engine,
-        None,
+        guard.permit(),
         "physical_keys",
         params(payload, ColumnarInsertIntent::InsertUnique),
     )
@@ -436,7 +437,7 @@ async fn physical_composite_duplicates_leave_the_batch_unchanged() {
     );
     let (result, rows) = insert(
         &engine,
-        None,
+        guard.permit(),
         "physical_keys",
         params(payload, ColumnarInsertIntent::InsertIfAbsent),
     )
@@ -447,7 +448,7 @@ async fn physical_composite_duplicates_leave_the_batch_unchanged() {
     let invalid = br#"[{"tenant":2,"id":1,"value":"valid"},{"tenant":2,"id":2,"value":null}]"#;
     insert(
         &engine,
-        None,
+        guard.permit(),
         "physical_keys",
         params(invalid, ColumnarInsertIntent::InsertUnique),
     )
@@ -495,9 +496,10 @@ async fn physical_skip_preserves_payload_row_stamp() {
         )
         .await
         .expect("seed");
+    let guard = engine.fts_state.admit_mutation().await.expect("admit");
     let (result, written) = insert(
         &engine,
-        None,
+        guard.permit(),
         "stamped",
         InsertParams {
             payload: br#"[{"id":"a"},{"id":"b"}]"#,

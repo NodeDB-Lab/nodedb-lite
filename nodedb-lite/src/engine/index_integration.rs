@@ -13,9 +13,10 @@
 //! commit through `PreparedSpatialMutation`. The SRID check runs before the
 //! batch, and the live R-tree changes after it. A columnar write's text
 //! columns follow the write through `index_row_text`. A strict write commits
-//! its derived text in the row's own batch. A columnar write stages its vector
-//! columns with `stage_row_vectors` into the row's own commit. A strict write
-//! stages them with `stage_row_vector_change` into the row's own commit.
+//! its derived text in the row's own batch. A columnar write derives its
+//! R-tree steps and vector node changes through `RowDerived` in the query
+//! layer, and stages them into the row's own commit. A strict write stages
+//! its vector columns with `stage_row_vector_change` into the row's own commit.
 //! Each vector index is loaded back first when eviction dropped it.
 
 use std::collections::HashMap;
@@ -30,14 +31,14 @@ use crate::engine::fts::FtsCollectionManager;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::spatial::SpatialIndexManager;
 pub(crate) use crate::engine::vector::prepared_source::{
-    RowVectorChange, has_vector_column, stage_row_vector_change, stage_row_vectors,
+    RowVectorChange, has_vector_column, stage_row_vector_change,
 };
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
 
 /// Index a row from a strict or columnar collection into its spatial and
 /// text indexes: GEOMETRY → R-tree, STRING → text/BM25 (see
-/// [`index_row_text`]). VECTOR columns go through [`stage_row_vectors`].
+/// [`index_row_text`]). VECTOR columns stage into the row's own commit.
 ///
 /// The R-tree entries and the text stamp `ordinal`, the system-time ordinal
 /// of the row write. The ended text lives until the version purge.

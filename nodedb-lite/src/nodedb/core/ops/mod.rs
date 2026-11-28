@@ -13,6 +13,8 @@ mod text_index;
 mod timeseries;
 
 #[cfg(test)]
+mod columnar_derived_tests;
+#[cfg(test)]
 mod reject_history_tests;
 #[cfg(test)]
 mod remote_history_tests;

@@ -130,8 +130,10 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             .is_empty())
     }
 
-    /// [`Self::update_durable_batch_admitted`] with no admission, for tests
-    /// that write a candidate directly.
+    /// Replace the current row of each key in `rows` at `stamp` with no
+    /// admission. Derived index entries stay. A fixture for tests that write
+    /// a candidate directly. A user collection updates through the query
+    /// layer, which moves them.
     #[cfg(test)]
     pub(crate) async fn update_durable_batch(
         &self,
@@ -139,47 +141,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         rows: Vec<(Value, Vec<Value>)>,
         stamp: i64,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
-        self.update_durable_batch_admitted(collection, rows, stamp, None)
-            .await
-    }
-
-    /// Replace the current row of each key in `rows` at `stamp`, under
-    /// `permit` when one is given. The caller draws `stamp` under that
-    /// admission.
-    pub(crate) async fn update_durable_batch_admitted(
-        &self,
-        collection: &str,
-        rows: Vec<(Value, Vec<Value>)>,
-        stamp: i64,
-        permit: Option<&TextMutationPermit>,
-    ) -> Result<Vec<Vec<Value>>, LiteError> {
-        let mut prepared = self.prepare_mutation_admitted(collection, permit).await?;
-        let state = &mut prepared.candidate;
-        if matches!(state.profile, ColumnarProfile::Timeseries { .. }) {
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "UPDATE not allowed on timeseries collection '{collection}' (append-only)"
-                ),
-            });
-        }
-        let mut written = Vec::with_capacity(rows.len());
-        for (key, mut values) in rows {
-            super::reserved_cells::stamp_audit_cells(
-                state.mutation.schema(),
-                state.bitemporal,
-                collection,
-                &mut values,
-                stamp,
-            )?;
-            match state.mutation.update(&key, &values, None, stamp) {
-                Ok(_) => {
-                    state.memtable_changed();
-                    written.push(values);
-                }
-                Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => {}
-                Err(error) => return Err(columnar_err_to_lite(error)),
-            }
-        }
+        let mut prepared = self.prepare_mutation(collection).await?;
+        let written: Vec<Vec<Value>> = prepared
+            .update_rows(collection, rows, stamp)?
+            .into_iter()
+            .flatten()
+            .collect();
         self.commit_prepared(collection, prepared, &[]).await?;
         Ok(written)
     }
