@@ -228,10 +228,7 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::storage::pagedb_storage::PagedbStorage {
-            db: std::sync::Arc::new(db),
-            snapshot_descriptor: None,
-        }
+        crate::storage::pagedb_storage::PagedbStorage::from_db(db, None)
     }
 
     /// With secure delete on, no store file keeps a byte of a purged value.

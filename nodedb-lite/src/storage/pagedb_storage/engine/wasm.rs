@@ -11,9 +11,17 @@ use pagedb::vfs::Vfs;
 
 use nodedb_types::Namespace;
 
+use super::counts::count_snapshot;
+use super::key_scans::scan_range_keys_in_txn;
+use super::rows::get_in_txn;
+use super::scans::{
+    scan_budgeted_in_txn, scan_prefix_bounded_in_txn, scan_prefix_in_txn,
+    scan_range_bounded_in_txn, scan_range_in_txn,
+};
 use crate::error::LiteError;
 use crate::storage::engine::{CompactionOutcome, KvPair, PrefixScan, StorageEngine, WriteOp};
 use crate::storage::pagedb_storage::types::PagedbStorage;
+use crate::storage::pinned_read::{PinnedRead, SnapshotCut};
 use crate::storage::publish_hook::{CommitId, PublishHook};
 
 #[async_trait(?Send)]
@@ -109,6 +117,118 @@ impl<V: Vfs + Clone + 'static> StorageEngine for PagedbStorage<V> {
         limit: Option<usize>,
     ) -> Result<Vec<KvPair>, LiteError> {
         self.scan_range_bounded_rows(ns, start, end, limit).await
+    }
+
+    async fn begin_snapshot_read<F>(&self, capture: F) -> Result<PinnedRead, LiteError>
+    where
+        F: FnOnce(CommitId) -> SnapshotCut + Send + 'static,
+    {
+        self.begin_snapshot_read_rows(capture).await
+    }
+
+    async fn get_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, LiteError> {
+        get_in_txn(self.pinned_txn(pin)?, ns, key).await
+    }
+
+    async fn scan_prefix_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+    ) -> Result<Vec<KvPair>, LiteError> {
+        scan_prefix_in_txn(self.pinned_txn(pin)?, ns, prefix).await
+    }
+
+    async fn scan_keys_range_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        scan_range_keys_in_txn(self.pinned_txn(pin)?, ns, start, end, limit).await
+    }
+
+    async fn scan_prefix_bounded_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        scan_prefix_bounded_in_txn(self.pinned_txn(pin)?, ns, prefix, limit).await
+    }
+
+    async fn scan_prefix_budgeted_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<PrefixScan, LiteError> {
+        scan_budgeted_in_txn(
+            self.pinned_txn(pin)?,
+            ns,
+            prefix,
+            None,
+            max_records,
+            max_bytes,
+            false,
+        )
+        .await
+    }
+
+    async fn scan_prefix_from_budgeted_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<PrefixScan, LiteError> {
+        scan_budgeted_in_txn(
+            self.pinned_txn(pin)?,
+            ns,
+            prefix,
+            after_key,
+            max_records,
+            max_bytes,
+            true,
+        )
+        .await
+    }
+
+    async fn count_in(&self, pin: &PinnedRead, ns: Namespace) -> Result<u64, LiteError> {
+        count_snapshot(self.pinned_txn(pin)?, ns).await
+    }
+
+    async fn scan_range_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        scan_range_in_txn(self.pinned_txn(pin)?, ns, start, limit).await
+    }
+
+    async fn scan_range_bounded_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        scan_range_bounded_in_txn(self.pinned_txn(pin)?, ns, start, end, limit).await
     }
 
     async fn compact(&self) -> Result<CompactionOutcome, LiteError> {

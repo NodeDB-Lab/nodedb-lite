@@ -9,17 +9,31 @@ use crate::error::LiteError;
 use crate::storage::engine::{
     PrefixScan, PrefixScanLimit, StorageEngine, check_prefix_cursor, prefix_scan_budget_error,
 };
+use crate::storage::pinned_read::PinnedRead;
+
+/// One budgeted prefix read: the rows after `after_key` under `prefix`.
+pub(super) struct PrefixBudget<'a> {
+    pub(super) prefix: &'a [u8],
+    pub(super) after_key: Option<&'a [u8]>,
+    pub(super) max_records: usize,
+    pub(super) max_bytes: usize,
+}
 
 impl<S: StorageEngine> EncryptedStorage<S> {
+    /// Read `budget` at the commit `pin` holds, or at the latest commit without a pin.
     pub(super) async fn scan_budgeted(
         &self,
+        pin: Option<&PinnedRead>,
         ns: Namespace,
-        prefix: &[u8],
-        after_key: Option<&[u8]>,
-        max_records: usize,
-        max_bytes: usize,
+        budget: PrefixBudget<'_>,
         continuation: bool,
     ) -> Result<PrefixScan, LiteError> {
+        let PrefixBudget {
+            prefix,
+            after_key,
+            max_records,
+            max_bytes,
+        } = budget;
         if max_records == 0 {
             return Ok(PrefixScan::default());
         }
@@ -28,10 +42,32 @@ impl<S: StorageEngine> EncryptedStorage<S> {
         let encrypted_budget =
             max_bytes.saturating_add(max_records.saturating_mul(super::crypto::VALUE_OVERHEAD));
         let scan = if continuation {
-            self.inner
-                .scan_prefix_from_budgeted(ns, prefix, after_key, max_records, encrypted_budget)
-                .await
-                .map_err(|error| match error {
+            let scan = match pin {
+                Some(pin) => {
+                    self.inner
+                        .scan_prefix_from_budgeted_in(
+                            pin,
+                            ns,
+                            prefix,
+                            after_key,
+                            max_records,
+                            encrypted_budget,
+                        )
+                        .await
+                }
+                None => {
+                    self.inner
+                        .scan_prefix_from_budgeted(
+                            ns,
+                            prefix,
+                            after_key,
+                            max_records,
+                            encrypted_budget,
+                        )
+                        .await
+                }
+            };
+            scan.map_err(|error| match error {
                     LiteError::Backpressure { detail } => LiteError::Backpressure {
                         detail: format!(
                             "{detail}. Plaintext scan prefix {prefix:?}, cursor {after_key:?}, byte budget {max_bytes}"
@@ -40,9 +76,18 @@ impl<S: StorageEngine> EncryptedStorage<S> {
                     error => error,
                 })?
         } else {
-            self.inner
-                .scan_prefix_budgeted(ns, prefix, max_records, encrypted_budget)
-                .await?
+            match pin {
+                Some(pin) => {
+                    self.inner
+                        .scan_prefix_budgeted_in(pin, ns, prefix, max_records, encrypted_budget)
+                        .await?
+                }
+                None => {
+                    self.inner
+                        .scan_prefix_budgeted(ns, prefix, max_records, encrypted_budget)
+                        .await?
+                }
+            }
         };
         let mut result = PrefixScan {
             entries: Vec::with_capacity(scan.entries.len()),

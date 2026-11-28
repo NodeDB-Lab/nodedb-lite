@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A read pinned to one published commit, and the cut captured with it.
+
+use std::any::Any;
+
+use crate::error::LiteError;
+use crate::storage::publish_hook::CommitId;
+
+/// The published state one snapshot read observes.
+///
+/// The capture runs inside storage reader admission.
+/// No commit publishes while it runs, so every field names the same commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotCut {
+    /// The commit the pinned reader holds.
+    pub commit: CommitId,
+    /// Wall-clock milliseconds at capture.
+    pub captured_at_ms: u64,
+}
+
+impl SnapshotCut {
+    /// The cut of `commit`, stamped with the current wall clock.
+    pub fn at(commit: CommitId) -> Self {
+        Self {
+            commit,
+            captured_at_ms: crate::runtime::now_millis(),
+        }
+    }
+}
+
+/// A backend read transaction that a [`PinnedRead`] can hold.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait PinnableTxn: Any + Send + Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Any + Send + Sync> PinnableTxn for T {}
+
+/// A backend read transaction that a [`PinnedRead`] can hold.
+#[cfg(target_arch = "wasm32")]
+pub(crate) trait PinnableTxn: Any {}
+#[cfg(target_arch = "wasm32")]
+impl<T: Any> PinnableTxn for T {}
+
+#[cfg(not(target_arch = "wasm32"))]
+type ErasedTxn = Box<dyn Any + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type ErasedTxn = Box<dyn Any>;
+
+/// A backend reader and the store it reads.
+struct PinnedTxn {
+    store: usize,
+    txn: ErasedTxn,
+}
+
+/// A read pinned to the commit its cut names.
+///
+/// Reads through the `StorageEngine` `*_in` methods see that commit, whatever commits later.
+/// Dropping it releases the backend reader. A writer never waits on it.
+pub struct PinnedRead {
+    pinned: Option<PinnedTxn>,
+    cut: SnapshotCut,
+}
+
+impl PinnedRead {
+    /// Hold `txn`, a reader of the store that `store` identifies.
+    pub(crate) fn pinned<T: PinnableTxn>(store: usize, txn: T, cut: SnapshotCut) -> Self {
+        Self {
+            pinned: Some(PinnedTxn {
+                store,
+                txn: Box::new(txn),
+            }),
+            cut,
+        }
+    }
+
+    /// A cut from an engine without a pinned reader. Its reads see the latest state.
+    pub(crate) fn unpinned(cut: SnapshotCut) -> Self {
+        Self { pinned: None, cut }
+    }
+
+    /// The cut captured with the pinned reader.
+    pub fn cut(&self) -> &SnapshotCut {
+        &self.cut
+    }
+
+    /// The commit every read through this pin observes.
+    pub fn commit(&self) -> CommitId {
+        self.cut.commit
+    }
+
+    /// The backend reader of `store` that this read pins.
+    pub(crate) fn txn<T: Any>(&self, store: usize) -> Result<&T, LiteError> {
+        let pinned = self.pinned.as_ref().ok_or_else(|| LiteError::BadRequest {
+            detail: format!(
+                "snapshot read at commit {} pins no reader: begin it on the store that reads it",
+                self.cut.commit.value()
+            ),
+        })?;
+        let txn = if pinned.store == store {
+            pinned.txn.downcast_ref::<T>()
+        } else {
+            None
+        };
+        txn.ok_or_else(|| self.foreign())
+    }
+
+    /// Refuse a read that pins a backend reader. Engines without a pinned reader call this.
+    pub(crate) fn require_unpinned(&self) -> Result<(), LiteError> {
+        match self.pinned {
+            Some(_) => Err(self.foreign()),
+            None => Ok(()),
+        }
+    }
+
+    fn foreign(&self) -> LiteError {
+        LiteError::BadRequest {
+            detail: format!(
+                "snapshot read at commit {} pins a reader of another store: read through the store that began it",
+                self.cut.commit.value()
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut() -> SnapshotCut {
+        SnapshotCut::at(CommitId::new(3))
+    }
+
+    #[test]
+    fn unpinned_read_has_no_backend_reader() {
+        let pin = PinnedRead::unpinned(cut());
+        assert!(matches!(
+            pin.txn::<u8>(1),
+            Err(LiteError::BadRequest { .. })
+        ));
+        assert!(pin.require_unpinned().is_ok());
+        assert_eq!(pin.commit(), CommitId::new(3));
+    }
+
+    #[test]
+    fn pinned_read_serves_only_its_store_and_type() {
+        let pin = PinnedRead::pinned(1, 7u8, cut());
+        assert_eq!(pin.txn::<u8>(1).ok(), Some(&7u8));
+        assert!(matches!(
+            pin.txn::<u8>(2),
+            Err(LiteError::BadRequest { .. })
+        ));
+        assert!(matches!(
+            pin.txn::<u16>(1),
+            Err(LiteError::BadRequest { .. })
+        ));
+        assert!(matches!(
+            pin.require_unpinned(),
+            Err(LiteError::BadRequest { .. })
+        ));
+    }
+}

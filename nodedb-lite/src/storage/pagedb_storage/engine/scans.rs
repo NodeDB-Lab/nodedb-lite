@@ -3,6 +3,7 @@
 //! Namespaced prefix and range scans with continuation budgets.
 
 use nodedb_types::Namespace;
+use pagedb::ReadTxn;
 use pagedb::vfs::Vfs;
 
 use crate::error::LiteError;
@@ -18,13 +19,8 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         ns: Namespace,
         prefix: &[u8],
     ) -> Result<Vec<KvPair>, LiteError> {
-        let ns_prefix = prefix_key(ns, prefix);
         let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        let raw = txn.scan_prefix(&ns_prefix).await.map_err(LiteError::from)?;
-        Ok(raw
-            .into_iter()
-            .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
-            .collect())
+        scan_prefix_in_txn(&txn, ns, prefix).await
     }
 
     pub(super) async fn scan_prefix_bounded_rows(
@@ -36,16 +32,8 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let ns_prefix = prefix_key(ns, prefix);
         let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        let raw = txn
-            .scan_prefix_from(&ns_prefix, &ns_prefix, limit)
-            .await
-            .map_err(LiteError::from)?;
-        Ok(raw
-            .into_iter()
-            .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
-            .collect())
+        scan_prefix_bounded_in_txn(&txn, ns, prefix, limit).await
     }
 
     pub(super) async fn scan_range_rows(
@@ -54,18 +42,8 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         start: &[u8],
         limit: usize,
     ) -> Result<Vec<KvPair>, LiteError> {
-        let start_key = prefix_key(ns, start);
-        let end_key = ns_end(ns);
         let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        let raw = txn
-            .scan(&start_key, &end_key)
-            .await
-            .map_err(LiteError::from)?;
-        Ok(raw
-            .into_iter()
-            .take(limit)
-            .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
-            .collect())
+        scan_range_in_txn(&txn, ns, start, limit).await
     }
 
     pub(super) async fn scan_range_bounded_rows(
@@ -75,25 +53,8 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<KvPair>, LiteError> {
-        let start_key = match start {
-            Some(s) => prefix_key(ns, s),
-            None => vec![ns as u8],
-        };
-        let end_key = match end {
-            Some(e) => prefix_key(ns, e),
-            None => ns_end(ns),
-        };
         let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        let raw = txn
-            .scan(&start_key, &end_key)
-            .await
-            .map_err(LiteError::from)?;
-        let effective_limit = limit.unwrap_or(usize::MAX);
-        Ok(raw
-            .into_iter()
-            .take(effective_limit)
-            .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
-            .collect())
+        scan_range_bounded_in_txn(&txn, ns, start, end, limit).await
     }
 
     pub(super) async fn scan_budgeted(
@@ -109,51 +70,158 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
             return Ok(PrefixScan::default());
         }
         check_prefix_cursor(prefix, after_key)?;
-        let ns_prefix = prefix_key(ns, prefix);
-        let mut start = prefix_key(ns, after_key.unwrap_or(prefix));
-        if after_key.is_some() {
-            start.push(0);
-        }
         let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        // Physical keys add one namespace byte per retained record.
-        let raw = txn
-            .scan_prefix_from_bounded(
-                &ns_prefix,
-                &start,
-                max_records,
-                max_bytes.saturating_add(max_records),
-            )
-            .await
-            .map_err(LiteError::from)?;
-        let mut result = PrefixScan {
-            entries: Vec::with_capacity(raw.entries.len()),
-            limit: raw.limit.map(|limit| match limit {
-                pagedb::ScanLimit::Records => PrefixScanLimit::Records,
-                pagedb::ScanLimit::Bytes => PrefixScanLimit::Bytes,
-            }),
-        };
-        let mut bytes = 0usize;
-        for (key, value) in raw.entries {
-            let key = strip_prefix(&key);
-            let next_bytes = key
-                .len()
-                .checked_add(value.len())
-                .and_then(|n| bytes.checked_add(n));
-            let Some(next_bytes) = next_bytes.filter(|&n| n <= max_bytes) else {
-                result.limit = Some(PrefixScanLimit::Bytes);
-                break;
-            };
-            bytes = next_bytes;
-            result.entries.push((key.to_vec(), value.to_vec()));
-        }
-        if reject_oversized
-            && result.entries.is_empty()
-            && result.limit == Some(PrefixScanLimit::Bytes)
-        {
-            return Err(prefix_scan_budget_error(prefix, after_key, max_bytes));
-        }
-        Ok(result)
+        scan_budgeted_in_txn(
+            &txn,
+            ns,
+            prefix,
+            after_key,
+            max_records,
+            max_bytes,
+            reject_oversized,
+        )
+        .await
     }
+}
+
+/// Every row under `prefix`, read through `txn`.
+pub(super) async fn scan_prefix_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    ns: Namespace,
+    prefix: &[u8],
+) -> Result<Vec<KvPair>, LiteError> {
+    let ns_prefix = prefix_key(ns, prefix);
+    let raw = txn.scan_prefix(&ns_prefix).await.map_err(LiteError::from)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
+        .collect())
+}
+
+/// At most `limit` rows under `prefix`, read through `txn`.
+pub(super) async fn scan_prefix_bounded_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    ns: Namespace,
+    prefix: &[u8],
+    limit: usize,
+) -> Result<Vec<KvPair>, LiteError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let ns_prefix = prefix_key(ns, prefix);
+    let raw = txn
+        .scan_prefix_from(&ns_prefix, &ns_prefix, limit)
+        .await
+        .map_err(LiteError::from)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
+        .collect())
+}
+
+/// At most `limit` rows at or after `start` in `ns`, read through `txn`.
+pub(super) async fn scan_range_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    ns: Namespace,
+    start: &[u8],
+    limit: usize,
+) -> Result<Vec<KvPair>, LiteError> {
+    let start_key = prefix_key(ns, start);
+    let end_key = ns_end(ns);
+    let raw = txn
+        .scan(&start_key, &end_key)
+        .await
+        .map_err(LiteError::from)?;
+    Ok(raw
+        .into_iter()
+        .take(limit)
+        .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
+        .collect())
+}
+
+/// Rows where `start <= key < end` in `ns`, read through `txn`.
+pub(super) async fn scan_range_bounded_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    ns: Namespace,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    limit: Option<usize>,
+) -> Result<Vec<KvPair>, LiteError> {
+    let start_key = match start {
+        Some(s) => prefix_key(ns, s),
+        None => vec![ns as u8],
+    };
+    let end_key = match end {
+        Some(e) => prefix_key(ns, e),
+        None => ns_end(ns),
+    };
+    let raw = txn
+        .scan(&start_key, &end_key)
+        .await
+        .map_err(LiteError::from)?;
+    let effective_limit = limit.unwrap_or(usize::MAX);
+    Ok(raw
+        .into_iter()
+        .take(effective_limit)
+        .map(|(k, v)| (strip_prefix(&k).to_vec(), v.to_vec()))
+        .collect())
+}
+
+/// Prefix rows after `after_key` within both budgets, read through `txn`.
+pub(super) async fn scan_budgeted_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    ns: Namespace,
+    prefix: &[u8],
+    after_key: Option<&[u8]>,
+    max_records: usize,
+    max_bytes: usize,
+    reject_oversized: bool,
+) -> Result<PrefixScan, LiteError> {
+    if max_records == 0 {
+        return Ok(PrefixScan::default());
+    }
+    check_prefix_cursor(prefix, after_key)?;
+    let ns_prefix = prefix_key(ns, prefix);
+    let mut start = prefix_key(ns, after_key.unwrap_or(prefix));
+    if after_key.is_some() {
+        start.push(0);
+    }
+    // Physical keys add one namespace byte per retained record.
+    let raw = txn
+        .scan_prefix_from_bounded(
+            &ns_prefix,
+            &start,
+            max_records,
+            max_bytes.saturating_add(max_records),
+        )
+        .await
+        .map_err(LiteError::from)?;
+    let mut result = PrefixScan {
+        entries: Vec::with_capacity(raw.entries.len()),
+        limit: raw.limit.map(|limit| match limit {
+            pagedb::ScanLimit::Records => PrefixScanLimit::Records,
+            pagedb::ScanLimit::Bytes => PrefixScanLimit::Bytes,
+        }),
+    };
+    let mut bytes = 0usize;
+    for (key, value) in raw.entries {
+        let key = strip_prefix(&key);
+        let next_bytes = key
+            .len()
+            .checked_add(value.len())
+            .and_then(|n| bytes.checked_add(n));
+        let Some(next_bytes) = next_bytes.filter(|&n| n <= max_bytes) else {
+            result.limit = Some(PrefixScanLimit::Bytes);
+            break;
+        };
+        bytes = next_bytes;
+        result.entries.push((key.to_vec(), value.to_vec()));
+    }
+    if reject_oversized && result.entries.is_empty() && result.limit == Some(PrefixScanLimit::Bytes)
+    {
+        return Err(prefix_scan_budget_error(prefix, after_key, max_bytes));
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

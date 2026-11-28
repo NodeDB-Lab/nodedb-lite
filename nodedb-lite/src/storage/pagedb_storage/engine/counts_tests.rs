@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use pagedb::{Db, RealmId, vfs::memory::MemVfs};
 
 use super::*;
@@ -18,11 +16,11 @@ async fn open(vfs: MemVfs) -> PagedbStorage<MemVfs> {
     )
     .await
     .unwrap();
-    PagedbStorage {
-        db: Arc::new(db),
+    PagedbStorage::from_db(
+        db,
         #[cfg(not(target_arch = "wasm32"))]
-        snapshot_descriptor: None,
-    }
+        None,
+    )
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@
 
 mod counts;
 mod key_scans;
+mod pinned;
 mod rows;
 mod scans;
 

@@ -2,8 +2,6 @@
 
 //! In-memory constructor (tests and WASM without persistence).
 
-use std::sync::Arc;
-
 use pagedb::vfs::memory::MemVfs;
 use pagedb::{Db, RealmId};
 
@@ -28,10 +26,10 @@ impl PagedbStorage<MemVfs> {
         let db = Db::open(vfs, kek, 4096, realm, lite_open_options(secure_delete))
             .await
             .map_err(LiteError::from)?;
-        Ok(Self {
-            db: Arc::new(db),
+        Ok(Self::from_db(
+            db,
             #[cfg(not(target_arch = "wasm32"))]
-            snapshot_descriptor: None,
-        })
+            None,
+        ))
     }
 }

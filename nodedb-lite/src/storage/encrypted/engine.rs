@@ -8,26 +8,18 @@ use nodedb_types::Namespace;
 #[cfg(test)]
 use super::crypto::SALT_SIZE;
 use super::crypto::{EncryptedStorage, SALT_KEY};
+use super::prefix_scan::PrefixBudget;
 use crate::error::LiteError;
-use crate::storage::engine::{PrefixScan, StorageEngine, WriteOp};
+use crate::storage::engine::{KvPair, PrefixScan, StorageEngine, WriteOp};
+use crate::storage::pinned_read::{PinnedRead, SnapshotCut};
 use crate::storage::publish_hook::{CommitId, PublishHook};
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
     async fn get(&self, ns: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, LiteError> {
-        // Salt is stored unencrypted.
-        if ns == Namespace::Meta && key == SALT_KEY {
-            return self.inner.get(ns, key).await;
-        }
-
-        match self.inner.get(ns, key).await? {
-            Some(ciphertext) => {
-                let plaintext = self.decrypt(ns, key, &ciphertext)?;
-                Ok(Some(plaintext))
-            }
-            None => Ok(None),
-        }
+        let stored = self.inner.get(ns, key).await?;
+        self.open_value(ns, key, stored)
     }
 
     async fn put(&self, ns: Namespace, key: &[u8], value: &[u8]) -> Result<(), LiteError> {
@@ -50,20 +42,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         prefix: &[u8],
     ) -> Result<Vec<crate::storage::engine::KvPair>, LiteError> {
         let encrypted_entries = self.inner.scan_prefix(ns, prefix).await?;
-        let mut results = Vec::with_capacity(encrypted_entries.len());
-        for (key, ciphertext) in encrypted_entries {
-            match self.decrypt(ns, &key, &ciphertext) {
-                Ok(plaintext) => results.push((key, plaintext)),
-                Err(e) => {
-                    tracing::warn!(
-                        key = ?String::from_utf8_lossy(&key),
-                        error = %e,
-                        "skipping undecryptable entry in scan"
-                    );
-                }
-            }
-        }
-        Ok(results)
+        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan"))
     }
 
     async fn scan_keys_range(
@@ -83,17 +62,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         limit: usize,
     ) -> Result<Vec<crate::storage::engine::KvPair>, LiteError> {
         let entries = self.inner.scan_prefix_bounded(ns, prefix, limit).await?;
-        entries
-            .into_iter()
-            .map(|(key, ciphertext)| {
-                let plaintext = if ns == Namespace::Meta && key == SALT_KEY {
-                    ciphertext
-                } else {
-                    self.decrypt(ns, &key, &ciphertext)?
-                };
-                Ok((key, plaintext))
-            })
-            .collect()
+        self.open_rows(ns, entries)
     }
 
     async fn scan_prefix_budgeted(
@@ -103,8 +72,13 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         max_records: usize,
         max_bytes: usize,
     ) -> Result<PrefixScan, LiteError> {
-        self.scan_budgeted(ns, prefix, None, max_records, max_bytes, false)
-            .await
+        let budget = PrefixBudget {
+            prefix,
+            after_key: None,
+            max_records,
+            max_bytes,
+        };
+        self.scan_budgeted(None, ns, budget, false).await
     }
 
     async fn scan_prefix_from_budgeted(
@@ -115,8 +89,13 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         max_records: usize,
         max_bytes: usize,
     ) -> Result<PrefixScan, LiteError> {
-        self.scan_budgeted(ns, prefix, after_key, max_records, max_bytes, true)
-            .await
+        let budget = PrefixBudget {
+            prefix,
+            after_key,
+            max_records,
+            max_bytes,
+        };
+        self.scan_budgeted(None, ns, budget, true).await
     }
 
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
@@ -144,20 +123,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         limit: usize,
     ) -> Result<Vec<crate::storage::engine::KvPair>, LiteError> {
         let encrypted_entries = self.inner.scan_range(ns, start, limit).await?;
-        let mut results = Vec::with_capacity(encrypted_entries.len());
-        for (key, ciphertext) in encrypted_entries {
-            match self.decrypt(ns, &key, &ciphertext) {
-                Ok(plaintext) => results.push((key, plaintext)),
-                Err(e) => {
-                    tracing::warn!(
-                        key = ?String::from_utf8_lossy(&key),
-                        error = %e,
-                        "skipping undecryptable entry in scan_range"
-                    );
-                }
-            }
-        }
-        Ok(results)
+        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan_range"))
     }
 
     async fn scan_range_bounded(
@@ -168,24 +134,183 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         limit: Option<usize>,
     ) -> Result<Vec<crate::storage::engine::KvPair>, LiteError> {
         let encrypted_entries = self.inner.scan_range_bounded(ns, start, end, limit).await?;
-        let mut results = Vec::with_capacity(encrypted_entries.len());
-        for (key, ciphertext) in encrypted_entries {
+        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan_range_bounded"))
+    }
+
+    async fn begin_snapshot_read<F>(&self, capture: F) -> Result<PinnedRead, LiteError>
+    where
+        F: FnOnce(CommitId) -> SnapshotCut + Send + 'static,
+    {
+        self.inner.begin_snapshot_read(capture).await
+    }
+
+    async fn get_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, LiteError> {
+        let stored = self.inner.get_in(pin, ns, key).await?;
+        self.open_value(ns, key, stored)
+    }
+
+    async fn scan_prefix_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+    ) -> Result<Vec<KvPair>, LiteError> {
+        let encrypted_entries = self.inner.scan_prefix_in(pin, ns, prefix).await?;
+        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan"))
+    }
+
+    async fn scan_keys_range_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        self.inner
+            .scan_keys_range_in(pin, ns, start, end, limit)
+            .await
+    }
+
+    async fn scan_prefix_bounded_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        let entries = self
+            .inner
+            .scan_prefix_bounded_in(pin, ns, prefix, limit)
+            .await?;
+        self.open_rows(ns, entries)
+    }
+
+    async fn scan_prefix_budgeted_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<PrefixScan, LiteError> {
+        let budget = PrefixBudget {
+            prefix,
+            after_key: None,
+            max_records,
+            max_bytes,
+        };
+        self.scan_budgeted(Some(pin), ns, budget, false).await
+    }
+
+    async fn scan_prefix_from_budgeted_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<PrefixScan, LiteError> {
+        let budget = PrefixBudget {
+            prefix,
+            after_key,
+            max_records,
+            max_bytes,
+        };
+        self.scan_budgeted(Some(pin), ns, budget, true).await
+    }
+
+    async fn count_in(&self, pin: &PinnedRead, ns: Namespace) -> Result<u64, LiteError> {
+        self.inner.count_in(pin, ns).await
+    }
+
+    async fn scan_range_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        let encrypted_entries = self.inner.scan_range_in(pin, ns, start, limit).await?;
+        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan_range"))
+    }
+
+    async fn scan_range_bounded_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        let encrypted_entries = self
+            .inner
+            .scan_range_bounded_in(pin, ns, start, end, limit)
+            .await?;
+        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan_range_bounded"))
+    }
+}
+
+impl<S: StorageEngine> EncryptedStorage<S> {
+    /// Decrypt one stored value. The salt row is stored in plaintext.
+    fn open_value(
+        &self,
+        ns: Namespace,
+        key: &[u8],
+        stored: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, LiteError> {
+        if ns == Namespace::Meta && key == SALT_KEY {
+            return Ok(stored);
+        }
+        stored
+            .map(|ciphertext| self.decrypt(ns, key, &ciphertext))
+            .transpose()
+    }
+
+    /// Decrypt every row and return the first error. The salt row passes through.
+    fn open_rows(&self, ns: Namespace, rows: Vec<KvPair>) -> Result<Vec<KvPair>, LiteError> {
+        rows.into_iter()
+            .map(|(key, ciphertext)| {
+                let plaintext = if ns == Namespace::Meta && key == SALT_KEY {
+                    ciphertext
+                } else {
+                    self.decrypt(ns, &key, &ciphertext)?
+                };
+                Ok((key, plaintext))
+            })
+            .collect()
+    }
+
+    /// Decrypt every row and skip each row that fails, with a warning naming `op`.
+    fn open_rows_skipping(
+        &self,
+        ns: Namespace,
+        rows: Vec<KvPair>,
+        op: &'static str,
+    ) -> Vec<KvPair> {
+        let mut results = Vec::with_capacity(rows.len());
+        for (key, ciphertext) in rows {
             match self.decrypt(ns, &key, &ciphertext) {
                 Ok(plaintext) => results.push((key, plaintext)),
                 Err(e) => {
                     tracing::warn!(
                         key = ?String::from_utf8_lossy(&key),
                         error = %e,
-                        "skipping undecryptable entry in scan_range_bounded"
+                        op,
+                        "skipping undecryptable entry"
                     );
                 }
             }
         }
-        Ok(results)
+        results
     }
-}
 
-impl<S: StorageEngine> EncryptedStorage<S> {
     /// Encrypt every put value except the salt row. Deletes pass through.
     fn encrypt_ops(&self, ops: &[WriteOp]) -> Result<Vec<WriteOp>, LiteError> {
         ops.iter()
@@ -458,6 +583,36 @@ mod tests {
         );
         let stored = s.inner.get(Namespace::Vector, b"a").await.unwrap().unwrap();
         assert_ne!(stored, b"alpha".to_vec());
+    }
+
+    #[tokio::test]
+    async fn pinned_read_decrypts_the_pinned_commit() {
+        let s = make_encrypted().await;
+        s.put(Namespace::Vector, b"a", b"old").await.unwrap();
+        let pin = s.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        s.put(Namespace::Vector, b"a", b"new").await.unwrap();
+        s.put(Namespace::Vector, b"b", b"later").await.unwrap();
+
+        assert_eq!(
+            s.get_in(&pin, Namespace::Vector, b"a").await.unwrap(),
+            Some(b"old".to_vec())
+        );
+        let scan = s
+            .scan_prefix_budgeted_in(&pin, Namespace::Vector, b"", 10, 1024)
+            .await
+            .unwrap();
+        assert_eq!(scan.entries, vec![(b"a".to_vec(), b"old".to_vec())]);
+        assert_eq!(
+            s.scan_prefix_in(&pin, Namespace::Vector, b"")
+                .await
+                .unwrap(),
+            vec![(b"a".to_vec(), b"old".to_vec())]
+        );
+        assert_eq!(s.count_in(&pin, Namespace::Vector).await.unwrap(), 1);
+        assert_eq!(
+            s.get(Namespace::Vector, b"a").await.unwrap(),
+            Some(b"new".to_vec())
+        );
     }
 
     #[tokio::test]

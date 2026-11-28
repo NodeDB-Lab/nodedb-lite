@@ -2,8 +2,6 @@
 
 //! Browser OPFS constructor (wasm32 only).
 
-use std::sync::Arc;
-
 use pagedb::{Db, PagedbError, RealmId};
 
 use crate::config::OpenMode;
@@ -170,6 +168,6 @@ impl PagedbStorage<pagedb::vfs::opfs::OpfsVfs> {
             other => LiteError::from(other),
         })?;
 
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self::from_db(db))
     }
 }

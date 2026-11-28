@@ -3,6 +3,7 @@
 //! Bounded, namespaced key enumeration without value reads.
 
 use nodedb_types::Namespace;
+use pagedb::ReadTxn;
 use pagedb::vfs::Vfs;
 
 use crate::error::LiteError;
@@ -17,23 +18,34 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         end: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<Vec<u8>>, LiteError> {
-        let start_key = prefix_key(ns, start.unwrap_or_default());
-        let end_key = end.map_or_else(|| ns_end(ns), |key| prefix_key(ns, key));
         let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        let keys = txn
-            .scan_keys(Some(&start_key), Some(&end_key), limit)
-            .await
-            .map_err(LiteError::from)?;
-        Ok(keys
-            .into_iter()
-            .map(|mut key| {
-                if !key.is_empty() {
-                    key.remove(0);
-                }
-                key
-            })
-            .collect())
+        scan_range_keys_in_txn(&txn, ns, start, end, limit).await
     }
+}
+
+/// At most `limit` keys where `start <= key < end` in `ns`, read through `txn`.
+pub(super) async fn scan_range_keys_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    ns: Namespace,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>, LiteError> {
+    let start_key = prefix_key(ns, start.unwrap_or_default());
+    let end_key = end.map_or_else(|| ns_end(ns), |key| prefix_key(ns, key));
+    let keys = txn
+        .scan_keys(Some(&start_key), Some(&end_key), limit)
+        .await
+        .map_err(LiteError::from)?;
+    Ok(keys
+        .into_iter()
+        .map(|mut key| {
+            if !key.is_empty() {
+                key.remove(0);
+            }
+            key
+        })
+        .collect())
 }
 
 #[cfg(test)]

@@ -18,7 +18,8 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
     }
 }
 
-async fn count_snapshot<V: Vfs + Clone>(
+/// The number of rows in `ns`, read through `txn`.
+pub(super) async fn count_snapshot<V: Vfs + Clone>(
     txn: &ReadTxn<'_, V>,
     ns: Namespace,
 ) -> Result<u64, LiteError> {

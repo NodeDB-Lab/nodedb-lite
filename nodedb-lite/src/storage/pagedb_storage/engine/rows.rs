@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use bytes::Bytes;
 use nodedb_types::Namespace;
-use pagedb::CommitPublication;
 use pagedb::vfs::Vfs;
+use pagedb::{CommitPublication, ReadTxn};
 
 use crate::error::LiteError;
 use crate::storage::engine::{CompactionOutcome, WriteOp};
@@ -21,15 +21,10 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         ns: Namespace,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, LiteError> {
-        let composite = KeyBuf::new(ns, key);
         // A fresh reader observes completed publication. Pagedb rejects reads when a
         // header outcome or durable publication is uncertain, preserving receipt ordering.
         let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        // pagedb hands back a `Bytes` sharing the cached page; `StorageEngine` is defined in owned `Vec<u8>`, so the borrow ends at this boundary.
-        txn.get(composite.as_slice())
-            .await
-            .map(|opt| opt.map(|v| v.to_vec()))
-            .map_err(LiteError::from)
+        get_in_txn(&txn, ns, key).await
     }
 
     pub(super) async fn put_rows(
@@ -96,6 +91,20 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
             vector_nodes_removed: 0,
         })
     }
+}
+
+/// Read one namespaced row through `txn`.
+pub(super) async fn get_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    ns: Namespace,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, LiteError> {
+    let composite = KeyBuf::new(ns, key);
+    // pagedb hands back a `Bytes` sharing the cached page; `StorageEngine` is defined in owned `Vec<u8>`, so the borrow ends at this boundary.
+    txn.get(composite.as_slice())
+        .await
+        .map(|opt| opt.map(|v| v.to_vec()))
+        .map_err(LiteError::from)
 }
 
 /// Forwards pagedb's publication points to a Lite [`PublishHook`].

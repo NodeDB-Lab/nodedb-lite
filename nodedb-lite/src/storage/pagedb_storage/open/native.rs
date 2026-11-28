@@ -3,7 +3,6 @@
 //! Native constructors: open an on-disk store, and the opt-in discard path.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use pagedb::vfs::DefaultVfs;
 use pagedb::{Db, PagedbError, RealmId};
@@ -134,10 +133,7 @@ impl PagedbStorage<DefaultVfs> {
             Db::open_observer(vfs, *kek, 4096, realm, options).await
         };
         match opened {
-            Ok(db) => Ok(Self {
-                db: Arc::new(db),
-                snapshot_descriptor,
-            }),
+            Ok(db) => Ok(Self::from_db(db, snapshot_descriptor)),
             Err(PagedbError::NotFound) => Err(store_not_found(path)),
             Err(e) if is_corruption(&e) && path.exists() => {
                 if !policy.may_discard() || !mode.writes() {
@@ -215,10 +211,7 @@ impl PagedbStorage<DefaultVfs> {
                     corrupt_path.display()
                 ),
             })?;
-        Ok(Self {
-            db: Arc::new(db),
-            snapshot_descriptor,
-        })
+        Ok(Self::from_db(db, snapshot_descriptor))
     }
 }
 
