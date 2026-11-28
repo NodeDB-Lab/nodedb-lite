@@ -74,7 +74,10 @@ async fn racing_captures_see_each_drop_with_its_commit() {
             let done = Arc::clone(&done);
             tokio::spawn(async move {
                 let mut captures = Vec::new();
-                while !done.load(Ordering::SeqCst) {
+                // Each reader captures once before it checks `done`, so
+                // every reader returns at least one capture.
+                loop {
+                    let stop = done.load(Ordering::SeqCst);
                     let seen = Arc::clone(&catalog);
                     let (read, (pinned, present)) = db
                         .begin_read_owned_with(false, move |commit| {
@@ -87,6 +90,9 @@ async fn racing_captures_see_each_drop_with_its_commit() {
                         .unwrap();
                     drop(read);
                     captures.push((pinned.value(), present));
+                    if stop {
+                        break;
+                    }
                     tokio::task::yield_now().await;
                 }
                 captures
