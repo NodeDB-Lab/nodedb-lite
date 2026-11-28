@@ -146,6 +146,12 @@ pub enum LiteError {
     #[error("{}", type_mismatch_message(.collection, .detail))]
     TypeMismatch { collection: String, detail: String },
 
+    /// A clause takes a value of a type it cannot use, such as a WHERE whose
+    /// value is no boolean. SQLSTATE `42804`, the public class Origin gives
+    /// the same planner error.
+    #[error("{detail}")]
+    DatatypeMismatch { detail: String },
+
     /// An input the engine cannot compute on: a vector of the wrong
     /// dimension, or index input it cannot use. The same public error
     /// Origin raises for the same fault, SQLSTATE `22000`.

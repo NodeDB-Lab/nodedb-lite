@@ -23,6 +23,7 @@ mod recursive;
 pub(super) mod scan_post;
 mod scan_rows;
 mod search;
+pub(super) mod select_list;
 mod set_ops;
 mod side_catalog;
 pub(in crate::query) mod subquery_envelope;

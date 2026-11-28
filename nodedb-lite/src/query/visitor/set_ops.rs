@@ -25,6 +25,7 @@ async fn branch_rows<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let mut result = engine.execute_rows(plan, context).await?.relational()?;
     super::working_keys::hide_working_columns(&mut result);
+    super::select_list::show_select_list(plan, &mut result)?;
     Ok(result)
 }
 

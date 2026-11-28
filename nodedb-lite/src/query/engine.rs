@@ -289,7 +289,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         )
         .with_arrays(arrays)
         .with_indexes(Arc::clone(&self.indexes))
-        .with_crs(self.crs.snapshot());
+        .with_crs(self.crs.snapshot())
+        .with_sequences(Arc::clone(&self.sequences));
 
         let sql_params = params
             .iter()

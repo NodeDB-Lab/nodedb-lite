@@ -157,7 +157,8 @@ pub(super) fn lower_timeseries_scan<'a, S: StorageEngine + 'a>(
     let agg_alias_map = make_agg_alias_map(aggregates);
     Ok(Box::pin(async move {
         let result = fut.await?;
-        let mut result = apply_having_result(result, &having, &agg_alias_map)?;
+        let mut result =
+            apply_having_result(result, &having, &agg_alias_map, &engine.crs_context())?;
         sort_rows(&mut result, &sort_keys, &engine.crs_context())?;
         if limit > 0 {
             result.rows.truncate(limit);

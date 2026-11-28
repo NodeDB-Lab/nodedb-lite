@@ -19,10 +19,12 @@ pub(super) fn lower_cte<'a, S: StorageEngine + 'a>(
     let outer = outer.clone();
     Ok(Box::pin(async move {
         for (name, plan) in definitions {
-            let result = engine
+            let mut result = engine
                 .execute_rows(&plan, context.clone())
                 .await?
                 .relational()?;
+            // A reference to the CTE reads its SELECT-list columns alone.
+            super::select_list::show_select_list(&plan, &mut result)?;
             context.rows = context.rows.bind(name, result);
         }
         engine.execute_rows(&outer, context).await?.relational()

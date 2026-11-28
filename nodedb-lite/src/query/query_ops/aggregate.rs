@@ -19,11 +19,8 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
+use super::aggregate_group::{GroupMap, group_rows, read_field};
 use super::aggregate_numeric::Numeric;
-
-// ─── Type aliases ─────────────────────────────────────────────────────────────
-
-type GroupMap = HashMap<String, (Vec<Value>, Vec<HashMap<String, Value>>)>;
 
 // ─── Public entry points ─────────────────────────────────────────────────────
 
@@ -158,32 +155,6 @@ fn decode_filters(bytes: &[u8]) -> Result<Vec<ScanFilter>, LiteError> {
     })
 }
 
-/// Group rows by the specified key columns.
-///
-/// `Value` does not implement `Hash`/`Eq`, so we use a string serialisation of
-/// the key for the `HashMap` discriminant and carry the original `Vec<Value>`
-/// alongside for output.
-pub(crate) fn group_rows(
-    rows: &[HashMap<String, Value>],
-    group_by: &[GroupKeySpec],
-    crs: &CrsContext<'_>,
-) -> Result<GroupMap, LiteError> {
-    let mut groups: GroupMap = HashMap::new();
-    for row in rows {
-        let key: Vec<Value> = group_by
-            .iter()
-            .map(|spec| group_key_value(row, spec, crs))
-            .collect::<Result<Vec<_>, LiteError>>()?;
-        let key_str = value_key_str(&key);
-        groups
-            .entry(key_str)
-            .or_insert_with(|| (key, Vec::new()))
-            .1
-            .push(row.clone());
-    }
-    Ok(groups)
-}
-
 /// Keep only the rows matching every filter. Evaluation is fallible (a
 /// divide-by-zero predicate fails the statement rather than dropping the row),
 /// so this replaces the `filter(..).collect()` form it grew out of.
@@ -203,60 +174,6 @@ fn retain_matching(
         }
     }
     Ok(kept)
-}
-
-/// The value `field` names in `row`. A qualified field `t.col` reads a
-/// join's merged row under that key, and a single relation's row under the
-/// bare column name. A missing field reads `Null`.
-fn read_field(row: &HashMap<String, Value>, field: &str) -> Value {
-    row.get(field)
-        .or_else(|| {
-            field
-                .rsplit_once('.')
-                .and_then(|(_, column)| row.get(column))
-        })
-        .cloned()
-        .unwrap_or(Value::Null)
-}
-
-/// Resolve one group key for a row.
-///
-/// A spec carrying an expression (e.g. `GROUP BY date_trunc('day', ts)`) is
-/// evaluated against the row; otherwise the named field is extracted directly.
-/// A spec with neither groups everything under `Null`.
-fn group_key_value(
-    row: &HashMap<String, Value>,
-    spec: &GroupKeySpec,
-    crs: &CrsContext<'_>,
-) -> Result<Value, LiteError> {
-    match (&spec.expr, &spec.field) {
-        (Some(expr), _) => Ok(expr.eval(&Value::Object(row.clone()), crs)?),
-        (None, Some(field)) => Ok(read_field(row, field)),
-        (None, None) => Ok(Value::Null),
-    }
-}
-
-/// Stable string discriminant for a `Vec<Value>` group key.
-fn value_key_str(key: &[Value]) -> String {
-    key.iter()
-        .map(value_discriminant)
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-pub(crate) fn value_discriminant(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => format!("b:{b}"),
-        Value::Integer(n) => format!("i:{n}"),
-        Value::Float(f) => format!("f:{f}"),
-        Value::String(s) => format!("s:{s}"),
-        Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => format!("str:{s}"),
-        Value::Bytes(b) => format!("by:{}", b.len()),
-        Value::Array(a) | Value::Set(a) => format!("a:{}", a.len()),
-        Value::Object(m) => format!("o:{}", m.len()),
-        _ => "other".to_string(),
-    }
 }
 
 fn compute_aggregate_groups(

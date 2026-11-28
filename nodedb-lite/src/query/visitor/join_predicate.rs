@@ -156,7 +156,19 @@ fn column_op(op: BinaryOp) -> Option<FilterOp> {
         BinaryOp::GtEq => FilterOp::GteColumn,
         BinaryOp::Lt => FilterOp::LtColumn,
         BinaryOp::LtEq => FilterOp::LteColumn,
-        _ => return None,
+        // A null-safe comparison matches a NULL operand, which a field
+        // filter never does, so it evaluates as one expression. Any other
+        // operator is no comparison.
+        BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom
+        | BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod
+        | BinaryOp::And
+        | BinaryOp::Or
+        | BinaryOp::Concat => return None,
     })
 }
 
@@ -169,7 +181,19 @@ fn literal_op(op: BinaryOp) -> Option<FilterOp> {
         BinaryOp::GtEq => FilterOp::Gte,
         BinaryOp::Lt => FilterOp::Lt,
         BinaryOp::LtEq => FilterOp::Lte,
-        _ => return None,
+        // A null-safe comparison matches a NULL operand, which a field
+        // filter never does, so it evaluates as one expression. Any other
+        // operator is no comparison.
+        BinaryOp::IsDistinctFrom
+        | BinaryOp::IsNotDistinctFrom
+        | BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod
+        | BinaryOp::And
+        | BinaryOp::Or
+        | BinaryOp::Concat => return None,
     })
 }
 
@@ -230,6 +254,37 @@ mod tests {
         );
         assert_eq!(below[0].op, FilterOp::Lt);
         assert!(!matches(&below, &[]));
+    }
+
+    #[test]
+    fn a_null_safe_comparison_evaluates_as_an_expression() {
+        let mut columns = Vec::new();
+        lower(
+            compare(column("l.k"), BinaryOp::IsNotDistinctFrom, column("r.k")),
+            &mut columns,
+        );
+        assert_eq!(columns[0].op, FilterOp::Expr);
+        assert!(matches(
+            &columns,
+            &[("l.k", Value::Null), ("r.k", Value::Null)]
+        ));
+        assert!(matches(&columns, &[]));
+        assert!(!matches(
+            &columns,
+            &[("l.k", Value::Integer(1)), ("r.k", Value::Null)]
+        ));
+        let mut literal = Vec::new();
+        lower(
+            compare(
+                column("r.x"),
+                BinaryOp::IsDistinctFrom,
+                SqlExpr::Literal(Value::Integer(5)),
+            ),
+            &mut literal,
+        );
+        assert_eq!(literal[0].op, FilterOp::Expr);
+        assert!(matches(&literal, &[("r.x", Value::Null)]));
+        assert!(!matches(&literal, &[("r.x", Value::Integer(5))]));
     }
 
     #[test]

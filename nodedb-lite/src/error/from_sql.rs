@@ -58,9 +58,14 @@ impl From<SqlError> for LiteError {
             // take. `42P10`. Lite errors carry no DETAIL line.
             SqlError::InvalidColumnReference { detail, .. } => Self::InvalidReference { detail },
             // A column outside GROUP BY and outside every aggregate. `42803`.
-            grouping @ SqlError::UngroupedColumn { .. } => Self::InvalidReference {
-                detail: grouping.to_string(),
-            },
+            // An aggregate in a clause that runs before the rows group. `42803`.
+            grouping @ (SqlError::UngroupedColumn { .. } | SqlError::AggregateInClause { .. }) => {
+                Self::InvalidReference {
+                    detail: grouping.to_string(),
+                }
+            }
+            // A clause value of a type the clause cannot use. `42804`.
+            SqlError::DatatypeMismatch { detail } => Self::DatatypeMismatch { detail },
             // Refusals of a construct NodeDB does not implement. `0A000`.
             refused @ (SqlError::SequencePerRowUnsupported { .. }
             | SqlError::SearchFunctionOutsideSearch { .. }
@@ -250,6 +255,28 @@ mod tests {
         assert!(
             mapped.message().starts_with("column \"x\" must appear"),
             "{mapped}"
+        );
+    }
+
+    #[test]
+    fn an_aggregate_in_where_is_a_bad_request() {
+        let mapped = public(SqlError::AggregateInClause { clause: "WHERE" });
+        assert_eq!(mapped.code(), ErrorCode::BAD_REQUEST);
+        assert_eq!(
+            mapped.message(),
+            "aggregate functions are not allowed in WHERE"
+        );
+    }
+
+    #[test]
+    fn a_non_boolean_clause_value_is_a_datatype_mismatch() {
+        let mapped = public(SqlError::DatatypeMismatch {
+            detail: "argument of WHERE must be type boolean, not type integer".into(),
+        });
+        assert_eq!(mapped.code(), ErrorCode::DATATYPE_MISMATCH);
+        assert_eq!(
+            mapped.message(),
+            "argument of WHERE must be type boolean, not type integer"
         );
     }
 

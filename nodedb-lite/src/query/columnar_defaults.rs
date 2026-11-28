@@ -56,7 +56,8 @@ impl<S: StorageEngine> ColumnarDefaults<S> {
             Arc::clone(&engine.columnar),
             HashMap::new(),
         )
-        .with_crs(engine.crs.snapshot());
+        .with_crs(engine.crs.snapshot())
+        .with_sequences(Arc::clone(&engine.sequences));
         Ok(Self { defaults, catalog })
     }
 

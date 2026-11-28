@@ -25,6 +25,7 @@ use crate::error::LiteError;
 use crate::index::IndexCatalog;
 use crate::nodedb::LockExt;
 use crate::nodedb::collection::{CollectionMeta, is_reserved_collection};
+use crate::sequence::LiteSequenceRegistry;
 use crate::storage::engine::StorageEngine;
 
 use super::catalog_array::array_catalog_view;
@@ -55,6 +56,9 @@ pub struct LiteCatalog<S: StorageEngine> {
     /// The first reserved collection the statement named. Planning fails
     /// on it, and [`LiteCatalog::take_reserved`] gives the caller the name.
     reserved: Mutex<Option<String>>,
+    /// The sequences `nextval`, `currval` and `setval` read while planning.
+    /// `None` refuses every accessor.
+    sequences: Option<Arc<LiteSequenceRegistry>>,
 }
 
 impl<S: StorageEngine> LiteCatalog<S> {
@@ -73,7 +77,25 @@ impl<S: StorageEngine> LiteCatalog<S> {
             indexes: None,
             crs: Arc::new(CustomCrsSet::new()),
             reserved: Mutex::new(None),
+            sequences: None,
         }
+    }
+
+    /// Resolve sequence accessors against `sequences`.
+    pub fn with_sequences(mut self, sequences: Arc<LiteSequenceRegistry>) -> Self {
+        self.sequences = Some(sequences);
+        self
+    }
+
+    /// The registry an accessor reads, or the planner's refusal without one.
+    fn sequence_registry(&self) -> Result<&LiteSequenceRegistry, nodedb_sql::SqlError> {
+        self.sequences.as_deref().ok_or_else(|| {
+            nodedb_sql::SqlError::ObjectNotInPrerequisiteState {
+                object: "sequence".into(),
+                detail: "sequence access unavailable: this catalog carries no sequence registry"
+                    .into(),
+            }
+        })
     }
 
     /// The first reserved collection the planned statement named, if any.
@@ -313,6 +335,34 @@ impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
 
     fn crs_context(&self) -> CrsContext<'_> {
         CrsContext::new(&self.crs)
+    }
+
+    fn sequence_nextval(
+        &self,
+        _database_id: nodedb_types::id::DatabaseId,
+        _tenant_id: u64,
+        name: &str,
+    ) -> Result<i64, nodedb_sql::SqlError> {
+        Ok(self.sequence_registry()?.nextval(name)?)
+    }
+
+    fn sequence_currval(
+        &self,
+        _database_id: nodedb_types::id::DatabaseId,
+        _tenant_id: u64,
+        name: &str,
+    ) -> Result<i64, nodedb_sql::SqlError> {
+        Ok(self.sequence_registry()?.currval(name)?)
+    }
+
+    fn sequence_setval(
+        &self,
+        _database_id: nodedb_types::id::DatabaseId,
+        _tenant_id: u64,
+        name: &str,
+        value: i64,
+    ) -> Result<i64, nodedb_sql::SqlError> {
+        Ok(self.sequence_registry()?.setval(name, value)?)
     }
 }
 

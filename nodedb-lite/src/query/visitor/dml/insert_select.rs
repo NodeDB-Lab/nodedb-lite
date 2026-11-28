@@ -62,6 +62,8 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
         // The source rows leave the query here, so a working key never lands
         // in the target.
         crate::query::visitor::working_keys::hide_working_columns(&mut source_result);
+        // Source columns align with target columns by position.
+        crate::query::visitor::select_list::show_select_list(&source, &mut source_result)?;
         let cols = source_result.columns;
         // The output position each target column reads.
         let positions: Vec<(String, usize)> = source_columns

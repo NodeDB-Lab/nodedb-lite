@@ -13,6 +13,64 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LiteError;
 
+/// A sequence accessor the registry refuses.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SequenceError {
+    /// No sequence of this name is registered. SQLSTATE `42704`.
+    #[error("sequence \"{name}\" does not exist")]
+    Undefined { name: String },
+    /// `currval` before any `nextval` or `setval` on the sequence. SQLSTATE
+    /// `55000`.
+    #[error("currval of sequence \"{name}\" is not yet defined in this session")]
+    NotYetDefined { name: String },
+    /// `nextval` past the bound of a sequence that does not cycle.
+    #[error("nextval: reached the bound of sequence \"{name}\"")]
+    Exhausted { name: String },
+    /// `setval` outside the sequence's bounds. SQLSTATE `22003`.
+    #[error("setval: value {value} is out of bounds for sequence \"{name}\" ({min}..{max})")]
+    OutOfBounds {
+        name: String,
+        value: i64,
+        min: i64,
+        max: i64,
+    },
+}
+
+impl From<SequenceError> for LiteError {
+    fn from(e: SequenceError) -> Self {
+        let detail = e.to_string();
+        match e {
+            SequenceError::Undefined { name } => Self::UndefinedObject {
+                object: format!("sequence \"{name}\""),
+            },
+            SequenceError::NotYetDefined { .. } => Self::ObjectNotReady {
+                object: "sequence".into(),
+                detail,
+            },
+            SequenceError::Exhausted { .. } => Self::DataException { detail },
+            SequenceError::OutOfBounds { .. } => Self::NumericValueOutOfRange { detail },
+        }
+    }
+}
+
+impl From<SequenceError> for nodedb_sql::SqlError {
+    fn from(e: SequenceError) -> Self {
+        let detail = e.to_string();
+        match e {
+            SequenceError::Undefined { name } => Self::UndefinedObject {
+                kind: "sequence",
+                name,
+            },
+            SequenceError::NotYetDefined { .. } => Self::ObjectNotInPrerequisiteState {
+                object: "sequence".into(),
+                detail,
+            },
+            SequenceError::Exhausted { .. } => Self::DataException { detail },
+            SequenceError::OutOfBounds { .. } => Self::ConstantOverflow { detail },
+        }
+    }
+}
+
 /// Lite-side sequence definition (synced from Origin via CRDT).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiteSequenceDef {
@@ -62,11 +120,9 @@ impl LiteSequenceRegistry {
     }
 
     /// Get next value (lock-free on the hot path).
-    pub fn nextval(&self, name: &str) -> Result<i64, LiteError> {
+    pub fn nextval(&self, name: &str) -> Result<i64, SequenceError> {
         let map = self.sequences.lock().unwrap_or_else(|p| p.into_inner());
-        let handle = map
-            .get(name)
-            .ok_or_else(|| LiteError::Query(format!("sequence \"{name}\" does not exist")))?;
+        let handle = map.get(name).ok_or_else(|| undefined(name))?;
 
         let inc = handle.def.increment;
         let prev = handle.counter.fetch_add(inc, Ordering::Relaxed);
@@ -81,7 +137,9 @@ impl LiteSequenceRegistry {
                 return Ok(handle.def.min_value);
             }
             handle.counter.store(prev, Ordering::Relaxed);
-            return Err(LiteError::Query(format!("sequence \"{name}\" exhausted")));
+            return Err(SequenceError::Exhausted {
+                name: name.to_string(),
+            });
         }
         if inc < 0 && new_val < handle.def.min_value {
             if handle.def.cycle {
@@ -91,37 +149,37 @@ impl LiteSequenceRegistry {
                 return Ok(handle.def.max_value);
             }
             handle.counter.store(prev, Ordering::Relaxed);
-            return Err(LiteError::Query(format!("sequence \"{name}\" exhausted")));
+            return Err(SequenceError::Exhausted {
+                name: name.to_string(),
+            });
         }
 
         Ok(new_val)
     }
 
     /// Get current value (last returned by nextval).
-    pub fn currval(&self, name: &str) -> Result<i64, LiteError> {
+    pub fn currval(&self, name: &str) -> Result<i64, SequenceError> {
         let map = self.sequences.lock().unwrap_or_else(|p| p.into_inner());
-        let handle = map
-            .get(name)
-            .ok_or_else(|| LiteError::Query(format!("sequence \"{name}\" does not exist")))?;
+        let handle = map.get(name).ok_or_else(|| undefined(name))?;
         if !handle.called.load(Ordering::Relaxed) {
-            return Err(LiteError::Query(format!(
-                "currval of \"{name}\" not yet defined"
-            )));
+            return Err(SequenceError::NotYetDefined {
+                name: name.to_string(),
+            });
         }
         Ok(handle.counter.load(Ordering::Relaxed))
     }
 
     /// Set the counter to a specific value.
-    pub fn setval(&self, name: &str, value: i64) -> Result<i64, LiteError> {
+    pub fn setval(&self, name: &str, value: i64) -> Result<i64, SequenceError> {
         let map = self.sequences.lock().unwrap_or_else(|p| p.into_inner());
-        let handle = map
-            .get(name)
-            .ok_or_else(|| LiteError::Query(format!("sequence \"{name}\" does not exist")))?;
+        let handle = map.get(name).ok_or_else(|| undefined(name))?;
         if value < handle.def.min_value || value > handle.def.max_value {
-            return Err(LiteError::Query(format!(
-                "setval: {value} outside [{}, {}]",
-                handle.def.min_value, handle.def.max_value
-            )));
+            return Err(SequenceError::OutOfBounds {
+                name: name.to_string(),
+                value,
+                min: handle.def.min_value,
+                max: handle.def.max_value,
+            });
         }
         handle.counter.store(value, Ordering::Relaxed);
         handle.called.store(true, Ordering::Relaxed);
@@ -159,6 +217,12 @@ impl LiteSequenceRegistry {
     pub fn remove(&self, name: &str) -> bool {
         let mut map = self.sequences.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(name).is_some()
+    }
+}
+
+fn undefined(name: &str) -> SequenceError {
+    SequenceError::Undefined {
+        name: name.to_string(),
     }
 }
 
@@ -235,6 +299,31 @@ mod tests {
     #[test]
     fn not_found() {
         let reg = LiteSequenceRegistry::new();
-        assert!(reg.nextval("nope").is_err());
+        assert_eq!(
+            reg.nextval("nope"),
+            Err(SequenceError::Undefined {
+                name: "nope".into()
+            })
+        );
+    }
+
+    #[test]
+    fn each_refusal_keeps_its_class() {
+        use nodedb_types::error::{ErrorCode, NodeDbError};
+        let reg = LiteSequenceRegistry::new();
+        reg.register(make_def("s1"));
+        let class = |e: SequenceError| NodeDbError::from(LiteError::from(e)).code();
+        assert_eq!(
+            class(reg.currval("s1").expect_err("no nextval yet")),
+            ErrorCode::OBJECT_NOT_READY
+        );
+        assert_eq!(
+            class(reg.nextval("nope").expect_err("no such sequence")),
+            ErrorCode::UNDEFINED_OBJECT
+        );
+        assert_eq!(
+            class(reg.setval("s1", 0).expect_err("below the minimum")),
+            ErrorCode::OVERFLOW
+        );
     }
 }

@@ -20,6 +20,7 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
             LiteError::TypeMismatch { collection, detail } => {
                 NodeDbError::type_mismatch(collection, detail)
             }
+            LiteError::DatatypeMismatch { detail } => NodeDbError::datatype_mismatch(detail),
             LiteError::DataException { detail } => NodeDbError::data_exception(detail),
             e @ LiteError::MixedSrid { .. } => NodeDbError::data_exception(e.to_string()),
             LiteError::NumericValueOutOfRange { detail } => {
