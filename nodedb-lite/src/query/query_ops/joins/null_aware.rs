@@ -23,7 +23,7 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
-use super::common::{encoded_join_key, join_key, merge_rows};
+use super::common::{encoded_join_key, encoded_key_component, join_key, merge_rows};
 use super::emission::JoinEmission;
 
 /// The physical join name of a null-aware anti join.
@@ -59,15 +59,8 @@ impl KeyTuple {
             });
         }
         let components = join_key(row, keys)
-            .into_iter()
-            .map(|value| match value {
-                Value::Null => Ok(None),
-                value => zerompk::to_msgpack_vec(&value).map(Some).map_err(|error| {
-                    LiteError::Serialization {
-                        detail: format!("encode NOT IN key: {error}"),
-                    }
-                }),
-            })
+            .iter()
+            .map(encoded_key_component)
             .collect::<Result<Vec<_>, LiteError>>()?;
         Ok(Self { components })
     }

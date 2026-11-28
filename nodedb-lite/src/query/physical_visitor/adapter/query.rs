@@ -272,7 +272,9 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             on,
             join_type,
             limit,
-            pre_sorted,
+            // Lite sorts both sides by join identity, so the plan's sort
+            // claim is not read.
+            pre_sorted: _,
             left_rls_filters,
             right_rls_filters,
             left_input,
@@ -300,7 +302,6 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let on = on.clone();
             let jt = join_type.clone();
             let lim = *limit;
-            let ps = *pre_sorted;
             let scope = *system_time;
             Ok(Box::pin(async move {
                 execute_sort_merge_join(
@@ -311,7 +312,6 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         on: &on,
                         join_type: &jt,
                         limit: lim,
-                        pre_sorted: ps,
                         scope,
                     },
                 )

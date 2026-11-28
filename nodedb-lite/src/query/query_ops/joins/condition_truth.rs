@@ -2,11 +2,13 @@
 //! Three-valued evaluation of a nested-loop join condition.
 //!
 //! `x NOT IN (s)` keeps an outer row only when the condition is FALSE for
-//! every inner row. A NULL operand makes a comparison UNKNOWN, and UNKNOWN
-//! rejects the row as TRUE does. `ScanFilter::matches_value` folds UNKNOWN
+//! every inner row. A NULL operand, or a pair `Value::sql_order` cannot
+//! order, makes a comparison UNKNOWN, and UNKNOWN rejects the row as TRUE
+//! does. `ScanFilter::matches_value` folds UNKNOWN
 //! into FALSE, so this module decides UNKNOWN first and defers to it for
 //! the definite cases.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
@@ -102,45 +104,67 @@ fn filter_truth(
         | FilterOp::EqColumn
         | FilterOp::NeColumn => {}
     }
-    if field(doc, &filter.field).is_none_or(Value::is_null) {
+    let Some(field_value) = field(doc, &filter.field).filter(|value| !value.is_null()) else {
         return Ok(Truth::Unknown);
-    }
+    };
     let matched = filter.matches_value(doc, crs)?;
     let truth = match filter.op {
+        // `Value::sql_order` decides each comparison. A NULL or an
+        // incomparable pair has no order, so the comparison is UNKNOWN.
+        FilterOp::Eq
+        | FilterOp::Ne
+        | FilterOp::Gt
+        | FilterOp::Gte
+        | FilterOp::Lt
+        | FilterOp::Lte => ordered_truth(field_value.sql_order(&filter.value), matched),
         FilterOp::GtColumn
         | FilterOp::GteColumn
         | FilterOp::LtColumn
         | FilterOp::LteColumn
         | FilterOp::EqColumn
         | FilterOp::NeColumn => match &filter.value {
-            Value::String(other) if field(doc, other).is_none_or(Value::is_null) => Truth::Unknown,
+            Value::String(other) => ordered_truth(
+                field(doc, other).and_then(|right| field_value.sql_order(right)),
+                matched,
+            ),
             _ => Truth::from_bool(matched),
         },
-        // A NULL list item leaves the answer UNKNOWN unless an item equals
-        // the field: then IN is TRUE and NOT IN is FALSE. `NOT IN` over a
-        // list with a NULL item never matches, so the item test reads `IN`.
-        FilterOp::In if !matched && list_holds_null(&filter.value) => Truth::Unknown,
-        FilterOp::NotIn if list_holds_null(&filter.value) => {
-            let in_list = ScanFilter {
-                op: FilterOp::In,
-                ..filter.clone()
-            };
-            if in_list.matches_value(doc, crs)? {
-                Truth::False
-            } else {
-                Truth::Unknown
-            }
-        }
-        FilterOp::In | FilterOp::NotIn => Truth::from_bool(matched),
+        FilterOp::In | FilterOp::NotIn => match in_list_truth(field_value, &filter.value) {
+            Some(in_truth) if filter.op == FilterOp::In => in_truth,
+            Some(Truth::True) => Truth::False,
+            Some(Truth::False) => Truth::True,
+            Some(Truth::Unknown) => Truth::Unknown,
+            None => Truth::from_bool(matched),
+        },
         _ if filter.value.is_null() => Truth::Unknown,
         _ => Truth::from_bool(matched),
     };
     Ok(truth)
 }
 
-fn list_holds_null(list: &Value) -> bool {
-    list.as_array_iter()
-        .is_some_and(|mut items| items.any(Value::is_null))
+/// The truth of a comparison whose operands are in `order`: UNKNOWN when
+/// the pair has no order, else what the filter decided.
+fn ordered_truth(order: Option<Ordering>, matched: bool) -> Truth {
+    match order {
+        Some(_) => Truth::from_bool(matched),
+        None => Truth::Unknown,
+    }
+}
+
+/// The truth of `field IN (list)`: TRUE when an item equals the field under
+/// `Value::sql_order`, else UNKNOWN when an item has no order against it
+/// (NULL or an incomparable kind), else FALSE. `None` when `list` is no
+/// array.
+fn in_list_truth(field: &Value, list: &Value) -> Option<Truth> {
+    let mut truth = Truth::False;
+    for item in list.as_array_iter()? {
+        match field.sql_order(item) {
+            Some(Ordering::Equal) => return Some(Truth::True),
+            Some(_) => {}
+            None => truth = Truth::Unknown,
+        }
+    }
+    Some(truth)
 }
 
 /// The field `name` of `doc`. A bare name also reaches a qualified field
@@ -264,5 +288,42 @@ mod tests {
         assert_eq!(truth(&[in_hit], &row), Truth::True);
         assert_eq!(truth(&[not_in_null], &row), Truth::Unknown);
         assert_eq!(truth(&[not_in_hit], &row), Truth::False);
+    }
+
+    /// A bool and a number, or text that reads as no number and a number,
+    /// have no order: the comparison is UNKNOWN, never FALSE.
+    #[test]
+    fn an_incomparable_pair_is_unknown() {
+        let row = doc(&[
+            ("flag", Value::Bool(true)),
+            ("name", Value::String("abc".into())),
+            ("n", Value::Integer(1)),
+        ]);
+        for op in [FilterOp::Eq, FilterOp::Ne, FilterOp::Gt, FilterOp::Lte] {
+            assert_eq!(
+                truth(&[filter("flag", op, Value::Integer(1))], &row),
+                Truth::Unknown
+            );
+            assert_eq!(
+                truth(&[filter("name", op, Value::Integer(1))], &row),
+                Truth::Unknown
+            );
+        }
+        let column = filter("flag", FilterOp::EqColumn, Value::String("n".into()));
+        assert_eq!(truth(&[column], &row), Truth::Unknown);
+        let list = Value::Array(vec![Value::Integer(2), Value::String("abc".into())]);
+        assert_eq!(
+            truth(&[filter("n", FilterOp::NotIn, list.clone())], &row),
+            Truth::Unknown
+        );
+        assert_eq!(
+            truth(&[filter("n", FilterOp::In, list)], &row),
+            Truth::Unknown
+        );
+        let hit = Value::Array(vec![Value::Bool(false), Value::Integer(1)]);
+        assert_eq!(
+            truth(&[filter("n", FilterOp::NotIn, hit)], &row),
+            Truth::False
+        );
     }
 }

@@ -347,6 +347,13 @@ pub(super) fn hash_join_into(
     Ok(())
 }
 
+/// The join identity of `keys` in `row`. `None` when a key component is
+/// NULL or missing: `NULL = x` is never true, so the row matches no row.
+///
+/// The identity is the GROUP BY key encoding over canonical values, the
+/// identity Origin's hash join matches on. Numbers equal by exact value
+/// share it, whatever their numeric type, so `1` joins `1.0`. Values of
+/// different kinds never share it.
 pub(in crate::query) fn encoded_join_key(
     row: &HashMap<String, Value>,
     keys: &[String],
@@ -355,9 +362,19 @@ pub(in crate::query) fn encoded_join_key(
     if values.iter().any(|value| matches!(value, Value::Null)) {
         return Ok(None);
     }
-    zerompk::to_msgpack_vec(&values)
-        .map(Some)
-        .map_err(|error| LiteError::Serialization {
-            detail: format!("encode JOIN key: {error}"),
-        })
+    encode_identity(&values).map(Some)
+}
+
+/// The join identity of one non-NULL key component. `None` for NULL.
+pub(in crate::query) fn encoded_key_component(value: &Value) -> Result<Option<Vec<u8>>, LiteError> {
+    match value {
+        Value::Null => Ok(None),
+        value => encode_identity(std::slice::from_ref(value)).map(Some),
+    }
+}
+
+fn encode_identity(values: &[Value]) -> Result<Vec<u8>, LiteError> {
+    nodedb_query::msgpack_scan::group_key::encode_group_values(values)
+        .map(String::into_bytes)
+        .map_err(LiteError::from)
 }

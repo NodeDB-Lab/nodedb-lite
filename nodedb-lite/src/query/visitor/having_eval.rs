@@ -25,7 +25,6 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_query::expr::BinaryOp as QBinaryOp;
 use nodedb_query::expr::binary::eval_binary_op;
-use nodedb_query::value_ops::{coerced_eq, partial_compare_values};
 use nodedb_sql::types::filter::{CompareOp, Filter, FilterExpr};
 use nodedb_sql::types::query::AggregateExpr;
 use nodedb_sql::types_expr::{BinaryOp, SqlExpr, UnaryOp};
@@ -424,20 +423,20 @@ fn eval_sql_expr_bool(
     })
 }
 
-/// `left op right` through the shared typed comparison: numbers of any kind
-/// compare by value, instants by time. A NULL operand is UNKNOWN.
+/// `left op right` through `Value::sql_order`: numbers of any kind compare
+/// by value, instants by time, two strings as bytes. A NULL operand or an
+/// incomparable pair is UNKNOWN.
 fn compare_values(left: &Value, op: CompareOp, right: &Value) -> Truth {
-    if left.is_null() || right.is_null() {
+    let Some(order) = left.sql_order(right) else {
         return Truth::Unknown;
-    }
-    let order = || partial_compare_values(left, right);
+    };
     Truth::of(match op {
-        CompareOp::Eq => coerced_eq(left, right),
-        CompareOp::Ne => !coerced_eq(left, right),
-        CompareOp::Gt => order() == Some(Ordering::Greater),
-        CompareOp::Ge => matches!(order(), Some(Ordering::Greater | Ordering::Equal)),
-        CompareOp::Lt => order() == Some(Ordering::Less),
-        CompareOp::Le => matches!(order(), Some(Ordering::Less | Ordering::Equal)),
+        CompareOp::Eq => order == Ordering::Equal,
+        CompareOp::Ne => order != Ordering::Equal,
+        CompareOp::Gt => order == Ordering::Greater,
+        CompareOp::Ge => order != Ordering::Less,
+        CompareOp::Lt => order == Ordering::Less,
+        CompareOp::Le => order != Ordering::Greater,
     })
 }
 
@@ -721,5 +720,31 @@ mod tests {
             matches!(error, LiteError::DatatypeMismatch { .. }),
             "{error}"
         );
+    }
+
+    /// Text against a number reads as that number. Text that does not
+    /// read, and a bool, are incomparable with a number: the comparison is
+    /// UNKNOWN, so neither it nor its negation keeps a group.
+    #[test]
+    fn a_mixed_kind_comparison_follows_the_sql_order() {
+        assert_eq!(
+            kept(comparison(
+                "total",
+                CompareOp::Eq,
+                SqlValue::String("5".into())
+            )),
+            ["g5"]
+        );
+        for literal in [SqlValue::String("abc".into()), SqlValue::Bool(true)] {
+            let eq = || comparison("total", CompareOp::Eq, literal.clone());
+            assert!(kept(eq()).is_empty(), "{literal:?}");
+            assert!(
+                kept(Filter {
+                    expr: FilterExpr::Not(Box::new(eq())),
+                })
+                .is_empty(),
+                "{literal:?}"
+            );
+        }
     }
 }
