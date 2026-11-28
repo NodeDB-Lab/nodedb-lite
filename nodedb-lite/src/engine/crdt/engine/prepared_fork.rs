@@ -61,6 +61,7 @@ impl PreparedCrdtUnit {
             memory: self.memory.clone(),
             reservations: vec![reservation],
             rows: self.rows.clone(),
+            touched_at: self.touched_at.clone(),
             pending: self.pending.clone(),
             live_ids: self.live_ids.clone(),
             sync: self.sync,

@@ -91,6 +91,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
             bm
         });
+        // A filter judges a strict or columnar row by its stored fields.
+        let native = match filter {
+            Some(_) => {
+                crate::query::text_index::native_index_fields(
+                    &self.query_engine,
+                    index_key,
+                    collection,
+                )
+                .await?
+            }
+            None => None,
+        };
         let result = run_vector_search(
             &self.vector_state,
             &self.crdt,
@@ -103,6 +115,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     metadata: filter,
                     exclude_fields,
                     prefilter_bitmap: prefilter.as_ref(),
+                    native_fields: native.as_ref(),
                 },
                 tuning: AnnTuning::default(),
                 skip_payload_fetch: false,

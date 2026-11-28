@@ -20,6 +20,7 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::index_integration::{
     RowVectorChange, has_vector_column, stage_row_vector_change,
 };
+use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictRowChange, public_row};
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
@@ -32,6 +33,7 @@ use crate::query::spatial_ops::writes::SpatialQueue;
 use crate::query::text_index::prepare_strict_derived_publication;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
+use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::super::source_commit::{OwnedSourceCommit, SourceCommitFinalizer};
 
@@ -54,6 +56,8 @@ pub(crate) struct StrictCommitLocks<S: StorageEngine> {
     spatial: Option<PreparedSpatialMutation>,
     /// The outbound entries of `spatial`, in the statement's batch.
     spatial_queues: Vec<SpatialQueue<S>>,
+    /// The clear of the collection's sparse entries, applied after the batch.
+    sparse: Option<PreparedSparseClear>,
 }
 
 impl<S: StorageEngine> StrictCommitLocks<S> {
@@ -90,6 +94,7 @@ impl<S: StorageEngine> StrictCommitLocks<S> {
             rows,
             spatial: None,
             spatial_queues: Vec::new(),
+            sparse: None,
         })
     }
 
@@ -109,6 +114,14 @@ impl<S: StorageEngine> StrictCommitLocks<S> {
     ) -> Self {
         self.spatial = Some(spatial);
         self.spatial_queues = queues;
+        self
+    }
+
+    /// Commit `sparse`, the clear of the collection's sparse entries and
+    /// their source rows, in the statement's batch. The live indexes drop
+    /// the collection once it commits.
+    pub(crate) fn with_sparse_clear(mut self, sparse: PreparedSparseClear) -> Self {
+        self.sparse = Some(sparse);
         self
     }
 }
@@ -215,6 +228,7 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         rows,
         spatial,
         spatial_queues,
+        sparse,
     } = locks;
     let columns = source.schema().columns.clone();
     if group.is_none() && has_vector_column(&columns) {
@@ -236,12 +250,9 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
             .await?;
             group.commit(Arc::clone(&engine.fts_state.commits)).await?;
         }
-        // A clear of an empty collection still removes the R-tree entries
-        // other writes indexed under its name.
-        if let Some(spatial) = spatial.filter(|spatial| !spatial.is_empty()) {
-            crate::query::spatial_ops::writes::commit_spatial(engine, spatial, spatial_queues)
-                .await?;
-        }
+        // A clear of an empty collection still removes the R-tree and
+        // sparse entries other writes indexed under its name.
+        commit_overlay_clears(engine, spatial, spatial_queues, sparse).await?;
         return Ok(());
     }
     source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
@@ -316,6 +327,10 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         }
         _ => None,
     };
+    let sparse = sparse.map(|mut sparse| {
+        writes.extend(sparse.take_writes());
+        sparse
+    });
     source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
     let mut commit = OwnedSourceCommit {
         publication: Some(publication),
@@ -350,5 +365,49 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
     if let Some(spatial) = spatial {
         commit.chain_finalizer(Box::new(spatial));
     }
+    if let Some(sparse) = sparse {
+        commit.chain_finalizer(Box::new(sparse));
+    }
     commit.execute().await
+}
+
+/// Commit the R-tree and sparse clears of a strict clear that changed no
+/// row, in one batch. A clear that changes nothing writes nothing.
+async fn commit_overlay_clears<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    spatial: Option<PreparedSpatialMutation>,
+    spatial_queues: Vec<SpatialQueue<S>>,
+    sparse: Option<PreparedSparseClear>,
+) -> Result<(), LiteError> {
+    let spatial = spatial.filter(|spatial| !spatial.is_empty());
+    let sparse = sparse.filter(|sparse| !sparse.is_empty());
+    let mut writes = Vec::new();
+    let spatial = match spatial {
+        Some(mut spatial) => {
+            writes.extend(spatial.take_writes()?);
+            Some(spatial)
+        }
+        None => None,
+    };
+    let sparse = sparse.map(|mut sparse| {
+        writes.extend(sparse.take_writes());
+        sparse
+    });
+    if spatial.is_none() && sparse.is_none() {
+        return Ok(());
+    }
+    // Lite on wasm keeps no spatial outbound queue.
+    #[cfg(target_arch = "wasm32")]
+    drop(spatial_queues);
+    OwnedPreparedSource {
+        storage: Arc::clone(&engine.storage),
+        registry: Arc::clone(&engine.fts_state.commits),
+        writes,
+        publication: (spatial, sparse),
+        #[cfg(not(target_arch = "wasm32"))]
+        queues: spatial_queues,
+        guards: Vec::new(),
+    }
+    .execute()
+    .await
 }

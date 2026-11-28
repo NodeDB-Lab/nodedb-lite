@@ -12,6 +12,7 @@ use std::sync::Arc;
 use nodedb_types::Namespace;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
@@ -21,9 +22,10 @@ use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublicati
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Drop `name`'s strict, columnar (with its timeseries and spatial
-    /// profiles), timeseries, key-value, vector, sparse-vector, R-tree, text
-    /// and graph state with its node label source rows, and its collection
-    /// metadata, durably and without queueing any write for Origin.
+    /// profiles), timeseries, key-value, vector, sparse-vector with its
+    /// source rows, R-tree, text and graph state with its node label source
+    /// rows, and its collection metadata, durably and without queueing any
+    /// write for Origin.
     ///
     /// CRDT documents and their pending deltas are not dropped here: the
     /// owning `NodeDbLite` drops them first, with their index entries.
@@ -120,11 +122,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             )
             .await?;
         }
-        self.sparse_state
-            .manager
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .drop_collection(name);
         crate::query::kv_ops::indexes::kv_drop_collection(self, name).await?;
         // The edge gate keeps every label write of the collection out until
         // its CSR leaves. The node label source rows go in the metadata batch.
@@ -153,23 +150,33 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             },
         ];
         metadata.extend(label_deletes);
-        match spatial {
-            Some(mut mutation) if !mutation.is_empty() => {
-                let mut writes = metadata;
-                writes.extend(mutation.take_writes()?);
-                OwnedPreparedSource {
-                    storage: Arc::clone(&self.storage),
-                    registry: Arc::clone(&self.fts_state.commits),
-                    writes,
-                    publication: mutation,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    queues: Vec::new(),
-                    guards: Vec::new(),
-                }
-                .execute()
+        // The sparse entries, their source rows and checkpoint blobs leave
+        // in the metadata batch.
+        let mut sparse =
+            PreparedSparseClear::prepare(&self.sparse_state, self.storage.as_ref(), &[name])
                 .await?;
+        let spatial = match spatial {
+            Some(mut mutation) if !mutation.is_empty() => {
+                metadata.extend(mutation.take_writes()?);
+                Some(mutation)
             }
-            _ => self.storage.batch_write(&metadata).await?,
+            _ => None,
+        };
+        if spatial.is_none() && sparse.is_empty() {
+            self.storage.batch_write(&metadata).await?;
+        } else {
+            metadata.extend(sparse.take_writes());
+            OwnedPreparedSource {
+                storage: Arc::clone(&self.storage),
+                registry: Arc::clone(&self.fts_state.commits),
+                writes: metadata,
+                publication: (spatial, sparse),
+                #[cfg(not(target_arch = "wasm32"))]
+                queues: Vec::new(),
+                guards: Vec::new(),
+            }
+            .execute()
+            .await?;
         }
         // The CSR and its node labels leave once their source rows are gone.
         self.csr

@@ -93,10 +93,15 @@ pub(crate) async fn handle_unregister_collection_admitted<S: StorageEngine>(
         engine.storage.delete(Namespace::Meta, key).await?;
         deleted += 1;
     }
-    // Also drop the CRDT documents, in one durable commit.
-    crate::query::document_ops::history_writes::HistoryWrite::commit_clear(engine, permit, name)
-        .await
-        .map_err(|e| e.within("UnregisterCollection: delete CRDT documents"))?;
+    // Also drop the CRDT documents and the sparse entries, in one durable commit.
+    crate::query::document_ops::history_writes::HistoryWrite::commit_clear(
+        engine,
+        permit,
+        name,
+        &[],
+    )
+    .await
+    .map_err(|e| e.within("UnregisterCollection: delete CRDT documents"))?;
     // The collection's documents and key-value rows are gone, and so is
     // every index over them.
     crate::query::kv_ops::indexes::kv_drop_collection(engine, name).await?;

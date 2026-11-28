@@ -57,7 +57,8 @@ pub(crate) struct StrictCandidate {
     /// Every storage key the candidate read or wrote, with its candidate tuple.
     pub(super) pending: HashMap<Vec<u8>, Option<Vec<u8>>>,
     writes: Vec<WriteOp>,
-    changes: Vec<StrictRowChange>,
+    /// Every row change the candidate staged, in staging order.
+    pub(super) changes: Vec<StrictRowChange>,
     ordinal: i64,
 }
 

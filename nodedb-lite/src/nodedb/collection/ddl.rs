@@ -184,8 +184,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Drop a collection — deletes all documents and metadata.
     ///
-    /// Every document's delete commits in one durable batch before the live
-    /// document changes. Also removes the secondary and text indexes.
+    /// Every document's delete and every sparse entry of the collection, with
+    /// its source rows, commit in one durable batch before the live document
+    /// and sparse indexes change. Also removes the secondary and text indexes.
     pub async fn drop_collection(&self, name: &str) -> NodeDbResult<()> {
         check_user_collection(name)?;
         let guard = self.fts_state.admit_mutation().await?;
@@ -194,11 +195,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())
                 .await
                 .map_err(NodeDbError::from)?;
-            // Delete every document in one durable commit.
+            // Delete every document and sparse entry in one durable commit.
             crate::query::document_ops::history_writes::HistoryWrite::commit_clear(
                 &self.query_engine,
                 guard.permit(),
                 name,
+                &[],
             )
             .await?;
             crate::query::kv_ops::indexes::kv_drop_collection(&self.query_engine, name).await?;

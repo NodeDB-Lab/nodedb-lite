@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Storage that fails or pauses spatial source batches on demand, for the
-//! prepared spatial unit tests.
+//! Storage that fails or pauses source batches on demand, for the prepared
+//! spatial and sparse unit tests.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,11 +14,14 @@ use crate::storage::pagedb_storage::PagedbStorageMem;
 
 use super::source::SOURCE_PREFIX;
 
-/// In-memory storage that acts on the next batch write touching a spatial
-/// source row: `fail_next_source` refuses it before it writes, and
-/// `pause_next_source` holds it until `source_release` is notified.
+/// In-memory storage that acts on the next batch write touching a source
+/// row, a key under `prefix` in `ns`: `fail_next_source` refuses it before
+/// it writes, and `pause_next_source` holds it until `source_release` is
+/// notified.
 pub(crate) struct SourceFaultStorage {
     inner: PagedbStorageMem,
+    ns: Namespace,
+    prefix: &'static [u8],
     pub(crate) fail_next_source: AtomicBool,
     pub(crate) pause_next_source: AtomicBool,
     pub(crate) source_entered: tokio::sync::Notify,
@@ -26,11 +29,19 @@ pub(crate) struct SourceFaultStorage {
 }
 
 impl SourceFaultStorage {
+    /// Storage that acts on spatial source batches.
     pub(crate) async fn open() -> Self {
+        Self::open_for(Namespace::Spatial, SOURCE_PREFIX).await
+    }
+
+    /// Storage that acts on batches touching a key under `prefix` in `ns`.
+    pub(crate) async fn open_for(ns: Namespace, prefix: &'static [u8]) -> Self {
         Self {
             inner: PagedbStorageMem::open_in_memory()
                 .await
                 .expect("in-memory pagedb"),
+            ns,
+            prefix,
             fail_next_source: AtomicBool::new(false),
             pause_next_source: AtomicBool::new(false),
             source_entered: tokio::sync::Notify::new(),
@@ -94,7 +105,7 @@ impl StorageEngine for SourceFaultStorage {
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
         let touches_source = ops.iter().any(|op| match op {
             WriteOp::Put { ns, key, .. } | WriteOp::Delete { ns, key } => {
-                *ns == Namespace::Spatial && key.starts_with(SOURCE_PREFIX)
+                *ns == self.ns && key.starts_with(self.prefix)
             }
         });
         if touches_source {
@@ -104,7 +115,7 @@ impl StorageEngine for SourceFaultStorage {
             }
             if self.fail_next_source.swap(false, Ordering::SeqCst) {
                 return Err(LiteError::Storage {
-                    detail: "injected spatial source write error".into(),
+                    detail: "injected source write error".into(),
                 });
             }
         }

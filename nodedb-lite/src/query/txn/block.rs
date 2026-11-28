@@ -34,6 +34,7 @@ use crate::storage::engine::StorageEngine;
 
 use super::graph::StagedGraph;
 use super::kv::StagedKv;
+use super::sparse::StagedSparse;
 use super::truncate::marker::TruncateMarker;
 use super::vector::StagedVectors;
 use super::view::CandidateRows;
@@ -102,6 +103,8 @@ pub(crate) struct BlockState {
     pub(crate) graph: StagedGraph,
     /// The R-tree changes of the block's spatial writes, in statement order.
     pub(crate) spatial: Vec<SpatialStep>,
+    /// The block's public sparse writes, in statement order.
+    pub(crate) sparse: Vec<StagedSparse>,
 }
 
 /// A savepoint copy of a block's staged state.
@@ -115,6 +118,7 @@ pub(crate) struct BlockCheckpoint {
     truncates: BTreeMap<String, TruncateMarker>,
     graph: StagedGraph,
     spatial: Vec<SpatialStep>,
+    sparse: Vec<StagedSparse>,
 }
 
 impl BlockState {
@@ -196,6 +200,7 @@ impl BlockState {
             truncates: self.truncates.clone(),
             graph: self.graph.clone(),
             spatial: self.spatial.clone(),
+            sparse: self.sparse.clone(),
         })
     }
 
@@ -237,16 +242,20 @@ impl BlockState {
         self.truncates = checkpoint.truncates.clone();
         self.graph = checkpoint.graph.clone();
         self.spatial = checkpoint.spatial.clone();
+        self.sparse = checkpoint.sparse.clone();
         Ok(())
     }
 
     /// Record a truncate of `collection`. A later truncate widens the marker.
     /// A truncate that empties the R-tree entries drops every spatial write
-    /// the block staged before it on `collection`.
+    /// the block staged before it on `collection`. Every truncate drops the
+    /// sparse writes the block staged before it on `collection`.
     pub(crate) fn mark_truncated(&mut self, collection: &str, marker: TruncateMarker) {
         if marker.overlays != super::truncate::marker::Overlays::None {
             self.spatial.retain(|step| step.collection != collection);
         }
+        self.sparse
+            .retain(|staged| staged.step.collection() != collection);
         match self.truncates.get_mut(collection) {
             Some(existing) => existing.merge(marker),
             None => {

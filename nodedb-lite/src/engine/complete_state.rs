@@ -51,12 +51,18 @@ impl CompleteState {
         self.op(false)
     }
 
+    /// The write that marks the stored checkpoint as covering every
+    /// committed source row, for the batch that stores the checkpoint.
+    pub(crate) fn complete_op(&self) -> Result<WriteOp, LiteError> {
+        self.op(true)
+    }
+
     /// Mark the stored checkpoint as covering every committed source row.
     pub(crate) async fn persist_complete<S: StorageEngine>(
         &self,
         storage: &S,
     ) -> Result<(), LiteError> {
-        storage.batch_write(&[self.op(true)?]).await
+        storage.batch_write(&[self.complete_op()?]).await
     }
 
     /// Whether the stored checkpoint covers every committed source row.

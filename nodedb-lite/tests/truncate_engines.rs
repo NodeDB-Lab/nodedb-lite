@@ -91,10 +91,20 @@ async fn truncate_strict_collection() {
         .await;
     }
     assert_eq!(rows(&db, "SELECT id, n FROM strict_t").await.len(), 3);
+    db.sparse_insert("strict_t", "terms", "s1", &[(1, 1.0)])
+        .await
+        .expect("sparse_insert");
 
     let result = run(&db, "TRUNCATE strict_t").await;
     assert_bare_truncate_tag(&result);
     assert!(rows(&db, "SELECT id, n FROM strict_t").await.is_empty());
+    assert!(
+        db.sparse_search("strict_t", "terms", &[(1, 1.0)], 10)
+            .await
+            .expect("sparse_search")
+            .is_empty(),
+        "the truncate removes the explicit sparse entries"
+    );
     assert!(
         rows(&db, "SELECT id FROM strict_t WHERE id = 's1'")
             .await
@@ -132,9 +142,30 @@ async fn truncate_kv_collection_clears_rows_buffer_and_cache() {
     // An unflushed put sits in the write buffer.
     db.kv_put("kv_t", "k4", b"v4").await.expect("kv_put");
     db.kv_put("other_kv", "x", b"keep").await.expect("kv_put");
+    db.sparse_insert("kv_t", "terms", "k1", &[(1, 1.0)])
+        .await
+        .expect("sparse_insert");
+    db.sparse_insert("other_kv", "terms", "x", &[(1, 1.0)])
+        .await
+        .expect("sparse_insert");
 
     let result = run(&db, "TRUNCATE kv_t").await;
     assert_bare_truncate_tag(&result);
+    assert!(
+        db.sparse_search("kv_t", "terms", &[(1, 1.0)], 10)
+            .await
+            .expect("sparse_search")
+            .is_empty(),
+        "the truncate removes the explicit sparse entries"
+    );
+    assert_eq!(
+        db.sparse_search("other_kv", "terms", &[(1, 1.0)], 10)
+            .await
+            .expect("sparse_search")
+            .len(),
+        1,
+        "another collection keeps its sparse entries"
+    );
     for k in ["k1", "k2", "k3", "k4"] {
         assert!(
             db.kv_get("kv_t", k).await.expect("kv_get").is_none(),
@@ -181,10 +212,20 @@ async fn truncate_columnar_collection() {
         .await;
     }
     assert_eq!(rows(&db, "SELECT id, v FROM col_t").await.len(), 3);
+    db.sparse_insert("col_t", "terms", "1", &[(1, 1.0)])
+        .await
+        .expect("sparse_insert");
 
     let result = run(&db, "TRUNCATE col_t").await;
     assert_bare_truncate_tag(&result);
     assert!(rows(&db, "SELECT id, v FROM col_t").await.is_empty());
+    assert!(
+        db.sparse_search("col_t", "terms", &[(1, 1.0)], 10)
+            .await
+            .expect("sparse_search")
+            .is_empty(),
+        "the truncate removes the explicit sparse entries"
+    );
 
     run(&db, "INSERT INTO col_t (id, v) VALUES (9, 9.5)").await;
     let after = rows(&db, "SELECT id, v FROM col_t").await;

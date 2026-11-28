@@ -14,32 +14,37 @@ fn sparse_document(weight: u8) -> Document {
     document
 }
 
-fn seed_manual<S: StorageEngine>(db: &NodeDbLite<S>) {
+async fn seed_manual<S: StorageEngine>(db: &NodeDbLite<S>) {
     db.sparse_insert("docs", "terms", "manual", &[(9, 3.0)])
+        .await
         .expect("manual document");
     db.sparse_insert("manual_collection", "vector", "other", &[(9, 7.0)])
+        .await
         .expect("manual collection");
 }
 
-fn assert_manual<S: StorageEngine>(db: &NodeDbLite<S>) {
+async fn assert_manual<S: StorageEngine>(db: &NodeDbLite<S>) {
     assert_eq!(
         db.sparse_search("docs", "terms", &[(9, 1.0)], 10)
+            .await
             .expect("manual document"),
         vec![("manual".into(), 3.0)]
     );
     assert_eq!(
         db.sparse_search("manual_collection", "vector", &[(9, 1.0)], 10)
+            .await
             .expect("manual collection"),
         vec![("other".into(), 7.0)]
     );
 }
 
-fn assert_source_sparse<S: StorageEngine>(db: &NodeDbLite<S>, weight: Option<u8>) {
+async fn assert_source_sparse<S: StorageEngine>(db: &NodeDbLite<S>, weight: Option<u8>) {
     let expected = weight
         .map(|weight| vec![("d1".into(), f32::from(weight))])
         .unwrap_or_default();
     assert_eq!(
         db.sparse_search("docs", "terms", &[(1, 1.0)], 10)
+            .await
             .expect("source dimension"),
         expected
     );
@@ -50,10 +55,11 @@ fn assert_source_sparse<S: StorageEngine>(db: &NodeDbLite<S>, weight: Option<u8>
     };
     assert_eq!(
         db.sparse_search("docs", "terms", &[(2, 1.0)], 10)
+            .await
             .expect("removed dimension"),
         old_dimension
     );
-    assert_manual(db);
+    assert_manual(db).await;
 }
 
 async fn sparse_fault_db() -> (
@@ -64,8 +70,8 @@ async fn sparse_fault_db() -> (
     db.document_put("docs", sparse_document(1))
         .await
         .expect("initial sparse document");
-    seed_manual(&db);
-    assert_source_sparse(&db, Some(1));
+    seed_manual(&db).await;
+    assert_source_sparse(&db, Some(1)).await;
     (db, mode)
 }
 
@@ -86,7 +92,7 @@ async fn cancel_after_handoff<S, F>(
         result = &mut candidate => panic!("source batch completed before pause: {result:?}"),
     }
     assert_eq!(mode.batches(), batches + 1);
-    assert_source_sparse(db, before);
+    assert_source_sparse(db, before).await;
     drop(candidate);
     mode.resume();
     tokio::time::timeout(
@@ -109,7 +115,7 @@ async fn cancelled_document_put_and_delete_publish_sparse_state_after_owned_hand
         Some(1),
     )
     .await;
-    assert_source_sparse(&db, Some(5));
+    assert_source_sparse(&db, Some(5)).await;
     assert_eq!(
         db.document_get("docs", "d1")
             .await
@@ -119,7 +125,7 @@ async fn cancelled_document_put_and_delete_publish_sparse_state_after_owned_hand
         text("{1: 5.0}")
     );
     cancel_after_handoff(&db, &mode, db.document_delete("docs", "d1"), Some(5)).await;
-    assert_source_sparse(&db, None);
+    assert_source_sparse(&db, None).await;
     assert!(
         db.document_get("docs", "d1")
             .await
@@ -144,7 +150,7 @@ async fn definite_batch_errors_preserve_sparse_state_and_receipts_publish_commit
             put.expect("committed receipt");
         }
         mode.store(0, Ordering::SeqCst);
-        assert_source_sparse(&db, Some(if fault == 1 { 1 } else { 5 }));
+        assert_source_sparse(&db, Some(if fault == 1 { 1 } else { 5 })).await;
         mode.store(fault, Ordering::SeqCst);
         let deletion = db.document_delete("docs", "d1").await;
         if fault == 1 {
@@ -156,7 +162,7 @@ async fn definite_batch_errors_preserve_sparse_state_and_receipts_publish_commit
             deletion.expect("committed delete receipt");
         }
         mode.store(0, Ordering::SeqCst);
-        assert_source_sparse(&db, if fault == 1 { Some(1) } else { None });
+        assert_source_sparse(&db, if fault == 1 { Some(1) } else { None }).await;
         assert_eq!(
             db.document_get("docs", "d1")
                 .await
@@ -178,9 +184,9 @@ async fn source_delete_replaces_flushed_sparse_checkpoint_without_another_flush(
         db.document_put("docs", sparse_document(1))
             .await
             .expect("initial source");
-        seed_manual(&db);
+        seed_manual(&db).await;
         db.flush().await.expect("old sparse checkpoint");
-        assert_source_sparse(&db, Some(1));
+        assert_source_sparse(&db, Some(1)).await;
         if fault == 2 {
             cancel_after_handoff(&db, &mode, db.document_delete("docs", "d1"), Some(1)).await;
         } else {
@@ -190,7 +196,7 @@ async fn source_delete_replaces_flushed_sparse_checkpoint_without_another_flush(
                 .expect("durable source delete");
             mode.store(0, Ordering::SeqCst);
         }
-        assert_source_sparse(&db, None);
+        assert_source_sparse(&db, None).await;
         db.shutdown().await;
         drop(db);
         let db = open_durable(directory.path(), mode).await;
@@ -200,7 +206,7 @@ async fn source_delete_replaces_flushed_sparse_checkpoint_without_another_flush(
                 .expect("deleted source")
                 .is_none()
         );
-        assert_source_sparse(&db, None);
+        assert_source_sparse(&db, None).await;
         let history = sql(
             &db,
             "SELECT terms FROM docs WHERE id = 'd1' AS OF SYSTEM TIME NULL",
@@ -228,6 +234,7 @@ async fn unresolved_source_receipts_fence_public_sparse_search() {
         {
             let error = db
                 .sparse_search(collection, field, &[(dimension, 1.0)], 10)
+                .await
                 .expect_err("fenced sparse search");
             assert_eq!(error.code(), nodedb_types::error::ErrorCode::STORAGE);
             assert!(

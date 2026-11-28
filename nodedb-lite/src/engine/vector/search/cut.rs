@@ -28,7 +28,7 @@ use crate::nodedb::lock_ext::LockExt;
 use crate::query::search_cut::body_at;
 use crate::storage::engine::StorageEngine;
 
-use super::filter::fields_match;
+use super::filter::RowFields;
 use super::run::{AnnTuning, SearchFilter, VectorSearchRequest};
 
 /// One ranked candidate: its document id and exact distance.
@@ -55,6 +55,7 @@ pub(crate) async fn run_vector_search_at<S: StorageEngine>(
                 metadata,
                 exclude_fields,
                 prefilter_bitmap,
+                native_fields: _,
             },
         tuning:
             AnnTuning {
@@ -153,13 +154,12 @@ pub(crate) async fn run_vector_search_at<S: StorageEngine>(
             let Some(Some(fields)) = bodies.get(&doc_id) else {
                 continue;
             };
-            let fields: HashMap<String, Value> = fields
-                .iter()
-                .filter(|(name, _)| !exclude_fields.contains(&name.as_str()))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect();
+            let fields = RowFields::Borrowed {
+                fields,
+                exclude: exclude_fields,
+            };
             if let Some(f) = metadata
-                && !fields_match(&fields, f)
+                && !fields.matches(f)
             {
                 continue;
             }
@@ -170,7 +170,7 @@ pub(crate) async fn run_vector_search_at<S: StorageEngine>(
                 metadata: if skip_payload_fetch {
                     HashMap::new()
                 } else {
-                    fields
+                    fields.into_owned()
                 },
             });
             if results.len() == k {

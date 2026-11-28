@@ -20,6 +20,7 @@ use nodedb_types::geometry::SridGeometry;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::prefix_deletes::deletes_under;
+use crate::storage::source_key::{push_component, read_component};
 
 /// The prefix of every source row. Every checkpoint key sorts before it.
 pub(crate) const SOURCE_PREFIX: &[u8] = b"spatial:source:";
@@ -43,28 +44,15 @@ pub(crate) struct StoredSource {
     pub(crate) geometry: SridGeometry,
 }
 
-fn push_component(key: &mut Vec<u8>, name: &str, value: &str) -> Result<(), LiteError> {
-    let length = u32::try_from(value.len()).map_err(|_| LiteError::ProgramLimitExceeded {
-        detail: format!(
-            "spatial source {name} has {} bytes, over {}. Use a shorter {name}",
-            value.len(),
-            u32::MAX
-        ),
-    })?;
-    key.extend_from_slice(&length.to_be_bytes());
-    key.extend_from_slice(value.as_bytes());
-    Ok(())
-}
-
 fn collection_prefix(collection: &str) -> Result<Vec<u8>, LiteError> {
     let mut key = SOURCE_PREFIX.to_vec();
-    push_component(&mut key, "collection", collection)?;
+    push_component(&mut key, "spatial", "collection", collection)?;
     Ok(key)
 }
 
 fn document_prefix(collection: &str, doc_id: &str) -> Result<Vec<u8>, LiteError> {
     let mut key = collection_prefix(collection)?;
-    push_component(&mut key, "document id", doc_id)?;
+    push_component(&mut key, "spatial", "document id", doc_id)?;
     Ok(key)
 }
 
@@ -77,14 +65,6 @@ pub(crate) fn source_key(
     let mut key = document_prefix(collection, doc_id)?;
     key.extend_from_slice(field.as_bytes());
     Ok(key)
-}
-
-fn read_component<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
-    let (length, rest) = input.split_at_checked(4)?;
-    let length = usize::try_from(u32::from_be_bytes(length.try_into().ok()?)).ok()?;
-    let (value, rest) = rest.split_at_checked(length)?;
-    *input = rest;
-    std::str::from_utf8(value).ok()
 }
 
 /// The `(collection, field, doc_id)` a source row key names. `None` for a

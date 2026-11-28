@@ -96,6 +96,15 @@ impl HistoryWrite {
             .map(|row| row.cloned())
     }
 
+    /// Whether a write staged after touch mark `mark` touched row `id` of
+    /// `collection`.
+    pub(crate) fn touched_after(&self, collection: &str, id: &str, mark: u64) -> bool {
+        self.units
+            .iter()
+            .find(|unit| unit.collection() == collection)
+            .is_some_and(|unit| unit.touched_after(id, mark))
+    }
+
     /// Every row of `collection` a staged write touched, with its candidate
     /// image. `None` when the write staged nothing in `collection`.
     pub(crate) fn candidate_rows(

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Prepare sparse checkpoint changes before owned source publication.
+//!
+//! A document change replaces every sparse entry of its document in its
+//! collection. Its batch rewrites the checkpoint blob of each index it
+//! changes and removes every public source row of the document.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -28,6 +32,11 @@ impl PreparedSparseDocuments {
     pub(crate) fn take_writes(&mut self) -> Vec<WriteOp> {
         std::mem::take(&mut self.writes)
     }
+
+    /// Whether the change writes anything.
+    pub(crate) fn has_writes(&self) -> bool {
+        !self.writes.is_empty()
+    }
 }
 
 impl SparseVectorManager {
@@ -48,6 +57,8 @@ impl SparseVectorManager {
             })
             .collect();
         let changed_ids: HashSet<_> = rows.keys().map(String::as_str).collect();
+        // A prepared clear empties the collection in the same batch.
+        let clearing = self.is_clearing(collection);
         let indices = self.checkpoint_data();
         let mut affected: BTreeSet<SparseIndexKey> = indices
             .iter()
@@ -72,10 +83,10 @@ impl SparseVectorManager {
             writes.push(serialize_checkpoint_marker());
         }
         for key in &affected {
-            let mut documents = indices
-                .get(key)
-                .map(|index| index.documents())
-                .unwrap_or_default();
+            let mut documents = match indices.get(key) {
+                Some(index) if !clearing => index.documents(),
+                _ => Vec::new(),
+            };
             documents.retain(|(id, _)| !changed_ids.contains(id.as_str()));
             if let Some(added) = additions.remove(key) {
                 documents.extend(added);
@@ -85,6 +96,11 @@ impl SparseVectorManager {
         }
         drop(additions);
         drop(changed_ids);
+        for id in rows.keys() {
+            for key in self.sources.keys_of(collection, id) {
+                writes.push(super::source::delete_op(&key, id)?);
+            }
+        }
         Ok(PreparedSparseDocuments {
             collection: collection.to_owned(),
             rows: rows
@@ -116,10 +132,13 @@ impl SparseVectorManager {
             .iter()
             .map(String::as_str)
             .collect();
+        // A prepared clear removes the blobs of its collections in the same batch.
         let selected: BTreeMap<_, _> = self
             .checkpoint_data()
             .iter()
-            .filter(|(key, _)| collections.contains(key.collection()))
+            .filter(|(key, _)| {
+                collections.contains(key.collection()) && !self.is_clearing(key.collection())
+            })
             .collect();
         if selected.is_empty() {
             return Ok(Vec::new());
@@ -134,10 +153,11 @@ impl SparseVectorManager {
         Ok(writes)
     }
 
-    /// Apply only touched documents, retaining unrelated manual writes made during storage handoff.
+    /// Apply only touched documents, and forget their removed source rows.
     pub(crate) fn publish_document_changes(&mut self, prepared: PreparedSparseDocuments) {
         for row in prepared.rows {
             self.reconcile_document_fields(&prepared.collection, &row.id, &row.fields);
+            self.sources.remove_document(&prepared.collection, &row.id);
         }
     }
 }

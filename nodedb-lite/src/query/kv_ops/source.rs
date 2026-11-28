@@ -4,6 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::reads::{decode_value, is_expired, split_kv_key};
 use crate::engine::fts::critical::CriticalCommits;
+use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::error::LiteError;
 use crate::index::durable::PreparedDurableRows;
 use crate::index::{IndexCatalog, IndexEngine};
@@ -124,6 +125,13 @@ pub(crate) struct KvSource<S: StorageEngine> {
     pub(crate) queue: Option<Arc<crate::sync::KvOutbound<S>>>,
 }
 
+/// A KV truncate: the collection whose sorted indexes leave, and the clear
+/// of its sparse entries, which commits in the truncate's batch.
+pub(crate) struct KvTruncate<'a> {
+    pub(crate) collection: &'a str,
+    pub(crate) sparse: PreparedSparseClear,
+}
+
 /// A KV source change prepared under its locks, before its storage batch.
 pub(crate) struct PreparedKv<S: StorageEngine> {
     pub(crate) storage: Arc<S>,
@@ -139,7 +147,7 @@ impl<S: StorageEngine> KvSource<S> {
         self,
         writes: Vec<WriteOp>,
         order: WriteOrderLease,
-        truncate: Option<&str>,
+        truncate: Option<KvTruncate<'_>>,
         raw_puts: bool,
         buffered: usize,
     ) -> Result<(), LiteError> {
@@ -172,13 +180,23 @@ impl<S: StorageEngine> KvSource<S> {
         };
         registry.check_available()?;
         let prepared = self
-            .prepare_locked(writes, truncate, raw_puts, buffered)
+            .prepare_locked(
+                writes,
+                truncate.as_ref().map(|truncate| truncate.collection),
+                raw_puts,
+                buffered,
+            )
             .await?;
+        let mut writes = prepared.writes;
+        let sparse = truncate.map(|mut truncate| {
+            writes.extend(truncate.sparse.take_writes());
+            truncate.sparse
+        });
         OwnedPreparedSource {
             storage: prepared.storage,
             registry: prepared.registry,
-            writes: prepared.writes,
-            publication: prepared.publication,
+            writes,
+            publication: (prepared.publication, sparse),
             #[cfg(not(target_arch = "wasm32"))]
             queues: prepared.queues,
             guards: vec![
@@ -350,7 +368,7 @@ pub(crate) fn engine_source<S: StorageEngine>(
 pub(crate) async fn commit_engine<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
     writes: Vec<WriteOp>,
-    truncate: Option<&str>,
+    truncate: Option<KvTruncate<'_>>,
 ) -> Result<(), LiteError> {
     crate::query::txn::kv::refuse_unstaged("that writes storage directly")?;
     let lease = WRITE_ORDER

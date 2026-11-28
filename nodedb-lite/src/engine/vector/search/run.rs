@@ -17,7 +17,7 @@ use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
 
-use super::filter::allowed_nodes;
+use super::filter::{NativeFields, RowSource, allowed_nodes};
 use super::hydrate::Hydration;
 use super::lazy_load;
 
@@ -30,6 +30,9 @@ pub(crate) struct SearchFilter<'a> {
     pub metadata: Option<&'a MetadataFilter>,
     pub exclude_fields: &'a [&'a str],
     pub prefilter_bitmap: Option<&'a roaring::RoaringBitmap>,
+    /// The stored rows of a strict or columnar collection, which the
+    /// metadata filter and the result fields read. `None` reads CRDT rows.
+    pub native_fields: Option<&'a NativeFields>,
 }
 
 /// Search-time ANN tuning.
@@ -79,6 +82,7 @@ where
                 metadata: filter,
                 exclude_fields,
                 prefilter_bitmap,
+                native_fields,
             },
         tuning:
             AnnTuning {
@@ -192,7 +196,12 @@ where
     let searched = if let Some(f) = filter
         && collection_size <= 10_000
     {
-        let mut allowed = allowed_nodes(ids, &crdt_guard, collection, f, exclude_fields)?;
+        let rows = RowSource {
+            crdt: &crdt_guard,
+            native: native_fields,
+            collection,
+        };
+        let mut allowed = allowed_nodes(ids, rows, f, exclude_fields)?;
         if let Some(pre) = prefilter_bitmap {
             allowed &= pre;
         }
@@ -238,6 +247,7 @@ where
     let hydration = Hydration {
         ids,
         crdt: &crdt_guard,
+        native: native_fields,
         collection,
         filter,
         exclude_fields,

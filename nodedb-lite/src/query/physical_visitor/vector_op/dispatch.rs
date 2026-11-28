@@ -91,6 +91,19 @@ where
             Ok(Box::pin(async move {
                 let cut =
                     search_cut(engine, "vector search", collection.as_str(), system_time).await?;
+                // A current filtered search judges a strict or columnar row by
+                // its stored fields. A search at a cut reads each body there.
+                let native = match (&metadata_filter, cut) {
+                    (Some(_), None) => {
+                        crate::query::text_index::native_index_fields(
+                            engine,
+                            &index_key,
+                            collection.as_str(),
+                        )
+                        .await?
+                    }
+                    _ => None,
+                };
                 let request = VectorSearchRequest {
                     index_key: &index_key,
                     collection: collection.as_str(),
@@ -98,6 +111,7 @@ where
                     k,
                     filter: SearchFilter {
                         metadata: metadata_filter.as_ref(),
+                        native_fields: native.as_ref(),
                         ..SearchFilter::default()
                     },
                     tuning: AnnTuning {
@@ -114,10 +128,18 @@ where
                         .map_err(|e| LiteError::Query(e.to_string()))?,
                 };
 
+                // A strict or columnar row answers its primary-key id.
+                let (mut ids, distances): (Vec<String>, Vec<f32>) =
+                    results.into_iter().map(|r| (r.id, r.distance)).unzip();
+                crate::query::text_index::publish_native_ids(engine, collection.as_str(), &mut ids)
+                    .await?;
                 let columns = vec!["id".to_string(), "distance".to_string()];
-                let rows: Vec<Vec<Value>> = results
+                let rows: Vec<Vec<Value>> = ids
                     .into_iter()
-                    .map(|r| vec![Value::String(r.id), Value::Float(r.distance as f64)])
+                    .zip(distances)
+                    .map(|(id, distance)| {
+                        vec![Value::String(id), Value::Float(f64::from(distance))]
+                    })
                     .collect();
                 Ok(QueryResult {
                     columns,
@@ -286,7 +308,7 @@ where
         // ── E. Sparse inverted index ──────────────────────────────────────────
         VectorOp::SparseInsert { .. }
         | VectorOp::SparseSearch { .. }
-        | VectorOp::SparseDelete { .. } => super::sparse::dispatch(engine, op),
+        | VectorOp::SparseDelete { .. } => super::sparse::dispatch(engine, permit, op),
         VectorOp::MultiVectorInsert { .. } => Err(LiteError::BadRequest {
             detail: "MultiVectorInsert: Lite has no multi-vector (ColBERT-style) HNSW; \
                      these operations are unsupported on Lite."

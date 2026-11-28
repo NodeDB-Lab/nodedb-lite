@@ -235,12 +235,26 @@ impl<S: StorageEngine> Transaction<'_, S> {
         .await
     }
 
+    /// A strict or columnar row answers its primary-key id, and `allowed_ids`
+    /// names rows by that id, as outside the block.
     async fn search(&mut self, search: TraitVectorSearch<'_>) -> NodeDbResult<Vec<SearchResult>> {
         let db = self.session.db;
         let result = async {
             check_user_collection(search.collection)?;
             let call = BlockCall::read(self.session.stage_mut()?)?;
-            call.run(db.staged_vector_search(&call.block, search)).await
+            let collection = search.collection;
+            let allowed = search.allowed_ids;
+            call.run(async {
+                let indexed = db.index_allowed_ids(collection, allowed).await?;
+                let search = TraitVectorSearch {
+                    allowed_ids: indexed.as_ref().or(allowed),
+                    ..search
+                };
+                let mut hits = db.staged_vector_search(&call.block, search).await?;
+                db.publish_hit_ids(collection, &mut hits).await?;
+                Ok::<_, nodedb_types::error::NodeDbError>(hits)
+            })
+            .await
         }
         .await;
         self.session.settle(result)

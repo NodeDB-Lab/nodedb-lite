@@ -19,5 +19,6 @@ mod graph_walk;
 mod sql_lifecycle;
 mod txn;
 mod vector;
+mod vector_ids;
 
 pub use document_batch::BatchItem;

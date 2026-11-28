@@ -9,6 +9,9 @@
 //!   candidate that joins the batch;
 //! - every spatial source row of each cleared collection leaves in the
 //!   batch, which marks the spatial checkpoint incomplete;
+//! - every sparse source row and checkpoint blob of each cleared
+//!   collection leaves in the batch. The sparse clear prepares before the
+//!   block's derived changes, so their blobs keep no earlier entry;
 //! - one publication clears the marked overlays. Every publication of the
 //!   batch publishes before its derived changes, so the block's own text
 //!   for rows it wrote after the truncate lands on the cleared index. Each
@@ -24,6 +27,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::FtsState;
 use crate::engine::fts::manager::TextStamp;
+use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::SpatialIndexManager;
 use crate::engine::spatial::prepared::{SpatialStep, removals};
 use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
@@ -44,7 +48,24 @@ pub(crate) struct Retired {
     pub(crate) lease: Arc<OwnedMutexGuard<()>>,
 }
 
-/// Join the batch parts of `truncates` to `merged`. Each cleared text ends at `stamp`.
+/// The sparse clear of every collection `truncates` truncates, a KV
+/// collection included. `None` when the block truncates none.
+pub(crate) async fn prepare_sparse_clear<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    truncates: &BTreeMap<String, TruncateMarker>,
+) -> Result<Option<PreparedSparseClear>, LiteError> {
+    let cleared: Vec<&str> = truncates.keys().map(String::as_str).collect();
+    if cleared.is_empty() {
+        return Ok(None);
+    }
+    PreparedSparseClear::prepare(&engine.sparse_state, engine.storage.as_ref(), &cleared)
+        .await
+        .map(Some)
+}
+
+/// Join the batch parts of `truncates` and `sparse`, the clear
+/// [`prepare_sparse_clear`] prepared for them, to `merged`. Each cleared
+/// text ends at `stamp`.
 ///
 /// Returns a removal step for each spatial source row the batch removes.
 /// The caller queues their deletes for Origin in the same batch, in one
@@ -54,8 +75,16 @@ pub(crate) async fn prepare<S: StorageEngine>(
     merged: &mut OwnedSourceCommit<S, Vec<AnyPublication>>,
     truncates: &BTreeMap<String, TruncateMarker>,
     stamp: TextStamp,
+    sparse: Option<PreparedSparseClear>,
 ) -> Result<Vec<SpatialStep>, LiteError> {
     let mut removed = Vec::new();
+    if let Some(mut sparse) = sparse {
+        merged.writes.extend(sparse.take_writes());
+        merged
+            .publication
+            .get_or_insert_with(Vec::new)
+            .push(AnyPublication::new(sparse));
+    }
     if truncates.is_empty() {
         return Ok(removed);
     }

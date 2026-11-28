@@ -122,7 +122,7 @@ async fn run_plans<S: StorageEngine>(
 ///
 /// Reads of every engine run. Writes stage through the document unit, the
 /// vector-primary statements, the edge units, the KV statements, the
-/// spatial writes and the truncate markers. A KV write that cannot stage refuses itself when it
+/// spatial and public sparse writes and the truncate markers. A KV write that cannot stage refuses itself when it
 /// runs, and the batch then drops every staged write.
 fn admit(plan: &PhysicalPlan) -> Result<(), LiteError> {
     let staged = match plan {
@@ -137,6 +137,8 @@ fn admit(plan: &PhysicalPlan) -> Result<(), LiteError> {
             VectorOp::Search { .. }
                 | VectorOp::MultiSearch { .. }
                 | VectorOp::SparseSearch { .. }
+                | VectorOp::SparseInsert { .. }
+                | VectorOp::SparseDelete { .. }
                 | VectorOp::MultiVectorScoreSearch { .. }
                 | VectorOp::QueryStats { .. }
                 | VectorOp::DirectUpsert { .. }

@@ -202,6 +202,7 @@ async fn absent_sparse_checkpoint_allows_open() {
         .unwrap();
     assert!(
         db.sparse_search("docs", "emb", &[(1, 1.0)], 10)
+            .await
             .unwrap()
             .is_empty()
     );
@@ -227,6 +228,7 @@ async fn completed_empty_sparse_checkpoint_does_not_rebuild_source_fields() {
     db.flush().await.unwrap();
     assert_eq!(
         db.sparse_search("docs", "emb", &[(1, 1.0)], 10)
+            .await
             .unwrap()
             .len(),
         1
@@ -247,6 +249,7 @@ async fn completed_empty_sparse_checkpoint_does_not_rebuild_source_fields() {
     assert!(
         reopened
             .sparse_search("docs", "emb", &[(1, 1.0)], 10)
+            .await
             .unwrap()
             .is_empty()
     );
@@ -287,6 +290,7 @@ async fn rebuilt_sparse_baseline_survives_one_collection_write_and_abrupt_reopen
     for (collection, dimension) in [("alpha", 1), ("beta", 2)] {
         assert_eq!(
             db.sparse_search(collection, "emb", &[(dimension, 1.0)], 10)
+                .await
                 .unwrap(),
             [("row".to_owned(), 1.0)]
         );
@@ -317,18 +321,21 @@ async fn rebuilt_sparse_baseline_survives_one_collection_write_and_abrupt_reopen
     assert_eq!(
         reopened
             .sparse_search("alpha", "emb", &[(3, 1.0)], 10)
+            .await
             .unwrap(),
         [("row".to_owned(), 1.0)]
     );
     assert!(
         reopened
             .sparse_search("alpha", "emb", &[(1, 1.0)], 10)
+            .await
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         reopened
             .sparse_search("beta", "emb", &[(2, 1.0)], 10)
+            .await
             .unwrap(),
         [("row".to_owned(), 1.0)]
     );
@@ -359,11 +366,13 @@ async fn canonical_sparse_colon_pairs_open_with_distinct_search_results() {
         .unwrap();
     assert_eq!(
         db.sparse_search("a", "b:c", &[(1, 1.0), (2, 1.0)], 10)
+            .await
             .unwrap(),
         [("first".to_owned(), 1.0)]
     );
     assert_eq!(
         db.sparse_search("a:b", "c", &[(1, 1.0), (2, 1.0)], 10)
+            .await
             .unwrap(),
         [("second".to_owned(), 1.0)]
     );

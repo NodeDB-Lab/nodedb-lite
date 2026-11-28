@@ -7,11 +7,14 @@ use std::collections::{HashMap, HashSet};
 use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::prefix_deletes::deletes_under;
 
 use super::index::SparseInvertedIndex;
 use super::key::{
-    MARKER_KEY, PREFIX, PREFIX_END, SparseIndexKey, StoredKey, decode_key, invalid_checkpoint,
+    MARKER_KEY, PREFIX, PREFIX_END, SparseIndexKey, StoredKey, collection_documents_prefix,
+    decode_key, invalid_checkpoint,
 };
 
 /// A single document's sparse vector as persisted.
@@ -23,6 +26,16 @@ pub(crate) type SparseCheckpoint = HashMap<SparseIndexKey, SparseInvertedIndex>;
 pub(crate) struct SerializedSparseCheckpoint {
     writes: Vec<WriteOp>,
     blob_keys: HashSet<Vec<u8>>,
+    /// Writes of the same batch after the checkpoint writes.
+    trailer: Vec<WriteOp>,
+}
+
+impl SerializedSparseCheckpoint {
+    /// Commit `writes` in the checkpoint's batch, after its own writes.
+    pub(crate) fn with_trailer(mut self, writes: Vec<WriteOp>) -> Self {
+        self.trailer.extend(writes);
+        self
+    }
 }
 
 /// Capture a complete replacement while the manager lock is held.
@@ -41,7 +54,11 @@ pub(crate) fn serialize_sparse(
         }
         writes.push(op);
     }
-    Ok(SerializedSparseCheckpoint { writes, blob_keys })
+    Ok(SerializedSparseCheckpoint {
+        writes,
+        blob_keys,
+        trailer: Vec::new(),
+    })
 }
 
 pub(super) fn serialize_checkpoint_marker() -> WriteOp {
@@ -63,6 +80,17 @@ pub(super) fn serialize_index_documents(
         key: index_key.documents_key()?,
         value,
     })
+}
+
+/// The writes that remove the checkpoint blob of every index of `collection`.
+pub(crate) async fn collection_deletes<S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+) -> Result<Vec<WriteOp>, LiteError> {
+    let prefix = collection_documents_prefix(collection).map_err(|error| LiteError::Storage {
+        detail: error.to_string(),
+    })?;
+    deletes_under(storage, Namespace::Vector, &prefix).await
 }
 
 /// Atomically replace captured indexes and retire every absent persisted blob.
@@ -100,6 +128,7 @@ pub(crate) async fn write_serialized_sparse<S: StorageEngine>(
         advance(&mut start, keys);
     }
     check_completion(marker, first_blob.as_deref())?;
+    checkpoint.writes.extend(checkpoint.trailer);
     storage
         .batch_write(&checkpoint.writes)
         .await

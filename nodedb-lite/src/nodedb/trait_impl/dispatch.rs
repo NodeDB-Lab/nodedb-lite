@@ -45,16 +45,20 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
     ) -> NodeDbResult<Vec<SearchResult>> {
         check_user_collection(collection)?;
         let index_key = VectorIndexKey::new(collection, "");
-        self.vector_search_internal(TraitVectorSearch {
-            index_key: &index_key,
-            collection,
-            query,
-            k,
-            filter,
-            exclude_fields: INTERNAL_FIELDS_BASE,
-            allowed_ids,
-        })
-        .await
+        let indexed = self.index_allowed_ids(collection, allowed_ids).await?;
+        let mut hits = self
+            .vector_search_internal(TraitVectorSearch {
+                index_key: &index_key,
+                collection,
+                query,
+                k,
+                filter,
+                exclude_fields: INTERNAL_FIELDS_BASE,
+                allowed_ids: indexed.as_ref().or(allowed_ids),
+            })
+            .await?;
+        self.publish_hit_ids(collection, &mut hits).await?;
+        Ok(hits)
     }
 
     async fn vector_insert(
@@ -97,16 +101,19 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
     ) -> NodeDbResult<Vec<SearchResult>> {
         check_user_collection(collection)?;
         let index_key = VectorIndexKey::new(collection, field_name);
-        self.vector_search_internal(TraitVectorSearch {
-            index_key: &index_key,
-            collection,
-            query,
-            k,
-            filter,
-            exclude_fields: INTERNAL_FIELDS_NAMED,
-            allowed_ids: None,
-        })
-        .await
+        let mut hits = self
+            .vector_search_internal(TraitVectorSearch {
+                index_key: &index_key,
+                collection,
+                query,
+                k,
+                filter,
+                exclude_fields: INTERNAL_FIELDS_NAMED,
+                allowed_ids: None,
+            })
+            .await?;
+        self.publish_hit_ids(collection, &mut hits).await?;
+        Ok(hits)
     }
 
     // ─── CRDT List Operations (Movable List) ───────────────────────────

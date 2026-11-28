@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ordered SQL KV preparation. Source commits prepare their own outbound records.
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -19,16 +20,14 @@ where
     super::source::ordered(engine, write).await
 }
 
+/// Truncate `collection` under `permit`. With no permit the truncate
+/// waits for write admission.
 pub(crate) async fn truncate_recorded<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    record_kv_write(
-        engine,
-        Vec::new(),
-        super::writes::kv_truncate(engine, collection),
-    )
-    .await
+    super::writes::kv_truncate_under(engine, permit, collection).await
 }
 
 #[cfg(test)]
@@ -184,7 +183,9 @@ mod tests {
         }
 
         let before = queued(&engine).await.len();
-        truncate_recorded(&engine, "kv").await.expect("truncate");
+        truncate_recorded(&engine, None, "kv")
+            .await
+            .expect("truncate");
 
         let writes = queued(&engine).await;
         let deleted: Vec<Vec<u8>> = writes[before..]

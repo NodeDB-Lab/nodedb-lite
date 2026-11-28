@@ -13,13 +13,15 @@ use crate::engine::crdt::CrdtEngine;
 use crate::engine::vector::IndexIdMap;
 use crate::error::LiteError;
 
-use super::filter::{fields_match, row_fields};
+use super::filter::{NativeFields, RowFields, search_fields};
 
 /// What hydration reads and how it shapes each result.
 pub(super) struct Hydration<'a> {
     /// The searched index's node bindings.
     pub ids: Option<&'a IndexIdMap>,
     pub crdt: &'a CrdtEngine,
+    /// The stored rows of a strict or columnar collection.
+    pub native: Option<&'a NativeFields>,
     pub collection: &'a str,
     pub filter: Option<&'a MetadataFilter>,
     /// Vector-internal fields left out of the metadata.
@@ -48,15 +50,22 @@ impl Hydration<'_> {
             .map_or_else(|| r.id.to_string(), str::to_owned);
 
         let needs_payload = !self.skip_payload_fetch || self.filter.is_some();
-        let metadata = if needs_payload {
-            row_fields(self.crdt, self.collection, &doc_id, self.exclude_fields)?
-                .unwrap_or_default()
+        // A missing row matches and reports as a row with no field.
+        let row = if needs_payload {
+            search_fields(
+                self.crdt,
+                self.native,
+                self.collection,
+                &doc_id,
+                self.exclude_fields,
+            )?
+            .unwrap_or_default()
         } else {
-            HashMap::new()
+            RowFields::default()
         };
 
         if let Some(f) = self.filter
-            && !fields_match(&metadata, f)
+            && !row.matches(f)
         {
             return Ok(None);
         }
@@ -65,7 +74,7 @@ impl Hydration<'_> {
         let metadata = if self.skip_payload_fetch {
             HashMap::new()
         } else {
-            metadata
+            row.into_owned()
         };
 
         Ok(Some(SearchResult {

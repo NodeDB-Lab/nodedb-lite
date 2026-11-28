@@ -3,6 +3,7 @@ use super::super::history_writes::HistoryWrite;
 use super::super::is_strict;
 use super::super::unit::{StrictCommitLocks, StrictVectorWrites, commit_strict_unit};
 use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::strict::prepared::PreparedStrictUnit;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
@@ -14,8 +15,9 @@ use nodedb_types::result::QueryResult;
 use std::sync::Arc;
 
 /// Truncate: delete ALL documents in a collection, then the overlays they
-/// fed: the FTS index, the sparse-vector postings, the R-tree entries, and
-/// every vector bucket of the collection. Answers with the bare `TRUNCATE`
+/// fed: the FTS index, every sparse-vector posting of the collection with
+/// its source rows, the R-tree entries, and every vector bucket of the
+/// collection. Answers with the bare `TRUNCATE`
 /// tag, never a row count.
 pub async fn truncate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
@@ -55,19 +57,33 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
             collection,
         )?;
         source.delete_all().await?;
-        // The R-tree entries and their source rows clear in the same batch.
+        // The R-tree entries, the sparse entries and their source rows clear
+        // in the same batch.
         let spatial = prepare_clear(engine, permit, collection).await?;
+        let sparse = PreparedSparseClear::prepare(
+            &engine.sparse_state,
+            engine.storage.as_ref(),
+            &[collection],
+        )
+        .await?;
         commit_strict_unit(
             engine,
             permit,
             collection,
             source,
-            locks.with_spatial_clear(spatial.mutation, spatial.queues),
+            locks
+                .with_spatial_clear(spatial.mutation, spatial.queues)
+                .with_sparse_clear(sparse),
             StrictVectorWrites::Clear,
         )
         .await?;
         return Ok(truncated());
     }
+    // The sparse entries and their source rows clear in the batch. The clear
+    // prepares before the rows, so their derived change keeps no entry.
+    let mut sparse =
+        PreparedSparseClear::prepare(&engine.sparse_state, engine.storage.as_ref(), &[collection])
+            .await?;
     // The rows and every vector bucket of the collection commit in one batch.
     // The vector lease comes before the native candidate, as every vector source takes it.
     let mut vectors = PreparedVectorGroup::begin(&engine.vector_state).await;
@@ -101,6 +117,7 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     let mut mutation = spatial.mutation;
     source.writes.extend(mutation.take_writes()?);
     source.chain_finalizer(Box::new(mutation));
+    source.writes.extend(sparse.take_writes());
     #[cfg(not(target_arch = "wasm32"))]
     source.native_queues.extend(
         spatial
@@ -111,7 +128,10 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     // Lite on wasm keeps no spatial outbound queue.
     #[cfg(target_arch = "wasm32")]
     drop(spatial.queues);
-    source.with_publication(publications).execute().await?;
+    source
+        .with_publication((publications, sparse))
+        .execute()
+        .await?;
     Ok(truncated())
 }
 

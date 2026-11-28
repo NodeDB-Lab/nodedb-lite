@@ -39,11 +39,16 @@ async fn create(db: &NodeDbLite<ControlledStorage>) {
     .await;
 }
 
-/// The vector id of the row with primary key `id`.
+/// The id a vector search answers for the row with primary key `id`. The
+/// index keys the row by its storage identity, and the search maps it to
+/// the primary-key id, which the index never stores.
 fn row_id(db: &NodeDbLite<ControlledStorage>, id: i64) -> String {
-    db.strict
+    let stored = db
+        .strict
         .storage_id_for_key("items", &Value::Integer(id))
-        .unwrap()
+        .unwrap();
+    assert_ne!(stored, id.to_string());
+    id.to_string()
 }
 
 async fn stored(db: &NodeDbLite<ControlledStorage>, id: i64) -> bool {

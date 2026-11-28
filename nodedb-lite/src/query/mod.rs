@@ -29,6 +29,7 @@ pub(crate) mod physical_visitor;
 pub mod query_ops;
 pub(crate) mod scan_filter_convert;
 pub(crate) mod search_cut;
+pub(crate) mod sparse_writes;
 pub mod spatial_ops;
 mod statement_rows;
 #[cfg(test)]

@@ -239,16 +239,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         .await?;
 
         // ── Persist sparse-vector inverted indices ────────────────────────────
-        // Capture under the manager lock, then replace the complete checkpoint atomically.
-        let sparse_checkpoint = {
-            let sparse = self.sparse_state.manager.lock_or_recover();
-            crate::engine::sparse_vector::checkpoint::serialize_sparse(sparse.checkpoint_data())?
-        };
-        crate::engine::sparse_vector::checkpoint::write_serialized_sparse(
-            self.storage.as_ref(),
-            sparse_checkpoint,
-        )
-        .await?;
+        // Capture under the manager lock, then replace the complete checkpoint
+        // and retire the public source rows atomically.
+        self.write_sparse_checkpoint().await?;
 
         // ── Columnar: flush due memtables, purge versions, persist state ─────
         // Every columnar write keeps the version it ends as history. This

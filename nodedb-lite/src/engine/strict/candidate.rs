@@ -14,6 +14,20 @@ use super::key_validation::checked_row;
 use super::prepared::StrictCandidate;
 
 impl StrictCandidate {
+    /// The number of row changes the candidate staged.
+    pub(crate) fn change_count(&self) -> usize {
+        self.changes.len()
+    }
+
+    /// Whether a row change staged at position `from` or later changed the
+    /// row of document `document_id`.
+    pub(crate) fn changed_from(&self, from: usize, document_id: &str) -> bool {
+        self.changes
+            .iter()
+            .skip(from)
+            .any(|change| change.document_id == document_id)
+    }
+
     /// The current rows of the collection with the candidate's writes merged
     /// over the stored rows, in storage key order, as a published scan lists them.
     ///

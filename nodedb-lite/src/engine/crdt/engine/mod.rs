@@ -60,6 +60,7 @@ pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind, LocalRowWrite};
 pub use forget::ForgottenCollection;
 pub use lifecycle::TrackedImport;
 pub use prepared::PreparedCrdtUnit;
+pub(crate) use prepared::touch_mark;
 pub use prepared_native::CrdtListEdit;
 pub use prepared_persist::PreparedCrdtCommit;
 pub use row_write::CrdtUnitWrite;

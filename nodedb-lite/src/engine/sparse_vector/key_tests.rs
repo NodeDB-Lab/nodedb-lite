@@ -46,3 +46,18 @@ fn decoder_requires_exact_lengths_utf8_and_normalized_fields() {
     }
     assert!(matches!(decode_key(MARKER_KEY).unwrap(), StoredKey::Marker));
 }
+
+#[test]
+fn a_collection_prefix_selects_only_its_own_indexes() {
+    let prefix = collection_documents_prefix("a").unwrap();
+    for field in ["", "b", "b:c"] {
+        let key = SparseIndexKey::new("a", field).documents_key().unwrap();
+        assert!(key.starts_with(&prefix));
+    }
+    for (collection, field) in [("a:b", "c"), ("ab", "c"), ("", "a")] {
+        let key = SparseIndexKey::new(collection, field)
+            .documents_key()
+            .unwrap();
+        assert!(!key.starts_with(&prefix), "{collection:?}.{field:?}");
+    }
+}

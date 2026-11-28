@@ -13,10 +13,16 @@ use nodedb_types::Value;
 
 use super::index::{SparseHit, SparseInvertedIndex};
 use super::key::SparseIndexKey;
+use super::source_rows::SourceRows;
 
 /// Manages sparse inverted indexes for every `(collection, field)` pair.
 pub struct SparseVectorManager {
-    indices: HashMap<SparseIndexKey, SparseInvertedIndex>,
+    pub(super) indices: HashMap<SparseIndexKey, SparseInvertedIndex>,
+    /// The keys of the stored public source rows.
+    pub(super) sources: SourceRows,
+    /// The collections a prepared clear empties, with the number of
+    /// prepared clears of each.
+    pub(super) clearing: HashMap<String, usize>,
 }
 
 impl Default for SparseVectorManager {
@@ -30,6 +36,8 @@ impl SparseVectorManager {
     pub fn new() -> Self {
         Self {
             indices: HashMap::new(),
+            sources: SourceRows::default(),
+            clearing: HashMap::new(),
         }
     }
 

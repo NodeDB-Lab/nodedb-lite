@@ -40,6 +40,25 @@ impl<P: PreparedSourcePublication, Q: PreparedSourcePublication> PreparedSourceP
         self.1.abandon();
     }
 }
+/// An absent publication publishes nothing.
+impl<P: PreparedSourcePublication> PreparedSourcePublication for Option<P> {
+    fn publish(self) {
+        if let Some(publication) = self {
+            publication.publish();
+        }
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        match self {
+            Some(publication) => publication.abort(error),
+            None => error,
+        }
+    }
+    fn abandon(self) {
+        if let Some(publication) = self {
+            publication.abandon();
+        }
+    }
+}
 impl<P: PreparedSourcePublication> PreparedSourcePublication for Vec<P> {
     fn publish(self) {
         for publication in self {

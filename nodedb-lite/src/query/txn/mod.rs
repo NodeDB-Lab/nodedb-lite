@@ -9,6 +9,7 @@ pub(crate) mod graph;
 pub(crate) mod kv;
 pub(crate) mod routing;
 pub(crate) mod scope;
+pub(crate) mod sparse;
 pub(crate) mod stage;
 pub(crate) mod text;
 pub(crate) mod truncate;

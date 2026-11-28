@@ -16,22 +16,54 @@ use nodedb_types::error::NodeDbResult;
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Persist every rebuilt sparse index before partial source checkpoints can run.
     ///
-    /// A read-only `access` rebuilds in memory and writes no checkpoint.
+    /// The public source rows apply over the rebuilt documents when the
+    /// stored checkpoint state is not complete. A read-only `access`
+    /// rebuilds in memory and writes no checkpoint.
     pub(crate) async fn rebuild_sparse_checkpoint(&self, access: StoreAccess) -> NodeDbResult<()> {
         let _permit = self.fts_state.admit_exclusive().await?;
         self.rebuild_sparse_documents().await?;
+        if !crate::engine::sparse_vector::trust::is_complete(self.storage.as_ref()).await? {
+            let rows =
+                crate::engine::sparse_vector::source::read_all(self.storage.as_ref()).await?;
+            self.sparse_state
+                .manager
+                .lock_or_recover()
+                .apply_sources(rows);
+        }
         if !access.persists() {
             return Ok(());
+        }
+        self.write_sparse_checkpoint().await
+    }
+
+    /// Store the complete sparse checkpoint.
+    ///
+    /// While no source commit is fenced, the same batch removes every public
+    /// source row and marks the checkpoint complete. A fenced database keeps
+    /// its rows and the incomplete state, so its next open applies them. The
+    /// caller holds exclusive write admission.
+    pub(crate) async fn write_sparse_checkpoint(&self) -> NodeDbResult<()> {
+        let retire = self.fts_state.commits.check_available().is_ok();
+        let mut trailer = Vec::new();
+        if retire {
+            trailer =
+                crate::engine::sparse_vector::source::all_deletes(self.storage.as_ref()).await?;
+            trailer.push(crate::engine::sparse_vector::trust::complete_op()?);
         }
         let checkpoint = {
             let manager = self.sparse_state.manager.lock_or_recover();
             crate::engine::sparse_vector::checkpoint::serialize_sparse(manager.checkpoint_data())?
+                .with_trailer(trailer)
         };
         crate::engine::sparse_vector::checkpoint::write_serialized_sparse(
             self.storage.as_ref(),
             checkpoint,
         )
-        .await
+        .await?;
+        if retire {
+            self.sparse_state.manager.lock_or_recover().clear_sources();
+        }
+        Ok(())
     }
 
     pub(super) async fn rebuild_sparse_documents(&self) -> Result<(), LiteError> {

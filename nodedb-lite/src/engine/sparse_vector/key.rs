@@ -36,17 +36,27 @@ impl SparseIndexKey {
     }
 
     pub(super) fn documents_key(&self) -> NodeDbResult<Vec<u8>> {
-        let mut out = ROOT.to_vec();
-        out.push(1);
-        for part in [&self.collection, &self.field] {
-            let length = u32::try_from(part.len()).map_err(|_| {
-                NodeDbError::storage("sparse index identity exceeds the u32 key length limit")
-            })?;
-            out.extend_from_slice(&length.to_be_bytes());
-            out.extend_from_slice(part.as_bytes());
-        }
+        let mut out = collection_documents_prefix(&self.collection)?;
+        push_component(&mut out, &self.field)?;
         Ok(out)
     }
+}
+
+/// The prefix of the checkpoint blob key of every index of `collection`.
+pub(super) fn collection_documents_prefix(collection: &str) -> NodeDbResult<Vec<u8>> {
+    let mut out = ROOT.to_vec();
+    out.push(1);
+    push_component(&mut out, collection)?;
+    Ok(out)
+}
+
+fn push_component(out: &mut Vec<u8>, part: &str) -> NodeDbResult<()> {
+    let length = u32::try_from(part.len()).map_err(|_| {
+        NodeDbError::storage("sparse index identity exceeds the u32 key length limit")
+    })?;
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(part.as_bytes());
+    Ok(())
 }
 
 pub(super) enum StoredKey {

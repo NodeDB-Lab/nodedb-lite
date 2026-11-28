@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use loro::LoroValue;
 use nodedb_crdt::CrdtState;
@@ -15,6 +15,19 @@ use crate::error::LiteError;
 use super::row_write::CrdtUnitWrite;
 use super::types::{CrdtEngine, PendingDelta};
 
+/// The order of every row touch of every candidate in this process.
+static TOUCHES: AtomicU64 = AtomicU64::new(0);
+
+/// The current touch mark. Every row touch staged after it carries a
+/// greater mark.
+pub(crate) fn touch_mark() -> u64 {
+    TOUCHES.load(Ordering::SeqCst)
+}
+
+fn next_touch() -> u64 {
+    TOUCHES.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+}
+
 /// An unpublished native collection fork. Dropping it releases content exclusion.
 #[must_use]
 pub struct PreparedCrdtUnit {
@@ -24,6 +37,8 @@ pub struct PreparedCrdtUnit {
     pub(super) memory: ScopedMemory,
     pub(super) reservations: Vec<ReservationToken>,
     pub(super) rows: BTreeMap<String, Option<LoroValue>>,
+    /// The touch mark of the last staged write of each touched row.
+    pub(super) touched_at: BTreeMap<String, u64>,
     pub(super) pending: Vec<PendingDelta>,
     pub(super) live_ids: BTreeSet<String>,
     pub(super) sync: bool,
@@ -108,8 +123,14 @@ impl PreparedCrdtUnit {
         } else {
             self.live_ids.remove(&id);
         }
+        self.touched_at.insert(id.clone(), next_touch());
         self.rows.insert(id, body);
         Ok(())
+    }
+
+    /// Whether a write staged after touch mark `mark` touched row `id`.
+    pub(crate) fn touched_after(&self, id: &str, mark: u64) -> bool {
+        self.touched_at.get(id).is_some_and(|at| *at > mark)
     }
 
     pub(super) fn check_valid(&self) -> Result<(), LiteError> {
@@ -211,6 +232,7 @@ impl CrdtEngine {
             memory,
             reservations: vec![reservation],
             rows: BTreeMap::new(),
+            touched_at: BTreeMap::new(),
             pending: Vec::new(),
             live_ids: self.live_ids.get(collection).cloned().unwrap_or_default(),
             sync: sync && !self.local_only,

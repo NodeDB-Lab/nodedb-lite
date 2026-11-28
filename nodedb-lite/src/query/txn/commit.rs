@@ -4,31 +4,37 @@
 //!
 //! The schemaless document candidates, the strict candidates, the
 //! columnar-family candidates, the KV buffer, the staged vector changes,
-//! the truncate markers and the edge writes merge into one owned source
-//! commit. It persists under one receipt, and every engine publishes after
-//! it.
+//! the truncate markers, the edge writes and the public sparse writes merge
+//! into one owned source commit. It persists under one receipt, and every
+//! engine publishes after it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use nodedb_mem::{EngineId, ScopedMemory};
 use nodedb_types::{DatabaseId, TenantId};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::prepared::{PreparedSpatialMutation, SpatialStep};
+use crate::engine::strict::prepared::StrictCandidate;
 use crate::engine::vector::VectorIndexKey;
-use crate::engine::vector::prepared_source::PreparedVectorGroup;
+use crate::engine::vector::prepared_source::{PreparedVectorGroup, VectorPreparationLease};
 use crate::error::LiteError;
+use crate::query::document_ops::history_writes::HistoryWrite;
+use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::document_ops::source_commit::{OwnedSourceCommit, prepare_columnar_commit};
 use crate::query::document_ops::unit::{BlockStrict, prepare_block_strict};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::AnyPublication;
 
-use super::block::BlockState;
-use super::graph::GraphCommit;
-use super::kv::prepare_kv_commit;
+use super::block::{BlockState, StagedColumnar};
+use super::graph::{GraphCommit, StagedGraph};
+use super::kv::{StagedKv, prepare_kv_commit};
 use super::truncate::commit::Retired;
+use super::truncate::marker::TruncateMarker;
 use super::vector::StagedVectors;
 
 /// Publish everything `staged` holds in one storage batch under one receipt.
@@ -39,6 +45,10 @@ use super::vector::StagedVectors;
 /// The parts prepare in lock order. The block holds the KV write-order
 /// lock, the bitemporal build guard, the DDL guard and any vector lease.
 /// The index row lock follows, then the KV source gate.
+///
+/// The parts join the batch in a fixed order: documents, KV, strict,
+/// columnar, vector-primary, truncates, graph, spatial, the vector group,
+/// then sparse. Their publications and finalizers run in that order.
 pub(super) async fn publish<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
@@ -57,21 +67,120 @@ pub(super) async fn publish<S: StorageEngine>(
         truncates,
         graph,
         spatial,
+        sparse,
     } = staged;
     // Every write of the block begins the history write first.
     let Some(mut history) = history else {
         return Ok(());
     };
+    // The sparse clear of each truncated collection prepares before the
+    // derived changes, so the block's later rows keep no earlier entry.
+    let sparse_clear = super::truncate::commit::prepare_sparse_clear(engine, &truncates).await?;
+    // A document write staged after a public sparse write of the same
+    // document drops it, before the candidates leave for the batch.
+    let sparse = super::sparse::later_than_documents(
+        engine,
+        sparse,
+        &super::sparse::DocumentCandidates {
+            history: &history,
+            strict: &strict,
+            columnar: &columnar,
+        },
+    )?;
+    let mut block = prepare_documents(engine, permit, &mut history, &valid_times).await?;
+    let ordinal = history.ordinal();
+    let rows = RowParts {
+        index_rows,
+        strict,
+        kv,
+        vector_lease,
+    };
+    let mut group = join_kv_and_strict(engine, permit, &mut block, rows).await?;
+    let retired = join_columnar(engine, permit, &mut block, columnar).await?;
+    if let Some(group) = group.as_mut() {
+        block.changed |= stage_vector_primary(engine, &mut block.merged, group, vectors).await?;
+    }
+    let overlays = OverlayParts {
+        ordinal,
+        truncates: &truncates,
+        sparse_clear,
+        graph,
+        spatial,
+    };
+    join_overlays(engine, &mut block, overlays).await?;
+    if let Some(group) = group {
+        join_vector_group(&mut block, group);
+    }
+    if !sparse.is_empty() {
+        // The live indexes take the block's sparse writes once the batch
+        // commits, after its truncates and derived changes publish.
+        super::sparse::join(engine, &mut block.merged, ordinal, sparse)?;
+        block.changed = true;
+    }
+    if !block.changed {
+        return Ok(());
+    }
+    let result = block.merged.execute().await;
+    // The history write keeps the block's guards until the batch resolves.
+    drop(history);
+    drop(kv_order);
+    result?;
+    super::truncate::commit::finish(engine, &truncates, retired).await
+}
+
+/// The one commit every part of a block joins, and whether a part changed.
+struct Assembly<S: StorageEngine> {
+    merged: OwnedSourceCommit<S, Vec<AnyPublication>>,
+    changed: bool,
+}
+
+/// Prepare the block's schemaless documents as the commit the other parts
+/// join. A block with no document change starts from an empty commit.
+async fn prepare_documents<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    history: &mut HistoryWrite,
+    valid_times: &HashMap<String, RowValidTimes>,
+) -> Result<Assembly<S>, LiteError> {
     let intervals = valid_times
         .iter()
         .map(|(collection, times)| (collection.clone(), times.intervals().clone()))
         .collect();
     let documents = history.prepare_block(engine, &intervals).await?;
-    let mut changed = documents.is_some();
-    let mut merged = match documents {
+    let changed = documents.is_some();
+    let merged = match documents {
         Some(commit) => commit.with_publication(Vec::new()),
         None => empty_commit(engine, permit),
     };
+    Ok(Assembly { merged, changed })
+}
+
+/// The block parts that prepare under the index row lock.
+struct RowParts {
+    /// The index row lock the block holds, if any.
+    index_rows: Option<OwnedMutexGuard<()>>,
+    strict: BTreeMap<String, StrictCandidate>,
+    kv: BTreeMap<String, StagedKv>,
+    vector_lease: Option<VectorPreparationLease>,
+}
+
+/// Join the block's KV and strict writes to `block`, under the index row
+/// lock. Returns the vector group the strict rows stage their vectors into.
+///
+/// The row lock is taken before the KV part prepares. The vector group is
+/// built after the KV part and before the strict part.
+async fn join_kv_and_strict<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    block: &mut Assembly<S>,
+    parts: RowParts,
+) -> Result<Option<PreparedVectorGroup<S>>, LiteError> {
+    let RowParts {
+        index_rows,
+        strict,
+        kv,
+        vector_lease,
+    } = parts;
     let rows = match index_rows {
         Some(rows) => Some(rows),
         None if !strict.is_empty() || !kv.is_empty() => {
@@ -80,25 +189,37 @@ pub(super) async fn publish<S: StorageEngine>(
         None => None,
     };
     for commit in prepare_kv_commit(engine, permit, kv).await? {
-        merged.absorb_source(commit)?;
-        changed = true;
+        block.merged.absorb_source(commit)?;
+        block.changed = true;
     }
     let mut group =
         vector_lease.map(|lease| PreparedVectorGroup::with_lease(&engine.vector_state, lease));
     if let Some(rows) = rows {
         if strict.is_empty() {
-            merged.retained_guards.push(Box::new(rows));
+            block.merged.retained_guards.push(Box::new(rows));
         } else {
             match prepare_block_strict(engine, permit, strict, rows, group.as_mut()).await? {
                 BlockStrict::Changed(commit) => {
-                    merged.absorb_source(*commit)?;
-                    changed = true;
+                    block.merged.absorb_source(*commit)?;
+                    block.changed = true;
                 }
                 // The KV part publishes index entries under the same lock.
-                BlockStrict::Unchanged(rows) => merged.retained_guards.push(Box::new(rows)),
+                BlockStrict::Unchanged(rows) => block.merged.retained_guards.push(Box::new(rows)),
             }
         }
     }
+    Ok(group)
+}
+
+/// Join every changed columnar-family candidate to `block`. Returns the
+/// segments the block's truncates retired, for removal once the batch is
+/// durable.
+async fn join_columnar<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    block: &mut Assembly<S>,
+    columnar: BTreeMap<String, StagedColumnar>,
+) -> Result<Vec<Retired>, LiteError> {
     let mut retired = Vec::new();
     for (collection, staged) in columnar {
         if !staged.changed {
@@ -121,25 +242,58 @@ pub(super) async fn publish<S: StorageEngine>(
             Vec::new(),
         )
         .await?;
-        merged.absorb_source(commit)?;
-        changed = true;
+        block.merged.absorb_source(commit)?;
+        block.changed = true;
     }
-    if let Some(group) = group.as_mut() {
-        changed |= stage_vector_primary(engine, &mut merged, group, vectors).await?;
-    }
+    Ok(retired)
+}
+
+/// The block's truncates and overlay writes.
+struct OverlayParts<'a> {
+    /// The ordinal of the block's history write.
+    ordinal: i64,
+    truncates: &'a BTreeMap<String, TruncateMarker>,
+    /// The sparse clear of each truncated collection.
+    sparse_clear: Option<PreparedSparseClear>,
+    graph: StagedGraph,
+    spatial: Vec<SpatialStep>,
+}
+
+/// Join the block's truncates, then its edge writes, then its spatial
+/// writes to `block`. The spatial part publishes after the truncates clear
+/// their R-trees.
+async fn join_overlays<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    block: &mut Assembly<S>,
+    overlays: OverlayParts<'_>,
+) -> Result<(), LiteError> {
+    let OverlayParts {
+        ordinal,
+        truncates,
+        sparse_clear,
+        graph,
+        spatial,
+    } = overlays;
     let mut removed = Vec::new();
     if !truncates.is_empty() {
         // A truncate stores no text history, so its ended text lives until the purge.
-        let stamp = crate::engine::fts::manager::TextStamp::transient(history.ordinal());
-        removed = super::truncate::commit::prepare(engine, &mut merged, &truncates, stamp).await?;
-        changed = true;
+        let stamp = crate::engine::fts::manager::TextStamp::transient(ordinal);
+        removed = super::truncate::commit::prepare(
+            engine,
+            &mut block.merged,
+            truncates,
+            stamp,
+            sparse_clear,
+        )
+        .await?;
+        block.changed = true;
     }
     if !graph.is_empty() {
         // The live CSR takes the block's edge writes once the batch commits.
         let GraphCommit { writes, steps } = graph.prepare_commit(engine).await?;
-        merged.writes.extend(writes);
-        merged.chain_finalizer(steps);
-        changed = true;
+        block.merged.writes.extend(writes);
+        block.merged.chain_finalizer(steps);
+        block.changed = true;
     }
     if !spatial.is_empty() || !removed.is_empty() {
         // The live R-trees take the block's spatial writes once the batch
@@ -150,34 +304,29 @@ pub(super) async fn publish<S: StorageEngine>(
             .map(|(collection, _)| collection.as_str())
             .collect();
         let staged = StagedSpatial {
-            ordinal: history.ordinal(),
+            ordinal,
             cleared: &cleared,
             removed,
             steps: spatial,
         };
-        stage_spatial(engine, &mut merged, staged).await?;
-        changed = true;
+        stage_spatial(engine, &mut block.merged, staged).await?;
+        block.changed = true;
     }
-    if let Some(group) = group {
-        let (writes, sources, lease) = group.into_parts();
-        if !sources.is_empty() {
-            changed = true;
-        }
-        merged.writes.extend(writes);
-        // The live graphs change only after the batch commits.
-        let publications = merged.publication.get_or_insert_with(Vec::new);
-        publications.extend(sources.into_iter().map(AnyPublication::new));
-        merged.retained_guards.push(Box::new(lease));
+    Ok(())
+}
+
+/// Join the vector group's writes and publications to `block`. The commit
+/// keeps the group's lease until the batch resolves.
+fn join_vector_group<S: StorageEngine>(block: &mut Assembly<S>, group: PreparedVectorGroup<S>) {
+    let (writes, sources, lease) = group.into_parts();
+    if !sources.is_empty() {
+        block.changed = true;
     }
-    if !changed {
-        return Ok(());
-    }
-    let result = merged.execute().await;
-    // The history write keeps the block's guards until the batch resolves.
-    drop(history);
-    drop(kv_order);
-    result?;
-    super::truncate::commit::finish(engine, &truncates, retired).await
+    block.merged.writes.extend(writes);
+    // The live graphs change only after the batch commits.
+    let publications = block.merged.publication.get_or_insert_with(Vec::new);
+    publications.extend(sources.into_iter().map(AnyPublication::new));
+    block.merged.retained_guards.push(Box::new(lease));
 }
 
 /// Prepare the staged changes of every vector-primary index into `group`,

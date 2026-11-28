@@ -44,36 +44,50 @@ pub(crate) async fn native_text_allowed_ids<S: StorageEngine>(
     Ok(None)
 }
 
-/// Hydrate native hits through exact storage identities, then derive public display labels.
-pub(crate) async fn hydrate_native_text_hits<S: StorageEngine>(
+/// One native row a hit names: its public id and its public fields.
+pub(crate) struct NativeRow {
+    /// The row's primary-key cells, as every read of the row shows them.
+    pub(crate) id: String,
+    /// The row's public fields, by column name.
+    pub(crate) fields: std::collections::HashMap<String, Value>,
+}
+
+/// The native row each of `ids` names, in order.
+///
+/// An index of a strict or columnar collection keys each row by its exact
+/// storage identity. `None` stands in place of an id that is no storage
+/// identity or names no stored row. `Ok(None)` answers a collection neither
+/// the strict nor the columnar engine holds: its ids are public already.
+pub(crate) async fn native_rows<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
-    hits: &mut [nodedb_types::result::SearchResult],
-) -> Result<(), LiteError> {
+    ids: &[String],
+) -> Result<Option<Vec<Option<NativeRow>>>, LiteError> {
+    let is_identity = |id: &str| crate::index::key::key_of_doc_id(id).is_some();
     if let Some(schema) = engine.strict.schema(collection) {
-        for hit in hits {
-            let values = engine
-                .strict
-                .row_by_doc_id(collection, &hit.id)
-                .await?
-                .ok_or_else(|| LiteError::Storage {
-                    detail: format!(
-                        "text hit '{}' in strict collection '{collection}' has no source row",
-                        hit.id
-                    ),
-                })?;
-            hit.id = row_id(&schema.columns, &values);
-            hit.metadata = schema
-                .columns
-                .iter()
-                .zip(values)
-                .map(|(column, value)| (column.name.clone(), value))
-                .collect();
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let values = if is_identity(id) {
+                engine.strict.row_by_doc_id(collection, id).await?
+            } else {
+                None
+            };
+            rows.push(values.map(|values| {
+                NativeRow {
+                    id: row_id(&schema.columns, &values),
+                    fields: schema
+                        .columns
+                        .iter()
+                        .zip(values)
+                        .map(|(column, value)| (column.name.clone(), value))
+                        .collect(),
+                }
+            }));
         }
-        return Ok(());
+        return Ok(Some(rows));
     }
     let Some(schema) = engine.columnar.schema(collection)? else {
-        return Ok(());
+        return Ok(None);
     };
     let descriptor =
         crate::nodedb::collection::identity::load_descriptor(engine.storage.as_ref(), collection)
@@ -81,28 +95,158 @@ pub(crate) async fn hydrate_native_text_hits<S: StorageEngine>(
     let private = descriptor.as_ref().and_then(|descriptor| {
         crate::nodedb::collection::identity::private_storage_index(descriptor, &schema)
     });
-    for hit in hits {
-        let values = engine
-            .columnar
-            .get_by_storage_id(collection, &hit.id)
-            .await?
-            .ok_or_else(|| LiteError::Storage {
-                detail: format!(
-                    "text hit '{}' in columnar collection '{collection}' has no source row",
-                    hit.id
-                ),
-            })?;
-        hit.id = row_id(&schema.columns, &values);
-        hit.metadata = schema
-            .columns
-            .iter()
-            .zip(values)
-            .enumerate()
-            .filter(|(index, _)| Some(*index) != private)
-            .map(|(_, (column, value))| (column.name.clone(), value))
-            .collect();
+    let mut rows = Vec::with_capacity(ids.len());
+    for id in ids {
+        let values = if is_identity(id) {
+            engine.columnar.get_by_storage_id(collection, id).await?
+        } else {
+            None
+        };
+        rows.push(values.map(|values| {
+            NativeRow {
+                id: row_id(&schema.columns, &values),
+                fields: schema
+                    .columns
+                    .iter()
+                    .zip(values)
+                    .enumerate()
+                    .filter(|(index, _)| Some(*index) != private)
+                    .map(|(_, (column, value))| (column.name.clone(), value))
+                    .collect(),
+            }
+        }));
+    }
+    Ok(Some(rows))
+}
+
+/// The stored fields of every row the vector index `key` of `collection`
+/// holds, by storage identity, for a metadata-filtered vector search.
+/// `None` for a collection neither the strict nor the columnar engine holds:
+/// its rows are CRDT documents.
+pub(crate) async fn native_index_fields<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    key: &crate::engine::vector::VectorIndexKey,
+    collection: &str,
+) -> Result<Option<crate::engine::vector::search::NativeFields>, LiteError> {
+    use crate::nodedb::lock_ext::LockExt;
+
+    if engine.strict.schema(collection).is_none() && engine.columnar.schema(collection)?.is_none() {
+        return Ok(None);
+    }
+    let ids: Vec<String> = engine
+        .vector_state
+        .vector_id_map
+        .lock_or_recover()
+        .index(key)
+        .map(|ids| ids.iter().map(|(id, _)| id.to_owned()).collect())
+        .unwrap_or_default();
+    let Some(rows) = native_rows(engine, collection, &ids).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        ids.into_iter()
+            .zip(rows)
+            .filter_map(|(id, row)| row.map(|row| (id, row.fields)))
+            .collect(),
+    ))
+}
+
+/// Hydrate native hits through exact storage identities, then derive public display labels.
+pub(crate) async fn hydrate_native_text_hits<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    hits: &mut [nodedb_types::result::SearchResult],
+) -> Result<(), LiteError> {
+    let ids: Vec<String> = hits.iter().map(|hit| hit.id.clone()).collect();
+    let Some(rows) = native_rows(engine, collection, &ids).await? else {
+        return Ok(());
+    };
+    for (hit, row) in hits.iter_mut().zip(rows) {
+        let row = row.ok_or_else(|| LiteError::Storage {
+            detail: format!(
+                "text hit '{}' in native collection '{collection}' has no source row",
+                hit.id
+            ),
+        })?;
+        hit.id = row.id;
+        hit.metadata = row.fields;
     }
     Ok(())
+}
+
+/// Replace each storage identity of `ids` in `collection` with the public
+/// id of the row it names, for a search's result boundary.
+///
+/// The stored keys stay storage identities. An id that names no row stays
+/// as it is: an explicit sparse or vector write names any id. A read inside
+/// a transaction block that wrote the collection names the block's rows.
+pub(crate) async fn publish_native_ids<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    ids: &mut [String],
+) -> Result<(), LiteError> {
+    if let Some(staged) = staged_public_ids(engine, collection).await? {
+        for id in ids.iter_mut() {
+            if let Some(public) = staged.get(id.as_str()) {
+                *id = public.clone();
+            }
+        }
+        return Ok(());
+    }
+    let Some(rows) = native_rows(engine, collection, ids).await? else {
+        return Ok(());
+    };
+    for (id, row) in ids.iter_mut().zip(rows) {
+        if let Some(row) = row {
+            *id = row.id;
+        }
+    }
+    Ok(())
+}
+
+/// The public id of every row of `collection` by storage identity, with the
+/// writes of the transaction block in scope merged. `None` when no block in
+/// scope wrote the collection.
+async fn staged_public_ids<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+) -> Result<Option<std::collections::HashMap<String, String>>, LiteError> {
+    let Some(block) = crate::query::txn::scope::scoped_block() else {
+        return Ok(None);
+    };
+    if let Some(schema) = engine.strict.schema(collection) {
+        let Some(rows) = block
+            .strict_rows(engine.storage.as_ref(), collection)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut ids = std::collections::HashMap::with_capacity(rows.len());
+        for values in rows {
+            ids.insert(
+                engine.strict.storage_id_for_row(collection, &values)?,
+                row_id(&schema.columns, &values),
+            );
+        }
+        return Ok(Some(ids));
+    }
+    let Some(schema) = engine.columnar.schema(collection)? else {
+        return Ok(None);
+    };
+    let Some(rows) = block
+        .columnar_rows(engine.storage.as_ref(), collection)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let mut ids = std::collections::HashMap::with_capacity(rows.len());
+    for values in rows {
+        ids.insert(
+            engine.columnar.storage_id_for_row(collection, &values)?,
+            row_id(&schema.columns, &values),
+        );
+    }
+    Ok(Some(ids))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

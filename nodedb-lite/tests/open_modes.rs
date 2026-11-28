@@ -341,7 +341,14 @@ async fn every_write_on_a_read_only_database_returns_read_only() {
         (
             "sparse_insert",
             db.sparse_insert("notes", "terms", "n1", &[(1, 1.0)])
+                .await
                 .expect_err("sparse_insert"),
+        ),
+        (
+            "sparse_delete",
+            db.sparse_delete("notes", "terms", "n1")
+                .await
+                .expect_err("sparse_delete"),
         ),
         (
             "snapshot_to",

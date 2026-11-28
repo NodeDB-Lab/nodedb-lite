@@ -223,6 +223,8 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
                     metadata: None,
                     exclude_fields: &[],
                     prefilter_bitmap: prefilter_bitmap.as_ref(),
+                    // The statement judges each hit by its rows itself.
+                    native_fields: None,
                 },
                 tuning: AnnTuning {
                     options: Some(&ann_options),

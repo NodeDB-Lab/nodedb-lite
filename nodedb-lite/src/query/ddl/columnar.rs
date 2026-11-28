@@ -107,12 +107,29 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     /// Handle: DROP COLLECTION <name> (for columnar collections).
+    ///
+    /// The drop runs under write admission. The collection's sparse entries
+    /// with their source rows leave in the catalog removal's batch.
     pub(in crate::query) async fn handle_drop_columnar(
         &self,
         name: &str,
     ) -> Result<QueryResult, LiteError> {
-        self.columnar.drop_collection(name).await?;
-        self.remove_engine_collection_meta(name).await?;
+        let guard = self.fts_state.admit_mutation().await?;
+        let result = async {
+            let mut sparse = crate::engine::sparse_vector::clear::PreparedSparseClear::prepare(
+                &self.sparse_state,
+                self.storage.as_ref(),
+                &[name],
+            )
+            .await?;
+            let writes = sparse.take_writes();
+            self.columnar
+                .drop_collection_with(name, writes, sparse)
+                .await?;
+            self.remove_engine_collection_meta(name).await
+        }
+        .await;
+        guard.finish(result)?;
 
         Ok(QueryResult {
             columns: vec!["result".into()],

@@ -23,7 +23,10 @@ mod columnar;
 #[path = "text_index_hydration.rs"]
 mod hydration;
 pub(crate) use columnar::prepare_columnar_derived_publication;
-pub(crate) use hydration::{hydrate_native_text_hits, native_text_allowed_ids};
+pub(crate) use hydration::{
+    NativeRow, hydrate_native_text_hits, native_index_fields, native_rows, native_text_allowed_ids,
+    publish_native_ids,
+};
 
 pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
@@ -42,6 +45,11 @@ pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
 impl<S: StorageEngine> PreparedDerivedPublication<S> {
     pub(crate) fn take_writes(&mut self) -> Vec<crate::storage::engine::WriteOp> {
         std::mem::take(&mut self.writes)
+    }
+
+    /// Commit `writes` after this publication's own writes in the batch.
+    pub(crate) fn append_writes(&mut self, writes: Vec<crate::storage::engine::WriteOp>) {
+        self.writes.extend(writes);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -4,6 +4,10 @@
 //! - CONVERT COLLECTION <name> TO strict (<col_defs>)
 //! - CONVERT COLLECTION <name> TO columnar (<col_defs>)
 //! - CONVERT COLLECTION <name> TO document
+//!
+//! Each conversion gives the rows new ids. Their sparse entries move with
+//! them: one batch replaces every sparse entry of the collection with the
+//! entries the converted rows derive.
 
 use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema, StrictSchema};
 use nodedb_types::result::QueryResult;
@@ -11,11 +15,15 @@ use nodedb_types::value::Value;
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::manager::TextStamp;
+use crate::engine::sparse_vector::clear::PreparedSparseReplacement;
+use crate::engine::strict::prepared::public_row;
 use crate::error::LiteError;
 use crate::index::IndexEngine;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::sparse_writes::replace_collection_entries;
 use crate::storage::engine::StorageEngine;
+use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::schema::{conversion_refused, document_to_row, parse_convert_sql};
 use crate::nodedb::convert::value_to_loro;
@@ -113,8 +121,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
 
         // Drop the old schemaless documents in one durable commit, so the
-        // documents are either all rows now or all still documents.
-        let cleared = HistoryWrite::commit_clear(self, permit, source_name).await;
+        // documents are either all rows now or all still documents. The
+        // same commit moves the sparse entries to the row ids.
+        let ids = inserted
+            .iter()
+            .map(|values| self.strict.storage_id_for_row(source_name, values))
+            .collect::<Result<Vec<_>, LiteError>>()?;
+        let sparse_rows: Vec<(&str, Option<Value>)> = ids
+            .iter()
+            .zip(&inserted)
+            .map(|(id, values)| (id.as_str(), Some(public_row(&target_schema, values))))
+            .collect();
+        let cleared = HistoryWrite::commit_clear(self, permit, source_name, &sparse_rows).await;
         if let Err(e) = cleared {
             self.strict.drop_collection(source_name).await?;
             self.restore_indexes(source_name, IndexEngine::Document)
@@ -232,6 +250,31 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 ));
             }
         }
+
+        // The sparse entries follow the rows to their row ids. A plain
+        // columnar collection keeps every column public.
+        let schema = self
+            .columnar
+            .schema(source_name)?
+            .ok_or_else(|| LiteError::collection_not_found("columnar", source_name))?;
+        let ids = rows
+            .iter()
+            .map(|row| self.columnar.storage_id_for_row(source_name, row))
+            .collect::<Result<Vec<_>, LiteError>>()?;
+        let sparse_rows: Vec<(&str, Option<Value>)> = ids
+            .iter()
+            .zip(&rows)
+            .map(|(id, row)| {
+                let fields = schema
+                    .columns
+                    .iter()
+                    .zip(row)
+                    .map(|(column, value)| (column.name.clone(), value.clone()))
+                    .collect();
+                (id.as_str(), Some(Value::Object(fields)))
+            })
+            .collect();
+        replace_collection_entries(self, source_name, &sparse_rows).await?;
 
         self.register_columnar_collection(source_name);
 
@@ -353,8 +396,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 return Err(e);
             }
 
-            // Drop the strict collection.
-            self.strict.drop_collection(source_name).await?;
+            // Drop the strict collection. The same batch moves the sparse
+            // entries to the document ids.
+            let sparse_rows: Vec<(&str, Option<Value>)> = written
+                .iter()
+                .zip(&rows)
+                .map(|(id, values)| (id.as_str(), Some(public_row(&schema, values))))
+                .collect();
+            self.drop_strict_replacing_sparse(source_name, &sparse_rows)
+                .await?;
 
             // The rows are documents: the commit indexed their text
             // under the new document ids, so the text under each strict
@@ -381,5 +431,36 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             rows_affected: converted,
             command: None,
         })
+    }
+
+    /// Drop the strict collection `name` and replace its sparse entries with
+    /// the entries `sparse_rows` derive, in one durable batch. The strict
+    /// engine forgets the collection once the batch commits.
+    async fn drop_strict_replacing_sparse(
+        &self,
+        name: &str,
+        sparse_rows: &[(&str, Option<Value>)],
+    ) -> Result<(), LiteError> {
+        let mut sparse = PreparedSparseReplacement::prepare(
+            &self.sparse_state,
+            self.storage.as_ref(),
+            name,
+            sparse_rows,
+        )
+        .await?;
+        let mut writes = self.strict.drop_ops(name).await?;
+        writes.extend(sparse.take_writes());
+        OwnedPreparedSource {
+            storage: std::sync::Arc::clone(&self.storage),
+            registry: std::sync::Arc::clone(&self.fts_state.commits),
+            writes,
+            publication: sparse,
+            #[cfg(not(target_arch = "wasm32"))]
+            queues: Vec::new(),
+            guards: Vec::new(),
+        }
+        .execute()
+        .await?;
+        self.strict.forget_collection(name)
     }
 }

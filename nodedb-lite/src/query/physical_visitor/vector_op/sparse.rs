@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::physical_visitor::adapter::LitePhysicalFut;
@@ -10,6 +11,7 @@ use nodedb_physical::physical_plan::VectorOp;
 
 pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
+    permit: Option<&'a TextMutationPermit>,
     op: &VectorOp,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     match op {
@@ -20,6 +22,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             entries,
         } => sparse_insert(
             engine,
+            permit,
             collection.as_str().to_string(),
             field_name.clone(),
             doc_id.clone(),
@@ -51,6 +54,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             doc_id,
         } => Ok(sparse_delete(
             engine,
+            permit,
             collection.as_str().to_string(),
             field_name.clone(),
             doc_id.clone(),

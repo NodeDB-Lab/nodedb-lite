@@ -77,8 +77,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// nor the columnar engine holds: a schemaless document or key-value
     /// collection.
     ///
-    /// Clears the collection's CRDT state and key-value rows, drops its
-    /// secondary, sorted and text indexes and removes the persisted
+    /// Clears the collection's CRDT state, sparse entries and key-value rows,
+    /// drops its secondary, sorted and text indexes and removes the persisted
     /// metadata — the same steps the programmatic `drop_collection`
     /// performs, so the SQL and API paths leave the store in the same state.
     pub(in crate::query) async fn handle_drop_document(
@@ -94,6 +94,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 self,
                 guard.permit(),
                 name,
+                &[],
             )
             .await
             .map_err(|e| LiteError::Query(e.to_string()))?;

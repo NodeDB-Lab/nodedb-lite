@@ -3,8 +3,8 @@
 //!
 //! Lite keeps plain, timeseries, and spatial collections in the columnar
 //! engine under a profile, so one clear serves all three: the columnar
-//! rows and segments, every R-tree entry the collection owns, and every
-//! sample the timeseries metric engine holds under the same name.
+//! rows and segments, every R-tree and sparse entry the collection owns,
+//! and every sample the timeseries metric engine holds under the same name.
 
 use nodedb_types::result::QueryResult;
 
