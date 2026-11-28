@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+use std::collections::HashMap;
+
 use nodedb_types::columnar::{ColumnDef, StrictSchema};
 use nodedb_types::value::Value;
 
@@ -49,37 +51,82 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .collect()
     }
 
-    /// Read rows from any source (CRDT or strict) as Vec<Value>.
-    pub(in crate::query::ddl::convert) async fn read_source_rows(
+    /// Read the rows of `collection` from the CRDT store, else from the
+    /// strict store, under `target_columns`. Each value lands in the target
+    /// column of its field's name. A field no target column names drops.
+    pub(in crate::query::ddl::convert) async fn read_convert_source(
         &self,
         collection: &str,
         target_columns: &[ColumnDef],
-    ) -> Result<Vec<Vec<Value>>, LiteError> {
-        // Try CRDT first.
+    ) -> Result<ConvertSource, LiteError> {
         {
             let crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            let ids = crdt.list_ids(collection);
-            if !ids.is_empty() {
-                return ids
-                    .iter()
-                    .filter_map(|id| {
-                        crdt.read(collection, id).map(|loro_val| {
-                            let doc =
-                                crate::nodedb::convert::loro_value_to_document(id, &loro_val)?;
-                            Ok(document_to_row(&doc.fields, target_columns))
-                        })
-                    })
-                    .collect();
+            let listed = crdt.list_ids(collection);
+            if !listed.is_empty() {
+                let mut ids = Vec::with_capacity(listed.len());
+                let mut rows = Vec::with_capacity(listed.len());
+                for id in listed {
+                    let Some(loro_val) = crdt.read(collection, &id) else {
+                        continue;
+                    };
+                    let doc = crate::nodedb::convert::loro_value_to_document(&id, &loro_val)?;
+                    rows.push(document_to_row(&doc.fields, target_columns));
+                    ids.push(id);
+                }
+                return Ok(ConvertSource {
+                    kind: SourceKind::Schemaless,
+                    ids,
+                    rows,
+                });
             }
         }
 
-        // Try strict.
         if let Some(schema) = self.strict.schema(collection) {
-            return self.decode_strict_rows(collection, &schema).await;
+            let stored = self.decode_strict_rows(collection, &schema).await?;
+            let ids = stored
+                .iter()
+                .map(|values| self.strict.storage_id_for_row(collection, values))
+                .collect::<Result<Vec<_>, LiteError>>()?;
+            let rows = stored
+                .iter()
+                .map(|values| {
+                    let fields: HashMap<String, Value> = schema
+                        .columns
+                        .iter()
+                        .zip(values)
+                        .map(|(column, value)| (column.name.clone(), value.clone()))
+                        .collect();
+                    document_to_row(&fields, target_columns)
+                })
+                .collect();
+            return Ok(ConvertSource {
+                kind: SourceKind::Strict,
+                ids,
+                rows,
+            });
         }
 
         Err(LiteError::Query(format!(
             "collection '{collection}' not found in any storage mode"
         )))
     }
+}
+
+/// The store a converted collection's rows come from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::query::ddl::convert) enum SourceKind {
+    /// Schemaless documents in the CRDT store.
+    Schemaless,
+    /// Rows of the strict store.
+    Strict,
+}
+
+/// The rows of a collection a conversion moves, as its source store holds them.
+pub(in crate::query::ddl::convert) struct ConvertSource {
+    pub(in crate::query::ddl::convert) kind: SourceKind,
+    /// The id each row's derived entries carry, in row order: the document
+    /// id, or the strict storage id.
+    pub(in crate::query::ddl::convert) ids: Vec<String>,
+    /// Each row under the target columns.
+    pub(in crate::query::ddl::convert) rows: Vec<Vec<Value>>,
 }

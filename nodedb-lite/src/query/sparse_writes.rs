@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Public sparse writes: insert and delete outside a document, and the
-//! replacement of a converted collection's entries.
+//! Public sparse writes: insert and delete outside a document.
 //!
 //! A sparse write is a durable source write. Its source row and the
 //! incomplete checkpoint state commit in one batch. The live index takes
@@ -10,10 +9,7 @@
 
 use std::sync::Arc;
 
-use nodedb_types::Value;
-
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::sparse_vector::clear::PreparedSparseReplacement;
 use crate::engine::sparse_vector::mutation::{PreparedSparseMutation, SparseStep};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -72,40 +68,6 @@ pub(crate) async fn write_sparse_admitted<S: StorageEngine>(
             guard.finish(result)
         }
     }
-}
-
-/// Replace every sparse entry of `collection` with the entries `rows`
-/// derive, in one durable batch. Each row is `(id, fields)`. A conversion
-/// calls it under `permit` once its rows have their new ids.
-pub(crate) async fn replace_collection_entries<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    permit: &TextMutationPermit,
-    collection: &str,
-    rows: &[(&str, Option<Value>)],
-) -> Result<(), LiteError> {
-    let mut replacement = PreparedSparseReplacement::prepare(
-        &engine.sparse_state,
-        engine.storage.as_ref(),
-        collection,
-        rows,
-    )
-    .await?;
-    if replacement.is_empty() {
-        return Ok(());
-    }
-    engine.fts_state.commits.check_available()?;
-    let writes = replacement.take_writes();
-    OwnedPreparedSource {
-        storage: Arc::clone(&engine.storage),
-        registry: Arc::clone(&engine.fts_state.commits),
-        writes,
-        publication: replacement,
-        #[cfg(not(target_arch = "wasm32"))]
-        queues: Vec::new(),
-        guards: Vec::new(),
-    }
-    .execute_admitted(permit)
-    .await
 }
 
 #[cfg(test)]

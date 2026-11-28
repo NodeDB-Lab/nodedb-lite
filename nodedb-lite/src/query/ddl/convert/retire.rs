@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The retirement of a conversion's source.
+//!
+//! Once every converted row lands, one batch removes the source rows with
+//! the entries they derive, moves the sparse entries to the converted row
+//! ids, and writes the target's collection metadata:
+//!
+//! - A strict source leaves with its history, schema, every index on it,
+//!   its vector nodes and its R-tree entries.
+//! - A schemaless source deletes every document, each with its outbound
+//!   delta, and leaves with its vector nodes and R-tree entries. The
+//!   caller drops or moves its indexes, as a document drop drops them.
+//!
+//! An entry under an id a converted row also carries belongs to that row,
+//! so it stays. The retirement queues what a drop of the source queues.
+
+use std::collections::HashSet;
+
+use nodedb_types::Namespace;
+use nodedb_types::value::Value;
+
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::sparse_vector::clear::PreparedSparseReplacement;
+use crate::engine::spatial::prepared::{PreparedSpatialMutation, removals};
+use crate::engine::vector::prepared_source::{PreparedVectorGroup, VectorSourceMutation};
+use crate::error::LiteError;
+use crate::nodedb::LockExt;
+use crate::query::document_ops::history_writes::HistoryWrite;
+use crate::query::engine::LiteQueryEngine;
+use crate::runtime::next_system_ordinal;
+use crate::storage::engine::{StorageEngine, WriteOp};
+
+use super::super::strict_retire::StrictRetirement;
+use super::source::{ConvertSource, SourceKind};
+
+/// What a retirement moves to the converted rows.
+pub(super) struct Landing<'a> {
+    /// The storage id of every converted row.
+    pub(super) ids: HashSet<&'a str>,
+    /// Each converted row's sparse source, `(id, fields)`.
+    pub(super) sparse_rows: &'a [(&'a str, Option<Value>)],
+    /// The target's collection metadata writes.
+    pub(super) metadata: Vec<WriteOp>,
+}
+
+impl<S: StorageEngine> LiteQueryEngine<S> {
+    /// Retire `source`, the rows of `name` the columnar rows of `landing`
+    /// replace, in one batch under `permit`.
+    ///
+    /// Returns the ordinal the batch publishes. A failed batch changes
+    /// nothing, so the source stays whole.
+    pub(super) async fn retire_converted_source(
+        &self,
+        permit: &TextMutationPermit,
+        name: &str,
+        source: &ConvertSource,
+        landing: Landing<'_>,
+    ) -> Result<i64, LiteError> {
+        match source.kind {
+            SourceKind::Strict => {
+                self.retire_strict_source(permit, name, &source.ids, landing)
+                    .await
+            }
+            SourceKind::Schemaless => {
+                self.retire_schemaless_source(permit, name, &source.ids, landing)
+                    .await
+            }
+        }
+    }
+
+    /// Retire strict collection `name`, whose rows carry `ids`, with every
+    /// index on it, in one batch under `permit`. Returns the ordinal the
+    /// batch publishes.
+    async fn retire_strict_source(
+        &self,
+        permit: &TextMutationPermit,
+        name: &str,
+        ids: &[String],
+        landing: Landing<'_>,
+    ) -> Result<i64, LiteError> {
+        let mut sparse = PreparedSparseReplacement::prepare(
+            &self.sparse_state,
+            self.storage.as_ref(),
+            name,
+            landing.sparse_rows,
+        )
+        .await?;
+        let sparse_writes = sparse.take_writes();
+        let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
+        let ordinal = next_system_ordinal(permit.ordinal_admission());
+        let spatial = self
+            .stage_source_spatial_removal(name, &landing.ids, ordinal)
+            .await?;
+        self.stage_source_vector_removal(&mut vectors, name, ids, &landing.ids, ordinal)
+            .await?;
+        let retirement = StrictRetirement {
+            vectors,
+            spatial,
+            sparse,
+            sparse_writes,
+            metadata: landing.metadata,
+        };
+        self.commit_strict_retirement(permit, name, retirement)
+            .await?;
+        Ok(ordinal)
+    }
+
+    /// Delete every document of `name`, each with its outbound delta, with
+    /// the vector nodes and R-tree entries of `ids`, in one batch under
+    /// `permit`. The caller drops or moves the collection's indexes and
+    /// text. Returns the ordinal the batch publishes.
+    pub(super) async fn retire_schemaless_source(
+        &self,
+        permit: &TextMutationPermit,
+        name: &str,
+        ids: &[String],
+        landing: Landing<'_>,
+    ) -> Result<i64, LiteError> {
+        let mut sparse = PreparedSparseReplacement::prepare(
+            &self.sparse_state,
+            self.storage.as_ref(),
+            name,
+            landing.sparse_rows,
+        )
+        .await?;
+        // The vector lease comes before the native candidate, as every
+        // vector source takes it.
+        let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
+        let mut history = HistoryWrite::begin(self, permit, name).await?;
+        {
+            let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            history.stage_clear(&mut crdt, name)?;
+        }
+        let ordinal = next_system_ordinal(permit.ordinal_admission());
+        let mut spatial = self
+            .stage_source_spatial_removal(name, &landing.ids, ordinal)
+            .await?;
+        self.stage_source_vector_removal(&mut vectors, name, ids, &landing.ids, ordinal)
+            .await?;
+        let mut commit = history.prepare_without_derived(self, name)?;
+        let (vector_writes, vector_sources, lease) = vectors.into_parts();
+        commit.writes.extend(vector_writes);
+        commit.retained_guards.push(Box::new(lease));
+        commit.writes.extend(spatial.take_writes()?);
+        commit.chain_finalizer(Box::new(spatial));
+        commit.writes.extend(sparse.take_writes());
+        commit.writes.extend(landing.metadata);
+        commit
+            .with_publication((vector_sources, sparse))
+            .execute()
+            .await?;
+        Ok(ordinal)
+    }
+
+    /// Stage at `ordinal` the removal of every R-tree entry `name` holds
+    /// under an id no row of `landed` carries.
+    pub(super) async fn stage_source_spatial_removal(
+        &self,
+        name: &str,
+        landed: &HashSet<&str>,
+        ordinal: i64,
+    ) -> Result<PreparedSpatialMutation, LiteError> {
+        let deletes =
+            crate::engine::spatial::source::collection_deletes(self.storage.as_ref(), name).await?;
+        let steps = removals(&deletes)
+            .into_iter()
+            .filter(|step| !landed.contains(step.doc_id.as_str()))
+            .collect();
+        let mut spatial = PreparedSpatialMutation::new(self.spatial_handles(), ordinal);
+        spatial.stage(steps)?;
+        Ok(spatial)
+    }
+
+    /// Stage into `group` at `ordinal` the removal of each source row of
+    /// `ids` from every vector index of `name` that holds it. A row whose
+    /// id a row of `landed` carries stays.
+    pub(super) async fn stage_source_vector_removal(
+        &self,
+        group: &mut PreparedVectorGroup<S>,
+        name: &str,
+        ids: &[String],
+        landed: &HashSet<&str>,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
+        let buckets = crate::query::physical_visitor::vector_direct::configured_buckets(
+            &self.vector_state,
+            name,
+        )
+        .await?;
+        for key in buckets {
+            let mut deletes = Vec::new();
+            for id in ids.iter().filter(|id| !landed.contains(id.as_str())) {
+                let row_key = crate::engine::vector::durable::layout::key(&key, id)?;
+                let stored = self
+                    .storage
+                    .get(Namespace::Vector, &row_key)
+                    .await?
+                    .is_some();
+                let bound = self
+                    .vector_state
+                    .vector_id_map
+                    .lock_or_recover()
+                    .node(&key, id)
+                    .is_some();
+                if stored || bound {
+                    deletes.push(VectorSourceMutation::Delete {
+                        document_id: id.clone(),
+                        ordinal,
+                    });
+                }
+            }
+            if !deletes.is_empty() {
+                group.push(key, deletes, false).await?;
+            }
+        }
+        Ok(())
+    }
+}

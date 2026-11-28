@@ -8,7 +8,11 @@
 //!
 //! Each conversion gives the rows new ids. Their sparse entries move with
 //! them: one batch replaces every sparse entry of the collection with the
-//! entries the converted rows derive.
+//! entries the converted rows derive. The same batch removes the source
+//! rows with their vector nodes, their R-tree entries and the source's
+//! collection meta.
+
+use std::collections::HashSet;
 
 use nodedb_types::columnar::StrictSchema;
 use nodedb_types::result::QueryResult;
@@ -17,7 +21,9 @@ use nodedb_types::value::Value;
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::sparse_vector::clear::PreparedSparseReplacement;
+use crate::engine::strict::forget::ForgetStrictCollection;
 use crate::engine::strict::prepared::public_row;
+use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::index::IndexEngine;
 use crate::query::document_ops::history_writes::HistoryWrite;
@@ -25,6 +31,8 @@ use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::OwnedPreparedSource;
 
+use super::super::engine_meta::collection_meta_deletes;
+use super::retire::Landing;
 use super::schema::{conversion_refused, document_to_row, parse_convert_sql};
 use crate::nodedb::convert::value_to_loro;
 
@@ -120,9 +128,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             inserted.push(values);
         }
 
-        // Drop the old schemaless documents in one durable commit, so the
-        // documents are either all rows now or all still documents. The
-        // same commit moves the sparse entries to the row ids.
+        // Drop the schemaless documents, with their vector nodes and R-tree
+        // entries, in one durable commit: every document becomes a row, or
+        // every document stays. The same commit moves the sparse entries to
+        // the row ids and removes the documents' meta.
         let ids = inserted
             .iter()
             .map(|values| self.strict.storage_id_for_row(source_name, values))
@@ -132,13 +141,24 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .zip(&inserted)
             .map(|(id, values)| (id.as_str(), Some(public_row(&target_schema, values))))
             .collect();
-        let cleared = HistoryWrite::commit_clear(self, permit, source_name, &sparse_rows).await;
-        if let Err(e) = cleared {
-            self.strict.drop_collection(source_name).await?;
-            self.restore_indexes(source_name, IndexEngine::Document)
-                .await?;
-            return Err(e);
-        }
+        let doc_ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
+        let landing = Landing {
+            ids: ids.iter().map(String::as_str).collect(),
+            sparse_rows: &sparse_rows,
+            metadata: collection_meta_deletes(source_name),
+        };
+        let ordinal = match self
+            .retire_schemaless_source(permit, source_name, &doc_ids, landing)
+            .await
+        {
+            Ok(ordinal) => ordinal,
+            Err(e) => {
+                self.strict.drop_collection(source_name).await?;
+                self.restore_indexes(source_name, IndexEngine::Document)
+                    .await?;
+                return Err(e);
+            }
+        };
 
         // The documents are rows now: their text is indexed under row ids.
         self.fts_state
@@ -146,10 +166,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
             .remove_collection_postings(source_name)?;
-        // The rows store no version, so their text keeps no history.
-        let stamp = TextStamp::transient(crate::runtime::next_system_ordinal(
-            permit.ordinal_admission(),
-        ));
+        // The rows store no version, so their text keeps no history. It
+        // stamps the ordinal the commit published.
+        let stamp = TextStamp::transient(ordinal);
         crate::query::text_index::index_strict_rows(
             self,
             source_name,
@@ -284,7 +303,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .zip(&rows)
                 .map(|(id, values)| (id.as_str(), Some(public_row(&schema, values))))
                 .collect();
-            self.drop_strict_replacing_sparse(permit, source_name, &sparse_rows)
+            self.drop_strict_replacing_sparse(permit, source_name, &strict_ids, &sparse_rows)
                 .await?;
 
             // The rows are documents: the commit indexed their text
@@ -314,15 +333,22 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         })
     }
 
-    /// Drop the strict collection `name` and replace its sparse entries with
-    /// the entries `sparse_rows` derive, in one durable batch, under `permit`.
-    /// The strict engine forgets the collection once the batch commits.
+    /// Drop the strict collection `name`, whose rows carry `strict_ids`,
+    /// with their vector nodes and R-tree entries and the collection's meta,
+    /// and replace its sparse entries with the entries `sparse_rows` derive,
+    /// in one durable batch, under `permit`. The collection's indexes stay:
+    /// they cover the documents. The strict engine forgets the collection
+    /// once the batch commits.
+    ///
+    /// The batch queues what a strict drop queues: nothing.
     async fn drop_strict_replacing_sparse(
         &self,
         permit: &crate::engine::fts::coordinator::TextMutationPermit,
         name: &str,
+        strict_ids: &[String],
         sparse_rows: &[(&str, Option<Value>)],
     ) -> Result<(), LiteError> {
+        let landed: HashSet<&str> = sparse_rows.iter().map(|(id, _)| *id).collect();
         let mut sparse = PreparedSparseReplacement::prepare(
             &self.sparse_state,
             self.storage.as_ref(),
@@ -330,19 +356,36 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             sparse_rows,
         )
         .await?;
+        let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
+        let ordinal = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+        let mut spatial = self
+            .stage_source_spatial_removal(name, &landed, ordinal)
+            .await?;
+        self.stage_source_vector_removal(&mut vectors, name, strict_ids, &landed, ordinal)
+            .await?;
         let mut writes = self.strict.drop_ops(name).await?;
+        let (vector_writes, vector_sources, lease) = vectors.into_parts();
+        writes.extend(vector_writes);
+        writes.extend(spatial.take_writes()?);
         writes.extend(sparse.take_writes());
+        writes.extend(collection_meta_deletes(name));
+        let guards: Vec<Box<dyn Send>> = vec![Box::new(lease)];
         OwnedPreparedSource {
             storage: std::sync::Arc::clone(&self.storage),
             registry: std::sync::Arc::clone(&self.fts_state.commits),
             writes,
-            publication: sparse,
+            publication: (
+                vector_sources,
+                (
+                    spatial,
+                    (sparse, ForgetStrictCollection::new(&self.strict, name)),
+                ),
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             queues: Vec::new(),
-            guards: Vec::new(),
+            guards,
         }
         .execute_admitted(permit)
-        .await?;
-        self.strict.forget_collection(name)
+        .await
     }
 }

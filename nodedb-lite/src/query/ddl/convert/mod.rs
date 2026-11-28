@@ -2,6 +2,7 @@
 //! Conversion between document, strict, and columnar storage.
 
 mod columnar;
+mod retire;
 mod schema;
 mod source;
 mod targets;

@@ -21,6 +21,7 @@ pub(crate) mod search_index;
 pub(crate) mod sorted_index;
 mod spatial_ref_sys;
 pub mod strict;
+mod strict_retire;
 #[cfg(test)]
 mod tests;
 pub mod timeseries;

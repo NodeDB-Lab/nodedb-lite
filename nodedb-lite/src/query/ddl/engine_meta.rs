@@ -39,60 +39,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         bitemporal: bool,
         declared_primary_key: Option<String>,
     ) -> Result<(), LiteError> {
-        let partition_strategy = PartitionStrategy::default_for_collection_type(&collection_type);
-
-        let descriptor = CollectionDescriptor {
-            // Lite is single-tenant (tenant 1) and single-database; the
-            // announced descriptor MUST carry the same (tenant, database) the
-            // synced data lands under on Origin — data applies under
-            // `DatabaseId::DEFAULT`, so any other database would make the
-            // registered collection invisible to queries.
-            tenant_id: 1,
-            database_id: DatabaseId::DEFAULT,
-            name: name.to_string(),
-            collection_type: collection_type.clone(),
-            bitemporal,
-            // Columnar-family engine collections are never CRDT-declared;
-            // `WITH (crdt=true)` is only accepted on document collections.
-            crdt: false,
-            fields: fields.clone(),
-            primary: PrimaryEngine::Document,
-            vector_primary: None,
-            partition_strategy,
-            declared_primary_key,
-            descriptor_version: 1,
-        };
-
-        let descriptor_json = sonic_rs::to_string(&descriptor)
-            .map_err(|e| LiteError::Query(format!("serialize descriptor: {e}")))?;
-
-        let meta = crate::nodedb::collection::ddl::CollectionMeta {
-            name: name.to_string(),
-            collection_type: collection_type.to_string(),
-            created_at_ms: crate::runtime::now_millis(),
+        let ops = engine_collection_meta_ops(
+            name,
+            collection_type,
             fields,
-            config_json: None,
-            descriptor_json: Some(descriptor_json),
             bitemporal,
-            crdt: false,
-        };
-
-        let key = format!("collection:{name}");
-        let bytes =
-            sonic_rs::to_vec(&meta).map_err(|e| LiteError::Query(format!("serialize: {e}")))?;
+            declared_primary_key,
+        )?;
         self.storage
-            .batch_write(&[
-                WriteOp::Put {
-                    ns: nodedb_types::Namespace::Meta,
-                    key: key.into_bytes(),
-                    value: bytes,
-                },
-                WriteOp::Put {
-                    ns: nodedb_types::Namespace::Meta,
-                    key: declaration_marker_key(name),
-                    value: DECLARATION_RECORDED.to_vec(),
-                },
-            ])
+            .batch_write(&ops)
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
 
@@ -105,20 +60,89 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         name: &str,
     ) -> Result<(), LiteError> {
-        let key = format!("collection:{name}");
         self.storage
-            .batch_write(&[
-                WriteOp::Delete {
-                    ns: nodedb_types::Namespace::Meta,
-                    key: key.into_bytes(),
-                },
-                WriteOp::Delete {
-                    ns: nodedb_types::Namespace::Meta,
-                    key: declaration_marker_key(name),
-                },
-            ])
+            .batch_write(&collection_meta_deletes(name))
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
         Ok(())
     }
+}
+
+/// The deletes of `name`'s persisted `CollectionMeta` and declaration marker.
+pub(in crate::query) fn collection_meta_deletes(name: &str) -> Vec<WriteOp> {
+    vec![
+        WriteOp::Delete {
+            ns: nodedb_types::Namespace::Meta,
+            key: format!("collection:{name}").into_bytes(),
+        },
+        WriteOp::Delete {
+            ns: nodedb_types::Namespace::Meta,
+            key: declaration_marker_key(name),
+        },
+    ]
+}
+
+/// The writes that persist a typed-engine collection's `CollectionMeta`,
+/// with a lossless `descriptor_json`, and its declaration marker. They
+/// replace any meta stored under `name`.
+pub(in crate::query) fn engine_collection_meta_ops(
+    name: &str,
+    collection_type: CollectionType,
+    fields: Vec<(String, String)>,
+    bitemporal: bool,
+    declared_primary_key: Option<String>,
+) -> Result<Vec<WriteOp>, LiteError> {
+    let partition_strategy = PartitionStrategy::default_for_collection_type(&collection_type);
+    let collection_type_name = collection_type.to_string();
+
+    let descriptor = CollectionDescriptor {
+        // Lite is single-tenant (tenant 1) and single-database; the
+        // announced descriptor must carry the same (tenant, database) the
+        // synced data lands under on Origin. Data applies under
+        // `DatabaseId::DEFAULT`, so any other database makes the
+        // registered collection invisible to queries.
+        tenant_id: 1,
+        database_id: DatabaseId::DEFAULT,
+        name: name.to_string(),
+        collection_type,
+        bitemporal,
+        // Columnar-family engine collections are never CRDT-declared;
+        // `WITH (crdt=true)` is only accepted on document collections.
+        crdt: false,
+        fields: fields.clone(),
+        primary: PrimaryEngine::Document,
+        vector_primary: None,
+        partition_strategy,
+        declared_primary_key,
+        descriptor_version: 1,
+    };
+
+    let descriptor_json = sonic_rs::to_string(&descriptor)
+        .map_err(|e| LiteError::Query(format!("serialize descriptor: {e}")))?;
+
+    let meta = crate::nodedb::collection::ddl::CollectionMeta {
+        name: name.to_string(),
+        collection_type: collection_type_name,
+        created_at_ms: crate::runtime::now_millis(),
+        fields,
+        config_json: None,
+        descriptor_json: Some(descriptor_json),
+        bitemporal,
+        crdt: false,
+    };
+
+    let key = format!("collection:{name}");
+    let bytes = sonic_rs::to_vec(&meta).map_err(|e| LiteError::Query(format!("serialize: {e}")))?;
+    Ok(vec![
+        WriteOp::Put {
+            ns: nodedb_types::Namespace::Meta,
+            key: key.into_bytes(),
+            value: bytes,
+        },
+        WriteOp::Put {
+            ns: nodedb_types::Namespace::Meta,
+            key: declaration_marker_key(name),
+            value: DECLARATION_RECORDED.to_vec(),
+        },
+    ])
 }
