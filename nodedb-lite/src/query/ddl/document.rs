@@ -2,13 +2,19 @@
 
 //! DDL handler for bitemporal schemaless document collections.
 
+use std::collections::HashSet;
+
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::engine::document::history::ops::set_bitemporal;
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::storage::engine::StorageEngine;
+use crate::storage::engine::{StorageEngine, WriteOp};
+
+use super::convert::Landing;
+use super::engine_meta::collection_meta_deletes;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Handle: `CREATE COLLECTION <name> WITH (bitemporal=true)`
@@ -77,10 +83,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// nor the columnar engine holds: a schemaless document or key-value
     /// collection.
     ///
-    /// Clears the collection's CRDT state, sparse entries and key-value rows,
-    /// drops its secondary, sorted and text indexes and removes the persisted
-    /// metadata — the same steps the programmatic `drop_collection`
-    /// performs, so the SQL and API paths leave the store in the same state.
+    /// The steps are those of the programmatic `drop_collection`, so the
+    /// SQL and API paths leave the store in the same state.
     pub(in crate::query) async fn handle_drop_document(
         &self,
         name: &str,
@@ -90,27 +94,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             self.fts_state
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())
                 .await?;
-            crate::query::document_ops::history_writes::HistoryWrite::commit_clear(
-                self,
+            self.drop_document_collection_admitted(
                 guard.permit(),
                 name,
-                &[],
+                collection_meta_deletes(name),
             )
-            .await
-            .map_err(|e| LiteError::Query(e.to_string()))?;
-            crate::query::kv_ops::indexes::kv_drop_collection(self, name).await?;
-
-            self.fts_state
-                .manager
-                .lock()
-                .map_err(|_| LiteError::LockPoisoned)?
-                .drop_collection(name)?;
-
-            let key = format!("collection:{name}");
-            self.storage
-                .delete(nodedb_types::Namespace::Meta, key.as_bytes())
-                .await
-                .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
+            .await?;
 
             Ok(QueryResult {
                 columns: vec!["result".into()],
@@ -121,6 +110,39 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         .await;
         guard.finish(result)
+    }
+
+    /// Drop schemaless or key-value collection `name` in one batch under
+    /// `permit`, then drop its text index.
+    ///
+    /// The batch deletes every document, each with its outbound delta, and
+    /// every key-value row. It removes every index on the collection, its
+    /// definitions and entries, the vector nodes of its documents, its
+    /// R-tree entries and its sparse entries, and commits `metadata`. A
+    /// failed batch changes nothing, so the collection stays whole.
+    pub(crate) async fn drop_document_collection_admitted(
+        &self,
+        permit: &TextMutationPermit,
+        name: &str,
+        metadata: Vec<WriteOp>,
+    ) -> Result<(), LiteError> {
+        let ids = self
+            .crdt
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .list_ids(name);
+        let landing = Landing {
+            ids: HashSet::new(),
+            sparse_rows: &[],
+            metadata,
+        };
+        self.retire_schemaless_source(permit, name, &ids, landing)
+            .await?;
+        self.fts_state
+            .manager
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .drop_collection(name)
     }
 
     /// Persist collection metadata and register the name with the CRDT engine.
@@ -166,5 +188,93 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .register_collection(name);
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    //! A document DROP removes the documents and every index on the
+    //! collection, live and stored, in one batch.
+
+    use std::sync::atomic::Ordering;
+
+    use nodedb_client::NodeDb;
+    use nodedb_types::Namespace;
+
+    use crate::NodeDbLite;
+    use crate::index::key::collection_defs_prefix;
+    use crate::query::test_storage::open_fault_db;
+    use crate::storage::engine::StorageEngine;
+
+    /// The fault mode that refuses the next batch deleting a stored index
+    /// definition.
+    const REFUSE_INDEX_DEF_DELETE: u8 = 11;
+
+    async fn sql<S: StorageEngine>(db: &NodeDbLite<S>, statement: &str) {
+        db.execute_sql(statement, &[])
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+
+    /// The index definitions on `collection` the catalog holds.
+    fn live_defs<S: StorageEngine>(db: &NodeDbLite<S>, collection: &str) -> usize {
+        db.query_engine
+            .indexes
+            .defs()
+            .iter()
+            .filter(|def| def.collection == collection)
+            .count()
+    }
+
+    /// The index definitions on `collection` storage holds.
+    async fn stored_defs<S: StorageEngine>(db: &NodeDbLite<S>, collection: &str) -> usize {
+        db.storage
+            .scan_prefix(Namespace::Meta, &collection_defs_prefix(collection))
+            .await
+            .expect("scan")
+            .len()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_document_drop_removes_every_index_in_one_batch() {
+        let (db, mode) = open_fault_db().await;
+        sql(&db, "CREATE COLLECTION notes").await;
+        sql(
+            &db,
+            "INSERT INTO notes (id, title) VALUES ('n1', 'rust guide')",
+        )
+        .await;
+        sql(&db, "CREATE INDEX notes_title ON notes (title)").await;
+        // A document index definition is stored with the next flush.
+        db.flush().await.expect("flush");
+        assert_eq!(live_defs(&db, "notes"), 1);
+        assert_eq!(stored_defs(&db, "notes").await, 1);
+
+        // The documents and the index definition leave in one batch, so a
+        // refused batch keeps both.
+        mode.store(REFUSE_INDEX_DEF_DELETE, Ordering::SeqCst);
+        db.execute_sql("DROP COLLECTION notes", &[])
+            .await
+            .expect_err("the refused batch fails the drop");
+        assert!(
+            db.document_get("notes", "n1")
+                .await
+                .expect("document_get")
+                .is_some(),
+            "the document left without its index"
+        );
+        assert_eq!(live_defs(&db, "notes"), 1);
+        assert_eq!(stored_defs(&db, "notes").await, 1);
+
+        sql(&db, "DROP COLLECTION notes").await;
+        assert!(
+            db.document_get("notes", "n1")
+                .await
+                .expect("document_get")
+                .is_none(),
+            "the document stayed"
+        );
+        assert_eq!(live_defs(&db, "notes"), 0);
+        assert_eq!(stored_defs(&db, "notes").await, 0);
     }
 }

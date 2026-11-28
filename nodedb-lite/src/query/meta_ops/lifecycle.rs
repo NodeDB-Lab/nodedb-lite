@@ -9,7 +9,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::query::ddl::default_convert_schema;
 use crate::query::engine::LiteQueryEngine;
-use crate::storage::engine::StorageEngine;
+use crate::storage::engine::{StorageEngine, WriteOp};
 
 /// Reject snapshots because the Lite storage interface has no snapshot API.
 pub async fn handle_create_snapshot<S: StorageEngine>(
@@ -84,33 +84,25 @@ pub(crate) async fn handle_unregister_collection_admitted<S: StorageEngine>(
         .persist_collection_tombstone(&*engine.storage, name, permit)
         .await?;
     let prefix = format!("collection/{name}");
-    let pairs = engine
+    let metadata: Vec<WriteOp> = engine
         .storage
         .scan_prefix(Namespace::Meta, prefix.as_bytes())
-        .await?;
-    let mut deleted: u64 = 0;
-    for (key, _) in &pairs {
-        engine.storage.delete(Namespace::Meta, key).await?;
-        deleted += 1;
-    }
-    // Also drop the CRDT documents and the sparse entries, in one durable commit.
-    crate::query::document_ops::history_writes::HistoryWrite::commit_clear(
-        engine,
-        permit,
-        name,
-        &[],
-    )
-    .await
-    .map_err(|e| e.within("UnregisterCollection: delete CRDT documents"))?;
-    // The collection's documents and key-value rows are gone, and so is
-    // every index over them.
-    crate::query::kv_ops::indexes::kv_drop_collection(engine, name).await?;
+        .await?
+        .into_iter()
+        .map(|(key, _)| WriteOp::Delete {
+            ns: Namespace::Meta,
+            key,
+        })
+        .collect();
+    let deleted = u64::try_from(metadata.len()).map_err(|_| LiteError::ProgramLimitExceeded {
+        detail: format!("UnregisterCollection '{name}': metadata entry count exceeds u64"),
+    })?;
+    // The metadata, the documents, the key-value rows, every index over
+    // them and the sparse entries leave in one durable commit.
     engine
-        .fts_state
-        .manager
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?
-        .drop_collection(name)?;
+        .drop_document_collection_admitted(permit, name, metadata)
+        .await
+        .map_err(|e| e.within("UnregisterCollection: drop the collection"))?;
     Ok(QueryResult {
         columns: vec!["deleted_entries".into()],
         rows: vec![vec![Value::Integer(deleted as i64)]],

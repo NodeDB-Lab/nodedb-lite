@@ -14,11 +14,11 @@ use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
 use crate::query::document_ops::source_commit::{SourceCommitFinalizer, expose_at_empty_commit};
 use crate::query::engine::LiteQueryEngine;
-use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
 use super::remote_intervals::{RowIntervals, VersionIntervals};
 
+mod begin;
 mod block;
 mod native;
 mod prepare;
@@ -101,41 +101,16 @@ impl HistoryWrite {
         permit: &TextMutationPermit,
         collections: &[&str],
     ) -> Result<Self, LiteError> {
-        if engine.txn_blocks.block_for(permit).is_some() {
-            return Err(crate::error::TxnError::NotInTransactionBlock {
-                statement: format!(
-                    "a write to '{}' that does not stage",
-                    collections.join("', '")
-                ),
-            }
-            .into());
-        }
-        engine.fts_state.commits.check_available()?;
-        let mut history = Vec::new();
-        for &collection in collections {
-            if keeps_history(&*engine.storage, &engine.strict, collection).await? {
-                history.push(collection.to_owned());
-            }
-        }
-        let build = if history.is_empty() {
-            None
-        } else {
-            Some(engine.indexes.bitemporal_build.clone().read_owned().await)
-        };
+        let (history, build) = Self::admit(engine, permit, collections).await?;
         let ddl = engine.indexes.durable_ddl.clone().read_owned().await;
-        Ok(Self {
-            build,
-            ddl: Some(ddl),
-            ordinal: next_system_ordinal(permit.ordinal_admission()),
+        Ok(Self::assemble(
+            engine,
+            permit,
+            collections,
             history,
-            joined: collections.iter().map(|&name| name.to_owned()).collect(),
-            attached: Vec::new(),
-            written: Vec::new(),
-            units: Vec::new(),
-            memory: crdt_memory(engine),
-            permit: permit.clone(),
-            authoritative: false,
-        })
+            build,
+            Some(ddl),
+        ))
     }
 
     /// Stage a remote Loro update of `collection` in a fresh candidate.

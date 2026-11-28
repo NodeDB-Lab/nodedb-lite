@@ -124,6 +124,9 @@ pub(crate) fn kv_images(
 /// The public KV API's buffered writes and cached values of the collection
 /// are forgotten first, under the write-order lock, so no pending put
 /// resurrects a row after the drop.
+///
+/// A sync purge calls it, and wasm32 builds have no sync client.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn kv_drop_collection<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,

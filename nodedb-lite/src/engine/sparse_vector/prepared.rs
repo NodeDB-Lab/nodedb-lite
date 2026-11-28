@@ -32,11 +32,6 @@ impl PreparedSparseDocuments {
     pub(crate) fn take_writes(&mut self) -> Vec<WriteOp> {
         std::mem::take(&mut self.writes)
     }
-
-    /// Whether the change writes anything.
-    pub(crate) fn has_writes(&self) -> bool {
-        !self.writes.is_empty()
-    }
 }
 
 impl SparseVectorManager {

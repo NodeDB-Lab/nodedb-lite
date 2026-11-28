@@ -2,8 +2,16 @@
 
 //! The drop of every index on a collection, with the collection's rows and
 //! its other in-memory state, published at the storage publication point.
+//!
+//! The drop's batch deletes every stored definition and entry of the
+//! collection. A document index flushes with its rows, so its stored
+//! definition and entries leave in that batch too. No restart reloads a
+//! definition of a dropped collection.
 
 use std::sync::Arc;
+
+use nodedb_types::Namespace;
+use tokio::sync::OwnedRwLockWriteGuard;
 
 use crate::engine::fts::critical::CriticalCommits;
 use crate::error::LiteError;
@@ -15,6 +23,7 @@ use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::catalog::IndexDef;
 use super::ddl::{defs_of, durable};
+use super::key;
 use super::store::{IndexCatalog, IndexState};
 
 /// Remove `defs` and the tombstones of `collection` from `state`.
@@ -53,12 +62,8 @@ impl<P: PreparedSourcePublication> PublishHook for CollectionDrop<'_, P> {
     }
 
     fn at_publish(&mut self, commit: CommitId) {
-        let stored = {
-            let mut state = self.catalog.lock();
-            drop_defs(&mut state, &self.defs, self.collection)
-        };
-        self.notes.defer_drop(stored);
-        self.catalog.forget_sorted(&self.sorted);
+        self.catalog
+            .publish_drop(self.collection, &self.defs, &self.sorted, &mut self.notes);
         if let Some(publication) = self.publication.take() {
             self.notes.extend(publication.expose(commit));
         }
@@ -107,19 +112,10 @@ impl IndexCatalog {
         };
         let staged = async {
             let mut batch = rows().await?;
-            let sorted = self
-                .sorted_removal(storage, self.sorted_on(collection))
-                .await?;
-            batch.extend(sorted.ops);
-            let defs = {
-                let state = self.lock();
-                let defs = defs_of(&state, collection);
-                let mut scratch = state.scratch(&defs);
-                batch.extend(drop_defs(&mut scratch, &defs, collection));
-                defs
-            };
+            let staged = self.stage_drop(storage, collection).await?;
+            batch.extend(staged.batch);
             registry.check_writable("index ddl")?;
-            Ok::<_, LiteError>((batch, defs, sorted.names))
+            Ok::<_, LiteError>((batch, staged.defs, staged.sorted))
         }
         .await;
         let (batch, defs, sorted) = match staged {
@@ -146,6 +142,136 @@ impl IndexCatalog {
             Err(error) => Err(publication.abort(error)),
         }
     }
+
+    /// Stage the drop of every index on `collection` for a batch the caller
+    /// commits, under `ddl`, the write guard of this catalog's `durable_ddl`.
+    ///
+    /// Returns the batch writes and the catalog change, which the caller
+    /// exposes at the batch's publication point. The caller holds `ddl`
+    /// until that point, so no strict or key-value row write and no index
+    /// DDL runs between the staging and the publication.
+    pub(crate) async fn prepare_collection_drop<S: StorageEngine>(
+        self: &Arc<Self>,
+        storage: &S,
+        registry: &CriticalCommits,
+        collection: &str,
+        ddl: &OwnedRwLockWriteGuard<()>,
+    ) -> Result<(Vec<WriteOp>, PreparedIndexDrop), LiteError> {
+        if !Arc::ptr_eq(OwnedRwLockWriteGuard::rwlock(ddl), &self.durable_ddl) {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "the index drop of '{collection}' holds the DDL lock of another catalog. \
+                     Take the write guard of this catalog's durable_ddl"
+                ),
+            });
+        }
+        let staged = self.stage_drop(storage, collection).await?;
+        registry.check_writable("index ddl")?;
+        Ok((
+            staged.batch,
+            PreparedIndexDrop {
+                catalog: Arc::clone(self),
+                collection: collection.to_owned(),
+                defs: staged.defs,
+                sorted: staged.sorted,
+            },
+        ))
+    }
+
+    /// Stage the removal of every index on `collection`: the writes of its
+    /// strict and key-value definitions and entries, the deletes of its
+    /// stored document definitions and entries, and the removal of its
+    /// sorted indexes. Call with `durable_ddl` held for writing.
+    async fn stage_drop<S: StorageEngine>(
+        &self,
+        storage: &S,
+        collection: &str,
+    ) -> Result<StagedDrop, LiteError> {
+        let sorted = self
+            .sorted_removal(storage, self.sorted_on(collection))
+            .await?;
+        let mut batch = sorted.ops;
+        let defs = {
+            let state = self.lock();
+            let defs = defs_of(&state, collection);
+            let mut scratch = state.scratch(&defs);
+            batch.extend(drop_defs(&mut scratch, &defs, collection));
+            defs
+        };
+        for def in defs.iter().filter(|def| !durable(def)) {
+            batch.push(WriteOp::Delete {
+                ns: Namespace::Meta,
+                key: key::def_key(&def.collection, &def.name),
+            });
+            for (entry, _) in storage
+                .scan_prefix(Namespace::Meta, &def.entry_prefix())
+                .await?
+            {
+                batch.push(WriteOp::Delete {
+                    ns: Namespace::Meta,
+                    key: entry,
+                });
+            }
+        }
+        Ok(StagedDrop {
+            batch,
+            defs,
+            sorted: sorted.names,
+        })
+    }
+
+    /// Remove `defs`, the tombstones of `collection` and the sorted indexes
+    /// `sorted` from the catalog, at the drop's publication point. The
+    /// removed state drops after the gate.
+    fn publish_drop(
+        &self,
+        collection: &str,
+        defs: &[Arc<IndexDef>],
+        sorted: &[String],
+        notes: &mut PublishNotes,
+    ) {
+        let stored = {
+            let mut state = self.lock();
+            drop_defs(&mut state, defs, collection)
+        };
+        notes.defer_drop(stored);
+        self.forget_sorted(sorted);
+    }
+}
+
+/// The staged removal of every index on one collection.
+struct StagedDrop {
+    /// The batch writes of the removal.
+    batch: Vec<WriteOp>,
+    /// The definitions on the collection.
+    defs: Vec<Arc<IndexDef>>,
+    /// The names of the sorted indexes on the collection.
+    sorted: Vec<String>,
+}
+
+/// The catalog side of a collection drop that commits in another source's
+/// batch. Its exposure removes the definitions, the tombstones and the
+/// sorted indexes of the collection from the catalog.
+pub(crate) struct PreparedIndexDrop {
+    catalog: Arc<IndexCatalog>,
+    collection: String,
+    defs: Vec<Arc<IndexDef>>,
+    sorted: Vec<String>,
+}
+
+impl PreparedSourcePublication for PreparedIndexDrop {
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
+        self.catalog
+            .publish_drop(&self.collection, &self.defs, &self.sorted, &mut notes);
+        notes
+    }
+
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+
+    fn abandon(self) {}
 }
 
 #[cfg(test)]

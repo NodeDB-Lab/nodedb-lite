@@ -26,6 +26,7 @@ pub(crate) fn collection_prefix(collection: &str) -> Vec<u8> {
 
 /// The encoded primary key of a storage `key` of `collection`: the bytes
 /// after its collection prefix. `key` must start with that prefix.
+#[cfg(test)]
 pub(super) fn key_tail<'a>(collection: &str, key: &'a [u8]) -> &'a [u8] {
     let zeros = collection.bytes().filter(|byte| *byte == 0).count();
     // Prefix: 3 magic bytes, the name with each 0 doubled, 2 closing bytes.

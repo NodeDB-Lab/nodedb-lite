@@ -20,6 +20,7 @@ pub(crate) struct StrictTextVersion {
 }
 
 impl StrictTextVersion {
+    #[cfg(test)]
     pub(super) fn mutation_ordinal(&self) -> i64 {
         if self.system_to == i64::MAX {
             self.system_from

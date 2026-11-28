@@ -19,4 +19,5 @@ pub(crate) mod store;
 pub use catalog::{
     IndexDef, IndexEngine, IndexPredicate, canonical_field, default_index_name, field_spec,
 };
+pub(crate) use ddl_drop::PreparedIndexDrop;
 pub use store::IndexCatalog;

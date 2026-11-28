@@ -136,6 +136,32 @@ impl<S: StorageEngine> StorageEngine for HistoryFaultStorage<S> {
         self.inner.scan_range_bounded(ns, start, end, limit).await
     }
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
+        // Mode 10 refuses the next batch that deletes a strict row. Mode 11
+        // refuses the next batch that deletes a stored index definition.
+        let refused = match self.mode.mode.load(Ordering::SeqCst) {
+            10 => ops.iter().any(|op| {
+                matches!(
+                    op,
+                    WriteOp::Delete {
+                        ns: Namespace::Strict,
+                        ..
+                    }
+                )
+            }),
+            11 => ops.iter().any(|op| {
+                matches!(
+                    op,
+                    WriteOp::Delete { ns: Namespace::Meta, key } if key.starts_with(b"\xFFidx\x02")
+                )
+            }),
+            _ => false,
+        };
+        if refused {
+            self.mode.mode.store(0, Ordering::SeqCst);
+            return Err(LiteError::Storage {
+                detail: "injected refused batch".into(),
+            });
+        }
         if ops.iter().any(|op| {
             matches!(
                 op,

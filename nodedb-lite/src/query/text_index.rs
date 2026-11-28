@@ -226,33 +226,6 @@ fn outbound<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> Option<&FtsOutboun
     engine.fts_outbound.as_deref()
 }
 
-/// Index strict rows a SQL insert wrote, given their values in schema order,
-/// as a write at `stamp`.
-pub(crate) fn index_strict_rows<'a, S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    rows: impl IntoIterator<Item = &'a [Value]>,
-    stamp: TextStamp,
-) -> Result<(), LiteError> {
-    let Some(schema) = engine.strict.schema(collection) else {
-        return Ok(());
-    };
-    if schema.bitemporal {
-        return Ok(());
-    }
-    for values in rows {
-        index_row_text(
-            collection,
-            &engine.strict.storage_id_for_row(collection, values)?,
-            &schema.columns,
-            values,
-            &engine.fts_state.manager,
-            stamp,
-        )?;
-    }
-    Ok(())
-}
-
 /// Index columnar rows a SQL write stored, given their values in schema
 /// order: text columns per field and whole, and a spatial profile's geohash.
 /// The text writes run at `stamp`.

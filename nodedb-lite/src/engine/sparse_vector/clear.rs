@@ -163,11 +163,6 @@ impl PreparedSparseReplacement {
         Ok(Self { clear, documents })
     }
 
-    /// Whether the replacement changes nothing.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.clear.is_empty() && !self.documents.has_writes()
-    }
-
     /// The writes of the replacement's batch: the clear's deletes, then the
     /// blobs of the converted rows.
     pub(crate) fn take_writes(&mut self) -> Vec<WriteOp> {

@@ -69,7 +69,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 }
 
 /// The deletes of `name`'s persisted `CollectionMeta` and declaration marker.
-pub(in crate::query) fn collection_meta_deletes(name: &str) -> Vec<WriteOp> {
+pub(crate) fn collection_meta_deletes(name: &str) -> Vec<WriteOp> {
     vec![
         WriteOp::Delete {
             ns: nodedb_types::Namespace::Meta,

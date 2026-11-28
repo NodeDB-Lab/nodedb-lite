@@ -2,9 +2,7 @@
 
 //! Strict rows and the secondary-index catalog.
 //!
-//! A direct strict engine write commits through [`StrictEngine::commit`], which
-//! adds the index entries the written rows imply to the same storage batch.
-//! SQL and indexed API writes stage a prepared strict unit instead. Its rows,
+//! SQL and indexed API writes stage a prepared strict unit. Its rows,
 //! index entries, derived text and VECTOR column sources share one batch.
 //! An index entry names a row by its complete encoded primary-key suffix.
 //! Its lowercase hex representation reads every primary-key type exactly.
@@ -17,10 +15,8 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::index::IndexCatalog;
-use crate::index::IndexEngine;
-use crate::index::durable::RowImage;
 use crate::index::key::{doc_id_of_key, key_of_doc_id};
-use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::engine::StorageEngine;
 
 use super::engine::{CollectionState, StrictEngine};
 
@@ -86,53 +82,5 @@ impl<S: StorageEngine> StrictEngine<S> {
             }
         }
         Ok(rows)
-    }
-
-    /// Commit strict row writes `ops` of `collection` — puts of encoded
-    /// tuples and deletes — with the index entries they imply, in one storage
-    /// batch. A write a unique index refuses commits nothing.
-    pub(super) async fn commit_indexed(
-        &self,
-        collection: &str,
-        ops: Vec<WriteOp>,
-    ) -> Result<(), LiteError> {
-        let Some(catalog) = self.indexes.get() else {
-            return self.storage.batch_write(&ops).await;
-        };
-        let state = self.get_state(collection)?;
-        let mut images = Vec::new();
-        for op in &ops {
-            let (key, row) = match op {
-                WriteOp::Put { ns, key, value } if *ns == Namespace::Strict => {
-                    let values =
-                        super::key_validation::checked_row(&state, collection, key, value)?;
-                    (key, Some(row_object(&state, &values)))
-                }
-                WriteOp::Delete { ns, key } if *ns == Namespace::Strict => (key, None),
-                _ => continue,
-            };
-            if let Some(doc_id) = Self::doc_id_of(collection, key) {
-                images.push(RowImage {
-                    collection: collection.to_string(),
-                    doc_id,
-                    row,
-                });
-            }
-        }
-        catalog
-            .commit_rows(
-                &*self.storage,
-                IndexEngine::Strict,
-                ops,
-                images,
-                |coll, id| async move {
-                    let state = self.get_state(&coll)?;
-                    Ok(self
-                        .row_by_doc_id(&coll, &id)
-                        .await?
-                        .map(|values| row_object(&state, &values)))
-                },
-            )
-            .await
     }
 }

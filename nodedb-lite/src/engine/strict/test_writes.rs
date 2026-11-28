@@ -7,16 +7,220 @@ use nodedb_types::Namespace;
 use nodedb_types::columnar::SchemaOps;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
+use crate::engine::index_integration::row_text_fields;
 use crate::error::LiteError;
-use crate::runtime::next_system_ordinal;
+use crate::index::IndexEngine;
+use crate::index::durable::RowImage;
+use crate::nodedb::lock_ext::LockExt;
+use crate::runtime::{next_system_ordinal, reserve_system_ordinals};
 use crate::storage::engine::{StorageEngine, WriteOp};
 
-use super::crud::{duplicate_primary_key, stamp_system_from};
+use super::crud::{duplicate_primary_key, extract_system_from_values};
 use super::engine::{StrictEngine, strict_err_to_lite};
 use super::history::{history_key, history_value};
+use super::indexed::row_object;
+use super::text_source::decode_text_version;
+
+/// `values` with slot 0, the system-time column, set to `ordinal`. The
+/// engine stamps it: a client never chooses its own system time.
+fn stamp_system_from(values: &[Value], ordinal: i64) -> Vec<Value> {
+    let mut stamped = values.to_vec();
+    if let Some(slot) = stamped.first_mut() {
+        *slot = Value::Integer(ordinal);
+    }
+    stamped
+}
 
 impl<S: StorageEngine> StrictEngine<S> {
+    /// Insert a row into a strict collection.
+    ///
+    /// Validates schema, encodes as Binary Tuple, writes to storage keyed by PK.
+    /// Returns an error if the PK already exists.
+    ///
+    /// For bitemporal collections, also writes an initial history entry so that
+    /// the row's birth time is recorded in `Namespace::StrictHistory`.
+    ///
+    /// Every write of this engine draws its system-time ordinal under
+    /// `admission`.
+    pub(crate) async fn insert(
+        &self,
+        admission: OrdinalAdmission<'_>,
+        collection: &str,
+        values: &[Value],
+    ) -> Result<(), LiteError> {
+        self.insert_rows(
+            admission,
+            collection,
+            std::slice::from_ref(&values.to_vec()),
+        )
+        .await
+    }
+
+    /// Insert rows as [`Self::insert`] does, all or none: a primary key that
+    /// exists or repeats within `rows`, or a unique index the rows break,
+    /// refuses every row.
+    ///
+    /// On a bitemporal collection each row's birth history entry commits
+    /// in the same storage batch as the row.
+    pub(crate) async fn insert_rows(
+        &self,
+        admission: OrdinalAdmission<'_>,
+        collection: &str,
+        rows: &[Vec<Value>],
+    ) -> Result<(), LiteError> {
+        let state = self.get_state(collection)?;
+        // A bitemporal row's slot 0 takes a system-time ordinal of one run.
+        let stamped: Vec<Vec<Value>>;
+        let rows: &[Vec<Value>] = if state.schema.bitemporal {
+            let first = reserve_system_ordinals(admission, rows.len());
+            stamped = rows
+                .iter()
+                .enumerate()
+                .map(|(i, values)| stamp_system_from(values, first.saturating_add(i as i64)))
+                .collect();
+            &stamped
+        } else {
+            rows
+        };
+        let bitemporal = state.schema.bitemporal;
+        let mut ops = Vec::with_capacity(if bitemporal {
+            rows.len() * 2
+        } else {
+            rows.len()
+        });
+        let mut keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        for values in rows {
+            let tuple = state.encoder.encode(values).map_err(strict_err_to_lite)?;
+            let key = state.storage_key(collection, values)?;
+            if !keys.insert(key.clone())
+                || self.storage.get(Namespace::Strict, &key).await?.is_some()
+            {
+                return Err(duplicate_primary_key(collection));
+            }
+            if bitemporal {
+                // Slot 0 holds the row's system-time ordinal. A birth entry
+                // ends at i64::MAX while the row is current.
+                ops.push(WriteOp::Put {
+                    ns: Namespace::StrictHistory,
+                    key: history_key(
+                        collection,
+                        extract_system_from_values(values),
+                        super::key::key_tail(collection, &key),
+                    ),
+                    value: history_value(&tuple, i64::MAX),
+                });
+            }
+            ops.push(WriteOp::Put {
+                ns: Namespace::Strict,
+                key,
+                value: tuple,
+            });
+        }
+        self.commit(collection, ops).await
+    }
+
+    /// Commit strict row writes `ops` of `collection` with the index entries
+    /// and text mutations they imply.
+    pub(crate) async fn commit(
+        &self,
+        collection: &str,
+        ops: Vec<WriteOp>,
+    ) -> Result<(), LiteError> {
+        let state = self.get_state(collection)?;
+        let mut versions = Vec::new();
+        if state.schema.bitemporal && self.text.get().is_some() {
+            for op in &ops {
+                if let WriteOp::Put {
+                    ns: Namespace::StrictHistory,
+                    value,
+                    ..
+                } = op
+                {
+                    versions.push(decode_text_version(&state, collection, value)?);
+                }
+            }
+        }
+        // End prior text before starting replacements at the same ordinal.
+        versions.sort_by_key(|v| (v.mutation_ordinal(), v.system_to == i64::MAX));
+        if !versions.is_empty() {
+            crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
+        }
+        self.commit_indexed(collection, ops).await?;
+        if versions.is_empty() {
+            return Ok(());
+        }
+        let Some(text) = self.text.get() else {
+            return Ok(());
+        };
+        // Storage and index-catalog locks leave before taking the text manager.
+        // API and SQL callers hold text mutation admission across this commit.
+        let mut manager = text.manager.lock_or_recover();
+        for version in versions {
+            let id = self.storage_id_for_row(collection, &version.values)?;
+            if version.system_to == i64::MAX {
+                manager.index_document_fields_at(
+                    collection,
+                    &id,
+                    &row_text_fields(&state.schema.columns, &version.values),
+                    TextStamp::kept(version.system_from),
+                )?;
+            } else {
+                manager.remove_document_fields_at(
+                    collection,
+                    &id,
+                    TextStamp::kept(version.system_to),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit strict row writes `ops` of `collection` — puts of encoded
+    /// tuples and deletes — with the index entries they imply, in one storage
+    /// batch. A write a unique index refuses commits nothing.
+    async fn commit_indexed(&self, collection: &str, ops: Vec<WriteOp>) -> Result<(), LiteError> {
+        let Some(catalog) = self.indexes.get() else {
+            return self.storage.batch_write(&ops).await;
+        };
+        let state = self.get_state(collection)?;
+        let mut images = Vec::new();
+        for op in &ops {
+            let (key, row) = match op {
+                WriteOp::Put { ns, key, value } if *ns == Namespace::Strict => {
+                    let values =
+                        super::key_validation::checked_row(&state, collection, key, value)?;
+                    (key, Some(row_object(&state, &values)))
+                }
+                WriteOp::Delete { ns, key } if *ns == Namespace::Strict => (key, None),
+                _ => continue,
+            };
+            if let Some(doc_id) = Self::doc_id_of(collection, key) {
+                images.push(RowImage {
+                    collection: collection.to_string(),
+                    doc_id,
+                    row,
+                });
+            }
+        }
+        catalog
+            .commit_rows(
+                &*self.storage,
+                IndexEngine::Strict,
+                ops,
+                images,
+                |coll, id| async move {
+                    let state = self.get_state(&coll)?;
+                    Ok(self
+                        .row_by_doc_id(&coll, &id)
+                        .await?
+                        .map(|values| row_object(&state, &values)))
+                },
+            )
+            .await
+    }
+
     /// Insert multiple rows atomically, as [`Self::insert_rows`] does. The
     /// batch writes the rows and history entries of one insert per row.
     pub(crate) async fn insert_batch(

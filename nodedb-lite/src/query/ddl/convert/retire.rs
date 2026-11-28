@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The retirement of a conversion's source.
+//! The retirement of a conversion's source, and of a dropped collection.
 //!
-//! Once every converted row lands, one batch removes the source rows with
-//! the entries they derive, moves the sparse entries to the converted row
-//! ids, and writes the target's collection metadata:
+//! One batch removes the source rows with the entries they derive, moves
+//! the sparse entries to the converted row ids, and writes the target's
+//! collection metadata:
 //!
 //! - A strict source leaves with its history, schema, every index on it,
 //!   its vector nodes and its R-tree entries.
 //! - A schemaless source deletes every document, each with its outbound
-//!   delta, and leaves with its vector nodes and R-tree entries. The
-//!   caller drops or moves its indexes, as a document drop drops them.
+//!   delta, and leaves with its vector nodes and R-tree entries. Every
+//!   index on it and every key-value row it holds leave in the same batch.
 //!
 //! An entry under an id a converted row also carries belongs to that row,
 //! so it stays. The retirement queues what a drop of the source queues.
@@ -25,6 +25,7 @@ use crate::engine::sparse_vector::clear::PreparedSparseReplacement;
 use crate::engine::spatial::prepared::{PreparedSpatialMutation, removals};
 use crate::engine::vector::prepared_source::{PreparedVectorGroup, VectorSourceMutation};
 use crate::error::LiteError;
+use crate::index::PreparedIndexDrop;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
@@ -34,19 +35,32 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 use super::super::strict_retire::StrictRetirement;
 use super::source::{ConvertSource, SourceKind};
 
-/// What a retirement moves to the converted rows.
-pub(super) struct Landing<'a> {
+/// What a retirement moves to the converted rows. A drop moves nothing.
+pub(in crate::query::ddl) struct Landing<'a> {
     /// The storage id of every converted row.
-    pub(super) ids: HashSet<&'a str>,
+    pub(in crate::query::ddl) ids: HashSet<&'a str>,
     /// Each converted row's sparse source, `(id, fields)`.
-    pub(super) sparse_rows: &'a [(&'a str, Option<Value>)],
+    pub(in crate::query::ddl) sparse_rows: &'a [(&'a str, Option<Value>)],
     /// The target's collection metadata writes.
-    pub(super) metadata: Vec<WriteOp>,
+    pub(in crate::query::ddl) metadata: Vec<WriteOp>,
+}
+
+/// The removals a retirement stages beside the source rows.
+pub(super) struct SourceRemoval<S: StorageEngine> {
+    /// The replacement of every sparse entry of the collection.
+    pub(super) sparse: PreparedSparseReplacement,
+    /// The vector node removals. The group holds the vector lease.
+    pub(super) vectors: PreparedVectorGroup<S>,
+    /// The R-tree entry removals.
+    pub(super) spatial: PreparedSpatialMutation,
+    /// The ordinal the removals stamp.
+    pub(super) ordinal: i64,
 }
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Retire `source`, the rows of `name` the columnar rows of `landing`
-    /// replace, in one batch under `permit`.
+    /// replace, in one batch under `permit`. The source's indexes leave
+    /// in that batch.
     ///
     /// Returns the ordinal the batch publishes. A failed batch changes
     /// nothing, so the source stays whole.
@@ -79,21 +93,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         ids: &[String],
         landing: Landing<'_>,
     ) -> Result<i64, LiteError> {
-        let mut sparse = PreparedSparseReplacement::prepare(
-            &self.sparse_state,
-            self.storage.as_ref(),
-            name,
-            landing.sparse_rows,
-        )
-        .await?;
+        let SourceRemoval {
+            mut sparse,
+            vectors,
+            spatial,
+            ordinal,
+        } = self
+            .stage_source_removal(permit, name, ids, &landing)
+            .await?;
         let sparse_writes = sparse.take_writes();
-        let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
-        let ordinal = next_system_ordinal(permit.ordinal_admission());
-        let spatial = self
-            .stage_source_spatial_removal(name, &landing.ids, ordinal)
-            .await?;
-        self.stage_source_vector_removal(&mut vectors, name, ids, &landing.ids, ordinal)
-            .await?;
         let retirement = StrictRetirement {
             vectors,
             spatial,
@@ -108,37 +116,48 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
     /// Delete every document of `name`, each with its outbound delta, with
     /// the vector nodes and R-tree entries of `ids`, in one batch under
-    /// `permit`. The caller drops or moves the collection's indexes and
-    /// text. Returns the ordinal the batch publishes.
-    pub(super) async fn retire_schemaless_source(
+    /// `permit`. The collection's indexes and key-value rows leave in that
+    /// batch. The caller drops or moves the collection's text. Returns the
+    /// ordinal the batch publishes.
+    ///
+    /// A failed batch changes nothing, so the collection stays whole.
+    pub(in crate::query::ddl) async fn retire_schemaless_source(
         &self,
         permit: &TextMutationPermit,
         name: &str,
         ids: &[String],
         landing: Landing<'_>,
     ) -> Result<i64, LiteError> {
-        let mut sparse = PreparedSparseReplacement::prepare(
-            &self.sparse_state,
-            self.storage.as_ref(),
-            name,
-            landing.sparse_rows,
-        )
-        .await?;
+        // The write-order lock comes before every other lock, as every
+        // key-value write takes it. With it held, no buffered put of the
+        // collection lands after the drop.
+        let order =
+            crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits).await?;
+        self.kv_local.forget_collection(name);
         // The vector lease comes before the native candidate, as every
         // vector source takes it.
-        let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
-        let mut history = HistoryWrite::begin(self, permit, name).await?;
+        let SourceRemoval {
+            mut sparse,
+            vectors,
+            mut spatial,
+            ordinal,
+        } = self
+            .stage_source_removal(permit, name, ids, &landing)
+            .await?;
+        let (mut history, ddl) = HistoryWrite::begin_exclusive(self, permit, name).await?;
         {
             let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             history.stage_clear(&mut crdt, name)?;
         }
-        let ordinal = next_system_ordinal(permit.ordinal_admission());
-        let mut spatial = self
-            .stage_source_spatial_removal(name, &landing.ids, ordinal)
-            .await?;
-        self.stage_source_vector_removal(&mut vectors, name, ids, &landing.ids, ordinal)
-            .await?;
         let mut commit = history.prepare_without_derived(self, name)?;
+        let (index_writes, dropped): (_, PreparedIndexDrop) = self
+            .indexes
+            .prepare_collection_drop(&*self.storage, &self.fts_state.commits, name, &ddl)
+            .await?;
+        commit.writes.extend(index_writes);
+        commit
+            .writes
+            .extend(crate::query::kv_ops::indexes::kv_row_deletes(&*self.storage, name).await?);
         let (vector_writes, vector_sources, lease) = vectors.into_parts();
         commit.writes.extend(vector_writes);
         commit.retained_guards.push(Box::new(lease));
@@ -146,16 +165,56 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         commit.chain_finalizer(Box::new(spatial));
         commit.writes.extend(sparse.take_writes());
         commit.writes.extend(landing.metadata);
+        // The DDL guard and the write-order lock hold until the batch resolves.
+        commit.retained_guards.push(Box::new(ddl));
+        commit.retained_guards.push(Box::new(order));
         commit
-            .with_publication((vector_sources, sparse))
+            .with_publication((vector_sources, (sparse, dropped)))
             .execute()
             .await?;
         Ok(ordinal)
     }
 
+    /// Stage under `permit` the removal of every entry the source rows
+    /// `ids` of `name` derive, but those of an id `landing` carries.
+    ///
+    /// The sparse part replaces every sparse entry of `name` with the
+    /// entries `landing.sparse_rows` derive. While it lives, a document
+    /// change of `name` writes its sparse blobs from its own rows only.
+    /// The vector group takes the vector lease, before any other lock of
+    /// the batch.
+    pub(super) async fn stage_source_removal(
+        &self,
+        permit: &TextMutationPermit,
+        name: &str,
+        ids: &[String],
+        landing: &Landing<'_>,
+    ) -> Result<SourceRemoval<S>, LiteError> {
+        let sparse = PreparedSparseReplacement::prepare(
+            &self.sparse_state,
+            self.storage.as_ref(),
+            name,
+            landing.sparse_rows,
+        )
+        .await?;
+        let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
+        let ordinal = next_system_ordinal(permit.ordinal_admission());
+        let spatial = self
+            .stage_source_spatial_removal(name, &landing.ids, ordinal)
+            .await?;
+        self.stage_source_vector_removal(&mut vectors, name, ids, &landing.ids, ordinal)
+            .await?;
+        Ok(SourceRemoval {
+            sparse,
+            vectors,
+            spatial,
+            ordinal,
+        })
+    }
+
     /// Stage at `ordinal` the removal of every R-tree entry `name` holds
     /// under an id no row of `landed` carries.
-    pub(super) async fn stage_source_spatial_removal(
+    async fn stage_source_spatial_removal(
         &self,
         name: &str,
         landed: &HashSet<&str>,
@@ -175,7 +234,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Stage into `group` at `ordinal` the removal of each source row of
     /// `ids` from every vector index of `name` that holds it. A row whose
     /// id a row of `landed` carries stays.
-    pub(super) async fn stage_source_vector_removal(
+    async fn stage_source_vector_removal(
         &self,
         group: &mut PreparedVectorGroup<S>,
         name: &str,

@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Stage list edits, version restores, local imports, collection clears and drops.
+//! Stage list edits, version restores, local imports and collection clears.
 //! Commit local writes whose rows keep their valid intervals.
 
-use std::sync::Arc;
-
 use nodedb_physical::physical_plan::ValidTimeChange;
-use nodedb_types::Value;
 
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::crdt::engine::{CrdtListEdit, CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::sparse_vector::clear::PreparedSparseReplacement;
 use crate::error::LiteError;
 use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
-use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::HistoryWrite;
 
@@ -102,55 +97,6 @@ impl HistoryWrite {
             .collect();
         self.apply(crdt, collection, &rows)?;
         Ok(ids.len())
-    }
-
-    /// Delete every live row of `collection` in one durable commit, under
-    /// `permit`. The same commit replaces every sparse entry of the
-    /// collection, with its source rows and checkpoint blobs, with the
-    /// entries `sparse_rows` derive. Each sparse row is `(id, fields)`. A drop
-    /// passes none, and a conversion passes the rows under their new ids.
-    /// The live document and sparse indexes change only after the commit.
-    ///
-    /// The commit holds no history version and no other derived change: the
-    /// caller drops or moves the collection's indexes and text. Returns the
-    /// number of rows deleted.
-    pub(crate) async fn commit_clear<S: StorageEngine>(
-        engine: &LiteQueryEngine<S>,
-        permit: &TextMutationPermit,
-        collection: &str,
-        sparse_rows: &[(&str, Option<Value>)],
-    ) -> Result<usize, LiteError> {
-        let mut sparse = PreparedSparseReplacement::prepare(
-            &engine.sparse_state,
-            engine.storage.as_ref(),
-            collection,
-            sparse_rows,
-        )
-        .await?;
-        let mut history = Self::begin(engine, permit, collection).await?;
-        let count = {
-            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            history.stage_clear(&mut crdt, collection)?
-        };
-        if count != 0 {
-            let mut source = history.prepare_without_derived(engine, collection)?;
-            source.writes.extend(sparse.take_writes());
-            source.with_publication(sparse).execute().await?;
-        } else if !sparse.is_empty() {
-            engine.fts_state.commits.check_available()?;
-            OwnedPreparedSource {
-                storage: Arc::clone(&engine.storage),
-                registry: Arc::clone(&engine.fts_state.commits),
-                writes: sparse.take_writes(),
-                publication: sparse,
-                #[cfg(not(target_arch = "wasm32"))]
-                queues: Vec::new(),
-                guards: Vec::new(),
-            }
-            .execute_admitted(permit)
-            .await?;
-        }
-        Ok(count)
     }
 
     /// Run the local write `stage` stages on `collection` in one durable

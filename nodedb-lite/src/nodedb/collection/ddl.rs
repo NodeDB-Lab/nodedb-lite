@@ -184,9 +184,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Drop a collection — deletes all documents and metadata.
     ///
-    /// Every document's delete and every sparse entry of the collection, with
-    /// its source rows, commit in one durable batch before the live document
-    /// and sparse indexes change. Also removes the secondary and text indexes.
+    /// Every document's delete, every key-value row, every index on the
+    /// collection, its sparse entries and its metadata commit in one
+    /// durable batch before the live state changes. The text index drops
+    /// after that batch.
     pub async fn drop_collection(&self, name: &str) -> NodeDbResult<()> {
         check_user_collection(name)?;
         let guard = self.fts_state.admit_mutation().await?;
@@ -195,35 +196,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())
                 .await
                 .map_err(NodeDbError::from)?;
-            // Delete every document and sparse entry in one durable commit.
-            crate::query::document_ops::history_writes::HistoryWrite::commit_clear(
-                &self.query_engine,
-                guard.permit(),
-                name,
-                &[],
-            )
-            .await?;
-            crate::query::kv_ops::indexes::kv_drop_collection(&self.query_engine, name).await?;
-
-            // Remove text index for this collection.
-            {
-                let mut fts = self.fts_state.manager.lock_or_recover();
-                fts.drop_collection(name)?;
-            }
-
-            // Delete collection metadata from the KV store.
-            let key = format!("collection:{name}");
-            self.storage
-                .batch_write(&[
-                    WriteOp::Delete {
-                        ns: nodedb_types::Namespace::Meta,
-                        key: key.into_bytes(),
-                    },
-                    WriteOp::Delete {
-                        ns: nodedb_types::Namespace::Meta,
-                        key: declaration_marker_key(name),
-                    },
-                ])
+            self.query_engine
+                .drop_document_collection_admitted(
+                    guard.permit(),
+                    name,
+                    crate::query::ddl::engine_meta::collection_meta_deletes(name),
+                )
                 .await?;
             Ok(())
         }

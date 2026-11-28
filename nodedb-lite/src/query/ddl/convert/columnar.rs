@@ -23,7 +23,7 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 use super::super::engine_meta::engine_collection_meta_ops;
 use super::retire::Landing;
 use super::schema::{conversion_refused, parse_convert_sql};
-use super::source::{ConvertSource, SourceKind};
+use super::source::ConvertSource;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Handle: CONVERT COLLECTION <name> TO columnar (<col_defs>)
@@ -116,10 +116,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             }
         }
 
-        // The source leaves in one batch with the entries its rows derive.
-        // The same batch moves the sparse entries to the row ids and writes
-        // the columnar metadata. A refused batch rolls the columnar
-        // collection back and leaves the source whole.
+        // The source leaves in one batch with the entries its rows derive
+        // and every index on it. The same batch moves the sparse entries to
+        // the row ids and writes the columnar metadata. A refused batch
+        // rolls the columnar collection back and leaves the source whole.
         let stamp = match self
             .land_converted_rows(permit, source_name, &source, metadata)
             .await
@@ -145,11 +145,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             rows.iter().map(Vec::as_slice),
             TextStamp::transient(stamp),
         )?;
-        // A strict source's indexes left in its batch. A schemaless
-        // source's indexes drop as a document drop drops them.
-        if source.kind == SourceKind::Schemaless {
-            crate::query::kv_ops::indexes::kv_drop_collection(self, source_name).await?;
-        }
 
         self.register_columnar_collection(source_name);
 
@@ -265,79 +260,17 @@ mod tests {
     //! A converted collection is columnar only, before and after a reopen.
     //! A refused conversion leaves its source whole.
 
-    use std::path::Path;
-    use std::sync::Arc;
-
     use nodedb_client::NodeDb;
-    use nodedb_types::BoundingBox;
     use nodedb_types::document::Document;
-    use nodedb_types::geometry::{Geometry, SridGeometry};
-    use nodedb_types::text_search::TextSearchParams;
     use nodedb_types::value::Value;
 
-    use crate::engine::vector::VectorIndexKey;
-    use crate::{Encryption, NodeDbLite, PagedbStorageDefault};
-
-    type Db = NodeDbLite<PagedbStorageDefault>;
-
-    const STRICT_TABLE: &str = "CREATE COLLECTION places \
-        (id BIGINT NOT NULL PRIMARY KEY, title TEXT, loc GEOMETRY, emb VECTOR(2)) \
-        WITH storage = 'strict'";
+    use super::super::test_support::{
+        Db, geometry, meta_type, open, place, row_count, seed_strict, sorted, spatial_hits, sql,
+        strict_ids, text_hits, vector, vector_ids,
+    };
 
     const TO_COLUMNAR: &str =
         "(id BIGINT NOT NULL PRIMARY KEY, title TEXT, loc GEOMETRY, emb VECTOR(2))";
-
-    async fn open(path: &Path) -> Arc<Db> {
-        let storage = PagedbStorageDefault::open(path, Encryption::Plaintext)
-            .await
-            .expect("open storage");
-        NodeDbLite::open(storage).await.expect("open db")
-    }
-
-    async fn sql(db: &Db, statement: &str) {
-        db.execute_sql(statement, &[])
-            .await
-            .unwrap_or_else(|error| panic!("{statement}: {error}"));
-    }
-
-    fn geometry(at: f64) -> SridGeometry {
-        SridGeometry::wgs84(Geometry::point(at, at))
-    }
-
-    fn vector(emb: [f32; 2]) -> Value {
-        Value::Array(emb.iter().map(|x| Value::Float(f64::from(*x))).collect())
-    }
-
-    /// The strict row `id` titled `title` at `(at, at)` with vector `emb`.
-    fn place(id: i64, title: Option<&str>, at: f64, emb: [f32; 2]) -> Vec<Value> {
-        vec![
-            Value::Integer(id),
-            title.map_or(Value::Null, |title| Value::String(title.into())),
-            Value::Geometry(geometry(at)),
-            vector(emb),
-        ]
-    }
-
-    /// Two strict rows, each with a geometry, a vector and a title.
-    async fn seed_strict(db: &Db) {
-        sql(db, STRICT_TABLE).await;
-        db.strict_insert("places", &place(1, Some("rust guide"), 10.0, [1.0, 0.0]))
-            .await
-            .expect("insert 1");
-        db.strict_insert("places", &place(2, None, 50.0, [0.0, 1.0]))
-            .await
-            .expect("insert 2");
-    }
-
-    fn strict_ids(db: &Db) -> Vec<String> {
-        [1, 2]
-            .map(|id| {
-                db.strict
-                    .storage_id_for_key("places", &Value::Integer(id))
-                    .expect("strict id")
-            })
-            .to_vec()
-    }
 
     fn columnar_ids(db: &Db, collection: &str) -> Vec<String> {
         [1, 2]
@@ -347,70 +280,6 @@ mod tests {
                     .expect("columnar id")
             })
             .to_vec()
-    }
-
-    /// The ids of the `loc` R-tree entries of `collection` near `(at, at)`.
-    fn spatial_hits(db: &Db, collection: &str, at: f64) -> Vec<String> {
-        let spatial = db.spatial.lock().expect("spatial lock");
-        let bbox = BoundingBox::new(at - 1.0, at - 1.0, at + 1.0, at + 1.0);
-        spatial
-            .search(collection, "loc", &bbox)
-            .into_iter()
-            .filter_map(|entry| spatial.doc_id_for_entry(entry.id).map(str::to_string))
-            .collect()
-    }
-
-    /// The sorted ids of every live node of the `emb` index of `collection`.
-    fn vector_ids(db: &Db, collection: &str) -> Vec<String> {
-        let key = VectorIndexKey::new(collection, "emb");
-        let indices = db.vector_state.hnsw_indices.lock().expect("hnsw lock");
-        let Some(index) = indices.get(&key) else {
-            return Vec::new();
-        };
-        let ids = db.vector_state.vector_id_map.lock().expect("id map lock");
-        let mut found: Vec<String> = index
-            .search(&[1.0, 0.0], 10, 64)
-            .expect("search")
-            .into_iter()
-            .filter_map(|hit| ids.doc_id(&key, hit.id).map(str::to_owned))
-            .collect();
-        found.sort();
-        found
-    }
-
-    async fn text_hits(db: &Db, collection: &str) -> usize {
-        db.text_search(
-            collection,
-            "",
-            "rust",
-            10,
-            TextSearchParams::default(),
-            None,
-        )
-        .await
-        .expect("text_search")
-        .len()
-    }
-
-    async fn row_count(db: &Db, collection: &str) -> usize {
-        db.execute_sql(&format!("SELECT id FROM {collection}"), &[])
-            .await
-            .expect("select")
-            .rows
-            .len()
-    }
-
-    async fn meta_type(db: &Db, collection: &str) -> Option<String> {
-        crate::nodedb::collection::ddl::load_persisted_collection_metas(db.storage.as_ref())
-            .await
-            .expect("metas")
-            .remove(collection)
-            .map(|meta| meta.collection_type)
-    }
-
-    fn sorted(mut ids: Vec<String>) -> Vec<String> {
-        ids.sort();
-        ids
     }
 
     /// Only the columnar collection holds `collection`, and every search
@@ -442,7 +311,7 @@ mod tests {
         {
             let db = open(&path).await;
             seed_strict(&db).await;
-            let source = strict_ids(&db);
+            let source = strict_ids(&db, "places");
             assert_eq!(spatial_hits(&db, "places", 10.0), vec![source[0].clone()]);
             assert_eq!(vector_ids(&db, "places"), sorted(source));
             assert_eq!(text_hits(&db, "places").await, 1);
@@ -509,7 +378,7 @@ mod tests {
         let path = dir.path().join("refused.pagedb");
         let db = open(&path).await;
         seed_strict(&db).await;
-        let source = strict_ids(&db);
+        let source = strict_ids(&db, "places");
 
         db.execute_sql(
             "CONVERT COLLECTION places TO columnar \

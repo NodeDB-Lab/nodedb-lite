@@ -14,7 +14,9 @@ use nodedb_types::Namespace;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::storage::engine::{StorageEngine, WriteOp};
+#[cfg(test)]
+use crate::storage::engine::StorageEngine;
+use crate::storage::engine::WriteOp;
 
 use super::catalog::IndexEngine;
 use super::maintain::{IndexWriteOp, plan_index_ops, unique_candidates};
@@ -175,6 +177,7 @@ impl IndexCatalog {
     /// Before committing, a unique index a row would give a value another row
     /// already holds refuses the write; `read_row(collection, doc_id)` supplies
     /// the stored row each candidate conflict is confirmed against.
+    #[cfg(test)]
     pub(crate) async fn commit_rows<S, R, F>(
         &self,
         storage: &S,
@@ -202,6 +205,7 @@ impl IndexCatalog {
     /// index, with the definitions fixed and no other row write of an
     /// indexed collection in progress, so it plans from stored state no
     /// other write changes before the batch commits.
+    #[cfg(test)]
     pub(crate) async fn commit_rows_with<S, R, F, X, XF>(
         &self,
         storage: &S,
@@ -225,6 +229,7 @@ impl IndexCatalog {
 
     /// [`Self::commit_rows_with`] for a caller that holds `durable_ddl`,
     /// for reading or for writing.
+    #[cfg(test)]
     pub(crate) async fn commit_rows_held<S, R, F, X, XF>(
         &self,
         storage: &S,

@@ -432,6 +432,7 @@ impl IndexCatalog {
     }
 
     /// Whether `collection` has a sorted index.
+    #[cfg(test)]
     pub(crate) fn has_sorted(&self, collection: &str) -> bool {
         self.lock()
             .sorted
