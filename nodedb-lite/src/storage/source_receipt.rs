@@ -3,7 +3,10 @@
 use crate::{
     engine::fts::critical::CriticalCommits,
     error::LiteError,
-    storage::engine::{StorageEngine, WriteOp},
+    storage::{
+        engine::{StorageEngine, WriteOp},
+        publish_hook::{CommitId, PublishHook, publish_unnumbered},
+    },
 };
 use nodedb_types::Namespace;
 use std::sync::{
@@ -69,19 +72,52 @@ impl SourceReceipt {
         storage: &S,
         writes: &[WriteOp],
     ) -> SourceOutcome {
+        self.persist_published(storage, writes, &mut NoPublish)
+            .await
+    }
+
+    /// Persist `writes` with `hook` running at the storage publication point.
+    ///
+    /// A failed write resolves through the exact receipt row.
+    /// A Committed result whose hook never ran runs both hooks here, outside any storage gate.
+    /// Only engines without a publication point reach that path.
+    /// The pagedb engine poisons its handle on a durable but unpublished commit, so its receipt read is Unknown.
+    pub(crate) async fn persist_published<S: StorageEngine>(
+        &self,
+        storage: &S,
+        writes: &[WriteOp],
+        hook: &mut dyn PublishHook,
+    ) -> SourceOutcome {
         self.armed.store(true, Ordering::Release);
-        match storage.batch_write(writes).await {
-            Ok(()) => SourceOutcome::Committed,
-            Err(error) => match storage.get(Namespace::Meta, b"source_commit_receipt").await {
-                Ok(Some(actual)) if actual == self.expected => SourceOutcome::Committed,
-                Ok(actual) if actual == self.prior => SourceOutcome::Absent(error),
-                actual => SourceOutcome::Unknown(LiteError::Storage {
-                    detail: format!(
-                        "source commit receipt is unresolved after {error}: {actual:?}. Close and reopen before writing"
-                    ),
-                }),
-            },
+        let error = match storage.batch_write_published(writes, hook).await {
+            Ok(_) => return SourceOutcome::Committed,
+            Err(error) => error,
+        };
+        match storage.get(Namespace::Meta, b"source_commit_receipt").await {
+            Ok(Some(actual)) if actual == self.expected => {
+                if !hook.ran() {
+                    publish_unnumbered(hook);
+                }
+                SourceOutcome::Committed
+            }
+            Ok(actual) if actual == self.prior => SourceOutcome::Absent(error),
+            actual => SourceOutcome::Unknown(LiteError::Storage {
+                detail: format!(
+                    "source commit receipt is unresolved after {error}: {actual:?}. Close and reopen before writing"
+                ),
+            }),
         }
+    }
+}
+
+/// The hook [`SourceReceipt::persist`] runs: no publication work.
+struct NoPublish;
+
+impl PublishHook for NoPublish {
+    fn at_publish(&mut self, _commit: CommitId) {}
+
+    fn ran(&self) -> bool {
+        false
     }
 }
 

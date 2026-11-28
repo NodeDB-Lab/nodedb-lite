@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 
 use crate::error::LiteError;
+use crate::storage::publish_hook::{CommitId, PublishHook, publish_unnumbered};
 use nodedb_types::Namespace;
 
 /// Key-value pair returned by scan operations (`scan_prefix`, `scan_range`).
@@ -208,6 +209,28 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// Callers resolve ambiguous errors with an exact receipt included in this atomic batch.
     /// Dropping this future provides no outcome guarantee. Durable callers retain owned work through completion.
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError>;
+
+    /// Atomically apply a batch of writes and run `hook` at its publication point.
+    ///
+    /// Outcome rules match [`Self::batch_write`].
+    /// The pagedb engine runs `hook` inside the commit, as [`PublishHook`] describes.
+    /// It returns the commit id. An empty batch still commits, so the hook runs under the gate.
+    ///
+    /// This default serves engines without a publication point, such as test doubles.
+    /// It runs [`Self::batch_write`], then both hooks with [`UNNUMBERED_COMMIT`], then returns `None`.
+    /// A failed batch write runs no hook.
+    ///
+    /// [`PublishHook`]: crate::storage::publish_hook::PublishHook
+    /// [`UNNUMBERED_COMMIT`]: crate::storage::publish_hook::UNNUMBERED_COMMIT
+    async fn batch_write_published(
+        &self,
+        ops: &[WriteOp],
+        hook: &mut dyn PublishHook,
+    ) -> Result<Option<CommitId>, LiteError> {
+        self.batch_write(ops).await?;
+        publish_unnumbered(hook);
+        Ok(None)
+    }
 
     /// Count the number of entries in a namespace.
     ///

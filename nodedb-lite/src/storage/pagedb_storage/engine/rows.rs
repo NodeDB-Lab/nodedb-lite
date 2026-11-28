@@ -6,12 +6,14 @@ use std::collections::HashSet;
 
 use bytes::Bytes;
 use nodedb_types::Namespace;
+use pagedb::CommitPublication;
 use pagedb::vfs::Vfs;
 
 use crate::error::LiteError;
 use crate::storage::engine::{CompactionOutcome, WriteOp};
 use crate::storage::pagedb_storage::keys::{KeyBuf, prefix_key};
 use crate::storage::pagedb_storage::types::PagedbStorage;
+use crate::storage::publish_hook::{CommitId, PublishHook};
 
 impl<V: Vfs + Clone> PagedbStorage<V> {
     pub(super) async fn get_rows(
@@ -61,6 +63,26 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         txn.commit().await.map(|_| ()).map_err(LiteError::from)
     }
 
+    /// Commit `ops` with `hook` running at pagedb's publication points.
+    ///
+    /// An empty `ops` still commits a new commit id, so `hook` runs under the reader gate.
+    pub(super) async fn batch_write_published_rows(
+        &self,
+        ops: &[WriteOp],
+        hook: &mut dyn PublishHook,
+    ) -> Result<Option<CommitId>, LiteError> {
+        let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
+
+        apply_write_ops(&mut txn, ops).await?;
+
+        let mut bridge = Bridge(hook);
+        let commit = txn
+            .commit_with(&mut bridge)
+            .await
+            .map_err(LiteError::from)?;
+        Ok(Some(commit))
+    }
+
     pub(super) async fn compact_rows(&self) -> Result<CompactionOutcome, LiteError> {
         let stats = self.db.compact_now().await.map_err(LiteError::from)?;
         // `compact_now` repacks and truncates; it does not touch retired segment files. Reclaiming those is `gc_now`, which picks up the retirements that a reader pin deferred past their commit.
@@ -73,6 +95,19 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
             segment_bytes_freed: gc.reclaimed_bytes,
             vector_nodes_removed: 0,
         })
+    }
+}
+
+/// Forwards pagedb's publication points to a Lite [`PublishHook`].
+struct Bridge<'a>(&'a mut dyn PublishHook);
+
+impl CommitPublication for Bridge<'_> {
+    fn after_durable(&mut self, commit: CommitId) {
+        self.0.after_durable(commit);
+    }
+
+    fn at_publish(&mut self, commit: CommitId) {
+        self.0.at_publish(commit);
     }
 }
 
@@ -140,6 +175,7 @@ mod tests {
 
     use crate::storage::engine::{StorageEngine, WriteOp};
     use crate::storage::pagedb_storage::types::PagedbStorage;
+    use crate::storage::publish_hook::{CommitId, RecordedHook};
 
     async fn make_storage() -> PagedbStorage<MemVfs> {
         PagedbStorage::open_in_memory().await.unwrap()
@@ -396,5 +432,154 @@ mod tests {
             outcome.segments_repacked,
             outcome.file_bytes_freed,
         );
+    }
+
+    fn row(value: u64) -> WriteOp {
+        WriteOp::Put {
+            ns: Namespace::Meta,
+            key: b"round".to_vec(),
+            value: value.to_le_bytes().to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn published_batch_runs_each_hook_once_with_the_commit_id() {
+        let s = make_storage().await;
+        let next = CommitId::new(s.db.latest_commit().value() + 1);
+        let mut hook = RecordedHook::default();
+        let commit = s.batch_write_published(&[row(1)], &mut hook).await.unwrap();
+        assert_eq!(commit, Some(next));
+        assert_eq!(hook.durable, vec![next]);
+        assert_eq!(hook.published, vec![next]);
+        assert_eq!(s.db.latest_commit(), next);
+        assert_eq!(
+            s.get(Namespace::Meta, b"round").await.unwrap(),
+            Some(1u64.to_le_bytes().to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_published_batch_commits_and_runs_the_hook() {
+        let s = make_storage().await;
+        let next = CommitId::new(s.db.latest_commit().value() + 1);
+        let mut hook = RecordedHook::default();
+        let commit = s.batch_write_published(&[], &mut hook).await.unwrap();
+        assert_eq!(commit, Some(next));
+        assert_eq!(hook.published, vec![next]);
+        assert_eq!(s.db.latest_commit(), next);
+    }
+
+    /// A read-only observer refuses the write transaction, so no header is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn write_refused_before_the_header_runs_no_hook() {
+        use crate::error::LiteError;
+        use crate::storage::encryption::Encryption;
+        use pagedb::vfs::DefaultVfs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.db");
+        let writer = PagedbStorage::<DefaultVfs>::open(&path, Encryption::Plaintext)
+            .await
+            .unwrap();
+        writer.batch_write(&[row(1)]).await.unwrap();
+        let observer = PagedbStorage::<DefaultVfs>::open_read_only(&path, Encryption::Plaintext)
+            .await
+            .unwrap();
+        let before = observer.db.latest_commit();
+        let mut hook = RecordedHook::default();
+        let result = observer.batch_write_published(&[row(2)], &mut hook).await;
+        assert!(matches!(result, Err(LiteError::ReadOnly { .. })));
+        assert!(hook.durable.is_empty());
+        assert!(hook.published.is_empty());
+        assert_eq!(observer.db.latest_commit(), before);
+    }
+
+    /// Every capture pins a commit whose `at_publish` has already run.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_captures_never_see_a_commit_before_its_hook() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::storage::publish_hook::PublishHook;
+
+        /// Stores each published commit id in a shared clock.
+        struct Clock {
+            published: Arc<AtomicU64>,
+            ran: bool,
+        }
+
+        impl PublishHook for Clock {
+            fn at_publish(&mut self, commit: CommitId) {
+                self.published.store(commit.value(), Ordering::SeqCst);
+                self.ran = true;
+            }
+
+            fn ran(&self) -> bool {
+                self.ran
+            }
+        }
+
+        const COMMITS: u64 = 200;
+        const READERS: usize = 2;
+        let s = make_storage().await;
+        let base = s.db.latest_commit();
+        let published = Arc::new(AtomicU64::new(base.value()));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let writer_storage = s.clone();
+        let writer_published = Arc::clone(&published);
+        let writer_done = Arc::clone(&done);
+        let writer = tokio::spawn(async move {
+            for round in 1..=COMMITS {
+                let mut hook = Clock {
+                    published: Arc::clone(&writer_published),
+                    ran: false,
+                };
+                let commit = writer_storage
+                    .batch_write_published(&[row(round)], &mut hook)
+                    .await
+                    .unwrap();
+                assert!(hook.ran());
+                assert_eq!(commit, Some(CommitId::new(base.value() + round)));
+            }
+            writer_done.store(true, Ordering::SeqCst);
+        });
+
+        let readers: Vec<_> = (0..READERS)
+            .map(|_| {
+                let db = Arc::clone(&s.db);
+                let published = Arc::clone(&published);
+                let done = Arc::clone(&done);
+                tokio::spawn(async move {
+                    let mut captures = 0u64;
+                    while !done.load(Ordering::SeqCst) {
+                        let clock = Arc::clone(&published);
+                        let (read, (pinned, counter)) = db
+                            .begin_read_owned_with(false, move |commit| {
+                                (commit, clock.load(Ordering::SeqCst))
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(read.commit_id(), pinned);
+                        assert_eq!(
+                            counter,
+                            pinned.value(),
+                            "a capture saw storage before its publication hook"
+                        );
+                        captures += 1;
+                        tokio::task::yield_now().await;
+                    }
+                    captures
+                })
+            })
+            .collect();
+
+        writer.await.unwrap();
+        for reader in readers {
+            assert!(reader.await.unwrap() > 0);
+        }
+        assert_eq!(published.load(Ordering::SeqCst), base.value() + COMMITS);
     }
 }

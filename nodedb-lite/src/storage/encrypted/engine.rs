@@ -10,6 +10,7 @@ use super::crypto::SALT_SIZE;
 use super::crypto::{EncryptedStorage, SALT_KEY};
 use crate::error::LiteError;
 use crate::storage::engine::{PrefixScan, StorageEngine, WriteOp};
+use crate::storage::publish_hook::{CommitId, PublishHook};
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -119,32 +120,17 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
     }
 
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
-        let encrypted_ops: Vec<WriteOp> = ops
-            .iter()
-            .map(|op| match op {
-                WriteOp::Put { ns, key, value } => {
-                    if *ns == Namespace::Meta && key == SALT_KEY {
-                        return Ok(WriteOp::Put {
-                            ns: *ns,
-                            key: key.clone(),
-                            value: value.clone(),
-                        });
-                    }
-                    let ciphertext = self.encrypt(*ns, key, value)?;
-                    Ok(WriteOp::Put {
-                        ns: *ns,
-                        key: key.clone(),
-                        value: ciphertext,
-                    })
-                }
-                WriteOp::Delete { ns, key } => Ok(WriteOp::Delete {
-                    ns: *ns,
-                    key: key.clone(),
-                }),
-            })
-            .collect::<Result<Vec<_>, LiteError>>()?;
-
+        let encrypted_ops = self.encrypt_ops(ops)?;
         self.inner.batch_write(&encrypted_ops).await
+    }
+
+    async fn batch_write_published(
+        &self,
+        ops: &[WriteOp],
+        hook: &mut dyn PublishHook,
+    ) -> Result<Option<CommitId>, LiteError> {
+        let encrypted_ops = self.encrypt_ops(ops)?;
+        self.inner.batch_write_published(&encrypted_ops, hook).await
     }
 
     async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {
@@ -199,12 +185,42 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
     }
 }
 
+impl<S: StorageEngine> EncryptedStorage<S> {
+    /// Encrypt every put value except the salt row. Deletes pass through.
+    fn encrypt_ops(&self, ops: &[WriteOp]) -> Result<Vec<WriteOp>, LiteError> {
+        ops.iter()
+            .map(|op| match op {
+                WriteOp::Put { ns, key, value } => {
+                    if *ns == Namespace::Meta && key == SALT_KEY {
+                        return Ok(WriteOp::Put {
+                            ns: *ns,
+                            key: key.clone(),
+                            value: value.clone(),
+                        });
+                    }
+                    let ciphertext = self.encrypt(*ns, key, value)?;
+                    Ok(WriteOp::Put {
+                        ns: *ns,
+                        key: key.clone(),
+                        value: ciphertext,
+                    })
+                }
+                WriteOp::Delete { ns, key } => Ok(WriteOp::Delete {
+                    ns: *ns,
+                    key: key.clone(),
+                }),
+            })
+            .collect::<Result<Vec<_>, LiteError>>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::LiteConfig;
     use crate::storage::engine::PrefixScanLimit;
     use crate::storage::pagedb_storage::PagedbStorageMem;
+    use crate::storage::publish_hook::RecordedHook;
 
     async fn make_encrypted() -> EncryptedStorage<PagedbStorageMem> {
         let cfg = LiteConfig::default();
@@ -415,6 +431,33 @@ mod tests {
             s.get(Namespace::Vector, b"b").await.unwrap().as_deref(),
             Some(b"beta".as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn batch_write_published_encrypts_and_forwards_the_hook() {
+        let s = make_encrypted().await;
+        let next = CommitId::new(s.inner.db.latest_commit().value() + 1);
+        let mut hook = RecordedHook::default();
+        let commit = s
+            .batch_write_published(
+                &[WriteOp::Put {
+                    ns: Namespace::Vector,
+                    key: b"a".to_vec(),
+                    value: b"alpha".to_vec(),
+                }],
+                &mut hook,
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit, Some(next));
+        assert_eq!(hook.durable, vec![next]);
+        assert_eq!(hook.published, vec![next]);
+        assert_eq!(
+            s.get(Namespace::Vector, b"a").await.unwrap().as_deref(),
+            Some(b"alpha".as_slice())
+        );
+        let stored = s.inner.get(Namespace::Vector, b"a").await.unwrap().unwrap();
+        assert_ne!(stored, b"alpha".to_vec());
     }
 
     #[tokio::test]

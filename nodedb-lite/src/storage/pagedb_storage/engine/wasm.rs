@@ -14,6 +14,7 @@ use nodedb_types::Namespace;
 use crate::error::LiteError;
 use crate::storage::engine::{CompactionOutcome, KvPair, PrefixScan, StorageEngine, WriteOp};
 use crate::storage::pagedb_storage::types::PagedbStorage;
+use crate::storage::publish_hook::{CommitId, PublishHook};
 
 #[async_trait(?Send)]
 impl<V: Vfs + Clone + 'static> StorageEngine for PagedbStorage<V> {
@@ -77,6 +78,14 @@ impl<V: Vfs + Clone + 'static> StorageEngine for PagedbStorage<V> {
 
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
         self.batch_write_rows(ops).await
+    }
+
+    async fn batch_write_published(
+        &self,
+        ops: &[WriteOp],
+        hook: &mut dyn PublishHook,
+    ) -> Result<Option<CommitId>, LiteError> {
+        self.batch_write_published_rows(ops, hook).await
     }
 
     async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {

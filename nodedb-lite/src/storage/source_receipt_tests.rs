@@ -6,6 +6,7 @@ use crate::{
     error::LiteError,
     storage::{
         engine::{StorageEngine, WriteOp},
+        publish_hook::{CommitId, PublishHook, RecordedHook, UNNUMBERED_COMMIT},
         source_commit::{OwnedPreparedSource, PreparedSourcePublication},
     },
     sync::outbound::{
@@ -318,4 +319,139 @@ async fn successive_receipt_reservations_keep_each_active_publication_odd() {
     third.resolved();
     drop(third);
     assert!(registry.read_witness().is_ok());
+}
+
+/// Records the commit it receives and the latest storage commit at that point.
+struct LatestAtPublish {
+    db: Arc<pagedb::Db<pagedb::vfs::memory::MemVfs>>,
+    seen: Option<(CommitId, CommitId)>,
+}
+impl LatestAtPublish {
+    fn new(storage: &InterruptedStorage) -> Self {
+        Self {
+            db: Arc::clone(&storage.inner.db),
+            seen: None,
+        }
+    }
+}
+impl PublishHook for LatestAtPublish {
+    fn at_publish(&mut self, commit: CommitId) {
+        self.seen = Some((commit, self.db.latest_commit()));
+    }
+    fn ran(&self) -> bool {
+        self.seen.is_some()
+    }
+}
+fn candidate() -> WriteOp {
+    WriteOp::Put {
+        ns: Namespace::Meta,
+        key: b"source-test".to_vec(),
+        value: b"candidate".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn default_published_write_runs_the_hook_after_the_write() {
+    let storage = InterruptedStorage::new().await;
+    let before = storage.inner.db.latest_commit();
+    let mut hook = LatestAtPublish::new(&storage);
+    let commit = storage
+        .batch_write_published(&[candidate()], &mut hook)
+        .await
+        .unwrap();
+    assert_eq!(commit, None);
+    let (published, latest) = hook.seen.unwrap();
+    assert_eq!(published, UNNUMBERED_COMMIT);
+    assert!(latest > before, "the hook ran before the write committed");
+
+    storage.interrupt(Interruption::Absent);
+    let mut refused = LatestAtPublish::new(&storage);
+    assert!(
+        storage
+            .batch_write_published(&[candidate()], &mut refused)
+            .await
+            .is_err()
+    );
+    assert!(!refused.ran());
+}
+
+#[tokio::test]
+async fn published_receipt_runs_the_hook_once_on_success() {
+    let storage = InterruptedStorage::new().await;
+    let registry = Arc::new(CriticalCommits::default());
+    let receipt = SourceReceipt::prepare(&storage, &registry).await.unwrap();
+    let mut hook = RecordedHook::default();
+    assert!(matches!(
+        receipt
+            .persist_published(&storage, &[receipt.write(), candidate()], &mut hook)
+            .await,
+        SourceOutcome::Committed
+    ));
+    assert_eq!(hook.durable, vec![UNNUMBERED_COMMIT]);
+    assert_eq!(hook.published, vec![UNNUMBERED_COMMIT]);
+    receipt.resolved();
+    assert!(registry.check_available().is_ok());
+}
+
+#[tokio::test]
+async fn committed_receipt_after_an_error_runs_the_hook_once() {
+    let storage = InterruptedStorage::new().await;
+    let registry = Arc::new(CriticalCommits::default());
+    let receipt = SourceReceipt::prepare(&storage, &registry).await.unwrap();
+    storage.interrupt(Interruption::Committed);
+    let mut hook = RecordedHook::default();
+    assert!(matches!(
+        receipt
+            .persist_published(&storage, &[receipt.write(), candidate()], &mut hook)
+            .await,
+        SourceOutcome::Committed
+    ));
+    assert_eq!(hook.durable, vec![UNNUMBERED_COMMIT]);
+    assert_eq!(hook.published, vec![UNNUMBERED_COMMIT]);
+    receipt.resolved();
+    assert!(
+        storage
+            .get(Namespace::Meta, b"source-test")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn absent_receipt_runs_no_hook() {
+    let storage = InterruptedStorage::new().await;
+    let registry = Arc::new(CriticalCommits::default());
+    let receipt = SourceReceipt::prepare(&storage, &registry).await.unwrap();
+    storage.interrupt(Interruption::Absent);
+    let mut hook = RecordedHook::default();
+    assert!(matches!(
+        receipt
+            .persist_published(&storage, &[receipt.write(), candidate()], &mut hook)
+            .await,
+        SourceOutcome::Absent(_)
+    ));
+    assert!(hook.durable.is_empty());
+    assert!(hook.published.is_empty());
+    receipt.resolved();
+    assert!(registry.check_available().is_ok());
+}
+
+#[tokio::test]
+async fn unknown_receipt_runs_no_hook() {
+    let storage = InterruptedStorage::new().await;
+    let registry = Arc::new(CriticalCommits::default());
+    let receipt = SourceReceipt::prepare(&storage, &registry).await.unwrap();
+    storage.interrupt(Interruption::Unknown);
+    let mut hook = RecordedHook::default();
+    assert!(matches!(
+        receipt
+            .persist_published(&storage, &[receipt.write(), candidate()], &mut hook)
+            .await,
+        SourceOutcome::Unknown(_)
+    ));
+    assert!(hook.durable.is_empty());
+    assert!(hook.published.is_empty());
+    drop(receipt);
+    assert!(registry.check_available().is_err());
 }
