@@ -42,7 +42,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         prefix: &[u8],
     ) -> Result<Vec<crate::storage::engine::KvPair>, LiteError> {
         let encrypted_entries = self.inner.scan_prefix(ns, prefix).await?;
-        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan"))
+        self.open_rows(ns, encrypted_entries)
     }
 
     async fn scan_keys_range(
@@ -123,7 +123,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         limit: usize,
     ) -> Result<Vec<crate::storage::engine::KvPair>, LiteError> {
         let encrypted_entries = self.inner.scan_range(ns, start, limit).await?;
-        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan_range"))
+        self.open_rows(ns, encrypted_entries)
     }
 
     async fn scan_range_bounded(
@@ -134,7 +134,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         limit: Option<usize>,
     ) -> Result<Vec<crate::storage::engine::KvPair>, LiteError> {
         let encrypted_entries = self.inner.scan_range_bounded(ns, start, end, limit).await?;
-        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan_range_bounded"))
+        self.open_rows(ns, encrypted_entries)
     }
 
     async fn begin_snapshot_read<F>(&self, capture: F) -> Result<PinnedRead, LiteError>
@@ -161,7 +161,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         prefix: &[u8],
     ) -> Result<Vec<KvPair>, LiteError> {
         let encrypted_entries = self.inner.scan_prefix_in(pin, ns, prefix).await?;
-        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan"))
+        self.open_rows(ns, encrypted_entries)
     }
 
     async fn scan_keys_range_in(
@@ -238,7 +238,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         limit: usize,
     ) -> Result<Vec<KvPair>, LiteError> {
         let encrypted_entries = self.inner.scan_range_in(pin, ns, start, limit).await?;
-        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan_range"))
+        self.open_rows(ns, encrypted_entries)
     }
 
     async fn scan_range_bounded_in(
@@ -253,7 +253,7 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
             .inner
             .scan_range_bounded_in(pin, ns, start, end, limit)
             .await?;
-        Ok(self.open_rows_skipping(ns, encrypted_entries, "scan_range_bounded"))
+        self.open_rows(ns, encrypted_entries)
     }
 }
 
@@ -285,30 +285,6 @@ impl<S: StorageEngine> EncryptedStorage<S> {
                 Ok((key, plaintext))
             })
             .collect()
-    }
-
-    /// Decrypt every row and skip each row that fails, with a warning naming `op`.
-    fn open_rows_skipping(
-        &self,
-        ns: Namespace,
-        rows: Vec<KvPair>,
-        op: &'static str,
-    ) -> Vec<KvPair> {
-        let mut results = Vec::with_capacity(rows.len());
-        for (key, ciphertext) in rows {
-            match self.decrypt(ns, &key, &ciphertext) {
-                Ok(plaintext) => results.push((key, plaintext)),
-                Err(e) => {
-                    tracing::warn!(
-                        key = ?String::from_utf8_lossy(&key),
-                        error = %e,
-                        op,
-                        "skipping undecryptable entry"
-                    );
-                }
-            }
-        }
-        results
     }
 
     /// Encrypt every put value except the salt row. Deletes pass through.
@@ -711,6 +687,36 @@ mod tests {
         s.inner.put(Namespace::Graph, b"p2", b"bad").await.unwrap();
         assert!(
             s.scan_prefix_budgeted(Namespace::Graph, b"p", 2, 1)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_scan_refuses_an_undecryptable_row() {
+        let s = make_encrypted().await;
+        s.put(Namespace::Graph, b"p1", b"good").await.unwrap();
+        s.inner.put(Namespace::Graph, b"p2", b"bad").await.unwrap();
+        assert!(s.scan_prefix(Namespace::Graph, b"p").await.is_err());
+        assert!(s.scan_range(Namespace::Graph, b"p", 10).await.is_err());
+        assert!(
+            s.scan_range_bounded(Namespace::Graph, Some(b"p"), None, None)
+                .await
+                .is_err()
+        );
+        let pin = s.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        assert!(
+            s.scan_prefix_in(&pin, Namespace::Graph, b"p")
+                .await
+                .is_err()
+        );
+        assert!(
+            s.scan_range_in(&pin, Namespace::Graph, b"p", 10)
+                .await
+                .is_err()
+        );
+        assert!(
+            s.scan_range_bounded_in(&pin, Namespace::Graph, Some(b"p"), None, None)
                 .await
                 .is_err()
         );
