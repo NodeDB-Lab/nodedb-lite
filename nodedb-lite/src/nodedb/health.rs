@@ -149,23 +149,59 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// A read-only database refuses with `LiteError::ReadOnly`.
     pub async fn compact(&self) -> NodeDbResult<crate::storage::engine::CompactionOutcome> {
+        let removed = self.compact_vector_pass().await?;
+        let mut outcome = self.storage.compact().await?;
+        outcome.vector_nodes_removed = u64::try_from(removed).unwrap_or(u64::MAX);
+        Ok(outcome)
+    }
+
+    /// The automatic compaction pass: [`compact`](Self::compact), with the
+    /// storage pass gated on real garbage.
+    ///
+    /// The storage pass takes the writer lock and the reader gate. It repacks
+    /// the whole store whenever one page is free. Here it runs only when
+    /// [`StorageEngine::garbage_estimate`] reaches the ratio in
+    /// [`StorageGarbage`](crate::storage::engine::StorageGarbage). The vector
+    /// pass runs whenever some graph holds a soft-deleted node, as in
+    /// `compact`. The estimate is read after it, so it counts the pages that
+    /// pass frees.
+    ///
+    /// Returns `None` when the pass reclaimed nothing: no vector node went and
+    /// the storage pass did not run.
+    pub(crate) async fn auto_compact_pass(
+        &self,
+    ) -> NodeDbResult<Option<crate::storage::engine::CompactionOutcome>> {
+        let removed = self.compact_vector_pass().await?;
+        let garbage = self.storage.garbage_estimate().await?;
+        let mut outcome = if garbage.warrants_auto_compaction() {
+            self.storage.compact().await?
+        } else if removed > 0 {
+            crate::storage::engine::CompactionOutcome::default()
+        } else {
+            return Ok(None);
+        };
+        outcome.vector_nodes_removed = u64::try_from(removed).unwrap_or(u64::MAX);
+        Ok(Some(outcome))
+    }
+
+    /// Refuse a compaction the database cannot run, then remove the
+    /// soft-deleted HNSW nodes when some graph holds one.
+    ///
+    /// Returns the nodes removed.
+    async fn compact_vector_pass(&self) -> NodeDbResult<usize> {
         self.require_writable("compact")?;
         if self.fts_state.block_owner.is_caller() {
             return Err(
                 crate::error::LiteError::from(crate::error::TxnError::WriteOutsideBlock).into(),
             );
         }
-        let removed = if crate::engine::vector::compact::has_tombstones(&self.vector_state) {
-            let permit = self.fts_state.admit_exclusive().await?;
-            let removed = self.compact_vectors().await?;
-            drop(permit);
-            removed
-        } else {
-            0
-        };
-        let mut outcome = self.storage.compact().await?;
-        outcome.vector_nodes_removed = u64::try_from(removed).unwrap_or(u64::MAX);
-        Ok(outcome)
+        if !crate::engine::vector::compact::has_tombstones(&self.vector_state) {
+            return Ok(0);
+        }
+        let permit = self.fts_state.admit_exclusive().await?;
+        let removed = self.compact_vectors().await?;
+        drop(permit);
+        Ok(removed)
     }
 
     /// Remove the soft-deleted HNSW nodes no retained cut reads, and persist the compacted graphs.

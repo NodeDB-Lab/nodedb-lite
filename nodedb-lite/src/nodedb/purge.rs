@@ -112,7 +112,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // A materialized view holds a copy of the row and of its history.
             outcome.view_rows = self
                 .htap
-                .erase(permit.ordinal_admission(), collection, &pk, &self.columnar)
+                .erase(permit, collection, &pk, &self.columnar)
                 .await?;
             return Ok(outcome);
         }

@@ -23,7 +23,7 @@ use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::spatial::prepared::SpatialStep;
 use crate::engine::strict::prepared::StrictCandidate;
 use crate::engine::vector::VectorIndexKey;
-use crate::engine::vector::prepared_source::VectorPreparationLease;
+use crate::engine::vector::prepared_source::{VectorPreparationLease, VectorSourceMutation};
 use crate::error::{LiteError, TxnError};
 use crate::nodedb::LockExt;
 use crate::query::document_ops::history_writes::{HistoryCheckpoint, HistoryWrite};
@@ -50,6 +50,9 @@ pub(crate) struct StagedColumnar {
     /// The flushed segments a truncate of the block retired. COMMIT removes
     /// their bytes once the batch is durable.
     pub(crate) retired: Vec<u32>,
+    /// The vector node deletes of the rows the block's statements deleted,
+    /// per index. COMMIT stages them into the block's vector group.
+    pub(crate) vector_removals: BTreeMap<VectorIndexKey, Vec<VectorSourceMutation>>,
 }
 
 impl StagedColumnar {
@@ -60,6 +63,7 @@ impl StagedColumnar {
             written: Vec::new(),
             changed: false,
             retired: Vec::new(),
+            vector_removals: BTreeMap::new(),
         }
     }
 
@@ -69,6 +73,7 @@ impl StagedColumnar {
             written: self.written.clone(),
             changed: self.changed,
             retired: self.retired.clone(),
+            vector_removals: self.vector_removals.clone(),
         })
     }
 }

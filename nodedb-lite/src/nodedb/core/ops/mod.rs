@@ -2,6 +2,7 @@
 
 //! `NodeDbLite` runtime methods: index helpers, engine accessors, and CRDT ops.
 
+mod columnar_rows;
 mod crdt;
 mod indexed_crud;
 mod memory_engines;

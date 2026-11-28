@@ -6,27 +6,22 @@ use std::any::Any;
 
 use crate::error::LiteError;
 use crate::storage::publish_hook::CommitId;
+use crate::storage::snapshot::{SnapshotCapture, SnapshotLease};
 
 /// The published state one snapshot read observes.
 ///
 /// The capture runs inside storage reader admission.
 /// No commit publishes while it runs, so every field names the same commit.
+/// Only [`crate::storage::snapshot::SnapshotCore`] captures one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotCut {
     /// The commit the pinned reader holds.
     pub commit: CommitId,
+    /// The highest system-time ordinal any commit through `commit` published.
+    /// Version engines read at it.
+    pub ordinal: i64,
     /// Wall-clock milliseconds at capture.
     pub captured_at_ms: u64,
-}
-
-impl SnapshotCut {
-    /// The cut of `commit`, stamped with the current wall clock.
-    pub fn at(commit: CommitId) -> Self {
-        Self {
-            commit,
-            captured_at_ms: crate::runtime::now_millis(),
-        }
-    }
 }
 
 /// A backend read transaction that a [`PinnedRead`] can hold.
@@ -62,27 +57,35 @@ struct PinnedTxn {
 /// A read pinned to the commit its cut names.
 ///
 /// Reads through the `StorageEngine` `*_in` methods see that commit, whatever commits later.
-/// Dropping it releases the backend reader. A writer never waits on it.
+/// Dropping it releases the backend reader, then the purge horizon it holds.
+/// A writer never waits on it.
 pub struct PinnedRead {
     pinned: Option<PinnedTxn>,
     cut: SnapshotCut,
+    /// Holds the purge horizon at or below `cut.ordinal`. It drops after the backend reader.
+    _lease: SnapshotLease,
 }
 
 impl PinnedRead {
-    /// Hold `txn`, a reader of the store that `store` identifies.
-    pub(crate) fn pinned<T: PinnableTxn>(store: usize, txn: T, cut: SnapshotCut) -> Self {
+    /// Hold `txn`, a reader of the store that `store` identifies, with the cut `capture` registered.
+    pub(crate) fn pinned<T: PinnableTxn>(store: usize, txn: T, capture: SnapshotCapture) -> Self {
         Self {
             pinned: Some(PinnedTxn {
                 store,
                 txn: Box::new(txn),
             }),
-            cut,
+            cut: capture.cut,
+            _lease: capture.lease,
         }
     }
 
     /// A cut from an engine without a pinned reader. Its reads see the latest state.
-    pub(crate) fn unpinned(cut: SnapshotCut) -> Self {
-        Self { pinned: None, cut }
+    pub(crate) fn unpinned(capture: SnapshotCapture) -> Self {
+        Self {
+            pinned: None,
+            cut: capture.cut,
+            _lease: capture.lease,
+        }
     }
 
     /// The cut captured with the pinned reader.
@@ -138,9 +141,22 @@ impl PinnedRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::snapshot::SnapshotCore;
 
-    fn cut() -> SnapshotCut {
-        SnapshotCut::at(CommitId::new(3))
+    fn cut() -> SnapshotCapture {
+        std::sync::Arc::new(SnapshotCore::starting_at(0)).capture(CommitId::new(3))
+    }
+
+    #[test]
+    fn a_dropped_pin_releases_its_horizon() {
+        let core = std::sync::Arc::new(SnapshotCore::starting_at(5));
+        let pin = PinnedRead::pinned(1, 7u8, core.capture(CommitId::new(3)));
+        core.publish_ordinal(9);
+        assert_eq!(pin.cut().ordinal, 5);
+        assert_eq!(core.horizon(), 5);
+        drop(pin);
+        assert_eq!(core.horizon(), 9);
+        assert_eq!(core.open_pins(), 0);
     }
 
     #[test]

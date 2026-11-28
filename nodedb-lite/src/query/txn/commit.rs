@@ -96,7 +96,7 @@ pub(super) async fn publish<S: StorageEngine>(
         vector_lease,
     };
     let mut group = join_kv_and_strict(engine, permit, &mut block, rows).await?;
-    let retired = join_columnar(engine, permit, &mut block, columnar).await?;
+    let retired = join_columnar(engine, permit, &mut block, columnar, group.as_mut()).await?;
     if let Some(group) = group.as_mut() {
         block.changed |= stage_vector_primary(engine, &mut block.merged, group, vectors).await?;
     }
@@ -214,16 +214,35 @@ async fn join_kv_and_strict<S: StorageEngine>(
 /// Join every changed columnar-family candidate to `block`. Returns the
 /// segments the block's truncates retired, for removal once the batch is
 /// durable.
+///
+/// The vector node deletes of each candidate's deleted rows stage into
+/// `group`, which the block's vector lease backs.
 async fn join_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
     block: &mut Assembly<S>,
     columnar: BTreeMap<String, StagedColumnar>,
+    mut group: Option<&mut PreparedVectorGroup<S>>,
 ) -> Result<Vec<Retired>, LiteError> {
     let mut retired = Vec::new();
-    for (collection, staged) in columnar {
+    for (collection, mut staged) in columnar {
         if !staged.changed {
             continue;
+        }
+        let vector_removals = std::mem::take(&mut staged.vector_removals);
+        if !vector_removals.is_empty() {
+            // A delete that stages a node delete takes the block's vector lease.
+            let Some(group) = group.as_deref_mut() else {
+                return Err(LiteError::Corrupted {
+                    detail: format!(
+                        "columnar collection '{collection}' staged a vector node delete \
+                         without the block's vector lease"
+                    ),
+                });
+            };
+            crate::query::columnar_ops::writes::RowRemovals::stage_vectors(vector_removals, group)
+                .await?;
+            block.changed = true;
         }
         if !staged.retired.is_empty() {
             retired.push(Retired {
@@ -449,7 +468,7 @@ async fn stage_spatial<S: StorageEngine>(
 }
 
 /// An owned commit with no source of its own, for the other sources to join.
-fn empty_commit<S: StorageEngine>(
+pub(super) fn empty_commit<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
 ) -> OwnedSourceCommit<S, Vec<AnyPublication>> {

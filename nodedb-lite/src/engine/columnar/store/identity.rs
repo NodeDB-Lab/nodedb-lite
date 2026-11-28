@@ -46,6 +46,41 @@ pub(super) fn encoded_key(schema: &ColumnarSchema, row: &[Value]) -> Result<Vec<
     }
 }
 
+/// Encode the typed primary-key `components` of `schema`, in schema order.
+///
+/// Fails with `BadRequest` when the count differs from the schema's primary
+/// key columns, or when a component is NULL.
+pub(super) fn encoded_key_of_components(
+    schema: &ColumnarSchema,
+    collection: &str,
+    components: &[Value],
+) -> Result<Vec<u8>, LiteError> {
+    let expected = schema
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .count();
+    if components.len() != expected {
+        return Err(LiteError::BadRequest {
+            detail: format!(
+                "columnar key for '{collection}' requires {expected} components, received {}",
+                components.len()
+            ),
+        });
+    }
+    let mut row = vec![Value::Null; schema.columns.len()];
+    for ((index, _), value) in schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.primary_key)
+        .zip(components)
+    {
+        row[index] = value.clone();
+    }
+    encoded_key(schema, &row)
+}
+
 impl PreparedColumnarMutation {
     pub(crate) fn storage_id_for_row(
         &self,
@@ -72,6 +107,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     }
 
     /// Encode every typed primary-key component in schema order.
+    #[cfg(test)]
     pub(crate) fn storage_id_for_key(
         &self,
         collection: &str,
@@ -79,31 +115,11 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     ) -> Result<String, LiteError> {
         let live = self.lookup(collection)?;
         let state = Self::lock_state(&live)?;
-        let schema = state.mutation.schema();
-        let expected = schema
-            .columns
-            .iter()
-            .filter(|column| column.primary_key)
-            .count();
-        if components.len() != expected {
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "columnar key for '{collection}' requires {expected} components, received {}",
-                    components.len()
-                ),
-            });
-        }
-        let mut row = vec![Value::Null; schema.columns.len()];
-        for ((index, _), value) in schema
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, column)| column.primary_key)
-            .zip(components)
-        {
-            row[index] = value.clone();
-        }
-        Ok(storage_id_for_encoded_key(&encoded_key(schema, &row)?))
+        Ok(storage_id_for_encoded_key(&encoded_key_of_components(
+            state.mutation.schema(),
+            collection,
+            components,
+        )?))
     }
 
     /// Hydrate an internal opaque identity using its exact native key bytes.

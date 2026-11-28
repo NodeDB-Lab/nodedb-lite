@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::LiteConfig;
 use crate::storage::pagedb_storage::PagedbStorageMem;
-use crate::storage::pinned_read::{SharedPin, SnapshotCut};
+use crate::storage::pinned_read::SharedPin;
 use crate::storage::snapshot_scope::with_snapshot_scope;
 
 async fn open_db() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
@@ -206,7 +206,7 @@ async fn fenced_source_gate_waiters_leave_buffer_and_storage_unchanged() {
 async fn snapshot_pin(db: &NodeDbLite<PagedbStorageMem>) -> SharedPin {
     let pin = db
         .storage
-        .begin_snapshot_read(SnapshotCut::at)
+        .begin_snapshot_read(&db.fts_state.commits.snapshots)
         .await
         .unwrap();
     SharedPin::new(pin)

@@ -137,6 +137,7 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             Ok(Box::pin(async move {
                 let (result, _inserted_rows) = columnar_ops::writes::insert(
                     engine,
+                    Some(permit),
                     col.as_str(),
                     columnar_ops::writes::InsertParams {
                         payload: &pay,
@@ -173,7 +174,8 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             let stamp = *system_from;
             Ok(Box::pin(async move {
                 let stamp = SystemStamp::or_fresh(stamp, permit.ordinal_admission());
-                columnar_ops::writes::update(engine, col.as_str(), &filt, &upd, stamp).await
+                columnar_ops::writes::update(engine, Some(permit), col.as_str(), &filt, &upd, stamp)
+                    .await
             }))
         }
 
@@ -194,7 +196,7 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             let stamp = *system_from;
             Ok(Box::pin(async move {
                 let stamp = SystemStamp::or_fresh(stamp, permit.ordinal_admission());
-                columnar_ops::writes::delete(engine, col.as_str(), &filt, stamp).await
+                columnar_ops::writes::delete(engine, permit, col.as_str(), &filt, stamp).await
             }))
         }
 

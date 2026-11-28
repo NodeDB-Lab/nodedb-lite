@@ -284,7 +284,7 @@ async fn native_returning_exposes_normalized_samples_before_commit() {
         b"cpu,host=a usage=7.5 100000000",
         "ilp",
         Some(42),
-        &[],
+        None,
         options,
     )
     .await
@@ -298,7 +298,7 @@ async fn native_returning_exposes_normalized_samples_before_commit() {
         b"cpu usage=9 100000000",
         "ilp",
         Some(42),
-        &[],
+        None,
         options,
     )
     .await
@@ -329,7 +329,7 @@ async fn native_returning_expression_errors_keep_samples_and_lsn_private() {
         b"cpu usage=7.5 100000000",
         "ilp",
         Some(42),
-        &[],
+        None,
         DocumentWriteOptions {
             returning: Some(&returning),
             ..DocumentWriteOptions::local("INSERT")

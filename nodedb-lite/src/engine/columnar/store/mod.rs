@@ -29,6 +29,7 @@ mod lifecycle;
 mod mutate;
 mod persist;
 mod prepared;
+mod prepared_delete;
 mod prepared_rows;
 #[cfg(test)]
 mod prepared_rows_tests;

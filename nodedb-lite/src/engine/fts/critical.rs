@@ -23,6 +23,8 @@ pub(crate) struct CriticalCommits {
     state: Mutex<State>,
     changed: watch::Sender<usize>,
     pub(crate) receipt_io: Arc<tokio::sync::Mutex<()>>,
+    /// The store's published clock and open snapshot pins.
+    pub(crate) snapshots: Arc<crate::storage::snapshot::SnapshotCore>,
 }
 
 impl Default for CriticalCommits {
@@ -31,6 +33,7 @@ impl Default for CriticalCommits {
             state: Mutex::new(State::default()),
             changed: watch::channel(0).0,
             receipt_io: Arc::new(tokio::sync::Mutex::new(())),
+            snapshots: Arc::new(crate::storage::snapshot::SnapshotCore::new()),
         }
     }
 }

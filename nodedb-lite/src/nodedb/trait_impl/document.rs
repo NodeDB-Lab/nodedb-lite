@@ -150,7 +150,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .await?;
             let Some(mut source) = history.prepare(&self.query_engine, collection).await? else {
                 return vectors
-                    .commit(Arc::clone(&self.fts_state.commits))
+                    .commit(Arc::clone(&self.fts_state.commits), guard.permit())
                     .await
                     .map_err(NodeDbError::from);
             };

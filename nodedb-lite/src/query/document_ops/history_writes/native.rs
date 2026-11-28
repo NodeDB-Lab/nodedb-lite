@@ -147,7 +147,7 @@ impl HistoryWrite {
                 queues: Vec::new(),
                 guards: Vec::new(),
             }
-            .execute()
+            .execute_admitted(permit)
             .await?;
         }
         Ok(count)

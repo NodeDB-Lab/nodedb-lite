@@ -91,12 +91,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // Replicate to materialized columnar views (HTAP CDC).
             self.htap
-                .replicate_insert(
-                    guard.ordinal_admission(),
-                    collection,
-                    values,
-                    &self.columnar,
-                )
+                .replicate_insert(guard.permit(), collection, values, &self.columnar)
                 .await?;
 
             Ok(())
@@ -163,7 +158,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             // Replicate delete to materialized columnar views (HTAP CDC).
             self.htap
-                .replicate_delete(guard.ordinal_admission(), collection, pk, &self.columnar)
+                .replicate_delete(guard.permit(), collection, pk, &self.columnar)
                 .await?;
             Ok(deleted)
         }
@@ -195,6 +190,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let (send, receive) = tokio::sync::oneshot::channel();
         crate::runtime::spawn(async move {
             let _registration = registration;
+            // The batch publishes the row's ordinal under the admission the task carries.
+            let permit = guard.permit().clone();
             let result: NodeDbResult<()> = async move {
                 let schema = columnar
                     .schema(&collection)?
@@ -257,7 +254,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     queues: source.queues,
                     guards: vec![Box::new(source.lease), Box::new(vector_lease)],
                 }
-                .execute()
+                .execute_admitted(&permit)
                 .await?;
                 // Columnar text keeps no history: its ended text lives until the purge.
                 let text = TextStamp::transient(ordinal);

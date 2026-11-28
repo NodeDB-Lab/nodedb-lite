@@ -2,37 +2,40 @@
 
 //! The version purge of `NodeDbLite::flush`.
 //!
+//! The purge horizon is the store's snapshot horizon: the lowest open
+//! snapshot pin, or the published ordinal high-water when no pin is open.
+//!
 //! Each columnar collection flushes its memtable when it reached its
 //! threshold, purges every row version below its horizon, compacts the
 //! segments the purge thinned, and persists its state when it changed. A
-//! collection that is not bitemporal purges at the current ordinal. A
-//! bitemporal one keeps its whole history: Lite has no audit window on a
-//! columnar collection, and Origin keeps all history without one.
+//! collection that is not bitemporal purges at the horizon. A bitemporal
+//! one keeps its whole history: Lite has no audit window on a columnar
+//! collection, and Origin keeps all history without one.
 //!
 //! Each HNSW index, each R-tree, and each text index keeps the entries its
-//! writes ended. The purge drops them below the same horizon: the current
-//! ordinal for a collection that is not bitemporal, and none for a
-//! bitemporal one, which keeps its whole history as its columnar rows do.
+//! writes ended. The purge drops them below the same horizon for a
+//! collection that is not bitemporal, and none for a bitemporal one, which
+//! keeps its whole history as its columnar rows do.
 //!
 //! A text write that stores no durable document version ends its text
 //! transiently. The purge drops each transient ended text at or below the
-//! current ordinal in every collection, bitemporal ones included, and
-//! releases its memory.
+//! horizon in every collection, bitemporal ones included, and releases its
+//! memory.
 
 use std::collections::HashMap;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::lock_ext::LockExt;
 use crate::query::search_cut::collection_is_bitemporal;
-use crate::runtime::system_ordinal_now;
 use crate::storage::engine::StorageEngine;
 
 use super::super::types::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Purge the ended vector nodes, R-tree entries, and text versions of
-    /// every collection that is not bitemporal at the current ordinal.
+    /// every collection that is not bitemporal at the snapshot horizon.
     pub(super) async fn purge_index_versions(&self) -> NodeDbResult<()> {
         let vector_keys = self.vector_state.node_spans.lock_or_recover().index_keys();
         let tree_keys = self.spatial.lock_or_recover().tree_keys();
@@ -43,7 +46,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .chain(tree_keys.iter().map(|(collection, _)| collection.as_str()))
             .chain(text_collections.iter().map(String::as_str));
         let collections = self.history_keepers(names).await?;
-        let horizon = system_ordinal_now();
+        let horizon = self.fts_state.commits.snapshots.horizon();
         let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
         let vector_purged = self.purge_vector_spans(&vector_keys, &purges, horizon);
         let mut tree_purged = 0;
@@ -71,7 +74,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Purge the ended vector nodes of every collection that is not
-    /// bitemporal at the current ordinal, as a flush does.
+    /// bitemporal at the snapshot horizon, as a flush does.
     ///
     /// Returns the number of ended node versions dropped. Their nodes stay
     /// soft-deleted until a compaction removes them.
@@ -81,7 +84,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .history_keepers(keys.iter().map(|key| key.collection()))
             .await?;
         let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
-        Ok(self.purge_vector_spans(&keys, &purges, system_ordinal_now()))
+        let horizon = self.fts_state.commits.snapshots.horizon();
+        Ok(self.purge_vector_spans(&keys, &purges, horizon))
     }
 
     /// Whether each named collection keeps its history: it is bitemporal.
@@ -131,12 +135,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         purged
     }
 
-    /// Run one maintenance pass over every columnar collection.
-    pub(super) async fn maintain_columnar(&self) -> NodeDbResult<()> {
+    /// Run one maintenance pass over every columnar collection, each commit under `permit`.
+    pub(super) async fn maintain_columnar(&self, permit: &TextMutationPermit) -> NodeDbResult<()> {
         for name in self.columnar.collection_names()? {
             let outcome = self
                 .columnar
-                .maintain(&name)
+                .maintain_admitted(&name, Some(permit))
                 .await
                 .map_err(NodeDbError::from)?;
             if outcome.purged > 0 || outcome.compacted > 0 {
@@ -349,5 +353,207 @@ mod tests {
             "a bitemporal collection keeps its text history"
         );
         assert_eq!(found("kept", "beta", now), ["a"]);
+    }
+
+    async fn plain_db() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
+        let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
+        NodeDbLite::open_with_config(
+            storage,
+            LiteConfig {
+                auto_flush_ms: 0,
+                sync_enabled: false,
+                ..LiteConfig::default()
+            },
+        )
+        .await
+        .expect("open")
+    }
+
+    /// A capture after a write reads at or above the write's ordinal and never above the clock.
+    #[tokio::test]
+    async fn a_capture_after_a_write_covers_its_ordinals() {
+        use nodedb_types::document::Document;
+
+        use crate::runtime::system_ordinal_now;
+        use crate::storage::engine::StorageEngine;
+
+        let db = plain_db().await;
+        let before = system_ordinal_now();
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        let mut doc = Document::new("a");
+        doc.set("body", Value::String("alpha".into()));
+        db.document_put("plain", doc).await.expect("put");
+        let pin = db
+            .storage
+            .begin_snapshot_read(&db.fts_state.commits.snapshots)
+            .await
+            .expect("pin");
+        assert!(
+            pin.cut().ordinal > before,
+            "{} > {before}",
+            pin.cut().ordinal
+        );
+        assert!(pin.cut().ordinal <= system_ordinal_now());
+    }
+
+    /// An open pin holds the text purge at its ordinal. The purge runs once the pin drops.
+    #[tokio::test]
+    async fn a_pin_holds_the_flush_purge_of_text() {
+        use std::collections::HashSet;
+
+        use nodedb_types::document::Document;
+        use nodedb_types::text_search::TextSearchParams;
+
+        use crate::engine::fts::manager::CutScope;
+        use crate::nodedb::lock_ext::LockExt;
+        use crate::storage::engine::StorageEngine;
+
+        let db = plain_db().await;
+        let put = |body: &'static str| {
+            let mut doc = Document::new("a");
+            doc.set("body", Value::String(body.into()));
+            db.document_put("plain", doc)
+        };
+        let found = |query: &str, at: i64| -> Vec<String> {
+            let allowed = HashSet::from(["a".to_owned()]);
+            let params = TextSearchParams::default();
+            db.fts_state
+                .manager
+                .lock_or_recover()
+                .search_at(
+                    "plain",
+                    "",
+                    query,
+                    10,
+                    CutScope {
+                        params: &params,
+                        allowed: &allowed,
+                        at,
+                    },
+                )
+                .expect("search")
+                .into_iter()
+                .map(|hit| hit.doc_id)
+                .collect()
+        };
+        put("alpha").await.expect("put");
+        let pin = db
+            .storage
+            .begin_snapshot_read(&db.fts_state.commits.snapshots)
+            .await
+            .expect("pin");
+        let at = pin.cut().ordinal;
+        assert_eq!(found("alpha", at), ["a"]);
+        put("beta").await.expect("put");
+
+        db.flush().await.expect("flush");
+        assert_eq!(found("alpha", at), ["a"], "the pin holds the replaced text");
+        assert!(found("beta", at).is_empty());
+
+        drop(pin);
+        db.flush().await.expect("flush");
+        assert!(
+            found("alpha", at).is_empty(),
+            "the flush purges the replaced text once the pin drops"
+        );
+    }
+
+    /// An open pin holds the columnar version purge of a collection that is not bitemporal.
+    #[tokio::test]
+    async fn a_pin_holds_the_columnar_purge() {
+        use crate::storage::engine::StorageEngine;
+
+        let db = plain_db().await;
+        db.execute_sql(
+            "CREATE COLLECTION gauges (id BIGINT NOT NULL PRIMARY KEY, v BIGINT) \
+             WITH storage = 'columnar'",
+            &[],
+        )
+        .await
+        .expect("create");
+        let columnar = db.columnar_engine();
+        db.columnar_insert("gauges", &[Value::Integer(1), Value::Integer(0)])
+            .await
+            .expect("insert");
+        let pin = db
+            .storage
+            .begin_snapshot_read(&db.fts_state.commits.snapshots)
+            .await
+            .expect("pin");
+        for v in 1..20i64 {
+            db.columnar_insert("gauges", &[Value::Integer(1), Value::Integer(v)])
+                .await
+                .expect("insert");
+        }
+        columnar.flush_collection("gauges").await.expect("segment");
+        db.flush().await.expect("flush");
+        assert!(
+            columnar.row_count("gauges").expect("row count") > 1,
+            "the pin holds the versions written after it"
+        );
+
+        drop(pin);
+        db.flush().await.expect("flush");
+        assert!(columnar.row_count("gauges").expect("row count") <= 1);
+    }
+
+    /// An open pin holds the purge of ended vector nodes and R-tree entries.
+    #[tokio::test]
+    async fn a_pin_holds_the_flush_purge_of_vectors_and_rtrees() {
+        use nodedb_types::geometry::{Geometry, SridGeometry};
+
+        use crate::nodedb::lock_ext::LockExt;
+        use crate::storage::engine::StorageEngine;
+
+        let db = plain_db().await;
+        let write = |round: u8| {
+            let db = &db;
+            async move {
+                let v = f32::from(round);
+                db.vector_insert("plain", "a", &[v, 1.0], None)
+                    .await
+                    .expect("vector");
+                let point = SridGeometry::wgs84(Geometry::point(f64::from(v), 1.0));
+                db.spatial_insert("plain", "loc", "a", &point)
+                    .await
+                    .expect("geometry");
+            }
+        };
+        let spans = || {
+            db.vector_state
+                .node_spans
+                .lock_or_recover()
+                .index(&crate::engine::vector::VectorIndexKey::new("plain", ""))
+                .map_or(0, |s| s.len())
+        };
+        let ended = || db.spatial.lock_or_recover().ended_len("plain", "loc");
+
+        write(0).await;
+        write(1).await;
+        let pin = db
+            .storage
+            .begin_snapshot_read(&db.fts_state.commits.snapshots)
+            .await
+            .expect("pin");
+        for round in 2..5 {
+            write(round).await;
+        }
+        db.flush().await.expect("flush");
+        assert!(spans() > 0, "the pin holds the vector versions it reads");
+        assert!(ended() > 0, "the pin holds the R-tree entries it reads");
+        assert_eq!(
+            db.purge_vector_versions().await.expect("purge"),
+            0,
+            "a vector purge under the pin drops nothing more"
+        );
+
+        drop(pin);
+        db.flush().await.expect("flush");
+        assert_eq!(
+            spans(),
+            0,
+            "the purge drops every plain version once the pin drops"
+        );
+        assert_eq!(ended(), 0);
     }
 }

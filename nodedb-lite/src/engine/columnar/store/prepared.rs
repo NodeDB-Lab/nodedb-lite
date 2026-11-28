@@ -13,6 +13,7 @@ use super::checked_insert::insert_rows;
 use super::persist::state_ops;
 use super::segments::columnar_err_to_lite;
 use super::state::{CollectionState, ColumnarEngine};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -48,6 +49,8 @@ pub(crate) struct PreparedColumnarMutation {
     pub(in crate::engine::columnar) candidate: CollectionState,
     live: Arc<Mutex<CollectionState>>,
     _lease: Arc<OwnedMutexGuard<()>>,
+    /// The write admission the mutation commits under. `None` for a commit no text admission covers.
+    admission: Option<TextMutationPermit>,
 }
 
 impl<S: StorageEngine> ColumnarEngine<S> {
@@ -102,9 +105,25 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             candidate,
             live,
             _lease: Arc::new(lease),
+            admission: None,
         })
     }
 
+    /// [`Self::prepare_mutation`] that commits under `permit`, when one is given.
+    pub(crate) async fn prepare_mutation_admitted(
+        &self,
+        collection: &str,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<PreparedColumnarMutation, LiteError> {
+        let mut prepared = self.prepare_mutation(collection).await?;
+        if let Some(permit) = permit {
+            prepared.admit(permit);
+        }
+        Ok(prepared)
+    }
+
+    /// [`Self::insert_durable_batch_admitted`] with no admission, for tests that write a candidate directly.
+    #[cfg(test)]
     pub(crate) async fn insert_durable_batch(
         &self,
         collection: &str,
@@ -113,7 +132,28 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         if_absent: bool,
         system_from: SystemStamp<'_>,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
-        let mut prepared = self.prepare_mutation(collection).await?;
+        self.insert_durable_batch_admitted(
+            collection,
+            rows,
+            check_duplicates,
+            if_absent,
+            system_from,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::insert_durable_batch`] that commits under `permit`, when one is given.
+    pub(crate) async fn insert_durable_batch_admitted(
+        &self,
+        collection: &str,
+        rows: Vec<Vec<Value>>,
+        check_duplicates: bool,
+        if_absent: bool,
+        system_from: SystemStamp<'_>,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<Vec<Vec<Value>>, LiteError> {
+        let mut prepared = self.prepare_mutation_admitted(collection, permit).await?;
         let written =
             prepared.insert_rows(collection, rows, check_duplicates, if_absent, system_from)?;
         self.commit_prepared(collection, prepared, &written).await?;
@@ -137,9 +177,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         rows: &[Vec<Value>],
         extra: Vec<WriteOp>,
     ) -> Result<(), LiteError> {
+        let mut prepared = prepared;
+        let admission = prepared.admission.take();
         let source = self
             .prepare_source_commit(collection, prepared, rows, extra)
             .await?;
+        // An admitted mutation keeps its admission until the batch resolves and publishes its draws.
         OwnedPreparedSource {
             storage: Arc::clone(&self.storage),
             registry: source.registry,
@@ -149,7 +192,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             queues: source.queues,
             guards: vec![Box::new(source.lease)],
         }
-        .execute()
+        .execute_under(admission.as_ref())
         .await
     }
 
@@ -269,7 +312,15 @@ impl PreparedColumnarMutation {
             },
             live: Arc::clone(&self.live),
             _lease: Arc::clone(&self._lease),
+            admission: self.admission.clone(),
         })
+    }
+
+    /// Commit this candidate under `permit`. The commit task holds the
+    /// admission until the batch resolves, and the batch publishes every
+    /// ordinal drawn under it so far.
+    pub(crate) fn admit(&mut self, permit: &TextMutationPermit) {
+        self.admission = Some(permit.clone());
     }
 
     /// Drop every derived row effect this candidate staged.
@@ -319,6 +370,7 @@ impl PreparedSourcePublication for PreparedColumnarMutation {
             mut candidate,
             live,
             _lease: lease,
+            admission,
         } = self;
         candidate.dirty = false;
         let replaced = {
@@ -329,7 +381,7 @@ impl PreparedSourcePublication for PreparedColumnarMutation {
             std::mem::replace(&mut *live, candidate)
         };
         let mut notes = PublishNotes::new();
-        notes.defer_drop((replaced, effects, lease));
+        notes.defer_drop((replaced, effects, lease, admission));
         notes
     }
 

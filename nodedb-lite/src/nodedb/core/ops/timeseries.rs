@@ -91,6 +91,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 Arc::clone(&self.fts_state.commits),
                 queues,
                 Arc::clone(&self.governor),
+                // Native maintenance takes no text admission: its native lease serializes it.
+                None,
             )
             .await?;
         Ok(result)

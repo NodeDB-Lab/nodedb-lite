@@ -131,6 +131,7 @@ async fn a_rejected_write_leaves_durable_indexes_unchanged() {
                     "users",
                     || async { Ok(Vec::new()) },
                     (),
+                    None,
                 )
                 .await
                 .is_err()

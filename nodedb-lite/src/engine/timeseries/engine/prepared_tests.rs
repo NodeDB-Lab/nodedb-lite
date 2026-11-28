@@ -77,6 +77,7 @@ async fn committed_receipt_publishes_native_values_catalog_aggregates_and_queue(
             Arc::clone(&commits),
             vec![batch],
             test_governor(),
+            None,
         )
         .await
         .unwrap();
@@ -130,7 +131,8 @@ async fn absent_receipt_preserves_native_source_and_queue() {
                 Arc::clone(&storage),
                 Arc::clone(&commits),
                 vec![batch],
-                test_governor()
+                test_governor(),
+                None,
             )
             .await
             .is_err()
@@ -189,6 +191,7 @@ async fn caller_cancellation_retains_native_preparation_until_publication_and_sh
         Arc::clone(&commits),
         vec![batch],
         test_governor(),
+        None,
     ));
     storage.entered.notified().await;
     assert_eq!(live.lock_or_recover().row_count("metrics"), 0);
@@ -231,7 +234,8 @@ async fn unknown_receipt_fences_source_reads_writes_and_queue_until_close() {
                 Arc::clone(&storage),
                 Arc::clone(&commits),
                 vec![batch],
-                test_governor()
+                test_governor(),
+                None,
             )
             .await
             .is_err()
@@ -271,6 +275,7 @@ async fn concurrent_same_series_preparations_preserve_both_commits() {
             Arc::clone(&commits),
             vec![],
             test_governor(),
+            None,
         )
         .await
         .unwrap();
@@ -290,6 +295,7 @@ async fn concurrent_same_series_preparations_preserve_both_commits() {
             Arc::clone(&commits),
             vec![],
             test_governor(),
+            None,
         )
         .await
         .unwrap();
@@ -476,6 +482,7 @@ async fn native_flush_compaction_retention_and_wal_state_reopen_together() {
             Arc::clone(&commits),
             vec![],
             test_governor(),
+            None,
         )
         .await
         .unwrap();
@@ -515,6 +522,7 @@ async fn native_flush_compaction_retention_and_wal_state_reopen_together() {
             Arc::clone(&commits),
             vec![],
             test_governor(),
+            None,
         )
         .await
         .unwrap();

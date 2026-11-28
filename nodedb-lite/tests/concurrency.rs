@@ -57,13 +57,8 @@ async fn concurrent_columnar_scan_and_delete() {
     let db_del = Arc::clone(&db);
     let delete_task = tokio::spawn(async move {
         for i in 0..10 {
-            let columnar = db_del.columnar_engine();
-            columnar
-                .delete(
-                    "products",
-                    &Value::Integer(i),
-                    nodedb_lite::runtime::system_ordinal_now(),
-                )
+            db_del
+                .columnar_delete("products", &Value::Integer(i))
                 .await
                 .expect("delete product");
             tokio::task::yield_now().await;
@@ -113,18 +108,10 @@ async fn concurrent_scan_and_compaction() {
     db.columnar_engine().flush_collection("logs").await.unwrap();
 
     // Delete enough rows to trigger compaction (>20%).
-    {
-        let columnar = db.columnar_engine();
-        for i in 0..10 {
-            columnar
-                .delete(
-                    "logs",
-                    &Value::Integer(i),
-                    nodedb_lite::runtime::system_ordinal_now(),
-                )
-                .await
-                .expect("delete log");
-        }
+    for i in 0..10 {
+        db.columnar_delete("logs", &Value::Integer(i))
+            .await
+            .expect("delete log");
     }
 
     // Compact and scan concurrently.

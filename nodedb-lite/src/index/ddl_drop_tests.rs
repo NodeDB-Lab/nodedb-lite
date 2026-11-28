@@ -110,6 +110,7 @@ async fn racing_captures_see_each_drop_with_its_commit() {
                     round,
                     exposed: Arc::clone(&exposed),
                 },
+                None,
             )
             .await
             .unwrap();
@@ -167,6 +168,7 @@ async fn a_refused_drop_aborts_its_publication() {
             "users0",
             || async { Ok(Vec::new()) },
             Aborted(Arc::clone(&aborted)),
+            None,
         )
         .await;
     assert!(result.is_err());

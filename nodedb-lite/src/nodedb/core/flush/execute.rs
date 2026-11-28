@@ -40,18 +40,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
         self.flush_admitted(&permit).await
     }
 
-    pub(crate) async fn flush_admitted(&self, _permit: &TextMutationPermit) -> NodeDbResult<()> {
+    pub(crate) async fn flush_admitted(&self, permit: &TextMutationPermit) -> NodeDbResult<()> {
         // One flush at a time: the CRDT update sequence is allocated under the
         // `crdt` guard but committed after it is released, so concurrent
-        // flushes would hand out the same numbers. See `flush_lock`.
+        // flushes hand out the same numbers. See `flush_lock`.
         let _flush_guard = self.flush_lock.lock().await;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(self.storage.as_ref())
             .await
             .map_err(NodeDbError::from)?;
 
         // Drain the buffered KV writes first — they have their own batch-commit
-        // path. Without this, `flush()` (and the auto-flush timer) would not
-        // persist KV `put`s, contradicting "persist all in-memory state".
+        // path. Without it, `flush()` and the auto-flush timer leave KV `put`s
+        // unpersisted, against "persist all in-memory state".
         self.kv_flush_inner().await?;
 
         let vector_keys: Vec<_> = self
@@ -74,9 +74,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut ops = Vec::new();
 
         // Delta entries already on disk. Restore prefers these over the bulk
-        // blob, so any one that is no longer pending — acknowledged by Origin,
-        // or replaced by a peer-id rotation that re-authored the row — would
-        // come back on the next open and be pushed again. They are deleted in
+        // blob. An entry that is not pending (acknowledged by Origin, or
+        // replaced by a peer-id rotation that re-authored the row) comes back
+        // on the next open and is pushed again unless removed. They are deleted in
         // the same batch that writes the current set.
         let persisted_delta_keys: Vec<Vec<u8>> = self
             .storage
@@ -247,7 +247,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // Every columnar write keeps the version it ends as history. This
         // pass purges history below each collection's horizon and compacts
         // the segments it thinned, so segments do not grow without bound.
-        self.maintain_columnar().await?;
+        self.maintain_columnar(permit).await?;
 
         // ── Spill the FTS staging buffer to its durable queue ────────────────
         // Spilling here keeps the staging buffer bounded and makes its

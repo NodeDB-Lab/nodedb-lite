@@ -1,9 +1,10 @@
 //! Columnar-engine DML dispatch for the Lite query layer.
 //!
 //! INSERT for columnar collections converts SQL values to `nodedb_types::Value`
-//! in schema column order, then delegates to `ColumnarEngine::insert`.
+//! in schema column order, then commits them under write admission.
 //! UPDATE and DELETE target the rows the WHERE names by key, or else every
-//! row it matches, and keep the text index in step.
+//! row it matches, and keep the text index in step. DELETE also removes the
+//! rows' R-tree entries and vector nodes.
 
 use std::collections::HashMap;
 
@@ -13,8 +14,9 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::manager::TextStamp;
-use crate::engine::fts::ordinal_admission::{OrdinalAdmission, SystemStamp};
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::assignments::{
     coerce_to_columns, convert_typed_assignments, has_expr, resolve_updates, row_object,
@@ -23,7 +25,7 @@ use crate::storage::engine::StorageEngine;
 
 use super::coerce::{build_row, coerce_sql_value};
 use super::engine::LiteQueryEngine;
-use super::text_index::{index_columnar_rows, remove_columnar_rows};
+use super::text_index::index_columnar_rows;
 use super::visitor::scan_post::filter_mask;
 
 /// Insert rows into a columnar collection.
@@ -41,20 +43,14 @@ pub async fn insert_columnar<S: StorageEngine>(
     if_absent: bool,
 ) -> Result<(QueryResult, Vec<Vec<nodedb_types::Value>>), LiteError> {
     let guard = engine.fts_state.admit_mutation().await?;
-    let result = insert_admitted(
-        engine,
-        guard.ordinal_admission(),
-        collection,
-        rows,
-        if_absent,
-    )
-    .await;
+    let result = insert_admitted(engine, guard.permit(), collection, rows, if_absent).await;
     guard.finish(result)
 }
 
+/// The insert under `permit`. Its one batch commits and publishes the rows' ordinals.
 async fn insert_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    admission: OrdinalAdmission<'_>,
+    permit: &TextMutationPermit,
     collection: &str,
     rows: &[Vec<(String, SqlValue)>],
     if_absent: bool,
@@ -79,12 +75,13 @@ async fn insert_admitted<S: StorageEngine>(
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
     let written = columnar
-        .insert_durable_batch(
+        .insert_durable_batch_admitted(
             collection,
             values,
             identity.declared || if_absent,
             if_absent,
-            SystemStamp::Fresh(admission),
+            SystemStamp::Fresh(permit.ordinal_admission()),
+            Some(permit),
         )
         .await?;
     let affected = written.len() as u64;
@@ -182,7 +179,7 @@ pub async fn update_columnar<S: StorageEngine>(
     let guard = engine.fts_state.admit_mutation().await?;
     let result = update_admitted(
         engine,
-        guard.ordinal_admission(),
+        guard.permit(),
         collection,
         assignments,
         filters,
@@ -192,9 +189,10 @@ pub async fn update_columnar<S: StorageEngine>(
     guard.finish(result)
 }
 
+/// The update under `permit`. Its one batch commits and publishes the statement's ordinal.
 async fn update_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    admission: OrdinalAdmission<'_>,
+    permit: &TextMutationPermit,
     collection: &str,
     assignments: &[(String, SqlExpr)],
     filters: &[Filter],
@@ -245,10 +243,10 @@ async fn update_admitted<S: StorageEngine>(
     }
 
     // One ordinal for the statement: each old version ends there.
-    let stamp = crate::runtime::next_system_ordinal(admission);
+    let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
     let written = engine
         .columnar
-        .update_durable_batch(collection, planned, stamp)
+        .update_durable_batch_admitted(collection, planned, stamp, Some(permit))
         .await?;
     index_columnar_rows(
         engine,
@@ -272,41 +270,33 @@ pub async fn delete_columnar<S: StorageEngine>(
     target_keys: &[SqlValue],
 ) -> Result<QueryResult, LiteError> {
     let guard = engine.fts_state.admit_mutation().await?;
-    let result = delete_admitted(
-        engine,
-        guard.ordinal_admission(),
-        collection,
-        filters,
-        target_keys,
-    )
-    .await;
+    let result = delete_admitted(engine, guard.permit(), collection, filters, target_keys).await;
     guard.finish(result)
 }
 
+/// The delete under `permit`. Its one batch commits and publishes the statement's ordinal.
 async fn delete_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    admission: OrdinalAdmission<'_>,
+    permit: &TextMutationPermit,
     collection: &str,
     filters: &[Filter],
     target_keys: &[SqlValue],
 ) -> Result<QueryResult, LiteError> {
     let (schema, pk_idx) = columnar_schema(engine, collection)?;
-    // One ordinal for the statement: each removed row ends there.
-    let stamp = crate::runtime::next_system_ordinal(admission);
-    let keys = target_rows(engine, collection, &schema, pk_idx, filters, target_keys)
+    // One ordinal for the statement: each removed row ends there. Its R-tree
+    // entries, vector nodes and text entries leave with it.
+    let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+    let keys: Vec<Value> = target_rows(engine, collection, &schema, pk_idx, filters, target_keys)
         .await?
-        .into_iter()
-        .filter_map(|row| row.get(pk_idx).cloned())
+        .iter()
+        .map(|row| super::columnar_ops::writes::row_key(&schema.columns, row))
         .collect();
-    let removed = engine
-        .columnar
-        .delete_durable_batch(collection, keys, stamp)
-        .await?;
-    remove_columnar_rows(engine, collection, &removed, TextStamp::transient(stamp))?;
+    let removed =
+        super::columnar_ops::writes::delete_rows(engine, permit, collection, &keys, stamp).await?;
     Ok(QueryResult {
         columns: Vec::new(),
         rows: Vec::new(),
-        rows_affected: removed.len() as u64,
+        rows_affected: removed as u64,
         command: Some("DELETE".into()),
     })
 }

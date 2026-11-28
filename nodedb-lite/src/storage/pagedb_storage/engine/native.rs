@@ -2,6 +2,8 @@
 
 //! `StorageEngine` implementation for native targets.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use pagedb::vfs::Vfs;
 
@@ -15,10 +17,13 @@ use super::scans::{
     scan_range_bounded_in_txn, scan_range_in_txn,
 };
 use crate::error::LiteError;
-use crate::storage::engine::{CompactionOutcome, KvPair, PrefixScan, StorageEngine, WriteOp};
+use crate::storage::engine::{
+    CompactionOutcome, KvPair, PrefixScan, StorageEngine, StorageGarbage, WriteOp,
+};
 use crate::storage::pagedb_storage::types::PagedbStorage;
-use crate::storage::pinned_read::{PinnedRead, SnapshotCut};
+use crate::storage::pinned_read::PinnedRead;
 use crate::storage::publish_hook::{CommitId, PublishHook};
+use crate::storage::snapshot::SnapshotCore;
 
 #[async_trait]
 impl<V: Vfs + Clone + Send + Sync + 'static> StorageEngine for PagedbStorage<V>
@@ -119,11 +124,11 @@ where
         self.scan_range_bounded_rows(ns, start, end, limit).await
     }
 
-    async fn begin_snapshot_read<F>(&self, capture: F) -> Result<PinnedRead, LiteError>
-    where
-        F: FnOnce(CommitId) -> SnapshotCut + Send + 'static,
-    {
-        self.begin_snapshot_read_rows(capture).await
+    async fn begin_snapshot_read(
+        &self,
+        snapshots: &Arc<SnapshotCore>,
+    ) -> Result<PinnedRead, LiteError> {
+        self.begin_snapshot_read_rows(snapshots).await
     }
 
     async fn get_in(
@@ -233,6 +238,10 @@ where
 
     async fn compact(&self) -> Result<CompactionOutcome, LiteError> {
         self.compact_rows().await
+    }
+
+    async fn garbage_estimate(&self) -> Result<StorageGarbage, LiteError> {
+        self.garbage_rows().await
     }
 
     fn access(&self) -> crate::storage::access::StoreAccess {

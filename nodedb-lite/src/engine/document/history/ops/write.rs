@@ -5,7 +5,9 @@
 use nodedb_types::Namespace;
 
 use crate::error::LiteError;
-use crate::storage::engine::{StorageEngine, WriteOp};
+#[cfg(test)]
+use crate::storage::engine::StorageEngine;
+use crate::storage::engine::WriteOp;
 
 use super::super::key::{format_sys_from, latest_version_key, versioned_doc_key};
 use super::super::value::{VersionTag, encode_value};
@@ -24,13 +26,17 @@ pub enum VersionWrite<'a> {
     Tombstone { doc_id: &'a str, valid_from_ms: i64 },
 }
 
-/// Append `versions` of `collection`, each at the ordinal `system_from`.
+/// Append `versions` of `collection`, each at the caller's ordinal
+/// `system_from`, with no write admission.
 ///
 /// Every version and its `LatestVersion` pointer change commit in one
 /// storage batch. A live version sets the pointer. A tombstone removes it,
 /// so [`versioned_get_current`](super::read::versioned_get_current) answers
-/// in O(1). Every document write, API or SQL, appends through here.
-pub async fn write_versions<S: StorageEngine>(
+/// in O(1). A fixture for tests that lay out history at chosen ordinals.
+/// Document writes build the same encodings with [`version_write_ops`]
+/// inside their own admitted batch.
+#[cfg(test)]
+pub(crate) async fn write_versions<S: StorageEngine>(
     storage: &S,
     collection: &str,
     system_from: i64,
@@ -94,8 +100,9 @@ pub(crate) fn version_write_ops(
 /// - `valid_from_ms` defaults to the millisecond of `system_from` when `None`.
 /// - `valid_until_ms` defaults to `i64::MAX` (open / still-current) when `None`.
 ///
-/// The version commits through [`write_versions`].
-pub async fn versioned_put<S: StorageEngine>(
+/// The version commits through [`write_versions`]. A test fixture.
+#[cfg(test)]
+pub(crate) async fn versioned_put<S: StorageEngine>(
     storage: &S,
     collection: &str,
     doc_id: &str,
@@ -121,8 +128,9 @@ pub async fn versioned_put<S: StorageEngine>(
 /// `valid_from_ms` defaults to the millisecond of `system_from` when `None`.
 ///
 /// The version commits through [`write_versions`], which removes the
-/// `LatestVersion` pointer in the same batch.
-pub async fn versioned_tombstone<S: StorageEngine>(
+/// `LatestVersion` pointer in the same batch. A test fixture.
+#[cfg(test)]
+pub(crate) async fn versioned_tombstone<S: StorageEngine>(
     storage: &S,
     collection: &str,
     doc_id: &str,

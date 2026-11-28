@@ -6,6 +6,7 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::assignments::{convert_typed_assignments, resolve_updates, row_object};
+use crate::query::columnar_ops::writes::{EndedRow, RowRemovals};
 use crate::query::document_ops::unit::DeclaredRowMaterializer;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::txn::columnar::ColumnarWrite;
@@ -126,9 +127,25 @@ pub(crate) async fn delete<S: StorageEngine>(
         .await?;
     let removed = select_rows(engine, &schema, rows, filters, keys)?;
     let stamps = prepared.reserve_fresh_stamps(permit.ordinal_admission(), removed.len())?;
-    for (row, stamp) in removed.iter().zip(stamps) {
-        prepared.delete_row(collection, row, stamp)?;
+    let mut ids = Vec::with_capacity(removed.len());
+    for (row, stamp) in removed.iter().zip(&stamps) {
+        prepared.delete_row(collection, row, *stamp)?;
+        ids.push(prepared.storage_id_for_row(collection, row)?);
     }
+    // The rows' R-tree entries and vector nodes leave in the batch that
+    // ends the rows.
+    let ended: Vec<EndedRow<'_>> = ids
+        .iter()
+        .zip(&removed)
+        .zip(&stamps)
+        .map(|((id, values), ordinal)| EndedRow {
+            id,
+            values,
+            ordinal: *ordinal,
+        })
+        .collect();
+    let removals = RowRemovals::of(engine, collection, &schema.columns, &ended).await?;
+    write.stage_removals(engine, removals).await;
     finish(
         engine,
         permit,

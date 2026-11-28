@@ -10,9 +10,12 @@ use super::crypto::SALT_SIZE;
 use super::crypto::{EncryptedStorage, SALT_KEY};
 use super::prefix_scan::PrefixBudget;
 use crate::error::LiteError;
-use crate::storage::engine::{KvPair, PrefixScan, StorageEngine, WriteOp};
-use crate::storage::pinned_read::{PinnedRead, SnapshotCut};
+use crate::storage::engine::{
+    CompactionOutcome, KvPair, PrefixScan, StorageEngine, StorageGarbage, WriteOp,
+};
+use crate::storage::pinned_read::PinnedRead;
 use crate::storage::publish_hook::{CommitId, PublishHook};
+use crate::storage::snapshot::SnapshotCore;
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -116,6 +119,20 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         self.inner.count(ns).await
     }
 
+    // Compaction moves ciphertext pages without reading a value, so it runs
+    // on the inner store unchanged.
+    async fn compact(&self) -> Result<CompactionOutcome, LiteError> {
+        self.inner.compact().await
+    }
+
+    async fn garbage_estimate(&self) -> Result<StorageGarbage, LiteError> {
+        self.inner.garbage_estimate().await
+    }
+
+    fn access(&self) -> crate::storage::access::StoreAccess {
+        self.inner.access()
+    }
+
     async fn scan_range(
         &self,
         ns: Namespace,
@@ -137,11 +154,11 @@ impl<S: StorageEngine> StorageEngine for EncryptedStorage<S> {
         self.open_rows(ns, encrypted_entries)
     }
 
-    async fn begin_snapshot_read<F>(&self, capture: F) -> Result<PinnedRead, LiteError>
-    where
-        F: FnOnce(CommitId) -> SnapshotCut + Send + 'static,
-    {
-        self.inner.begin_snapshot_read(capture).await
+    async fn begin_snapshot_read(
+        &self,
+        snapshots: &std::sync::Arc<SnapshotCore>,
+    ) -> Result<PinnedRead, LiteError> {
+        self.inner.begin_snapshot_read(snapshots).await
     }
 
     async fn get_in(
@@ -568,7 +585,11 @@ mod tests {
 
         let s = make_encrypted().await;
         s.put(Namespace::Vector, b"a", b"old").await.unwrap();
-        let pin = SharedPin::new(s.begin_snapshot_read(SnapshotCut::at).await.unwrap());
+        let pin = SharedPin::new(
+            s.begin_snapshot_read(&SnapshotCore::for_tests())
+                .await
+                .unwrap(),
+        );
         s.put(Namespace::Vector, b"a", b"new").await.unwrap();
         s.put(Namespace::Vector, b"b", b"later").await.unwrap();
 
@@ -602,7 +623,10 @@ mod tests {
     async fn pinned_read_decrypts_the_pinned_commit() {
         let s = make_encrypted().await;
         s.put(Namespace::Vector, b"a", b"old").await.unwrap();
-        let pin = s.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        let pin = s
+            .begin_snapshot_read(&SnapshotCore::for_tests())
+            .await
+            .unwrap();
         s.put(Namespace::Vector, b"a", b"new").await.unwrap();
         s.put(Namespace::Vector, b"b", b"later").await.unwrap();
 
@@ -741,7 +765,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        let pin = s.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        let pin = s
+            .begin_snapshot_read(&SnapshotCore::for_tests())
+            .await
+            .unwrap();
         assert!(
             s.scan_prefix_in(&pin, Namespace::Graph, b"p")
                 .await

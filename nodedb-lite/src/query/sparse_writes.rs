@@ -52,7 +52,7 @@ pub(crate) async fn write_sparse<S: StorageEngine>(
         queues: Vec::new(),
         guards: Vec::new(),
     }
-    .execute()
+    .execute_admitted(permit)
     .await?;
     Ok(held)
 }
@@ -76,9 +76,10 @@ pub(crate) async fn write_sparse_admitted<S: StorageEngine>(
 
 /// Replace every sparse entry of `collection` with the entries `rows`
 /// derive, in one durable batch. Each row is `(id, fields)`. A conversion
-/// calls it under write admission once its rows have their new ids.
+/// calls it under `permit` once its rows have their new ids.
 pub(crate) async fn replace_collection_entries<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
     collection: &str,
     rows: &[(&str, Option<Value>)],
 ) -> Result<(), LiteError> {
@@ -103,7 +104,7 @@ pub(crate) async fn replace_collection_entries<S: StorageEngine>(
         queues: Vec::new(),
         guards: Vec::new(),
     }
-    .execute()
+    .execute_admitted(permit)
     .await
 }
 

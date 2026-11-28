@@ -7,6 +7,7 @@ use nodedb_types::result::QueryResult;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::meta_ops;
+use crate::query::meta_ops::temporal::{enforce_retention_admitted, purge_columnar_admitted};
 use crate::query::timeseries_ops::scope as timeseries_scope;
 use crate::storage::engine::StorageEngine;
 
@@ -85,13 +86,13 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         MetaOp::RegisterContinuousAggregate { def } => {
             let d = def.clone();
             Ok(Box::pin(async move {
-                meta_ops::handle_register_continuous_aggregate(engine, d).await
+                meta_ops::continuous_agg::register_aggregate_admitted(engine, permit, d).await
             }))
         }
         MetaOp::UnregisterContinuousAggregate { name } => {
             let n = name.clone();
             Ok(Box::pin(async move {
-                meta_ops::handle_unregister_continuous_aggregate(engine, &n).await
+                meta_ops::continuous_agg::unregister_aggregate_admitted(engine, permit, &n).await
             }))
         }
         MetaOp::ListContinuousAggregates => Ok(Box::pin(async move {
@@ -115,7 +116,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         MetaOp::ApplyContinuousAggRetention { decided_ms } => {
             let decided = *decided_ms;
             Ok(Box::pin(async move {
-                meta_ops::handle_apply_continuous_agg_retention(engine, decided).await
+                meta_ops::continuous_agg::retain_aggregates_admitted(engine, permit, decided).await
             }))
         }
         // Lite keeps materialized buckets in memory and folds each flush as
@@ -204,7 +205,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let aggs = aggregates.clone();
             Ok(Box::pin(async move {
                 meta_ops::require_registered_aggregates(engine, "TemporalPurgeColumnar", &aggs)?;
-                meta_ops::handle_temporal_purge_columnar(engine, tid, col.as_str(), cut).await
+                purge_columnar_admitted(engine, permit, tid, col.as_str(), cut).await
             }))
         }
         MetaOp::TemporalPurgeCrdt {
@@ -254,8 +255,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     "EnforceTimeseriesRetention",
                     &aggs,
                 )?;
-                meta_ops::handle_enforce_timeseries_retention(engine, col.as_str(), age, decided)
-                    .await
+                enforce_retention_admitted(engine, permit, col.as_str(), age, decided).await
             }))
         }
         MetaOp::AlterArray {

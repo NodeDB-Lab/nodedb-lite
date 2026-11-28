@@ -54,14 +54,17 @@ pub(crate) fn refuse_write_in_scope(operation: &str) -> Result<(), LiteError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::pinned_read::{PinnedRead, SnapshotCut};
+    use crate::storage::pinned_read::PinnedRead;
     use crate::storage::publish_hook::CommitId;
+    use crate::storage::snapshot::SnapshotCore;
 
     #[tokio::test]
     async fn the_scope_survives_await_and_ends_with_its_future() {
         assert!(scoped_pin().is_none());
         assert!(!in_snapshot_scope());
-        let pin = SharedPin::new(PinnedRead::unpinned(SnapshotCut::at(CommitId::new(4))));
+        let pin = SharedPin::new(PinnedRead::unpinned(
+            SnapshotCore::for_tests().capture(CommitId::new(4)),
+        ));
         with_snapshot_scope(pin, async {
             tokio::task::yield_now().await;
             assert_eq!(scoped_pin().map(|pin| pin.commit()), Some(CommitId::new(4)));

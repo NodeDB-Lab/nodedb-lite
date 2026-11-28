@@ -6,14 +6,18 @@
 //! opaque blobs and store them here. The storage layer never interprets the
 //! data.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::error::LiteError;
-use crate::storage::pinned_read::{PinnedRead, SnapshotCut};
+use crate::storage::pinned_read::PinnedRead;
 use crate::storage::publish_hook::{CommitId, PublishHook, UNNUMBERED_COMMIT, publish_unnumbered};
+use crate::storage::snapshot::SnapshotCore;
 use nodedb_types::Namespace;
 
 pub use crate::storage::compaction_outcome::CompactionOutcome;
+pub use crate::storage::garbage::StorageGarbage;
 pub use crate::storage::scan_budget::{KvPair, PrefixScan, PrefixScanLimit};
 pub(crate) use crate::storage::scan_budget::{check_prefix_cursor, prefix_scan_budget_error};
 
@@ -179,6 +183,17 @@ pub trait StorageEngine: Send + Sync + 'static {
         Ok(CompactionOutcome::default())
     }
 
+    /// Count the free and allocated pages of the backing store.
+    ///
+    /// The automatic compaction task reads it and skips a pass whose free
+    /// pages fall below the ratio in [`StorageGarbage`]. The default reports
+    /// no free page, so an engine with nothing to compact is never compacted
+    /// automatically. The pagedb-backed engine reads its free list and its
+    /// allocation high-water mark.
+    async fn garbage_estimate(&self) -> Result<StorageGarbage, LiteError> {
+        Ok(StorageGarbage::default())
+    }
+
     /// Whether this store accepts writes.
     ///
     /// A database opened over a [`StoreAccess::ReadOnly`] store writes
@@ -219,22 +234,21 @@ pub trait StorageEngine: Send + Sync + 'static {
         limit: Option<usize>,
     ) -> Result<Vec<KvPair>, LiteError>;
 
-    /// Pin a reader at the latest published commit and capture its cut.
+    /// Pin a reader at the latest published commit and capture its cut from `snapshots`.
     ///
-    /// `capture` runs inside reader admission and receives the pinned commit.
+    /// The capture runs inside reader admission and receives the pinned commit.
     /// No commit publishes while it runs.
     /// State a [`PublishHook::at_publish`] writes is therefore at that commit.
-    /// `capture` must not read or wait on this store. Either deadlocks on the held gate.
-    /// The returned cut must name the commit `capture` receives.
+    /// The capture registers the pin, so the purge horizon stays at or below its ordinal until the pin drops.
     /// The pagedb engine pins a non-abortable reader. A writer never waits on it.
     ///
     /// This default serves engines without a pinned reader, such as test doubles.
     /// It captures at [`UNNUMBERED_COMMIT`]. Its `*_in` reads see the latest state.
-    async fn begin_snapshot_read<F>(&self, capture: F) -> Result<PinnedRead, LiteError>
-    where
-        F: FnOnce(CommitId) -> SnapshotCut + Send + 'static,
-    {
-        Ok(PinnedRead::unpinned(capture(UNNUMBERED_COMMIT)))
+    async fn begin_snapshot_read(
+        &self,
+        snapshots: &Arc<SnapshotCore>,
+    ) -> Result<PinnedRead, LiteError> {
+        Ok(PinnedRead::unpinned(snapshots.capture(UNNUMBERED_COMMIT)))
     }
 
     /// [`Self::get`] at the commit `pin` holds.

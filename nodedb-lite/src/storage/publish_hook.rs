@@ -4,6 +4,8 @@
 
 pub use pagedb::CommitId;
 
+use crate::storage::snapshot::OrdinalDraws;
+
 /// The commit id a hook receives from an engine that numbers no commits.
 ///
 /// Pagedb never passes it to a hook: every pagedb commit is numbered 1 or above.
@@ -36,12 +38,29 @@ pub trait PublishHook: Send {
 
     /// Whether `at_publish` has run.
     fn ran(&self) -> bool;
+
+    /// The ordinals the write admission behind this commit drew.
+    /// `None` when no admission stamps the commit.
+    fn draws(&self) -> Option<&OrdinalDraws> {
+        None
+    }
+}
+
+/// Run `hook`'s publication of `commit`, then publish its admission's draws.
+///
+/// On the pagedb engine both run under the reader gate.
+/// A capture after the gate pairs `commit` with those ordinals.
+pub(crate) fn publish_at(hook: &mut dyn PublishHook, commit: CommitId) {
+    hook.at_publish(commit);
+    if let Some(draws) = hook.draws() {
+        draws.publish();
+    }
 }
 
 /// Run both hooks for a commit outside any storage gate, with [`UNNUMBERED_COMMIT`].
 pub(crate) fn publish_unnumbered(hook: &mut dyn PublishHook) {
     hook.after_durable(UNNUMBERED_COMMIT);
-    hook.at_publish(UNNUMBERED_COMMIT);
+    publish_at(hook, UNNUMBERED_COMMIT);
 }
 
 /// Records every commit id each hook receives.

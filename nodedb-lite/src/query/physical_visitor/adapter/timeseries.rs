@@ -108,7 +108,8 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             payload,
             format,
             wal_lsn,
-            surrogates,
+            // Native samples carry no surrogate.
+            surrogates: _,
             provenance: _,
             rls_write_check,
             returning,
@@ -121,7 +122,6 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let pay = payload.clone();
             let fmt = format.clone();
             let lsn = *wal_lsn;
-            let surr = surrogates.clone();
             Ok(Box::pin(async move {
                 let (result, _) = timeseries_ops::writes::ingest_with_options(
                     engine,
@@ -129,7 +129,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     &pay,
                     &fmt,
                     lsn,
-                    &surr,
+                    permit,
                     crate::query::document_ops::unit::DocumentWriteOptions {
                         returning: returning.as_ref(),
                         sql_returning: None,

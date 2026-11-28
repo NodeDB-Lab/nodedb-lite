@@ -76,6 +76,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     Ok::<_, LiteError>(ops)
                 },
                 (sparse, ForgetStrictCollection::new(&self.strict, name)),
+                None,
             )
             .await
     }

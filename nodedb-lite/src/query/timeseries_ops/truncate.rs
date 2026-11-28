@@ -44,7 +44,7 @@ async fn truncate_admitted<S: StorageEngine>(
     let end = TruncateMode::Now.resolve(permit.ordinal_admission());
     let spatial =
         crate::query::spatial_ops::writes::prepare_clear(engine, permit, collection).await?;
-    truncate_source(engine, collection, end, spatial).await?;
+    truncate_source(engine, permit, collection, end, spatial).await?;
     columnar_ops::writes::clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }
@@ -53,9 +53,11 @@ async fn truncate_admitted<S: StorageEngine>(
 ///
 /// `spatial`, the clear of the collection's R-tree entries, and the clear
 /// of its sparse entries commit in the same batch as the columnar rows, or
-/// as the metric samples of a collection with no columnar schema.
+/// as the metric samples of a collection with no columnar schema. The one
+/// batch commits under `permit` and publishes the truncate's ordinal.
 pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
     collection: &str,
     end: TruncateEnd,
     spatial: crate::query::spatial_ops::writes::PreparedClear<S>,
@@ -96,7 +98,7 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
             queues,
             guards: Vec::new(),
         }
-        .execute()
+        .execute_admitted(permit)
         .await?;
         engine
             .columnar
@@ -117,7 +119,7 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
             queues,
             guards: Vec::new(),
         }
-        .execute()
+        .execute_admitted(permit)
         .await?;
     }
     Ok(())

@@ -9,11 +9,25 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::state::FtsState;
 use crate::error::{LiteError, TxnError};
+use crate::storage::snapshot::OrdinalDraws;
 
 /// Exclusive admission shared by admitted helpers and checkpoint writers.
 #[derive(Clone)]
 pub(crate) struct TextMutationPermit {
-    _permit: Arc<OwnedMutexGuard<()>>,
+    hold: Arc<AdmissionHold>,
+}
+
+/// One held admission and the ordinals drawn under it.
+struct AdmissionHold {
+    draws: Arc<OrdinalDraws>,
+    _gate: OwnedMutexGuard<()>,
+}
+
+impl Drop for AdmissionHold {
+    /// Publish the draws no hooked commit published. The gate releases after this body.
+    fn drop(&mut self) {
+        self.draws.publish();
+    }
 }
 
 /// The identity of one admission, held without holding the admission.
@@ -21,19 +35,24 @@ pub(crate) struct TextMutationPermit {
 /// Every clone of a permit shares one admission. A reference never keeps the
 /// mutation gate locked.
 #[derive(Clone)]
-pub(crate) struct AdmissionRef(Weak<OwnedMutexGuard<()>>);
+pub(crate) struct AdmissionRef(Weak<AdmissionHold>);
 
 impl TextMutationPermit {
     /// The identity of this permit's admission.
     pub(crate) fn admission(&self) -> AdmissionRef {
-        AdmissionRef(Arc::downgrade(&self._permit))
+        AdmissionRef(Arc::downgrade(&self.hold))
+    }
+
+    /// The ordinals drawn under this admission.
+    pub(crate) fn draws(&self) -> &Arc<OrdinalDraws> {
+        &self.hold.draws
     }
 }
 
 impl AdmissionRef {
     /// Whether `permit` is a clone of the admission this reference names.
     pub(crate) fn admits(&self, permit: &TextMutationPermit) -> bool {
-        Weak::ptr_eq(&self.0, &Arc::downgrade(&permit._permit))
+        Weak::ptr_eq(&self.0, &Arc::downgrade(&permit.hold))
     }
 }
 
@@ -73,9 +92,7 @@ impl FtsState {
         self.commits.check_available()?;
         Ok(TextMutationGuard {
             state: self.clone(),
-            permit: TextMutationPermit {
-                _permit: Arc::new(permit),
-            },
+            permit: self.hold_admission(permit),
             armed: true,
         })
     }
@@ -90,9 +107,7 @@ impl FtsState {
             permit = self.mutation_gate.clone().lock_owned() => permit,
         };
         self.commits.check_available()?;
-        Ok(TextMutationPermit {
-            _permit: Arc::new(permit),
-        })
+        Ok(self.hold_admission(permit))
     }
 
     pub(crate) async fn admit_shutdown_exclusive(
@@ -105,9 +120,15 @@ impl FtsState {
             permit = self.mutation_gate.clone().lock_owned() => permit,
         };
         self.commits.check_shutdown_available()?;
-        Ok(TextMutationPermit {
-            _permit: Arc::new(permit),
-        })
+        Ok(self.hold_admission(permit))
+    }
+
+    /// The permit of an admission that holds `gate`. Its draws publish to this store's clock.
+    fn hold_admission(&self, gate: OwnedMutexGuard<()>) -> TextMutationPermit {
+        let draws = Arc::new(OrdinalDraws::new(Arc::clone(&self.commits.snapshots)));
+        TextMutationPermit {
+            hold: Arc::new(AdmissionHold { draws, _gate: gate }),
+        }
     }
 
     /// Persist collection deletion policy before its source metadata changes.
@@ -356,5 +377,37 @@ mod tests {
             state.admit_shutdown_exclusive().await,
             Err(LiteError::Storage { .. })
         ));
+    }
+
+    /// A draw stays off the published clock while its admission is held.
+    #[tokio::test]
+    async fn a_released_admission_publishes_its_draws() {
+        let state = state();
+        let start = state.commits.snapshots.horizon();
+        let permit = state.admit_exclusive().await.unwrap();
+        let drawn = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+        assert!(drawn > start);
+        assert_eq!(state.commits.snapshots.horizon(), start);
+        let clone = permit.clone();
+        drop(permit);
+        assert_eq!(
+            state.commits.snapshots.horizon(),
+            start,
+            "a live clone keeps the admission"
+        );
+        drop(clone);
+        assert_eq!(state.commits.snapshots.horizon(), drawn);
+    }
+
+    #[tokio::test]
+    async fn draws_of_one_store_never_reach_another() {
+        let one = state();
+        let other = state();
+        let other_start = other.commits.snapshots.horizon();
+        let permit = one.admit_exclusive().await.unwrap();
+        let drawn = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+        drop(permit);
+        assert_eq!(one.commits.snapshots.horizon(), drawn);
+        assert_eq!(other.commits.snapshots.horizon(), other_start);
     }
 }

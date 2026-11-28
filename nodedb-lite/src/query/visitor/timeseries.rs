@@ -229,7 +229,6 @@ pub(super) fn lower_timeseries_ingest<'a, S: StorageEngine + 'a>(
         detail: format!("encode timeseries ingest payload: {e}"),
     })?;
 
-    let _ = permit;
     let collection = collection.to_owned();
     let returning = returning.cloned();
     Ok(Box::pin(async move {
@@ -239,7 +238,7 @@ pub(super) fn lower_timeseries_ingest<'a, S: StorageEngine + 'a>(
             &payload,
             "samples",
             None,
-            &[],
+            Some(permit),
             crate::query::document_ops::unit::DocumentWriteOptions::sql(
                 "INSERT",
                 returning.as_ref(),

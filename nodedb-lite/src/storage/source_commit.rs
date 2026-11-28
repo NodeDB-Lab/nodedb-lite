@@ -1,12 +1,13 @@
 //! Owned source storage and infallible prepared publication.
 
 use crate::{
-    engine::fts::critical::CriticalCommits,
+    engine::fts::{coordinator::TextMutationPermit, critical::CriticalCommits},
     error::LiteError,
     storage::{
         engine::{StorageEngine, WriteOp},
         publish_hook::{CommitId, PublishHook},
         publish_notes::PublishNotes,
+        snapshot::OrdinalDraws,
         source_receipt::{SourceOutcome, SourceReceipt},
     },
 };
@@ -159,14 +160,17 @@ impl PreparedSourcePublication for AnyPublication {
 struct SourceHook<P: PreparedSourcePublication> {
     publication: Option<P>,
     notes: PublishNotes,
+    /// The ordinals the commit's admission drew. `None` for a commit no admission stamps.
+    draws: Option<Arc<OrdinalDraws>>,
     ran: bool,
 }
 
 impl<P: PreparedSourcePublication> SourceHook<P> {
-    fn new(publication: P) -> Self {
+    fn new(publication: P, draws: Option<Arc<OrdinalDraws>>) -> Self {
         Self {
             publication: Some(publication),
             notes: PublishNotes::new(),
+            draws,
             ran: false,
         }
     }
@@ -189,6 +193,10 @@ impl<P: PreparedSourcePublication> PublishHook for SourceHook<P> {
     fn ran(&self) -> bool {
         self.ran
     }
+
+    fn draws(&self) -> Option<&OrdinalDraws> {
+        self.draws.as_deref()
+    }
 }
 
 pub(crate) struct OwnedPreparedSource<S: StorageEngine, P: PreparedSourcePublication> {
@@ -201,7 +209,32 @@ pub(crate) struct OwnedPreparedSource<S: StorageEngine, P: PreparedSourcePublica
     pub(crate) guards: Vec<Box<dyn Send>>,
 }
 impl<S: StorageEngine, P: PreparedSourcePublication> OwnedPreparedSource<S, P> {
-    pub(crate) async fn execute(mut self) -> Result<(), LiteError> {
+    /// Commit the batch with no write admission. Its publication publishes no ordinal.
+    pub(crate) async fn execute(self) -> Result<(), LiteError> {
+        self.run(None).await
+    }
+
+    /// Commit the batch under `permit`.
+    ///
+    /// The commit task holds the admission until the batch resolves, so a dropped caller never releases it mid-commit.
+    /// The commit publishes every ordinal drawn under `permit` so far.
+    /// Every draw before this call belongs to this commit or to an earlier one.
+    pub(crate) async fn execute_admitted(
+        self,
+        permit: &TextMutationPermit,
+    ) -> Result<(), LiteError> {
+        self.run(Some(permit.clone())).await
+    }
+
+    /// [`Self::execute_admitted`] under `permit`, or [`Self::execute`] when no admission covers the batch.
+    pub(crate) async fn execute_under(
+        self,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<(), LiteError> {
+        self.run(permit.cloned()).await
+    }
+
+    async fn run(mut self, permit: Option<TextMutationPermit>) -> Result<(), LiteError> {
         let registration = match self.registry.register() {
             Ok(registration) => registration,
             Err(error) => return Err(self.publication.abort(error)),
@@ -219,11 +252,13 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedPreparedSource<S, P> {
         crate::runtime::spawn(async move {
             let _registration = registration;
             let _guards = self.guards;
+            let draws = permit.as_ref().map(|permit| Arc::clone(permit.draws()));
+            let _admission = permit;
             #[cfg(not(target_arch = "wasm32"))]
             for queue in &mut self.queues {
                 queue.before_io();
             }
-            let mut hook = SourceHook::new(self.publication);
+            let mut hook = SourceHook::new(self.publication, draws);
             let outcome = receipt
                 .persist_published(&*self.storage, &self.writes, &mut hook)
                 .await;

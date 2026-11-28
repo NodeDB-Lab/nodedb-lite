@@ -4,7 +4,7 @@ use super::TimeseriesEngine;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::outbound::durable_queue::PreparedQueueBatch;
 use crate::{
-    engine::fts::critical::CriticalCommits,
+    engine::fts::{coordinator::TextMutationPermit, critical::CriticalCommits},
     error::LiteError,
     nodedb::LockExt,
     storage::{
@@ -43,12 +43,17 @@ impl PreparedTimeseriesMutation {
         })
     }
 
+    /// Commit the candidate with its source checkpoint.
+    ///
+    /// Under `permit`, the commit task holds the caller's write admission
+    /// until the batch resolves. `None` serves a write no text admission covers.
     pub(crate) async fn commit<S: StorageEngine>(
         mut self,
         storage: Arc<S>,
         registry: Arc<CriticalCommits>,
         #[cfg(not(target_arch = "wasm32"))] queues: Vec<PreparedQueueBatch<S>>,
         governor: Arc<nodedb_mem::MemoryGovernor>,
+        permit: Option<&TextMutationPermit>,
     ) -> Result<(), LiteError> {
         registry.check_available()?;
         let writes = self.source_writes(governor)?;
@@ -61,7 +66,7 @@ impl PreparedTimeseriesMutation {
             queues,
             guards: Vec::new(),
         }
-        .execute()
+        .execute_under(permit)
         .await
     }
 

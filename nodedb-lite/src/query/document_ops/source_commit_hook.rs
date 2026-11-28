@@ -14,6 +14,7 @@ use crate::query::text_index::PreparedDerivedPublication;
 use crate::storage::engine::StorageEngine;
 use crate::storage::publish_hook::{CommitId, PublishHook};
 use crate::storage::publish_notes::PublishNotes;
+use crate::storage::snapshot::OrdinalDraws;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 /// Owned secondary state that resolves with the source batch.
@@ -75,6 +76,8 @@ pub(super) struct SourceHook<S: StorageEngine, P: PreparedSourcePublication> {
     pub(super) leases: Vec<PublishedCrdtLease>,
     /// Logs, fences and replaced state the exposed publications defer.
     pub(super) notes: PublishNotes,
+    /// The ordinals the commit's admission drew. They publish with the commit.
+    draws: Arc<OrdinalDraws>,
     ran: bool,
 }
 
@@ -86,6 +89,7 @@ pub(super) struct SourceHookParts<S: StorageEngine, P: PreparedSourcePublication
     pub(super) indexes: Arc<IndexCatalog>,
     pub(super) derived: Vec<PreparedDerivedPublication<S>>,
     pub(super) finalizer: Option<Box<dyn SourceCommitFinalizer>>,
+    pub(super) draws: Arc<OrdinalDraws>,
 }
 
 impl<S: StorageEngine, P: PreparedSourcePublication> SourceHook<S, P> {
@@ -100,6 +104,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> SourceHook<S, P> {
             finalizer: parts.finalizer,
             leases,
             notes: PublishNotes::new(),
+            draws: parts.draws,
             ran: false,
         }
     }
@@ -158,12 +163,17 @@ impl<S: StorageEngine, P: PreparedSourcePublication> PublishHook for SourceHook<
     fn ran(&self) -> bool {
         self.ran
     }
+
+    fn draws(&self) -> Option<&OrdinalDraws> {
+        Some(&self.draws)
+    }
 }
 
 /// Runs one finalizer at the publication point of an empty commit.
 struct FinalizerHook {
     finalizer: Option<Box<dyn SourceCommitFinalizer>>,
     notes: PublishNotes,
+    draws: Arc<OrdinalDraws>,
     ran: bool,
 }
 
@@ -184,6 +194,10 @@ impl PublishHook for FinalizerHook {
     fn ran(&self) -> bool {
         self.ran
     }
+
+    fn draws(&self) -> Option<&OrdinalDraws> {
+        Some(&self.draws)
+    }
 }
 
 /// Expose `finalizer` at an empty storage commit, under the reader gate.
@@ -191,15 +205,17 @@ impl PublishHook for FinalizerHook {
 /// A write that stores nothing still changes what readers see when its
 /// finalizer does, such as a CSR refresh from the live rows. The empty
 /// commit gives that change its own commit, so no capture pairs it with an
-/// earlier commit. The deferred notes run after the commit. A refused
-/// commit aborts `finalizer`.
+/// earlier commit. `draws` publish with that commit. The deferred notes run
+/// after the commit. A refused commit aborts `finalizer`.
 pub(crate) async fn expose_at_empty_commit<S: StorageEngine>(
     storage: &S,
     finalizer: Box<dyn SourceCommitFinalizer>,
+    draws: Arc<OrdinalDraws>,
 ) -> Result<(), LiteError> {
     let mut hook = FinalizerHook {
         finalizer: Some(finalizer),
         notes: PublishNotes::new(),
+        draws,
         ran: false,
     };
     let outcome = storage.batch_write_published(&[], &mut hook).await;

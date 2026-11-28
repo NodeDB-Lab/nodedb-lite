@@ -3,6 +3,7 @@
 
 use super::segments::{columnar_err_to_lite, store_segment_bytes};
 use super::state::{ColumnarEngine, SegmentMeta};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 use nodedb_columnar::writer::SegmentWriter;
@@ -10,7 +11,16 @@ use nodedb_columnar::writer::SegmentWriter;
 impl<S: StorageEngine> ColumnarEngine<S> {
     /// Commit the memtable's segment and snapshot before publishing either.
     pub async fn flush_collection(&self, collection: &str) -> Result<(), LiteError> {
-        let mut prepared = self.prepare_mutation(collection).await?;
+        self.flush_collection_admitted(collection, None).await
+    }
+
+    /// [`Self::flush_collection`] that commits under `permit`, when one is given.
+    pub(crate) async fn flush_collection_admitted(
+        &self,
+        collection: &str,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<(), LiteError> {
+        let mut prepared = self.prepare_mutation_admitted(collection, permit).await?;
         let state = &mut prepared.candidate;
         if state.mutation.memtable().is_empty() {
             return Ok(());
@@ -43,12 +53,21 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
     /// Flush a collection when its memtable reaches its threshold.
     pub async fn flush_if_due(&self, collection: &str) -> Result<bool, LiteError> {
+        self.flush_if_due_admitted(collection, None).await
+    }
+
+    /// [`Self::flush_if_due`] that commits under `permit`, when one is given.
+    pub(crate) async fn flush_if_due_admitted(
+        &self,
+        collection: &str,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<bool, LiteError> {
         let due = {
             let state = self.lookup(collection)?;
             Self::lock_state(&state)?.mutation.should_flush()
         };
         if due {
-            self.flush_collection(collection).await?;
+            self.flush_collection_admitted(collection, permit).await?;
         }
         Ok(due)
     }

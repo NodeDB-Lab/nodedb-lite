@@ -11,9 +11,7 @@ use nodedb_types::value::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::fts::maintain::FtsOutbound;
 use crate::engine::fts::manager::TextStamp;
-use crate::engine::index_integration::{
-    GeohashRow, deindex_row_text, index_geohash, index_row_text,
-};
+use crate::engine::index_integration::{GeohashRow, index_geohash, index_row_text};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -291,25 +289,6 @@ pub(crate) fn index_columnar_rows<'a, S: StorageEngine>(
             &crs,
             stamp,
         )?;
-    }
-    Ok(())
-}
-
-/// Remove the text entries of columnar rows a SQL delete removed, as a
-/// write at `stamp`.
-pub(crate) fn remove_columnar_rows<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    pks: &[Value],
-    stamp: TextStamp,
-) -> Result<(), LiteError> {
-    for pk in pks {
-        let components = match pk {
-            Value::Array(values) => values.as_slice(),
-            value => std::slice::from_ref(value),
-        };
-        let id = engine.columnar.storage_id_for_key(collection, components)?;
-        deindex_row_text(collection, &id, &engine.fts_state.manager, stamp)?;
     }
     Ok(())
 }

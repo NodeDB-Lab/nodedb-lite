@@ -68,6 +68,21 @@ impl TaskHandle {
         }
     }
 
+    /// Whether the task has finished: it returned, panicked, or was aborted.
+    ///
+    /// Always `false` on WASM, which has no handle to ask. A WASM task that
+    /// ends counts as running until the registry drops it.
+    pub fn is_finished(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.is_finished()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
     /// Wait for the task to finish, up to `timeout`.
     ///
     /// Returns `true` when the task finished, `false` on timeout — leaving the
@@ -236,20 +251,45 @@ static SYSTEM_CLOCK: std::sync::LazyLock<nodedb_types::OrdinalClock> =
 ///
 /// The draw takes proof of write admission. Admission serializes writes, so
 /// ordinals follow commit order. A draw outside admission breaks that order.
-pub(crate) fn next_system_ordinal(_admission: OrdinalAdmission<'_>) -> i64 {
-    SYSTEM_CLOCK.next_ordinal()
+/// The admission records the ordinal for its store's published clock.
+pub(crate) fn next_system_ordinal(admission: OrdinalAdmission<'_>) -> i64 {
+    let ordinal = SYSTEM_CLOCK.next_ordinal();
+    admission.record(ordinal);
+    ordinal
 }
 
 /// Reserve `count` consecutive system-time ordinals and return the first.
 /// One statement stamps its rows from one run. The draw takes proof of write
-/// admission, as [`next_system_ordinal`] does.
-pub(crate) fn reserve_system_ordinals(_admission: OrdinalAdmission<'_>, count: usize) -> i64 {
-    SYSTEM_CLOCK.reserve(count)
+/// admission, as [`next_system_ordinal`] does. The admission records the
+/// last ordinal of the run.
+pub(crate) fn reserve_system_ordinals(admission: OrdinalAdmission<'_>, count: usize) -> i64 {
+    let first = SYSTEM_CLOCK.reserve(count);
+    let span = i64::try_from(count.max(1)).unwrap_or(i64::MAX);
+    admission.record(first.saturating_add(span - 1));
+    first
+}
+
+/// Fold a caller-chosen ordinal into the clock and into `admission`.
+/// Every later draw is above it.
+pub(crate) fn observe_system_ordinal(admission: OrdinalAdmission<'_>, ordinal: i64) {
+    SYSTEM_CLOCK.update_from_remote(ordinal);
+    admission.record(ordinal);
+}
+
+/// The current ordinal, folded into the clock. Every later draw is above it.
+/// A store's published clock starts here.
+pub(crate) fn seal_system_ordinal() -> i64 {
+    let now = system_ordinal_now();
+    SYSTEM_CLOCK.update_from_remote(now);
+    now
 }
 
 /// The system-time ordinal of the current instant, without advancing the
-/// clock. A purge horizon of "now" reads it.
-pub fn system_ordinal_now() -> i64 {
+/// clock.
+///
+/// It reads the clock and stamps nothing. A write stamps a draw under
+/// admission: [`next_system_ordinal`] or [`reserve_system_ordinals`].
+pub(crate) fn system_ordinal_now() -> i64 {
     nodedb_types::wall_now_ns_i64().max(SYSTEM_CLOCK.peek())
 }
 
@@ -299,6 +339,46 @@ mod tests {
         let wall_ms = now_millis_i64();
         assert!((wall_ms - ms).abs() < 60_000, "ordinal {after} is in ns");
         assert!(system_ordinal_now() >= after);
+    }
+
+    fn recording_core() -> (
+        std::sync::Arc<crate::storage::snapshot::SnapshotCore>,
+        crate::storage::snapshot::OrdinalDraws,
+    ) {
+        let core = std::sync::Arc::new(crate::storage::snapshot::SnapshotCore::starting_at(0));
+        let draws = crate::storage::snapshot::OrdinalDraws::new(std::sync::Arc::clone(&core));
+        (core, draws)
+    }
+
+    #[test]
+    fn reserve_records_the_last_ordinal_of_the_run() {
+        let (core, draws) = recording_core();
+        let first = reserve_system_ordinals(OrdinalAdmission::recording(&draws), 3);
+        draws.publish();
+        assert_eq!(core.horizon(), first + 2);
+        let next = next_system_ordinal(OrdinalAdmission::recording(&draws));
+        draws.publish();
+        assert_eq!(core.horizon(), next);
+    }
+
+    #[test]
+    fn observe_folds_a_fixed_ordinal() {
+        let (core, draws) = recording_core();
+        let fixed = system_ordinal_now() + 60_000_000_000;
+        observe_system_ordinal(OrdinalAdmission::recording(&draws), fixed);
+        draws.publish();
+        assert_eq!(core.horizon(), fixed);
+        let after = next_system_ordinal(OrdinalAdmission::for_tests());
+        assert!(
+            after > fixed,
+            "a draw after the fold is above {fixed}: {after}"
+        );
+    }
+
+    #[test]
+    fn seal_puts_every_later_draw_above_it() {
+        let sealed = seal_system_ordinal();
+        assert!(next_system_ordinal(OrdinalAdmission::for_tests()) > sealed);
     }
 
     #[test]

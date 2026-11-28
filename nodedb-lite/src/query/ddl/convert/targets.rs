@@ -230,18 +230,27 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         // Create columnar collection.
         self.columnar
-            .create_collection(source_name, columnar_schema, ColumnarProfile::Plain, false)
+            .create_collection_admitted(
+                source_name,
+                columnar_schema,
+                ColumnarProfile::Plain,
+                false,
+                Some(permit),
+            )
             .await?;
 
-        // Insert rows. Row `n` stamps `first + n`.
-        let first = crate::runtime::reserve_system_ordinals(permit.ordinal_admission(), rows.len());
+        // Insert rows, one commit each. Each row draws its ordinal right
+        // before its own commit, so no commit publishes a later row's ordinal.
         for (n, row) in rows.iter().enumerate() {
+            let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
             if let Err(e) = self
                 .columnar
-                .insert(source_name, row, first.saturating_add(n as i64))
+                .insert_admitted(source_name, row, stamp, Some(permit))
                 .await
             {
-                self.columnar.drop_collection(source_name).await?;
+                self.columnar
+                    .drop_collection_admitted(source_name, Some(permit))
+                    .await?;
                 return Err(conversion_refused(
                     source_name,
                     "columnar",
@@ -274,7 +283,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 (id.as_str(), Some(Value::Object(fields)))
             })
             .collect();
-        replace_collection_entries(self, source_name, &sparse_rows).await?;
+        replace_collection_entries(self, permit, source_name, &sparse_rows).await?;
 
         self.register_columnar_collection(source_name);
 
@@ -403,7 +412,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .zip(&rows)
                 .map(|(id, values)| (id.as_str(), Some(public_row(&schema, values))))
                 .collect();
-            self.drop_strict_replacing_sparse(source_name, &sparse_rows)
+            self.drop_strict_replacing_sparse(permit, source_name, &sparse_rows)
                 .await?;
 
             // The rows are documents: the commit indexed their text
@@ -434,10 +443,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     /// Drop the strict collection `name` and replace its sparse entries with
-    /// the entries `sparse_rows` derive, in one durable batch. The strict
-    /// engine forgets the collection once the batch commits.
+    /// the entries `sparse_rows` derive, in one durable batch, under `permit`.
+    /// The strict engine forgets the collection once the batch commits.
     async fn drop_strict_replacing_sparse(
         &self,
+        permit: &crate::engine::fts::coordinator::TextMutationPermit,
         name: &str,
         sparse_rows: &[(&str, Option<Value>)],
     ) -> Result<(), LiteError> {
@@ -459,7 +469,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             queues: Vec::new(),
             guards: Vec::new(),
         }
-        .execute()
+        .execute_admitted(permit)
         .await?;
         self.strict.forget_collection(name)
     }

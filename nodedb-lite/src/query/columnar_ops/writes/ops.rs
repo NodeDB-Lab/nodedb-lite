@@ -8,15 +8,17 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{index_columnar_rows, remove_columnar_rows};
+use crate::query::text_index::index_columnar_rows;
 use crate::storage::engine::StorageEngine;
 
 use super::super::reads::row_to_object;
 use super::payload::decode_payload;
+use super::remove::{delete_rows, row_key};
 use super::rows::apply_conflict_updates;
 
 /// Parameters for a columnar insert operation.
@@ -47,8 +49,12 @@ pub(crate) struct InsertParams<'a> {
 ///
 /// Returns the `QueryResult` together with the column-ordered rows that were
 /// committed with their outbound entries.
+///
+/// Under `permit`, the one batch holds the caller's write admission until it
+/// resolves and publishes the rows' ordinals.
 pub(crate) async fn insert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
     collection: &str,
     params: InsertParams<'_>,
 ) -> Result<(QueryResult, Vec<Vec<Value>>), LiteError> {
@@ -102,7 +108,10 @@ pub(crate) async fn insert<S: StorageEngine>(
         return Err(restore_refused(collection));
     }
     let _ = surrogates;
-    let mut prepared = engine.columnar.prepare_mutation(collection).await?;
+    let mut prepared = engine
+        .columnar
+        .prepare_mutation_admitted(collection, permit)
+        .await?;
     let inserted_rows = if matches!(intent, ColumnarInsertIntent::Put) {
         // One candidate resolves the batch: a later row sees an earlier one,
         // row `i` stamps `first_stamp + i`, and a stamp past i64 is refused
@@ -175,6 +184,7 @@ pub(crate) async fn insert<S: StorageEngine>(
 /// fresh ordinal. Each old version ends there and stays as history.
 pub(crate) async fn update<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
     collection: &str,
     filters_bytes: &[u8],
     updates: &[(String, UpdateValue)],
@@ -245,7 +255,7 @@ pub(crate) async fn update<S: StorageEngine>(
     let stamp = system_from.one();
     let written = engine
         .columnar
-        .update_durable_batch(collection, pending, stamp)
+        .update_durable_batch_admitted(collection, pending, stamp, permit)
         .await?;
     index_columnar_rows(
         engine,
@@ -283,9 +293,11 @@ enum Assigned<'a> {
 /// Delete rows matching filter predicates.
 ///
 /// Every removed row ends at one system-time ordinal: the fixed one, or a
-/// fresh ordinal. It stays as history until a purge removes it.
+/// fresh ordinal. It stays as history until a purge removes it. Its R-tree
+/// entries, vector nodes and text entries leave with it.
 pub(crate) async fn delete<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
     collection: &str,
     filters_bytes: &[u8],
     system_from: SystemStamp<'_>,
@@ -296,11 +308,6 @@ pub(crate) async fn delete<S: StorageEngine>(
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-    let pk_idx = schema
-        .columns
-        .iter()
-        .position(|c| c.primary_key)
-        .unwrap_or(0);
 
     let filters: Vec<ScanFilter> = if filters_bytes.is_empty() {
         Vec::new()
@@ -313,22 +320,18 @@ pub(crate) async fn delete<S: StorageEngine>(
     let all_rows = engine.columnar.list_rows(collection).await?;
     let crs = engine.crs_context();
 
-    let mut pks_to_delete: Vec<Value> = Vec::new();
+    let mut keys: Vec<Value> = Vec::new();
     for row in all_rows {
         let doc = row_to_object(&col_names, &row);
         let matches = filters.is_empty() || ScanFilter::all_match_value(&filters, &doc, &crs)?;
         if matches {
-            pks_to_delete.push(row.get(pk_idx).cloned().unwrap_or(Value::Null));
+            keys.push(row_key(&schema.columns, &row));
         }
     }
 
     let stamp = system_from.one();
-    let removed = engine
-        .columnar
-        .delete_durable_batch(collection, pks_to_delete, stamp)
-        .await?;
-    remove_columnar_rows(engine, collection, &removed, TextStamp::transient(stamp))?;
-    let affected = removed.len() as u64;
+    let removed = delete_rows(engine, permit, collection, &keys, stamp).await?;
+    let affected = removed as u64;
 
     Ok(QueryResult {
         columns: Vec::new(),

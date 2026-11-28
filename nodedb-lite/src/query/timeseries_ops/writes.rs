@@ -10,6 +10,7 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::timeseries::MetricSample;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -30,25 +31,29 @@ pub async fn ingest<S: StorageEngine>(
     wal_lsn: Option<u64>,
     surrogates: &[nodedb_types::Surrogate],
 ) -> Result<(QueryResult, Vec<ParsedSample>), LiteError> {
+    // Native samples carry no surrogate.
+    let _ = surrogates;
     ingest_with_options(
         engine,
         collection,
         payload,
         format,
         wal_lsn,
-        surrogates,
+        None,
         crate::query::document_ops::unit::DocumentWriteOptions::local("INSERT"),
     )
     .await
 }
 
+/// Decode and commit native samples. Under `permit`, the commit holds the
+/// caller's write admission until its batch resolves.
 pub(crate) async fn ingest_with_options<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     payload: &[u8],
     format: &str,
     wal_lsn: Option<u64>,
-    surrogates: &[nodedb_types::Surrogate],
+    permit: Option<&TextMutationPermit>,
     options: crate::query::document_ops::unit::DocumentWriteOptions<'_>,
 ) -> Result<(QueryResult, Vec<ParsedSample>), LiteError> {
     engine
@@ -61,7 +66,6 @@ pub(crate) async fn ingest_with_options<S: StorageEngine>(
     )?;
     let time_key = declared_time_key(engine, collection)?;
     let samples = decode_payload(payload, format, time_key.as_deref())?;
-    let _ = surrogates;
     use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
     let mut prepared = PreparedTimeseriesMutation::prepare(
         Arc::clone(&engine.timeseries),
@@ -147,6 +151,7 @@ pub(crate) async fn ingest_with_options<S: StorageEngine>(
             #[cfg(not(target_arch = "wasm32"))]
             queues,
             Arc::clone(&engine.governor),
+            permit,
         )
         .await?;
     Ok((result, samples))

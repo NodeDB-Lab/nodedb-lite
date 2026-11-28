@@ -10,6 +10,7 @@ use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::publish_hook::{CommitId, PublishHook};
 use crate::storage::publish_notes::PublishNotes;
+use crate::storage::snapshot::OrdinalDraws;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::catalog::IndexDef;
@@ -39,6 +40,8 @@ struct CollectionDrop<'a, P: PreparedSourcePublication> {
     sorted: Vec<String>,
     publication: Option<P>,
     notes: PublishNotes,
+    /// The ordinals the drop's admission drew. `None` for a drop no admission stamps.
+    draws: Option<Arc<OrdinalDraws>>,
     ran: bool,
 }
 
@@ -65,6 +68,10 @@ impl<P: PreparedSourcePublication> PublishHook for CollectionDrop<'_, P> {
     fn ran(&self) -> bool {
         self.ran
     }
+
+    fn draws(&self) -> Option<&OrdinalDraws> {
+        self.draws.as_deref()
+    }
 }
 
 impl IndexCatalog {
@@ -77,6 +84,7 @@ impl IndexCatalog {
     /// none starts until the drop is applied. The batch commits even when
     /// empty, so the catalog change and `publication` always expose under
     /// the storage reader gate. Their deferred notes run after the commit.
+    /// `draws`, the ordinals of the drop's admission, publish with it.
     /// An error before the publication point aborts `publication`.
     pub(crate) async fn drop_collection_with<S, F, Fut, P>(
         &self,
@@ -85,6 +93,7 @@ impl IndexCatalog {
         collection: &str,
         rows: F,
         publication: P,
+        draws: Option<Arc<OrdinalDraws>>,
     ) -> Result<(), LiteError>
     where
         S: StorageEngine,
@@ -124,6 +133,7 @@ impl IndexCatalog {
             sorted,
             publication: Some(publication),
             notes: PublishNotes::new(),
+            draws,
             ran: false,
         };
         let outcome = storage.batch_write_published(&batch, &mut hook).await;

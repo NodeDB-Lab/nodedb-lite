@@ -33,6 +33,7 @@ async fn run(
 ) -> Result<u64, LiteError> {
     insert(
         engine,
+        None,
         "items",
         InsertParams {
             payload: bytes,
@@ -90,6 +91,7 @@ async fn update_and_delete_keep_versions_at_their_stamps() {
     seed(&engine).await;
     insert(
         &engine,
+        None,
         "items",
         InsertParams {
             payload: &payload("a", 1),
@@ -110,6 +112,7 @@ async fn update_and_delete_keep_versions_at_their_stamps() {
     )];
     let updated = update(
         &engine,
+        None,
         "items",
         &filter_sku("a"),
         &set_qty,
@@ -118,10 +121,18 @@ async fn update_and_delete_keep_versions_at_their_stamps() {
     .await
     .expect("update");
     assert_eq!(updated.rows_affected, 1);
-    let deleted = delete(&engine, "items", &filter_sku("a"), SystemStamp::At(300))
-        .await
-        .expect("delete");
+    let guard = engine.fts_state.admit_mutation().await.expect("admit");
+    let deleted = delete(
+        &engine,
+        guard.permit(),
+        "items",
+        &filter_sku("a"),
+        SystemStamp::At(300),
+    )
+    .await
+    .expect("delete");
     assert_eq!(deleted.rows_affected, 1);
+    drop(guard);
 
     let qty_at = |cut| {
         let engine = &engine;

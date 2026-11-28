@@ -11,7 +11,7 @@ use pagedb::{CommitPublication, ReadTxn};
 
 use super::reader::ReadSlot;
 use crate::error::LiteError;
-use crate::storage::engine::{CompactionOutcome, WriteOp};
+use crate::storage::engine::{CompactionOutcome, StorageGarbage, WriteOp};
 use crate::storage::pagedb_storage::keys::{KeyBuf, prefix_key};
 use crate::storage::pagedb_storage::types::PagedbStorage;
 use crate::storage::publish_hook::{CommitId, PublishHook};
@@ -93,6 +93,18 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
             vector_nodes_removed: 0,
         })
     }
+
+    /// Free-list entries against the allocation high-water mark.
+    ///
+    /// Each free-list entry names one page. `stats` registers no reader, so
+    /// the read never makes a concurrent compaction decline.
+    pub(super) async fn garbage_rows(&self) -> Result<StorageGarbage, LiteError> {
+        let stats = self.db.stats().await.map_err(LiteError::from)?;
+        Ok(StorageGarbage {
+            free_pages: stats.free_list_pending_entries,
+            allocated_pages: stats.main_db_next_page_id,
+        })
+    }
 }
 
 /// Read one namespaced row through `txn`.
@@ -118,7 +130,7 @@ impl CommitPublication for Bridge<'_> {
     }
 
     fn at_publish(&mut self, commit: CommitId) {
-        self.0.at_publish(commit);
+        crate::storage::publish_hook::publish_at(&mut *self.0, commit);
     }
 }
 
@@ -442,6 +454,54 @@ mod tests {
             outcome.reclaimed_pages,
             outcome.segments_repacked,
             outcome.file_bytes_freed,
+        );
+    }
+
+    /// Deleting most rows leaves their pages on the free list. The estimate
+    /// counts them against the high-water mark, and a compaction empties it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn garbage_estimate_counts_freed_pages() {
+        use pagedb::vfs::DefaultVfs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garbage-estimate.db");
+        let s = PagedbStorage::<DefaultVfs>::open(
+            &path,
+            crate::storage::encryption::Encryption::Plaintext,
+        )
+        .await
+        .unwrap();
+
+        let fill: Vec<WriteOp> = (0u32..2_000)
+            .map(|i| WriteOp::Put {
+                ns: Namespace::Meta,
+                key: i.to_be_bytes().to_vec(),
+                value: vec![0xCDu8; 1_024],
+            })
+            .collect();
+        s.batch_write(&fill).await.unwrap();
+        let filled = s.garbage_estimate().await.unwrap();
+        assert!(filled.allocated_pages > 0, "{filled:?}");
+
+        let deletes: Vec<WriteOp> = (0u32..1_900)
+            .map(|i| WriteOp::Delete {
+                ns: Namespace::Meta,
+                key: i.to_be_bytes().to_vec(),
+            })
+            .collect();
+        s.batch_write(&deletes).await.unwrap();
+        let churned = s.garbage_estimate().await.unwrap();
+        assert!(churned.warrants_auto_compaction(), "{churned:?}");
+
+        s.compact().await.unwrap();
+        let compacted = s.garbage_estimate().await.unwrap();
+        assert!(!compacted.warrants_auto_compaction(), "{compacted:?}");
+        assert!(
+            s.get(Namespace::Meta, &1_950u32.to_be_bytes())
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

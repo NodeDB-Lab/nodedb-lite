@@ -161,9 +161,11 @@ pub struct LiteConfig {
     /// Interval between automatic background compactions, in milliseconds.
     /// Default: 0 (disabled).
     ///
-    /// When non-zero, opening a database spawns a background task that calls
-    /// the global `compact()` every `auto_compact_ms` milliseconds, reclaiming
-    /// dead pages and truncating the backing file to bound on-disk growth.
+    /// When non-zero, opening a database spawns a background task that
+    /// compacts every `auto_compact_ms` milliseconds, reclaiming dead pages
+    /// and truncating the backing file to bound on-disk growth. A tick
+    /// repacks the store only when its free pages reach one in four of its
+    /// allocated pages. An explicit `compact()` always repacks.
     /// Unlike auto-flush this is **opt-in**: compaction is a heavier operation
     /// (it repacks B+ trees and truncates the file, and no-ops while a reader
     /// pins the reclaimable range), so it is not imposed on every embedder by

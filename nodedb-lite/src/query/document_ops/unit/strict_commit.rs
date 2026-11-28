@@ -246,20 +246,30 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         });
     }
     if source.changes().is_empty() {
-        // A clear of an empty collection still resets its vector buckets.
-        if let (StrictVectorWrites::Clear, Some(mut group)) = (vectors, group) {
-            stage_collection_clear(
-                &mut group,
-                permit.ordinal_admission(),
-                &engine.vector_state,
-                collection,
-            )
-            .await?;
-            group.commit(Arc::clone(&engine.fts_state.commits)).await?;
-        }
-        // A clear of an empty collection still removes the R-tree and
-        // sparse entries other writes indexed under its name.
-        commit_overlay_clears(engine, spatial, spatial_queues, sparse).await?;
+        // A clear of an empty collection still resets its vector buckets,
+        // and still removes the R-tree and sparse entries other writes
+        // indexed under its name. All three commit in one batch, so no
+        // commit publishes an ordinal drawn for another.
+        let cleared = match (vectors, group) {
+            (StrictVectorWrites::Clear, Some(mut group)) => {
+                stage_collection_clear(
+                    &mut group,
+                    permit.ordinal_admission(),
+                    &engine.vector_state,
+                    collection,
+                )
+                .await?;
+                Some(group)
+            }
+            _ => None,
+        };
+        let clears = OverlayClears {
+            vectors: cleared,
+            spatial,
+            spatial_queues,
+            sparse,
+        };
+        commit_overlay_clears(engine, permit, clears).await?;
         return Ok(());
     }
     source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
@@ -378,17 +388,42 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
     commit.execute().await
 }
 
-/// Commit the R-tree and sparse clears of a strict clear that changed no
-/// row, in one batch. A clear that changes nothing writes nothing.
-async fn commit_overlay_clears<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
+/// The clears of a strict clear that changed no row.
+struct OverlayClears<S: StorageEngine> {
+    /// The reset of the collection's vector buckets.
+    vectors: Option<PreparedVectorGroup<S>>,
     spatial: Option<PreparedSpatialMutation>,
     spatial_queues: Vec<SpatialQueue<S>>,
     sparse: Option<PreparedSparseClear>,
+}
+
+/// Commit the vector, R-tree and sparse clears of a strict clear that
+/// changed no row, in one batch under `permit`. A clear that changes
+/// nothing writes nothing.
+async fn commit_overlay_clears<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    clears: OverlayClears<S>,
 ) -> Result<(), LiteError> {
+    let OverlayClears {
+        vectors,
+        spatial,
+        spatial_queues,
+        sparse,
+    } = clears;
     let spatial = spatial.filter(|spatial| !spatial.is_empty());
     let sparse = sparse.filter(|sparse| !sparse.is_empty());
     let mut writes = Vec::new();
+    let mut guards: Vec<Box<dyn Send>> = Vec::new();
+    let vectors = match vectors.filter(|group| !group.is_empty()) {
+        Some(group) => {
+            let (vector_writes, sources, lease) = group.into_parts();
+            writes.extend(vector_writes);
+            guards.push(Box::new(lease));
+            Some(sources)
+        }
+        None => None,
+    };
     let spatial = match spatial {
         Some(mut spatial) => {
             writes.extend(spatial.take_writes()?);
@@ -400,7 +435,7 @@ async fn commit_overlay_clears<S: StorageEngine>(
         writes.extend(sparse.take_writes());
         sparse
     });
-    if spatial.is_none() && sparse.is_none() {
+    if vectors.is_none() && spatial.is_none() && sparse.is_none() {
         return Ok(());
     }
     // Lite on wasm keeps no spatial outbound queue.
@@ -410,11 +445,11 @@ async fn commit_overlay_clears<S: StorageEngine>(
         storage: Arc::clone(&engine.storage),
         registry: Arc::clone(&engine.fts_state.commits),
         writes,
-        publication: (spatial, sparse),
+        publication: (vectors, (spatial, sparse)),
         #[cfg(not(target_arch = "wasm32"))]
         queues: spatial_queues,
-        guards: Vec::new(),
+        guards,
     }
-    .execute()
+    .execute_admitted(permit)
     .await
 }

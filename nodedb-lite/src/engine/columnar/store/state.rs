@@ -106,11 +106,12 @@ impl CollectionState {
     /// The ordinal below which maintenance purges the collection's history.
     ///
     /// A collection that is not bitemporal keeps no history: it purges at
-    /// the current ordinal. A bitemporal collection keeps its whole history,
-    /// as Origin keeps it for a collection with no audit window. Lite has no
-    /// audit window on a columnar collection, so `None`.
-    pub(in crate::engine::columnar) fn purge_horizon(&self) -> Option<i64> {
-        (!self.bitemporal).then(crate::runtime::system_ordinal_now)
+    /// `snapshot_horizon`, the store's snapshot horizon. A bitemporal
+    /// collection keeps its whole history, as Origin keeps it for a
+    /// collection with no audit window. Lite has no audit window on a
+    /// columnar collection, so `None`.
+    pub(in crate::engine::columnar) fn purge_horizon(&self, snapshot_horizon: i64) -> Option<i64> {
+        (!self.bitemporal).then_some(snapshot_horizon)
     }
 
     /// The live segment list, for persistence.

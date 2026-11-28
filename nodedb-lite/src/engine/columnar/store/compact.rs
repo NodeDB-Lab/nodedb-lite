@@ -6,6 +6,7 @@ use super::segments::{
     columnar_err_to_lite, load_segment_bytes, remove_segment_bytes, store_segment_bytes,
 };
 use super::state::{CollectionState, ColumnarEngine, SegmentMeta};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 use nodedb_columnar::pk_index::RowLocation;
@@ -23,8 +24,17 @@ pub struct MaintenanceOutcome {
 impl<S: StorageEngine> ColumnarEngine<S> {
     /// Flush due rows, purge expired versions, and compact the retained segments.
     pub async fn maintain(&self, collection: &str) -> Result<MaintenanceOutcome, LiteError> {
-        let flushed = self.flush_if_due(collection).await?;
-        let (purged, compacted) = self.purge_and_compact(collection, None).await?;
+        self.maintain_admitted(collection, None).await
+    }
+
+    /// [`Self::maintain`] whose commits run under `permit`, when one is given.
+    pub(crate) async fn maintain_admitted(
+        &self,
+        collection: &str,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<MaintenanceOutcome, LiteError> {
+        let flushed = self.flush_if_due_admitted(collection, permit).await?;
+        let (purged, compacted) = self.purge_and_compact(collection, None, permit).await?;
         Ok(MaintenanceOutcome {
             flushed,
             purged,
@@ -34,16 +44,20 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
     /// Purge expired history and compact retained segments.
     pub async fn try_compact_collection(&self, collection: &str) -> Result<bool, LiteError> {
-        Ok(self.purge_and_compact(collection, None).await?.1 > 0)
+        Ok(self.purge_and_compact(collection, None, None).await?.1 > 0)
     }
 
     /// Remove history that ends at or below `horizon`, retaining its visible version.
+    /// An open snapshot pin lowers `horizon` to the store's snapshot horizon.
     pub async fn purge_versions_below(
         &self,
         collection: &str,
         horizon: i64,
     ) -> Result<u64, LiteError> {
-        Ok(self.purge_and_compact(collection, Some(horizon)).await?.0)
+        Ok(self
+            .purge_and_compact(collection, Some(horizon), None)
+            .await?
+            .0)
     }
 
     /// Apply audit retention only to collections with bitemporal tracking.
@@ -52,6 +66,17 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         collection: &str,
         horizon: i64,
     ) -> Result<u64, LiteError> {
+        self.purge_bitemporal_before_admitted(collection, horizon, None)
+            .await
+    }
+
+    /// [`Self::purge_bitemporal_before`] that commits under `permit`, when one is given.
+    pub(crate) async fn purge_bitemporal_before_admitted(
+        &self,
+        collection: &str,
+        horizon: i64,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<u64, LiteError> {
         let bitemporal = {
             let state = self.lookup(collection)?;
             Self::lock_state(&state)?.bitemporal
@@ -59,16 +84,25 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         if !bitemporal {
             return Ok(0);
         }
-        self.purge_versions_below(collection, horizon).await
+        Ok(self
+            .purge_and_compact(collection, Some(horizon), permit)
+            .await?
+            .0)
     }
 
     async fn purge_and_compact(
         &self,
         collection: &str,
         horizon: Option<i64>,
+        permit: Option<&TextMutationPermit>,
     ) -> Result<(u64, u64), LiteError> {
-        let mut prepared = self.prepare_mutation(collection).await?;
-        let horizon = horizon.or_else(|| prepared.candidate.purge_horizon());
+        let mut prepared = self.prepare_mutation_admitted(collection, permit).await?;
+        // An open snapshot pin holds every purge, a requested audit cutoff included.
+        let snapshot_horizon = self.commits.snapshots.horizon();
+        let horizon = match horizon {
+            Some(cutoff) => Some(cutoff.min(snapshot_horizon)),
+            None => prepared.candidate.purge_horizon(snapshot_horizon),
+        };
         let purged = horizon.map_or(0, |horizon| {
             prepared.candidate.mutation.purge_versions_below(horizon) as u64
         });
@@ -118,10 +152,19 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     /// included: each segment that holds one is rewritten without it.
     ///
     /// The memtable flushes first, so every version sits in a segment.
-    /// Delete the live row first. Returns the rows erased.
-    pub(crate) async fn erase_key(&self, collection: &str, pk: &Value) -> Result<u64, LiteError> {
-        self.flush_collection(collection).await?;
-        let mut prepared = self.prepare_mutation(collection).await?;
+    /// Delete the live row first. Returns the rows erased. Both commits run
+    /// under `permit`.
+    pub(crate) async fn erase_key(
+        &self,
+        collection: &str,
+        pk: &Value,
+        permit: &TextMutationPermit,
+    ) -> Result<u64, LiteError> {
+        self.flush_collection_admitted(collection, Some(permit))
+            .await?;
+        let mut prepared = self
+            .prepare_mutation_admitted(collection, Some(permit))
+            .await?;
         let pk_bytes = nodedb_columnar::pk_index::encode_pk(pk);
         let state = &mut prepared.candidate;
         let mut rows: Vec<RowLocation> = state.mutation.version_chains().get(&pk_bytes).to_vec();
@@ -241,5 +284,77 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nodedb_types::Value;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema};
+
+    use super::super::segment_test_storage::SegmentFaultStorage;
+    use super::super::state::ColumnarEngine;
+    use crate::query::engine::{test_governor, test_scoped_memory};
+    use crate::storage::publish_hook::CommitId;
+
+    /// A row in stored order: `_ts_system`, `_ts_valid_from`, `_ts_valid_until`, `id`, `amount`.
+    fn row(stamp: i64, amount: i64) -> Vec<Value> {
+        vec![
+            Value::Integer(stamp),
+            Value::Integer(25),
+            Value::Integer(50),
+            Value::Integer(1),
+            Value::Integer(amount),
+        ]
+    }
+
+    /// An open pin lowers an audit cutoff to the snapshot horizon. The cutoff holds once the pin drops.
+    #[tokio::test]
+    async fn an_open_pin_clamps_the_audit_purge() {
+        let storage = Arc::new(SegmentFaultStorage::open().await);
+        let governor = test_governor();
+        let engine = ColumnarEngine::new(
+            Arc::clone(&storage),
+            test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar),
+        );
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::required("amount", ColumnType::Int64),
+        ])
+        .expect("schema");
+        engine
+            .create_collection("c", schema, ColumnarProfile::Plain, true)
+            .await
+            .expect("collection");
+
+        let snapshots = Arc::clone(&engine.commits.snapshots);
+        let base = snapshots.horizon();
+        engine
+            .insert("c", &row(base - 1_000, 3), base - 1_000)
+            .await
+            .expect("row");
+        engine.flush_collection("c").await.expect("flush");
+        let pin = snapshots.capture(CommitId::new(1));
+        assert_eq!(pin.cut.ordinal, base);
+        engine
+            .delete("c", &Value::Integer(1), base + 100)
+            .await
+            .expect("delete");
+        snapshots.publish_ordinal(base + 100);
+
+        let held = engine
+            .purge_bitemporal_before("c", i64::MAX)
+            .await
+            .expect("purge");
+        assert_eq!(held, 0, "the pin reads the version the delete ended");
+
+        drop(pin);
+        let purged = engine
+            .purge_bitemporal_before("c", i64::MAX)
+            .await
+            .expect("purge");
+        assert_eq!(purged, 1);
     }
 }

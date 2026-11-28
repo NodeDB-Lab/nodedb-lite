@@ -124,7 +124,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await?;
             let writes = sparse.take_writes();
             self.columnar
-                .drop_collection_with(name, writes, sparse)
+                .drop_collection_with(name, writes, sparse, Some(guard.permit()))
                 .await?;
             self.remove_engine_collection_meta(name).await
         }

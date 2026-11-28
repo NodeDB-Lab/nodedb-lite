@@ -73,15 +73,27 @@ pub async fn handle_temporal_purge_document_strict<S: StorageEngine>(
 /// and returns `rows_affected: 0`.
 pub async fn handle_temporal_purge_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    tenant_id: u64,
+    collection: &str,
+    cutoff_system_ms: i64,
+) -> Result<QueryResult, LiteError> {
+    purge_columnar_admitted(engine, None, tenant_id, collection, cutoff_system_ms).await
+}
+
+/// [`handle_temporal_purge_columnar`] under `permit`, the caller's write admission.
+pub(crate) async fn purge_columnar_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
     _tenant_id: u64,
     collection: &str,
     cutoff_system_ms: i64,
 ) -> Result<QueryResult, LiteError> {
     let rows_affected = engine
         .columnar
-        .purge_bitemporal_before(
+        .purge_bitemporal_before_admitted(
             collection,
             nodedb_types::ms_to_ordinal_upper(cutoff_system_ms),
+            permit,
         )
         .await?;
 
@@ -181,6 +193,17 @@ pub async fn handle_enforce_timeseries_retention<S: StorageEngine>(
     max_age_ms: i64,
     decided_ms: i64,
 ) -> Result<QueryResult, LiteError> {
+    enforce_retention_admitted(engine, None, collection, max_age_ms, decided_ms).await
+}
+
+/// [`handle_enforce_timeseries_retention`] under `permit`, the caller's write admission.
+pub(crate) async fn enforce_retention_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
+    collection: &str,
+    max_age_ms: i64,
+    decided_ms: i64,
+) -> Result<QueryResult, LiteError> {
     let cutoff_ms = decided_ms.saturating_sub(max_age_ms);
     let dropped = {
         let mut prepared =
@@ -197,6 +220,7 @@ pub async fn handle_enforce_timeseries_retention<S: StorageEngine>(
                 #[cfg(not(target_arch = "wasm32"))]
                 Vec::new(),
                 std::sync::Arc::clone(&engine.governor),
+                permit,
             )
             .await?;
         dropped

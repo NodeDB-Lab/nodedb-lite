@@ -416,6 +416,7 @@ async fn physical_composite_duplicates_leave_the_batch_unchanged() {
     };
     let error = insert(
         &engine,
+        None,
         "physical_keys",
         params(payload, ColumnarInsertIntent::InsertUnique),
     )
@@ -435,6 +436,7 @@ async fn physical_composite_duplicates_leave_the_batch_unchanged() {
     );
     let (result, rows) = insert(
         &engine,
+        None,
         "physical_keys",
         params(payload, ColumnarInsertIntent::InsertIfAbsent),
     )
@@ -445,6 +447,7 @@ async fn physical_composite_duplicates_leave_the_batch_unchanged() {
     let invalid = br#"[{"tenant":2,"id":1,"value":"valid"},{"tenant":2,"id":2,"value":null}]"#;
     insert(
         &engine,
+        None,
         "physical_keys",
         params(invalid, ColumnarInsertIntent::InsertUnique),
     )
@@ -494,6 +497,7 @@ async fn physical_skip_preserves_payload_row_stamp() {
         .expect("seed");
     let (result, written) = insert(
         &engine,
+        None,
         "stamped",
         InsertParams {
             payload: br#"[{"id":"a"},{"id":"b"}]"#,

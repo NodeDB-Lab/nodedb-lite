@@ -101,9 +101,37 @@ impl TaskRegistry {
         self.lock().push(Registered { kind, stop, handle });
     }
 
-    /// Whether a task of `kind` is registered.
+    /// Spawn a task of `kind` unless a live one is registered, and record it.
+    ///
+    /// `spawn` receives the task's stop signal and returns its handle. It
+    /// runs under the registry lock, so two concurrent starts spawn one task.
+    /// A registered task of `kind` that has finished is dropped first, so it
+    /// does not block a restart.
+    ///
+    /// Returns `false`, and spawns nothing, when a live task of `kind` runs.
+    pub fn start_unique(
+        &self,
+        kind: TaskKind,
+        spawn: impl FnOnce(StopSignal) -> TaskHandle,
+    ) -> bool {
+        let mut tasks = self.lock();
+        tasks.retain(|task| task.kind != kind || !task.handle.is_finished());
+        if tasks.iter().any(|task| task.kind == kind) {
+            return false;
+        }
+        let (stop, signal) = Self::signal();
+        let handle = spawn(signal);
+        tasks.push(Registered { kind, stop, handle });
+        true
+    }
+
+    /// Whether a live task of `kind` is registered.
+    ///
+    /// A registered task that has finished does not count.
     pub fn has(&self, kind: TaskKind) -> bool {
-        self.lock().iter().any(|task| task.kind == kind)
+        self.lock()
+            .iter()
+            .any(|task| task.kind == kind && !task.handle.is_finished())
     }
 
     /// Stop every task of `kind` and wait for it to wind down.
@@ -217,6 +245,47 @@ mod tests {
         // Nothing of that kind is left to stop.
         assert!(!registry.stop(TaskKind::Sync).await);
 
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn start_unique_refuses_a_second_live_task() {
+        let registry = TaskRegistry::default();
+        let spawn = |mut signal: StopSignal| {
+            crate::runtime::spawn(async move {
+                signal.stopped().await;
+            })
+        };
+        assert!(registry.start_unique(TaskKind::AutoCompact, spawn));
+        assert!(!registry.start_unique(TaskKind::AutoCompact, spawn));
+        assert!(registry.start_unique(TaskKind::AutoFlush, spawn));
+
+        assert!(registry.stop(TaskKind::AutoCompact).await);
+        assert!(registry.start_unique(TaskKind::AutoCompact, spawn));
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_does_not_block_a_restart() {
+        let registry = TaskRegistry::default();
+        assert!(registry.start_unique(TaskKind::AutoCompact, |_signal| {
+            crate::runtime::spawn(async {})
+        }));
+        // The task returns at once. Wait for its handle to report it.
+        tokio::time::timeout(TASK_STOP_TIMEOUT, async {
+            while registry.has(TaskKind::AutoCompact) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the empty task finishes");
+
+        assert!(registry.start_unique(TaskKind::AutoCompact, |mut signal| {
+            crate::runtime::spawn(async move {
+                signal.stopped().await;
+            })
+        }));
+        assert!(registry.has(TaskKind::AutoCompact));
         registry.shutdown().await;
     }
 

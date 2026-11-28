@@ -161,7 +161,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// history version takes the interval the upsert names.
     ///
     /// Neither write reaches the outbound queue: the write came FROM Origin,
-    /// so pushing it back would echo it into a loop.
+    /// so pushing it back echoes it into a loop.
     pub async fn apply_remote_row(
         &self,
         collection: &str,
@@ -292,9 +292,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// pending deltas, and receives shape updates, reconnecting on its own.
     ///
     /// Returns immediately — the sync runs in the background. Returns `None`
-    /// when sync is already running on this database: a second loop would
-    /// push the same deltas twice, and the first would no longer be the one
-    /// [`stop_sync`](Self::stop_sync) stops.
+    /// when sync is already running on this database. A second loop pushes
+    /// the same deltas twice, and [`stop_sync`](Self::stop_sync) stops only
+    /// one of the two.
     ///
     /// A read-only database refuses with [`LiteError::ReadOnly`]: sync
     /// applies Origin's writes to the store.
@@ -311,28 +311,26 @@ impl<S: StorageEngine> NodeDbLite<S> {
         config: crate::sync::SyncConfig,
     ) -> NodeDbResult<Option<Arc<crate::sync::SyncClient>>> {
         self.require_writable("start_sync")?;
-        if self.tasks.has(crate::tasks::TaskKind::Sync) {
-            return Ok(None);
-        }
 
         let client = Arc::new(crate::sync::SyncClient::new(config));
         let delegate: Arc<dyn crate::sync::SyncDelegate> = Arc::clone(self) as _;
         let client_clone = Arc::clone(&client);
-        let (stop_tx, mut stop) = crate::tasks::TaskRegistry::signal();
-        let handle = crate::runtime::spawn(async move {
-            // `run_sync_loop` reconnects forever and has no exit of its own,
-            // so the stop signal is what ends it. Racing the two cancels the
-            // loop at its current await point, which is why the transport
-            // aborts its own children on drop rather than relying on the
-            // normal return path.
-            tokio::select! {
-                _ = crate::sync::run_sync_loop(client_clone, delegate) => {}
-                _ = stop.stopped() => {}
-            }
-        });
-        self.tasks
-            .track(crate::tasks::TaskKind::Sync, stop_tx, handle);
-        Ok(Some(client))
+        let started = self
+            .tasks
+            .start_unique(crate::tasks::TaskKind::Sync, move |mut stop| {
+                crate::runtime::spawn(async move {
+                    // `run_sync_loop` reconnects forever and has no exit of its
+                    // own, so the stop signal is what ends it. Racing the two
+                    // cancels the loop at its current await point, which is
+                    // why the transport aborts its own children on drop rather
+                    // than relying on the normal return path.
+                    tokio::select! {
+                        _ = crate::sync::run_sync_loop(client_clone, delegate) => {}
+                        _ = stop.stopped() => {}
+                    }
+                })
+            });
+        Ok(started.then_some(client))
     }
 
     /// Stop background sync, leaving the database open and usable.

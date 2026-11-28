@@ -41,7 +41,7 @@ mod tests {
     use nodedb_client::NodeDb;
 
     use super::*;
-    use crate::storage::pinned_read::{SharedPin, SnapshotCut};
+    use crate::storage::pinned_read::SharedPin;
     use crate::storage::snapshot_scope::with_snapshot_scope;
     use crate::{NodeDbLite, PagedbStorageMem};
 
@@ -58,7 +58,7 @@ mod tests {
         .unwrap();
         let pin = SharedPin::new(
             db.storage
-                .begin_snapshot_read(SnapshotCut::at)
+                .begin_snapshot_read(&db.fts_state.commits.snapshots)
                 .await
                 .unwrap(),
         );

@@ -6,6 +6,7 @@ use super::lifecycle::{META_COLUMNAR_COLLECTIONS, META_COLUMNAR_SCHEMA_PREFIX};
 use super::persist;
 use super::segments::{columnar_err_to_lite, remove_segment_bytes};
 use super::state::{CollectionMap, CollectionState, ColumnarEngine};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::publish_hook::CommitId;
@@ -43,6 +44,19 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         schema: ColumnarSchema,
         profile: ColumnarProfile,
         bitemporal: bool,
+    ) -> Result<(), LiteError> {
+        self.create_collection_admitted(name, schema, profile, bitemporal, None)
+            .await
+    }
+
+    /// [`Self::create_collection`] that commits under `permit`, when one is given.
+    pub(crate) async fn create_collection_admitted(
+        &self,
+        name: &str,
+        schema: ColumnarSchema,
+        profile: ColumnarProfile,
+        bitemporal: bool,
+        permit: Option<&TextMutationPermit>,
     ) -> Result<(), LiteError> {
         let schema = super::reserved_cells::with_audit_columns(schema, bitemporal)?;
         self.commits.check_available()?;
@@ -124,23 +138,35 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             queues: Vec::new(),
             guards: Vec::new(),
         }
-        .execute()
+        .execute_under(permit)
         .await
     }
 
     /// Drop a collection after its durable catalog removal commits.
     pub async fn drop_collection(&self, name: &str) -> Result<(), LiteError> {
-        self.drop_collection_with(name, Vec::new(), ()).await
+        self.drop_collection_admitted(name, None).await
+    }
+
+    /// [`Self::drop_collection`] that commits under `permit`, when one is given.
+    pub(crate) async fn drop_collection_admitted(
+        &self,
+        name: &str,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<(), LiteError> {
+        self.drop_collection_with(name, Vec::new(), (), permit)
+            .await
     }
 
     /// [`Self::drop_collection`] with `extra_writes` in the catalog
     /// removal's batch. `publication` publishes after the catalog once the
-    /// batch commits.
+    /// batch commits. Under `permit`, the batch holds the caller's write
+    /// admission until it resolves and publishes its draws.
     pub(crate) async fn drop_collection_with<P: PreparedSourcePublication>(
         &self,
         name: &str,
         extra_writes: Vec<WriteOp>,
         publication: P,
+        permit: Option<&TextMutationPermit>,
     ) -> Result<(), LiteError> {
         let catalog_lease = Arc::new(self.catalog_lease().await?);
         let collection_lease = self.preparation_lease(name).await?;
@@ -194,7 +220,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             queues: Vec::new(),
             guards: Vec::new(),
         }
-        .execute()
+        .execute_under(permit)
         .await?;
         for segment in segments {
             remove_segment_bytes(self.storage.as_ref(), name, segment.blob_id).await?;

@@ -456,7 +456,10 @@ impl HistoryWrite {
                 source.chain_finalizer(after);
                 source.execute().await
             }
-            None => expose_at_empty_commit(&*engine.storage, after).await,
+            None => {
+                let draws = std::sync::Arc::clone(self.permit.draws());
+                expose_at_empty_commit(&*engine.storage, after, draws).await
+            }
         }
     }
 

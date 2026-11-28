@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::txn::graph::StagedLabels;
 use crate::storage::engine::StorageEngine;
@@ -27,20 +28,22 @@ pub(crate) async fn write_node_labels<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
     change: StagedLabels,
 ) -> Result<(), LiteError> {
-    if handles.permit.is_some() {
-        return write_admitted(handles, change).await;
+    if let Some(permit) = handles.permit {
+        return write_admitted(handles, permit, change).await;
     }
     let guard = handles.admission.admit_mutation().await?;
     let handles = EdgeUnitHandles {
         permit: Some(guard.permit()),
         ..handles
     };
-    let result = write_admitted(handles, change).await;
+    let result = write_admitted(handles, guard.permit(), change).await;
     guard.finish(result)
 }
 
+/// Commit `change` under `permit`. The commit task holds the admission until the batch resolves.
 async fn write_admitted<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
+    permit: &TextMutationPermit,
     change: StagedLabels,
 ) -> Result<(), LiteError> {
     handles
@@ -68,6 +71,6 @@ async fn write_admitted<S: StorageEngine>(
         queues: Vec::new(),
         guards: Vec::new(),
     }
-    .execute()
+    .execute_admitted(permit)
     .await
 }

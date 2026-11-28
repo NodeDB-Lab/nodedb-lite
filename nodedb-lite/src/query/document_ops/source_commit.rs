@@ -276,6 +276,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
                 indexes: Arc::clone(&self.indexes),
                 derived: std::mem::take(&mut self.derived),
                 finalizer: self.finalizer.take(),
+                draws: Arc::clone(self.permit.draws()),
             });
             let outcome = receipt
                 .persist_published(&*self.storage, &self.writes, &mut hook)

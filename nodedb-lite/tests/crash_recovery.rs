@@ -182,18 +182,16 @@ async fn columnar_delete_bitmap_persists() {
         .unwrap();
 
     // Delete a row — marks in delete bitmap.
-    {
-        let columnar = db.columnar_engine();
-        let deleted = columnar
-            .delete(
-                "items",
-                &Value::Integer(2),
-                nodedb_lite::runtime::system_ordinal_now(),
-            )
-            .await
-            .unwrap();
-        assert!(deleted);
-    }
+    let deleted = db
+        .columnar_delete("items", &Value::Integer(2))
+        .await
+        .unwrap();
+    assert!(deleted);
+    let again = db
+        .columnar_delete("items", &Value::Integer(2))
+        .await
+        .unwrap();
+    assert!(!again, "a deleted row has no current row to end");
 
     // Verify the delete was tracked.
     let columnar = db.columnar_engine();
@@ -235,18 +233,12 @@ async fn compaction_produces_valid_segment() {
         .unwrap();
 
     // Delete 50% of rows to trigger compaction threshold.
-    {
-        let columnar = db.columnar_engine();
-        for i in 0..10 {
-            columnar
-                .delete(
-                    "orders",
-                    &Value::Integer(i),
-                    nodedb_lite::runtime::system_ordinal_now(),
-                )
+    for i in 0..10 {
+        assert!(
+            db.columnar_delete("orders", &Value::Integer(i))
                 .await
-                .unwrap();
-        }
+                .unwrap()
+        );
     }
 
     // Run compaction.

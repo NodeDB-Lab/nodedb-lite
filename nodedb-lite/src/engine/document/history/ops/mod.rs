@@ -22,4 +22,6 @@ pub(crate) use current_page::current_document_page;
 pub use flags::{is_bitemporal, set_bitemporal};
 pub use read::{scan_live_documents, versioned_get_as_of, versioned_get_current};
 pub(crate) use version_page::document_version_page;
-pub use write::{VersionWrite, versioned_put, versioned_tombstone, write_versions};
+pub use write::VersionWrite;
+#[cfg(test)]
+pub(crate) use write::{versioned_put, versioned_tombstone};

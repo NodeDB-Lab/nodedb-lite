@@ -5,6 +5,8 @@
 
 pub mod key;
 pub mod ops;
+#[cfg(test)]
+mod storage_tests;
 mod validation;
 pub mod value;
 pub use validation::validate_storage_keys;

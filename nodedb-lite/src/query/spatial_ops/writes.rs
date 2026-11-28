@@ -86,7 +86,7 @@ pub(crate) async fn write_spatial<S: StorageEngine>(
     let mut mutation = PreparedSpatialMutation::new(engine.spatial_handles(), ordinal);
     mutation.stage(steps.clone())?;
     let queues = engine.spatial_outbound_batches(&steps).await?;
-    commit_spatial(engine, mutation, queues).await
+    commit_spatial(engine, permit, mutation, queues).await
 }
 
 /// The prepared clear of one collection: its R-tree change and the
@@ -111,10 +111,11 @@ pub(crate) async fn prepare_clear<S: StorageEngine>(
     Ok(PreparedClear { mutation, queues })
 }
 
-/// Commit `mutation` and `queues` in one source batch. The live R-trees
-/// take the mutation once the batch commits.
+/// Commit `mutation` and `queues` in one source batch under `permit`. The
+/// live R-trees take the mutation once the batch commits.
 pub(crate) async fn commit_spatial<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
     mut mutation: PreparedSpatialMutation,
     queues: Vec<SpatialQueue<S>>,
 ) -> Result<(), LiteError> {
@@ -134,7 +135,7 @@ pub(crate) async fn commit_spatial<S: StorageEngine>(
         queues,
         guards: Vec::new(),
     }
-    .execute()
+    .execute_admitted(permit)
     .await
 }
 

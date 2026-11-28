@@ -139,6 +139,7 @@ pub(crate) async fn kv_drop_collection<S: StorageEngine>(
             collection,
             || kv_row_deletes(storage, collection),
             (),
+            None,
         )
         .await
 }

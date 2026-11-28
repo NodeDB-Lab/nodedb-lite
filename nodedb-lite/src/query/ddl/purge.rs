@@ -47,14 +47,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // The R-tree entries and their source rows clear in the batch that
         // removes the collection's rows, or with its metadata when no engine
         // holds rows. A purge stages no delete for Origin, so the clear has
-        // no sync push.
-        let mut spatial = PreparedSpatialMutation::new(
-            self.spatial_handles(),
-            crate::runtime::next_system_ordinal(permit.ordinal_admission()),
-        );
-        drop(spatial.clear(self.storage.as_ref(), name).await?);
-        let mut spatial = Some(spatial);
+        // no sync push. The clear draws its ordinal right before the batch
+        // that carries it, so no earlier commit publishes that ordinal.
+        let mut spatial_staged = false;
         if self.strict.schema(name).is_some() {
+            let mut rows_spatial = Some(self.stage_spatial_clear(permit, name).await?);
+            spatial_staged = true;
             // The rows and every vector bucket of the collection commit in one batch.
             // The vector lease comes before the index DDL lock, as every vector source takes it.
             let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
@@ -66,7 +64,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             )
             .await?;
             let (vector_writes, publication, lease) = vectors.into_parts();
-            let mut rows_spatial = spatial.take();
             let spatial_writes = match rows_spatial.as_mut() {
                 Some(mutation) => mutation.take_writes()?,
                 None => Vec::new(),
@@ -91,6 +88,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                             ForgetStrictCollection::new(&self.strict, name),
                         ),
                     ),
+                    Some(Arc::clone(permit.draws())),
                 )
                 .await;
             drop(lease);
@@ -98,14 +96,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             vectors_cleared = true;
         }
         if self.columnar.schema(name)?.is_some() {
-            match spatial.take() {
-                Some(mut mutation) => {
-                    let writes = mutation.take_writes()?;
-                    self.columnar
-                        .drop_collection_with(name, writes, mutation)
-                        .await?;
-                }
-                None => self.columnar.drop_collection(name).await?,
+            if spatial_staged {
+                self.columnar
+                    .drop_collection_admitted(name, Some(permit))
+                    .await?;
+            } else {
+                let mut mutation = self.stage_spatial_clear(permit, name).await?;
+                spatial_staged = true;
+                let writes = mutation.take_writes()?;
+                self.columnar
+                    .drop_collection_with(name, writes, mutation, Some(permit))
+                    .await?;
             }
             self.remove_engine_collection_meta(name).await?;
         }
@@ -114,12 +115,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map_err(|_| LiteError::LockPoisoned)?
             .truncate_collection(name);
         if !vectors_cleared {
-            crate::query::physical_visitor::clear_collection_indexes(
-                self,
-                permit.ordinal_admission(),
-                name,
-            )
-            .await?;
+            crate::query::physical_visitor::clear_collection_indexes(self, permit, name).await?;
         }
         crate::query::kv_ops::indexes::kv_drop_collection(self, name).await?;
         // The edge gate keeps every label write of the collection out until
@@ -154,6 +150,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let mut sparse =
             PreparedSparseClear::prepare(&self.sparse_state, self.storage.as_ref(), &[name])
                 .await?;
+        let spatial = if spatial_staged {
+            None
+        } else {
+            Some(self.stage_spatial_clear(permit, name).await?)
+        };
         let spatial = match spatial {
             Some(mut mutation) if !mutation.is_empty() => {
                 metadata.extend(mutation.take_writes()?);
@@ -174,7 +175,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 queues: Vec::new(),
                 guards: Vec::new(),
             }
-            .execute()
+            .execute_admitted(permit)
             .await?;
         }
         // The CSR and its node labels leave once their source rows are gone.
@@ -183,5 +184,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map_err(|_| LiteError::LockPoisoned)?
             .remove(name);
         Ok(())
+    }
+
+    /// Stage the clear of every R-tree entry `name` holds, at an ordinal drawn under `permit`.
+    async fn stage_spatial_clear(
+        &self,
+        permit: &TextMutationPermit,
+        name: &str,
+    ) -> Result<PreparedSpatialMutation, LiteError> {
+        let mut spatial = PreparedSpatialMutation::new(
+            self.spatial_handles(),
+            crate::runtime::next_system_ordinal(permit.ordinal_admission()),
+        );
+        drop(spatial.clear(self.storage.as_ref(), name).await?);
+        Ok(spatial)
     }
 }

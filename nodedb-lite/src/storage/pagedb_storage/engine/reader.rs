@@ -55,8 +55,9 @@ mod tests {
 
     use crate::storage::engine::{KvPair, StorageEngine, WriteOp};
     use crate::storage::pagedb_storage::types::PagedbStorage;
-    use crate::storage::pinned_read::{PinnedRead, SharedPin, SnapshotCut};
+    use crate::storage::pinned_read::{PinnedRead, SharedPin};
     use crate::storage::publish_hook::CommitId;
+    use crate::storage::snapshot::SnapshotCore;
     use crate::storage::snapshot_scope::{unscoped, with_snapshot_scope};
 
     const NS: Namespace = Namespace::Meta;
@@ -86,7 +87,11 @@ mod tests {
         s.batch_write(&[put(b"k", b"v1"), put(b"d", b"gone")])
             .await
             .unwrap();
-        let pin = SharedPin::new(s.begin_snapshot_read(SnapshotCut::at).await.unwrap());
+        let pin = SharedPin::new(
+            s.begin_snapshot_read(&SnapshotCore::for_tests())
+                .await
+                .unwrap(),
+        );
         (s, pin)
     }
 
@@ -203,7 +208,9 @@ mod tests {
         })
         .await;
 
-        let unpinned = SharedPin::new(PinnedRead::unpinned(SnapshotCut::at(CommitId::new(1))));
+        let unpinned = SharedPin::new(PinnedRead::unpinned(
+            SnapshotCore::for_tests().capture(CommitId::new(1)),
+        ));
         with_snapshot_scope(unpinned, async {
             a.put(NS, b"k", b"v3").await.unwrap();
             assert_eq!(a.get(NS, b"k").await.unwrap(), Some(b"v3".to_vec()));

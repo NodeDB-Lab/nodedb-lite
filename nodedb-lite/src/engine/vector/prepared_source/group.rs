@@ -3,7 +3,7 @@
 use super::{PreparedVectorSource, VectorPreparationLease, VectorSourceMutation};
 use crate::{
     engine::{
-        fts::critical::CriticalCommits,
+        fts::{coordinator::TextMutationPermit, critical::CriticalCommits},
         vector::{VectorIndexKey, VectorState},
     },
     error::LiteError,
@@ -99,8 +99,20 @@ impl<S: StorageEngine> PreparedVectorGroup<S> {
         (self.writes, self.sources, self.lease)
     }
 
-    /// Commit the group alone in one batch, then change each live graph in place.
-    pub(crate) async fn commit(self, registry: Arc<CriticalCommits>) -> Result<(), LiteError> {
+    /// Whether the group prepared no source.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
+
+    /// Commit the group alone in one batch under `permit`, then change each live graph in place.
+    ///
+    /// The commit publishes every ordinal drawn under `permit` so far.
+    /// The caller draws no ordinal for a later commit before this one.
+    pub(crate) async fn commit(
+        self,
+        registry: Arc<CriticalCommits>,
+        permit: &TextMutationPermit,
+    ) -> Result<(), LiteError> {
         if self.sources.is_empty() {
             return Ok(());
         }
@@ -115,7 +127,7 @@ impl<S: StorageEngine> PreparedVectorGroup<S> {
             queues: Vec::new(),
             guards: vec![Box::new(lease)],
         }
-        .execute()
+        .execute_admitted(permit)
         .await
     }
 }

@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use nodedb_types::value::Value;
 
 use crate::engine::columnar::ColumnarEngine;
-use crate::engine::fts::ordinal_admission::OrdinalAdmission;
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -107,19 +107,22 @@ impl HtapBridge {
     }
 
     /// Replicate an INSERT from a source strict collection to all its
-    /// materialized columnar views. The replicated rows stamp an ordinal
-    /// drawn under `admission`, as do the deletes below.
+    /// materialized columnar views, one commit per view under `permit`. Each
+    /// view's row stamps an ordinal drawn right before its own commit, as do
+    /// the deletes below, so no commit publishes another view's ordinal.
     pub(crate) async fn replicate_insert<S: StorageEngine>(
         &self,
-        admission: OrdinalAdmission<'_>,
+        permit: &TextMutationPermit,
         source: &str,
         values: &[Value],
         columnar: &ColumnarEngine<S>,
     ) -> Result<(), LiteError> {
         let targets = self.views_for_source(source);
-        let stamp = crate::runtime::next_system_ordinal(admission);
         for target in targets {
-            columnar.insert(&target.target, values, stamp).await?;
+            let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+            columnar
+                .insert_admitted(&target.target, values, stamp, Some(permit))
+                .await?;
             let mut views = self.lock_views();
             if let Some(view) = views
                 .get_mut(source)
@@ -135,15 +138,23 @@ impl HtapBridge {
     /// Replicate a DELETE to each materialized view and return storage errors.
     pub(crate) async fn replicate_delete<S: StorageEngine>(
         &self,
-        admission: OrdinalAdmission<'_>,
+        permit: &TextMutationPermit,
         source: &str,
         pk: &Value,
         columnar: &ColumnarEngine<S>,
     ) -> Result<(), LiteError> {
         let targets = self.views_for_source(source);
-        let stamp = crate::runtime::next_system_ordinal(admission);
         for target in targets {
-            if columnar.delete(&target.target, pk, stamp).await? {
+            let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+            let removed = columnar
+                .delete_durable_batch_admitted(
+                    &target.target,
+                    vec![pk.clone()],
+                    stamp,
+                    Some(permit),
+                )
+                .await?;
+            if !removed.is_empty() {
                 let mut views = self.lock_views();
                 if let Some(view) = views
                     .get_mut(source)
@@ -160,17 +171,25 @@ impl HtapBridge {
     /// row and every stored version of it. Returns the view rows erased.
     pub(crate) async fn erase<S: StorageEngine>(
         &self,
-        admission: OrdinalAdmission<'_>,
+        permit: &TextMutationPermit,
         source: &str,
         pk: &Value,
         columnar: &ColumnarEngine<S>,
     ) -> Result<u64, LiteError> {
         let targets = self.views_for_source(source);
-        let stamp = crate::runtime::next_system_ordinal(admission);
         let mut erased = 0u64;
         for target in targets {
-            columnar.delete(&target.target, pk, stamp).await?;
-            erased = erased.saturating_add(columnar.erase_key(&target.target, pk).await?);
+            let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+            columnar
+                .delete_durable_batch_admitted(
+                    &target.target,
+                    vec![pk.clone()],
+                    stamp,
+                    Some(permit),
+                )
+                .await?;
+            let view_erased = columnar.erase_key(&target.target, pk, permit).await?;
+            erased = erased.saturating_add(view_erased);
         }
         Ok(erased)
     }
@@ -249,16 +268,15 @@ mod tests {
         let memory =
             crate::query::engine::test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar);
         let columnar = ColumnarEngine::new(storage, memory);
+        let fts = std::sync::Arc::new(crate::engine::fts::FtsState::new(std::sync::Arc::clone(
+            &governor,
+        )));
+        let permit = fts.admit_exclusive().await.expect("admit");
         let bridge = HtapBridge::new();
         bridge.register_view("source", "missing_target");
         assert!(
             bridge
-                .replicate_insert(
-                    OrdinalAdmission::for_tests(),
-                    "source",
-                    &[Value::Integer(1)],
-                    &columnar,
-                )
+                .replicate_insert(&permit, "source", &[Value::Integer(1)], &columnar,)
                 .await
                 .is_err()
         );
@@ -271,12 +289,7 @@ mod tests {
         );
         assert!(
             bridge
-                .replicate_delete(
-                    OrdinalAdmission::for_tests(),
-                    "source",
-                    &Value::Integer(1),
-                    &columnar,
-                )
+                .replicate_delete(&permit, "source", &Value::Integer(1), &columnar,)
                 .await
                 .is_err()
         );

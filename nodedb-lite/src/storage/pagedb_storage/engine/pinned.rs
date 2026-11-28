@@ -9,8 +9,8 @@ use pagedb::vfs::Vfs;
 
 use crate::error::LiteError;
 use crate::storage::pagedb_storage::types::PagedbStorage;
-use crate::storage::pinned_read::{PinnableTxn, PinnedRead, SnapshotCut};
-use crate::storage::publish_hook::CommitId;
+use crate::storage::pinned_read::{PinnableTxn, PinnedRead};
+use crate::storage::snapshot::SnapshotCore;
 
 impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     /// This store's identity.
@@ -20,32 +20,23 @@ impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
         Arc::as_ptr(&self.db).cast::<()>() as usize
     }
 
-    /// Pin a non-abortable reader at the latest published commit.
+    /// Pin a non-abortable reader at the latest published commit and capture its cut from `snapshots`.
     ///
-    /// `capture` runs inside pagedb reader admission, as `Db::begin_read_owned_with` describes.
-    pub(super) async fn begin_snapshot_read_rows<F>(
+    /// The capture runs inside pagedb reader admission, as `Db::begin_read_owned_with` describes.
+    /// It receives the commit the reader pins, so the cut names that commit.
+    pub(super) async fn begin_snapshot_read_rows(
         &self,
-        capture: F,
+        snapshots: &Arc<SnapshotCore>,
     ) -> Result<PinnedRead, LiteError>
     where
-        F: FnOnce(CommitId) -> SnapshotCut,
         OwnedReadTxn<V>: PinnableTxn,
     {
-        let (txn, cut) = self
+        let (txn, capture) = self
             .db
-            .begin_read_owned_with(true, capture)
+            .begin_read_owned_with(true, |commit| snapshots.capture(commit))
             .await
             .map_err(LiteError::from)?;
-        if cut.commit != txn.commit_id() {
-            return Err(LiteError::Storage {
-                detail: format!(
-                    "snapshot capture named commit {} for a reader pinned at commit {}: build the cut from the commit the capture receives",
-                    cut.commit.value(),
-                    txn.commit_id().value()
-                ),
-            });
-        }
-        Ok(PinnedRead::pinned(self.store_id(), txn, cut))
+        Ok(PinnedRead::pinned(self.store_id(), txn, capture))
     }
 
     /// The reader `pin` holds on this store.
@@ -68,8 +59,30 @@ mod tests {
     use crate::error::LiteError;
     use crate::storage::engine::{StorageEngine, WriteOp};
     use crate::storage::pagedb_storage::types::{PagedbStorage, lite_open_options};
-    use crate::storage::pinned_read::SnapshotCut;
-    use crate::storage::publish_hook::{CommitId, RecordedHook};
+    use std::sync::Arc;
+
+    use crate::storage::publish_hook::{CommitId, PublishHook, RecordedHook};
+    use crate::storage::snapshot::{OrdinalDraws, SnapshotCore};
+
+    /// Runs no in-memory work and publishes the draws it carries.
+    struct DrawsHook {
+        draws: Arc<OrdinalDraws>,
+        ran: bool,
+    }
+
+    impl PublishHook for DrawsHook {
+        fn at_publish(&mut self, _commit: CommitId) {
+            self.ran = true;
+        }
+
+        fn ran(&self) -> bool {
+            self.ran
+        }
+
+        fn draws(&self) -> Option<&OrdinalDraws> {
+            Some(&self.draws)
+        }
+    }
 
     async fn make_storage() -> PagedbStorage<MemVfs> {
         PagedbStorage::open_in_memory().await.unwrap()
@@ -96,7 +109,10 @@ mod tests {
         s.batch_write(&[put(b"k", b"v1"), put(b"d", b"gone")])
             .await
             .unwrap();
-        let pin = s.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        let pin = s
+            .begin_snapshot_read(&SnapshotCore::for_tests())
+            .await
+            .unwrap();
         s.batch_write(&[put(b"k", b"v2"), put(b"k2", b"new"), delete(b"d")])
             .await
             .unwrap();
@@ -165,10 +181,12 @@ mod tests {
     async fn cut_commit_equals_the_pinned_txn_commit() {
         let s = make_storage().await;
         s.batch_write(&[put(b"k", b"v1")]).await.unwrap();
-        let pin = s.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        let snapshots = SnapshotCore::for_tests();
+        let pin = s.begin_snapshot_read(&snapshots).await.unwrap();
         assert_eq!(pin.commit(), s.db.latest_commit());
         assert_eq!(pin.commit(), s.pinned_txn(&pin).unwrap().commit_id());
         assert!(pin.cut().captured_at_ms > 0);
+        assert_eq!(snapshots.open_pins(), 1);
 
         let mut hook = RecordedHook::default();
         let later = s
@@ -178,11 +196,36 @@ mod tests {
             .unwrap();
         assert!(later > pin.commit());
         assert_eq!(pin.cut().commit, s.pinned_txn(&pin).unwrap().commit_id());
+        drop(pin);
+        assert_eq!(snapshots.open_pins(), 0);
+    }
 
-        let mismatched = s
-            .begin_snapshot_read(|_| SnapshotCut::at(CommitId::new(0)))
-            .await;
-        assert!(matches!(mismatched, Err(LiteError::Storage { .. })));
+    /// Draws reach a cut only through the publication point of a commit that carries them.
+    #[tokio::test]
+    async fn a_plain_commit_never_publishes_pending_draws() {
+        let s = make_storage().await;
+        let snapshots = Arc::new(SnapshotCore::starting_at(0));
+        let draws = Arc::new(OrdinalDraws::new(Arc::clone(&snapshots)));
+        draws.record(50);
+        s.batch_write(&[put(b"k", b"v")]).await.unwrap();
+        let before = s.begin_snapshot_read(&snapshots).await.unwrap();
+        assert_eq!(before.cut().ordinal, 0, "a plain commit publishes no draw");
+
+        let mut hook = DrawsHook {
+            draws: Arc::clone(&draws),
+            ran: false,
+        };
+        s.batch_write_published(&[put(b"k", b"w")], &mut hook)
+            .await
+            .unwrap();
+        assert!(hook.ran());
+        let after = s.begin_snapshot_read(&snapshots).await.unwrap();
+        assert_eq!(after.cut().ordinal, 50);
+        assert_eq!(snapshots.horizon(), 0, "the older pin holds the horizon");
+        drop(before);
+        assert_eq!(snapshots.horizon(), 50);
+        drop(after);
+        assert_eq!(snapshots.horizon(), 50);
     }
 
     /// Overwrite every key `rounds` times, so each commit defers the pages it replaces.
@@ -213,7 +256,10 @@ mod tests {
         let s = tight_store().await;
         assert_eq!(s.db.reader_stall_policy(), ReaderStallPolicy::Unbounded);
         churn(&s, 1).await.unwrap();
-        let pin = s.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        let pin = s
+            .begin_snapshot_read(&SnapshotCore::for_tests())
+            .await
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(30), churn(&s, 20))
             .await
             .unwrap()
@@ -230,7 +276,10 @@ mod tests {
             .db
             .set_reader_stall_policy(ReaderStallPolicy::AbortOldest);
         churn(&contrast, 1).await.unwrap();
-        let held = contrast.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        let held = contrast
+            .begin_snapshot_read(&SnapshotCore::for_tests())
+            .await
+            .unwrap();
         assert!(matches!(
             churn(&contrast, 20).await,
             Err(LiteError::Storage { .. })
@@ -243,7 +292,10 @@ mod tests {
         let a = make_storage().await;
         let b = make_storage().await;
         a.batch_write(&[put(b"k", b"a")]).await.unwrap();
-        let pin = a.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+        let pin = a
+            .begin_snapshot_read(&SnapshotCore::for_tests())
+            .await
+            .unwrap();
         assert!(matches!(
             b.get_in(&pin, Namespace::Meta, b"k").await,
             Err(LiteError::BadRequest { .. })
@@ -254,45 +306,63 @@ mod tests {
         ));
     }
 
-    /// Every capture sees the state its commit's `at_publish` stored.
+    /// Every capture pairs its commit with the ordinal that commit published, never a later one.
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn captures_never_see_a_commit_before_its_hook() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    async fn captures_pair_each_commit_with_its_published_ordinal() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        use crate::storage::publish_hook::PublishHook;
-
-        /// Stores each published commit id in a shared clock.
-        struct Clock {
-            published: Arc<AtomicU64>,
+        /// Records the ordinal each commit carried, then publishes it.
+        struct Round {
+            draws: Arc<OrdinalDraws>,
+            ordinal: i64,
+            carried: Arc<Mutex<BTreeMap<u64, i64>>>,
             ran: bool,
         }
 
-        impl PublishHook for Clock {
+        impl PublishHook for Round {
             fn at_publish(&mut self, commit: CommitId) {
-                self.published.store(commit.value(), Ordering::SeqCst);
+                self.carried
+                    .lock()
+                    .unwrap()
+                    .insert(commit.value(), self.ordinal);
                 self.ran = true;
             }
 
             fn ran(&self) -> bool {
                 self.ran
             }
+
+            fn draws(&self) -> Option<&OrdinalDraws> {
+                Some(&self.draws)
+            }
         }
 
-        const COMMITS: u64 = 200;
+        const COMMITS: i64 = 200;
         const READERS: usize = 2;
         let s = make_storage().await;
-        let published = Arc::new(AtomicU64::new(s.db.latest_commit().value()));
+        let snapshots = Arc::new(SnapshotCore::starting_at(0));
+        let carried = Arc::new(Mutex::new(BTreeMap::from([(
+            s.db.latest_commit().value(),
+            0,
+        )])));
         let done = Arc::new(AtomicBool::new(false));
 
         let writer_storage = s.clone();
-        let writer_published = Arc::clone(&published);
+        let writer_snapshots = Arc::clone(&snapshots);
+        let writer_carried = Arc::clone(&carried);
         let writer_done = Arc::clone(&done);
         let writer = tokio::spawn(async move {
             for round in 1..=COMMITS {
-                let mut hook = Clock {
-                    published: Arc::clone(&writer_published),
+                let draws = Arc::new(OrdinalDraws::new(Arc::clone(&writer_snapshots)));
+                let ordinal = round * 10;
+                draws.record(ordinal);
+                let mut hook = Round {
+                    draws,
+                    ordinal,
+                    carried: Arc::clone(&writer_carried),
                     ran: false,
                 };
                 writer_storage
@@ -307,24 +377,21 @@ mod tests {
         let readers: Vec<_> = (0..READERS)
             .map(|_| {
                 let storage = s.clone();
-                let published = Arc::clone(&published);
+                let snapshots = Arc::clone(&snapshots);
+                let carried = Arc::clone(&carried);
                 let done = Arc::clone(&done);
                 tokio::spawn(async move {
                     let mut captures = 0u64;
                     while !done.load(Ordering::SeqCst) {
-                        let clock = Arc::clone(&published);
-                        let pin = storage
-                            .begin_snapshot_read(move |commit| {
-                                assert_eq!(
-                                    clock.load(Ordering::SeqCst),
-                                    commit.value(),
-                                    "a capture saw storage before its publication hook"
-                                );
-                                SnapshotCut::at(commit)
-                            })
-                            .await
-                            .unwrap();
+                        let pin = storage.begin_snapshot_read(&snapshots).await.unwrap();
                         assert_eq!(pin.commit(), storage.pinned_txn(&pin).unwrap().commit_id());
+                        let expected = carried.lock().unwrap().get(&pin.commit().value()).copied();
+                        assert_eq!(
+                            expected,
+                            Some(pin.cut().ordinal),
+                            "a capture paired commit {} with another commit's ordinal",
+                            pin.commit().value()
+                        );
                         captures += 1;
                         tokio::task::yield_now().await;
                     }
@@ -337,5 +404,6 @@ mod tests {
         for reader in readers {
             assert!(reader.await.unwrap() > 0);
         }
+        assert_eq!(snapshots.horizon(), COMMITS * 10);
     }
 }

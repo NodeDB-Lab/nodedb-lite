@@ -244,13 +244,20 @@ fn crm_schema() -> nodedb_types::columnar::StrictSchema {
 /// An engine without a pinned reader captures an unnumbered cut and reads the latest state.
 #[tokio::test]
 async fn default_snapshot_read_is_unnumbered_and_reads_latest_state() {
-    use crate::storage::pinned_read::SnapshotCut;
     use crate::storage::publish_hook::UNNUMBERED_COMMIT;
+    use crate::storage::snapshot::SnapshotCore;
 
+    let snapshots = Arc::new(SnapshotCore::starting_at(4));
     let storage = MemStorage::new();
     storage.put(Namespace::Meta, b"k", b"v1").await.unwrap();
-    let pin = storage.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+    let pin = storage.begin_snapshot_read(&snapshots).await.unwrap();
     assert_eq!(pin.commit(), UNNUMBERED_COMMIT);
+    assert_eq!(pin.cut().ordinal, 4);
+    assert_eq!(
+        snapshots.open_pins(),
+        1,
+        "the default capture registers its pin"
+    );
     storage.put(Namespace::Meta, b"k", b"v2").await.unwrap();
     assert_eq!(
         storage.get_in(&pin, Namespace::Meta, b"k").await.unwrap(),
@@ -260,11 +267,14 @@ async fn default_snapshot_read_is_unnumbered_and_reads_latest_state() {
     let pagedb = crate::storage::pagedb_storage::PagedbStorageMem::open_in_memory()
         .await
         .unwrap();
-    let foreign = pagedb.begin_snapshot_read(SnapshotCut::at).await.unwrap();
+    let foreign = pagedb.begin_snapshot_read(&snapshots).await.unwrap();
     assert!(matches!(
         storage.get_in(&foreign, Namespace::Meta, b"k").await,
         Err(LiteError::BadRequest { .. })
     ));
+    drop(pin);
+    drop(foreign);
+    assert_eq!(snapshots.open_pins(), 0, "a dropped pin deregisters");
 }
 
 #[tokio::test]

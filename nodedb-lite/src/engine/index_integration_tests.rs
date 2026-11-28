@@ -40,11 +40,6 @@ fn index_test_row(
     index_row(row, spatial, text, &crs(), ordinal())
 }
 
-/// A commit registry for vector index writes that run without a database.
-fn registry() -> Arc<crate::engine::fts::critical::CriticalCommits> {
-    Arc::new(crate::engine::fts::critical::CriticalCommits::default())
-}
-
 /// Build a real, uncapped governor for these index-integration tests.
 fn test_governor() -> Arc<MemoryGovernor> {
     let per_engine = usize::MAX / EngineId::ALL.len();
@@ -205,9 +200,11 @@ async fn commit_row_change(
         before,
         after,
     };
-    let ordinal = next_system_ordinal(OrdinalAdmission::for_tests());
+    let fts = Arc::new(crate::engine::fts::FtsState::new(test_governor()));
+    let permit = fts.admit_exclusive().await?;
+    let ordinal = next_system_ordinal(permit.ordinal_admission());
     stage_row_vector_change(&mut group, &**state, change, ordinal).await?;
-    group.commit(registry()).await
+    group.commit(Arc::clone(&fts.commits), &permit).await
 }
 
 #[tokio::test]

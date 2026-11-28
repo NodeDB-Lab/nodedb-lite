@@ -12,6 +12,8 @@
 use crate::engine::vector::VectorIndexKey;
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::vector::VectorState;
 use crate::engine::vector::prepared_source::{
@@ -127,16 +129,24 @@ pub(crate) async fn configured_buckets<S: StorageEngine>(
 }
 
 /// Clear every vector bucket `collection` owns in one storage batch, as
-/// [`stage_collection_clear`] stages it, for a caller whose rows commit elsewhere.
+/// [`stage_collection_clear`] stages it under `permit`, for a caller whose rows commit elsewhere.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    admission: OrdinalAdmission<'_>,
+    permit: &TextMutationPermit,
     collection: &str,
 ) -> Result<(), LiteError> {
     let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
-    stage_collection_clear(&mut group, admission, &engine.vector_state, collection).await?;
-    group.commit(Arc::clone(&engine.fts_state.commits)).await
+    stage_collection_clear(
+        &mut group,
+        permit.ordinal_admission(),
+        &engine.vector_state,
+        collection,
+    )
+    .await?;
+    group
+        .commit(Arc::clone(&engine.fts_state.commits), permit)
+        .await
 }
 
 #[cfg(test)]
@@ -229,18 +239,19 @@ mod tests {
         id: &str,
         vector: &[f32],
     ) {
+        let permit = engine.fts_state.admit_exclusive().await.expect("admit");
         let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
         let mutation = VectorSourceMutation::Upsert {
             document_id: id.into(),
             vector: vector.to_vec(),
-            ordinal: next_system_ordinal(OrdinalAdmission::for_tests()),
+            ordinal: next_system_ordinal(permit.ordinal_admission()),
         };
         group
             .push(key, vec![mutation], false)
             .await
             .expect("prepare");
         group
-            .commit(Arc::clone(&engine.fts_state.commits))
+            .commit(Arc::clone(&engine.fts_state.commits), &permit)
             .await
             .expect("commit");
     }
@@ -266,9 +277,11 @@ mod tests {
         )
         .await;
 
-        clear_collection_indexes(&engine, OrdinalAdmission::for_tests(), "docs")
+        let permit = engine.fts_state.admit_exclusive().await.expect("admit");
+        clear_collection_indexes(&engine, &permit, "docs")
             .await
             .expect("clear");
+        drop(permit);
 
         {
             let indices = state.hnsw_indices.lock_or_recover();

@@ -15,6 +15,7 @@ use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::hlc::Hlc;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::graph::label_clear::ClearLabels;
 use crate::nodedb::core::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
@@ -150,7 +151,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .map_err(NodeDbError::from)?;
             self.refresh_remote_edge_index(collection)?;
             if let Some(graph) = collection.strip_prefix("__edges__") {
-                self.drop_node_labels(graph).await?;
+                self.drop_node_labels(guard.permit(), graph).await?;
             }
             // The forgotten rows store no document version, so their text keeps no history.
             let stamp = crate::engine::fts::manager::TextStamp::transient(
@@ -171,8 +172,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Remove every node label of graph collection `graph`: its source rows
     /// in one batch, then its live labels once that batch commits. The
-    /// caller holds source admission and the edge gate of `graph`.
-    async fn drop_node_labels(&self, graph: &str) -> NodeDbResult<()> {
+    /// caller holds `permit`, its source admission, and the edge gate of
+    /// `graph`. The commit task holds the admission until the batch resolves.
+    async fn drop_node_labels(&self, permit: &TextMutationPermit, graph: &str) -> NodeDbResult<()> {
         let writes =
             crate::engine::graph::label_clear::collection_deletes(self.storage.as_ref(), graph)
                 .await?;
@@ -188,7 +190,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             queues: Vec::new(),
             guards: Vec::new(),
         }
-        .execute()
+        .execute_admitted(permit)
         .await?;
         Ok(())
     }

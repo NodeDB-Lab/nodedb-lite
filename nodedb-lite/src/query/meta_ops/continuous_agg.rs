@@ -6,6 +6,7 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::timeseries::continuous_agg::ContinuousAggregateDef;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -31,6 +32,7 @@ enum AggregateMutation {
 
 async fn modify_aggregate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
     mutation: AggregateMutation,
 ) -> Result<usize, LiteError> {
     use std::sync::Arc;
@@ -48,6 +50,7 @@ async fn modify_aggregate<S: StorageEngine>(
             #[cfg(not(target_arch = "wasm32"))]
             Vec::new(),
             Arc::clone(&engine.governor),
+            permit,
         )
         .await?;
     Ok(dropped)
@@ -118,7 +121,16 @@ pub async fn handle_register_continuous_aggregate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     def: ContinuousAggregateDef,
 ) -> Result<QueryResult, LiteError> {
-    modify_aggregate(engine, AggregateMutation::Register(def.clone())).await?;
+    register_aggregate_admitted(engine, None, def).await
+}
+
+/// [`handle_register_continuous_aggregate`] under `permit`, the caller's write admission.
+pub(crate) async fn register_aggregate_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    def: ContinuousAggregateDef,
+) -> Result<QueryResult, LiteError> {
+    modify_aggregate(engine, permit, AggregateMutation::Register(def.clone())).await?;
     Ok(QueryResult {
         columns: vec!["name".into()],
         rows: vec![vec![Value::String(def.name)]],
@@ -132,7 +144,21 @@ pub async fn handle_unregister_continuous_aggregate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     name: &str,
 ) -> Result<QueryResult, LiteError> {
-    modify_aggregate(engine, AggregateMutation::Unregister(name.to_owned())).await?;
+    unregister_aggregate_admitted(engine, None, name).await
+}
+
+/// [`handle_unregister_continuous_aggregate`] under `permit`, the caller's write admission.
+pub(crate) async fn unregister_aggregate_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    name: &str,
+) -> Result<QueryResult, LiteError> {
+    modify_aggregate(
+        engine,
+        permit,
+        AggregateMutation::Unregister(name.to_owned()),
+    )
+    .await?;
     Ok(QueryResult {
         columns: vec!["name".into()],
         rows: vec![vec![Value::String(name.to_owned())]],
@@ -169,7 +195,17 @@ pub async fn handle_apply_continuous_agg_retention<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     decided_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let dropped = modify_aggregate(engine, AggregateMutation::Retention(decided_ms)).await?;
+    retain_aggregates_admitted(engine, None, decided_ms).await
+}
+
+/// [`handle_apply_continuous_agg_retention`] under `permit`, the caller's write admission.
+pub(crate) async fn retain_aggregates_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    decided_ms: i64,
+) -> Result<QueryResult, LiteError> {
+    let dropped =
+        modify_aggregate(engine, permit, AggregateMutation::Retention(decided_ms)).await?;
     Ok(QueryResult {
         columns: vec!["dropped_buckets".into()],
         rows: vec![vec![Value::Integer(dropped as i64)]],

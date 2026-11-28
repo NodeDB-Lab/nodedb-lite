@@ -52,8 +52,10 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     let end = mode.resolve(permit.ordinal_admission());
     let spatial =
         crate::query::spatial_ops::writes::prepare_clear(engine, permit, collection).await?;
-    crate::query::timeseries_ops::truncate::truncate_source(engine, collection, end, spatial)
-        .await?;
+    crate::query::timeseries_ops::truncate::truncate_source(
+        engine, permit, collection, end, spatial,
+    )
+    .await?;
     clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }
