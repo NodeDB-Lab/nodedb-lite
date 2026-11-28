@@ -16,7 +16,7 @@ impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     /// This store's identity.
     ///
     /// A pinned read holds a share of the `Db`, so the address stays unique while the pin lives.
-    fn store_id(&self) -> usize {
+    pub(super) fn store_id(&self) -> usize {
         Arc::as_ptr(&self.db).cast::<()>() as usize
     }
 

@@ -10,7 +10,17 @@ use crate::{
 };
 use std::sync::Arc;
 
+/// Make `key`'s index resident when storage holds one.
+///
+/// A resident graph serves every later read, so it loads from the latest commit, inside a snapshot scope or not.
 pub(crate) async fn ensure_index_loaded<S: StorageEngine>(
+    state: &Arc<VectorState<S>>,
+    key: &VectorIndexKey,
+) -> Result<(), LiteError> {
+    crate::storage::snapshot_scope::unscoped(load_resident(state, key)).await
+}
+
+async fn load_resident<S: StorageEngine>(
     state: &Arc<VectorState<S>>,
     key: &VectorIndexKey,
 ) -> Result<(), LiteError> {

@@ -6,6 +6,7 @@ use nodedb_types::Namespace;
 use pagedb::ReadTxn;
 use pagedb::vfs::Vfs;
 
+use super::reader::ReadSlot;
 use crate::error::LiteError;
 use crate::storage::engine::{
     KvPair, PrefixScan, PrefixScanLimit, check_prefix_cursor, prefix_scan_budget_error,
@@ -13,14 +14,15 @@ use crate::storage::engine::{
 use crate::storage::pagedb_storage::keys::{ns_end, prefix_key, strip_prefix};
 use crate::storage::pagedb_storage::types::PagedbStorage;
 
-impl<V: Vfs + Clone> PagedbStorage<V> {
+impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     pub(super) async fn scan_prefix_rows(
         &self,
         ns: Namespace,
         prefix: &[u8],
     ) -> Result<Vec<KvPair>, LiteError> {
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        scan_prefix_in_txn(&txn, ns, prefix).await
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        scan_prefix_in_txn(txn, ns, prefix).await
     }
 
     pub(super) async fn scan_prefix_bounded_rows(
@@ -32,8 +34,9 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        scan_prefix_bounded_in_txn(&txn, ns, prefix, limit).await
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        scan_prefix_bounded_in_txn(txn, ns, prefix, limit).await
     }
 
     pub(super) async fn scan_range_rows(
@@ -42,8 +45,9 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         start: &[u8],
         limit: usize,
     ) -> Result<Vec<KvPair>, LiteError> {
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        scan_range_in_txn(&txn, ns, start, limit).await
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        scan_range_in_txn(txn, ns, start, limit).await
     }
 
     pub(super) async fn scan_range_bounded_rows(
@@ -53,8 +57,9 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<KvPair>, LiteError> {
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        scan_range_bounded_in_txn(&txn, ns, start, end, limit).await
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        scan_range_bounded_in_txn(txn, ns, start, end, limit).await
     }
 
     pub(super) async fn scan_budgeted(
@@ -70,9 +75,10 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
             return Ok(PrefixScan::default());
         }
         check_prefix_cursor(prefix, after_key)?;
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
         scan_budgeted_in_txn(
-            &txn,
+            txn,
             ns,
             prefix,
             after_key,

@@ -5,16 +5,18 @@
 use nodedb_types::Namespace;
 use pagedb::{ReadTxn, vfs::Vfs};
 
+use super::reader::ReadSlot;
 use crate::error::LiteError;
 use crate::storage::pagedb_storage::keys::{ns_end, prefix_key};
 use crate::storage::pagedb_storage::types::PagedbStorage;
 
 const PAGE_SIZE: usize = 256;
 
-impl<V: Vfs + Clone> PagedbStorage<V> {
+impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     pub(super) async fn count_rows(&self, ns: Namespace) -> Result<u64, LiteError> {
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        count_snapshot(&txn, ns).await
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        count_snapshot(txn, ns).await
     }
 }
 

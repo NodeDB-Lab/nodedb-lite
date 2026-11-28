@@ -41,6 +41,13 @@ pub(crate) trait PinnableTxn: Any {}
 #[cfg(target_arch = "wasm32")]
 impl<T: Any> PinnableTxn for T {}
 
+/// A shared handle on a [`PinnedRead`], as a snapshot scope holds it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type SharedPin = std::sync::Arc<PinnedRead>;
+/// A shared handle on a [`PinnedRead`], as a snapshot scope holds it. `Rc` on wasm, where a pin is `!Send`.
+#[cfg(target_arch = "wasm32")]
+pub(crate) type SharedPin = std::rc::Rc<PinnedRead>;
+
 #[cfg(not(target_arch = "wasm32"))]
 type ErasedTxn = Box<dyn Any + Send + Sync>;
 #[cfg(target_arch = "wasm32")]
@@ -90,18 +97,24 @@ impl PinnedRead {
 
     /// The backend reader of `store` that this read pins.
     pub(crate) fn txn<T: Any>(&self, store: usize) -> Result<&T, LiteError> {
-        let pinned = self.pinned.as_ref().ok_or_else(|| LiteError::BadRequest {
-            detail: format!(
-                "snapshot read at commit {} pins no reader: begin it on the store that reads it",
-                self.cut.commit.value()
-            ),
-        })?;
-        let txn = if pinned.store == store {
-            pinned.txn.downcast_ref::<T>()
-        } else {
-            None
-        };
-        txn.ok_or_else(|| self.foreign())
+        if self.pinned.is_none() {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "snapshot read at commit {} pins no reader: begin it on the store that reads it",
+                    self.cut.commit.value()
+                ),
+            });
+        }
+        self.held_txn(store).ok_or_else(|| self.foreign())
+    }
+
+    /// The backend reader of `store`. `None` when this pin holds no reader of `store` of type `T`.
+    pub(crate) fn held_txn<T: Any>(&self, store: usize) -> Option<&T> {
+        let pinned = self
+            .pinned
+            .as_ref()
+            .filter(|pinned| pinned.store == store)?;
+        pinned.txn.downcast_ref::<T>()
     }
 
     /// Refuse a read that pins a backend reader. Engines without a pinned reader call this.
@@ -157,5 +170,14 @@ mod tests {
             pin.require_unpinned(),
             Err(LiteError::BadRequest { .. })
         ));
+    }
+
+    #[test]
+    fn held_txn_serves_only_its_store_and_type() {
+        let pin = PinnedRead::pinned(1, 7u8, cut());
+        assert_eq!(pin.held_txn::<u8>(1), Some(&7u8));
+        assert!(pin.held_txn::<u8>(2).is_none());
+        assert!(pin.held_txn::<u16>(1).is_none());
+        assert!(PinnedRead::unpinned(cut()).held_txn::<u8>(1).is_none());
     }
 }

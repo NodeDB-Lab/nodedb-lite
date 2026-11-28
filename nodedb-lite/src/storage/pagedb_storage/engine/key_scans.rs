@@ -6,11 +6,12 @@ use nodedb_types::Namespace;
 use pagedb::ReadTxn;
 use pagedb::vfs::Vfs;
 
+use super::reader::ReadSlot;
 use crate::error::LiteError;
 use crate::storage::pagedb_storage::keys::{ns_end, prefix_key};
 use crate::storage::pagedb_storage::types::PagedbStorage;
 
-impl<V: Vfs + Clone> PagedbStorage<V> {
+impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     pub(super) async fn scan_range_keys(
         &self,
         ns: Namespace,
@@ -18,8 +19,9 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         end: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<Vec<u8>>, LiteError> {
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        scan_range_keys_in_txn(&txn, ns, start, end, limit).await
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        scan_range_keys_in_txn(txn, ns, start, end, limit).await
     }
 }
 

@@ -1,6 +1,8 @@
 use super::*;
 use crate::config::LiteConfig;
 use crate::storage::pagedb_storage::PagedbStorageMem;
+use crate::storage::pinned_read::{SharedPin, SnapshotCut};
+use crate::storage::snapshot_scope::with_snapshot_scope;
 
 async fn open_db() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
     let storage = PagedbStorageMem::open_in_memory()
@@ -198,4 +200,58 @@ async fn fenced_source_gate_waiters_leave_buffer_and_storage_unchanged() {
         drop(held);
         db.shutdown().await;
     }
+}
+
+/// A pin of `db`'s storage at its latest commit.
+async fn snapshot_pin(db: &NodeDbLite<PagedbStorageMem>) -> SharedPin {
+    let pin = db
+        .storage
+        .begin_snapshot_read(SnapshotCut::at)
+        .await
+        .unwrap();
+    SharedPin::new(pin)
+}
+
+/// A KV write inside a snapshot read refuses before it changes memory or storage.
+#[tokio::test]
+async fn a_write_inside_a_snapshot_read_is_refused() {
+    let db = open_db().await;
+    db.kv_put("col", "key", b"v1").await.unwrap();
+    db.kv_flush().await.unwrap();
+    let pin = snapshot_pin(&db).await;
+
+    let refused = with_snapshot_scope(pin, db.kv_put("col", "key", b"v2")).await;
+    let error = refused.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains("snapshot"), "{error}");
+    assert_eq!(
+        db.kv_get("col", "key").await.unwrap().as_deref(),
+        Some(b"v1".as_ref())
+    );
+}
+
+/// A snapshot read that sees an expired row keeps the live row a later commit wrote.
+#[tokio::test]
+async fn a_snapshot_read_never_deletes_a_rewritten_expired_key() {
+    let db = open_db().await;
+    db.kv_put_with_ttl("col", "key", b"old", 1).await.unwrap();
+    db.kv_flush().await.unwrap();
+    let pin = snapshot_pin(&db).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    db.kv_put("col", "key", b"fresh").await.unwrap();
+    db.kv_flush().await.unwrap();
+
+    let scoped = with_snapshot_scope(SharedPin::clone(&pin), db.kv_get("col", "key"))
+        .await
+        .unwrap();
+    assert!(scoped.is_none(), "the pinned row is expired");
+    assert_eq!(db.kv_local.cache.lock_or_recover().len(), 0);
+    let scanned = with_snapshot_scope(pin, db.kv_range_scan("col", None, None, None))
+        .await
+        .unwrap();
+    assert!(scanned.is_empty(), "the pinned row is expired");
+
+    assert_eq!(
+        db.kv_get("col", "key").await.unwrap().as_deref(),
+        Some(b"fresh".as_ref())
+    );
 }

@@ -113,6 +113,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 operation: crate::query::txn::routing::statement_label(sql),
             }));
         }
+        // A DDL write inside a snapshot read refuses before it runs.
+        if crate::storage::snapshot_scope::in_snapshot_scope()
+            && claims_ddl(sql)
+            && !crate::query::txn::routing::ddl_reads_only(sql)
+        {
+            let operation = crate::query::txn::routing::statement_label(sql);
+            if let Err(error) = crate::storage::snapshot_scope::refuse_write_in_scope(&operation) {
+                return Some(Err(error));
+            }
+        }
         if let Some(statement) = super::search_index::parse_search_index_ddl(sql) {
             return Some(match statement {
                 Ok(statement) => match super::reserved::check_search_index(&statement) {

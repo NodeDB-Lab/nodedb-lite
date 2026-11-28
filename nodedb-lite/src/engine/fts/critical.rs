@@ -185,6 +185,7 @@ impl CriticalCommits {
     /// The write admission check. Every write passes it before it changes
     /// memory or storage: source commits, text mutations, buffered KV writes,
     /// and array writes. `operation` names the refused write.
+    /// A write inside a snapshot scope refuses here too.
     pub(crate) fn check_writable(&self, operation: &str) -> Result<(), LiteError> {
         self.check_available()?;
         if self.state.lock_or_recover().read_only {
@@ -192,7 +193,7 @@ impl CriticalCommits {
                 operation: operation.to_string(),
             });
         }
-        Ok(())
+        crate::storage::snapshot_scope::refuse_write_in_scope(operation)
     }
 
     pub(crate) fn register(self: &Arc<Self>) -> Result<CommitRegistration, LiteError> {

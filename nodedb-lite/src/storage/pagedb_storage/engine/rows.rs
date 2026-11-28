@@ -9,24 +9,26 @@ use nodedb_types::Namespace;
 use pagedb::vfs::Vfs;
 use pagedb::{CommitPublication, ReadTxn};
 
+use super::reader::ReadSlot;
 use crate::error::LiteError;
 use crate::storage::engine::{CompactionOutcome, WriteOp};
 use crate::storage::pagedb_storage::keys::{KeyBuf, prefix_key};
 use crate::storage::pagedb_storage::types::PagedbStorage;
 use crate::storage::publish_hook::{CommitId, PublishHook};
 
-impl<V: Vfs + Clone> PagedbStorage<V> {
+impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     pub(super) async fn get_rows(
         &self,
         ns: Namespace,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, LiteError> {
-        // A fresh reader observes completed publication. Pagedb rejects reads when a
-        // header outcome or durable publication is uncertain, preserving receipt ordering.
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        get_in_txn(&txn, ns, key).await
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        get_in_txn(txn, ns, key).await
     }
+}
 
+impl<V: Vfs + Clone> PagedbStorage<V> {
     pub(super) async fn put_rows(
         &self,
         ns: Namespace,

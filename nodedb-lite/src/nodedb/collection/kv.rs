@@ -17,6 +17,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use super::super::{LockExt, NodeDbLite};
 use super::reserved::check_user_collection;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::snapshot_scope::in_snapshot_scope;
 
 /// Flush the write buffer when it reaches this many operations.
 pub(super) const KV_FLUSH_THRESHOLD: usize = 1024;
@@ -199,7 +200,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // Cache check: look up the composite key before hitting storage.
         // Guard scoped to the block; no await inside.
-        let cache_result: Option<Option<Vec<u8>>> = {
+        // The cache holds the latest commit's value. A snapshot read reads its own commit.
+        let cache_result: Option<Option<Vec<u8>>> = if in_snapshot_scope() {
+            None
+        } else {
             let mut cache = self.kv_local.cache.lock_or_recover();
             if let Some(encoded) = cache.get(&rkey) {
                 match decode_value(encoded) {
@@ -231,17 +235,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     Some((deadline, user_bytes)) => {
                         if is_expired(deadline) {
                             // Lazy expiration: schedule a delete. A read-only
-                            // database reports the key absent and keeps it.
+                            // database or a snapshot read reports the key absent
+                            // and keeps it. A snapshot read saw an older commit,
+                            // so the key can hold a live value now.
                             drop(_source);
-                            if !self.fts_state.commits.is_read_only() {
+                            if !self.fts_state.commits.is_read_only() && !in_snapshot_scope() {
                                 self.kv_lazy_delete(rkey).await?;
                             }
                             Ok(None)
                         } else {
                             let result = user_bytes.to_vec();
                             // Populate cache with the raw encoded bytes before returning.
+                            // A snapshot read leaves the cache alone: it holds the latest commit.
                             // Guard scoped to block; no await follows inside this branch.
-                            {
+                            if !in_snapshot_scope() {
                                 self.kv_local.cache.lock_or_recover().put(rkey, raw);
                             }
                             Ok(Some(result))

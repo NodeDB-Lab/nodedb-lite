@@ -101,8 +101,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
 
         // Lazy-delete expired keys discovered during scan. A read-only
-        // database reports them absent and keeps them.
-        if !expired_keys.is_empty() && !self.fts_state.commits.is_read_only() {
+        // database or a snapshot read reports them absent and keeps them.
+        // A snapshot read saw an older commit, so a key can hold a live value now.
+        if !expired_keys.is_empty()
+            && !self.fts_state.commits.is_read_only()
+            && !crate::storage::snapshot_scope::in_snapshot_scope()
+        {
             let should_flush = {
                 let mut buf = self.kv_local.write_buf.lock_or_recover();
                 for rkey in &expired_keys {

@@ -562,6 +562,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_reads_decrypt_the_pinned_commit() {
+        use crate::storage::pinned_read::SharedPin;
+        use crate::storage::snapshot_scope::with_snapshot_scope;
+
+        let s = make_encrypted().await;
+        s.put(Namespace::Vector, b"a", b"old").await.unwrap();
+        let pin = SharedPin::new(s.begin_snapshot_read(SnapshotCut::at).await.unwrap());
+        s.put(Namespace::Vector, b"a", b"new").await.unwrap();
+        s.put(Namespace::Vector, b"b", b"later").await.unwrap();
+
+        with_snapshot_scope(pin, async {
+            assert_eq!(
+                s.get(Namespace::Vector, b"a").await.unwrap(),
+                Some(b"old".to_vec())
+            );
+            assert_eq!(
+                s.scan_prefix(Namespace::Vector, b"").await.unwrap(),
+                vec![(b"a".to_vec(), b"old".to_vec())]
+            );
+            assert_eq!(
+                s.scan_prefix_budgeted(Namespace::Vector, b"", 10, 1024)
+                    .await
+                    .unwrap()
+                    .entries,
+                vec![(b"a".to_vec(), b"old".to_vec())]
+            );
+            assert_eq!(s.count(Namespace::Vector).await.unwrap(), 1);
+        })
+        .await;
+        assert_eq!(
+            s.get(Namespace::Vector, b"a").await.unwrap(),
+            Some(b"new".to_vec())
+        );
+        assert_eq!(s.count(Namespace::Vector).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
     async fn pinned_read_decrypts_the_pinned_commit() {
         let s = make_encrypted().await;
         s.put(Namespace::Vector, b"a", b"old").await.unwrap();

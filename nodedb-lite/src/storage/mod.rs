@@ -27,6 +27,7 @@ pub mod pinned_read;
 pub mod publish_hook;
 pub(crate) mod publish_notes;
 pub mod scan_budget;
+pub(crate) mod snapshot_scope;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spatial_segment_ext;
 #[cfg(not(target_arch = "wasm32"))]
