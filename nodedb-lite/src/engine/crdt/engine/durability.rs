@@ -12,6 +12,8 @@ use super::checkpoint::CrdtWrite;
 use super::types::CrdtEngine;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 
 /// Existing-format queue and unrelated native state captured under one engine lock.
 #[must_use]
@@ -48,12 +50,40 @@ impl PreparedCrdtDurability {
         &self.retired_keys
     }
 
+    /// Stage work that stays invisible until [`Self::expose`]. The reader gate is free.
+    pub(crate) fn apply(&mut self, _commit: CommitId) {}
+
     /// Retire only captured native and queue revisions after the atomic batch commits.
-    pub(crate) fn publish(self) {
-        let mut engine = self.owner.lock_or_recover();
-        engine.mark_persisted(self.state_writes.iter().map(CrdtWrite::persisted));
-        engine.mark_pending_deltas_persisted(self.queue_revisions);
-        engine.mark_pending_retirements_persisted(self.retirement_revisions);
+    ///
+    /// The storage reader gate is held for write. The captured payloads and
+    /// reservations drop with the notes.
+    pub(crate) fn expose(self, _commit: CommitId) -> PublishNotes {
+        let Self {
+            owner,
+            prerequisite_collections,
+            state_writes,
+            serialized_pending,
+            max_mutation_id: _,
+            retired_keys,
+            retirement_revisions,
+            queue_revisions,
+            _reservations: reservations,
+        } = self;
+        {
+            let mut engine = owner.lock_or_recover();
+            engine.mark_persisted(state_writes.iter().map(CrdtWrite::persisted));
+            engine.mark_pending_deltas_persisted(queue_revisions);
+            engine.mark_pending_retirements_persisted(retirement_revisions);
+        }
+        let mut notes = PublishNotes::new();
+        notes.defer_drop((
+            prerequisite_collections,
+            state_writes,
+            serialized_pending,
+            retired_keys,
+            reservations,
+        ));
+        notes
     }
 }
 

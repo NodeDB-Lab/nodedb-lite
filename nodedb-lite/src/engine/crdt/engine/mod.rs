@@ -57,6 +57,7 @@ pub mod types;
 
 pub(crate) use bound::{BoundPreparedCrdtCommit, PublishedCrdtLease};
 pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind, LocalRowWrite};
+pub(crate) use durability::PreparedCrdtDurability;
 pub use forget::ForgottenCollection;
 pub use lifecycle::TrackedImport;
 pub use prepared::PreparedCrdtUnit;

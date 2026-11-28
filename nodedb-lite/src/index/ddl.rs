@@ -24,12 +24,12 @@ use super::key;
 use super::sorted_def::SortedIndexDef;
 use super::store::{IndexCatalog, IndexState};
 
-fn durable(def: &IndexDef) -> bool {
+pub(super) fn durable(def: &IndexDef) -> bool {
     def.engine != IndexEngine::Document
 }
 
 /// The definitions on `collection`.
-fn defs_of(state: &IndexState, collection: &str) -> Vec<Arc<IndexDef>> {
+pub(super) fn defs_of(state: &IndexState, collection: &str) -> Vec<Arc<IndexDef>> {
     state
         .defs
         .values()
@@ -162,50 +162,6 @@ impl IndexCatalog {
         for def in state.defs_on(collection, IndexEngine::Document) {
             state.clear_prefix(&def.entry_prefix());
         }
-    }
-
-    /// Remove every index on `collection`, secondary and sorted,
-    /// definitions and entries, and its tombstones: what dropping the
-    /// collection does to its indexes. The writes `rows` returns — the drop
-    /// of the collection's rows — commit in the same storage batch. `rows`
-    /// runs with no strict or key-value row write in progress, and none
-    /// starts until the drop is applied.
-    pub(crate) async fn drop_collection_with<S, F, Fut>(
-        &self,
-        storage: &S,
-        registry: &CriticalCommits,
-        collection: &str,
-        rows: F,
-    ) -> Result<(), LiteError>
-    where
-        S: StorageEngine,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Vec<WriteOp>, LiteError>>,
-    {
-        let _ddl = self.admit_ddl(registry).await?;
-        let mut extra = rows().await?;
-        let sorted = self
-            .sorted_removal(storage, self.sorted_on(collection))
-            .await?;
-        extra.extend(sorted.ops);
-        self.apply_locked(
-            storage,
-            registry,
-            extra,
-            |state| defs_of(state, collection),
-            |state, defs| {
-                let mut ops = Vec::new();
-                for def in defs {
-                    let (_, written) = state.collecting(durable(def), |s| s.remove_def(&def.name));
-                    ops.extend(written);
-                }
-                state.tombstoned.retain(|(c, _)| c != collection);
-                Ok(((), ops))
-            },
-        )
-        .await?;
-        self.forget_sorted(&sorted.names);
-        Ok(())
     }
 
     /// The storage writes that remove `defs` — every entry and the stored

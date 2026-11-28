@@ -6,6 +6,7 @@ use super::*;
 use std::sync::Arc;
 
 use crate::storage::pagedb_storage::PagedbStorageMem;
+use crate::storage::publish_hook::UNNUMBERED_COMMIT;
 use crate::sync::FtsOutbound;
 
 #[test]
@@ -71,7 +72,7 @@ async fn a_local_candidate_keeps_text_without_an_outbound_contribution() {
     .await
     .unwrap();
     assert!(candidate.take_outbound().is_none());
-    candidate.publish();
+    candidate.expose(UNNUMBERED_COMMIT).handle();
     assert_eq!(queue.pending_index_count().await.unwrap(), 0);
     let hits = engine
         .fts_state
@@ -123,7 +124,7 @@ async fn strict_text_publication_preserves_document_engine_unique_claims() {
     )
     .await
     .unwrap();
-    strict.publish();
+    strict.expose(UNNUMBERED_COMMIT).handle();
 
     assert_eq!(
         engine

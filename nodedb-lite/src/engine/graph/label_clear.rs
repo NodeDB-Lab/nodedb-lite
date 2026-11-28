@@ -13,6 +13,8 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::prefix_deletes::deletes_under;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::CsrIndex;
@@ -52,10 +54,11 @@ impl ClearLabels {
 }
 
 impl PreparedSourcePublication for ClearLabels {
-    fn publish(self) {
+    fn expose(self, _commit: CommitId) -> PublishNotes {
         if let Some(csr) = self.csr.lock_or_recover().get_mut(&self.collection) {
             remove_all(csr);
         }
+        PublishNotes::new()
     }
 
     fn abort(self, error: LiteError) -> LiteError {

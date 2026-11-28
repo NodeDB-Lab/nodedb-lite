@@ -17,6 +17,8 @@ use crate::engine::index_integration::{
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 
 #[path = "text_index_columnar.rs"]
 mod columnar;
@@ -59,8 +61,16 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
         self.outbound.take()
     }
 
-    pub(crate) fn publish(self) {
+    /// Stage work that stays invisible until [`Self::expose`]. The reader gate is free.
+    pub(crate) fn apply(&mut self, _commit: CommitId) {}
+
+    /// Publish the derived state of a committed batch.
+    ///
+    /// The storage reader gate is held for write. A failed text publication logs after the gate.
+    pub(crate) fn expose(self, _commit: CommitId) -> PublishNotes {
         use crate::nodedb::lock_ext::LockExt;
+
+        let mut notes = PublishNotes::new();
 
         if let Some(document) = self.document {
             self.indexes.publish_document_changes(document);
@@ -79,12 +89,15 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
             // and the checkpoint stays incomplete, so the next open rebuilds it.
             if let Err(error) = published {
                 self.fts.distrust_checkpoint();
-                tracing::error!(
-                    %error,
-                    "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
-                );
+                notes.after_gate(move || {
+                    tracing::error!(
+                        %error,
+                        "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
+                    );
+                });
             }
         }
+        notes
     }
 }
 

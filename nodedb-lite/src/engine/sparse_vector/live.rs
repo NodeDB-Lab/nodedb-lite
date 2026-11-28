@@ -4,9 +4,18 @@
 
 use nodedb_types::SparseVector;
 
+use std::collections::{BTreeSet, HashMap};
+
+use super::index::SparseInvertedIndex;
 use super::key::SparseIndexKey;
 use super::manager::SparseVectorManager;
 use super::source::StoredSparseSource;
+
+/// The indexes and source rows one collection clear removes.
+pub(super) struct ClearedSparse {
+    _indices: Vec<SparseInvertedIndex>,
+    _sources: Option<HashMap<String, BTreeSet<String>>>,
+}
 
 impl SparseVectorManager {
     /// Whether index `key` holds `doc_id`.
@@ -89,9 +98,18 @@ impl SparseVectorManager {
     }
 
     /// Remove every index of `collection` and forget its source rows.
-    pub(crate) fn clear_collection(&mut self, collection: &str) {
-        self.drop_collection(collection);
-        self.sources.remove_collection(collection);
+    /// Returns what it removes, so the caller picks where it drops.
+    pub(super) fn clear_collection(&mut self, collection: &str) -> ClearedSparse {
+        let indices = self
+            .indices
+            .extract_if(|key, _| key.collection() == collection)
+            .map(|(_, index)| index)
+            .collect();
+        let sources = self.sources.remove_collection(collection);
+        ClearedSparse {
+            _indices: indices,
+            _sources: sources,
+        }
     }
 }
 

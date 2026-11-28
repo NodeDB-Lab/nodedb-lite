@@ -12,6 +12,7 @@ use super::super::row_write::CrdtUnitWrite;
 use super::CrdtEngine;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
+use crate::storage::publish_hook::UNNUMBERED_COMMIT;
 
 fn memory() -> ScopedMemory {
     ScopedMemory::new(
@@ -88,8 +89,8 @@ fn wrong_owner_binding_preserves_both_states_and_the_other_owners_lease() {
         .unwrap();
     assert_eq!(durability.serialized_pending().len(), 2);
 
-    drop(bound.publish());
-    durability.publish();
+    drop(bound.expose(UNNUMBERED_COMMIT));
+    durability.expose(UNNUMBERED_COMMIT).handle();
     assert_eq!(
         owner.lock_or_recover().read_field("docs", "a", "value"),
         Some(LoroValue::I64(2))
@@ -127,7 +128,7 @@ fn published_source_remains_excluded_until_derived_publication_releases_its_guar
         Ok(bound) => bound,
         Err(_) => panic!("the original owner must bind its candidate"),
     };
-    let publication = bound.publish();
+    let publication = bound.expose(UNNUMBERED_COMMIT).0;
     let next = [("value", LoroValue::I64(3))];
     {
         let mut engine = owner.lock_or_recover();

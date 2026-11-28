@@ -240,17 +240,25 @@ impl SpatialIndexManager {
     }
 
     /// Remove every entry of every R-tree `collection` owns, as
-    /// [`Self::truncate_collection`] does, and return nothing.
-    pub fn clear_collection(&mut self, collection: &str) {
-        self.remove_collection_entries(collection, |_, _| {});
+    /// [`Self::truncate_collection`] does. Returns the replaced trees, so the
+    /// caller picks where they drop.
+    pub fn clear_collection(&mut self, collection: &str) -> Vec<RTree> {
+        self.remove_collection_entries(collection, |_, _| {})
     }
 
     /// Empty every tree of `collection` and drop its document bindings.
     /// `removed` sees the `(field, doc_id)` of each entry removed.
-    fn remove_collection_entries(&mut self, collection: &str, mut removed: impl FnMut(&str, &str)) {
+    /// Returns the replaced trees.
+    fn remove_collection_entries(
+        &mut self,
+        collection: &str,
+        mut removed: impl FnMut(&str, &str),
+    ) -> Vec<RTree> {
+        let mut replaced = Vec::new();
         for ((coll, _), tree) in self.indices.iter_mut() {
             if coll == collection {
-                *tree = RTree::new(self.memory.clone(), tree.tree_srid());
+                let empty = RTree::new(self.memory.clone(), tree.tree_srid());
+                replaced.push(std::mem::replace(tree, empty));
             }
         }
         self.doc_to_entry.retain(|(coll, field, doc_id), entry_id| {
@@ -261,6 +269,7 @@ impl SpatialIndexManager {
             removed(field, doc_id);
             false
         });
+        replaced
     }
 
     /// Range search: find all document entry IDs whose bbox intersects the query.

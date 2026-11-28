@@ -9,9 +9,7 @@ use nodedb_types::Namespace;
 use tokio::sync::OwnedRwLockReadGuard;
 
 use crate::engine::crdt::CrdtEngine;
-use crate::engine::crdt::engine::{
-    BoundPreparedCrdtCommit, PreparedCrdtCommit, PublishedCrdtLease,
-};
+use crate::engine::crdt::engine::{BoundPreparedCrdtCommit, PreparedCrdtCommit};
 use crate::engine::fts::FtsState;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::graph::checkpoint::is_edge_collection;
@@ -22,15 +20,10 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::source_commit::{AnyPublication, PreparedSourcePublication};
 use crate::storage::source_receipt::{SourceOutcome, SourceReceipt};
 
-/// Owned secondary state that resolves with the source batch.
-pub(crate) trait SourceCommitFinalizer: Send + 'static {
-    /// Accept prepared secondary changes after source publication.
-    fn commit(self: Box<Self>);
-    /// Release provisional undo ownership without accepting uncertain changes.
-    fn abandon(self: Box<Self>);
-    /// Restore provisional secondary changes after a definitely absent batch.
-    fn abort(self: Box<Self>, error: LiteError) -> LiteError;
-}
+#[path = "source_commit_hook.rs"]
+mod hook;
+pub(crate) use hook::{SourceCommitFinalizer, expose_at_empty_commit};
+use hook::{SourceHook, SourceHookParts};
 
 /// Every payload and lock needed from storage handoff through publication.
 pub(crate) struct OwnedSourceCommit<S: StorageEngine, P: PreparedSourcePublication = ()> {
@@ -154,25 +147,6 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
     }
 }
 
-/// A chain of finalizers that resolve with one source batch.
-impl SourceCommitFinalizer for Vec<Box<dyn SourceCommitFinalizer>> {
-    fn commit(self: Box<Self>) {
-        for finalizer in *self {
-            finalizer.commit();
-        }
-    }
-    fn abandon(self: Box<Self>) {
-        for finalizer in *self {
-            finalizer.abandon();
-        }
-    }
-    fn abort(self: Box<Self>, error: LiteError) -> LiteError {
-        (*self)
-            .into_iter()
-            .fold(error, |error, finalizer| finalizer.abort(error))
-    }
-}
-
 impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
     /// Hand off only after all fallible preparation finishes.
     pub(crate) async fn execute(mut self) -> Result<(), LiteError> {
@@ -235,7 +209,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
             drop(crdt);
             Ok(Some((durability, index_flush)))
         })();
-        let mut captured = match captured {
+        let captured = match captured {
             Ok(captured) => captured,
             Err(error) => return Err(self.abort(error)),
         };
@@ -295,9 +269,38 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
             if let Some(participant) = &mut outbound {
                 participant.before_io();
             }
-            let committed = match receipt.persist(&*self.storage, &self.writes).await {
-                SourceOutcome::Committed => Ok(()),
-                SourceOutcome::Absent(error) => Err(error),
+            let mut hook = SourceHook::new(SourceHookParts {
+                publication: self.publication.take(),
+                units,
+                durability: captured,
+                indexes: Arc::clone(&self.indexes),
+                derived: std::mem::take(&mut self.derived),
+                finalizer: self.finalizer.take(),
+            });
+            let outcome = receipt
+                .persist_published(&*self.storage, &self.writes, &mut hook)
+                .await;
+            let committed = match outcome {
+                SourceOutcome::Committed => {
+                    std::mem::take(&mut hook.notes).handle();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    for queue in self.native_queues.drain(..) {
+                        queue.publish();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(participant) = outbound.take() {
+                        participant.publish();
+                    }
+                    Ok(())
+                }
+                SourceOutcome::Absent(error) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(participant) = outbound.take() {
+                        participant.abort();
+                    }
+                    let error = self.abort(error);
+                    Err(hook.abort(error))
+                }
                 SourceOutcome::Unknown(error) => {
                     self.fts.commits.fence(error.to_string());
                     #[cfg(not(target_arch = "wasm32"))]
@@ -310,14 +313,12 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
                     }
                     let _ = send.send(Err(error));
                     self.fts.commits.closed().await;
-                    if let Some(publication) = self.publication.take() {
-                        publication.abandon();
-                    }
+                    hook.publication.take().abandon();
                     #[cfg(not(target_arch = "wasm32"))]
                     for queue in self.native_queues.drain(..) {
                         queue.abandon();
                     }
-                    if let Some(finalizer) = self.finalizer.take() {
+                    if let Some(finalizer) = hook.finalizer.take() {
                         finalizer.abandon();
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -325,56 +326,16 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
                         participant.abandon();
                     }
                     receipt.resolved();
-                    drop(units);
+                    drop(hook);
                     drop(self);
                     return;
                 }
             };
-            let mut publications: Vec<PublishedCrdtLease> = Vec::new();
-            if committed.is_ok() {
-                if let Some(publication) = self.publication.take() {
-                    publication.publish();
-                }
-                for unit in units.drain(..) {
-                    publications.push(unit.publish());
-                }
-                if let Some((durability, index_flush)) = captured.take() {
-                    durability.publish();
-                    self.indexes.mark_flushed(index_flush);
-                }
-                for derived in self.derived.drain(..) {
-                    derived.publish();
-                }
-            }
-            let committed = match committed {
-                Ok(()) => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    for queue in self.native_queues.drain(..) {
-                        queue.publish();
-                    }
-                    if let Some(finalizer) = self.finalizer.take() {
-                        finalizer.commit();
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(participant) = outbound.take() {
-                        participant.publish();
-                    }
-                    Ok(())
-                }
-                Err(error) => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(participant) = outbound.take() {
-                        participant.abort();
-                    }
-                    Err(self.abort(error))
-                }
-            };
             receipt.resolved();
-            drop(publications);
+            drop(std::mem::take(&mut hook.leases));
             let _ = send.send(committed);
-            drop(units);
+            drop(hook);
             drop(self.units);
-            drop(self.derived);
             drop(self.guards);
             drop(self.retained_guards);
             drop(self.permit);

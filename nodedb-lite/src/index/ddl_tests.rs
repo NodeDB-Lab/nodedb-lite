@@ -129,7 +129,8 @@ async fn a_rejected_write_leaves_durable_indexes_unchanged() {
                     &RejectingStorage,
                     &CriticalCommits::default(),
                     "users",
-                    || async { Ok(Vec::new()) }
+                    || async { Ok(Vec::new()) },
+                    (),
                 )
                 .await
                 .is_err()

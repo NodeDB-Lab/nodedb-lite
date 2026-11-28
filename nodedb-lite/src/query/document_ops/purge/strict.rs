@@ -21,6 +21,8 @@ use super::super::source_commit::{OwnedSourceCommit, SourceCommitFinalizer};
 use super::derived::PurgeDerived;
 use super::outcome::PurgeOutcome;
 use super::vectors::stage_vector_removal;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 
 /// The removed index entries of a strict purge, published once its batch commits.
 struct DurableRowsPublication {
@@ -30,9 +32,13 @@ struct DurableRowsPublication {
 }
 
 impl SourceCommitFinalizer for DurableRowsPublication {
-    fn commit(self: Box<Self>) {
+    /// The row lease drops after the gate.
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
         let this = *self;
         this.indexes.publish_durable_rows(this.candidate);
+        let mut notes = PublishNotes::new();
+        notes.defer_drop(this._rows);
+        notes
     }
     fn abandon(self: Box<Self>) {}
     fn abort(self: Box<Self>, error: LiteError) -> LiteError {

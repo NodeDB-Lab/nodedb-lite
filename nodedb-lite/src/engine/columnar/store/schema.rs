@@ -8,6 +8,8 @@ use super::segments::{columnar_err_to_lite, remove_segment_bytes};
 use super::state::{CollectionMap, CollectionState, ColumnarEngine};
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
 use nodedb_columnar::mutation::MutationEngine;
 use nodedb_types::Namespace;
@@ -326,12 +328,24 @@ struct PreparedCatalog {
 }
 
 impl PreparedSourcePublication for PreparedCatalog {
-    fn publish(self) {
-        let mut live = match self.live.write() {
-            Ok(live) => live,
-            Err(poisoned) => poisoned.into_inner(),
+    /// The replaced catalog and both leases drop after the gate.
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let Self {
+            live,
+            candidate,
+            _catalog: catalog,
+            _collection: collection,
+        } = self;
+        let replaced = {
+            let mut live = match live.write() {
+                Ok(live) => live,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::replace(&mut *live, candidate)
         };
-        *live = self.candidate;
+        let mut notes = PublishNotes::new();
+        notes.defer_drop((replaced, catalog, collection));
+        notes
     }
     fn abort(self, error: LiteError) -> LiteError {
         error

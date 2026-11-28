@@ -4,6 +4,7 @@
 use super::*;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::engine::fts::{TextSearchRequest, search::text_search_hits};
+use crate::storage::publish_hook::UNNUMBERED_COMMIT;
 use nodedb_types::columnar::{
     ColumnDef, ColumnType, ColumnarProfile, ColumnarSchema, StrictSchema,
 };
@@ -56,7 +57,8 @@ async fn strict_custom_primary_key_keeps_the_declared_id_field() {
     )
     .await
     .unwrap()
-    .publish();
+    .expose(UNNUMBERED_COMMIT)
+    .handle();
     let allowed = HashSet::from(["42".into()]);
     let canonical = native_text_allowed_ids(&engine, "typed", Some(&allowed))
         .await

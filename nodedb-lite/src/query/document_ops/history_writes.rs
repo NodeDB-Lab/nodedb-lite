@@ -12,7 +12,7 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
-use crate::query::document_ops::source_commit::SourceCommitFinalizer;
+use crate::query::document_ops::source_commit::{SourceCommitFinalizer, expose_at_empty_commit};
 use crate::query::engine::LiteQueryEngine;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
@@ -415,7 +415,8 @@ impl HistoryWrite {
     /// gives it. A row
     /// whose body stays as it is still takes a version when Origin moved its
     /// interval. `after` resolves with the change's batch, after every other
-    /// publication. A change that writes nothing commits `after` at once.
+    /// publication. A change that writes nothing exposes `after` at an empty
+    /// commit.
     pub(crate) async fn record_remote_then<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
@@ -429,7 +430,7 @@ impl HistoryWrite {
 
     /// Record a write as [`Self::record`] does. `after` resolves with the
     /// write's batch, after every other publication. A write that writes
-    /// nothing commits `after` at once.
+    /// nothing exposes `after` at an empty commit.
     pub(crate) async fn record_then<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
@@ -455,10 +456,7 @@ impl HistoryWrite {
                 source.chain_finalizer(after);
                 source.execute().await
             }
-            None => {
-                after.commit();
-                Ok(())
-            }
+            None => expose_at_empty_commit(&*engine.storage, after).await,
         }
     }
 

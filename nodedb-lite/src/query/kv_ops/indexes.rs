@@ -133,9 +133,13 @@ pub(crate) async fn kv_drop_collection<S: StorageEngine>(
     let storage = &*engine.storage;
     engine
         .indexes
-        .drop_collection_with(storage, &engine.fts_state.commits, collection, || {
-            kv_row_deletes(storage, collection)
-        })
+        .drop_collection_with(
+            storage,
+            &engine.fts_state.commits,
+            collection,
+            || kv_row_deletes(storage, collection),
+            (),
+        )
         .await
 }
 

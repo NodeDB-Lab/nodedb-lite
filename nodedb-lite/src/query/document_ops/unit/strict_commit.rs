@@ -36,6 +36,8 @@ use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::super::source_commit::{OwnedSourceCommit, SourceCommitFinalizer};
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 
 /// How a strict statement changes the vector indexes of its collection.
 #[derive(Clone, Copy)]
@@ -149,8 +151,13 @@ impl StrictPublication {
 }
 
 impl SourceCommitFinalizer for StrictPublication {
-    fn commit(self: Box<Self>) {
-        self.indexes.publish_durable_rows(self.candidate);
+    /// The row lease drops after the gate.
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
+        let this = *self;
+        this.indexes.publish_durable_rows(this.candidate);
+        let mut notes = PublishNotes::new();
+        notes.defer_drop(this._rows);
+        notes
     }
     fn abandon(self: Box<Self>) {}
     fn abort(self: Box<Self>, error: LiteError) -> LiteError {

@@ -14,11 +14,12 @@ use nodedb_types::Namespace;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
+use crate::engine::strict::forget::ForgetStrictCollection;
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::{StorageEngine, WriteOp};
-use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
+use crate::storage::source_commit::OwnedPreparedSource;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Drop `name`'s strict, columnar (with its timeseries and spatial
@@ -83,19 +84,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                         ops.extend(spatial_writes);
                         Ok::<_, LiteError>(ops)
                     },
+                    (
+                        publication,
+                        (
+                            rows_spatial,
+                            ForgetStrictCollection::new(&self.strict, name),
+                        ),
+                    ),
                 )
                 .await;
-            match dropped {
-                Ok(()) => {
-                    publication.publish();
-                    if let Some(mutation) = rows_spatial {
-                        mutation.publish();
-                    }
-                }
-                Err(error) => return Err(publication.abort(error)),
-            }
             drop(lease);
-            self.strict.forget_collection(name)?;
+            dropped?;
             vectors_cleared = true;
         }
         if self.columnar.schema(name)?.is_some() {

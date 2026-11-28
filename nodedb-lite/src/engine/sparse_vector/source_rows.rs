@@ -52,9 +52,12 @@ impl SourceRows {
         }
     }
 
-    /// Forget every source row of `collection`.
-    pub(crate) fn remove_collection(&mut self, collection: &str) {
-        self.rows.remove(collection);
+    /// Forget every source row of `collection`. Returns its rows.
+    pub(crate) fn remove_collection(
+        &mut self,
+        collection: &str,
+    ) -> Option<HashMap<String, BTreeSet<String>>> {
+        self.rows.remove(collection)
     }
 
     /// Forget every source row.

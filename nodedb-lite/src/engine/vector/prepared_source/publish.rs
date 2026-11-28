@@ -5,7 +5,10 @@ use crate::{
     engine::vector::{HnswIndex, VectorIndexKey, VectorState, checkpoint::GraphStamp},
     error::LiteError,
     nodedb::LockExt,
-    storage::{engine::StorageEngine, source_commit::PreparedSourcePublication},
+    storage::{
+        engine::StorageEngine, publish_hook::CommitId, publish_notes::PublishNotes,
+        source_commit::PreparedSourcePublication,
+    },
 };
 use nodedb_vector::rerank::CodecName;
 use std::collections::HashMap;
@@ -17,7 +20,9 @@ enum CodeChange {
 }
 
 impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
-    fn publish(self) {
+    /// A failed graph update logs after the gate, and the graph rebuilds at its next load.
+    /// The lease, the replaced graph and the replaced sidecar drop after the gate.
+    fn expose(self, _commit: CommitId) -> PublishNotes {
         let Self {
             state,
             key,
@@ -32,7 +37,8 @@ impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
             reset,
             ..
         } = self;
-        let _lease = lease;
+        let mut notes = PublishNotes::new();
+        notes.defer_drop(lease);
         let dim = config.dim;
         let params = config.params.clone();
         let mut indices = state.hnsw_indices.lock_or_recover();
@@ -42,29 +48,32 @@ impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
             // A graph evicted after preparation stays cold.
             // Its checkpoint trails the committed stamp, so its next load rebuilds from rows.
             if resident || dim == 0 {
-                return;
+                return notes;
             }
             indices.insert(key.clone(), HnswIndex::new(dim, params.clone()));
         }
         let Some(index) = indices.get_mut(&key) else {
-            return;
+            return notes;
         };
         let nodes_before = index.len();
         let codes = match apply(&state, index, &key, mutations, codec.is_some()) {
             Ok(codes) => codes,
             Err(error) => {
                 // The committed rows stay the truth. A graph without the whole write never serves.
-                tracing::warn!(
-                    index_key = %key,
-                    %error,
-                    "vector graph update failed after commit; the graph rebuilds from committed rows at its next load"
-                );
-                discard(&state, &mut indices, &key);
-                return;
+                discard(&state, &mut indices, &key, &mut notes);
+                notes.after_gate(move || {
+                    tracing::warn!(
+                        index_key = %key,
+                        %error,
+                        "vector graph update failed after commit; the graph rebuilds from committed rows at its next load"
+                    );
+                });
+                return notes;
             }
         };
         if reset {
-            *index = HnswIndex::new(index.dim(), params);
+            let empty = HnswIndex::new(index.dim(), params);
+            notes.defer_drop(std::mem::replace(index, empty));
             state.vector_id_map.lock_or_recover().remove_index(&key);
             state.node_spans.lock_or_recover().forget_index(&key);
         }
@@ -80,9 +89,10 @@ impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
             stamp: &stamp,
             codes,
         };
-        sidecar.publish(&state, index, &key);
+        sidecar.publish(&state, index, &key, &mut notes);
         drop(indices);
         memory.retain(&state, &key, nodes_before, reset);
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {
@@ -146,15 +156,18 @@ fn apply<S: StorageEngine>(
 }
 
 /// Drop every derived structure of `key`, so its next load rebuilds it from the committed rows.
+///
+/// The removed graph and sidecar drop after the gate.
 fn discard<S: StorageEngine>(
     state: &VectorState<S>,
     indices: &mut HashMap<VectorIndexKey, HnswIndex>,
     key: &VectorIndexKey,
+    notes: &mut PublishNotes,
 ) {
-    indices.remove(key);
+    notes.defer_drop(indices.remove(key));
     state.vector_id_map.lock_or_recover().remove_index(key);
     state.node_spans.lock_or_recover().forget_index(key);
-    state.codec_sidecars.lock_or_recover().remove(key);
+    notes.defer_drop(state.codec_sidecars.lock_or_recover().remove(key));
     state.sidecar_revisions.lock_or_recover().remove(key);
     state.graph_revisions.lock_or_recover().remove(key);
     state.prepared_memory.lock_or_recover().remove(key);
@@ -175,14 +188,16 @@ impl SidecarUpdate<'_> {
     /// Encode the changes into a current sidecar, or train a new one from the live graph.
     ///
     /// A training error leaves no sidecar. Search trains one on demand and reranks in FP32 until then.
+    /// Encode and training errors log after the gate. A replaced sidecar drops after the gate.
     fn publish<S: StorageEngine>(
         self,
         state: &VectorState<S>,
         index: &HnswIndex,
         key: &VectorIndexKey,
+        notes: &mut PublishNotes,
     ) {
         let Some(codec) = self.codec else {
-            state.codec_sidecars.lock_or_recover().remove(key);
+            notes.defer_drop(state.codec_sidecars.lock_or_recover().remove(key));
             state.sidecar_revisions.lock_or_recover().remove(key);
             return;
         };
@@ -196,12 +211,15 @@ impl SidecarUpdate<'_> {
                     match code {
                         CodeChange::Insert(node, vector) => {
                             if let Err(error) = sidecar.encode_and_insert(*node, vector) {
-                                tracing::warn!(
-                                    index_key = %key,
-                                    id = node,
-                                    %error,
-                                    "sidecar encode_and_insert failed; row falls back to FP32 rerank"
-                                );
+                                let (index_key, id) = (key.clone(), *node);
+                                notes.after_gate(move || {
+                                    tracing::warn!(
+                                        index_key = %index_key,
+                                        id,
+                                        %error,
+                                        "sidecar encode_and_insert failed; row falls back to FP32 rerank"
+                                    );
+                                });
                             }
                         }
                         CodeChange::Remove(node) => sidecar.remove(*node),
@@ -211,7 +229,7 @@ impl SidecarUpdate<'_> {
                 self.mark_current(state, key);
                 return;
             }
-            sidecars.remove(key);
+            notes.defer_drop(sidecars.remove(key));
         }
         state.sidecar_revisions.lock_or_recover().remove(key);
         let bound = state
@@ -231,11 +249,16 @@ impl SidecarUpdate<'_> {
                     .insert(key.clone(), sidecar);
                 self.mark_current(state, key);
             }
-            Err(error) => tracing::warn!(
-                index_key = %key,
-                %error,
-                "sidecar training failed after commit; search trains it on demand"
-            ),
+            Err(error) => {
+                let index_key = key.clone();
+                notes.after_gate(move || {
+                    tracing::warn!(
+                        index_key = %index_key,
+                        %error,
+                        "sidecar training failed after commit; search trains it on demand"
+                    );
+                });
+            }
         }
     }
 

@@ -6,27 +6,33 @@ use crate::{
     error::LiteError,
     storage::{
         engine::{StorageEngine, WriteOp},
+        pagedb_storage::PagedbStorageMem,
         publish_hook::{CommitId, PublishHook, RecordedHook, UNNUMBERED_COMMIT},
+        publish_notes::PublishNotes,
         source_commit::{OwnedPreparedSource, PreparedSourcePublication},
     },
     sync::outbound::{
-        ColumnarOutbound,
-        durable_queue::test_storage::{InterruptedStorage, Interruption},
+        ColumnarOutbound, DurableOutboundQueue, PendingColumnarBatch,
+        durable_queue::{
+            PendingPayload,
+            test_storage::{InterruptedStorage, Interruption},
+        },
     },
 };
 use nodedb_types::Namespace;
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 struct Publication(Arc<AtomicUsize>);
 impl PreparedSourcePublication for Publication {
-    fn publish(self) {
+    fn expose(self, _commit: CommitId) -> PublishNotes {
         self.0.store(1, Ordering::Release);
+        PublishNotes::new()
     }
     fn abort(self, error: LiteError) -> LiteError {
         self.0.store(2, Ordering::Release);
@@ -68,14 +74,17 @@ async fn receipt_lease_serializes_prior_reads_and_writes() {
             .is_err()
     );
     assert!(matches!(
-        receipt.persist(&storage, &[receipt.write()]).await,
+        receipt
+            .persist_published(&storage, &[receipt.write()], &mut RecordedHook::default())
+            .await,
         SourceOutcome::Committed
     ));
     receipt.resolved();
     drop(receipt);
     let next = next.await.unwrap();
     assert!(matches!(
-        next.persist(&storage, &[next.write()]).await,
+        next.persist_published(&storage, &[next.write()], &mut RecordedHook::default())
+            .await,
         SourceOutcome::Committed
     ));
     next.resolved();
@@ -186,7 +195,9 @@ async fn different_receipt_never_proves_batch_absence() {
         .unwrap();
     storage.interrupt(Interruption::Absent);
     assert!(matches!(
-        receipt.persist(&storage, &[receipt.write()]).await,
+        receipt
+            .persist_published(&storage, &[receipt.write()], &mut RecordedHook::default())
+            .await,
         SourceOutcome::Unknown(_)
     ));
     drop(receipt);
@@ -221,11 +232,12 @@ struct PausedPublication {
     release: Arc<std::sync::Barrier>,
 }
 impl PreparedSourcePublication for PausedPublication {
-    fn publish(self) {
+    fn expose(self, _commit: CommitId) -> PublishNotes {
         self.source.store(1, Ordering::Release);
         self.entered.notify_one();
         self.release.wait();
         self.derived.store(1, Ordering::Release);
+        PublishNotes::new()
     }
     fn abort(self, error: LiteError) -> LiteError {
         error
@@ -454,4 +466,157 @@ async fn unknown_receipt_runs_no_hook() {
     assert!(hook.published.is_empty());
     drop(receipt);
     assert!(registry.check_available().is_err());
+}
+
+/// Stores each exposed commit id in a shared clock and log.
+struct ClockPublication {
+    clock: Arc<AtomicU64>,
+    exposed: Arc<Mutex<Vec<u64>>>,
+}
+impl PreparedSourcePublication for ClockPublication {
+    fn expose(self, commit: CommitId) -> PublishNotes {
+        self.clock.store(commit.value(), Ordering::SeqCst);
+        self.exposed.lock().unwrap().push(commit.value());
+        PublishNotes::new()
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+    fn abandon(self) {}
+}
+
+/// Every capture pins a commit and sees the clock the latest source commit at or below it exposed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_captures_see_each_source_publication_with_its_commit() {
+    const ROUNDS: usize = 60;
+    const READERS: usize = 2;
+    let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
+    let registry = Arc::new(CriticalCommits::default());
+    let base = storage.db.latest_commit().value();
+    let clock = Arc::new(AtomicU64::new(base));
+    let exposed = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..READERS)
+        .map(|_| {
+            let db = Arc::clone(&storage.db);
+            let clock = Arc::clone(&clock);
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                let mut captures = Vec::new();
+                while !done.load(Ordering::SeqCst) {
+                    let seen = Arc::clone(&clock);
+                    let (read, (pinned, counter)) = db
+                        .begin_read_owned_with(false, move |commit| {
+                            (commit, seen.load(Ordering::SeqCst))
+                        })
+                        .await
+                        .unwrap();
+                    drop(read);
+                    captures.push((pinned.value(), counter));
+                    tokio::task::yield_now().await;
+                }
+                captures
+            })
+        })
+        .collect();
+    for _ in 0..ROUNDS {
+        OwnedPreparedSource {
+            storage: Arc::clone(&storage),
+            registry: Arc::clone(&registry),
+            writes: vec![candidate()],
+            publication: ClockPublication {
+                clock: Arc::clone(&clock),
+                exposed: Arc::clone(&exposed),
+            },
+            queues: Vec::new(),
+            guards: Vec::new(),
+        }
+        .execute()
+        .await
+        .unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    let exposed = exposed.lock().unwrap().clone();
+    assert_eq!(exposed.len(), ROUNDS);
+    assert!(exposed.iter().all(|commit| *commit > base));
+    for reader in readers {
+        let captures = reader.await.unwrap();
+        assert!(!captures.is_empty());
+        for (pinned, counter) in captures {
+            let expected = exposed
+                .iter()
+                .copied()
+                .filter(|commit| *commit <= pinned)
+                .max()
+                .unwrap_or(base);
+            assert_eq!(
+                counter, expected,
+                "a capture at commit {pinned} saw the publication of another commit"
+            );
+        }
+    }
+}
+
+/// Records the queue's high water when the publication is exposed.
+struct QueueProbe {
+    queue: DurableOutboundQueue<PagedbStorageMem>,
+    seen: Arc<AtomicU64>,
+}
+impl PreparedSourcePublication for QueueProbe {
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        self.seen.store(self.queue.high_water(), Ordering::SeqCst);
+        PublishNotes::new()
+    }
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+    fn abandon(self) {}
+}
+
+#[tokio::test]
+async fn outbound_queues_publish_after_the_exposed_publication() {
+    let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
+    let registry = Arc::new(CriticalCommits::default());
+    let queue = DurableOutboundQueue::open(Arc::clone(&storage), Namespace::ColumnarPending)
+        .await
+        .unwrap();
+    let batch = queue.prepare(1, columnar_payloads).await.unwrap();
+    let seen = Arc::new(AtomicU64::new(u64::MAX));
+    OwnedPreparedSource {
+        storage,
+        registry: Arc::clone(&registry),
+        writes: vec![candidate()],
+        publication: QueueProbe {
+            queue: queue.clone(),
+            seen: Arc::clone(&seen),
+        },
+        queues: vec![batch],
+        guards: Vec::new(),
+    }
+    .execute()
+    .await
+    .unwrap();
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "the queue published under the gate"
+    );
+    assert_eq!(queue.high_water(), 1);
+    assert!(registry.check_available().is_ok());
+}
+
+/// One columnar row batch per reserved ID, in the queue's own payload codec.
+fn columnar_payloads(ids: &[u64]) -> Result<Vec<Vec<u8>>, LiteError> {
+    ids.iter()
+        .map(|id| {
+            PendingColumnarBatch {
+                batch_id: *id,
+                collection: "a".into(),
+                rows: vec![vec![]],
+                schema_bytes: Vec::new(),
+                seq: 0,
+            }
+            .encode()
+        })
+        .collect()
 }

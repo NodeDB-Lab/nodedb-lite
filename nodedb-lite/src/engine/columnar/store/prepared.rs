@@ -16,6 +16,8 @@ use super::state::{CollectionState, ColumnarEngine};
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -310,13 +312,25 @@ impl PreparedColumnarMutation {
 }
 
 impl PreparedSourcePublication for PreparedColumnarMutation {
-    fn publish(mut self) {
-        self.candidate.dirty = false;
-        let mut live = match self.live.lock() {
-            Ok(live) => live,
-            Err(poisoned) => poisoned.into_inner(),
+    /// The replaced live state, the effects and the lease drop after the gate.
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let Self {
+            effects,
+            mut candidate,
+            live,
+            _lease: lease,
+        } = self;
+        candidate.dirty = false;
+        let replaced = {
+            let mut live = match live.lock() {
+                Ok(live) => live,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::replace(&mut *live, candidate)
         };
-        *live = self.candidate;
+        let mut notes = PublishNotes::new();
+        notes.defer_drop((replaced, effects, lease));
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {

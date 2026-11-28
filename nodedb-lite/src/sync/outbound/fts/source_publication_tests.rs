@@ -7,6 +7,8 @@ use crate::nodedb::LockExt;
 use crate::query::document_ops::{
     history_writes::HistoryWrite, source_commit::SourceCommitFinalizer,
 };
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::{LiteConfig, NodeDbLite, PagedbStorageMem};
 use loro::LoroValue;
 use std::{
@@ -31,10 +33,11 @@ struct PausedFinalizer {
     finished: Arc<AtomicBool>,
 }
 impl SourceCommitFinalizer for PausedFinalizer {
-    fn commit(self: Box<Self>) {
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
         let _ = self.entered.send(());
         let _ = self.release.recv();
         self.finished.store(true, Ordering::Release);
+        PublishNotes::new()
     }
     fn abort(self: Box<Self>, error: LiteError) -> LiteError {
         error

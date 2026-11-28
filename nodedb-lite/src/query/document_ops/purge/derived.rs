@@ -14,6 +14,8 @@ use crate::index::prepared::PreparedDocumentIndexes;
 use crate::nodedb::LockExt;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 /// What the derived removals of one purge cover.
@@ -123,7 +125,9 @@ impl<S: StorageEngine> PurgeDerived<S> {
 }
 
 impl<S: StorageEngine> PreparedSourcePublication for PurgeDerived<S> {
-    fn publish(self) {
+    /// A failed text publication logs after the gate.
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
         if let Some(document) = self.document {
             self.indexes.publish_document_changes(document);
         }
@@ -140,10 +144,12 @@ impl<S: StorageEngine> PreparedSourcePublication for PurgeDerived<S> {
         // so the next open rebuilds the text from stored rows.
         if let Err(error) = published {
             self.fts.distrust_checkpoint();
-            tracing::error!(
-                %error,
-                "text purge publication failed after commit; reopen rebuilds the collection's text from stored rows"
-            );
+            notes.after_gate(move || {
+                tracing::error!(
+                    %error,
+                    "text purge publication failed after commit; reopen rebuilds the collection's text from stored rows"
+                );
+            });
         }
         // Each R-tree is derived state. The batch removed the document's
         // source rows, and the flush after the purge rewrites the checkpoint
@@ -155,6 +161,7 @@ impl<S: StorageEngine> PreparedSourcePublication for PurgeDerived<S> {
         for key in &self.spans {
             spans.forget_doc(key, &self.doc_id);
         }
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {

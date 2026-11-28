@@ -9,6 +9,8 @@ use crate::{
     nodedb::LockExt,
     storage::{
         engine::StorageEngine,
+        publish_hook::CommitId,
+        publish_notes::PublishNotes,
         source_commit::{OwnedPreparedSource, PreparedSourcePublication},
     },
 };
@@ -79,10 +81,21 @@ impl PreparedTimeseriesMutation {
 }
 
 impl PreparedSourcePublication for PreparedTimeseriesMutation {
-    fn publish(mut self) {
-        let mut live = self.live.lock_or_recover();
-        self.candidate.battery_state = live.battery_state;
-        *live = self.candidate;
+    /// The replaced live engine and the lease drop after the gate.
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let Self {
+            mut candidate,
+            live,
+            _lease: lease,
+        } = self;
+        let replaced = {
+            let mut live = live.lock_or_recover();
+            candidate.battery_state = live.battery_state;
+            std::mem::replace(&mut *live, candidate)
+        };
+        let mut notes = PublishNotes::new();
+        notes.defer_drop((replaced, lease));
+        notes
     }
     fn abort(self, error: LiteError) -> LiteError {
         error

@@ -11,6 +11,8 @@ use crate::index::{IndexCatalog, IndexEngine};
 use crate::nodedb::KvLocalState;
 use crate::nodedb::LockExt;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
 use nodedb_types::Namespace;
 use std::sync::Arc;
@@ -91,24 +93,28 @@ pub(crate) struct KvPublication {
     sorted_names: Vec<String>,
     buffered: usize,
 }
-impl KvPublication {
-    fn publish(self) {
+impl PreparedSourcePublication for KvPublication {
+    /// The flushed buffer prefix and overlay drop after the gate.
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
         self.indexes.publish_durable_rows(self.rows);
         self.indexes.forget_sorted(&self.sorted_names);
         if self.buffered > 0 {
             let mut buffer = self.local.write_buf.lock_or_recover();
-            buffer.ops.drain(..self.buffered);
-            buffer.overlay.clear();
+            let flushed_len = self.buffered.min(buffer.ops.len());
+            let kept = buffer.ops.split_off(flushed_len);
+            let flushed = std::mem::replace(&mut buffer.ops, kept);
+            let overlay = std::mem::take(&mut buffer.overlay);
+            drop(buffer);
+            notes.defer_drop((flushed, overlay));
         }
         let mut cache = self.local.cache.lock_or_recover();
-        for key in self.keys {
-            cache.pop(&key);
+        for key in &self.keys {
+            cache.pop(key);
         }
-    }
-}
-impl PreparedSourcePublication for KvPublication {
-    fn publish(self) {
-        KvPublication::publish(self);
+        drop(cache);
+        notes.defer_drop(self.keys);
+        notes
     }
     fn abort(self, error: LiteError) -> LiteError {
         error

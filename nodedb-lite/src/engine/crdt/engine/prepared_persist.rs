@@ -7,6 +7,7 @@ use super::checkpoint::CrdtWrite;
 use super::prepared::PreparedCrdtUnit;
 use super::types::CrdtEngine;
 use crate::error::LiteError;
+use crate::storage::publish_notes::PublishNotes;
 
 /// A frozen native candidate with its private queue revisions.
 #[must_use]
@@ -80,25 +81,44 @@ impl CrdtEngine {
     }
 
     /// Publish after the complete atomic batch commits. No fallible work runs here.
+    /// The replaced state and the candidate's remaining parts drop here.
+    #[cfg(test)]
     pub(super) fn publish_unit(&mut self, commit: PreparedCrdtCommit) -> PublishedCrdtLease {
+        let mut notes = PublishNotes::new();
+        let lease = self.publish_unit_into(commit, &mut notes);
+        notes.handle();
+        lease
+    }
+
+    /// [`Self::publish_unit`] under the storage reader gate. The replaced
+    /// state and the candidate's remaining parts drop with `notes`.
+    pub(super) fn publish_unit_into(
+        &mut self,
+        commit: PreparedCrdtCommit,
+        notes: &mut PublishNotes,
+    ) -> PublishedCrdtLease {
         let PreparedCrdtCommit {
             unit,
             state_write,
             new_revisions,
             live_id_bytes,
-            ..
         } = commit;
         let PreparedCrdtUnit {
             collection,
             state,
+            lease,
+            memory,
+            reservations,
+            rows,
+            touched_at,
             pending,
             live_ids,
             sync,
-            lease,
+            valid: _,
             fresh_ops,
-            ..
         } = unit;
-        self.states.insert(collection.clone(), state);
+        notes.defer_drop((memory, reservations, rows, touched_at));
+        notes.defer_drop(self.states.insert(collection.clone(), state));
         if let Some(ops) = fresh_ops {
             self.local_rebuilt_ops.insert(collection.clone(), ops);
         }
@@ -118,11 +138,12 @@ impl CrdtEngine {
             .live_id_bytes
             .saturating_sub(old_bytes)
             .saturating_add(live_id_bytes);
-        if live_ids.is_empty() {
-            self.live_ids.remove(&collection);
+        let replaced_ids = if live_ids.is_empty() {
+            self.live_ids.remove(&collection)
         } else {
-            self.live_ids.insert(collection, live_ids);
-        }
+            self.live_ids.insert(collection, live_ids)
+        };
+        notes.defer_drop(replaced_ids);
         if sync {
             self.pending_max_mutation_id = new_revisions
                 .iter()

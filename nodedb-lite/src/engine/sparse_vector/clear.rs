@@ -22,6 +22,8 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::prepared::PreparedSparseDocuments;
@@ -82,11 +84,12 @@ impl PreparedSparseClear {
         std::mem::take(&mut self.writes)
     }
 
-    /// Drop every live index of the cleared collections.
-    fn apply(&self) {
+    /// Drop every live index of the cleared collections. The removed indexes
+    /// drop after the gate.
+    fn expose_into(&self, notes: &mut PublishNotes) {
         let mut manager = self.state.manager.lock_or_recover();
         for collection in &self.collections {
-            manager.clear_collection(collection);
+            notes.defer_drop(manager.clear_collection(collection));
         }
     }
 }
@@ -101,8 +104,10 @@ impl Drop for PreparedSparseClear {
 }
 
 impl PreparedSourcePublication for PreparedSparseClear {
-    fn publish(self) {
-        self.apply();
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
+        self.expose_into(&mut notes);
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {
@@ -113,8 +118,10 @@ impl PreparedSourcePublication for PreparedSparseClear {
 }
 
 impl SourceCommitFinalizer for PreparedSparseClear {
-    fn commit(self: Box<Self>) {
-        self.apply();
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
+        self.expose_into(&mut notes);
+        notes
     }
 
     fn abandon(self: Box<Self>) {}
@@ -171,14 +178,15 @@ impl PreparedSparseReplacement {
 }
 
 impl PreparedSourcePublication for PreparedSparseReplacement {
-    fn publish(self) {
+    fn expose(self, commit: CommitId) -> PublishNotes {
         let Self { clear, documents } = self;
         let state = Arc::clone(&clear.state);
-        clear.publish();
+        let notes = clear.expose(commit);
         state
             .manager
             .lock_or_recover()
             .publish_document_changes(documents);
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {
@@ -195,6 +203,7 @@ mod tests {
     use super::super::key::SparseIndexKey;
     use super::*;
     use crate::storage::pagedb_storage::PagedbStorageMem;
+    use crate::storage::publish_hook::UNNUMBERED_COMMIT;
 
     fn vector(entries: &[(u32, f32)]) -> SparseVector {
         SparseVector::from_entries(entries.to_vec()).unwrap()
@@ -230,7 +239,7 @@ mod tests {
             .expect("rewritten index");
         assert_eq!(index.documents(), vec![("doc".to_owned(), vec![(1, 2.0)])]);
 
-        clear.publish();
+        clear.expose(UNNUMBERED_COMMIT).handle();
         let mut manager = state.manager.lock_or_recover();
         assert!(!manager.is_clearing("c"));
         manager.publish_document_changes(change);

@@ -10,6 +10,7 @@ use nodedb_types::{DatabaseId, TenantId};
 
 use super::{CrdtEngine, bind, memory, source};
 use crate::nodedb::LockExt;
+use crate::storage::publish_hook::UNNUMBERED_COMMIT;
 
 #[test]
 fn source_capture_without_native_candidates_preserves_later_revisions() {
@@ -38,7 +39,7 @@ fn source_capture_without_native_candidates_preserves_later_revisions() {
             .upsert("pages", "a", &[("title", LoroValue::from("later"))])
             .unwrap()
     };
-    durability.publish();
+    durability.expose(UNNUMBERED_COMMIT).handle();
 
     let engine = owner.lock_or_recover();
     assert_eq!(engine.acked_version("pages"), 123);

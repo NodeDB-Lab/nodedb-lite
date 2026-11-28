@@ -25,6 +25,8 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::storage::engine::WriteOp;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::key::SparseIndexKey;
@@ -178,7 +180,7 @@ impl PreparedSparseMutation {
     }
 
     /// Apply every staged step to the live indexes, in staging order.
-    fn apply(self) {
+    fn apply_steps(self) {
         let mut manager = self.state.manager.lock_or_recover();
         for step in &self.steps {
             manager.apply_public(&step.key, &step.doc_id, step.vector.as_ref());
@@ -187,8 +189,9 @@ impl PreparedSparseMutation {
 }
 
 impl PreparedSourcePublication for PreparedSparseMutation {
-    fn publish(self) {
-        self.apply();
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        self.apply_steps();
+        PublishNotes::new()
     }
 
     fn abort(self, error: LiteError) -> LiteError {
@@ -199,8 +202,9 @@ impl PreparedSourcePublication for PreparedSparseMutation {
 }
 
 impl SourceCommitFinalizer for PreparedSparseMutation {
-    fn commit(self: Box<Self>) {
-        self.apply();
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
+        self.apply_steps();
+        PublishNotes::new()
     }
 
     fn abandon(self: Box<Self>) {}
@@ -213,6 +217,7 @@ impl SourceCommitFinalizer for PreparedSparseMutation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::publish_hook::UNNUMBERED_COMMIT;
 
     fn vector(entries: &[(u32, f32)]) -> SparseVector {
         SparseVector::from_entries(entries.to_vec()).unwrap()
@@ -244,7 +249,7 @@ mod tests {
                 .search("c", "f", &query, 10)
                 .is_empty()
         );
-        PreparedSourcePublication::publish(unit);
+        PreparedSourcePublication::expose(unit, UNNUMBERED_COMMIT).handle();
         let hits = state.manager.lock_or_recover().search("c", "f", &query, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].doc_id, "b");

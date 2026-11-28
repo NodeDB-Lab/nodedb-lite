@@ -9,6 +9,8 @@ use super::prepared_persist::PreparedCrdtCommit;
 use super::types::CrdtEngine;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 
 /// The checked engine and candidate move together through durable storage.
 #[must_use]
@@ -60,9 +62,19 @@ impl BoundPreparedCrdtCommit {
         self.commit.state_write()
     }
 
+    /// Stage work that stays invisible until [`Self::expose`]. The reader gate is free.
+    pub(crate) fn apply(&mut self, _commit: CommitId) {}
+
     /// Publish through the original checked owner after atomic storage commits.
-    pub(crate) fn publish(self) -> PublishedCrdtLease {
-        self.owner.lock_or_recover().publish_unit(self.commit)
+    ///
+    /// The storage reader gate is held for write. The replaced state drops with the notes.
+    pub(crate) fn expose(self, _commit: CommitId) -> (PublishedCrdtLease, PublishNotes) {
+        let mut notes = PublishNotes::new();
+        let lease = self
+            .owner
+            .lock_or_recover()
+            .publish_unit_into(self.commit, &mut notes);
+        (lease, notes)
     }
 }
 

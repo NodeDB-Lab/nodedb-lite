@@ -36,6 +36,8 @@ use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::OwnedSourceCommit;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::{AnyPublication, PreparedSourcePublication};
 
 use super::marker::{Overlays, TruncateMarker};
@@ -183,17 +185,19 @@ struct OverlayClear {
 }
 
 impl PreparedSourcePublication for OverlayClear {
-    fn publish(self) {
+    /// The cleared trees drop after the gate. A text release error fences after the gate.
+    fn expose(self, _commit: CommitId) -> PublishNotes {
         let Self {
             spatial,
             fts,
             clears,
             stamp,
         } = self;
+        let mut notes = PublishNotes::new();
         {
             let mut spatial = spatial.lock_or_recover();
             for (collection, _) in &clears {
-                spatial.clear_collection(collection);
+                notes.defer_drop(spatial.clear_collection(collection));
             }
         }
         let text: Vec<&String> = clears
@@ -202,7 +206,7 @@ impl PreparedSourcePublication for OverlayClear {
             .map(|(collection, _)| collection)
             .collect();
         if text.is_empty() {
-            return;
+            return notes;
         }
         let mut manager = fts.manager.lock_or_recover();
         // Each collection's text ends even when an earlier one fails.
@@ -213,12 +217,15 @@ impl PreparedSourcePublication for OverlayClear {
         }
         // The batch is durable and marked the text checkpoint incomplete, so
         // a reopen rebuilds the index. The live index must not serve meanwhile.
+        drop(manager);
         if let Err(error) = released {
-            drop(manager);
-            fts.commits.fence(format!(
-                "a committed TRUNCATE could not clear or restore its text indexes: {error}"
-            ));
+            notes.after_gate(move || {
+                fts.commits.fence(format!(
+                    "a committed TRUNCATE could not clear or restore its text indexes: {error}"
+                ));
+            });
         }
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {

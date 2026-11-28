@@ -5,7 +5,7 @@ use crate::{
     error::LiteError,
     storage::{
         engine::{StorageEngine, WriteOp},
-        publish_hook::{CommitId, PublishHook, publish_unnumbered},
+        publish_hook::{PublishHook, publish_unnumbered},
     },
 };
 use nodedb_types::Namespace;
@@ -67,15 +67,6 @@ impl SourceReceipt {
             value: self.expected.clone(),
         }
     }
-    pub(crate) async fn persist<S: StorageEngine>(
-        &self,
-        storage: &S,
-        writes: &[WriteOp],
-    ) -> SourceOutcome {
-        self.persist_published(storage, writes, &mut NoPublish)
-            .await
-    }
-
     /// Persist `writes` with `hook` running at the storage publication point.
     ///
     /// A failed write resolves through the exact receipt row.
@@ -107,17 +98,6 @@ impl SourceReceipt {
                 ),
             }),
         }
-    }
-}
-
-/// The hook [`SourceReceipt::persist`] runs: no publication work.
-struct NoPublish;
-
-impl PublishHook for NoPublish {
-    fn at_publish(&mut self, _commit: CommitId) {}
-
-    fn ran(&self) -> bool {
-        false
     }
 }
 

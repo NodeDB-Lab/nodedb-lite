@@ -3,6 +3,7 @@ mod candidate;
 pub mod crdt_adapter;
 pub mod crud;
 pub mod engine;
+pub(crate) mod forget;
 pub mod history;
 pub mod indexed;
 pub(crate) mod key;

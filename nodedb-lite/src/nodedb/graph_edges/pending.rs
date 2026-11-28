@@ -23,6 +23,8 @@ use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::query::txn::graph::{StagedLabels, apply_labels};
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::gate::EdgeWriteGuard;
@@ -160,21 +162,28 @@ impl PendingPasses {
     /// Apply every staged change to the live CSR once the batch is durable.
     ///
     /// A refusal leaves the live CSR behind the batch. The first refusal
-    /// fences source commits: the database takes no write until it reopens.
-    fn apply(&self) {
+    /// fences source commits after the gate: the database takes no write
+    /// until it reopens. The edge gates and reservations drop after the gate.
+    fn expose_all(self) -> PublishNotes {
+        let mut notes = PublishNotes::new();
         if let Some(error) = self.apply_all() {
-            let detail = format!(
-                "the graph index refused a committed edge or node label write: {error}. Reopen the database before writing"
-            );
-            tracing::error!(%detail, "fenced source commits after a graph index refusal");
-            self.fts.commits.fence(detail);
+            let fts = Arc::clone(&self.fts);
+            notes.after_gate(move || {
+                let detail = format!(
+                    "the graph index refused a committed edge or node label write: {error}. Reopen the database before writing"
+                );
+                tracing::error!(%detail, "fenced source commits after a graph index refusal");
+                fts.commits.fence(detail);
+            });
         }
+        notes.defer_drop(self);
+        notes
     }
 }
 
 impl PreparedSourcePublication for PendingPasses {
-    fn publish(self) {
-        self.apply();
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        self.expose_all()
     }
 
     fn abort(self, error: LiteError) -> LiteError {
@@ -185,8 +194,8 @@ impl PreparedSourcePublication for PendingPasses {
 }
 
 impl SourceCommitFinalizer for PendingPasses {
-    fn commit(self: Box<Self>) {
-        self.apply();
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
+        (*self).expose_all()
     }
 
     fn abandon(self: Box<Self>) {}

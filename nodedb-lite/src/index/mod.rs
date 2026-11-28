@@ -4,6 +4,7 @@
 
 pub mod catalog;
 pub(crate) mod ddl;
+mod ddl_drop;
 pub(crate) mod document;
 pub(crate) mod durable;
 pub(crate) mod key;

@@ -22,6 +22,8 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::SpatialIndexManager;
@@ -301,15 +303,16 @@ impl PreparedSpatialMutation {
     /// step in staging order.
     ///
     /// The batch is durable, so a refusal leaves the live R-trees behind it.
-    /// The first refusal fences source commits: the database takes no write
-    /// until it reopens, and the reopen rebuilds from the source rows. Every
-    /// later change still applies.
-    fn apply(self) {
+    /// The first refusal fences source commits after the gate: the database
+    /// takes no write until it reopens, and the reopen rebuilds from the
+    /// source rows. Every later change still applies. The cleared trees and
+    /// the unit itself drop after the gate.
+    fn expose_into(self, notes: &mut PublishNotes) {
         let mut first_error: Option<LiteError> = None;
         {
             let mut live = self.handles.spatial.lock_or_recover();
             for collection in &self.clears {
-                live.clear_collection(collection);
+                notes.defer_drop(live.clear_collection(collection));
             }
             for step in &self.steps {
                 let applied = match &step.geometry {
@@ -337,12 +340,16 @@ impl PreparedSpatialMutation {
             }
         }
         if let Some(error) = first_error {
-            let detail = format!(
-                "the spatial index refused a committed write: {error}. Reopen the database before writing"
-            );
-            tracing::error!(%detail, "fenced source commits after a spatial index refusal");
-            self.handles.commits.fence(detail);
+            let commits = Arc::clone(&self.handles.commits);
+            notes.after_gate(move || {
+                let detail = format!(
+                    "the spatial index refused a committed write: {error}. Reopen the database before writing"
+                );
+                tracing::error!(%detail, "fenced source commits after a spatial index refusal");
+                commits.fence(detail);
+            });
         }
+        notes.defer_drop(self);
     }
 }
 
@@ -367,8 +374,10 @@ pub(crate) fn removals(deletes: &[WriteOp]) -> Vec<SpatialStep> {
 }
 
 impl PreparedSourcePublication for PreparedSpatialMutation {
-    fn publish(self) {
-        self.apply();
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
+        self.expose_into(&mut notes);
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {
@@ -379,8 +388,10 @@ impl PreparedSourcePublication for PreparedSpatialMutation {
 }
 
 impl SourceCommitFinalizer for PreparedSpatialMutation {
-    fn commit(self: Box<Self>) {
-        self.apply();
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
+        (*self).expose_into(&mut notes);
+        notes
     }
 
     fn abandon(self: Box<Self>) {}

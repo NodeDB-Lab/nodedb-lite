@@ -14,6 +14,7 @@ use crate::{
     error::LiteError,
     storage::{
         engine::StorageEngine,
+        publish_hook::RecordedHook,
         source_receipt::{SourceOutcome, SourceReceipt},
     },
 };
@@ -158,7 +159,10 @@ async fn receipt_distinguishes_committed_error_and_absent_source_batches() {
         writes.push(receipt.write());
         prepared.before_io();
         storage.mode.store(mode, Ordering::SeqCst);
-        match receipt.persist(&*storage, &writes).await {
+        match receipt
+            .persist_published(&*storage, &writes, &mut RecordedHook::default())
+            .await
+        {
             SourceOutcome::Committed => prepared.publish(),
             SourceOutcome::Absent(_) => prepared.abort(),
             SourceOutcome::Unknown(_) => panic!("source outcome unexpectedly unresolved"),
@@ -222,7 +226,9 @@ async fn unknown_receipt_wakes_waiters_and_recovers_only_after_close() {
     storage.mode.store(5, Ordering::SeqCst);
     prepared.before_io();
     assert!(matches!(
-        receipt.persist(&*storage, &writes).await,
+        receipt
+            .persist_published(&*storage, &writes, &mut RecordedHook::default())
+            .await,
         SourceOutcome::Unknown(_)
     ));
     prepared.fence_unknown();
@@ -331,7 +337,9 @@ async fn cancelled_caller_leaves_owned_source_receipt_and_queue_publication_runn
             let _registration = registration;
             prepared.before_io();
             assert!(matches!(
-                receipt.persist(&*storage, &writes).await,
+                receipt
+                    .persist_published(&*storage, &writes, &mut RecordedHook::default())
+                    .await,
                 SourceOutcome::Committed
             ));
             prepared.publish();

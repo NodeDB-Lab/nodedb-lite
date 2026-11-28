@@ -15,6 +15,7 @@ use super::super::row_write::CrdtUnitWrite;
 use super::super::types::PendingDelta;
 use super::CrdtEngine;
 use crate::nodedb::LockExt;
+use crate::storage::publish_hook::UNNUMBERED_COMMIT;
 
 fn memory() -> ScopedMemory {
     ScopedMemory::new(
@@ -97,8 +98,8 @@ fn publication_preserves_live_ack_resequence_and_dirty_revisions() {
         engine.set_pending_delta_seq(resequenced, 42);
         engine.set_acked_version("pages", 91);
     }
-    let publication = bound.publish();
-    durability.publish();
+    let publication = bound.expose(UNNUMBERED_COMMIT).0;
+    durability.expose(UNNUMBERED_COMMIT).handle();
     drop(publication);
     let engine = owner.lock_or_recover();
     assert_eq!(engine.acked_version("pages"), 91);
@@ -159,8 +160,8 @@ fn local_only_candidate_persists_without_outbound_publication() {
         .unwrap()
         .unwrap();
     assert_eq!(durability.serialized_pending().len(), count);
-    let publication = bound.publish();
-    durability.publish();
+    let publication = bound.expose(UNNUMBERED_COMMIT).0;
+    durability.expose(UNNUMBERED_COMMIT).handle();
     drop(publication);
     let engine = owner.lock_or_recover();
     assert_eq!(engine.pending_count(), count);
@@ -205,8 +206,8 @@ fn prepared_persistence_captures_unpersisted_prerequisites_for_replay() {
         receiver.import(&delta.delta_bytes).unwrap();
     }
     assert_eq!(receiver.read_row_deep("docs", "a"), expected);
-    let publication = bound.publish();
-    durability.publish();
+    let publication = bound.expose(UNNUMBERED_COMMIT).0;
+    durability.expose(UNNUMBERED_COMMIT).handle();
     drop(publication);
     assert_eq!(
         owner.lock_or_recover().read_document("docs", "a"),
@@ -289,9 +290,9 @@ fn final_shared_snapshot_excludes_early_acks_and_captures_new_sequences_and_cand
     );
     let publications: Vec<_> = units
         .into_iter()
-        .map(BoundPreparedCrdtCommit::publish)
+        .map(|unit| unit.expose(UNNUMBERED_COMMIT).0)
         .collect();
-    durability.publish();
+    durability.expose(UNNUMBERED_COMMIT).handle();
     drop(publications);
     let engine = owner.lock_or_recover();
     assert!(!engine.has_unpersisted_deltas());
@@ -388,8 +389,8 @@ fn clean_backlog_payloads_do_not_consume_the_next_source_statements_capture_budg
         if !sync {
             assert_eq!(durability.max_mutation_id(), clean_max);
         }
-        let publication = bound.publish();
-        durability.publish();
+        let publication = bound.expose(UNNUMBERED_COMMIT).0;
+        durability.expose(UNNUMBERED_COMMIT).handle();
         drop(publication);
         assert_eq!(
             owner.lock_or_recover().pending_count(),

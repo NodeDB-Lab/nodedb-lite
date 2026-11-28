@@ -25,6 +25,8 @@ use crate::error::LiteError;
 use crate::nodedb::{LockExt, NodeDbLite};
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::storage::engine::StorageEngine;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
 
 use super::gate::EdgeWriteGuard;
 use super::handles::EdgeUnitHandles;
@@ -72,7 +74,17 @@ impl RemoteEdgeRefresh {
     /// leaves the CSR behind the live rows, so it also fences source commits
     /// until the database reopens. A fenced database never flushes, so its
     /// stored CSR checkpoints stay untrusted and the reopen rebuilds them.
-    fn run_fencing(&self, fts: &FtsState) -> Result<(), LiteError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_fencing(&self, fts: &Arc<FtsState>) -> Result<(), LiteError> {
+        let mut notes = PublishNotes::new();
+        let outcome = self.run_noting(fts, &mut notes);
+        notes.handle();
+        outcome
+    }
+
+    /// [`Self::run_fencing`] with the log and the fence in `notes`, for a
+    /// refresh under the storage reader gate.
+    fn run_noting(&self, fts: &Arc<FtsState>, notes: &mut PublishNotes) -> Result<(), LiteError> {
         match self.run() {
             Ok(()) => Ok(()),
             Err(RefreshError::Refused(error)) => Err(error),
@@ -80,8 +92,11 @@ impl RemoteEdgeRefresh {
                 let detail = format!(
                     "the graph index refused a committed remote edge: {error}. Reopen the database before writing"
                 );
-                tracing::error!(%detail, "fenced source commits after a graph index refusal");
-                fts.commits.fence(detail);
+                let fts = Arc::clone(fts);
+                notes.after_gate(move || {
+                    tracing::error!(%detail, "fenced source commits after a graph index refusal");
+                    fts.commits.fence(detail);
+                });
                 Err(error)
             }
         }
@@ -200,14 +215,16 @@ struct RemoteEdgePublication {
 
 impl SourceCommitFinalizer for RemoteEdgePublication {
     /// A refresh error stays for the write, as
-    /// [`RemoteEdgeRefresh::run_fencing`] leaves it.
-    fn commit(self: Box<Self>) {
-        let Some(refresh) = &self.refresh else {
-            return;
-        };
-        if let Err(error) = refresh.run_fencing(&self.fts) {
+    /// [`RemoteEdgeRefresh::run_fencing`] leaves it. The edge gate drops after the gate.
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
+        if let Some(refresh) = &self.refresh
+            && let Err(error) = refresh.run_noting(&self.fts, &mut notes)
+        {
             *self.outcome.lock_or_recover() = Some(error);
         }
+        notes.defer_drop(self);
+        notes
     }
 
     fn abandon(self: Box<Self>) {}

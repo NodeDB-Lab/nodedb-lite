@@ -5,8 +5,8 @@ use crate::{
     nodedb::LockExt,
     query::engine::{test_governor, test_scoped_memory},
     storage::{
-        engine::StorageEngine, pagedb_storage::PagedbStorageMem,
-        source_commit::PreparedSourcePublication,
+        engine::StorageEngine, pagedb_storage::PagedbStorageMem, publish_hook::UNNUMBERED_COMMIT,
+        publish_notes::test_events::count_warnings, source_commit::PreparedSourcePublication,
     },
 };
 use nodedb_types::{
@@ -66,7 +66,7 @@ async fn repeated_mutations_keep_ordered_bindings_and_spans() {
     assert!(state.hnsw_indices.lock_or_recover().is_empty());
     assert_eq!(prepared.stamp().revision, 1);
     commit(&mut prepared, &state).await;
-    prepared.publish();
+    prepared.expose(UNNUMBERED_COMMIT).handle();
     let indices = state.hnsw_indices.lock_or_recover();
     let graph = indices.get(&key).unwrap();
     assert_eq!(graph.len(), 4);
@@ -85,6 +85,45 @@ async fn repeated_mutations_keep_ordered_bindings_and_spans() {
             .ended_doc(2),
         Some("a")
     );
+    assert!(state.preparation.try_lock().is_ok());
+}
+
+/// A graph that refuses a committed write is discarded under the gate. Its log waits in the notes.
+#[tokio::test]
+async fn failed_graph_update_discards_the_graph_and_logs_after_the_commit() {
+    let state = state().await;
+    let key = VectorIndexKey::new("vectors", "");
+    let mut prepared = PreparedVectorSource::prepare(
+        state.clone(),
+        state.prepare_source_lease().await,
+        key.clone(),
+        vec![put("a", &[1.0, 2.0], 10)],
+        None,
+    )
+    .await
+    .unwrap();
+    commit(&mut prepared, &state).await;
+    // A live graph of another dimension refuses the committed vector.
+    state.hnsw_indices.lock_or_recover().insert(
+        key.clone(),
+        crate::engine::vector::HnswIndex::new(3, crate::engine::vector::HnswParams::default()),
+    );
+    let (notes, under_gate) = count_warnings(|| prepared.expose(UNNUMBERED_COMMIT));
+    assert_eq!(under_gate, 0, "expose logs nothing under the gate");
+    assert!(!state.hnsw_indices.lock_or_recover().contains_key(&key));
+    assert!(
+        state
+            .vector_id_map
+            .lock_or_recover()
+            .node(&key, "a")
+            .is_none()
+    );
+    assert!(
+        state.preparation.try_lock().is_err(),
+        "the lease drops after the gate"
+    );
+    let ((), after_gate) = count_warnings(|| notes.handle());
+    assert_eq!(after_gate, 1);
     assert!(state.preparation.try_lock().is_ok());
 }
 
@@ -109,7 +148,7 @@ async fn evicted_quantized_graph_preserves_nodes_and_exact_source_rows() {
     .await
     .unwrap();
     commit(&mut first, &state).await;
-    first.publish();
+    first.expose(UNNUMBERED_COMMIT).handle();
     state.hnsw_indices.lock_or_recover().remove(&key);
     state.evicted.lock_or_recover().insert(key.clone());
     let mut next = PreparedVectorSource::prepare(
@@ -123,7 +162,7 @@ async fn evicted_quantized_graph_preserves_nodes_and_exact_source_rows() {
     .unwrap();
     let stamp = next.stamp().clone();
     commit(&mut next, &state).await;
-    next.publish();
+    next.expose(UNNUMBERED_COMMIT).handle();
     // The evicted graph reloads with its nodes: `a` leaves node 0 for node 2.
     {
         let indices = state.hnsw_indices.lock_or_recover();
@@ -282,7 +321,7 @@ async fn empty_reset_clears_tombstones_without_advancing_the_statement_twice() {
     .await
     .unwrap();
     commit(&mut first, &state).await;
-    first.publish();
+    first.expose(UNNUMBERED_COMMIT).handle();
     let mut empty = PreparedVectorSource::prepare(
         state.clone(),
         state.prepare_source_lease().await,
@@ -300,7 +339,7 @@ async fn empty_reset_clears_tombstones_without_advancing_the_statement_twice() {
     assert_eq!(empty.stamp(), &stamp);
     assert_eq!(stamp.revision, 2);
     commit(&mut empty, &state).await;
-    empty.publish();
+    empty.expose(UNNUMBERED_COMMIT).handle();
     assert!(
         state
             .hnsw_indices
@@ -340,7 +379,7 @@ async fn single_writes_grow_the_live_graph_in_place() {
                 key != &head && key != &sidecar,
         }));
         state.storage.batch_write(&writes).await.unwrap();
-        prepared.publish();
+        prepared.expose(UNNUMBERED_COMMIT).handle();
         assert_eq!(
             state
                 .hnsw_indices

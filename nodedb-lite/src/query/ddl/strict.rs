@@ -4,10 +4,10 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
+use crate::engine::strict::forget::ForgetStrictCollection;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
-use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::parser::parse_strict_schema;
 
@@ -65,8 +65,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .await?;
         let sparse_writes = sparse.take_writes();
         let strict = &self.strict;
-        let dropped = self
-            .indexes
+        self.indexes
             .drop_collection_with(
                 &*self.storage,
                 &self.fts_state.commits,
@@ -76,13 +75,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     ops.extend(sparse_writes);
                     Ok::<_, LiteError>(ops)
                 },
+                (sparse, ForgetStrictCollection::new(&self.strict, name)),
             )
-            .await;
-        match dropped {
-            Ok(()) => sparse.publish(),
-            Err(error) => return Err(sparse.abort(error)),
-        }
-        self.strict.forget_collection(name)
+            .await
     }
 }
 
