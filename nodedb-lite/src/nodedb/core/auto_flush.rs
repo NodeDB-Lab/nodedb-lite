@@ -25,17 +25,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// # Usage
     ///
     /// The `open*` constructors already start this task from
-    /// [`LiteConfig::auto_flush_ms`](crate::config::LiteConfig::auto_flush_ms),
-    /// so calling it is only needed to change the interval afterwards:
+    /// [`LiteConfig::auto_flush_ms`](crate::config::LiteConfig::auto_flush_ms).
+    /// A database opened with `auto_flush_ms: 0` starts none, and this call
+    /// starts it later:
     ///
     /// ```ignore
-    /// let db = NodeDbLite::open(storage).await?;
-    /// db.start_auto_flush(5_000); // slow the flusher down to five seconds
+    /// let config = LiteConfig { auto_flush_ms: 0, ..LiteConfig::default() };
+    /// let db = NodeDbLite::open_with_config(storage, config).await?;
+    /// assert!(db.start_auto_flush(5_000));
     /// ```
     ///
-    /// Each call spawns an additional task rather than replacing the running
-    /// one, so opening with `auto_flush_ms: 0` is the way to take full manual
-    /// control of when flushes happen.
+    /// One flush task runs per database. A call while one runs spawns
+    /// nothing and returns `false`, and the running task keeps its interval.
+    /// Returns `true` when this call started the task. Opening with
+    /// `auto_flush_ms: 0` and never calling this leaves every flush to the
+    /// caller.
     ///
     /// # Task lifecycle
     ///
@@ -48,16 +52,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// # Disabling
     ///
     /// Pass `interval_ms = 0` to skip spawning entirely (auto-flush disabled).
-    pub fn start_auto_flush(self: &Arc<Self>, interval_ms: u64) {
+    /// The call then returns `false`.
+    pub fn start_auto_flush(self: &Arc<Self>, interval_ms: u64) -> bool {
         if interval_ms == 0 {
-            return;
+            return false;
         }
 
         let weak: Weak<Self> = Arc::downgrade(self);
         let period = Duration::from_millis(interval_ms);
 
-        let (stop_tx, mut stop) = crate::tasks::TaskRegistry::signal();
-        let handle = crate::runtime::spawn(async move {
+        self.tasks
+            .start_unique(crate::tasks::TaskKind::AutoFlush, move |stop| {
+                Self::spawn_auto_flush(weak, period, stop)
+            })
+    }
+
+    /// Spawn the flush loop over `weak`, ticking every `period`.
+    fn spawn_auto_flush(
+        weak: Weak<Self>,
+        period: Duration,
+        mut stop: crate::tasks::StopSignal,
+    ) -> crate::runtime::TaskHandle {
+        crate::runtime::spawn(async move {
             let mut ticker = crate::runtime::interval(period);
             // A flush that outlasts its own period must not be followed by the
             // ticks it missed, back to back. Each pass takes the `crdt` lock,
@@ -88,8 +104,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 // not keep the database alive between ticks.
                 drop(db);
             }
-        });
-        self.tasks
-            .track(crate::tasks::TaskKind::AutoFlush, stop_tx, handle);
+        })
     }
 }
