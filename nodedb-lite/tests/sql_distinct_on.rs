@@ -226,3 +226,37 @@ async fn union_dedupes_rows_that_differ_only_in_a_working_key() {
     assert_no_working_column(&all);
     assert_eq!(all.rows.len(), 3);
 }
+
+/// One row per key, the first by ORDER BY, on a strict and a schemaless
+/// collection alike. Plain DISTINCT over every column would keep three rows.
+#[tokio::test]
+async fn distinct_on_keeps_one_row_per_key_on_every_document_engine() {
+    let db = open().await;
+    sql(
+        &db,
+        "CREATE COLLECTION dos_strict (id TEXT PRIMARY KEY, k INT, v INT) \
+         WITH (engine='document_strict')",
+    )
+    .await;
+    sql(&db, "CREATE COLLECTION dos_loose").await;
+    for table in ["dos_strict", "dos_loose"] {
+        for (id, k, v) in [("r1", 1, 1), ("r2", 1, 2), ("r3", 2, 3)] {
+            sql(
+                &db,
+                &format!("INSERT INTO {table} (id, k, v) VALUES ('{id}', {k}, {v})"),
+            )
+            .await;
+        }
+        let query = format!("SELECT DISTINCT ON (k) k, v FROM {table} ORDER BY k, v DESC");
+        let result = sql(&db, &query).await;
+        assert_no_working_column(&result);
+        assert_eq!(
+            result.rows,
+            [
+                vec![Value::Integer(1), Value::Integer(2)],
+                vec![Value::Integer(2), Value::Integer(3)],
+            ],
+            "{query}"
+        );
+    }
+}

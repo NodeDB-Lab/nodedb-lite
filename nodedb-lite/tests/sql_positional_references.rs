@@ -191,6 +191,43 @@ async fn a_position_counts_a_single_relation_star() {
         .rows,
         [row(&["i1", "a", "20"]), row(&["i3", "b", "30"])]
     );
+    // A star beside an evaluated entry: 2 is the star's `grp`, 4 the entry.
+    assert_eq!(
+        sql(&db, "SELECT *, qty + 1 FROM pr_items ORDER BY 2, 3")
+            .await
+            .rows,
+        [
+            row(&["i4", "a", "5", "6"]),
+            row(&["i1", "a", "20", "21"]),
+            row(&["i5", "b", "1", "2"]),
+            row(&["i2", "b", "10", "11"]),
+            row(&["i3", "b", "30", "31"]),
+        ]
+    );
+    assert_eq!(
+        sql(&db, "SELECT *, qty + 1 FROM pr_items ORDER BY 4 DESC")
+            .await
+            .rows,
+        [
+            row(&["i3", "b", "30", "31"]),
+            row(&["i1", "a", "20", "21"]),
+            row(&["i2", "b", "10", "11"]),
+            row(&["i4", "a", "5", "6"]),
+            row(&["i5", "b", "1", "2"]),
+        ]
+    );
+    let past_the_entry = "SELECT *, qty + 1 FROM pr_items ORDER BY 5";
+    let error = refusal(&db, past_the_entry).await;
+    assert_eq!(
+        error.code(),
+        ErrorCode::BAD_REQUEST,
+        "{past_the_entry}: {error}"
+    );
+    assert_eq!(
+        error.message(),
+        "ORDER BY position 5 is not in select list",
+        "{past_the_entry}"
+    );
 }
 
 /// A star over a join counts the left relation's columns, then the right
