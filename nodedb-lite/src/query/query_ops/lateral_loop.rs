@@ -28,6 +28,7 @@ use nodedb_sql::types::SqlPlan;
 
 use crate::query::query_ops::lateral_inner_order::sort_inner_rows;
 use crate::query::query_ops::lateral_on::{SqlOnSubquery, physical_on_tests, sql_on_tests};
+use crate::query::query_ops::lateral_outer_filter::bind_outer_values;
 use crate::query::query_ops::lateral_top_k::{execute_nested_plan, passes_on, prefix_row};
 use crate::storage::engine::StorageEngine;
 
@@ -35,7 +36,8 @@ use crate::storage::engine::StorageEngine;
 ///
 /// `inner_sql` reads every stored inner field, so each correlation field
 /// resolves. `residual` holds the inner WHERE beyond the equality
-/// correlations, over the merged row, so it reads the outer row's values.
+/// correlations, over the bare inner fields. Each outer column it reads
+/// carries the marked outer qualifier and binds per outer row.
 /// `inner_columns` then narrows each matched inner row to the inner SELECT
 /// list. `None` keeps every inner field. `inner_order_by` and
 /// `inner_limit` sort and cut each outer row's matches.
@@ -128,7 +130,7 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
     }
 
     // The inner plan reads no outer value, so one run serves every outer row.
-    // The residual applies the outer-bound predicates per merged row.
+    // The residual binds its outer columns per outer row.
     let inner_result = engine
         .execute_rows(inner_sql, context.clone())
         .await?
@@ -153,18 +155,14 @@ pub(crate) async fn lateral_loop_rows<S: StorageEngine>(
                 expr: None,
             });
         }
-        let mut inner_rows = Vec::new();
-        for inner_row in apply_filters(inner_all.clone(), &corr_filters, &crs)? {
-            // The residual reads stored inner fields outside the SELECT list.
-            if !residual.is_empty() {
-                let mut full = outer_prefixed.clone();
-                full.extend(prefix_row(&inner_row, lateral_alias));
-                if apply_filters(vec![full], residual, &crs)?.is_empty() {
-                    continue;
-                }
-            }
-            inner_rows.push(inner_row);
-        }
+        // The residual reads stored inner fields outside the SELECT list, and
+        // each outer column it reads binds to this outer row's value.
+        corr_filters.extend(bind_outer_values(
+            residual.to_vec(),
+            outer_row,
+            outer_alias,
+        )?);
+        let mut inner_rows = apply_filters(inner_all.clone(), &corr_filters, &crs)?;
         sort_inner_rows(
             &mut inner_rows,
             inner_order_by,
@@ -243,15 +241,16 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
     let computed = decode_inner_computed(inner_computed)?;
     let on = decode_filters(join_filters)?;
     let crs = engine.crs_context();
-    // No inner filter reads an outer value, so one scan serves every outer row.
+    // The scan reads no outer value, so one scan serves every outer row. The
+    // inner filters bind their outer columns per outer row.
     let inner_all = scan_collection(engine, inner_collection, inner_scope).await?;
     let on_tests = physical_on_tests(engine, on_subqueries).await?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
     for outer_row in &outer_rows {
-        // Build correlated equality filters.
-        let mut filters = base_inner_filters.clone();
+        // Bind the inner filters, then add the correlated equality filters.
+        let mut filters = bind_outer_values(base_inner_filters.clone(), outer_row, outer_alias)?;
         for (inner_field, outer_field) in correlation_predicates {
             let val = outer_row.get(outer_field).cloned().unwrap_or(Value::Null);
             filters.push(ScanFilter {

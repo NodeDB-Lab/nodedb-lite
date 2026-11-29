@@ -8,8 +8,6 @@
 //! nested join or a LATERAL is closed when every collection it reads is. A
 //! statement binding, a schemaless collection and any other plan are open.
 
-use std::collections::HashSet;
-
 use super::projection::is_star;
 use nodedb_sql::types::query::Projection;
 use nodedb_sql::types::{
@@ -244,52 +242,6 @@ pub(crate) fn lateral_outer_qualifier(alias: Option<&str>, outer: &SqlPlan) -> S
         return String::new();
     };
     collection.clone()
-}
-
-/// Insert into `out` each qualifier a merged row of `plan` keys its fields
-/// by: the qualifier of every relation a join reads, and of a LATERAL its
-/// outer qualifier and its alias.
-pub(crate) fn merged_qualifiers(plan: &SqlPlan, out: &mut HashSet<String>) {
-    match plan {
-        SqlPlan::Join { left, right, .. } => {
-            merged_qualifiers(left, out);
-            merged_qualifiers(right, out);
-        }
-        SqlPlan::LateralTopK(lateral) => lateral_qualifiers(
-            lateral.outer_alias.as_deref(),
-            &lateral.outer,
-            &lateral.lateral_alias,
-            out,
-        ),
-        SqlPlan::LateralLoop(lateral) => lateral_qualifiers(
-            lateral.outer_alias.as_deref(),
-            &lateral.outer,
-            &lateral.lateral_alias,
-            out,
-        ),
-        other => {
-            if let Some(qualifier) = row_qualifier(other) {
-                out.insert(qualifier.to_string());
-            }
-        }
-    }
-}
-
-/// Insert into `out` the qualifiers of a LATERAL row: its outer side's,
-/// then its alias `alias`.
-fn lateral_qualifiers(
-    outer_alias: Option<&str>,
-    outer: &SqlPlan,
-    alias: &str,
-    out: &mut HashSet<String>,
-) {
-    let qualifier = lateral_outer_qualifier(outer_alias, outer);
-    if qualifier.is_empty() {
-        merged_qualifiers(outer, out);
-    } else {
-        out.insert(qualifier);
-    }
-    out.insert(alias.to_string());
 }
 
 /// Push what each leaf of `plan` reads onto `out`. A join contributes the

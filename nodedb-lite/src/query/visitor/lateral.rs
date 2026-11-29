@@ -2,10 +2,9 @@
 //! SQL-visitor lowering for lateral SqlPlan variants:
 //! LateralTopK, LateralLoop.
 
-use std::collections::HashSet;
-
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_query::working_field::lateral_outer_column;
 use nodedb_sql::types::LateralOnSubquery;
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::filter::Filter;
@@ -27,7 +26,7 @@ use super::projection::join_projections;
 
 /// Convert a SQL `SortKey` into the physical-plan [`SortKeySpec`] over the
 /// inner rows. An inner column is unqualified. An outer column keeps its
-/// qualifier, which the join binds to the outer row's value.
+/// marked qualifier, which the join binds to the outer row's value.
 fn sort_key_to_spec(k: &SortKey) -> Result<SortKeySpec, LiteError> {
     let expr = match &k.expr {
         SqlExpr::Column { table, name } => {
@@ -211,31 +210,25 @@ pub(super) fn lower_lateral_loop<'a, S: StorageEngine + 'a>(
         Some((plan, columns)) => (plan, Some(columns)),
         None => (unsorted, None),
     };
-    // The inner WHERE can read the outer row, so it runs over each merged
-    // row. A column an outer qualifier names keeps its key. Every other
-    // column, such as one the inner alias names, resolves under the
-    // lateral alias.
+    // The inner WHERE filters the bare inner rows. A column under the marked
+    // outer qualifier keeps its key, and the loop binds it to each outer
+    // row's value. Every other column is an inner column and drops its
+    // qualifier.
     let SqlPlan::Scan { filters, .. } = &mut inner_sql else {
         return Err(LiteError::Unsupported {
             detail: "LATERAL nested loop over an inner plan that is not a collection scan".into(),
         });
     };
     let outer_alias_str = super::side_catalog::lateral_outer_qualifier(outer_alias, outer);
-    // A merged outer row, such as a join's, keys each field by the
-    // qualifier of the relation it comes from.
-    let mut outer_qualifiers = HashSet::new();
-    if outer_alias_str.is_empty() {
-        super::side_catalog::merged_qualifiers(outer, &mut outer_qualifiers);
-    } else {
-        outer_qualifiers.insert(outer_alias_str.clone());
-    }
     let lat_alias = lateral_alias.to_string();
     let resolve = |key: &str| -> Result<String, LiteError> {
-        Ok(match key.split_once('.') {
-            Some((table, _)) if outer_qualifiers.contains(table) => key.to_string(),
-            Some((_, name)) => format!("{lat_alias}.{name}"),
-            None => format!("{lat_alias}.{key}"),
-        })
+        if lateral_outer_column(key).is_some() {
+            return Ok(key.to_string());
+        }
+        Ok(key
+            .split_once('.')
+            .map_or(key, |(_, name)| name)
+            .to_string())
     };
     let residual = super::join_predicate::compile(&std::mem::take(filters), &resolve)?;
     let corr_preds = correlation_predicates.to_vec();

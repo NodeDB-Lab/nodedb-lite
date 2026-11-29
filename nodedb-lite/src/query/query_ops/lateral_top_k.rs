@@ -28,6 +28,7 @@ use crate::query::query_ops::lateral_columns::{
 };
 use crate::query::query_ops::lateral_inner_order::sort_inner_rows;
 use crate::query::query_ops::lateral_on::{SqlOnSubquery, physical_on_tests, sql_on_tests};
+use crate::query::query_ops::lateral_outer_filter::unqualify_inner_fields;
 use nodedb_sql::types::SqlPlan;
 
 use crate::storage::engine::StorageEngine;
@@ -245,7 +246,9 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
         left_join,
     } = spec;
     let outer_rows = execute_nested_plan(engine, outer_plan).await?;
-    let base_inner_filters = decode_filters(inner_filters)?;
+    // The inner rows key their fields bare, so each filter drops its
+    // relation qualifier.
+    let base_inner_filters = unqualify_inner_fields(decode_filters(inner_filters)?);
     let computed = decode_inner_computed(inner_computed)?;
     let on = decode_filters(join_filters)?;
     let crs = engine.crs_context();

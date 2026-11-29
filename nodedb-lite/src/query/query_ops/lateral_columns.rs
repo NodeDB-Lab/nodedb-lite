@@ -8,14 +8,17 @@
 //! list then narrows the fields the lateral relation shows.
 //!
 //! An expression reads inner columns unqualified and outer columns under
-//! their qualifier. It evaluates over the inner fields beside the outer
-//! fields, each outer field keyed `<outer alias>.<name>`.
+//! the marked outer qualifier, as the planner names them. It evaluates over
+//! the inner fields beside the outer fields, each outer field keyed
+//! `<mark>.<outer alias>.<name>`. So an expression reads the outer row even
+//! when the inner relation has the outer relation's name.
 
 use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
 use nodedb_query::expr::ComputedColumn;
 use nodedb_query::expr::SqlExpr as QExpr;
+use nodedb_query::working_field::LATERAL_OUTER_QUALIFIER;
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::query::Projection;
 use nodedb_sql::types_expr::SqlExpr;
@@ -173,9 +176,9 @@ impl InnerColumns {
 }
 
 /// The document an inner expression reads: the inner fields under their
-/// own names, and each outer field keyed `<outer_alias>.<name>`. An empty
-/// `outer_alias` marks a merged outer row, whose keys are already
-/// qualified, so each outer field keeps its own key.
+/// own names, and each outer field keyed `<mark>.<outer_alias>.<name>`. An
+/// empty `outer_alias` marks a merged outer row, whose keys are already
+/// qualified, so each outer field is keyed `<mark>.<key>`.
 fn eval_scope(
     inner: &HashMap<String, Value>,
     outer: &HashMap<String, Value>,
@@ -184,9 +187,9 @@ fn eval_scope(
     let mut fields = inner.clone();
     for (name, value) in outer {
         let key = if outer_alias.is_empty() {
-            name.clone()
+            format!("{LATERAL_OUTER_QUALIFIER}.{name}")
         } else {
-            format!("{outer_alias}.{name}")
+            format!("{LATERAL_OUTER_QUALIFIER}.{outer_alias}.{name}")
         };
         fields.insert(key, value.clone());
     }
@@ -207,7 +210,8 @@ pub(crate) fn decode_inner_computed(bytes: &[u8]) -> Result<Vec<ComputedColumn>,
 /// Add each column of `computed` to `inner` under its alias.
 ///
 /// Every column reads the inner row as it stood before any of them joined
-/// it, beside `outer` under `outer_alias`.
+/// it, beside each `outer` field under the marked outer qualifier, as the
+/// planner names outer columns.
 pub(crate) fn extend_inner_row(
     inner: &mut HashMap<String, Value>,
     outer: &HashMap<String, Value>,
@@ -333,8 +337,13 @@ mod tests {
         );
     }
 
+    /// The marked qualifier the planner gives outer relation `relation`.
+    fn marked(relation: &str) -> String {
+        format!("{LATERAL_OUTER_QUALIFIER}.{relation}")
+    }
+
     #[test]
-    fn an_expression_reads_inner_and_qualified_outer_fields() {
+    fn an_expression_reads_inner_and_marked_outer_fields() {
         use nodedb_sql::types_expr::BinaryOp;
         let sum = Projection::Computed {
             expr: SqlExpr::BinaryOp {
@@ -344,7 +353,7 @@ mod tests {
                 }),
                 op: BinaryOp::Add,
                 right: Box::new(SqlExpr::Column {
-                    table: Some("u".into()),
+                    table: Some(marked("u")),
                     name: "bonus".into(),
                 }),
             },
@@ -378,6 +387,10 @@ mod tests {
             },
             ComputedColumn {
                 alias: "bonus".into(),
+                expr: read(&format!("{}.bonus", marked("u"))),
+            },
+            ComputedColumn {
+                alias: "plain".into(),
                 expr: read("u.bonus"),
             },
         ];
@@ -392,7 +405,10 @@ mod tests {
             &CrsContext::builtin_only(),
         )
         .expect("extend");
-        assert_eq!(inner, row(&[("amount", -30), ("copy", 30), ("bonus", 5)]));
+        // `u.bonus` names no inner field and no marked outer field.
+        let mut expected = row(&[("amount", -30), ("copy", 30), ("bonus", 5)]);
+        expected.insert("plain".into(), Value::Null);
+        assert_eq!(inner, expected);
         assert!(decode_inner_computed(&[]).expect("empty").is_empty());
     }
 }
