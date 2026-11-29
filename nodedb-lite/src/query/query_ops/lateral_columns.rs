@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use nodedb_crs::CrsContext;
 use nodedb_query::expr::ComputedColumn;
 use nodedb_query::expr::SqlExpr as QExpr;
-use nodedb_query::working_field::LATERAL_OUTER_QUALIFIER;
+use nodedb_query::working_field::lateral_outer_name;
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::query::Projection;
 use nodedb_sql::types_expr::SqlExpr;
@@ -187,9 +187,9 @@ fn eval_scope(
     let mut fields = inner.clone();
     for (name, value) in outer {
         let key = if outer_alias.is_empty() {
-            format!("{LATERAL_OUTER_QUALIFIER}.{name}")
+            lateral_outer_name(name)
         } else {
-            format!("{LATERAL_OUTER_QUALIFIER}.{outer_alias}.{name}")
+            lateral_outer_name(&format!("{outer_alias}.{name}"))
         };
         fields.insert(key, value.clone());
     }
@@ -339,7 +339,7 @@ mod tests {
 
     /// The marked qualifier the planner gives outer relation `relation`.
     fn marked(relation: &str) -> String {
-        format!("{LATERAL_OUTER_QUALIFIER}.{relation}")
+        lateral_outer_name(relation)
     }
 
     #[test]
