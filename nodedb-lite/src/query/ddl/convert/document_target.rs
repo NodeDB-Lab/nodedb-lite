@@ -68,6 +68,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         permit: &TextMutationPermit,
         source_name: &str,
     ) -> Result<QueryResult, LiteError> {
+        self.refuse_composite_source(source_name).await?;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         let mut converted: u64 = 0;
 

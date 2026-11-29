@@ -12,14 +12,16 @@ use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema, StrictSchema};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::columnar::store::key_of_row;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
-use crate::query::columnar_ops::writes::{delete_rows, insert_row, row_key};
+use crate::query::columnar_ops::writes::{delete_rows, insert_row};
 use crate::query::engine::LiteQueryEngine;
 use crate::query::text_index::index_columnar_rows;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
+use super::super::composite_key::declared_key_columns;
 use super::super::engine_meta::engine_collection_meta_ops;
 use super::retire::Landing;
 use super::schema::{conversion_refused, parse_convert_sql};
@@ -61,6 +63,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         source_name: &str,
         target_schema: StrictSchema,
     ) -> Result<QueryResult, LiteError> {
+        self.refuse_composite_source(source_name).await?;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         if self
             .fts_state
@@ -220,7 +223,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .ok_or_else(|| LiteError::collection_not_found("columnar", name))?;
             let keys: Vec<Value> = landed
                 .iter()
-                .map(|row| row_key(&schema.columns, row))
+                .map(|row| key_of_row(&schema.columns, row))
                 .collect();
             let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
             delete_rows(self, permit, name, &keys, stamp).await?;
@@ -241,11 +244,7 @@ fn columnar_metadata(name: &str, schema: &ColumnarSchema) -> Result<Vec<WriteOp>
         .iter()
         .map(|column| (column.name.clone(), column.column_type.to_string()))
         .collect();
-    let declared_primary_key = schema
-        .columns
-        .iter()
-        .find(|column| column.primary_key)
-        .map(|column| column.name.clone());
+    let declared_primary_key = declared_key_columns(&schema.columns);
     engine_collection_meta_ops(
         name,
         CollectionType::columnar(),

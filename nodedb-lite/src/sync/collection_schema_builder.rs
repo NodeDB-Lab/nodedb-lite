@@ -51,6 +51,7 @@ pub(crate) fn descriptor_from_meta(
         PrimaryEngine::Document
     };
     let partition_strategy = PartitionStrategy::default_for_collection_type(&collection_type);
+    let declared_primary_key = synthesized_declared_key(&collection_type);
 
     Some(CollectionDescriptor {
         // The announced descriptor carries the session's tenant: Origin
@@ -68,9 +69,27 @@ pub(crate) fn descriptor_from_meta(
         primary,
         vector_primary: None,
         partition_strategy,
-        declared_primary_key: None,
+        declared_primary_key,
         descriptor_version: 1,
     })
+}
+
+/// The declared key columns a synthesized `collection_type` carries, in
+/// schema order.
+///
+/// A key-value schema names its key columns. A schemaless or columnar-family
+/// tag carries no column schema, so it declares none.
+fn synthesized_declared_key(collection_type: &CollectionType) -> Vec<String> {
+    match collection_type {
+        CollectionType::KeyValue(config) => config
+            .schema
+            .columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .map(|column| column.name.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Synthesize a `CollectionType` from `meta.collection_type` when no
@@ -165,7 +184,7 @@ mod tests {
             primary: PrimaryEngine::Document,
             vector_primary: None,
             partition_strategy: PartitionStrategy::CollectionHomed,
-            declared_primary_key: Some("id".into()),
+            declared_primary_key: vec!["id".into()],
             descriptor_version: 3,
         };
         let mut meta = base_meta("document");
@@ -214,6 +233,7 @@ mod tests {
         let out = descriptor_from_meta(&meta, 1).expect("kv should rebuild");
         assert!(out.collection_type.is_kv());
         assert_eq!(out.primary, PrimaryEngine::KeyValue);
+        assert_eq!(out.declared_primary_key, vec!["key"]);
     }
 
     #[test]

@@ -31,13 +31,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ///
     /// `fields` is the `(name, type)` column list surfaced to the SQL catalog;
     /// `collection_type` is the exact engine type carried in the descriptor.
+    /// `declared_primary_key` is every declared key column, in schema order.
     pub(in crate::query) async fn persist_engine_collection_meta(
         &self,
         name: &str,
         collection_type: CollectionType,
         fields: Vec<(String, String)>,
         bitemporal: bool,
-        declared_primary_key: Option<String>,
+        declared_primary_key: Vec<String>,
     ) -> Result<(), LiteError> {
         let ops = engine_collection_meta_ops(
             name,
@@ -90,7 +91,7 @@ pub(in crate::query) fn engine_collection_meta_ops(
     collection_type: CollectionType,
     fields: Vec<(String, String)>,
     bitemporal: bool,
-    declared_primary_key: Option<String>,
+    declared_primary_key: Vec<String>,
 ) -> Result<Vec<WriteOp>, LiteError> {
     let partition_strategy = PartitionStrategy::default_for_collection_type(&collection_type);
     let collection_type_name = collection_type.to_string();

@@ -11,6 +11,8 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use super::composite_key::{declared_key_columns, refuse_unsupported_composite_key};
+
 impl<S: StorageEngine> LiteQueryEngine<S> {
     pub(in crate::query) async fn handle_create_timeseries_shortcut(
         &self,
@@ -117,7 +119,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 ///   `time TIMESTAMP NOT NULL, value FLOAT64`
 fn parse_timeseries_create(
     sql: &str,
-) -> Result<(String, ColumnarSchema, String, Option<String>), LiteError> {
+) -> Result<(String, ColumnarSchema, String, Vec<String>), LiteError> {
     let normalized = normalized_timeseries_sql(sql);
     let sql = normalized.as_str();
     let upper = sql.to_uppercase();
@@ -150,10 +152,9 @@ fn parse_timeseries_create(
     // Parse interval from PARTITION BY TIME(<interval>).
     let interval = parse_partition_interval(&upper, sql);
 
-    let declared_primary_key = columns
-        .iter()
-        .find(|column| column.primary_key)
-        .map(|column| column.name.clone());
+    // A timeseries collection keys a row by one column.
+    let declared_primary_key = declared_key_columns(&columns);
+    refuse_unsupported_composite_key(false, &declared_primary_key)?;
     let schema = ColumnarSchema::new(columns)?;
 
     Ok((name, schema, interval, declared_primary_key))

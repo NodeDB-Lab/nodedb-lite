@@ -9,9 +9,24 @@ use crate::index::IndexEngine;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use super::super::composite_key::refuse_composite_convert;
 use super::schema::document_to_row;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
+    /// Refuse to convert `collection` when its persisted descriptor declares
+    /// a composite key. SQLSTATE `0A000`.
+    pub(in crate::query::ddl::convert) async fn refuse_composite_source(
+        &self,
+        collection: &str,
+    ) -> Result<(), LiteError> {
+        let declared_key =
+            crate::nodedb::collection::identity::load_descriptor(&*self.storage, collection)
+                .await?
+                .map(|descriptor| descriptor.declared_primary_key)
+                .unwrap_or_default();
+        refuse_composite_convert(collection, &declared_key)
+    }
+
     /// Re-declare the indexes of `collection` over `engine` rows and build
     /// them from those rows: a conversion that failed leaves its source
     /// indexed as it was.

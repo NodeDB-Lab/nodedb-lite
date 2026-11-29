@@ -105,3 +105,41 @@ async fn canonical_keys_separate_display_collisions_and_hydrate_exact_native_cel
         );
     }
 }
+
+#[test]
+fn a_composite_row_key_encodes_as_the_row_it_names() {
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("region", ColumnType::String).with_primary_key(),
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::nullable("x", ColumnType::Int64),
+    ])
+    .expect("schema");
+    let row = vec![
+        Value::String("eu".into()),
+        Value::Integer(1),
+        Value::Integer(10),
+    ];
+    let key = super::identity::key_of_row(&schema.columns, &row);
+    assert_eq!(
+        key,
+        Value::Array(vec![Value::String("eu".into()), Value::Integer(1)])
+    );
+    let mutation = nodedb_columnar::MutationEngine::new("c".into(), schema.clone());
+    assert_eq!(
+        mutation.encode_key(&key).expect("key"),
+        super::identity::encoded_key(&schema, &row).expect("row key")
+    );
+}
+
+#[test]
+fn a_one_column_row_key_is_the_column_value() {
+    let columns = vec![
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::nullable("x", ColumnType::Int64),
+    ];
+    let row = vec![Value::Integer(7), Value::Integer(70)];
+    assert_eq!(
+        super::identity::key_of_row(&columns, &row),
+        Value::Integer(7)
+    );
+}

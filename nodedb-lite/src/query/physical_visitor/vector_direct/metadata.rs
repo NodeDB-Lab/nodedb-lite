@@ -65,10 +65,21 @@ impl RowMetadata {
                     ),
                 });
             }
-            let declared_primary_key = descriptor.declared_primary_key.clone();
-            result.primary_key = descriptor
-                .declared_primary_key
-                .unwrap_or_else(|| "id".into());
+            // A vector-primary collection keys a row by one column. Any other
+            // collection reads no vector row shape from its key.
+            let declared_primary_key = match descriptor.declared_primary_key.as_slice() {
+                [] => None,
+                [single] => Some(single.clone()),
+                _ if descriptor.vector_primary.is_none() => None,
+                _ => {
+                    return Err(LiteError::Corrupted {
+                        detail: format!(
+                            "vector-primary collection '{collection}' has multiple primary-key fields"
+                        ),
+                    });
+                }
+            };
+            result.primary_key = declared_primary_key.clone().unwrap_or_else(|| "id".into());
             result.primary = descriptor.vector_primary;
             if let nodedb_types::collection::CollectionType::Document(
                 nodedb_types::columnar::DocumentMode::Strict(schema),

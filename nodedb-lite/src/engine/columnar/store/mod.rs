@@ -61,4 +61,4 @@ pub use read::VersionedRow;
 pub(super) use segments::remove_segment_bytes;
 pub use state::ColumnarEngine;
 
-pub(crate) use identity::storage_id_for_encoded_key;
+pub(crate) use identity::{key_of_row, storage_id_for_encoded_key};

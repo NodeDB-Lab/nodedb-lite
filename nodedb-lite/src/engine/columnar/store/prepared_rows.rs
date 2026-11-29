@@ -78,12 +78,14 @@ impl PreparedColumnarMutation {
     /// Replace the current row of each key in `rows` with its new values,
     /// stamped at `stamp`. The old version ends there and stays as history.
     ///
-    /// A key is the one primary-key value of the row. Returns, in `rows`
+    /// A key is the one primary-key value of the row, or a `Value::Array` of
+    /// every component of a composite key in schema order. Returns, in `rows`
     /// order, the stored values of each replaced row. A key with no current
     /// row replaces nothing and returns `None`.
     ///
     /// Fails with `BadRequest` on a timeseries collection, which is
-    /// append-only.
+    /// append-only. Fails with `BadRequest` when a composite key is not an
+    /// array of one value per key column.
     pub(crate) fn update_rows(
         &mut self,
         collection: &str,

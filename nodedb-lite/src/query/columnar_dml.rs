@@ -14,6 +14,7 @@ use nodedb_types::columnar::ColumnarSchema;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::columnar::store::key_of_row;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::SystemStamp;
@@ -249,9 +250,8 @@ async fn update_admitted<S: StorageEngine>(
 
     let mut planned: Vec<Replacement> = Vec::new();
     for row in target_rows(engine, collection, &schema, pk_idx, filters, target_keys).await? {
-        let Some(key) = row.get(pk_idx).cloned() else {
-            continue;
-        };
+        // A composite key binds the row by every key column.
+        let key = key_of_row(&schema.columns, &row);
         let resolved = match &shared {
             Some(resolved) => resolved.clone(),
             None => {
@@ -320,7 +320,7 @@ async fn delete_admitted<S: StorageEngine>(
     let keys: Vec<Value> = target_rows(engine, collection, &schema, pk_idx, filters, target_keys)
         .await?
         .iter()
-        .map(|row| super::columnar_ops::writes::row_key(&schema.columns, row))
+        .map(|row| key_of_row(&schema.columns, row))
         .collect();
     let removed =
         super::columnar_ops::writes::delete_rows(engine, permit, collection, &keys, stamp).await?;

@@ -26,6 +26,16 @@ enum DefaultEngine {
     Strict,
 }
 
+/// The clauses of a parsed `CREATE COLLECTION` / `CREATE TABLE`.
+struct CreateClauses<'a> {
+    /// `(name, type)` pairs of the column list.
+    columns: &'a [(String, String)],
+    /// `WITH (...)` pairs, `engine=` excluded.
+    options: &'a [(String, String)],
+    /// Free-standing modifier keywords.
+    flags: &'a [String],
+}
+
 /// The storage engine a `CREATE COLLECTION` asked for, however it was spelled.
 ///
 /// `WITH (engine='kv')`, a trailing `ENGINE = kv` suffix and the older
@@ -233,6 +243,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             CollectionStmt::CreateCollection {
                 name,
                 engine,
+                columns,
                 options,
                 flags,
                 ..
@@ -241,8 +252,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     sql,
                     &name,
                     engine.as_deref(),
-                    &options,
-                    &flags,
+                    CreateClauses {
+                        columns: &columns,
+                        options: &options,
+                        flags: &flags,
+                    },
                     DefaultEngine::Document,
                 )
                 .await,
@@ -251,6 +265,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             CollectionStmt::CreateTable {
                 name,
                 engine,
+                columns,
                 options,
                 flags,
                 ..
@@ -259,8 +274,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     sql,
                     &name,
                     engine.as_deref(),
-                    &options,
-                    &flags,
+                    CreateClauses {
+                        columns: &columns,
+                        options: &options,
+                        flags: &flags,
+                    },
                     DefaultEngine::Strict,
                 )
                 .await,
@@ -335,19 +353,34 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ///
     /// The handlers parse their own column lists out of `sql` — that part was
     /// never the problem. What moved here is the decision of *which* one runs.
+    ///
+    /// A composite PRIMARY KEY is refused here on every engine but columnar,
+    /// before any handler runs.
     async fn dispatch_create_collection(
         &self,
         sql: &str,
         name: &str,
         engine: Option<&str>,
-        options: &[(String, String)],
-        flags: &[String],
+        clauses: CreateClauses<'_>,
         default_engine: DefaultEngine,
     ) -> Result<QueryResult, LiteError> {
+        let CreateClauses {
+            columns,
+            options,
+            flags,
+        } = clauses;
         let name = name.to_lowercase();
         let bitemporal = wants_bitemporal(options, flags);
+        let requested = requested_engine(engine, options);
 
-        if let Some(engine) = requested_engine(engine, options) {
+        // A columnar collection, plain or spatial, keys a row by every key
+        // column. Every other engine keys a row by one column.
+        super::composite_key::refuse_unsupported_composite_key(
+            requested.as_deref() == Some("columnar"),
+            &super::composite_key::declared_key_of_parsed(columns),
+        )?;
+
+        if let Some(engine) = requested {
             return match engine.as_str() {
                 "strict" | "document_strict" => {
                     self.handle_create_strict(sql, &name, bitemporal).await

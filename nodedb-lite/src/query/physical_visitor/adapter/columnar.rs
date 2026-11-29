@@ -183,7 +183,18 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             restart_identity,
             system_from,
             erase_history,
+            provenance,
         } => {
+            // Sync provenance gates a truncate frame a Lite peer sends to
+            // Origin. Lite runs no idempotency gate for it.
+            if provenance.is_some() {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "ColumnarOp::Truncate on {collection} carries sync provenance, \
+                         which only Origin applies"
+                    ),
+                });
+            }
             let Some(permit) = permit else {
                 return admitted(engine, op);
             };

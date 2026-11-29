@@ -43,7 +43,7 @@ async fn declared_custom_key_row_upsert_keeps_scalar_and_text_hydration_on_one_i
         primary: PrimaryEngine::Document,
         vector_primary: None,
         partition_strategy: PartitionStrategy::CollectionHomed,
-        declared_primary_key: Some("slug".into()),
+        declared_primary_key: vec!["slug".into()],
         descriptor_version: 1,
     };
     let metadata = crate::nodedb::CollectionMeta {

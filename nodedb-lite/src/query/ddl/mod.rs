@@ -2,6 +2,7 @@
 
 pub mod alter;
 pub mod columnar;
+mod composite_key;
 pub mod continuous_agg;
 pub mod convert;
 pub mod dispatch;

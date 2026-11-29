@@ -33,6 +33,7 @@ use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::AnyPublication;
 
+use super::super::composite_key::{declared_key_columns, refuse_unsupported_composite_key};
 use super::super::engine_meta::collection_meta_deletes;
 use super::retire::{Landing, SourceRemoval};
 use super::schema::{conversion_refused, document_to_row, parse_convert_sql};
@@ -77,6 +78,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         source_name: &str,
         target_schema: StrictSchema,
     ) -> Result<QueryResult, LiteError> {
+        self.refuse_composite_source(source_name).await?;
+        // A strict collection keys a row by one column.
+        refuse_unsupported_composite_key(false, &declared_key_columns(&target_schema.columns))?;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         // Read all documents from the source (CRDT/schemaless).
         let docs: Vec<Document> = {

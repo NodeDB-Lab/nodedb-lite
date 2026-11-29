@@ -6,7 +6,6 @@
 //! all three. The rows, their R-tree source rows and their vector sources
 //! commit in one batch. The live R-tree and HNSW change once it commits.
 
-use nodedb_types::columnar::ColumnDef;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
@@ -18,21 +17,6 @@ use crate::storage::engine::StorageEngine;
 
 use super::commit::{SourceParts, commit_derived};
 use super::derived::{RowChange, RowDerived, RowImage};
-
-/// The primary key of `row`, as [`delete_rows`] takes it: the one key value,
-/// or a `Value::Array` of every component of a composite key in schema order.
-pub(crate) fn row_key(columns: &[ColumnDef], row: &[Value]) -> Value {
-    let mut components: Vec<Value> = columns
-        .iter()
-        .zip(row)
-        .filter(|(col, _)| col.primary_key)
-        .map(|(_, value)| value.clone())
-        .collect();
-    match components.len() {
-        1 => components.pop().unwrap_or(Value::Null),
-        _ => Value::Array(components),
-    }
-}
 
 /// End the current row of each primary key in `keys` at `stamp`, with its
 /// R-tree entries, its vector nodes and its text entries, under `permit`.

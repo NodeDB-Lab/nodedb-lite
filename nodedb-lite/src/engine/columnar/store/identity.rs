@@ -5,11 +5,32 @@ use super::{
     prepared::PreparedColumnarMutation, segments::columnar_err_to_lite, state::ColumnarEngine,
 };
 use crate::{error::LiteError, storage::engine::StorageEngine};
-use nodedb_types::{Value, columnar::ColumnarSchema};
+use nodedb_types::{
+    Value,
+    columnar::{ColumnDef, ColumnarSchema},
+};
 use std::collections::BTreeMap;
 
 pub(crate) fn storage_id_for_encoded_key(key: &[u8]) -> String {
     crate::index::key::doc_id_of_key(key)
+}
+
+/// The primary key of `row` under `columns`, as `MutationEngine::delete`
+/// and `MutationEngine::update` take it.
+///
+/// A one-column key is that column's value. A composite key is a
+/// `Value::Array` of every key column, in schema order.
+pub(crate) fn key_of_row(columns: &[ColumnDef], row: &[Value]) -> Value {
+    let mut components: Vec<Value> = columns
+        .iter()
+        .zip(row)
+        .filter(|(column, _)| column.primary_key)
+        .map(|(_, value)| value.clone())
+        .collect();
+    match components.len() {
+        1 => components.pop().unwrap_or(Value::Null),
+        _ => Value::Array(components),
+    }
 }
 
 pub(super) fn encoded_key(schema: &ColumnarSchema, row: &[Value]) -> Result<Vec<u8>, LiteError> {

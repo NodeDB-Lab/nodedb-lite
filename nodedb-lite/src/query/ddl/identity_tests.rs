@@ -349,7 +349,7 @@ async fn descriptor_without_declaration_provenance_refuses_insertion() {
     let mut descriptor: nodedb_types::sync::wire::CollectionDescriptor =
         sonic_rs::from_str(meta.descriptor_json.as_deref().expect("descriptor"))
             .expect("descriptor");
-    descriptor.declared_primary_key = None;
+    descriptor.declared_primary_key = Vec::new();
     meta.descriptor_json = Some(sonic_rs::to_string(&descriptor).expect("descriptor"));
     engine
         .storage
@@ -540,4 +540,22 @@ async fn physical_skip_preserves_payload_row_stamp() {
         .find(|row| row.values == stored(101, "b"))
         .expect("second payload row");
     assert_eq!(b.sys_from, 101);
+}
+
+#[tokio::test]
+async fn a_composite_key_persists_every_key_column_in_schema_order() {
+    let engine = test_engine().await;
+    engine
+        .execute_sql(
+            "CREATE COLLECTION readings (region TEXT PRIMARY KEY, x BIGINT, id BIGINT PRIMARY KEY) \
+             WITH (engine='columnar')",
+        )
+        .await
+        .expect("create");
+    let descriptor =
+        crate::nodedb::collection::identity::load_descriptor(engine.storage.as_ref(), "readings")
+            .await
+            .expect("metadata")
+            .expect("descriptor");
+    assert_eq!(descriptor.declared_primary_key, vec!["region", "id"]);
 }

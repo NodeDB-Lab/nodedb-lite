@@ -165,8 +165,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         let mut prepared = self
             .prepare_mutation_admitted(collection, Some(permit))
             .await?;
-        let pk_bytes = nodedb_columnar::pk_index::encode_pk(pk);
         let state = &mut prepared.candidate;
+        // A composite key is a `Value::Array` of every key column.
+        let pk_bytes = state
+            .mutation
+            .encode_key(pk)
+            .map_err(columnar_err_to_lite)?;
         let mut rows: Vec<RowLocation> = state.mutation.version_chains().get(&pk_bytes).to_vec();
         rows.extend(state.mutation.closed_location(&pk_bytes));
         rows.extend(state.mutation.pk_index().get(&pk_bytes).copied());

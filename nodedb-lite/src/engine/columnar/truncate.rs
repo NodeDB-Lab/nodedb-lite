@@ -10,13 +10,11 @@
 //! ordinal and keeps its history, as Origin does. [`TruncateEnd::Erase`]
 //! removes every row and version even there.
 
-use nodedb_types::value::Value;
-
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
-use super::store::{ColumnarEngine, PreparedColumnarMutation, remove_segment_bytes};
+use super::store::{ColumnarEngine, PreparedColumnarMutation, key_of_row, remove_segment_bytes};
 
 /// How a `TRUNCATE` treats a collection's history, as a plan names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,19 +108,13 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             .close_stamp()
             .filter(|_| prepared.candidate.is_bitemporal());
         let segments = if let Some(stamp) = close {
-            let pk_idx = prepared
-                .candidate
-                .mutation
-                .schema()
-                .columns
-                .iter()
-                .position(|column| column.primary_key)
-                .unwrap_or(0);
+            let columns = prepared.candidate.mutation.schema().columns.clone();
             let rows = prepared
                 .current_rows(self.storage.as_ref(), collection)
                 .await?;
             for row in rows {
-                let pk = row.get(pk_idx).cloned().unwrap_or(Value::Null);
+                // A composite key closes by every key column.
+                let pk = key_of_row(&columns, &row);
                 prepared
                     .candidate
                     .mutation
@@ -155,17 +147,11 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             .close_stamp()
             .filter(|_| prepared.candidate.is_bitemporal());
         let segments = if let Some(stamp) = close {
-            let pk_idx = prepared
-                .candidate
-                .mutation
-                .schema()
-                .columns
-                .iter()
-                .position(|column| column.primary_key)
-                .unwrap_or(0);
+            let columns = prepared.candidate.mutation.schema().columns.clone();
             let rows = self.list_rows(collection).await?;
             for row in rows {
-                let pk = row.get(pk_idx).cloned().unwrap_or(Value::Null);
+                // A composite key closes by every key column.
+                let pk = key_of_row(&columns, &row);
                 prepared
                     .candidate
                     .mutation

@@ -25,7 +25,7 @@ impl IdentityPolicy {
             .as_ref()
             .and_then(|descriptor| private_storage_index(descriptor, schema));
         let declared = match descriptor {
-            Some(descriptor) if descriptor.declared_primary_key.is_some() => true,
+            Some(descriptor) if !descriptor.declared_primary_key.is_empty() => true,
             Some(_) => {
                 let marker = storage
                     .get(Namespace::Meta, &declaration_marker_key(collection))

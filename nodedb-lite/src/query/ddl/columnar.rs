@@ -7,6 +7,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use super::composite_key::declared_key_columns;
 use super::identity::with_columnar_identity;
 use super::parser::parse_columns;
 
@@ -21,10 +22,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // Reuse the same parser as strict — column defs are the same syntax.
         let columns = parse_columns(sql)?;
 
-        let declared_primary_key = columns
-            .iter()
-            .find(|column| column.primary_key)
-            .map(|column| column.name.clone());
+        // Every declared key column, in schema order. Two or more form a
+        // composite key, which a columnar or spatial collection keys by.
+        let declared_primary_key = declared_key_columns(&columns);
 
         // Preserve declarations while resolving the collection identity.
         let mut columnar_schema =

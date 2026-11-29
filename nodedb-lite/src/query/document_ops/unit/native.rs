@@ -391,8 +391,19 @@ fn declared_primary_key(
             sonic_rs::from_str(json).map_err(|error| LiteError::Corrupted {
                 detail: format!("collection descriptor for '{collection}' is invalid: {error}"),
             })?;
-        if let Some(key) = descriptor.declared_primary_key {
-            return Ok(Some(key));
+        // A native document write keys a row by one column.
+        match descriptor.declared_primary_key.as_slice() {
+            [] => {}
+            [key] => return Ok(Some(key.clone())),
+            keys => {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "native collection '{collection}' declares a composite PRIMARY KEY ({}); \
+                         a native document write keys a row by one column",
+                        keys.join(", ")
+                    ),
+                });
+            }
         }
         if let nodedb_types::collection::CollectionType::Document(
             nodedb_types::columnar::DocumentMode::Strict(schema),

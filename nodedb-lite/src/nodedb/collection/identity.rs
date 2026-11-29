@@ -43,7 +43,7 @@ pub(crate) fn private_storage_index(
     if !matches!(
         descriptor.collection_type,
         CollectionType::Columnar(ColumnarProfile::Timeseries { .. })
-    ) || descriptor.declared_primary_key.is_some()
+    ) || !descriptor.declared_primary_key.is_empty()
     {
         return None;
     }

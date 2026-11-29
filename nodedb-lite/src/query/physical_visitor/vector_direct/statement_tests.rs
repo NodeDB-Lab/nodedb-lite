@@ -303,7 +303,7 @@ async fn declared_select_and_returning_share_typed_rows_and_column_order() {
             ..Default::default()
         }),
         partition_strategy: PartitionStrategy::CollectionHomed,
-        declared_primary_key: Some("id".into()),
+        declared_primary_key: vec!["id".into()],
         descriptor_version: 1,
     };
     let metadata = crate::nodedb::CollectionMeta {

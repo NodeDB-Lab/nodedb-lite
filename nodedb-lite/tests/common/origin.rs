@@ -248,7 +248,7 @@ pub async fn announce_collection(ws: &mut OriginWs, name: &str) -> nodedb_types:
             primary: nodedb_types::PrimaryEngine::Document,
             vector_primary: None,
             partition_strategy: nodedb_types::PartitionStrategy::default(),
-            declared_primary_key: None,
+            declared_primary_key: Vec::new(),
             descriptor_version: 1,
         },
         creation_hlc: nodedb_types::hlc::Hlc::ZERO,

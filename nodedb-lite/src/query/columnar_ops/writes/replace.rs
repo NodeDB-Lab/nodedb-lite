@@ -15,7 +15,8 @@ use super::derived::{RowChange, RowDerived, RowImage};
 pub(crate) struct Replacement {
     /// The current row, as the statement read it.
     pub(crate) prior: Vec<Value>,
-    /// The one primary-key value of the current row.
+    /// The primary key of the current row: the one key value, or a
+    /// `Value::Array` of every component of a composite key in schema order.
     pub(crate) key: Value,
     /// The row's new values, in schema column order.
     pub(crate) values: Vec<Value>,
