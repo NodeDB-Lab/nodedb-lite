@@ -1,12 +1,17 @@
-//! `ArrayReject` and `PingPong` handling for the array push path, and the
-//! catch-up an undecodable inbound array frame forces.
+//! `ArrayReject` and `PingPong` handling for the array push path, the
+//! catch-up an undecodable inbound array frame forces, and the end or
+//! refusal of each catch-up.
 //!
-//! Both frames arrive on the ordered receive loop. Every reject for a window
-//! is therefore applied before the pong that closes the window.
+//! Every frame arrives on the ordered receive loop. Every reject for a window
+//! is therefore applied before the pong that closes the window, and every
+//! frame of a catch-up before its `ArrayCatchupComplete`.
 
 use std::sync::Arc;
 
-use nodedb_types::sync::wire::{ArrayAdvisoryRefusedMsg, ArrayRejectMsg, PingPongMsg, SyncFrame};
+use nodedb_types::sync::wire::{
+    ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg, ArrayCatchupCompleteMsg, ArrayRejectMsg,
+    ArrayRejectReason, PingPongMsg, SyncFrame,
+};
 
 use super::inbound_body::decode_body;
 use crate::sync::client::SyncClient;
@@ -46,10 +51,11 @@ pub(super) async fn handle_array_reject(
 /// `ArraySnapshotChunk` whose body did not decode.
 ///
 /// The frame names no array, so the skipped op is unknown. Every array's
-/// catch-up high-water mark holds until the next session, so no later op
-/// moves a mark past it. The push loop sends a catch-up request per array
-/// from its mark on its next tick. Origin answers each with every op from
-/// the mark. A mark below Origin's GC boundary gets its snapshot first.
+/// catch-up high-water mark holds, so no later op moves a mark past it. The
+/// push loop sends a catch-up request per array from its mark on its next
+/// tick. Origin answers each with every op from the mark. A mark below
+/// Origin's GC boundary gets its snapshot first. Each catch-up's end marker
+/// releases the hold on its array.
 pub(super) async fn catch_up_after_undecodable_frame(
     client: &SyncClient,
     delegate: &Arc<dyn SyncDelegate>,
@@ -65,16 +71,35 @@ pub(super) async fn catch_up_after_undecodable_frame(
     );
 }
 
-/// Log an `ArrayAdvisoryRefused`: Origin refused an `ArrayAck` or an
+/// Apply an `ArrayAdvisoryRefused`: Origin refused an `ArrayAck` or an
 /// `ArrayCatchupRequest`.
 ///
 /// The refusal names no local op, so the push window and the pending queue
 /// stay unchanged. A refused ack only delays Origin's GC frontier. A refused
-/// catch-up request is sent again by the next session's catch-up round.
-pub(super) async fn handle_array_advisory_refused(client: &SyncClient, frame: &SyncFrame) {
-    let Ok(msg) =
-        decode_body::<ArrayAdvisoryRefusedMsg>(client, frame, "advisory refusal ignored").await
+/// catch-up ends with no end marker. Origin can refuse it part way, for an
+/// op it cannot encode, so the array's mark holds as for a skipped op. The
+/// next session's catch-up round asks again from the held mark.
+///
+/// An undecodable refusal names neither the request nor the array. It can
+/// be a catch-up refusal, so every mark holds.
+pub(super) async fn handle_array_advisory_refused(
+    client: &SyncClient,
+    delegate: &Arc<dyn SyncDelegate>,
+    frame: &SyncFrame,
+) {
+    let Ok(msg) = decode_body::<ArrayAdvisoryRefusedMsg>(
+        client,
+        frame,
+        "every array's catch-up mark holds until a later catch-up completes",
+    )
+    .await
     else {
+        delegate.handle_array_catchup_refused(&ArrayAdvisoryRefusedMsg {
+            array: String::new(),
+            request: ArrayAdvisoryKind::CatchupRequest,
+            reason: ArrayRejectReason::ShapeInvalid,
+            detail: "the refusal body did not decode".into(),
+        });
         return;
     };
     tracing::warn!(
@@ -85,6 +110,30 @@ pub(super) async fn handle_array_advisory_refused(client: &SyncClient, frame: &S
         detail = %msg.detail,
         "Origin refused an advisory array request"
     );
+    match msg.request {
+        ArrayAdvisoryKind::CatchupRequest => delegate.handle_array_catchup_refused(&msg),
+        ArrayAdvisoryKind::Ack => {}
+    }
+}
+
+/// Apply an `ArrayCatchupComplete`: Origin sent the last frame of a
+/// catch-up. An undecodable one names no array, so no mark moves and no
+/// hold is released.
+pub(super) async fn handle_array_catchup_complete(
+    client: &SyncClient,
+    delegate: &Arc<dyn SyncDelegate>,
+    frame: &SyncFrame,
+) {
+    let Ok(msg) = decode_body::<ArrayCatchupCompleteMsg>(
+        client,
+        frame,
+        "no catch-up mark moves; every hold stays",
+    )
+    .await
+    else {
+        return;
+    };
+    delegate.handle_array_catchup_complete(&msg).await;
 }
 
 /// Close the open array window when a pong carries its barrier token, and

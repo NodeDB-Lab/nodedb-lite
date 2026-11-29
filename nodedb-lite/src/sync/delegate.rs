@@ -9,6 +9,7 @@
 //! by an embedder-provided transport. Only the WebSocket transport that
 //! drives it is feature-gated.
 
+use super::delegate_array_catch_up::SyncArrayCatchUpDelegate;
 use super::delegate_catch_up::SyncCatchUpDelegate;
 use crate::engine::crdt::engine::PendingDelta;
 use crate::sync::array::PendingArrayOp;
@@ -33,8 +34,11 @@ use crate::sync::outbound::vector::PendingVectorOperation;
 #[async_trait::async_trait]
 ///
 /// The purge catch-up, the sync watermark and the persisted shape set live
-/// on the supertrait [`SyncCatchUpDelegate`].
-pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
+/// on the supertrait [`SyncCatchUpDelegate`]. The end of each array
+/// catch-up lives on [`SyncArrayCatchUpDelegate`].
+pub trait SyncDelegate:
+    SyncCatchUpDelegate + SyncArrayCatchUpDelegate + Send + Sync + 'static
+{
     /// This instance's durable identity: `lite_id`, `epoch`, and the Loro peer
     /// id local operations are authored under.
     ///
@@ -207,9 +211,10 @@ pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
     fn begin_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
 
     /// Apply an array frame from Origin whose body did not decode. It names
-    /// no array, so every array's catch-up high-water mark holds until the
-    /// next session's round. Returns one catch-up request per array from
-    /// its held mark, so this session asks Origin for the skipped op too.
+    /// no array, so every array's catch-up high-water mark holds. Returns
+    /// one catch-up request per array from its held mark, so this session
+    /// asks Origin for the skipped op too. Each catch-up's end marker
+    /// releases its array.
     fn hold_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
 
     // ── Array push ───────────────────────────────────────────────────────────

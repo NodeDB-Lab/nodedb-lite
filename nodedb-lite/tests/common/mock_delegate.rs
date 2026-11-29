@@ -13,7 +13,7 @@ use nodedb_lite::sync::array::PendingArrayOp;
 use nodedb_lite::sync::outbound::columnar::PendingColumnarEntry;
 use nodedb_lite::sync::{
     PendingKvWrite, PendingSpatialDelete, PendingSpatialInsert, PendingTimeseriesBatch,
-    SyncCatchUpDelegate, SyncDelegate,
+    SyncArrayCatchUpDelegate, SyncCatchUpDelegate, SyncDelegate,
 };
 
 pub struct MockDelegate {
@@ -755,5 +755,26 @@ impl SyncCatchUpDelegate for MockDelegate {
     ) -> Result<(), nodedb_types::error::NodeDbError> {
         *self.persisted_shapes.lock().expect("persisted_shapes lock") = shapes.to_vec();
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl SyncArrayCatchUpDelegate for MockDelegate {
+    fn array_catchup_sent(&self, array: &str) {
+        self.array.record_catchup_event(format!("sent:{array}"));
+    }
+    async fn handle_array_catchup_complete(
+        &self,
+        msg: &nodedb_types::sync::wire::ArrayCatchupCompleteMsg,
+    ) {
+        self.array
+            .record_catchup_event(format!("complete:{}", msg.array));
+    }
+    fn handle_array_catchup_refused(
+        &self,
+        msg: &nodedb_types::sync::wire::ArrayAdvisoryRefusedMsg,
+    ) {
+        self.array
+            .record_catchup_event(format!("refused:{}", msg.array));
     }
 }

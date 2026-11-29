@@ -1,6 +1,9 @@
 //! Session catch-up — the requests a new sync session sends to resume every
 //! array this replica holds, the catch-up an undecodable array frame forces,
 //! and the tracker access the apply paths use to record what they applied.
+//!
+//! A held mark is released only by the `ArrayCatchupComplete` that ends a
+//! catch-up which began after the hold.
 
 use std::sync::Arc;
 
@@ -25,13 +28,12 @@ impl<S: StorageEngine> ArrayInbound<S> {
     /// registry, sorted by name. Each request starts at the tracker's
     /// last-seen HLC, or at [`nodedb_array::sync::hlc::Hlc::ZERO`] for an
     /// array a `RetentionFloor` reject flagged. A mark the previous session
-    /// held is released once its request is built. Returns an empty list
-    /// when the replica holds no arrays.
+    /// held stays held: the end marker of its catch-up in this session
+    /// releases it. Returns an empty list when the replica holds no arrays.
     pub fn begin_catchup_round(&self) -> Result<Vec<ArrayCatchupRequestMsg>, LiteError> {
         self.discard_partial_snapshots()?;
-        let requests = self.catchup_requests();
-        self.catchup.release_holds()?;
-        Ok(requests)
+        self.catchup.begin_session()?;
+        Ok(self.catchup_requests())
     }
 
     /// Hold every array's high-water mark, and return a catch-up request
@@ -39,11 +41,11 @@ impl<S: StorageEngine> ArrayInbound<S> {
     ///
     /// An array frame from Origin whose body does not decode names no
     /// array. Its op stays missing until Origin sends it again. The held
-    /// marks keep every later op from moving a mark past it, so the next
-    /// session asks for it too.
-    pub fn hold_catchup(&self) -> Vec<ArrayCatchupRequestMsg> {
-        self.catchup.hold_every_mark();
-        self.catchup_requests()
+    /// marks keep every later op from moving a mark past it. Each array's
+    /// catch-up asks for it again, and its end marker releases the array.
+    pub fn hold_catchup(&self) -> Result<Vec<ArrayCatchupRequestMsg>, LiteError> {
+        self.catchup.hold_every_mark()?;
+        Ok(self.catchup_requests())
     }
 
     /// One catch-up request per array in the local schema registry, sorted
@@ -90,7 +92,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_skipped_op_holds_the_mark_until_the_next_round() {
+    async fn a_skipped_op_holds_the_mark_until_a_later_catchup_completes() {
         let (inbound, schemas, _pending, _storage) = make_inbound().await;
         schemas.put_schema("a", &simple_schema("a")).await.unwrap();
         let tracker = inbound.catchup_tracker();
@@ -98,18 +100,24 @@ mod tests {
 
         // An undecodable frame names no array: every mark holds, and this
         // session asks again from each mark.
-        let held = inbound.hold_catchup();
+        let held = inbound.hold_catchup().unwrap();
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].from_hlc_bytes, hlc(500).to_bytes());
 
-        // A later applied op does not move the mark past the skipped one.
+        // A later applied op does not move the mark past the skipped one,
+        // and a new session keeps the hold.
         tracker.record("a", hlc(900)).await.unwrap();
         let requests = inbound.begin_catchup_round().unwrap();
         assert_eq!(requests[0].from_hlc_bytes, hlc(500).to_bytes());
-
-        // The round released the hold. An op that did not apply holds the
-        // mark of its own array again.
         tracker.record("a", hlc(900)).await.unwrap();
+        assert_eq!(tracker.last_seen("a"), hlc(500));
+
+        // The end marker of the round's catch-up releases the hold.
+        tracker.catchup_sent("a").unwrap();
+        assert!(tracker.complete_catchup("a", hlc(900)).await.unwrap());
+        assert_eq!(tracker.last_seen("a"), hlc(900));
+
+        // An op that did not apply holds the mark of its own array again.
         tracker.hold_mark("a").unwrap();
         tracker.record("a", hlc(1_200)).await.unwrap();
         let requests = inbound.begin_catchup_round().unwrap();

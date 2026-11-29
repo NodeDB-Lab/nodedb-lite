@@ -170,10 +170,10 @@ mod tests {
     async fn an_unknown_message_type_is_skipped_and_the_session_continues() {
         let (db, client) = fixture().await;
         let mut unknown = hint_wire();
-        unknown[1] = 0x9A;
+        unknown[1] = 0xEE;
         assert_eq!(
             SyncFrame::try_from_bytes(&unknown).err(),
-            Some(FrameDecodeError::UnknownMessageType { byte: 0x9A })
+            Some(FrameDecodeError::UnknownMessageType { byte: 0xEE })
         );
 
         run(&db, &client, vec![unknown, hint_wire()]).await.unwrap();
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn only_an_unknown_message_type_keeps_the_session() {
         assert_eq!(
-            header_outcome(&FrameDecodeError::UnknownMessageType { byte: 0x9A }),
+            header_outcome(&FrameDecodeError::UnknownMessageType { byte: 0xEE }),
             HeaderOutcome::Skip
         );
         for error in [

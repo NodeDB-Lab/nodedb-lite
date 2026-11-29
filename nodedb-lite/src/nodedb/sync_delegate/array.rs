@@ -52,8 +52,8 @@ async fn record_applied<S: StorageEngine>(db: &NodeDbLite<S>, array: &str, hlc: 
 }
 
 /// Hold the catch-up high-water mark of `array`: an op from Origin for it
-/// did not apply. No later op moves the mark past it, so the next session's
-/// catch-up asks Origin for it again. An error is logged.
+/// did not apply. No later op moves the mark past it, so a catch-up that
+/// begins later asks Origin for it again. An error is logged.
 fn hold_skipped<S: StorageEngine>(db: &NodeDbLite<S>, array: &str) {
     if let Err(e) = db.array_inbound.catchup_tracker().hold_mark(array) {
         tracing::warn!(
@@ -83,7 +83,7 @@ async fn flag_for_snapshot<S: StorageEngine>(db: &NodeDbLite<S>, array: &str) {
 
 /// Whether a read-only database refuses an inbound array message. The
 /// handlers report no error channel, so the refusal is logged.
-fn refuses_inbound<S: StorageEngine>(db: &NodeDbLite<S>, operation: &str) -> bool {
+pub(super) fn refuses_inbound<S: StorageEngine>(db: &NodeDbLite<S>, operation: &str) -> bool {
     match db.require_writable(operation) {
         Ok(()) => false,
         Err(error) => {
@@ -288,6 +288,18 @@ pub(super) fn begin_array_catchup_impl<S: StorageEngine>(
         tracing::warn!(
             error = %e,
             "SyncDelegate::begin_array_catchup: failed; no catch-up this session"
+        );
+        Vec::new()
+    })
+}
+
+pub(super) fn hold_array_catchup_impl<S: StorageEngine>(
+    db: &NodeDbLite<S>,
+) -> Vec<ArrayCatchupRequestMsg> {
+    db.array_inbound.hold_catchup().unwrap_or_else(|e| {
+        tracing::warn!(
+            error = %e,
+            "SyncDelegate::hold_array_catchup: failed; no catch-up for the skipped frame"
         );
         Vec::new()
     })

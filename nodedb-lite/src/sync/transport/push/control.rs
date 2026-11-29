@@ -26,6 +26,7 @@ use crate::sync::delegate::SyncDelegate;
 /// (auth pause) or the connection is lost.
 pub(super) async fn push_control_messages<S>(
     client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
     sink: &Arc<Mutex<S>>,
 ) -> ControlFlow<()>
 where
@@ -149,7 +150,8 @@ where
     }
 
     // A send error drops the unsent requests: the reconnect rebuilds the full
-    // round from the durable catch-up tracker, flags included.
+    // round from the durable catch-up tracker, flags included. Each catch-up
+    // begins before its send, so Origin's end marker never arrives first.
     for request in client.drain_array_catchups().await {
         let Some(frame) = SyncFrame::try_encode(SyncMessageType::ArrayCatchupRequest, &request)
         else {
@@ -159,6 +161,7 @@ where
             );
             continue;
         };
+        delegate.array_catchup_sent(&request.array);
         if let Err(e) = send_binary(sink, frame).await {
             tracing::warn!(array = %request.array, error = %e, "ArrayCatchupRequest send failed");
             return ControlFlow::Break(());

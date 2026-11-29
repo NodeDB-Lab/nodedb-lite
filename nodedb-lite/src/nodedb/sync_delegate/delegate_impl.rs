@@ -144,7 +144,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
     }
 
     fn hold_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg> {
-        self.array_inbound.hold_catchup()
+        super::array::hold_array_catchup_impl(self)
     }
 
     async fn pending_array_ops(

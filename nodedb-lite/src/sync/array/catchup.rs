@@ -7,15 +7,23 @@
 //! key `b"array.last_seen_hlc:{name}"`. [`CatchupTracker::load`] restores all
 //! entries on startup so the first catchup request after a restart asks only
 //! for ops the device has never seen.
+//!
+//! # Holds
+//!
+//! An op from Origin the array did not apply holds the array's mark, so no
+//! later op moves it past the skipped op. Origin ends every catch-up with
+//! `ArrayCatchupComplete`. The marker releases the holds the catch-up
+//! covers and moves the mark to the HLC Origin streamed through. See
+//! `catchup_holds` for which holds a marker releases.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use nodedb_array::sync::hlc::Hlc;
 use nodedb_types::Namespace;
 use nodedb_types::sync::wire::array::ArrayCatchupRequestMsg;
 
+use super::catchup_holds::CatchupHolds;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -47,14 +55,9 @@ pub struct CatchupTracker<S: StorageEngine> {
     /// Arrays that need a full catchup on next connect.
     /// Set when Origin sends `ArrayRejectMsg::RetentionFloor`.
     catchup_needed: Mutex<std::collections::HashSet<String>>,
-    /// Arrays whose high-water mark stays put until the next catch-up round.
-    /// An op from Origin the array did not apply holds it, so no later op
-    /// moves the mark past the skipped one.
-    held: Mutex<HashSet<String>>,
-    /// Whether every array's mark stays put until the next catch-up round.
-    /// An array frame whose body does not decode names no array, so it
-    /// holds them all.
-    hold_all: AtomicBool,
+    /// The arrays whose high-water mark stays put, and the catch-ups that
+    /// release them.
+    holds: Mutex<CatchupHolds>,
     /// Serializes every mutation with its storage write.
     ///
     /// A mutation updates memory under a `std::sync` guard, releases it, then
@@ -104,8 +107,7 @@ impl<S: StorageEngine> CatchupTracker<S> {
             storage,
             state: Mutex::new(state),
             catchup_needed: Mutex::new(catchup_needed),
-            held: Mutex::new(HashSet::new()),
-            hold_all: AtomicBool::new(false),
+            holds: Mutex::new(CatchupHolds::default()),
             write_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -148,44 +150,65 @@ impl<S: StorageEngine> CatchupTracker<S> {
             .unwrap_or(Hlc::ZERO)
     }
 
-    /// Hold the mark of `array` until the next catch-up round: an op from
-    /// Origin for it did not apply. That round asks Origin again for every
-    /// op from the held mark, the skipped one included.
+    /// Hold the mark of `array`: an op from Origin for it did not apply. A
+    /// catch-up that begins later asks Origin again for every op from the
+    /// held mark, the skipped one included, and its end marker releases the
+    /// hold.
     pub fn hold_mark(&self, array: &str) -> Result<(), LiteError> {
-        self.held
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .insert(array.to_owned());
+        self.holds()?.hold(array);
         Ok(())
     }
 
-    /// Hold every array's mark until the next catch-up round: an array
-    /// frame from Origin did not decode, and it names no array.
-    pub fn hold_every_mark(&self) {
-        self.hold_all.store(true, Ordering::SeqCst);
-    }
-
-    /// Release every held mark. The catch-up round calls it once its
-    /// requests are built from the held marks.
-    pub fn release_holds(&self) -> Result<(), LiteError> {
-        self.held
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .clear();
-        self.hold_all.store(false, Ordering::SeqCst);
+    /// Hold every array's mark: an array frame from Origin did not decode,
+    /// and it names no array. Each array's next catch-up releases it.
+    pub fn hold_every_mark(&self) -> Result<(), LiteError> {
+        self.holds()?.hold_every();
         Ok(())
     }
 
-    /// Whether the mark of `array` stays put until the next catch-up round.
-    fn is_held(&self, array: &str) -> Result<bool, LiteError> {
-        if self.hold_all.load(Ordering::SeqCst) {
-            return Ok(true);
+    /// Record that the catch-up request for `array` is about to go out.
+    pub fn catchup_sent(&self, array: &str) -> Result<(), LiteError> {
+        self.holds()?.begin(array);
+        Ok(())
+    }
+
+    /// Start a new session: no catch-up request of the last session gets
+    /// its end marker. Every hold stays until a catch-up of the new session
+    /// releases it.
+    pub fn begin_session(&self) -> Result<(), LiteError> {
+        self.holds()?.begin_session();
+        Ok(())
+    }
+
+    /// Apply the `ArrayCatchupComplete` of `array`, which streamed through
+    /// `through`.
+    ///
+    /// The marker releases the holds its catch-up covers. When no hold on
+    /// the array remains, the mark moves up to `through`: every op Origin
+    /// held at or below it went out. A mark never moves back. Returns
+    /// whether the mark was free to move.
+    pub async fn complete_catchup(&self, array: &str, through: Hlc) -> Result<bool, LiteError> {
+        let free = self.holds()?.complete(array);
+        if free {
+            self.record(array, through).await?;
         }
-        Ok(self
-            .held
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .contains(array))
+        Ok(free)
+    }
+
+    /// Apply Origin's refusal of a catch-up of `array`. The catch-up ends
+    /// with no marker, and its skipped ops hold the mark.
+    pub fn refuse_catchup(&self, array: &str) -> Result<(), LiteError> {
+        self.holds()?.refuse(array);
+        Ok(())
+    }
+
+    /// Whether the mark of `array` stays put.
+    fn is_held(&self, array: &str) -> Result<bool, LiteError> {
+        Ok(self.holds()?.is_held(array))
+    }
+
+    fn holds(&self) -> Result<std::sync::MutexGuard<'_, CatchupHolds>, LiteError> {
+        self.holds.lock().map_err(|_| LiteError::LockPoisoned)
     }
 
     /// Build an [`ArrayCatchupRequestMsg`] for `array`.
@@ -376,6 +399,76 @@ mod tests {
         tracker.clear_catchup_needed("feed").await.unwrap();
         assert!(!tracker.is_catchup_needed("feed"));
         assert_eq!(tracker.build_request("feed").from_hlc_bytes, h.to_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_catchup_marker_releases_the_hold_and_advances_the_mark() {
+        let tracker = make_tracker().await;
+        tracker.record("a", hlc(500)).await.unwrap();
+        tracker.hold_mark("a").unwrap();
+        tracker.record("a", hlc(700)).await.unwrap();
+        assert_eq!(tracker.last_seen("a"), hlc(500), "a held mark stays put");
+
+        tracker.catchup_sent("a").unwrap();
+        assert!(tracker.complete_catchup("a", hlc(900)).await.unwrap());
+        assert_eq!(tracker.last_seen("a"), hlc(900));
+        tracker.record("a", hlc(950)).await.unwrap();
+        assert_eq!(tracker.last_seen("a"), hlc(950), "the hold is released");
+    }
+
+    #[tokio::test]
+    async fn a_marker_never_moves_the_mark_back() {
+        let tracker = make_tracker().await;
+        tracker.record("a", hlc(900)).await.unwrap();
+        tracker.catchup_sent("a").unwrap();
+        assert!(tracker.complete_catchup("a", hlc(400)).await.unwrap());
+        assert_eq!(tracker.last_seen("a"), hlc(900));
+    }
+
+    #[tokio::test]
+    async fn a_frame_skipped_after_the_catchup_began_keeps_its_hold() {
+        let tracker = make_tracker().await;
+        tracker.record("a", hlc(500)).await.unwrap();
+        tracker.catchup_sent("a").unwrap();
+        tracker.hold_mark("a").unwrap();
+
+        assert!(!tracker.complete_catchup("a", hlc(900)).await.unwrap());
+        assert_eq!(
+            tracker.last_seen("a"),
+            hlc(500),
+            "the mark stays at the hold"
+        );
+        assert_eq!(
+            tracker.build_request("a").from_hlc_bytes,
+            hlc(500).to_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_marker_releases_a_hold_on_every_array_for_its_array_only() {
+        let tracker = make_tracker().await;
+        tracker.record("a", hlc(100)).await.unwrap();
+        tracker.record("b", hlc(100)).await.unwrap();
+        tracker.hold_every_mark().unwrap();
+        tracker.catchup_sent("a").unwrap();
+        tracker.catchup_sent("b").unwrap();
+
+        assert!(tracker.complete_catchup("a", hlc(300)).await.unwrap());
+        tracker.record("b", hlc(200)).await.unwrap();
+        assert_eq!(tracker.last_seen("a"), hlc(300));
+        assert_eq!(tracker.last_seen("b"), hlc(100), "b awaits its own marker");
+    }
+
+    #[tokio::test]
+    async fn a_refused_catchup_holds_the_mark() {
+        let tracker = make_tracker().await;
+        tracker.record("a", hlc(500)).await.unwrap();
+        tracker.catchup_sent("a").unwrap();
+        tracker.refuse_catchup("a").unwrap();
+        tracker.record("a", hlc(800)).await.unwrap();
+        assert_eq!(tracker.last_seen("a"), hlc(500));
+        assert!(!tracker.complete_catchup("a", hlc(900)).await.unwrap());
+        assert_eq!(tracker.last_seen("a"), hlc(500));
     }
 
     #[tokio::test]

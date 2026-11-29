@@ -2,6 +2,8 @@
 
 mod array;
 #[cfg(not(target_arch = "wasm32"))]
+mod array_catch_up_impl;
+#[cfg(not(target_arch = "wasm32"))]
 mod catch_up_impl;
 mod columnar_handlers;
 mod definition_apply;

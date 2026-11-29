@@ -37,18 +37,30 @@ pub(super) async fn dispatch_frame(
         SyncMessageType::RowPush => {
             // Server-originated row post-image (SQL DML on Origin, or a
             // DDL-managed system row). Applied locally; never echoed back.
-            // An undecodable one names no row, so no refusal can go back.
-            // Origin does not send it again: every held document shape is
-            // resynced instead.
+            // Origin does not send an undecodable one again. One whose
+            // leading fields name a definition family is refused by family,
+            // and Origin resends the family's full set. Any other one names
+            // no row, so every held document shape is resynced instead.
             let msg = match decode_body::<nodedb_types::sync::wire::RowPushMsg>(
                 client,
                 frame,
-                "row not applied; every held document shape is resynced",
+                "row not applied; its definition family or every held document shape is resynced",
             )
             .await
             {
                 Ok(msg) => msg,
-                Err(_) => {
+                Err(error) => {
+                    if let Some(family) = client
+                        .refuse_undecodable_definition_push(&frame.body, &error.to_string())
+                        .await
+                    {
+                        tracing::warn!(
+                            family,
+                            "admin notice RowPush did not decode; refusing it so Origin resends \
+                             the family's full set"
+                        );
+                        return;
+                    }
                     let shapes = client.request_row_push_resync().await;
                     tracing::warn!(
                         shapes = ?shapes,
@@ -337,7 +349,10 @@ pub(super) async fn dispatch_frame(
             super::dispatch_array::handle_array_reject(client, delegate, frame).await;
         }
         SyncMessageType::ArrayAdvisoryRefused => {
-            super::dispatch_array::handle_array_advisory_refused(client, frame).await;
+            super::dispatch_array::handle_array_advisory_refused(client, delegate, frame).await;
+        }
+        SyncMessageType::ArrayCatchupComplete => {
+            super::dispatch_array::handle_array_catchup_complete(client, delegate, frame).await;
         }
         SyncMessageType::ColumnarInsertAck => {
             dispatch_acks::handle_columnar_insert_ack(client, delegate, frame).await;

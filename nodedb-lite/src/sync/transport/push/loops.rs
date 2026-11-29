@@ -53,7 +53,7 @@ pub(in crate::sync::transport) async fn delta_push_loop<S>(
             return;
         }
 
-        if super::control::push_control_messages(client, sink)
+        if super::control::push_control_messages(client, delegate, sink)
             .await
             .is_break()
         {

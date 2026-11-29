@@ -26,7 +26,8 @@ use nodedb_array::types::cell_value::value::CellValue;
 use nodedb_lite::sync::{SyncClient, SyncConfig, SyncDelegate, run_sync_loop};
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::sync::wire::array::{
-    ArrayAckMsg, ArrayCatchupRequestMsg, ArrayRejectMsg, ArrayRejectReason,
+    ArrayAckMsg, ArrayAdvisoryKind, ArrayAdvisoryRefusedMsg, ArrayCatchupCompleteMsg,
+    ArrayCatchupRequestMsg, ArrayRejectMsg, ArrayRejectReason,
 };
 use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
@@ -157,6 +158,62 @@ async fn catchup_requests_are_sent_after_every_handshake() {
         catchup("beta", remote_hlc(700))
     );
     assert_eq!(mock.array.catchup_rounds(), 2, "one round per session");
+}
+
+#[tokio::test]
+async fn catchup_end_markers_and_refusals_reach_the_delegate() {
+    let origin = MockOrigin::bind().await;
+    let client = make_client(&origin);
+    let mock = Arc::new(MockDelegate::new());
+    mock.array.set_catchups(vec![catchup("alpha", Hlc::ZERO)]);
+    let _guard = spawn_loop(&client, Arc::clone(&mock));
+
+    let mut ws = origin.accept_handshaked().await;
+    assert_eq!(next_catchup(&mut ws).await, catchup("alpha", Hlc::ZERO));
+    assert_eq!(mock.array.catchup_events(), vec!["sent:alpha".to_string()]);
+
+    // A refused ack names no catch-up, so it reaches no catch-up handler.
+    let refused = |request| ArrayAdvisoryRefusedMsg {
+        array: "alpha".into(),
+        request,
+        reason: ArrayRejectReason::EngineUnavailable,
+        detail: "refused".into(),
+    };
+    send_frame(
+        &mut ws,
+        SyncMessageType::ArrayAdvisoryRefused,
+        &refused(ArrayAdvisoryKind::Ack),
+    )
+    .await;
+    send_frame(
+        &mut ws,
+        SyncMessageType::ArrayAdvisoryRefused,
+        &refused(ArrayAdvisoryKind::CatchupRequest),
+    )
+    .await;
+    send_frame(
+        &mut ws,
+        SyncMessageType::ArrayCatchupComplete,
+        &ArrayCatchupCompleteMsg {
+            array: "alpha".into(),
+            through_hlc_bytes: remote_hlc(900).to_bytes(),
+        },
+    )
+    .await;
+    let events = mock.as_ref();
+    await_until(
+        move || async move { events.array.catchup_events().len() == 3 },
+        "the refusal and the end marker to reach the delegate",
+    )
+    .await;
+    assert_eq!(
+        mock.array.catchup_events(),
+        vec![
+            "sent:alpha".to_string(),
+            "refused:alpha".to_string(),
+            "complete:alpha".to_string(),
+        ]
+    );
 }
 
 #[tokio::test]

@@ -23,9 +23,27 @@ pub struct MockArrayState {
     pending: Mutex<Vec<PendingArrayOp>>,
     retired: Mutex<Vec<Hlc>>,
     schemas: Mutex<HashMap<String, ArraySchemaSyncMsg>>,
+    catchup_events: Mutex<Vec<String>>,
 }
 
 impl MockArrayState {
+    /// Record a catch-up event: `sent:{array}`, `complete:{array}` or
+    /// `refused:{array}`.
+    pub fn record_catchup_event(&self, event: String) {
+        self.catchup_events
+            .lock()
+            .expect("catchup_events lock")
+            .push(event);
+    }
+
+    /// Catch-up events routed to the delegate, in order.
+    pub fn catchup_events(&self) -> Vec<String> {
+        self.catchup_events
+            .lock()
+            .expect("catchup_events lock")
+            .clone()
+    }
+
     /// Requests `begin_array_catchup` returns on every session.
     pub fn set_catchups(&self, requests: Vec<ArrayCatchupRequestMsg>) {
         *self.catchups.lock().expect("catchups lock") = requests;
