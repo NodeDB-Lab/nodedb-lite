@@ -9,8 +9,9 @@ use crate::{
     storage::{engine::StorageEngine, pagedb_storage::PagedbStorageMem},
     sync::{
         outbound::{
-            ColumnarOutbound, ColumnarOutboundPlan, PendingColumnarBatch, PendingColumnarDelete,
-            PendingColumnarDeleteOp, PendingColumnarEntry, TimeseriesOutbound,
+            ColumnarOutbound, ColumnarOutboundPlan, ColumnarTruncate, PendingColumnarBatch,
+            PendingColumnarDelete, PendingColumnarDeleteOp, PendingColumnarEntry,
+            TimeseriesOutbound,
         },
         stream_seq::{PendingStamp, StreamSeqTracker},
     },
@@ -49,7 +50,12 @@ fn delete_of(entry: &PendingColumnarEntry) -> &PendingColumnarDeleteOp {
 #[tokio::test]
 async fn delete_entries_roundtrip_through_the_codec_and_queue() {
     for op in [
-        PendingColumnarDeleteOp::Truncate,
+        PendingColumnarDeleteOp::Truncate {
+            erase_history: false,
+        },
+        PendingColumnarDeleteOp::Truncate {
+            erase_history: true,
+        },
         PendingColumnarDeleteOp::Keys(vec![
             Value::Integer(1),
             Value::Array(vec![Value::String("eu".into()), Value::Integer(2)]),
@@ -100,7 +106,9 @@ async fn mixed_inserts_and_deletes_drain_in_id_order_and_stamp_one_stream() {
         .unwrap();
     let keys: Vec<Value> = (0..1025).map(Value::Integer).collect();
     let plan = ColumnarOutboundPlan {
-        truncate: true,
+        truncate: Some(ColumnarTruncate {
+            erase_history: true,
+        }),
         deletes: keys.clone(),
         inserts: vec![vec![Value::Integer(2)]],
         schema_bytes: Vec::new(),
@@ -116,7 +124,12 @@ async fn mixed_inserts_and_deletes_drain_in_id_order_and_stamp_one_stream() {
     let ids: Vec<u64> = drained.iter().map(|(_, entry)| entry.batch_id()).collect();
     assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(insert_of(&drained[0].1).rows, vec![vec![Value::Integer(1)]]);
-    assert_eq!(delete_of(&drained[1].1), &PendingColumnarDeleteOp::Truncate);
+    assert_eq!(
+        delete_of(&drained[1].1),
+        &PendingColumnarDeleteOp::Truncate {
+            erase_history: true
+        }
+    );
     assert_eq!(
         delete_of(&drained[2].1),
         &PendingColumnarDeleteOp::Keys(keys[..1024].to_vec())

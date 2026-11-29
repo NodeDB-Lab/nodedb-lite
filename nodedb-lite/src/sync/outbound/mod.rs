@@ -8,8 +8,8 @@ pub mod timeseries;
 pub mod vector;
 
 pub use columnar::{
-    ColumnarOutbound, ColumnarOutboundPlan, PendingColumnarBatch, PendingColumnarDelete,
-    PendingColumnarDeleteOp, PendingColumnarEntry,
+    ColumnarOutbound, ColumnarOutboundPlan, ColumnarTruncate, PendingColumnarBatch,
+    PendingColumnarDelete, PendingColumnarDeleteOp, PendingColumnarEntry,
 };
 pub use durable_queue::DurableOutboundQueue;
 pub use fts::{

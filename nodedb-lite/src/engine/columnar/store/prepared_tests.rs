@@ -13,7 +13,6 @@ use super::segment_test_storage::SegmentFaultStorage;
 use super::state::ColumnarEngine;
 use crate::engine::columnar::TruncateEnd;
 use crate::engine::fts::ordinal_admission::SystemStamp;
-use crate::error::LiteError;
 use crate::query::engine::{test_governor, test_scoped_memory};
 use crate::sync::outbound::{ColumnarOutbound, PendingColumnarDeleteOp, PendingColumnarEntry};
 
@@ -32,6 +31,17 @@ fn row(id: i64, value: i64) -> Vec<Value> {
 fn stored(stamp: i64, id: i64, value: i64) -> Vec<Value> {
     vec![
         Value::Integer(stamp),
+        Value::Integer(i64::MIN),
+        Value::Integer(i64::MAX),
+        Value::Integer(id),
+        Value::Integer(value),
+    ]
+}
+
+/// The row the outbound queue sends Origin for `stored(_, id, value)`. Origin
+/// stamps `_ts_system` and refuses a sync write that names it.
+fn sent(id: i64, value: i64) -> Vec<Value> {
+    vec![
         Value::Integer(i64::MIN),
         Value::Integer(i64::MAX),
         Value::Integer(id),
@@ -454,7 +464,7 @@ async fn a_delete_then_insert_of_one_key_queues_the_delete_then_the_row() {
         delete_op(&entries[1]),
         &PendingColumnarDeleteOp::Keys(vec![Value::Integer(1)])
     );
-    assert_eq!(inserted(&entries[2]), &[stored(300, 1, 11)]);
+    assert_eq!(inserted(&entries[2]), &[sent(1, 11)]);
 }
 
 #[tokio::test]
@@ -502,7 +512,7 @@ async fn a_key_moving_update_queues_the_old_key_delete_then_the_new_row() {
         delete_op(&entries[1]),
         &PendingColumnarDeleteOp::Keys(vec![Value::Integer(1)])
     );
-    assert_eq!(inserted(&entries[2]), &[written]);
+    assert_eq!(inserted(&entries[2]), &[sent(2, 10)]);
 }
 
 #[tokio::test]
@@ -576,42 +586,76 @@ async fn a_truncate_then_insert_queues_the_truncate_then_the_row() {
         .expect("commit");
     let entries = queued(&queue).await;
     assert_eq!(entries.len(), 3);
-    assert_eq!(delete_op(&entries[1]), &PendingColumnarDeleteOp::Truncate);
-    assert_eq!(inserted(&entries[2]), &[stored(400, 3, 30)]);
+    assert_eq!(
+        delete_op(&entries[1]),
+        &PendingColumnarDeleteOp::Truncate {
+            erase_history: false
+        }
+    );
+    assert_eq!(inserted(&entries[2]), &[sent(3, 30)]);
 }
 
+/// A truncate that erases history queues an erasing truncate entry, and a
+/// close queues a plain one. Without sync the erase still applies.
 #[tokio::test]
-async fn a_history_erasing_truncate_is_refused_only_with_sync_attached() {
+async fn a_history_erasing_truncate_queues_an_erase() {
     let (_, engine, queue) = setup(Some(10)).await;
     let queue = queue.expect("queue");
     engine.insert("c", &row(1, 10), 100).await.expect("seed");
-    let error = engine
+    engine
         .truncate("c", TruncateEnd::Erase)
         .await
-        .expect_err("erase with sync");
+        .expect("erase with sync");
+    assert!(engine.list_rows("c").await.expect("rows").is_empty());
     assert!(
-        matches!(&error, LiteError::Unsupported { detail } if detail.contains("'c'")),
-        "{error:?}"
-    );
-    assert_eq!(
-        engine.list_rows("c").await.expect("rows"),
-        vec![stored(100, 1, 10)]
-    );
-    assert_eq!(queue.len().await.expect("count"), 1);
-    let mut prepared = engine.prepare_mutation("c").await.expect("candidate");
-    assert!(matches!(
         engine
-            .truncate_candidate("c", &mut prepared, TruncateEnd::Erase)
-            .await,
-        Err(LiteError::Unsupported { .. })
-    ));
-    drop(prepared);
+            .scan_versions("c", VersionCut::All)
+            .await
+            .expect("all versions")
+            .is_empty()
+    );
+    let entries = queued(&queue).await;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        delete_op(&entries[1]),
+        &PendingColumnarDeleteOp::Truncate {
+            erase_history: true
+        }
+    );
+
+    engine.insert("c", &row(2, 20), 200).await.expect("seed");
+    let mut prepared = engine.prepare_mutation("c").await.expect("candidate");
     engine
-        .truncate("c", TruncateEnd::CloseAt(200))
+        .truncate_candidate("c", &mut prepared, TruncateEnd::Erase)
+        .await
+        .expect("erase in a candidate");
+    engine
+        .truncate_candidate("c", &mut prepared, TruncateEnd::CloseAt(300))
+        .await
+        .expect("close after the erase");
+    engine
+        .commit_prepared("c", prepared, &[])
+        .await
+        .expect("commit");
+    engine
+        .truncate("c", TruncateEnd::CloseAt(400))
         .await
         .expect("close at");
     let entries = queued(&queue).await;
-    assert_eq!(delete_op(&entries[1]), &PendingColumnarDeleteOp::Truncate);
+    assert_eq!(entries.len(), 5);
+    assert_eq!(
+        delete_op(&entries[3]),
+        &PendingColumnarDeleteOp::Truncate {
+            erase_history: true
+        },
+        "a close after an erase in one candidate keeps the erase"
+    );
+    assert_eq!(
+        delete_op(&entries[4]),
+        &PendingColumnarDeleteOp::Truncate {
+            erase_history: false
+        }
+    );
 
     let (_, unsynced, _) = setup(None).await;
     unsynced.insert("c", &row(1, 10), 100).await.expect("seed");
@@ -637,4 +681,57 @@ async fn a_drop_removes_the_collections_queued_entries_in_its_batch() {
         assert_eq!(queue.len().await.expect("count"), expected);
         assert_eq!(queued(&queue).await.len(), expected as usize);
     }
+}
+
+/// The schema hint of a queued insert entry, decoded.
+fn sent_schema(entry: &PendingColumnarEntry) -> ColumnarSchema {
+    match entry {
+        PendingColumnarEntry::Insert(batch) => {
+            zerompk::from_msgpack(&batch.schema_bytes).expect("schema hint")
+        }
+        PendingColumnarEntry::Delete(delete) => panic!("expected an insert, got {delete:?}"),
+    }
+}
+
+fn column_names(schema: &ColumnarSchema) -> Vec<&str> {
+    schema.columns.iter().map(|c| c.name.as_str()).collect()
+}
+
+/// A bitemporal insert queues its row and schema hint without
+/// `_ts_system`, and the store keeps the stamped cell. A plain collection
+/// queues every column.
+#[tokio::test]
+async fn a_bitemporal_insert_queues_no_system_time_cell() {
+    use nodedb_types::columnar::schema::{TS_VALID_FROM, TS_VALID_UNTIL};
+
+    let (_, engine, queue) = setup(Some(10)).await;
+    let queue = queue.expect("queue");
+    engine.insert("c", &row(1, 10), 100).await.expect("insert");
+    assert_eq!(
+        engine.list_rows("c").await.expect("rows"),
+        vec![stored(100, 1, 10)]
+    );
+    let entries = queued(&queue).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(inserted(&entries[0]), &[sent(1, 10)]);
+    assert_eq!(
+        column_names(&sent_schema(&entries[0])),
+        vec![TS_VALID_FROM, TS_VALID_UNTIL, "id", "v"]
+    );
+
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+        ColumnDef::required("v", ColumnType::Int64),
+    ])
+    .expect("schema");
+    engine
+        .create_collection("p", schema, ColumnarProfile::Plain, false)
+        .await
+        .expect("create plain");
+    let plain = vec![Value::Integer(2), Value::Integer(20)];
+    engine.insert("p", &plain, 200).await.expect("insert plain");
+    let entries = queued(&queue).await;
+    let last = entries.last().expect("plain entry");
+    assert_eq!(inserted(last), &[plain]);
+    assert_eq!(column_names(&sent_schema(last)), vec!["id", "v"]);
 }

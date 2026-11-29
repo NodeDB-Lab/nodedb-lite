@@ -63,6 +63,32 @@ impl TruncateEnd {
     }
 }
 
+/// What the truncates of one candidate did to its collection's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CandidateTruncate {
+    /// No truncate erased history. A bitemporal collection closed its
+    /// current rows, and any other collection keeps no history.
+    Closed,
+    /// A truncate erased the history of a bitemporal collection.
+    Erased,
+}
+
+/// Record a truncate with `end` on `prepared`.
+///
+/// An erase on a bitemporal collection marks the candidate `Erased`, and a
+/// later close keeps the mark: the earlier versions are gone either way.
+/// An erase on a collection without history closes it, so the sync entry
+/// asks Origin for no erase.
+fn record_truncate(prepared: &mut PreparedColumnarMutation, end: TruncateEnd) {
+    let erased = prepared.truncated == Some(CandidateTruncate::Erased)
+        || (end == TruncateEnd::Erase && prepared.candidate.is_bitemporal());
+    prepared.truncated = Some(if erased {
+        CandidateTruncate::Erased
+    } else {
+        CandidateTruncate::Closed
+    });
+}
+
 impl<S: StorageEngine> ColumnarEngine<S> {
     /// Truncate `collection`. Returns the number of current rows that
     /// existed.
@@ -73,12 +99,10 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     /// index, every delete bitmap, every version, and every flushed segment.
     ///
     /// The truncate queues one columnar sync entry in its batch when the
-    /// columnar queue is attached.
+    /// columnar queue is attached. The entry asks Origin to erase history
+    /// for [`TruncateEnd::Erase`] on a bitemporal collection.
     ///
-    /// Errors when `collection` is not a columnar collection. Fails with
-    /// `Unsupported` for [`TruncateEnd::Erase`] on a bitemporal collection
-    /// with the columnar queue attached: the sync wire carries no history
-    /// erase.
+    /// Errors when `collection` is not a columnar collection.
     pub async fn truncate(&self, collection: &str, end: TruncateEnd) -> Result<usize, LiteError> {
         let (prepared, truncated, retired) = self.prepare_truncate(collection, end).await?;
         let _retirement_lease = prepared.retain_lease();
@@ -106,16 +130,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     /// of the collection before the candidate's later effects publish. The
     /// candidate records the truncate, so its COMMIT queues a truncate entry
     /// before the entries of its later rows.
-    ///
-    /// Fails with `Unsupported` for [`TruncateEnd::Erase`] on a bitemporal
-    /// collection with the columnar queue attached, and changes nothing.
     pub(crate) async fn truncate_candidate(
         &self,
         collection: &str,
         prepared: &mut PreparedColumnarMutation,
         end: TruncateEnd,
     ) -> Result<Vec<u32>, LiteError> {
-        self.check_truncate_syncs(collection, prepared, end)?;
         let close = end
             .close_stamp()
             .filter(|_| prepared.candidate.is_bitemporal());
@@ -142,7 +162,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         };
         prepared.candidate.memtable_changed();
         prepared.discard_effects();
-        prepared.truncated = true;
+        record_truncate(prepared, end);
         Ok(segments
             .into_iter()
             .map(|segment| segment.blob_id)
@@ -155,7 +175,6 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         end: TruncateEnd,
     ) -> Result<(PreparedColumnarMutation, usize, Vec<u32>), LiteError> {
         let mut prepared = self.prepare_mutation(collection).await?;
-        self.check_truncate_syncs(collection, &prepared, end)?;
         let truncated = prepared.candidate.mutation.live_row_count();
         let close = end
             .close_stamp()
@@ -180,7 +199,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             std::mem::take(&mut prepared.candidate.segments)
         };
         prepared.candidate.memtable_changed();
-        prepared.truncated = true;
+        record_truncate(&mut prepared, end);
         Ok((
             prepared,
             truncated,

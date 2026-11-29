@@ -7,11 +7,16 @@
 //! - A composite-key delete removes only the row it names.
 //! - A truncate empties the collection on Origin, and later inserts still
 //!   arrive.
+//! - A truncate that erases a bitemporal collection's history reaches Origin
+//!   as the trust superuser, which holds `Admin`.
 //! - Writes made offline replay in order: insert, delete, and re-insert of
 //!   one key leave the final row on Origin.
 //!
 //! A key of the wrong shape cannot be produced through Lite's public API.
-//! The unit tests in `sync::transport::push` cover the `Rejected` ACK path.
+//! The trust identity holds every grant, and Lite announces each collection
+//! before its first write, so no refusal for a missing grant or a missing
+//! collection can be produced here either. The unit tests in
+//! `sync::transport::push` cover the `Rejected` ACK path.
 //!
 //! ## How to run
 //!
@@ -33,10 +38,12 @@ pub mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nodedb_client::NodeDb;
-use nodedb_lite::sync::{SyncClient, SyncConfig, SyncState, run_sync_loop};
+use nodedb_lite::engine::columnar::TruncateEnd;
+use nodedb_lite::sync::{CompensationEvent, SyncClient, SyncConfig, SyncState, run_sync_loop};
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use tokio_postgres::Row;
 
@@ -224,6 +231,49 @@ async fn truncate_empties_origin_and_later_inserts_still_arrive() {
     await_origin_rows(&pg, select, &["4"]).await;
 
     pg.execute("DROP COLLECTION cdel_truncate").await;
+}
+
+/// The harness syncs as Origin's trust superuser, which holds `Admin`. So
+/// Origin applies a truncate that erases a bitemporal collection's history,
+/// and later inserts still arrive. No refusal reaches the application.
+#[tokio::test]
+async fn erasing_truncate_as_superuser_empties_origin() {
+    let ddl = "CREATE COLLECTION cdel_erase (id BIGINT PRIMARY KEY, label TEXT) \
+               WITH (engine='columnar', bitemporal=true)";
+    let Some((_origin, pg, lite)) = setup(ddl).await else {
+        return;
+    };
+    let sync = start_sync(&lite).await;
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&refusals);
+    sync.set_compensation_handler(Arc::new(move |_: CompensationEvent| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    for i in 1..=3 {
+        lite_sql(
+            &lite,
+            &format!("INSERT INTO cdel_erase (id, label) VALUES ({i}, 'row-{i}')"),
+        )
+        .await;
+    }
+    let select = "SELECT id FROM cdel_erase";
+    await_origin_rows(&pg, select, &["1", "2", "3"]).await;
+
+    lite.columnar_engine()
+        .truncate("cdel_erase", TruncateEnd::Erase)
+        .await
+        .unwrap_or_else(|e| panic!("Lite erasing truncate: {e}"));
+    await_origin_rows(&pg, select, &[]).await;
+
+    lite_sql(
+        &lite,
+        "INSERT INTO cdel_erase (id, label) VALUES (4, 'after')",
+    )
+    .await;
+    await_origin_rows(&pg, select, &["4"]).await;
+    assert_eq!(refusals.load(Ordering::SeqCst), 0);
+
+    pg.execute("DROP COLLECTION cdel_erase").await;
 }
 
 #[tokio::test]

@@ -535,8 +535,46 @@ async fn truncate_sends_a_truncate_frame_after_the_inserts() {
         [(0xA0, 1), (0xA0, 2), (0xB0, 3)]
     );
     let deletes = delete_frames(&recording.frames);
-    assert_eq!(deletes[0].op, ColumnarDeleteOp::Truncate);
+    assert_eq!(
+        deletes[0].op,
+        ColumnarDeleteOp::Truncate {
+            erase_history: false
+        }
+    );
     assert_eq!(deletes[0].collection, "cols");
+    drop(recording);
+    db.shutdown().await;
+}
+
+/// A truncate that erases a bitemporal collection's history sends an
+/// erasing truncate frame.
+#[tokio::test]
+async fn erasing_truncate_sends_erase_history() {
+    let (db, client, delegate) = fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+    sql(
+        &db,
+        "CREATE COLLECTION hist (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR) \
+         WITH (engine='columnar', bitemporal=true)",
+    )
+    .await;
+    sql(&db, "INSERT INTO hist (id, label) VALUES (1, 'one')").await;
+    db.columnar_engine()
+        .truncate("hist", crate::engine::columnar::TruncateEnd::Erase)
+        .await
+        .unwrap();
+    let sink = Arc::new(Mutex::new(RecordingSink::new()));
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+
+    let recording = sink.lock().await;
+    assert_eq!(columnar_frames(&recording.frames), [(0xA0, 1), (0xB0, 2)]);
+    let deletes = delete_frames(&recording.frames);
+    assert_eq!(
+        deletes[0].op,
+        ColumnarDeleteOp::Truncate {
+            erase_history: true
+        }
+    );
+    assert_eq!(deletes[0].collection, "hist");
     drop(recording);
     db.shutdown().await;
 }

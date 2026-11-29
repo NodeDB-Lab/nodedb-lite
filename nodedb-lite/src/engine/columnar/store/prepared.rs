@@ -11,6 +11,7 @@ use super::checked_insert::insert_rows;
 use super::persist::state_ops;
 use super::segments::columnar_err_to_lite;
 use super::state::{CollectionState, ColumnarEngine};
+use crate::engine::columnar::truncate::CandidateTruncate;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
@@ -50,9 +51,9 @@ pub(crate) struct ColumnarRowEffect {
 pub(crate) struct PreparedColumnarMutation {
     pub(super) effects: Vec<ColumnarRowEffect>,
     pub(in crate::engine::columnar) candidate: CollectionState,
-    /// The candidate truncated the collection. Its effects are the rows
-    /// written after the last truncate.
-    pub(in crate::engine::columnar) truncated: bool,
+    /// The truncate the candidate applied, `None` when it truncated
+    /// nothing. Its effects are the rows written after the last truncate.
+    pub(in crate::engine::columnar) truncated: Option<CandidateTruncate>,
     live: Arc<Mutex<CollectionState>>,
     _lease: Arc<OwnedMutexGuard<()>>,
     /// The write admission the mutation commits under. `None` for a commit no text admission covers.
@@ -109,7 +110,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         Ok(PreparedColumnarMutation {
             effects: Vec::new(),
             candidate,
-            truncated: false,
+            truncated: None,
             live,
             _lease: Arc::new(lease),
             admission: None,

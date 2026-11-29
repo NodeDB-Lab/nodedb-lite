@@ -80,7 +80,19 @@ pub enum PendingColumnarDeleteOp {
     /// schema column order.
     Keys(Vec<Value>),
     /// Remove every row of the collection.
-    Truncate,
+    Truncate {
+        /// Remove every row version of a bitemporal collection with its rows.
+        /// Without it, a bitemporal collection closes each current row and
+        /// keeps its versions. Origin requires `Admin` for an erase.
+        erase_history: bool,
+    },
+}
+
+/// The truncate one columnar commit queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnarTruncate {
+    /// The truncate erases the history of a bitemporal collection.
+    pub erase_history: bool,
 }
 
 /// One entry of the columnar queue: an insert or a delete.
@@ -135,8 +147,8 @@ impl PendingColumnarEntry {
 /// inserts. Origin skips a delete of a key it does not hold.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ColumnarOutboundPlan {
-    /// The commit truncated the collection.
-    pub truncate: bool,
+    /// The truncate of the commit. `None` when the commit truncated nothing.
+    pub truncate: Option<ColumnarTruncate>,
     /// The keys of every row the commit ended, deduplicated, in first-seen
     /// order.
     pub deletes: Vec<Value>,
@@ -152,7 +164,7 @@ impl ColumnarOutboundPlan {
     /// The number of queue entries the plan takes: one truncate, one delete
     /// entry per [`DELETE_KEYS_PER_ENTRY`] keys, one insert entry per row.
     pub fn entry_count(&self) -> usize {
-        usize::from(self.truncate)
+        usize::from(self.truncate.is_some())
             + self.deletes.len().div_ceil(DELETE_KEYS_PER_ENTRY)
             + self.inserts.len()
     }
@@ -293,8 +305,8 @@ fn plan_entries(collection: &str, plan: ColumnarOutboundPlan) -> Vec<PendingColu
         })
     };
     let mut entries = Vec::new();
-    if truncate {
-        entries.push(delete(PendingColumnarDeleteOp::Truncate));
+    if let Some(ColumnarTruncate { erase_history }) = truncate {
+        entries.push(delete(PendingColumnarDeleteOp::Truncate { erase_history }));
     }
     for keys in deletes.chunks(DELETE_KEYS_PER_ENTRY) {
         entries.push(delete(PendingColumnarDeleteOp::Keys(keys.to_vec())));

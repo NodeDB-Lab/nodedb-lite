@@ -194,7 +194,11 @@ impl ColumnarFrame {
                                 detail: format!("columnar delete key encode: {error}"),
                             })?,
                     },
-                    PendingColumnarDeleteOp::Truncate => ColumnarDeleteOp::Truncate,
+                    PendingColumnarDeleteOp::Truncate { erase_history } => {
+                        ColumnarDeleteOp::Truncate {
+                            erase_history: *erase_history,
+                        }
+                    }
                 };
                 Ok(Self::Delete(ColumnarDeleteMsg {
                     lite_id: identity.lite_id.clone(),
@@ -243,7 +247,7 @@ impl ColumnarFrame {
             Self::Insert(msg) => msg.rows.len(),
             Self::Delete(msg) => match &msg.op {
                 ColumnarDeleteOp::Keys { pks } => pks.len(),
-                ColumnarDeleteOp::Truncate => 1,
+                ColumnarDeleteOp::Truncate { .. } => 1,
             },
         }
     }
