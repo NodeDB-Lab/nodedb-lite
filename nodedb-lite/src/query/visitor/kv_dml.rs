@@ -4,10 +4,7 @@ use super::adapter::LiteFut;
 use crate::error::LiteError;
 use crate::query::document_ops::unit::DocumentWriteOptions;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::kv_ops::{
-    sql_read::kv_key_bytes,
-    writes::statement::{self, Targets},
-};
+use crate::query::kv_ops::writes::statement::{self, Targets};
 use crate::storage::engine::StorageEngine;
 use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::{ResolvedReturning, SqlValue};
@@ -21,7 +18,7 @@ fn targets(filters: &[Filter], keys: &[SqlValue]) -> Result<Targets, LiteError> 
         Ok(Targets::Keys(
             keys.iter()
                 .filter(|key| !matches!(key, SqlValue::Null))
-                .map(kv_key_bytes)
+                .map(super::kv::sql_value_raw_bytes)
                 .collect::<Result<_, _>>()?,
         ))
     }

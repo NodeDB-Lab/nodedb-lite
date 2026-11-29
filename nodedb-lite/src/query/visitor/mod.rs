@@ -34,3 +34,4 @@ mod window_post;
 pub(super) mod working_keys;
 
 pub(super) use adapter::LiteVisitor;
+pub(in crate::query) use kv::sql_value_raw_bytes;

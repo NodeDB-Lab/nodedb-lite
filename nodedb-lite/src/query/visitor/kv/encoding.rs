@@ -6,11 +6,11 @@ use nodedb_sql::types_expr::SqlValue;
 
 // ── Value encoding ────────────────────────────────────────────────────────────
 
-/// Raw bytes for a lone `value` column, by Origin's rule: a scalar encodes
+/// Raw bytes for a KV key or a lone `value` column, by Origin's rule: a scalar encodes
 /// as `nodedb_types::scalar_to_raw_bytes` writes it, an array is
 /// PostgreSQL array text, and an object is its JSON text. A geometry or a
 /// duration is not a scalar and is refused with [`LiteError::BadRequest`].
-fn sql_value_raw_bytes(v: &SqlValue) -> Result<Vec<u8>, LiteError> {
+pub(in crate::query) fn sql_value_raw_bytes(v: &SqlValue) -> Result<Vec<u8>, LiteError> {
     match v {
         SqlValue::Array(_) | SqlValue::Object(_) => Ok(pg_text(v)?.into_bytes()),
         SqlValue::Int(_)
@@ -102,6 +102,7 @@ pub(super) fn encode_kv_value(value_cols: &[(String, SqlValue)]) -> Result<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn a_lone_value_column_stores_origin_raw_bytes() {
         let cases = [
@@ -109,6 +110,10 @@ mod tests {
             (SqlValue::Int(7), b"7".to_vec()),
             (SqlValue::Float(1.5), b"1.5".to_vec()),
             (SqlValue::Bool(false), b"false".to_vec()),
+            (
+                SqlValue::Decimal(rust_decimal::Decimal::new(150, 2)),
+                b"1.50".to_vec(),
+            ),
             (SqlValue::Bytes(vec![0xff]), vec![0xff]),
             (SqlValue::Null, Vec::new()),
             (
@@ -127,5 +132,17 @@ mod tests {
                 "{sql:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_geometry_is_no_raw_value() {
+        use nodedb_types::geometry::{Geometry, SridGeometry};
+
+        let point = SridGeometry::wgs84(Geometry::Point {
+            coordinates: [1.0, 2.0],
+        });
+        let err =
+            sql_value_raw_bytes(&SqlValue::Geometry(point)).expect_err("a geometry is no key");
+        assert!(matches!(err, LiteError::BadRequest { .. }), "{err:?}");
     }
 }

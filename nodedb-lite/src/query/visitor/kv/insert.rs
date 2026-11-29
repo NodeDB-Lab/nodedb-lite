@@ -7,10 +7,9 @@ use nodedb_sql::types_expr::{SqlExpr, SqlValue};
 use crate::error::LiteError;
 use crate::query::assignments::convert_assignments;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::kv_ops::sql_read::kv_key_bytes;
 use crate::storage::engine::StorageEngine;
 
-use super::encoding::encode_kv_value;
+use super::encoding::{encode_kv_value, sql_value_raw_bytes};
 use crate::query::visitor::adapter::LiteFut;
 
 // ── KvInsert ─────────────────────────────────────────────────────────────────
@@ -27,7 +26,7 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
 ) -> Result<LiteFut<'a>, LiteError> {
     let entries = entries
         .iter()
-        .map(|(key, columns)| Ok((kv_key_bytes(key)?, encode_kv_value(columns)?)))
+        .map(|(key, columns)| Ok((sql_value_raw_bytes(key)?, encode_kv_value(columns)?)))
         .collect::<Result<Vec<_>, LiteError>>()?;
     let updates = convert_assignments(on_conflict_updates)?;
     let intent = match intent {

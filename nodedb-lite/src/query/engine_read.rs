@@ -15,7 +15,7 @@ use super::coerce::{sql_value_to_string, sql_value_to_value};
 use super::document_ops::history_reads;
 use super::document_rows;
 use super::engine::LiteQueryEngine;
-use super::kv_ops::sql_read::{kv_key_bytes, kv_select_all, kv_select_key, kv_select_keys};
+use super::kv_ops::sql_read::{kv_select_all, kv_select_key, kv_select_keys};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
@@ -367,7 +367,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 }
             }
             EngineType::KeyValue if null_key => kv_select_keys(self, collection, &[]).await,
-            EngineType::KeyValue => kv_select_key(self, collection, &kv_key_bytes(key)?).await,
+            EngineType::KeyValue => {
+                kv_select_key(self, collection, &super::visitor::sql_value_raw_bytes(key)?).await
+            }
             // A columnar row is found by scanning for the key column's value.
             EngineType::Columnar | EngineType::Timeseries | EngineType::Spatial => {
                 let mut result = self.execute_scan(collection, engine).await?;
