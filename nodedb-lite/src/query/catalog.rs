@@ -30,7 +30,8 @@ use crate::storage::engine::StorageEngine;
 
 use super::catalog_array::array_catalog_view;
 use super::catalog_columns::{
-    columns_from_columnar_schema, columns_from_fields, columns_from_strict_schema, parse_kv_config,
+    DOCUMENT_KEY, columns_from_columnar_schema, columns_from_fields,
+    columns_from_schemaless_fields, columns_from_strict_schema, parse_kv_config,
     parse_strict_config,
 };
 
@@ -170,8 +171,8 @@ impl<S: StorageEngine> LiteCatalog<S> {
             // A schemaless document is keyed by its `id`, whatever else it holds.
             CollectionType::Document(DocumentMode::Schemaless) => (
                 EngineType::DocumentSchemaless,
-                columns_from_fields(&desc.fields),
-                Some("id".into()),
+                columns_from_schemaless_fields(&desc.fields),
+                Some(DOCUMENT_KEY.into()),
             ),
             CollectionType::Document(DocumentMode::Strict(schema)) => {
                 // Prefer the freshest in-memory schema (post-ALTER) if present.
@@ -263,8 +264,8 @@ impl<S: StorageEngine> LiteCatalog<S> {
             // keyed by the document `id`.
             _ => (
                 EngineType::DocumentSchemaless,
-                columns_from_fields(&meta.fields),
-                Some("id".into()),
+                columns_from_schemaless_fields(&meta.fields),
+                Some(DOCUMENT_KEY.into()),
             ),
         };
         Ok(CollectionInfo {

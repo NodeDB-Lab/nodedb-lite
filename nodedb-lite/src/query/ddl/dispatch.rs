@@ -351,8 +351,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
     /// Pick the engine handler for a parsed `CREATE COLLECTION` / `CREATE TABLE`.
     ///
-    /// The handlers parse their own column lists out of `sql` — that part was
-    /// never the problem. What moved here is the decision of *which* one runs.
+    /// The strict, columnar, key-value and timeseries handlers parse their
+    /// column lists out of `sql`. The schemaless handlers take the parsed
+    /// column list.
     ///
     /// A composite PRIMARY KEY is refused here on every engine but columnar,
     /// before any handler runs.
@@ -389,11 +390,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 "kv" => self.handle_create_kv(sql, &name, bitemporal).await,
                 "timeseries" => self.handle_create_timeseries(sql, bitemporal).await,
                 "document" | "document_schemaless" => {
-                    if bitemporal {
-                        self.handle_create_bitemporal_document(&name).await
-                    } else {
-                        self.handle_create_document(&name).await
-                    }
+                    self.create_schemaless(&name, columns, bitemporal).await
                 }
                 other => Err(LiteError::Query(format!(
                     "unsupported engine '{other}' for collection '{name}'"
@@ -403,13 +400,22 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         match default_engine {
             DefaultEngine::Strict => self.handle_create_strict(sql, &name, bitemporal).await,
-            DefaultEngine::Document => {
-                if bitemporal {
-                    self.handle_create_bitemporal_document(&name).await
-                } else {
-                    self.handle_create_document(&name).await
-                }
-            }
+            DefaultEngine::Document => self.create_schemaless(&name, columns, bitemporal).await,
+        }
+    }
+
+    /// Create schemaless document collection `name` with its declared
+    /// `columns`, bitemporal when `bitemporal` is set.
+    async fn create_schemaless(
+        &self,
+        name: &str,
+        columns: &[(String, String)],
+        bitemporal: bool,
+    ) -> Result<QueryResult, LiteError> {
+        if bitemporal {
+            self.handle_create_bitemporal_document(name, columns).await
+        } else {
+            self.handle_create_document(name, columns).await
         }
     }
 }

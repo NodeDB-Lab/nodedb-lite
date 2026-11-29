@@ -100,7 +100,8 @@ fn synthesize_collection_type(meta: &CollectionMeta) -> Option<CollectionType> {
         // Lite's local `create_collection` persists the legacy tag
         // "document" (not the canonical "document_schemaless", which is
         // rejected as a deprecated alias by `CollectionType::from_str`).
-        // Schemaless documents carry no field schema, so synthesis is exact.
+        // A schemaless collection type carries no column schema, so synthesis
+        // is exact. The declared columns travel in the descriptor's `fields`.
         "document" | "document_schemaless" => Some(CollectionType::document()),
         "kv" => {
             let Some(config_json) = &meta.config_json else {
@@ -205,10 +206,17 @@ mod tests {
 
     #[test]
     fn document_synthesizes_schemaless() {
-        let meta = base_meta("document");
+        let mut meta = base_meta("document");
+        meta.fields = vec![
+            ("d".into(), "DECIMAL(10,2)".into()),
+            ("g".into(), "INT GENERATED ALWAYS AS (n * 2)".into()),
+            ("v".into(), "any".into()),
+        ];
         let out = descriptor_from_meta(&meta, 1).expect("document should synthesize");
         assert!(out.collection_type.is_schemaless());
         assert_eq!(out.primary, PrimaryEngine::Document);
+        // The declared fields travel verbatim and in order.
+        assert_eq!(out.fields, meta.fields);
     }
 
     #[test]

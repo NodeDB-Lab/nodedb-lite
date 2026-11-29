@@ -18,6 +18,7 @@ pub mod parser;
 #[cfg(not(target_arch = "wasm32"))]
 mod purge;
 mod reserved;
+mod schemaless_columns;
 pub(crate) mod search_index;
 pub(crate) mod sorted_index;
 mod spatial_ref_sys;

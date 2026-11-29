@@ -23,10 +23,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// `document_put`, `document_get`, and `document_delete` operations route
     /// through the history table.  The underlying schemaless document engine
     /// (CRDT) needs no special setup — the flag alone governs the routing.
+    ///
+    /// `columns` is the declared column list. It is checked, then stored as
+    /// the collection's fields.
     pub(in crate::query) async fn handle_create_bitemporal_document(
         &self,
         name: &str,
+        columns: &[(String, String)],
     ) -> Result<QueryResult, LiteError> {
+        super::schemaless_columns::check_schemaless_columns(columns)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
@@ -34,7 +39,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .await
                 .map_err(|e| LiteError::Query(e.to_string()))?;
 
-            self.register_document_collection(name, true).await?;
+            self.register_document_collection(name, true, columns)
+                .await?;
 
             Ok(QueryResult {
                 columns: vec!["result".into()],
@@ -57,14 +63,20 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// to be registered, or the collection is invisible to the SQL catalog and
     /// to the sync announce until the first write happens to create it
     /// implicitly.
+    ///
+    /// `columns` is the declared column list. It is checked, then stored as
+    /// the collection's fields.
     pub(in crate::query) async fn handle_create_document(
         &self,
         name: &str,
+        columns: &[(String, String)],
     ) -> Result<QueryResult, LiteError> {
+        super::schemaless_columns::check_schemaless_columns(columns)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
-            self.register_document_collection(name, false).await?;
+            self.register_document_collection(name, false, columns)
+                .await?;
 
             Ok(QueryResult {
                 columns: vec!["result".into()],
@@ -146,10 +158,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     /// Persist collection metadata and register the name with the CRDT engine.
+    ///
+    /// `columns` becomes the stored fields: each column's raw type text, as
+    /// the column list declares it, in declaration order.
     async fn register_document_collection(
         &self,
         name: &str,
         bitemporal: bool,
+        columns: &[(String, String)],
     ) -> Result<(), LiteError> {
         // Persist `CollectionMeta` under `collection:{name}` in `Namespace::Meta`,
         // symmetric with `create_collection` and the KV DDL path. Without this the
@@ -165,7 +181,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             name: name.to_string(),
             collection_type: "document".to_string(),
             created_at_ms: crate::runtime::now_millis(),
-            fields: Vec::new(),
+            fields: columns.to_vec(),
             config_json: None,
             descriptor_json: None,
             bitemporal,
