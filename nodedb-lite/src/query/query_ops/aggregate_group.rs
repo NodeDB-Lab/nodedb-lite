@@ -19,9 +19,10 @@ pub(super) type GroupMap = HashMap<String, (Vec<Value>, Vec<HashMap<String, Valu
 
 /// Group rows by the specified key columns.
 ///
-/// `Value` does not implement `Hash`/`Eq`, so the string form of the key
-/// is the `HashMap` discriminant, and the original `Vec<Value>` rides
-/// beside it for output. An empty `group_by` gives one group, empty or not.
+/// `Value` does not implement `Hash`/`Eq`, so the canonical identity text
+/// of the key is the `HashMap` discriminant, and the first row's
+/// `Vec<Value>` rides beside it for output. An empty `group_by` gives one
+/// group, empty or not.
 pub(super) fn group_rows(
     rows: &[HashMap<String, Value>],
     group_by: &[GroupKeySpec],
@@ -37,7 +38,7 @@ pub(super) fn group_rows(
             .iter()
             .map(|spec| group_key_value(row, spec, crs))
             .collect::<Result<Vec<_>, LiteError>>()?;
-        let key_str = value_key_str(&key);
+        let key_str = value_key_str(&key)?;
         groups
             .entry(key_str)
             .or_insert_with(|| (key, Vec::new()))
@@ -78,27 +79,12 @@ fn group_key_value(
     }
 }
 
-/// Stable string discriminant for a `Vec<Value>` group key.
-fn value_key_str(key: &[Value]) -> String {
-    key.iter()
-        .map(value_discriminant)
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-fn value_discriminant(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => format!("b:{b}"),
-        Value::Integer(n) => format!("i:{n}"),
-        Value::Float(f) => format!("f:{f}"),
-        Value::String(s) => format!("s:{s}"),
-        Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => format!("str:{s}"),
-        Value::Bytes(b) => format!("by:{}", b.len()),
-        Value::Array(a) | Value::Set(a) => format!("a:{}", a.len()),
-        Value::Object(m) => format!("o:{}", m.len()),
-        _ => "other".to_string(),
-    }
+/// The canonical identity of a `Vec<Value>` group key, the identity
+/// Origin groups by. Values of one exact value share it whatever their
+/// numeric type or scale: `5`, `5.0` and a decimal `5.00` are one group,
+/// and `1.5` and `1.50` are one group. A string stays apart from a number.
+fn value_key_str(key: &[Value]) -> Result<String, LiteError> {
+    crate::query::value_identity::values_identity(key)
 }
 
 #[cfg(test)]
@@ -125,5 +111,30 @@ mod tests {
         )
         .expect("group no row");
         assert!(groups.is_empty());
+    }
+
+    /// Decimals of one value at different scales are one group. A string
+    /// of the same text and two distinct instants each stay apart.
+    #[test]
+    fn a_key_groups_by_value_identity() {
+        let decimal = |text: &str| Value::Decimal(text.parse().expect("decimal"));
+        let row = |value: Value| HashMap::from([("k".to_string(), value)]);
+        let rows = [
+            row(decimal("1.5")),
+            row(decimal("1.50")),
+            row(Value::Float(1.5)),
+            row(Value::String("1.5".into())),
+            row(Value::DateTime(nodedb_types::NdbDateTime::from_micros(1))),
+            row(Value::DateTime(nodedb_types::NdbDateTime::from_micros(2))),
+        ];
+        let groups = group_rows(
+            &rows,
+            &[GroupKeySpec::column("k")],
+            &CrsContext::builtin_only(),
+        )
+        .expect("group rows");
+        let mut sizes: Vec<usize> = groups.values().map(|(_, rows)| rows.len()).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![1, 1, 1, 3]);
     }
 }

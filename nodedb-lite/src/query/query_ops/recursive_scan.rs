@@ -78,14 +78,14 @@ pub async fn execute_recursive_scan<S: StorageEngine>(
                        rows: Vec<HashMap<String, Value>>,
                        dedup: bool,
                        cap: usize|
-     -> Vec<HashMap<String, Value>> {
+     -> Result<Vec<HashMap<String, Value>>, LiteError> {
         let mut new_working: Vec<HashMap<String, Value>> = Vec::new();
         for row in rows {
             if acc.len() >= cap {
                 break;
             }
             if dedup {
-                let key = row_key(&row);
+                let key = row_key(&row)?;
                 if seen.contains(&key) {
                     continue;
                 }
@@ -94,7 +94,7 @@ pub async fn execute_recursive_scan<S: StorageEngine>(
             new_working.push(row.clone());
             acc.push(row);
         }
-        new_working
+        Ok(new_working)
     };
 
     let mut working_set = append_rows(
@@ -103,7 +103,7 @@ pub async fn execute_recursive_scan<S: StorageEngine>(
         anchor,
         distinct,
         effective_limit,
-    );
+    )?;
 
     for _ in 0..max_iter {
         if working_set.is_empty() || accumulator.len() >= effective_limit {
@@ -121,15 +121,16 @@ pub async fn execute_recursive_scan<S: StorageEngine>(
                 let working_vals: HashSet<String> = working_set
                     .iter()
                     .map(|r| value_key(r.get(working_field).unwrap_or(&Value::Null)))
-                    .collect();
+                    .collect::<Result<_, LiteError>>()?;
 
-                candidates
-                    .into_iter()
-                    .filter(|row| {
-                        let v = value_key(row.get(coll_field).unwrap_or(&Value::Null));
-                        working_vals.contains(&v)
-                    })
-                    .collect()
+                let mut linked = Vec::new();
+                for row in candidates {
+                    let v = value_key(row.get(coll_field).unwrap_or(&Value::Null))?;
+                    if working_vals.contains(&v) {
+                        linked.push(row);
+                    }
+                }
+                linked
             }
             None => candidates,
         };
@@ -140,36 +141,21 @@ pub async fn execute_recursive_scan<S: StorageEngine>(
             next_rows,
             distinct,
             effective_limit,
-        );
+        )?;
     }
 
     Ok(maps_to_result(accumulator))
 }
 
-/// Deterministic string identity for deduplication.
-fn row_key(row: &HashMap<String, Value>) -> String {
-    let mut pairs: Vec<(&String, &Value)> = row.iter().collect();
-    pairs.sort_by_key(|(k, _)| k.as_str());
-    pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={}", value_key(v)))
-        .collect::<Vec<_>>()
-        .join(";")
+/// The identity a row deduplicates by: its canonical row identity.
+fn row_key(row: &HashMap<String, Value>) -> Result<String, LiteError> {
+    crate::query::value_identity::named_row_identity(row)
 }
 
-fn value_key(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => format!("b:{b}"),
-        Value::Integer(n) => format!("i:{n}"),
-        Value::Float(f) => format!("f:{f}"),
-        Value::String(s) => format!("s:{s}"),
-        Value::Uuid(s) | Value::Ulid(s) => format!("id:{s}"),
-        Value::Bytes(b) => format!("by:{}", b.len()),
-        Value::Array(a) | Value::Set(a) => format!("a:{}", a.len()),
-        Value::Object(m) => format!("o:{}", m.len()),
-        _ => "other".to_string(),
-    }
+/// The identity a link value matches by: its canonical value identity, so
+/// `5`, `5.0` and a decimal `5.00` link to each other.
+fn value_key(v: &Value) -> Result<String, LiteError> {
+    crate::query::value_identity::values_identity(std::slice::from_ref(v))
 }
 
 #[cfg(test)]
@@ -208,22 +194,24 @@ mod tests {
             }
             let working_vals: std::collections::HashSet<String> = working_set
                 .iter()
-                .map(|r| value_key(r.get(&join_link.1).unwrap_or(&Value::Null)))
+                .map(|r| value_key(r.get(&join_link.1).unwrap_or(&Value::Null)).expect("key"))
                 .collect();
             let next: Vec<_> = all_nodes
                 .iter()
                 .filter(|r| {
-                    let v = value_key(r.get(&join_link.0).unwrap_or(&Value::Null));
+                    let v = value_key(r.get(&join_link.0).unwrap_or(&Value::Null)).expect("key");
                     working_vals.contains(&v)
                 })
                 .cloned()
                 .collect();
             // Exclude already-accumulated rows (distinct).
-            let already: std::collections::HashSet<String> =
-                accumulator.iter().map(row_key).collect();
+            let already: std::collections::HashSet<String> = accumulator
+                .iter()
+                .map(|r| row_key(r).expect("key"))
+                .collect();
             let new_rows: Vec<_> = next
                 .into_iter()
-                .filter(|r| !already.contains(&row_key(r)))
+                .filter(|r| !already.contains(&row_key(r).expect("key")))
                 .collect();
             working_set = new_rows.clone();
             accumulator.extend(new_rows);

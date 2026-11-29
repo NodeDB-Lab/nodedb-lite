@@ -43,6 +43,7 @@ pub(crate) mod text_index;
 pub mod timeseries_ops;
 pub(crate) mod truncate;
 pub mod txn;
+pub(crate) mod value_identity;
 pub(crate) mod value_utils;
 pub(crate) mod vector_source;
 mod visitor;

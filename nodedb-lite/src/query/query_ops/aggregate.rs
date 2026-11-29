@@ -391,7 +391,7 @@ fn apply_sort(
             // NULL placement is absolute; the direction never flips it.
             let ord = match key.order_nulls(av == &Value::Null, bv == &Value::Null) {
                 Some(ord) => ord,
-                None => key.direct(value_cmp(av, bv)),
+                None => key.direct(crate::query::value_utils::compare_nulls_first(av, bv)),
             };
             if ord != std::cmp::Ordering::Equal {
                 return ord;
@@ -401,25 +401,6 @@ fn apply_sort(
     });
     rows.extend(decorated.into_iter().map(|(_, row)| row));
     Ok(())
-}
-
-pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a, b) {
-        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Integer(x), Value::Float(y)) => (*x as f64)
-            .partial_cmp(y)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Float(x), Value::Integer(y)) => x
-            .partial_cmp(&(*y as f64))
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        (Value::Null, _) => std::cmp::Ordering::Less,
-        (_, Value::Null) => std::cmp::Ordering::Greater,
-        _ => std::cmp::Ordering::Equal,
-    }
 }
 
 /// Rename each group key column to its SELECT-list alias.

@@ -318,12 +318,16 @@ fn range_value(
     upper: Option<&[u8]>,
 ) -> Option<Value> {
     let value = crate::index::document::field_at(row, field)?;
-    let json = serde_json::Value::from(value.clone());
-    let text = match json {
-        serde_json::Value::String(value) => value,
-        serde_json::Value::Number(value) => value.to_string(),
-        serde_json::Value::Bool(value) => value.to_string(),
-        _ => return None,
+    let text = match value {
+        // A decimal reads as its normalized text, the key Origin files a
+        // stored decimal under, so `1.5` and `1.50` fall in one range.
+        Value::Decimal(d) => d.normalize().to_string(),
+        other => match serde_json::Value::from(other.clone()) {
+            serde_json::Value::String(value) => value,
+            serde_json::Value::Number(value) => value.to_string(),
+            serde_json::Value::Bool(value) => value.to_string(),
+            _ => return None,
+        },
     };
     let bytes = text.as_bytes();
     if lower.is_some_and(|bound| bytes < bound) || upper.is_some_and(|bound| bytes >= bound) {

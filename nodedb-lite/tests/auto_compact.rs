@@ -22,6 +22,17 @@ const VALUE_LEN: usize = 1_024;
 /// How long a test waits for the background task.
 const DEADLINE: Duration = Duration::from_secs(30);
 
+/// A config whose compaction task ticks every `auto_compact_ms`, or never at
+/// zero. Sync stays off, so the churn's writes buffer and commit in
+/// batches. With sync on, each write commits durably on its own.
+fn config(auto_compact_ms: u64) -> LiteConfig {
+    LiteConfig {
+        auto_compact_ms,
+        sync_enabled: false,
+        ..LiteConfig::default()
+    }
+}
+
 /// Write every row, flush, delete the leading rows, flush. The deletes free
 /// the pages of nearly the whole tree.
 async fn churn<S: StorageEngine>(db: &NodeDbLite<S>) {
@@ -74,11 +85,7 @@ async fn auto_compact_runs_and_preserves_data() {
     let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
         .await
         .expect("open storage");
-    let config = LiteConfig {
-        auto_compact_ms: 100,
-        ..LiteConfig::default()
-    };
-    let db = NodeDbLite::open_with_config(storage, config)
+    let db = NodeDbLite::open_with_config(storage, config(100))
         .await
         .expect("open db");
     assert!(
@@ -130,15 +137,9 @@ async fn start_auto_compact_starts_one_task() {
     let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
         .await
         .expect("open storage");
-    let db = NodeDbLite::open_with_config(
-        storage,
-        LiteConfig {
-            auto_compact_ms: 0,
-            ..LiteConfig::default()
-        },
-    )
-    .await
-    .expect("open db");
+    let db = NodeDbLite::open_with_config(storage, config(0))
+        .await
+        .expect("open db");
 
     assert!(
         db.start_auto_compact(100),
@@ -168,11 +169,7 @@ async fn disabled_auto_compact_is_noop() {
     let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
         .await
         .expect("open storage");
-    let config = LiteConfig {
-        auto_compact_ms: 0,
-        ..LiteConfig::default()
-    };
-    let db = NodeDbLite::open_with_config(storage, config)
+    let db = NodeDbLite::open_with_config(storage, config(0))
         .await
         .expect("open db");
     assert!(!db.start_auto_compact(0), "a zero interval spawns no task");
@@ -229,15 +226,9 @@ async fn open_with_config_honors_auto_compact_ms() {
     let control_storage = PagedbStorageDefault::open(&control_path, Encryption::Plaintext)
         .await
         .expect("open control storage");
-    let control = NodeDbLite::open_with_config(
-        control_storage,
-        LiteConfig {
-            auto_compact_ms: 0,
-            ..LiteConfig::default()
-        },
-    )
-    .await
-    .expect("open control db");
+    let control = NodeDbLite::open_with_config(control_storage, config(0))
+        .await
+        .expect("open control db");
     churn(&control).await;
     let uncompacted_len = file_len(&control_path);
     let control_garbage = control
@@ -261,15 +252,9 @@ async fn open_with_config_honors_auto_compact_ms() {
     let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
         .await
         .expect("open storage");
-    let db = NodeDbLite::open_with_config(
-        storage,
-        LiteConfig {
-            auto_compact_ms: 100,
-            ..LiteConfig::default()
-        },
-    )
-    .await
-    .expect("open db");
+    let db = NodeDbLite::open_with_config(storage, config(100))
+        .await
+        .expect("open db");
     churn(&db).await;
 
     let deadline = tokio::time::Instant::now() + DEADLINE;

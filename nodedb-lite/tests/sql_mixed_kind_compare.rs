@@ -13,6 +13,12 @@
 //!
 //! A NULL predicate keeps no row, under the predicate and under its NOT
 //! form. Each engine runs a plain filter shape and a NOT shape.
+//!
+//! A declared column types its comparisons at plan time, as PostgreSQL
+//! does. An untyped literal reads as the column's type, and text the type
+//! cannot read is `22P02`. A typed operand of another family is `42883`.
+//! A schemaless field carries no plan-time type, so the rules above decide
+//! it at run time.
 
 use std::sync::Arc;
 
@@ -262,21 +268,58 @@ async fn document_arrays_compare_element_by_element() {
 /// `'abc'`, `'10'` and `'9'` for `r1`, `r2` and `r3`, and a bool column `f`
 /// holding `true`, `false` and NULL.
 const TYPED_TEXT_AND_BOOL_CASES: &[(&str, &[&str])] = &[
-    // Text against a number reads as the number. `'abc'` reads as none.
-    ("t > 9", &["r2"]),
-    ("NOT (t > 9)", &["r3"]),
-    ("t = 10", &["r2"]),
-    ("t <> 10", &["r3"]),
-    ("t BETWEEN 5 AND 20", &["r2", "r3"]),
-    ("t IN (9, 'abc')", &["r1", "r3"]),
     // Two strings compare as bytes.
     ("t > '9'", &["r1"]),
     ("NOT (t <= '9')", &["r1"]),
-    // A bool is not a number.
-    ("f = 1", &[]),
-    ("NOT (f <> 1)", &[]),
+    ("t = '10'", &["r2"]),
+    ("t IN ('9', 'abc')", &["r1", "r3"]),
+    // An untyped literal reads as the column's type.
+    ("f = 'true'", &["r1"]),
     ("f = true", &["r1"]),
+    ("NOT (f = true)", &["r2"]),
 ];
+
+/// The clauses every typed engine refuses at plan time over the same
+/// columns, as PostgreSQL does: a declared text or bool column has no
+/// operator against a number. SQLSTATE `42883`.
+const TYPED_TEXT_AND_BOOL_ERRORS: &[(&str, &str)] = &[
+    ("t > 9", "operator does not exist: text > integer"),
+    ("NOT (t > 9)", "operator does not exist: text > integer"),
+    ("t = 10", "operator does not exist: text = integer"),
+    ("t <> 10", "operator does not exist: text <> integer"),
+    (
+        "t BETWEEN 5 AND 20",
+        "operator does not exist: text >= integer",
+    ),
+    ("t IN (9, 'abc')", "operator does not exist: text = integer"),
+    ("f = 1", "operator does not exist: boolean = integer"),
+    (
+        "NOT (f <> 1)",
+        "operator does not exist: boolean <> integer",
+    ),
+];
+
+/// The error `query` fails with.
+async fn failure(db: &Db, query: &str) -> nodedb_types::error::NodeDbError {
+    db.execute_sql(query, &[])
+        .await
+        .expect_err("the statement fails")
+}
+
+/// Every WHERE in `cases` fails on `collection` as an undefined operator
+/// with its message.
+async fn check_errors(db: &Db, collection: &str, key: &str, cases: &[(&str, &str)]) {
+    for (predicate, message) in cases {
+        let query = format!("SELECT {key} FROM {collection} WHERE {predicate}");
+        let error = failure(db, &query).await;
+        assert_eq!(
+            error.code(),
+            nodedb_types::error::ErrorCode::UNDEFINED_FUNCTION,
+            "{query}: {error}"
+        );
+        assert_eq!(error.message(), *message, "{query}");
+    }
+}
 
 #[tokio::test]
 async fn strict_columns_follow_the_sql_order() {
@@ -293,18 +336,31 @@ async fn strict_columns_follow_the_sql_order() {
     )
     .await;
     check(&db, "mkc_strict", "k", TYPED_TEXT_AND_BOOL_CASES).await;
+    check_errors(&db, "mkc_strict", "k", TYPED_TEXT_AND_BOOL_ERRORS).await;
     check(
         &db,
         "mkc_strict",
         "k",
-        &[
-            ("n = '10'", &["r1"][..]),
-            ("n > '2'", &["r1", "r2"][..]),
-            ("n > 'abc'", &[][..]),
-            ("NOT (n > 'abc')", &[][..]),
-        ],
+        &[("n = '10'", &["r1"][..]), ("n > '2'", &["r1", "r2"][..])],
     )
     .await;
+    // Text that spells no integer is `22P02`, under NOT as well.
+    for query in [
+        "SELECT k FROM mkc_strict WHERE n > 'abc'",
+        "SELECT k FROM mkc_strict WHERE NOT (n > 'abc')",
+    ] {
+        let error = failure(&db, query).await;
+        assert_eq!(
+            error.code(),
+            nodedb_types::error::ErrorCode::INVALID_TEXT_REPRESENTATION,
+            "{query}: {error}"
+        );
+        assert_eq!(
+            error.message(),
+            "invalid input syntax for type bigint: \"abc\"",
+            "{query}"
+        );
+    }
 }
 
 /// A columnar float compares exactly: a value within `f64::EPSILON` of a
@@ -324,6 +380,7 @@ async fn columnar_columns_follow_the_sql_order() {
     )
     .await;
     check(&db, "mkc_col", "id", TYPED_TEXT_AND_BOOL_CASES).await;
+    check_errors(&db, "mkc_col", "id", TYPED_TEXT_AND_BOOL_ERRORS).await;
     check(
         &db,
         "mkc_col",
@@ -334,11 +391,21 @@ async fn columnar_columns_follow_the_sql_order() {
             ("v > 0", &["r2", "r3"][..]),
             ("v = 0.5", &["r3"][..]),
             ("v = '0.5'", &["r3"][..]),
-            ("v = 'abc'", &[][..]),
-            ("NOT (v = 'abc')", &[][..]),
         ],
     )
     .await;
+    // Text that spells no number is `22P02`, under NOT as well.
+    for query in [
+        "SELECT id FROM mkc_col WHERE v = 'abc'",
+        "SELECT id FROM mkc_col WHERE NOT (v = 'abc')",
+    ] {
+        let error = failure(&db, query).await;
+        assert_eq!(
+            error.code(),
+            nodedb_types::error::ErrorCode::INVALID_TEXT_REPRESENTATION,
+            "{query}: {error}"
+        );
+    }
 }
 
 /// The index on `t` lists candidates for each bound. Every read rechecks
@@ -358,13 +425,17 @@ async fn kv_columns_follow_the_sql_order_with_and_without_an_index() {
     )
     .await;
     check(&db, "mkc_kv", "key", TYPED_TEXT_AND_BOOL_CASES).await;
+    check_errors(&db, "mkc_kv", "key", TYPED_TEXT_AND_BOOL_ERRORS).await;
     exec_all(&db, &["CREATE INDEX idx_mkc_kv_t ON mkc_kv (t)"]).await;
     check(&db, "mkc_kv", "key", TYPED_TEXT_AND_BOOL_CASES).await;
+    check_errors(&db, "mkc_kv", "key", TYPED_TEXT_AND_BOOL_ERRORS).await;
 }
 
-/// A join key matches by value across integer and float kinds. A bool and
-/// text that reads as no number match no number. The float literals use an
-/// exponent, so each one stores as a float.
+/// A join key matches by value across integer, float and decimal kinds. A
+/// bool and text that reads as no number match no number. The float
+/// literals use an exponent, so each one stores as a float. The literals
+/// `5.0` and `2.5` store as decimals, so the integer `5` joins the decimal
+/// `5.0` and the float `2.5` joins the decimal `2.5`.
 #[tokio::test]
 async fn join_keys_match_by_value_and_never_across_incomparable_kinds() {
     let db = open().await;
@@ -380,14 +451,21 @@ async fn join_keys_match_by_value_and_never_across_incomparable_kinds() {
             "INSERT INTO mkj_r (id, rn, y) VALUES ('r1', 'r1', 5e0)",
             "INSERT INTO mkj_r (id, rn, y) VALUES ('r2', 'r2', 25e-1)",
             "INSERT INTO mkj_r (id, rn, y) VALUES ('r3', 'r3', 1)",
+            "INSERT INTO mkj_r (id, rn, y) VALUES ('r4', 'r4', 5.0)",
+            "INSERT INTO mkj_r (id, rn, y) VALUES ('r5', 'r5', 2.5)",
         ],
     )
     .await;
     let query = "SELECT mkj_l.ln, mkj_r.rn FROM mkj_l \
-                 JOIN mkj_r ON mkj_l.x = mkj_r.y ORDER BY mkj_l.ln";
+                 JOIN mkj_r ON mkj_l.x = mkj_r.y ORDER BY mkj_l.ln, mkj_r.rn";
     assert_eq!(
         rows(&db, query).await,
-        vec![names(&["l1", "r1"]), names(&["l4", "r2"])],
+        vec![
+            names(&["l1", "r1"]),
+            names(&["l1", "r4"]),
+            names(&["l4", "r2"]),
+            names(&["l4", "r5"]),
+        ],
         "{query}"
     );
 }

@@ -343,8 +343,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             source_key,
             dest_key,
             field,
-            // Lite moves every balance by float arithmetic.
-            amount.to_f64(),
+            *amount,
             rls_write_check,
         ),
 

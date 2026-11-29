@@ -4,7 +4,9 @@
 //! Every arm runs its write through `kv_ops::sync_capture`, which records
 //! the rows it leaves for the sync push to Origin.
 
-use nodedb_physical::physical_plan::{KvBatchIntent, KvCounterShape, ReturningSpec, UpdateValue};
+use nodedb_physical::physical_plan::{
+    KvBatchIntent, KvCounterShape, ReturningSpec, TransferAmount, UpdateValue,
+};
 use nodedb_types::{QualifiedCollection, RlsWriteCheck};
 
 use crate::error::LiteError;
@@ -419,7 +421,7 @@ pub(super) fn transfer<'a, S: StorageEngine + 'a>(
     source_key: &[u8],
     dest_key: &[u8],
     field: &str,
-    amount: f64,
+    amount: TransferAmount,
     rls_write_check: &RlsWriteCheck,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     deny_policy("KvOp::Transfer", None, &[], rls_write_check)?;

@@ -2,6 +2,7 @@
 //! Field-level and cross-key writes for the KV engine: field_set, transfer,
 //! transfer_item.
 
+use nodedb_physical::physical_plan::TransferAmount;
 use nodedb_types::Namespace;
 use nodedb_types::result::QueryResult;
 
@@ -90,13 +91,14 @@ pub async fn kv_field_set<S: StorageEngine>(
 /// Transfer: atomic fungible transfer between two keys in the same collection.
 ///
 /// Reads source and dest, validates source.field >= amount, writes both back.
+/// A decimal amount or balance moves by exact decimal arithmetic.
 pub async fn kv_transfer<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     source_key: &[u8],
     dest_key: &[u8],
     field: &str,
-    amount: f64,
+    amount: TransferAmount,
 ) -> Result<QueryResult, LiteError> {
     crate::query::kv_ops::source::ordered(engine, async {
         let src_rkey = kv_key(collection, source_key);

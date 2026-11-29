@@ -143,19 +143,3 @@ async fn temporal_scope_outside_bitemporal_is_unsupported() {
         Err(LiteError::Unsupported { .. })
     ));
 }
-
-#[test]
-fn compare_values_ordering() {
-    assert_eq!(
-        compare_values(&Value::Integer(1), &Value::Integer(2)),
-        Ordering::Less
-    );
-    assert_eq!(
-        compare_values(&Value::String("b".into()), &Value::String("a".into())),
-        Ordering::Greater
-    );
-    assert_eq!(
-        compare_values(&Value::Null, &Value::Integer(0)),
-        Ordering::Less
-    );
-}

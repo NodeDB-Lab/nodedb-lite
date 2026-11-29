@@ -253,7 +253,7 @@ pub async fn scan<S: StorageEngine>(
                 // which the sort direction never flips.
                 let ord = match key.order_nulls(va == &Value::Null, vb == &Value::Null) {
                     Some(ord) => ord,
-                    None => key.direct(compare_values(va, vb)),
+                    None => key.direct(crate::query::value_utils::compare_nulls_first(va, vb)),
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -408,25 +408,6 @@ pub(super) fn row_to_object(col_names: &[String], row: &[Value]) -> Value {
         map.insert(name.clone(), row.get(i).cloned().unwrap_or(Value::Null));
     }
     Value::Object(map)
-}
-
-fn compare_values(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
-        (Value::Integer(x), Value::Float(y)) => {
-            (*x as f64).partial_cmp(y).unwrap_or(Ordering::Equal)
-        }
-        (Value::Float(x), Value::Integer(y)) => {
-            x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Equal)
-        }
-        (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Less,
-        (_, Value::Null) => Ordering::Greater,
-        _ => Ordering::Equal,
-    }
 }
 
 fn encode_materialize_payload(next_cursor: &[u8], entries: &[Vec<u8>]) -> Vec<u8> {

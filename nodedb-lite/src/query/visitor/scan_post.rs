@@ -95,6 +95,8 @@ pub(crate) fn apply_scan_post_processing_shaped(
         crs,
         shape,
     )?;
+    // A list other than a star emits relational rows.
+    let shape = shape.projected(projection);
 
     // 5. DISTINCT — over the projected row.
     if distinct {
@@ -255,6 +257,9 @@ fn merged_row_mask(
 /// semantics hold: two rows agreeing on every projected column are equal even
 /// when their non-projected columns differ. An empty `projection` dedupes on
 /// the whole row. A working key is no part of a row's identity.
+///
+/// Values compare by canonical value identity: `5`, `5.0` and a decimal
+/// `5.00` are one value, and `1.5` and `1.50` are one value.
 pub(crate) fn distinct_rows_shaped(
     result: &mut QueryResult,
     projection: &[String],
@@ -267,15 +272,12 @@ pub(crate) fn distinct_rows_shaped(
             .collect();
         let identity = super::working_keys::identity_positions(&result.columns);
         let mut seen = HashSet::new();
-        result.rows.retain(|row| {
-            let values = if projection.is_empty() {
+        let mut keep = Vec::with_capacity(result.rows.len());
+        for row in &result.rows {
+            let values: Vec<Value> = if projection.is_empty() {
                 identity
                     .iter()
-                    .map(|index| {
-                        row.get(*index)
-                            .map(value_to_json)
-                            .unwrap_or(serde_json::Value::Null)
-                    })
+                    .map(|index| row.get(*index).cloned().unwrap_or(Value::Null))
                     .collect()
             } else {
                 indices
@@ -283,28 +285,31 @@ pub(crate) fn distinct_rows_shaped(
                     .map(|index| {
                         index
                             .and_then(|index| row.get(index))
-                            .map(value_to_json)
-                            .unwrap_or(serde_json::Value::Null)
+                            .cloned()
+                            .unwrap_or(Value::Null)
                     })
-                    .collect::<Vec<_>>()
+                    .collect()
             };
-            seen.insert(serde_json::Value::Array(values).to_string())
-        });
+            keep.push(seen.insert(crate::query::value_identity::values_identity(&values)?));
+        }
+        let mut keep = keep.into_iter();
+        result.rows.retain(|_| keep.next().unwrap_or(false));
         return Ok(());
     }
     let columns = &result.columns;
     let mut seen = HashSet::new();
     let mut keep = Vec::with_capacity(result.rows.len());
     for row in &result.rows {
-        let value = shape.row_value(columns, row)?;
-        let mut doc = value_to_json(&value);
-        if let serde_json::Value::Object(fields) = &mut doc {
+        let mut value = shape.row_value(columns, row)?;
+        if let Value::Object(fields) = &mut value {
             fields.retain(|name, _| {
                 super::working_keys::is_visible(name)
                     && (projection.is_empty() || projection.contains(name))
             });
         }
-        keep.push(seen.insert(doc.to_string()));
+        keep.push(seen.insert(crate::query::value_identity::values_identity(
+            std::slice::from_ref(&value),
+        )?));
     }
     let mut keep = keep.into_iter();
     result.rows.retain(|_| keep.next().unwrap_or(false));

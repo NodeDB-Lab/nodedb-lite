@@ -29,12 +29,11 @@ async fn branch_rows<S: StorageEngine>(
     Ok(result)
 }
 
-/// Serialize a row to a canonical string key for deduplication.
-fn row_key(row: &[Value]) -> String {
-    row.iter()
-        .map(|v| format!("{v:?}"))
-        .collect::<Vec<_>>()
-        .join("\x00")
+/// The canonical identity a positional row deduplicates by. Values compare
+/// by value, so `5`, `5.0` and a decimal `5.00` are one value, and `1.5`
+/// and `1.50` are one value.
+fn row_key(row: &[Value]) -> Result<String, LiteError> {
+    crate::query::value_identity::values_identity(row)
 }
 
 // ── Union ────────────────────────────────────────────────────────────────────
@@ -59,7 +58,7 @@ pub(super) fn lower_union<'a, S: StorageEngine + 'a>(
             }
             for row in result.rows {
                 if distinct {
-                    let key = row_key(&row);
+                    let key = row_key(&row)?;
                     if seen.insert(key) {
                         all_rows.push(row);
                     }
@@ -102,11 +101,11 @@ pub(super) fn lower_intersect<'a, S: StorageEngine + 'a>(
             let mut right_counts: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
             for row in &right_result.rows {
-                *right_counts.entry(row_key(row)).or_insert(0) += 1;
+                *right_counts.entry(row_key(row)?).or_insert(0) += 1;
             }
             let mut output: Vec<Vec<Value>> = Vec::new();
             for row in left_result.rows {
-                let key = row_key(&row);
+                let key = row_key(&row)?;
                 if let Some(count) = right_counts.get_mut(&key)
                     && *count > 0
                 {
@@ -122,11 +121,15 @@ pub(super) fn lower_intersect<'a, S: StorageEngine + 'a>(
             })
         } else {
             // INTERSECT DISTINCT
-            let right_set: HashSet<String> = right_result.rows.iter().map(|r| row_key(r)).collect();
+            let right_set: HashSet<String> = right_result
+                .rows
+                .iter()
+                .map(|r| row_key(r))
+                .collect::<Result<_, LiteError>>()?;
             let mut seen: HashSet<String> = HashSet::new();
             let mut output: Vec<Vec<Value>> = Vec::new();
             for row in left_result.rows {
-                let key = row_key(&row);
+                let key = row_key(&row)?;
                 if right_set.contains(&key) && seen.insert(key) {
                     output.push(row);
                 }
@@ -164,11 +167,11 @@ pub(super) fn lower_except<'a, S: StorageEngine + 'a>(
             let mut right_counts: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
             for row in &right_result.rows {
-                *right_counts.entry(row_key(row)).or_insert(0) += 1;
+                *right_counts.entry(row_key(row)?).or_insert(0) += 1;
             }
             let mut output: Vec<Vec<Value>> = Vec::new();
             for row in left_result.rows {
-                let key = row_key(&row);
+                let key = row_key(&row)?;
                 let count = right_counts.entry(key).or_insert(0);
                 if *count > 0 {
                     *count -= 1;
@@ -184,11 +187,15 @@ pub(super) fn lower_except<'a, S: StorageEngine + 'a>(
             })
         } else {
             // EXCEPT DISTINCT
-            let right_set: HashSet<String> = right_result.rows.iter().map(|r| row_key(r)).collect();
+            let right_set: HashSet<String> = right_result
+                .rows
+                .iter()
+                .map(|r| row_key(r))
+                .collect::<Result<_, LiteError>>()?;
             let mut seen: HashSet<String> = HashSet::new();
             let mut output: Vec<Vec<Value>> = Vec::new();
             for row in left_result.rows {
-                let key = row_key(&row);
+                let key = row_key(&row)?;
                 if !right_set.contains(&key) && seen.insert(key) {
                     output.push(row);
                 }

@@ -357,7 +357,7 @@ pub(crate) fn sort_rows(
             // NULL placement is absolute; the direction never flips it.
             let ord = match key.order_nulls(va == &Value::Null, vb == &Value::Null) {
                 Some(ord) => ord,
-                None => key.direct(compare_values(va, vb)),
+                None => key.direct(crate::query::value_utils::compare_nulls_first(va, vb)),
             };
             if ord != std::cmp::Ordering::Equal {
                 return ord;
@@ -367,19 +367,6 @@ pub(crate) fn sort_rows(
     });
     rows.extend(decorated.into_iter().map(|(_, row)| row));
     Ok(())
-}
-
-fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a, b) {
-        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-        (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        (Value::Null, _) => std::cmp::Ordering::Less,
-        (_, Value::Null) => std::cmp::Ordering::Greater,
-        _ => std::cmp::Ordering::Equal,
-    }
 }
 
 // ── ON predicate ─────────────────────────────────────────────────────────────

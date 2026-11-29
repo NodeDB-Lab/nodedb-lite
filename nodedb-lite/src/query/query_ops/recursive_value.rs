@@ -87,7 +87,7 @@ pub fn execute_recursive_value(
     // Evaluate anchor row against an empty document.
     let empty_doc = Value::Object(HashMap::new());
     let anchor_row = eval_exprs(&init_parsed, &empty_doc, columns, crs)?;
-    maybe_push(&mut accumulator, &mut seen, anchor_row.clone(), distinct);
+    maybe_push(&mut accumulator, &mut seen, anchor_row.clone(), distinct)?;
 
     let mut current_row = anchor_row;
 
@@ -117,12 +117,12 @@ pub fn execute_recursive_value(
         let next_row = eval_exprs(&step_parsed, &doc, columns, crs)?;
         // When distinct, a duplicate step row means fixed point — stop.
         if distinct {
-            let key = row_dedup_key(&next_row);
+            let key = row_dedup_key(&next_row)?;
             if seen.contains(&key) {
                 break;
             }
         }
-        maybe_push(&mut accumulator, &mut seen, next_row.clone(), distinct);
+        maybe_push(&mut accumulator, &mut seen, next_row.clone(), distinct)?;
         current_row = next_row;
     }
 
@@ -160,25 +160,22 @@ fn maybe_push(
     seen: &mut HashSet<String>,
     row: HashMap<String, Value>,
     distinct: bool,
-) {
+) -> Result<(), LiteError> {
     if distinct {
-        let key = row_dedup_key(&row);
+        let key = row_dedup_key(&row)?;
         if seen.contains(&key) {
-            return;
+            return Ok(());
         }
         seen.insert(key);
     }
     acc.push(row);
+    Ok(())
 }
 
-fn row_dedup_key(row: &HashMap<String, Value>) -> String {
-    let mut pairs: Vec<(&String, &Value)> = row.iter().collect();
-    pairs.sort_by_key(|(k, _)| k.as_str());
-    pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v:?}"))
-        .collect::<Vec<_>>()
-        .join(";")
+/// The identity a step row deduplicates by: its canonical row identity, so
+/// `1.5` and `1.50` are one row.
+fn row_dedup_key(row: &HashMap<String, Value>) -> Result<String, LiteError> {
+    crate::query::value_identity::named_row_identity(row)
 }
 
 #[cfg(test)]

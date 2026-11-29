@@ -14,6 +14,9 @@ pub fn value_to_string(v: &Value) -> String {
         Value::Float(f) => f.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Uuid(s) => s.clone(),
+        // A decimal key component is its text at its own scale, the text
+        // its stored identity carries.
+        Value::Decimal(d) => d.to_string(),
         Value::Null => String::new(),
         _ => String::new(),
     }
@@ -27,9 +30,39 @@ pub fn key_equals(stored: &Value, wanted: &Value) -> bool {
     coerced_eq(stored, wanted)
 }
 
+/// The ORDER BY order of two cells, the shared sort rule: text by its
+/// bytes, numbers by exact value across integer, float and decimal, and
+/// instants by time. NULL sorts first.
+pub fn compare_nulls_first(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+        (Value::Null, _) => std::cmp::Ordering::Less,
+        (_, Value::Null) => std::cmp::Ordering::Greater,
+        _ => nodedb_query::value_ops::compare_sort_values(a, b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+
     use super::*;
+
+    #[test]
+    fn nulls_sort_first_and_values_by_the_sort_rule() {
+        assert_eq!(
+            compare_nulls_first(&Value::Integer(1), &Value::Integer(2)),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_nulls_first(&Value::String("b".into()), &Value::String("a".into())),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_nulls_first(&Value::Null, &Value::Integer(0)),
+            Ordering::Less
+        );
+    }
 
     #[test]
     fn a_null_key_equals_nothing() {

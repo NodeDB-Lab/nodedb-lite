@@ -74,7 +74,12 @@ pub fn coerce_sql_value(v: &SqlValue, col_type: &ColumnType) -> Result<Value, Li
         ColumnType::Decimal(_) => match v {
             SqlValue::Decimal(d) => Ok(Value::Decimal(*d)),
             SqlValue::Int(i) => Ok(Value::Decimal(rust_decimal::Decimal::from(*i))),
-            SqlValue::String(s) => Ok(Value::String(s.clone())),
+            // Decimal text lands as the typed decimal it spells, scale kept.
+            // Text that spells no decimal passes on, and the engine refuses
+            // it naming the column.
+            SqlValue::String(s) => Ok(parse_decimal_text(s)
+                .map(Value::Decimal)
+                .unwrap_or_else(|| Value::String(s.clone()))),
             other => sql_value_to_value(other),
         },
         ColumnType::Bytes
@@ -90,6 +95,15 @@ pub fn coerce_sql_value(v: &SqlValue, col_type: &ColumnType) -> Result<Value, Li
             detail: format!("column type {other} has no write coercion rule in Lite"),
         }),
     }
+}
+
+/// The decimal `text` spells, in plain or scientific notation. `None` for
+/// text that spells no decimal.
+fn parse_decimal_text(text: &str) -> Option<rust_decimal::Decimal> {
+    let text = text.trim();
+    text.parse::<rust_decimal::Decimal>()
+        .or_else(|_| rust_decimal::Decimal::from_scientific(text))
+        .ok()
 }
 
 /// Coerce an evaluated `Value` to the target column type by the rules
@@ -265,6 +279,17 @@ mod tests {
         assert_eq!(
             coerce_sql_value(&SqlValue::Int(7), &ColumnType::Decimal(None)).expect("coerce"),
             Value::Decimal(rust_decimal::Decimal::from(7))
+        );
+        let text = coerce_sql_value(&SqlValue::String("1.50".into()), &ColumnType::Decimal(None))
+            .expect("coerce");
+        assert!(
+            matches!(&text, Value::Decimal(d) if d.to_string() == "1.50"),
+            "{text:?}"
+        );
+        assert_eq!(
+            coerce_sql_value(&SqlValue::String("abc".into()), &ColumnType::Decimal(None))
+                .expect("coerce"),
+            Value::String("abc".into())
         );
     }
 
