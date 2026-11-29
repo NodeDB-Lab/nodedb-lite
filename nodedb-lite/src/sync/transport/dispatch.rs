@@ -1,62 +1,27 @@
-//! Inbound frame receive loop and dispatch table.
+//! Inbound frame dispatch table.
 //!
-//! `receive_loop` reads `Message::Binary` frames off the WebSocket stream,
-//! decodes the `SyncFrame` envelope, and hands each frame to `dispatch_frame`,
-//! which fans out to per-message-type handlers on `SyncClient` and
-//! `SyncDelegate`. Pulled out of the main transport module so the giant
-//! `match` over message types lives in one self-contained file instead of
-//! being interleaved with the push loop.
+//! `dispatch_frame` fans each frame from Origin out to per-message-type
+//! handlers on `SyncClient` and `SyncDelegate`. The frame read loop lives in
+//! `receive`. Every body decodes through `inbound_body::decode_body`, which
+//! logs an undecodable body. Each arm then takes the action the message's
+//! role needs.
 //!
-//! Engine-level ack dispatch (with AckStatus handling) lives in
-//! `dispatch_acks`. Array reject and push-window pong handling lives in
+//! CRDT delta acks and rejects live in `dispatch_delta`. Engine-level ack
+//! dispatch (with AckStatus handling) lives in `dispatch_acks`. Array reject and push-window pong handling lives in
 //! `dispatch_array`. Collection schema answers, stale-incarnation rejects,
 //! and the token refresh hint live in `dispatch_schema`. Shape snapshots and
 //! collection resyncs apply their rows in `dispatch_snapshot`.
 
 use std::sync::Arc;
 
-use futures::StreamExt;
-use tokio_tungstenite::tungstenite::Message;
-
-use nodedb_types::sync::wire::{AckStatus, SyncFrame, SyncMessageType};
+use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
 use super::dispatch_acks;
+use super::dispatch_array;
 use super::dispatch_snapshot;
-use crate::error::LiteError;
+use super::inbound_body::decode_body;
 use crate::sync::client::SyncClient;
 use crate::sync::delegate::SyncDelegate;
-
-/// Receive and dispatch incoming frames from Origin.
-pub(super) async fn receive_loop<S>(
-    client: &Arc<SyncClient>,
-    delegate: &Arc<dyn SyncDelegate>,
-    stream: &mut S,
-) -> Result<(), LiteError>
-where
-    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
-{
-    while let Some(msg_result) = stream.next().await {
-        let msg = msg_result.map_err(|e| LiteError::Sync {
-            detail: format!("WebSocket read error: {e}"),
-        })?;
-
-        let bytes = match &msg {
-            Message::Binary(b) => b.as_ref(),
-            Message::Close(_) => return Ok(()),
-            // Sync frames are binary. Control frames and text carry none.
-            Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Frame(_) => continue,
-        };
-
-        let Some(frame) = SyncFrame::from_bytes(bytes) else {
-            tracing::warn!("received malformed frame, skipping");
-            continue;
-        };
-
-        dispatch_frame(client, delegate, &frame).await;
-    }
-
-    Ok(())
-}
 
 /// Dispatch a single incoming frame to the appropriate handler.
 pub(super) async fn dispatch_frame(
@@ -66,113 +31,62 @@ pub(super) async fn dispatch_frame(
 ) {
     match frame.msg_type {
         SyncMessageType::DeltaAck => {
-            if let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::DeltaAckMsg>() {
-                match &ack.status {
-                    AckStatus::Applied | AckStatus::Duplicate => {
-                        // DeltaAckMsg does not carry a collection field so we
-                        // cannot derive a stream_id to advance the frontier here.
-                        // The durable last_assigned from StreamSeqTracker already
-                        // prevents re-sending un-acked seqs; frontier advancement
-                        // for CRDT deltas is deferred until DeltaAckMsg gains a
-                        // collection field.
-                        delegate.acknowledge(ack.mutation_id);
-                    }
-                    AckStatus::Accepted => {
-                        // Provisional: Origin admitted the delta but has not
-                        // applied it. Keep it queued until a terminal status
-                        // arrives.
-                        tracing::trace!(
-                            mutation_id = ack.mutation_id,
-                            "DeltaAck: accepted, awaiting apply outcome"
-                        );
-                    }
-                    AckStatus::Fenced => {
-                        // Origin did NOT apply this delta — the producer epoch
-                        // was rejected. Retiring it here would drop the write;
-                        // it stays queued for re-push after the producer
-                        // identity is re-established.
-                        tracing::error!(
-                            mutation_id = ack.mutation_id,
-                            "DeltaAck: producer fenced by Origin; halting push, \
-                             delta retained for re-send"
-                        );
-                        client.set_fenced();
-                    }
-                    AckStatus::Gap { expected } => {
-                        // Origin did NOT apply this delta — it expected a
-                        // different sequence number. The delta stays queued so
-                        // the push loop re-sends it at its stable seq.
-                        tracing::warn!(
-                            mutation_id = ack.mutation_id,
-                            expected,
-                            "DeltaAck: sequence gap detected by Origin; delta \
-                             retained for re-send"
-                        );
-                    }
-                    AckStatus::Rejected { reason } => {
-                        // Terminal failure: per the wire contract this delta
-                        // "will never apply". Unlike `Fenced` (recoverable once
-                        // the producer identity is re-established) and `Gap`
-                        // (recoverable by re-sending at the right seq), there is
-                        // nothing to retry — retaining it would stall the queue
-                        // forever behind a message Origin has permanently
-                        // refused. So it is retired, which DOES drop the write:
-                        // logged at ERROR with Origin's reason so the loss is
-                        // never silent.
-                        tracing::error!(
-                            mutation_id = ack.mutation_id,
-                            reason = %reason,
-                            "DeltaAck: Origin permanently rejected this delta; \
-                             dropping it — the write is LOST and will not retry"
-                        );
-                        delegate.acknowledge(ack.mutation_id);
-                    }
-                }
-                client.handle_delta_ack(&ack).await;
-            } else {
-                client.metrics().record_stale_timeouts(1);
-                tracing::warn!(
-                    frame_len = frame.body.len(),
-                    "DeltaAck frame body failed to decode; \
-                     in-flight entry will be evicted by the stale-timeout pass"
-                );
-            }
+            super::dispatch_delta::handle_delta_ack(client, delegate, frame).await;
         }
         SyncMessageType::RowPush => {
             // Server-originated row post-image (SQL DML on Origin, or a
             // DDL-managed system row). Applied locally; never echoed back.
-            if let Some(msg) = frame.decode_body::<nodedb_types::sync::wire::RowPushMsg>() {
-                // Origin's client→server writes are protected by sync_admit
-                // (producer/epoch/seq); this is the symmetric gate for the
-                // server→client direction, without which a re-delivered or
-                // out-of-order RowPush could resurrect a deleted row.
-                if client
-                    .admit_row_push(msg.peer_id, &msg.collection, msg.sequence)
-                    .await
-                    && let Err(e) = delegate.apply_remote_row(&msg).await
-                {
-                    // The refusal goes back to Origin as a `RowPushReject`
-                    // on the next push tick.
-                    tracing::error!(
-                        collection = %msg.collection,
-                        doc = %msg.document_id,
-                        sequence = msg.sequence,
-                        error = %e,
-                        "RowPush refused; row not applied, refusal queued for Origin"
+            // An undecodable one names no row, so no refusal can go back.
+            // Origin does not send it again: every held document shape is
+            // resynced instead.
+            let msg = match decode_body::<nodedb_types::sync::wire::RowPushMsg>(
+                client,
+                frame,
+                "row not applied; every held document shape is resynced",
+            )
+            .await
+            {
+                Ok(msg) => msg,
+                Err(_) => {
+                    let shapes = client.request_row_push_resync().await;
+                    tracing::warn!(
+                        shapes = ?shapes,
+                        "RowPush did not decode; resyncing every held document shape"
                     );
-                    client.queue_row_push_reject(&msg, &e).await;
+                    return;
                 }
-            } else {
-                tracing::warn!(
-                    frame_len = frame.body.len(),
-                    "RowPush frame body failed to decode; row not applied"
+            };
+            // Origin's client→server writes are protected by sync_admit
+            // (producer/epoch/seq); this is the symmetric gate for the
+            // server→client direction, without which a re-delivered or
+            // out-of-order RowPush resurrects a deleted row.
+            if client
+                .admit_row_push(msg.peer_id, &msg.collection, msg.sequence)
+                .await
+                && let Err(e) = delegate.apply_remote_row(&msg).await
+            {
+                // The refusal goes back to Origin as a `RowPushReject` on
+                // the next push tick.
+                tracing::error!(
+                    collection = %msg.collection,
+                    doc = %msg.document_id,
+                    sequence = msg.sequence,
+                    error = %e,
+                    "RowPush refused; row not applied, refusal queued for Origin"
                 );
+                client.queue_row_push_reject(&msg, &e).await;
             }
         }
         SyncMessageType::ResyncRequest => {
             // Origin is requesting us to re-sync. Log; the push loop re-sends
             // from the requested mutation ID on the next tick.
-            if let Some(msg) = frame.decode_body::<nodedb_types::sync::wire::ResyncRequestMsg>() {
+            if let Ok(msg) = decode_body::<nodedb_types::sync::wire::ResyncRequestMsg>(
+                client,
+                frame,
+                "re-sync request ignored",
+            )
+            .await
+            {
                 tracing::warn!(
                     reason = ?msg.reason,
                     from_mutation_id = msg.from_mutation_id,
@@ -182,94 +96,90 @@ pub(super) async fn dispatch_frame(
             }
         }
         SyncMessageType::DeltaReject => {
-            if let Some(reject) = frame.decode_body::<nodedb_types::sync::wire::DeltaRejectMsg>() {
-                // A stale incarnation is no fault of the row. Policy
-                // resolution would delete it, so it never runs here.
-                if reject
-                    .compensation
-                    .as_ref()
-                    .is_some_and(crate::sync::client::is_incarnation_mismatch)
-                {
-                    super::dispatch_schema::handle_incarnation_reject(client, delegate, &reject)
-                        .await;
-                    return;
-                }
-                // Detect auth-related rejection → pause push, trigger token refresh.
-                if matches!(
-                    &reject.compensation,
-                    Some(nodedb_types::sync::compensation::CompensationHint::PermissionDenied)
-                ) && client.config().token_provider.is_some()
-                {
-                    client.pause_for_auth().await;
-                }
-
-                // A peer-id collision is the one refusal the client can act on
-                // by itself, and the one it must: every later write carries the
-                // same refused id, so a replica that only reports it is
-                // permanently unable to sync. Rotating re-authors the local
-                // documents under a new identity and re-queues this delta with
-                // them, so it replaces the rollback rather than following it.
-                let collision = reject
-                    .compensation
-                    .as_ref()
-                    .is_some_and(|hint| hint.is_peer_id_collision());
-                if collision {
-                    delegate.rotate_peer_id().await;
-                } else if let Some(hint) = &reject.compensation {
-                    delegate.reject_with_policy(reject.mutation_id, hint).await;
-                } else {
-                    delegate.reject(reject.mutation_id).await;
-                }
-                client.handle_delta_reject(&reject).await;
-            }
+            super::dispatch_delta::handle_delta_reject(client, delegate, frame).await;
         }
         SyncMessageType::TokenRefreshAck => {
-            if let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::TokenRefreshAckMsg>() {
-                client.handle_token_refresh_ack(&ack).await;
+            match decode_body::<nodedb_types::sync::wire::TokenRefreshAckMsg>(
+                client,
+                frame,
+                "token refresh counts as failed and retries after its backoff",
+            )
+            .await
+            {
+                Ok(ack) => client.handle_token_refresh_ack(&ack).await,
+                Err(_) => client.handle_undecodable_token_refresh_ack().await,
             }
         }
         SyncMessageType::ShapeSnapshot => {
-            if let Some(snapshot) =
-                frame.decode_body::<nodedb_types::sync::wire::ShapeSnapshotMsg>()
+            match decode_body::<nodedb_types::sync::wire::ShapeSnapshotMsg>(
+                client,
+                frame,
+                "every unanswered shape subscribe and resync goes out again after its backoff",
+            )
+            .await
             {
-                dispatch_snapshot::apply_shape_snapshot(client, delegate, &snapshot).await;
-                client.handle_shape_snapshot(&snapshot).await;
-                client.shape_subscribe_answered(&snapshot.shape_id).await;
+                Ok(snapshot) => {
+                    dispatch_snapshot::apply_shape_snapshot(client, delegate, &snapshot).await;
+                    client.handle_shape_snapshot(&snapshot).await;
+                    client.shape_subscribe_answered(&snapshot.shape_id).await;
+                }
+                Err(_) => dispatch_snapshot::retry_unanswered_snapshot_reads(client).await,
             }
         }
         SyncMessageType::ShapeSnapshotReject => {
-            if let Some(reject) =
-                frame.decode_body::<nodedb_types::sync::wire::ShapeSnapshotRejectMsg>()
+            match decode_body::<nodedb_types::sync::wire::ShapeSnapshotRejectMsg>(
+                client,
+                frame,
+                "every unanswered shape subscribe and resync goes out again after its backoff",
+            )
+            .await
             {
-                let outcome = client
-                    .handle_shape_snapshot_reject(&reject, crate::runtime::now_millis())
-                    .await;
-                if outcome == crate::sync::client::ShapeRejectOutcome::Dropped {
-                    super::dispatch_purge::persist_shape_set(client, delegate).await;
+                Ok(reject) => {
+                    let outcome = client
+                        .handle_shape_snapshot_reject(&reject, crate::runtime::now_millis())
+                        .await;
+                    if outcome == crate::sync::client::ShapeRejectOutcome::Dropped {
+                        super::dispatch_purge::persist_shape_set(client, delegate).await;
+                    }
                 }
-            } else {
-                tracing::warn!("ShapeSnapshotReject: failed to decode frame body");
+                Err(_) => dispatch_snapshot::retry_unanswered_snapshot_reads(client).await,
             }
         }
         SyncMessageType::CollectionResync => {
-            if let Some(resync) =
-                frame.decode_body::<nodedb_types::sync::wire::CollectionResyncMsg>()
+            if let Ok(resync) = decode_body::<nodedb_types::sync::wire::CollectionResyncMsg>(
+                client,
+                frame,
+                "collection resync not applied",
+            )
+            .await
             {
                 dispatch_snapshot::apply_collection_resync(delegate, &resync).await;
                 client.handle_collection_resync(&resync).await;
             }
         }
         SyncMessageType::ShapeDelta => {
-            if let Some(delta) = frame.decode_body::<nodedb_types::sync::wire::ShapeDeltaMsg>() {
+            // A skipped delta leaves an LSN gap. The next delta of the shape
+            // shows it, and Lite asks Origin for a re-sync.
+            if let Ok(delta) = decode_body::<nodedb_types::sync::wire::ShapeDeltaMsg>(
+                client,
+                frame,
+                "delta not imported; the next delta of the shape shows the gap",
+            )
+            .await
+            {
                 client.metrics().record_received();
-                if let Some(resync) = client.check_sequence_gap(&delta.shape_id, delta.lsn).await {
+                // A gap owes Origin a resync of the shape. The push loop
+                // sends it on its next tick: the dispatch path does not own
+                // the sink.
+                if client
+                    .check_sequence_gap(&delta.shape_id, delta.lsn)
+                    .await
+                    .is_some()
+                {
                     tracing::warn!(
                         shape_id = %delta.shape_id,
                         "requesting re-sync due to sequence gap"
                     );
-                    // Stash for the push loop to send on its next tick — the
-                    // dispatch path does not own the sink.
-                    client.set_pending_resync(resync).await;
                 }
                 let imported = if delta.delta.is_empty() {
                     Ok(())
@@ -296,14 +206,24 @@ pub(super) async fn dispatch_frame(
             }
         }
         SyncMessageType::VectorClockSync => {
-            if let Some(clock_msg) =
-                frame.decode_body::<nodedb_types::sync::wire::VectorClockSyncMsg>()
+            if let Ok(clock_msg) = decode_body::<nodedb_types::sync::wire::VectorClockSyncMsg>(
+                client,
+                frame,
+                "clock not advanced",
+            )
+            .await
             {
                 client.handle_clock_sync(&clock_msg).await;
             }
         }
         SyncMessageType::DefinitionSync => {
-            if let Some(msg) = frame.decode_body::<nodedb_types::sync::wire::DefinitionSyncMsg>() {
+            if let Ok(msg) = decode_body::<nodedb_types::sync::wire::DefinitionSyncMsg>(
+                client,
+                frame,
+                "definition not imported",
+            )
+            .await
+            {
                 delegate.import_definition(&msg).await;
             }
         }
@@ -311,30 +231,32 @@ pub(super) async fn dispatch_frame(
             super::dispatch_schema::handle_collection_schema(client, delegate, frame).await;
         }
         SyncMessageType::CollectionPurged => {
-            if let Some(purge) =
-                frame.decode_body::<nodedb_types::sync::wire::CollectionPurgedMsg>()
-            {
-                // A failed purge is replayed from Origin's purge log at the
-                // next handshake: the persisted watermark is below it.
-                if let Err(error) =
+            // A purge that is not applied, undecodable or failed, is replayed
+            // from Origin's purge log at the next handshake: the persisted
+            // watermark is below it.
+            if let Ok(purge) = decode_body::<nodedb_types::sync::wire::CollectionPurgedMsg>(
+                client,
+                frame,
+                "purge not applied; the next handshake replays it",
+            )
+            .await
+                && let Err(error) =
                     super::dispatch_purge::apply_collection_purged(client, delegate, &purge).await
-                {
-                    tracing::error!(%error, "CollectionPurged not applied");
-                }
-            } else {
-                tracing::warn!("CollectionPurged: failed to decode frame body");
+            {
+                tracing::error!(%error, "CollectionPurged not applied");
             }
         }
         SyncMessageType::DatabaseResync => {
-            if let Some(resync) = frame.decode_body::<nodedb_types::sync::wire::DatabaseResyncMsg>()
-            {
-                if let Err(error) =
+            if let Ok(resync) = decode_body::<nodedb_types::sync::wire::DatabaseResyncMsg>(
+                client,
+                frame,
+                "database resync not applied",
+            )
+            .await
+                && let Err(error) =
                     super::dispatch_purge::apply_database_resync(client, delegate, &resync).await
-                {
-                    tracing::error!(%error, "DatabaseResync not applied");
-                }
-            } else {
-                tracing::warn!("DatabaseResync: failed to decode frame body");
+            {
+                tracing::error!(%error, "DatabaseResync not applied");
             }
         }
         SyncMessageType::CollectionSchemaReject => {
@@ -343,51 +265,78 @@ pub(super) async fn dispatch_frame(
         SyncMessageType::TokenRefreshRequired => {
             super::dispatch_schema::handle_token_refresh_required(client, frame).await;
         }
+        // An undecodable array frame is not applied and not acked. It names
+        // no array, so every array's catch-up mark holds and every array
+        // catches up from it.
         SyncMessageType::ArrayDelta => {
-            if let Some(msg) = frame.decode_body::<nodedb_types::sync::wire::ArrayDeltaMsg>() {
-                if let Some(ack) = delegate.handle_array_delta(&msg).await {
-                    client.set_pending_array_ack(ack).await;
+            match decode_body::<nodedb_types::sync::wire::ArrayDeltaMsg>(
+                client,
+                frame,
+                "array delta not applied; every array catches up from its held mark",
+            )
+            .await
+            {
+                Ok(msg) => {
+                    if let Some(ack) = delegate.handle_array_delta(&msg).await {
+                        client.set_pending_array_ack(ack).await;
+                    }
                 }
-            } else {
-                tracing::warn!("ArrayDelta: failed to decode frame body");
+                Err(_) => dispatch_array::catch_up_after_undecodable_frame(client, delegate).await,
             }
         }
         SyncMessageType::ArrayDeltaBatch => {
-            if let Some(msg) = frame.decode_body::<nodedb_types::sync::wire::ArrayDeltaBatchMsg>() {
-                if let Some(ack) = delegate.handle_array_delta_batch(&msg).await {
-                    client.set_pending_array_ack(ack).await;
+            match decode_body::<nodedb_types::sync::wire::ArrayDeltaBatchMsg>(
+                client,
+                frame,
+                "array delta batch not applied; every array catches up from its held mark",
+            )
+            .await
+            {
+                Ok(msg) => {
+                    if let Some(ack) = delegate.handle_array_delta_batch(&msg).await {
+                        client.set_pending_array_ack(ack).await;
+                    }
                 }
-            } else {
-                tracing::warn!("ArrayDeltaBatch: failed to decode frame body");
+                Err(_) => dispatch_array::catch_up_after_undecodable_frame(client, delegate).await,
             }
         }
         SyncMessageType::ArraySnapshot => {
             // Origin's catch-up server sends the header first, then the
             // chunks, on this ordered stream.
-            if let Some(msg) = frame.decode_body::<nodedb_types::sync::wire::ArraySnapshotMsg>() {
-                delegate.handle_array_snapshot(&msg).await;
-            } else {
-                tracing::warn!("ArraySnapshot: failed to decode frame body");
+            match decode_body::<nodedb_types::sync::wire::ArraySnapshotMsg>(
+                client,
+                frame,
+                "array snapshot header not applied; every array catches up from its held mark",
+            )
+            .await
+            {
+                Ok(msg) => delegate.handle_array_snapshot(&msg).await,
+                Err(_) => dispatch_array::catch_up_after_undecodable_frame(client, delegate).await,
             }
         }
         SyncMessageType::ArraySnapshotChunk => {
-            if let Some(msg) =
-                frame.decode_body::<nodedb_types::sync::wire::ArraySnapshotChunkMsg>()
+            // The ack for the last chunk carries the snapshot HLC, which
+            // advances Origin's GC frontier for this replica.
+            match decode_body::<nodedb_types::sync::wire::ArraySnapshotChunkMsg>(
+                client,
+                frame,
+                "array snapshot chunk not applied; every array catches up from its held mark",
+            )
+            .await
             {
-                // The ack for the last chunk carries the snapshot HLC, which
-                // advances Origin's GC frontier for this replica.
-                if let Some(ack) = delegate.handle_array_snapshot_chunk(&msg).await {
-                    client.set_pending_array_ack(ack).await;
+                Ok(msg) => {
+                    if let Some(ack) = delegate.handle_array_snapshot_chunk(&msg).await {
+                        client.set_pending_array_ack(ack).await;
+                    }
                 }
-            } else {
-                tracing::warn!("ArraySnapshotChunk: failed to decode frame body");
+                Err(_) => dispatch_array::catch_up_after_undecodable_frame(client, delegate).await,
             }
         }
         SyncMessageType::ArrayReject => {
             super::dispatch_array::handle_array_reject(client, delegate, frame).await;
         }
         SyncMessageType::ArrayAdvisoryRefused => {
-            super::dispatch_array::handle_array_advisory_refused(frame);
+            super::dispatch_array::handle_array_advisory_refused(client, frame).await;
         }
         SyncMessageType::ColumnarInsertAck => {
             dispatch_acks::handle_columnar_insert_ack(client, delegate, frame).await;

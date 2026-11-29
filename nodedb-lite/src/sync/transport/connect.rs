@@ -10,10 +10,14 @@ use tokio_tungstenite::tungstenite::Message;
 
 use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
-use super::dispatch::receive_loop;
+use super::inbound_body::decode_body;
+use super::receive::{decode_frame, receive_loop};
 
 /// How long the handshake waits for each frame Origin sends before its ack.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What Lite does with a handshake frame whose body does not decode.
+const HANDSHAKE_ENDS: &str = "handshake ends; the next connect replays every frame";
 use super::push::{delta_push_loop, ping_loop};
 use crate::error::LiteError;
 use crate::sync::client::{SyncClient, SyncState};
@@ -111,25 +115,28 @@ pub(super) async fn connect_and_run(
     // Origin sends the purge catch-up ahead of the ack. Each frame is
     // applied durably as it arrives. The ack's watermark is persisted only
     // after all of them, so a crash in between replays them.
+    // An undecodable frame in the handshake ends the attempt with its error:
+    // no purge is skipped, and the next handshake replays them all.
     let ack_frame = loop {
-        let frame = read_handshake_frame(&mut stream).await?;
+        let frame = read_handshake_frame(client, &mut stream).await?;
         match frame.msg_type {
             SyncMessageType::HandshakeAck => break frame,
             SyncMessageType::CollectionPurged => {
-                let purge = frame
-                    .decode_body::<nodedb_types::sync::wire::CollectionPurgedMsg>()
-                    .ok_or_else(|| LiteError::Sync {
-                        detail: "failed to decode CollectionPurged ahead of HandshakeAck"
-                            .to_string(),
-                    })?;
+                let purge = decode_body::<nodedb_types::sync::wire::CollectionPurgedMsg>(
+                    client,
+                    &frame,
+                    HANDSHAKE_ENDS,
+                )
+                .await?;
                 super::dispatch_purge::apply_collection_purged(client, delegate, &purge).await?;
             }
             SyncMessageType::DatabaseResync => {
-                let resync = frame
-                    .decode_body::<nodedb_types::sync::wire::DatabaseResyncMsg>()
-                    .ok_or_else(|| LiteError::Sync {
-                        detail: "failed to decode DatabaseResync ahead of HandshakeAck".to_string(),
-                    })?;
+                let resync = decode_body::<nodedb_types::sync::wire::DatabaseResyncMsg>(
+                    client,
+                    &frame,
+                    HANDSHAKE_ENDS,
+                )
+                .await?;
                 super::dispatch_purge::apply_database_resync(client, delegate, &resync).await?;
             }
             other => {
@@ -140,10 +147,12 @@ pub(super) async fn connect_and_run(
         }
     };
 
-    let ack: nodedb_types::sync::wire::HandshakeAckMsg =
-        ack_frame.decode_body().ok_or_else(|| LiteError::Sync {
-            detail: "failed to decode HandshakeAck".to_string(),
-        })?;
+    let ack = decode_body::<nodedb_types::sync::wire::HandshakeAckMsg>(
+        client,
+        &ack_frame,
+        HANDSHAKE_ENDS,
+    )
+    .await?;
 
     if !client.handle_handshake_ack(&ack).await {
         return Err(LiteError::Sync {
@@ -258,38 +267,46 @@ pub(super) async fn connect_and_run(
     result
 }
 
-/// Read the next binary sync frame of the handshake, within the handshake
-/// timeout.
-async fn read_handshake_frame<S>(stream: &mut S) -> Result<SyncFrame, LiteError>
+/// Read the next binary sync frame of the handshake. Each read waits at most
+/// the handshake timeout.
+///
+/// A frame of an unknown message type is skipped, as in the receive loop.
+/// Every other frame header error ends the handshake with it.
+async fn read_handshake_frame<S>(
+    client: &SyncClient,
+    stream: &mut S,
+) -> Result<SyncFrame, LiteError>
 where
     S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    let msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.next())
-        .await
-        .map_err(|_| LiteError::Sync {
-            detail: "handshake timeout".to_string(),
-        })?
-        .ok_or_else(|| LiteError::Sync {
-            detail: "connection closed before handshake ack".to_string(),
-        })?
-        .map_err(|e| LiteError::Sync {
-            detail: format!("handshake read error: {e}"),
-        })?;
-    let bytes = match &msg {
-        Message::Binary(b) => b.as_ref(),
-        Message::Text(_)
-        | Message::Ping(_)
-        | Message::Pong(_)
-        | Message::Close(_)
-        | Message::Frame(_) => {
-            return Err(LiteError::Sync {
-                detail: "expected binary handshake ack".to_string(),
-            });
+    loop {
+        let msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| LiteError::Sync {
+                detail: "handshake timeout".to_string(),
+            })?
+            .ok_or_else(|| LiteError::Sync {
+                detail: "connection closed before handshake ack".to_string(),
+            })?
+            .map_err(|e| LiteError::Sync {
+                detail: format!("handshake read error: {e}"),
+            })?;
+        let bytes = match &msg {
+            Message::Binary(b) => b.as_ref(),
+            Message::Text(_)
+            | Message::Ping(_)
+            | Message::Pong(_)
+            | Message::Close(_)
+            | Message::Frame(_) => {
+                return Err(LiteError::Sync {
+                    detail: "expected binary handshake ack".to_string(),
+                });
+            }
+        };
+        if let Some(frame) = decode_frame(client, bytes).await? {
+            return Ok(frame);
         }
-    };
-    SyncFrame::from_bytes(bytes).ok_or_else(|| LiteError::Sync {
-        detail: "invalid handshake ack frame".to_string(),
-    })
+    }
 }
 
 /// Aborts every child task when dropped — including when the parent future is

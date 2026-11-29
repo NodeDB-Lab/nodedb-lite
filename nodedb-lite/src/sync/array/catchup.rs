@@ -8,7 +8,8 @@
 //! entries on startup so the first catchup request after a restart asks only
 //! for ops the device has never seen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nodedb_array::sync::hlc::Hlc;
@@ -46,6 +47,14 @@ pub struct CatchupTracker<S: StorageEngine> {
     /// Arrays that need a full catchup on next connect.
     /// Set when Origin sends `ArrayRejectMsg::RetentionFloor`.
     catchup_needed: Mutex<std::collections::HashSet<String>>,
+    /// Arrays whose high-water mark stays put until the next catch-up round.
+    /// An op from Origin the array did not apply holds it, so no later op
+    /// moves the mark past the skipped one.
+    held: Mutex<HashSet<String>>,
+    /// Whether every array's mark stays put until the next catch-up round.
+    /// An array frame whose body does not decode names no array, so it
+    /// holds them all.
+    hold_all: AtomicBool,
     /// Serializes every mutation with its storage write.
     ///
     /// A mutation updates memory under a `std::sync` guard, releases it, then
@@ -95,6 +104,8 @@ impl<S: StorageEngine> CatchupTracker<S> {
             storage,
             state: Mutex::new(state),
             catchup_needed: Mutex::new(catchup_needed),
+            held: Mutex::new(HashSet::new()),
+            hold_all: AtomicBool::new(false),
             write_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -103,9 +114,12 @@ impl<S: StorageEngine> CatchupTracker<S> {
     ///
     /// Updates both the in-memory map and the durable storage entry.
     /// Only persists if `hlc` is strictly greater than the current last-seen
-    /// value (monotonic advancement).
+    /// value (monotonic advancement). A held mark does not move.
     pub async fn record(&self, array: &str, hlc: Hlc) -> Result<(), LiteError> {
         let _write = self.write_lock.lock().await;
+        if self.is_held(array)? {
+            return Ok(());
+        }
         let advanced = {
             let mut state = self.state.lock().map_err(|_| LiteError::LockPoisoned)?;
             let current = state.get(array).copied().unwrap_or(Hlc::ZERO);
@@ -132,6 +146,46 @@ impl<S: StorageEngine> CatchupTracker<S> {
             .ok()
             .and_then(|s| s.get(array).copied())
             .unwrap_or(Hlc::ZERO)
+    }
+
+    /// Hold the mark of `array` until the next catch-up round: an op from
+    /// Origin for it did not apply. That round asks Origin again for every
+    /// op from the held mark, the skipped one included.
+    pub fn hold_mark(&self, array: &str) -> Result<(), LiteError> {
+        self.held
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .insert(array.to_owned());
+        Ok(())
+    }
+
+    /// Hold every array's mark until the next catch-up round: an array
+    /// frame from Origin did not decode, and it names no array.
+    pub fn hold_every_mark(&self) {
+        self.hold_all.store(true, Ordering::SeqCst);
+    }
+
+    /// Release every held mark. The catch-up round calls it once its
+    /// requests are built from the held marks.
+    pub fn release_holds(&self) -> Result<(), LiteError> {
+        self.held
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .clear();
+        self.hold_all.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Whether the mark of `array` stays put until the next catch-up round.
+    fn is_held(&self, array: &str) -> Result<bool, LiteError> {
+        if self.hold_all.load(Ordering::SeqCst) {
+            return Ok(true);
+        }
+        Ok(self
+            .held
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .contains(array))
     }
 
     /// Build an [`ArrayCatchupRequestMsg`] for `array`.

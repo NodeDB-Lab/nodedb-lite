@@ -371,6 +371,45 @@ async fn accepted_delete_ack_keeps_the_entry_in_flight() {
 }
 
 #[tokio::test]
+async fn undecodable_ack_retires_nothing_and_fences_nothing() {
+    let ((db, client, delegate, _sink), _batch_id) = in_flight_delete().await;
+    let stream = stream_id_for(EngineKind::Columnar, "cols");
+    let acked = db.stream_seq.last_acked(stream).await;
+    // 0xc1 is the one MessagePack marker no encoder writes.
+    for msg_type in [
+        SyncMessageType::ColumnarDeleteAck,
+        SyncMessageType::DeltaAck,
+    ] {
+        let frame = {
+            let mut frame = SyncFrame::new_msgpack(msg_type, &()).expect("an empty body encodes");
+            frame.body = vec![0xc1];
+            frame
+        };
+        crate::sync::transport::dispatch::dispatch_frame(&client, &delegate, &frame).await;
+    }
+    assert!(!client.is_fenced());
+    assert_eq!(count(&db, EngineKind::Columnar).await, 1);
+    assert_eq!(db.stream_seq.last_acked(stream).await, acked);
+    // The entry stays in flight: no drain picks it up before a reconnect.
+    assert!(
+        delegate
+            .pending_columnar_batches()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Only the stale-timeout pass counts an eviction.
+    assert_eq!(
+        client
+            .metrics()
+            .stale_timeouts
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    db.shutdown().await;
+}
+
+#[tokio::test]
 async fn gap_delete_ack_clears_in_flight_and_resends_the_same_sequence() {
     let ((db, client, delegate, sink), batch_id) = in_flight_delete().await;
     delete_ack(

@@ -26,6 +26,8 @@ struct AnnounceRetry {
 pub(crate) struct AnnounceTracker {
     /// Collections announced this session. A sent announce is not sent again.
     sent: HashSet<String>,
+    /// Collections announced this session that Origin has not answered yet.
+    awaiting: HashSet<String>,
     /// Collections this session holds a `CollectionSchema` answer for.
     answered: HashSet<String>,
     /// Backoff state of collections a retryable refusal answered.
@@ -49,6 +51,14 @@ impl AnnounceTracker {
 
     pub(crate) fn mark_sent(&mut self, collection: &str) {
         self.sent.insert(collection.to_string());
+        self.awaiting.insert(collection.to_string());
+    }
+
+    /// Collections announced this session and not answered yet, sorted.
+    pub(crate) fn awaiting_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.awaiting.iter().cloned().collect();
+        names.sort_unstable();
+        names
     }
 
     /// Whether this session holds Origin's answer for `collection`.
@@ -60,6 +70,7 @@ impl AnnounceTracker {
     pub(crate) fn record_answer(&mut self, collection: &str) {
         self.sent.insert(collection.to_string());
         self.answered.insert(collection.to_string());
+        self.awaiting.remove(collection);
         self.retry.remove(collection);
         self.relearn.remove(collection);
     }
@@ -76,6 +87,7 @@ impl AnnounceTracker {
     pub(crate) fn record_retryable(&mut self, collection: &str, now_ms: u64) -> u64 {
         self.sent.remove(collection);
         self.answered.remove(collection);
+        self.awaiting.remove(collection);
         let attempts = self
             .retry
             .get(collection)
@@ -95,6 +107,7 @@ impl AnnounceTracker {
     pub(crate) fn record_permanent(&mut self, collection: &str) {
         self.sent.insert(collection.to_string());
         self.answered.remove(collection);
+        self.awaiting.remove(collection);
         self.retry.remove(collection);
     }
 
@@ -104,6 +117,7 @@ impl AnnounceTracker {
     pub(crate) fn forget(&mut self, collection: &str) {
         self.sent.remove(collection);
         self.answered.remove(collection);
+        self.awaiting.remove(collection);
         self.retry.remove(collection);
         self.relearn.insert(collection.to_string());
     }
@@ -113,6 +127,7 @@ impl AnnounceTracker {
     pub(crate) fn reset(&mut self) {
         self.sent.clear();
         self.answered.clear();
+        self.awaiting.clear();
         self.retry.clear();
     }
 }
@@ -171,6 +186,20 @@ mod tests {
         assert_eq!(tracker.relearn_names(), vec!["orders".to_string()]);
         tracker.record_answer("orders");
         assert!(tracker.relearn_names().is_empty());
+    }
+
+    #[test]
+    fn only_an_unanswered_announce_awaits_an_answer() {
+        let mut tracker = AnnounceTracker::default();
+        for name in ["answered", "pending", "refused", "retried"] {
+            tracker.mark_sent(name);
+        }
+        tracker.record_answer("answered");
+        tracker.record_permanent("refused");
+        tracker.record_retryable("retried", 0);
+        assert_eq!(tracker.awaiting_names(), vec!["pending".to_string()]);
+        tracker.reset();
+        assert!(tracker.awaiting_names().is_empty());
     }
 
     #[test]

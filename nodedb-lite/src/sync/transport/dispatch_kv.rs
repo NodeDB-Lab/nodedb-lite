@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use nodedb_types::sync::wire::{AckStatus, KvPushAckMsg, SyncFrame};
 
+use super::inbound_body::decode_body;
 use crate::sync::client::SyncClient;
 use crate::sync::delegate::SyncDelegate;
 
@@ -21,11 +22,10 @@ pub(super) async fn handle_kv_push_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<KvPushAckMsg>() else {
-        tracing::warn!(
-            frame_len = frame.body.len(),
-            "KvPushAck frame body failed to decode; the write stays in flight until reconnect"
-        );
+    let Ok(ack) =
+        decode_body::<KvPushAckMsg>(client, frame, "the write stays in flight until reconnect")
+            .await
+    else {
         return;
     };
     apply_kv_push_ack(client, delegate, &ack).await;

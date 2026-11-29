@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::Mutex;
 
-use nodedb_types::sync::wire::{
-    ArrayAckMsg, ArrayCatchupRequestMsg, ResyncRequestMsg, RowPushRejectMsg,
-};
+use nodedb_types::sync::wire::{ArrayAckMsg, ArrayCatchupRequestMsg, RowPushRejectMsg};
 
 /// Pending array acks keyed by array name.
 ///
@@ -53,10 +51,8 @@ pub struct SyncClient {
     pub(super) session_id: Arc<Mutex<Option<String>>>,
     /// Sequence tracker: per-shape, the last LSN received from Origin.
     pub(super) last_seen_lsn: Arc<Mutex<std::collections::HashMap<String, u64>>>,
-    /// Whether a re-sync request has been sent for this connection.
-    pub(super) resync_requested: Arc<Mutex<bool>>,
-    /// Pending re-sync request to send to Origin.
-    pub(super) pending_resync: Arc<Mutex<Option<ResyncRequestMsg>>>,
+    /// The shape resyncs this session owes Origin or awaits an answer to.
+    pub(super) resyncs: Arc<Mutex<super::resync_queue::ResyncQueue>>,
     /// Flow controller: in-flight window, adaptive batch sizing, queue bounds.
     pub(super) flow: Arc<Mutex<FlowController>>,
     /// Sync metrics: atomic counters for monitoring.
@@ -186,8 +182,7 @@ impl SyncClient {
             compensation: Arc::new(CompensationRegistry::new()),
             session_id: Arc::new(Mutex::new(None)),
             last_seen_lsn: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            resync_requested: Arc::new(Mutex::new(false)),
-            pending_resync: Arc::new(Mutex::new(None)),
+            resyncs: Arc::new(Mutex::new(super::resync_queue::ResyncQueue::default())),
             flow: Arc::new(Mutex::new(FlowController::new(flow_config))),
             metrics: Arc::new(SyncMetrics::new()),
             token_set_at_ms: Arc::new(Mutex::new(crate::runtime::now_millis())),

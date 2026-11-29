@@ -3,6 +3,8 @@
 //!
 //! Origin answers every client announce with a `CollectionSchema` frame
 //! carrying the collection's incarnation, or with a `CollectionSchemaReject`.
+//! An answer whose body does not decode names no collection. Every announce
+//! that awaits an answer then goes out again after its retry backoff.
 //! It also sends a `CollectionSchema` frame before a shape snapshot or an
 //! outbound delta. Every `CollectionSchema` frame updates the held
 //! incarnation the same way.
@@ -20,8 +22,13 @@ use nodedb_types::sync::wire::{
     TokenRefreshRequiredMsg,
 };
 
+use super::inbound_body::decode_body;
 use crate::sync::client::{IncarnationChange, SyncClient};
 use crate::sync::delegate::SyncDelegate;
+
+/// What Lite does with an announce answer whose body does not decode.
+const UNDECODABLE_ANSWER: &str = "every unanswered collection announce goes out again after \
+                                  its backoff";
 
 /// Apply a `CollectionSchema` frame: materialize the collection, and hold
 /// the incarnation it reports.
@@ -36,8 +43,9 @@ pub(super) async fn handle_collection_schema(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(msg) = frame.decode_body::<CollectionSchemaSyncMsg>() else {
-        tracing::warn!("CollectionSchema: failed to decode frame body");
+    let Ok(msg) = decode_body::<CollectionSchemaSyncMsg>(client, frame, UNDECODABLE_ANSWER).await
+    else {
+        retry_unanswered_announces(client).await;
         return;
     };
     let name = msg.descriptor.name.as_str();
@@ -83,11 +91,25 @@ pub(super) async fn handle_collection_schema(
 /// Apply a `CollectionSchemaReject`: back off a retryable refusal, record a
 /// permanent one as a fault.
 pub(super) async fn handle_collection_schema_reject(client: &Arc<SyncClient>, frame: &SyncFrame) {
-    let Some(reject) = frame.decode_body::<CollectionSchemaRejectMsg>() else {
-        tracing::warn!("CollectionSchemaReject: failed to decode frame body");
+    let Ok(reject) =
+        decode_body::<CollectionSchemaRejectMsg>(client, frame, UNDECODABLE_ANSWER).await
+    else {
+        retry_unanswered_announces(client).await;
         return;
     };
     client.record_schema_reject(&reject).await;
+}
+
+/// Apply an announce answer whose body did not decode: every announce that
+/// awaits an answer goes out again after its retry backoff.
+async fn retry_unanswered_announces(client: &SyncClient) {
+    let collections = client
+        .record_undecodable_announce_answer(crate::runtime::now_millis())
+        .await;
+    tracing::warn!(
+        collections = ?collections,
+        "collection announce answer did not decode; announcing again after backoff"
+    );
 }
 
 /// Apply a delta reject that names a stale collection incarnation.
@@ -137,9 +159,73 @@ pub(super) async fn handle_incarnation_reject(
 
 /// Apply a `TokenRefreshRequired` hint.
 pub(super) async fn handle_token_refresh_required(client: &Arc<SyncClient>, frame: &SyncFrame) {
-    let Some(msg) = frame.decode_body::<TokenRefreshRequiredMsg>() else {
-        tracing::warn!("TokenRefreshRequired: failed to decode frame body");
+    // An undecodable hint is dropped. A token provider still refreshes: at
+    // its lifetime threshold, or on a `PermissionDenied` delta refusal.
+    let Ok(msg) =
+        decode_body::<TokenRefreshRequiredMsg>(client, frame, "token refresh hint ignored").await
+    else {
         return;
     };
     client.handle_token_refresh_required(&msg).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::sync::wire::SyncMessageType;
+
+    use super::*;
+    use crate::sync::SyncConfig;
+    use crate::{LiteConfig, NodeDbLite, PagedbStorageMem};
+
+    /// An undecodable `CollectionSchema` or `CollectionSchemaReject` answer
+    /// sends every unanswered announce again after its backoff. An answered
+    /// or permanently refused collection is unchanged.
+    #[tokio::test]
+    async fn an_undecodable_announce_answer_reaches_the_announce_retry() {
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        let db = NodeDbLite::open_with_config(
+            storage,
+            LiteConfig {
+                auto_flush_ms: 0,
+                sync_enabled: true,
+                ..LiteConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let delegate: Arc<dyn SyncDelegate> = db.clone();
+        let client = Arc::new(SyncClient::new(SyncConfig::new("ws://unused", "unused")));
+
+        for msg_type in [
+            SyncMessageType::CollectionSchema,
+            SyncMessageType::CollectionSchemaReject,
+        ] {
+            {
+                let mut announces = client.announces().lock().await;
+                announces.reset();
+                for name in ["answered", "pending", "refused"] {
+                    announces.mark_sent(name);
+                }
+                announces.record_answer("answered");
+                announces.record_permanent("refused");
+            }
+            // 0xc1 is the one MessagePack marker no encoder writes.
+            let frame = {
+                let mut frame =
+                    SyncFrame::new_msgpack(msg_type, &()).expect("an empty body encodes");
+                frame.body = vec![0xc1];
+                frame
+            };
+            crate::sync::transport::dispatch::dispatch_frame(&client, &delegate, &frame).await;
+
+            let now = crate::runtime::now_millis();
+            let announces = client.announces().lock().await;
+            assert!(announces.awaiting_names().is_empty(), "{msg_type:?}");
+            assert!(!announces.is_due("pending", now), "{msg_type:?}");
+            assert!(announces.is_due("pending", now + 60_000), "{msg_type:?}");
+            assert!(announces.is_answered("answered"), "{msg_type:?}");
+            assert!(!announces.is_due("refused", u64::MAX), "{msg_type:?}");
+        }
+        db.shutdown().await;
+    }
 }

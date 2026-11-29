@@ -3,9 +3,17 @@
 //! When this replica refuses a `RowPush`, the dispatch loop queues a
 //! `RowPushReject` here. The push loop drains the queue each tick and sends
 //! every refusal, so Origin records the row this replica does not hold.
+//!
+//! A `RowPush` whose body does not decode names no row, so no refusal can
+//! go back. Origin does not send a row push again. So Lite asks Origin for
+//! a resync of every document shape it holds, and the snapshots bring the
+//! row back.
 
 use nodedb_types::error::{ErrorDetails, NodeDbError};
-use nodedb_types::sync::wire::{RowPushMsg, RowPushRefusal, RowPushRejectMsg};
+use nodedb_types::sync::shape::ShapeType;
+use nodedb_types::sync::wire::{
+    ResyncReason, ResyncRequestMsg, RowPushMsg, RowPushRefusal, RowPushRejectMsg,
+};
 
 use super::state::SyncClient;
 
@@ -55,6 +63,42 @@ impl SyncClient {
                 );
             }
         }
+    }
+
+    /// Owe Origin a resync of every held document shape, after a `RowPush`
+    /// whose body did not decode.
+    ///
+    /// Origin pushes a row only to a session whose shapes hold its
+    /// collection. A document shape's snapshot holds each of its rows as it
+    /// stands, so the snapshots bring the skipped row back. A shape that
+    /// holds a resync asks for no second one. Returns the shapes owed a
+    /// resync, sorted.
+    pub(crate) async fn request_row_push_resync(&self) -> Vec<String> {
+        let mut requests: Vec<ResyncRequestMsg> = {
+            let shapes = self.shapes.lock().await;
+            shapes
+                .active_definitions()
+                .into_iter()
+                .filter_map(|shape| match &shape.shape_type {
+                    ShapeType::Document { collection, .. } => Some(ResyncRequestMsg {
+                        reason: ResyncReason::CorruptedState,
+                        from_mutation_id: 0,
+                        collection: collection.clone(),
+                        shape_id: shape.shape_id.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        };
+        requests.sort_by(|a, b| a.shape_id.cmp(&b.shape_id));
+        let mut resyncs = self.resyncs.lock().await;
+        requests
+            .into_iter()
+            .filter_map(|request| {
+                let shape_id = request.shape_id.clone();
+                resyncs.request(request).then_some(shape_id)
+            })
+            .collect()
     }
 }
 
@@ -126,6 +170,52 @@ mod tests {
             drained[0].refusal,
             RowPushRefusal::ApplyFailed { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_row_push_resyncs_every_held_document_shape() {
+        use nodedb_types::sync::shape::ShapeDefinition;
+
+        let client = SyncClient::new(SyncConfig::new("wss://localhost:9090/sync", "t"));
+        let shape = |id: &str, shape_type: ShapeType| ShapeDefinition {
+            shape_id: id.into(),
+            tenant_id: 1,
+            shape_type,
+            description: String::new(),
+            field_filter: vec![],
+        };
+        {
+            let mut shapes = client.shapes().lock().await;
+            for id in ["orders_b", "orders_a"] {
+                shapes.subscribe(shape(
+                    id,
+                    ShapeType::Document {
+                        collection: "orders".into(),
+                        predicate: Vec::new(),
+                    },
+                ));
+            }
+            shapes.subscribe(shape(
+                "vecs",
+                ShapeType::Vector {
+                    collection: "vecs".into(),
+                    field_name: None,
+                },
+            ));
+        }
+        // A gap already holds a resync of one shape.
+        assert!(client.check_sequence_gap("orders_b", 1).await.is_none());
+        assert!(client.check_sequence_gap("orders_b", 9).await.is_some());
+
+        assert_eq!(
+            client.request_row_push_resync().await,
+            vec!["orders_a".to_string()]
+        );
+        let due = client.due_resyncs(0).await;
+        let shapes: Vec<&str> = due.iter().map(|r| r.shape_id.as_str()).collect();
+        assert_eq!(shapes, vec!["orders_a", "orders_b"]);
+        let full = due.iter().find(|r| r.shape_id == "orders_a");
+        assert!(full.is_some_and(|r| r.collection == "orders" && r.from_mutation_id == 0));
     }
 
     #[tokio::test]

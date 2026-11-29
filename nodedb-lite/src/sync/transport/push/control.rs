@@ -60,15 +60,23 @@ where
         .await?;
     }
 
-    if let Some(resync) = client.take_pending_resync().await {
-        encode_and_send(
+    // Every resync the session owes Origin and that is due. A resync whose
+    // send fails stays owed.
+    let resyncs = client.due_resyncs(crate::runtime::now_millis()).await;
+    for (sent, resync) in resyncs.iter().enumerate() {
+        let outcome = encode_and_send(
             sink,
             SyncMessageType::ResyncRequest,
-            &resync,
+            resync,
             "ResyncRequest",
         )
-        .await?;
+        .await;
+        if outcome.is_break() {
+            client.reowe_resyncs(&resyncs[sent..]).await;
+            return ControlFlow::Break(());
+        }
         tracing::info!(
+            shape_id = %resync.shape_id,
             reason = ?resync.reason,
             from_mutation_id = resync.from_mutation_id,
             "sent ResyncRequest to Origin"

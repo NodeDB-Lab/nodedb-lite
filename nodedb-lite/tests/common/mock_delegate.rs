@@ -393,6 +393,9 @@ impl SyncDelegate for MockDelegate {
     fn begin_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg> {
         self.array.begin_catchup()
     }
+    fn hold_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg> {
+        self.array.hold_catchup()
+    }
     async fn pending_array_ops(
         &self,
         after: Option<nodedb_array::sync::hlc::Hlc>,

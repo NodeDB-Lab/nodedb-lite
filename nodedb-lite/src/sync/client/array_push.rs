@@ -260,6 +260,17 @@ impl ArrayPushWindow {
         }
     }
 
+    /// Apply an `ArrayReject` whose body did not decode.
+    ///
+    /// The reject names no op Lite can read, so it counts as a reject that
+    /// named no op: the pong holds the whole open window until the next
+    /// session. With no op in flight, nothing changes.
+    pub(crate) fn record_undecodable_reject(&mut self) {
+        if self.has_in_flight() {
+            self.unattributed = true;
+        }
+    }
+
     /// Close the window if `token` is its barrier token.
     ///
     /// Returns `None` for any other pong. A reject that named no op leaves no
@@ -426,6 +437,18 @@ mod tests {
         let now = Instant::now();
         let token = send_window(&mut w, &[10, 20], now);
         w.record_reject(&reject("", Hlc::ZERO, ArrayRejectReason::EngineUnavailable));
+        let outcome = w.complete_barrier(token).expect("window closes");
+        assert!(outcome.confirmed.is_empty());
+        assert_eq!(outcome.parked_unattributed, 2);
+        assert!(w.is_held(&op("a", 10)) && w.is_held(&op("a", 20)));
+    }
+
+    #[test]
+    fn undecodable_reject_holds_the_whole_window() {
+        let mut w = ArrayPushWindow::default();
+        let now = Instant::now();
+        let token = send_window(&mut w, &[10, 20], now);
+        w.record_undecodable_reject();
         let outcome = w.complete_barrier(token).expect("window closes");
         assert!(outcome.confirmed.is_empty());
         assert_eq!(outcome.parked_unattributed, 2);

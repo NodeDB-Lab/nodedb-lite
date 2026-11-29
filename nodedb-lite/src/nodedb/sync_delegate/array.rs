@@ -51,6 +51,19 @@ async fn record_applied<S: StorageEngine>(db: &NodeDbLite<S>, array: &str, hlc: 
     }
 }
 
+/// Hold the catch-up high-water mark of `array`: an op from Origin for it
+/// did not apply. No later op moves the mark past it, so the next session's
+/// catch-up asks Origin for it again. An error is logged.
+fn hold_skipped<S: StorageEngine>(db: &NodeDbLite<S>, array: &str) {
+    if let Err(e) = db.array_inbound.catchup_tracker().hold_mark(array) {
+        tracing::warn!(
+            array = %array,
+            error = %e,
+            "SyncDelegate: failed to hold the array catch-up high-water mark"
+        );
+    }
+}
+
 /// Persist the catch-up flag for `array`, so the next session asks for a
 /// snapshot. A storage error is logged.
 async fn flag_for_snapshot<S: StorageEngine>(db: &NodeDbLite<S>, array: &str) {
@@ -95,6 +108,7 @@ pub(super) async fn handle_array_delta_impl<S: StorageEngine>(
                 error = %e,
                 "SyncDelegate::handle_array_delta: decode failed"
             );
+            hold_skipped(db, &msg.array);
             return None;
         }
     };
@@ -109,13 +123,17 @@ pub(super) async fn handle_array_delta_impl<S: StorageEngine>(
             record_applied(db, &msg.array, op_hlc).await;
             None
         }
-        Ok(_) => None,
+        Ok(_) => {
+            hold_skipped(db, &msg.array);
+            None
+        }
         Err(e) => {
             tracing::warn!(
                 array = %msg.array,
                 error = %e,
                 "SyncDelegate::handle_array_delta: apply failed"
             );
+            hold_skipped(db, &msg.array);
             None
         }
     }
@@ -140,6 +158,7 @@ pub(super) async fn handle_array_delta_batch_impl<S: StorageEngine>(
                     error = %e,
                     "SyncDelegate::handle_array_delta_batch: decode failed; batch not applied"
                 );
+                hold_skipped(db, &msg.array);
                 return None;
             }
         }
@@ -153,6 +172,7 @@ pub(super) async fn handle_array_delta_batch_impl<S: StorageEngine>(
                 error = %e,
                 "SyncDelegate::handle_array_delta_batch: apply failed"
             );
+            hold_skipped(db, &msg.array);
             return None;
         }
     };
@@ -179,6 +199,10 @@ pub(super) async fn handle_array_delta_batch_impl<S: StorageEngine>(
 
     if let Some(hlc) = contiguous_seen {
         record_applied(db, &msg.array, hlc).await;
+    }
+    // The mark stops before the first op that did not apply.
+    if gap {
+        hold_skipped(db, &msg.array);
     }
     latest_applied.map(|hlc| applied_ack(db, &msg.array, hlc))
 }

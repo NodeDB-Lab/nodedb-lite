@@ -206,6 +206,12 @@ pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
     /// the previous session. Returns an empty list when no arrays exist.
     fn begin_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
 
+    /// Apply an array frame from Origin whose body did not decode. It names
+    /// no array, so every array's catch-up high-water mark holds until the
+    /// next session's round. Returns one catch-up request per array from
+    /// its held mark, so this session asks Origin for the skipped op too.
+    fn hold_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
+
     // ── Array push ───────────────────────────────────────────────────────────
     /// Up to `limit` queued local array ops with an HLC strictly greater than
     /// `after`, in HLC order. `None` starts at the head of the queue.

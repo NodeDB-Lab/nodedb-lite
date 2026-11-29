@@ -99,6 +99,12 @@ impl SyncClient {
         true
     }
 
+    /// The session ID of the last handshake Origin accepted. `None` before
+    /// the first one.
+    pub(crate) async fn session_id(&self) -> Option<String> {
+        self.session_id.lock().await.clone()
+    }
+
     /// The wire version mismatch of the last refused handshake, if any.
     pub(crate) async fn wire_version_fault(&self) -> Option<SyncWireVersionMismatch> {
         self.faults.lock().await.wire()

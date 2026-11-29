@@ -125,6 +125,22 @@ impl SyncClient {
         );
     }
 
+    /// Apply an announce answer whose body did not decode.
+    ///
+    /// The answer names no collection Lite can read. So every announce that
+    /// awaits an answer counts as refused for now: it goes out again after
+    /// its retry backoff, and Origin answers it again. A collection with an
+    /// answer or a permanent refusal is unchanged. Returns the collections
+    /// announced again.
+    pub(crate) async fn record_undecodable_announce_answer(&self, now_ms: u64) -> Vec<String> {
+        let mut announces = self.announces.lock().await;
+        let awaiting = announces.awaiting_names();
+        for collection in &awaiting {
+            announces.record_retryable(collection, now_ms);
+        }
+        awaiting
+    }
+
     /// The collection and incarnation an in-flight mutation was stamped with.
     pub(crate) async fn delta_target_incarnation(&self, mutation_id: u64) -> Option<(String, Hlc)> {
         self.delta_targets

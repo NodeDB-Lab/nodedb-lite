@@ -285,7 +285,7 @@ async fn sequence_gap_detection_and_resync_on_real_connection() {
     assert_eq!(frame.msg_type, SyncMessageType::ResyncRequest);
 
     // After resync is taken, the client must return no further resync
-    // (already consumed; the `resync_requested` flag prevents double-fire).
+    // (the shape's resync awaits its answer, so a second gap asks for none).
     let no_second = client.check_sequence_gap("§9.3-shape", base + 20).await;
     assert!(
         no_second.is_none(),

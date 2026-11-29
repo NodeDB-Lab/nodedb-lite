@@ -51,6 +51,19 @@ pub enum LiteError {
     #[error("sync error: {detail}")]
     Sync { detail: String },
 
+    /// A message from Origin failed a sync frame header check. The sync
+    /// session closes with it.
+    #[error("sync frame from Origin did not decode: {0}")]
+    SyncFrame(#[from] nodedb_types::sync::wire::FrameDecodeError),
+
+    /// A sync frame body from Origin did not decode as its message type.
+    #[error("sync {msg_type:?} body from Origin did not decode: {source}")]
+    SyncBody {
+        msg_type: nodedb_types::sync::wire::SyncMessageType,
+        #[source]
+        source: zerompk::Error,
+    },
+
     #[error("query error: {0}")]
     Query(String),
 

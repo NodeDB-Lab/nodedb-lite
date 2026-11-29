@@ -3,20 +3,34 @@
 //! Each function handles one ack message type, applies `AckStatus` handling
 //! (frontier-advance on Applied/Duplicate, fenced-flag on Fenced, warn on Gap),
 //! then calls the appropriate `delegate.acknowledge_*` method.
+//!
+//! An ack whose body does not decode names no entry. Nothing is retired and
+//! nothing is fenced. The entry stays in flight until reconnect, which
+//! clears the in-flight set and re-sends it.
 
 use std::sync::Arc;
 
 use nodedb_types::sync::wire::{AckStatus, EngineKind, SyncFrame, stream_id_for};
 
+use super::inbound_body::decode_body;
 use crate::sync::client::SyncClient;
 use crate::sync::delegate::SyncDelegate;
+
+/// What Lite does with an engine ack whose body does not decode.
+const UNDECODABLE_ACK: &str = "the entry stays in flight until reconnect";
 
 pub(super) async fn handle_columnar_insert_ack(
     client: &Arc<SyncClient>,
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::ColumnarInsertAckMsg>() else {
+    let Ok(ack) = decode_body::<nodedb_types::sync::wire::ColumnarInsertAckMsg>(
+        client,
+        frame,
+        UNDECODABLE_ACK,
+    )
+    .await
+    else {
         return;
     };
     handle_columnar_ack(
@@ -35,7 +49,13 @@ pub(super) async fn handle_columnar_delete_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::ColumnarDeleteAckMsg>() else {
+    let Ok(ack) = decode_body::<nodedb_types::sync::wire::ColumnarDeleteAckMsg>(
+        client,
+        frame,
+        UNDECODABLE_ACK,
+    )
+    .await
+    else {
         return;
     };
     if let (AckStatus::Rejected { .. }, Some(reason)) = (&ack.status, &ack.reject_reason) {
@@ -106,7 +126,10 @@ pub(super) async fn handle_vector_insert_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::VectorInsertAckMsg>() else {
+    let Ok(ack) =
+        decode_body::<nodedb_types::sync::wire::VectorInsertAckMsg>(client, frame, UNDECODABLE_ACK)
+            .await
+    else {
         return;
     };
     handle_vector_ack(
@@ -126,7 +149,10 @@ pub(super) async fn handle_vector_delete_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::VectorDeleteAckMsg>() else {
+    let Ok(ack) =
+        decode_body::<nodedb_types::sync::wire::VectorDeleteAckMsg>(client, frame, UNDECODABLE_ACK)
+            .await
+    else {
         return;
     };
     handle_vector_ack(
@@ -191,7 +217,10 @@ pub(super) async fn handle_fts_index_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::FtsIndexAckMsg>() else {
+    let Ok(ack) =
+        decode_body::<nodedb_types::sync::wire::FtsIndexAckMsg>(client, frame, UNDECODABLE_ACK)
+            .await
+    else {
         return;
     };
     handle_fts_ack(
@@ -211,7 +240,10 @@ pub(super) async fn handle_fts_delete_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::FtsDeleteAckMsg>() else {
+    let Ok(ack) =
+        decode_body::<nodedb_types::sync::wire::FtsDeleteAckMsg>(client, frame, UNDECODABLE_ACK)
+            .await
+    else {
         return;
     };
     handle_fts_ack(
@@ -276,7 +308,13 @@ pub(super) async fn handle_spatial_insert_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::SpatialInsertAckMsg>() else {
+    let Ok(ack) = decode_body::<nodedb_types::sync::wire::SpatialInsertAckMsg>(
+        client,
+        frame,
+        UNDECODABLE_ACK,
+    )
+    .await
+    else {
         return;
     };
     tracing::debug!(
@@ -340,7 +378,13 @@ pub(super) async fn handle_spatial_delete_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::SpatialDeleteAckMsg>() else {
+    let Ok(ack) = decode_body::<nodedb_types::sync::wire::SpatialDeleteAckMsg>(
+        client,
+        frame,
+        UNDECODABLE_ACK,
+    )
+    .await
+    else {
         return;
     };
     tracing::debug!(
@@ -404,7 +448,10 @@ pub(super) async fn handle_timeseries_ack(
     delegate: &Arc<dyn SyncDelegate>,
     frame: &SyncFrame,
 ) {
-    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::TimeseriesAckMsg>() else {
+    let Ok(ack) =
+        decode_body::<nodedb_types::sync::wire::TimeseriesAckMsg>(client, frame, UNDECODABLE_ACK)
+            .await
+    else {
         return;
     };
     match &ack.status {

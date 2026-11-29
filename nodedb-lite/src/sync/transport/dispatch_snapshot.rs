@@ -1,5 +1,6 @@
 //! Shape snapshots and collection resyncs from Origin, applied to the
-//! replica's rows.
+//! replica's rows, and the retry of a subscribe or resync whose answer did
+//! not decode.
 
 use std::sync::Arc;
 
@@ -62,6 +63,21 @@ pub(super) async fn apply_shape_snapshot(
             "shape snapshot apply failed part way; the next resync replaces the shape again"
         ),
     }
+}
+
+/// Apply a `ShapeSnapshot` or `ShapeSnapshotReject` whose body did not
+/// decode. It answers a shape subscribe or a shape resync, and names no
+/// shape. So every subscribe and every resync that awaits an answer goes
+/// out again after its backoff.
+pub(super) async fn retry_unanswered_snapshot_reads(client: &SyncClient) {
+    let now_ms = crate::runtime::now_millis();
+    let shapes = client.record_undecodable_shape_answer(now_ms).await;
+    let resyncs = client.record_undecodable_resync_answer(now_ms).await;
+    tracing::warn!(
+        shapes = ?shapes,
+        resyncs = ?resyncs,
+        "shape snapshot answer did not decode; subscribing and resyncing again after backoff"
+    );
 }
 
 /// Replace a whole collection's rows with the resync Origin sent.

@@ -9,6 +9,7 @@ mod incarnation;
 mod maintenance;
 mod purge;
 mod receive;
+mod resync_queue;
 mod row_push_reject;
 mod shape_subscribe;
 mod state;

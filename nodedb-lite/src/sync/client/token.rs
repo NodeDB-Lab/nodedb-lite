@@ -122,6 +122,14 @@ impl SyncClient {
         }
     }
 
+    /// Handle a `TokenRefreshAck` whose body did not decode.
+    ///
+    /// The refresh counts as failed. Push stays paused, and a later tick
+    /// retries the refresh after the backoff.
+    pub(crate) async fn handle_undecodable_token_refresh_ack(&self) {
+        self.on_refresh_failure().await;
+    }
+
     /// Handle a `TokenRefreshRequired` hint: the session's token entered
     /// Origin's refresh window.
     ///

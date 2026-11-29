@@ -76,6 +76,12 @@ impl MockArrayState {
         self.catchups.lock().expect("catchups lock").clone()
     }
 
+    /// The requests an undecodable array frame forces: the configured
+    /// catch-ups. Not a catch-up round.
+    pub fn hold_catchup(&self) -> Vec<ArrayCatchupRequestMsg> {
+        self.catchups.lock().expect("catchups lock").clone()
+    }
+
     /// Mirror the real delegate: a `Drop` disposition removes the op, a
     /// `CatchUp` disposition asks for a snapshot, every other disposition
     /// keeps the op queued.
