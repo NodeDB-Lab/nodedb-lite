@@ -4,11 +4,19 @@
 //! `RowPushReject` here. The push loop drains the queue each tick and sends
 //! every refusal, so Origin records the row this replica does not hold.
 //!
-//! A `RowPush` whose body does not decode names no row, so no refusal can
-//! go back. Origin does not send a row push again. So Lite asks Origin for
-//! a resync of every document shape it holds, and the snapshots bring the
-//! row back.
+//! Origin also sends admin notices as row pushes of a definition family's
+//! pseudo-collection. A refusal that names a family makes Origin send the
+//! family's full current set as a `CollectionResync`.
+//!
+//! A `RowPush` whose body does not decode names no row Lite can apply.
+//! Origin does not send a row push again. When the body's leading fields
+//! still name a definition family, the refusal names that family. Otherwise
+//! no refusal can go back. So Lite asks Origin for a resync of every
+//! document shape it holds, and the snapshots bring the row back. An admin
+//! notice that names no readable family is recovered by the resync of every
+//! family Origin sends on each admin connect.
 
+use nodedb_query::msgpack_scan::{array_header, read_str, skip_value};
 use nodedb_types::error::{ErrorDetails, NodeDbError};
 use nodedb_types::sync::shape::ShapeType;
 use nodedb_types::sync::wire::{
@@ -22,10 +30,46 @@ use super::state::SyncClient;
 /// them. A refusal past the cap is logged and not sent.
 pub(super) const ROW_PUSH_REJECT_CAP: usize = 1024;
 
+/// The pseudo-collections Origin sends admin notices of. Origin answers a
+/// refusal that names one with the family's full current set.
+pub(crate) const DEFINITION_FAMILIES: [&str; 3] =
+    ["_alert_rules", "_retention_policies", "_schedules"];
+
 impl SyncClient {
     /// Queue the refusal of `msg`, which failed to apply with `error`.
     pub async fn queue_row_push_reject(&self, msg: &RowPushMsg, error: &NodeDbError) {
-        let reject = row_push_reject(msg, error);
+        self.queue_reject(row_push_reject(msg, error)).await;
+    }
+
+    /// Queue the refusal of an undecodable `RowPush` whose leading fields
+    /// name a definition family.
+    ///
+    /// The refusal names the family and the document ID, when that reads.
+    /// Its sequence and peer ID are `0`: they are past the field that does
+    /// not decode. Origin answers it with the family's full current set.
+    /// Returns the family, or `None` when the body names no family. `None`
+    /// queues nothing.
+    pub(crate) async fn refuse_undecodable_definition_push(
+        &self,
+        body: &[u8],
+        detail: &str,
+    ) -> Option<&'static str> {
+        let (family, document_id) = pushed_definition(body)?;
+        self.queue_reject(RowPushRejectMsg {
+            collection: family.to_string(),
+            document_id,
+            sequence: 0,
+            peer_id: 0,
+            refusal: RowPushRefusal::Malformed {
+                detail: detail.to_string(),
+            },
+        })
+        .await;
+        Some(family)
+    }
+
+    /// Queue `reject` for the next push tick.
+    async fn queue_reject(&self, reject: RowPushRejectMsg) {
         let mut queue = self.pending_row_push_rejects.lock().await;
         if queue.len() >= ROW_PUSH_REJECT_CAP {
             tracing::error!(
@@ -66,13 +110,14 @@ impl SyncClient {
     }
 
     /// Owe Origin a resync of every held document shape, after a `RowPush`
-    /// whose body did not decode.
+    /// whose body did not decode and names no definition family.
     ///
-    /// Origin pushes a row only to a session whose shapes hold its
+    /// Origin pushes a user row only to a session whose shapes hold its
     /// collection. A document shape's snapshot holds each of its rows as it
     /// stands, so the snapshots bring the skipped row back. A shape that
     /// holds a resync asks for no second one. Returns the shapes owed a
-    /// resync, sorted.
+    /// resync, sorted. No shape holds a definition family, so an admin
+    /// notice is recovered by the family resync of the next admin connect.
     pub(crate) async fn request_row_push_resync(&self) -> Vec<String> {
         let mut requests: Vec<ResyncRequestMsg> = {
             let shapes = self.shapes.lock().await;
@@ -100,6 +145,21 @@ impl SyncClient {
             })
             .collect()
     }
+}
+
+/// The definition family and document ID a `RowPush` body names, read from
+/// its leading fields. `None` when the body names no family.
+fn pushed_definition(body: &[u8]) -> Option<(&'static str, String)> {
+    let (_, collection_at) = array_header(body, 0)?;
+    let collection = read_str(body, collection_at)?;
+    let family = DEFINITION_FAMILIES
+        .into_iter()
+        .find(|family| *family == collection)?;
+    let document_id = skip_value(body, collection_at)
+        .and_then(|document_at| read_str(body, document_at))
+        .unwrap_or_default()
+        .to_owned();
+    Some((family, document_id))
 }
 
 /// The refusal of `msg`. A payload that does not decode is `Malformed`.
@@ -216,6 +276,57 @@ mod tests {
         assert_eq!(shapes, vec!["orders_a", "orders_b"]);
         let full = due.iter().find(|r| r.shape_id == "orders_a");
         assert!(full.is_some_and(|r| r.collection == "orders" && r.from_mutation_id == 0));
+    }
+
+    /// A `RowPush` body of `collection` cut short inside its trailing
+    /// integers, so it does not decode.
+    fn truncated_push(collection: &str) -> Vec<u8> {
+        let mut msg = row_push();
+        msg.collection = collection.into();
+        msg.document_id = "1:nightly".into();
+        let mut body = zerompk::to_msgpack_vec(&msg).expect("encode row push");
+        body.truncate(body.len() - 6);
+        assert!(zerompk::from_msgpack::<RowPushMsg>(&body).is_err());
+        body
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_admin_notice_refuses_its_family() {
+        let client = SyncClient::new(SyncConfig::new("wss://localhost:9090/sync", "t"));
+        for family in DEFINITION_FAMILIES {
+            assert_eq!(
+                client
+                    .refuse_undecodable_definition_push(&truncated_push(family), "truncated")
+                    .await,
+                Some(family)
+            );
+            let drained = client.drain_row_push_rejects().await;
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].collection, family);
+            assert_eq!(drained[0].document_id, "1:nightly");
+            assert!(matches!(
+                drained[0].refusal,
+                RowPushRefusal::Malformed { .. }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_user_row_push_refuses_nothing() {
+        let client = SyncClient::new(SyncConfig::new("wss://localhost:9090/sync", "t"));
+        assert_eq!(
+            client
+                .refuse_undecodable_definition_push(&truncated_push("orders"), "truncated")
+                .await,
+            None
+        );
+        assert_eq!(
+            client
+                .refuse_undecodable_definition_push(&[0xc1], "not msgpack")
+                .await,
+            None
+        );
+        assert!(client.drain_row_push_rejects().await.is_empty());
     }
 
     #[tokio::test]

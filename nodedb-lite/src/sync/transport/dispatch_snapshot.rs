@@ -87,6 +87,11 @@ pub(super) async fn retry_unanswered_snapshot_reads(client: &SyncClient) {
 /// so every local row of the collection it lacks leaves, unless a local
 /// write of it still waits to reach Origin. A payload that does not split
 /// into rows changes nothing.
+///
+/// Origin also sends one for each definition family's pseudo-collection:
+/// on every admin connect, and after a refused row push of the family. It
+/// holds the family's full current set, and an empty one holds no row. So
+/// it replaces the family's rows the same way.
 pub(super) async fn apply_collection_resync(
     delegate: &Arc<dyn SyncDelegate>,
     resync: &CollectionResyncMsg,

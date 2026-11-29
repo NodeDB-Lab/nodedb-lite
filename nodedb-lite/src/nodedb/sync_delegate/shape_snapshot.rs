@@ -354,6 +354,65 @@ mod tests {
         );
     }
 
+    /// A definition family's resync replaces the family's rows: a
+    /// definition the resync lacks leaves. A resync with no row, doc_count
+    /// 0, leaves the family empty.
+    #[tokio::test]
+    async fn an_admin_family_resync_replaces_the_family_rows() {
+        const FAMILY: &str = "_alert_rules";
+        let db = open_db().await;
+        for id in ["cpu_high", "disk_full"] {
+            db.apply_remote_row(FAMILY, id, RemoteRow::all_time(&body("enabled")))
+                .await
+                .expect("seed admin notice row");
+        }
+
+        let applied = SyncDelegate::apply_shape_snapshot(
+            db.as_ref(),
+            FAMILY,
+            snapshot(&[("cpu_high", "disabled"), ("mem_high", "enabled")]),
+            &ShapeRowScope::whole_collection(),
+        )
+        .await
+        .expect("apply family resync");
+        assert_eq!(
+            applied,
+            ShapeSnapshotApplied {
+                applied: 2,
+                removed: 1
+            }
+        );
+        {
+            let crdt = db.crdt.lock_or_recover();
+            assert!(crdt.exists(FAMILY, "cpu_high"));
+            assert!(crdt.exists(FAMILY, "mem_high"));
+            assert!(
+                !crdt.exists(FAMILY, "disk_full"),
+                "a definition the resync lacks stayed"
+            );
+        }
+
+        // Origin encodes an empty family as an empty envelope array.
+        let empty = decode_snapshot_rows(&[0x90]).expect("decode empty resync");
+        assert!(empty.is_empty());
+        let applied = SyncDelegate::apply_shape_snapshot(
+            db.as_ref(),
+            FAMILY,
+            empty,
+            &ShapeRowScope::whole_collection(),
+        )
+        .await
+        .expect("apply empty family resync");
+        assert_eq!(applied.removed, 2);
+        let crdt = db.crdt.lock_or_recover();
+        for id in ["cpu_high", "mem_high", "disk_full"] {
+            assert!(
+                !crdt.exists(FAMILY, id),
+                "'{id}' stayed after an empty resync"
+            );
+        }
+    }
+
     /// A collection resync speaks for the whole collection: a row that every
     /// held shape covers leaves when the resync lacks it, though a shape
     /// snapshot of one of the shapes keeps it.
