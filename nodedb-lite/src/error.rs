@@ -70,6 +70,12 @@ pub enum LiteError {
     #[error("column \"{column}\" does not exist")]
     UndefinedColumn { column: String },
 
+    /// A comparison of two typed operands whose types have no operator
+    /// between them, such as `integer = boolean`. SQLSTATE `42883`, the
+    /// class Origin gives the same planner error.
+    #[error("{detail}")]
+    UndefinedOperator { detail: String },
+
     #[error("Arrow type conversion: expected {expected}, got {got}")]
     ArrowTypeConversion { expected: String, got: String },
 

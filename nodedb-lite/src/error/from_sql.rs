@@ -77,6 +77,11 @@ impl From<SqlError> for LiteError {
             SqlError::InvalidFromReference { table } => Self::InvalidFromReference { table },
             // A column no relation in scope has. `42703`.
             SqlError::UnknownColumn { column, .. } => Self::UndefinedColumn { column },
+            // Two typed operands with no comparison operator between them.
+            // `42883`, as PostgreSQL gives it.
+            operator @ SqlError::UndefinedOperator { .. } => Self::UndefinedOperator {
+                detail: operator.to_string(),
+            },
             retry @ SqlError::RetryableSchemaChanged { .. } => Self::RetryableRefusal {
                 detail: retry.to_string(),
             },
@@ -225,6 +230,20 @@ mod tests {
         assert_eq!(
             NodeDbError::from(LiteError::Query("x".into())).code(),
             ErrorCode::PLAN_ERROR
+        );
+    }
+
+    #[test]
+    fn an_undefined_operator_is_undefined_function_with_its_message() {
+        let mapped = public(SqlError::UndefinedOperator {
+            op: "=",
+            left: "integer",
+            right: "boolean",
+        });
+        assert_eq!(mapped.code(), ErrorCode::UNDEFINED_FUNCTION);
+        assert_eq!(
+            mapped.message(),
+            "operator does not exist: integer = boolean"
         );
     }
 

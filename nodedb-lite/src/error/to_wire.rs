@@ -118,6 +118,10 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
                 NodeDbError::from_wire(ErrorCode::COLLECTION_NOT_FOUND, e.to_string())
             }
             LiteError::UndefinedColumn { column } => NodeDbError::undefined_column(column),
+            // `42883`, with the planner's message, as Origin sends it.
+            LiteError::UndefinedOperator { detail } => {
+                NodeDbError::from_wire(ErrorCode::UNDEFINED_FUNCTION, detail)
+            }
             // SQLSTATE `0A000`: `SQL_NOT_ENABLED` is the class every
             // feature-not-supported refusal carries.
             LiteError::Unsupported { detail } => {
