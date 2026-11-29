@@ -277,6 +277,7 @@ async fn buffered_compensations_drain_to_late_handler() {
 
     // Dispatch before handler is set — should buffer.
     registry.dispatch(CompensationEvent {
+        engine: EngineKind::Crdt,
         mutation_id: 1,
         collection: "users".into(),
         document_id: "u1".into(),
@@ -286,6 +287,7 @@ async fn buffered_compensations_drain_to_late_handler() {
         },
     });
     registry.dispatch(CompensationEvent {
+        engine: EngineKind::Crdt,
         mutation_id: 2,
         collection: "users".into(),
         document_id: "u2".into(),

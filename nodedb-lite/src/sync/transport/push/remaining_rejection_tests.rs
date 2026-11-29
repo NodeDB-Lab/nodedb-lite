@@ -1,4 +1,5 @@
 use super::*;
+use nodedb_types::sync::violation::ViolationType;
 use nodedb_types::sync::wire::{
     AckStatus, ColumnarDeleteAckMsg, ColumnarInsertAckMsg, KvPushAckMsg, TimeseriesAckMsg,
 };
@@ -67,8 +68,20 @@ async fn reject(
     delegate: &Arc<dyn SyncDelegate>,
     applied_seq: u64,
 ) {
+    reject_for(kind, client, delegate, applied_seq, "row refused").await;
+}
+
+/// Route a `Rejected` ack with refusal text `reason` for the first write of
+/// `rows` on `kind`'s stream.
+async fn reject_for(
+    kind: EngineKind,
+    client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
+    applied_seq: u64,
+    reason: &str,
+) {
     let status = AckStatus::Rejected {
-        reason: "row refused".into(),
+        reason: reason.into(),
     };
     match kind {
         EngineKind::Columnar => {
@@ -79,7 +92,7 @@ async fn reject(
                     batch_id: 1,
                     accepted: 0,
                     rejected: 1,
-                    reject_reason: Some("row refused".into()),
+                    reject_reason: Some(reason.into()),
                     applied_seq,
                     status,
                 },
@@ -116,7 +129,7 @@ async fn reject(
                     key: b"key".to_vec(),
                     batch_id: 1,
                     accepted: false,
-                    reject_reason: Some("row refused".into()),
+                    reject_reason: Some(reason.into()),
                     applied_seq,
                     status,
                 },
@@ -175,11 +188,175 @@ async fn consumed_rejection_retires_and_next_write_uses_the_next_sequence() {
     }
 }
 
+/// Every compensation event `client` reports, in order.
+fn record_compensations(
+    client: &SyncClient,
+) -> Arc<std::sync::Mutex<Vec<crate::sync::CompensationEvent>>> {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    client.set_compensation_handler(Arc::new(move |event: crate::sync::CompensationEvent| {
+        sink.lock().unwrap().push(event);
+    }));
+    events
+}
+
+/// The deterministic refusals Origin answers a sequenced push with.
+fn terminal_refusals() -> [ViolationType; 2] {
+    [
+        ViolationType::PermissionDenied,
+        ViolationType::CollectionNotFound {
+            collection: "rows".into(),
+        },
+    ]
+}
+
+/// A missing grant or a missing collection consumes the write's seq on
+/// Origin. Lite retires the write, reports the refusal, keeps the session
+/// open, and stamps the next write with the next seq.
+#[tokio::test]
+async fn a_grant_or_collection_refusal_retires_the_write_and_reports_it() {
+    for violation in terminal_refusals() {
+        for kind in [EngineKind::Columnar, EngineKind::Timeseries, EngineKind::Kv] {
+            let (db, client, delegate) =
+                fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+            let events = record_compensations(&client);
+            let sink = Arc::new(Mutex::new(RecordingSink::new()));
+            enqueue(&db, kind).await;
+            assert!(
+                push_kind(kind, &client, &delegate, &sink)
+                    .await
+                    .is_continue()
+            );
+            reject_for(kind, &client, &delegate, 1, &violation.to_string()).await;
+            assert!(!client.is_fenced(), "{kind:?} {violation:?}");
+            assert_eq!(count(&db, kind).await, 0, "{kind:?} {violation:?}");
+            let stream = stream_id_for(kind, "rows");
+            assert_eq!(db.stream_seq.last_acked(stream).await, 1);
+            {
+                let events = events.lock().unwrap();
+                assert_eq!(events.len(), 1, "{kind:?} {violation:?}");
+                assert_eq!(events[0].engine, kind);
+                assert_eq!(events[0].mutation_id, 1);
+                assert_eq!(events[0].collection, "rows");
+                let document = if kind == EngineKind::Kv { "key" } else { "" };
+                assert_eq!(events[0].document_id, document);
+                assert_eq!(events[0].hint, violation.to_compensation_hint());
+            }
+
+            enqueue(&db, kind).await;
+            assert!(
+                push_kind(kind, &client, &delegate, &sink)
+                    .await
+                    .is_continue()
+            );
+            assert_eq!(db.stream_seq.last_assigned(stream).await, 2);
+            db.shutdown().await;
+        }
+    }
+}
+
+/// The spatial insert frames `frames` holds, as (batch ID, seq).
+fn spatial_inserts(frames: &[SyncFrame]) -> Vec<(u64, u64)> {
+    frames
+        .iter()
+        .filter(|frame| frame.msg_type == SyncMessageType::SpatialInsert)
+        .map(|frame| {
+            let msg: nodedb_types::sync::wire::SpatialInsertMsg = frame.decode_body().unwrap();
+            (msg.batch_id, msg.seq)
+        })
+        .collect()
+}
+
+/// Stage and spill one spatial insert of `doc_id` on `places`.
+async fn enqueue_spatial(db: &NodeDbLite<PagedbStorageMem>, doc_id: &str) {
+    let queue = db.spatial_outbound.as_ref().unwrap();
+    queue.stage_insert(
+        "places",
+        "loc",
+        doc_id,
+        &nodedb_types::geometry::SridGeometry::wgs84(nodedb_types::geometry::Geometry::point(
+            1.0, 2.0,
+        )),
+    );
+    queue.flush_staging().await.unwrap();
+}
+
+/// A spatial refusal at the operation's seq advances the stream frontier,
+/// retires the operation, and reports it. The session stays open, and the
+/// next insert takes the next seq.
+#[tokio::test]
+async fn a_grant_or_collection_refusal_retires_a_spatial_operation() {
+    for violation in [
+        ViolationType::PermissionDenied,
+        ViolationType::CollectionNotFound {
+            collection: "places".into(),
+        },
+    ] {
+        let (db, client, delegate) =
+            fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+        let events = record_compensations(&client);
+        let sink = Arc::new(Mutex::new(RecordingSink::new()));
+        enqueue_spatial(&db, "p1").await;
+        assert!(
+            super::super::super::spatial::push(&client, &delegate, &sink)
+                .await
+                .is_continue()
+        );
+        let (batch_id, seq) = spatial_inserts(&sink.lock().await.frames)[0];
+        assert_eq!(seq, 1);
+
+        let reason = violation.to_string();
+        let frame = SyncFrame::try_encode(
+            SyncMessageType::SpatialInsertAck,
+            &nodedb_types::sync::wire::SpatialInsertAckMsg {
+                collection: "places".into(),
+                field: "loc".into(),
+                doc_id: "p1".into(),
+                batch_id,
+                accepted: false,
+                reject_reason: Some(reason.clone()),
+                applied_seq: seq,
+                status: AckStatus::Rejected { reason },
+            },
+        )
+        .unwrap();
+        crate::sync::transport::dispatch::dispatch_frame(&client, &delegate, &frame).await;
+        assert!(!client.is_fenced(), "{violation:?}");
+        let queue = db.spatial_outbound.as_ref().unwrap();
+        assert_eq!(queue.pending_insert_count().await.unwrap(), 0);
+        let stream = stream_id_for(EngineKind::Spatial, "places");
+        assert_eq!(db.stream_seq.last_acked(stream).await, 1);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 1, "{violation:?}");
+            assert_eq!(events[0].engine, EngineKind::Spatial);
+            assert_eq!(events[0].mutation_id, batch_id);
+            assert_eq!(events[0].document_id, "p1");
+            assert_eq!(events[0].hint, violation.to_compensation_hint());
+        }
+
+        enqueue_spatial(&db, "p2").await;
+        assert!(
+            super::super::super::spatial::push(&client, &delegate, &sink)
+                .await
+                .is_continue()
+        );
+        assert_eq!(
+            spatial_inserts(&sink.lock().await.frames)
+                .last()
+                .map(|(_, seq)| *seq),
+            Some(2)
+        );
+        db.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn unconsumed_rejection_retains_exact_pending_sequence_and_halts_push() {
     for kind in [EngineKind::Columnar, EngineKind::Timeseries, EngineKind::Kv] {
         let (db, client, delegate) =
             fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+        let events = record_compensations(&client);
         let sink = Arc::new(Mutex::new(RecordingSink::new()));
         enqueue(&db, kind).await;
         assert!(
@@ -189,6 +366,10 @@ async fn unconsumed_rejection_retains_exact_pending_sequence_and_halts_push() {
         );
         reject(kind, &client, &delegate, 0).await;
         assert!(client.is_fenced());
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "an unretired rejection reports nothing"
+        );
         assert_eq!(count(&db, kind).await, 1);
         assert_eq!(
             db.stream_seq.last_acked(stream_id_for(kind, "rows")).await,
@@ -321,6 +502,15 @@ async fn terminal_delete_acks_retire_the_entry_and_advance_the_frontier() {
         AckStatus::Rejected {
             reason: "key refused".into(),
         },
+        AckStatus::Rejected {
+            reason: ViolationType::PermissionDenied.to_string(),
+        },
+        AckStatus::Rejected {
+            reason: ViolationType::CollectionNotFound {
+                collection: "cols".into(),
+            }
+            .to_string(),
+        },
     ] {
         let ((db, client, delegate, sink), batch_id) = in_flight_delete().await;
         delete_ack(&client, &delegate, batch_id, 3, status.clone()).await;
@@ -338,6 +528,81 @@ async fn terminal_delete_acks_retire_the_entry_and_advance_the_frontier() {
         );
         db.shutdown().await;
     }
+}
+
+/// A device without `Admin` sends a truncate that erases history. Origin
+/// refuses it at its seq. Lite retires the truncate, reports the refusal,
+/// and the next insert takes the next seq.
+#[tokio::test]
+async fn a_refused_erasing_truncate_retires_and_later_writes_flow() {
+    let (db, client, delegate) = fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+    let events = record_compensations(&client);
+    sql(
+        &db,
+        "CREATE COLLECTION hist (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR) \
+         WITH (engine='columnar', bitemporal=true)",
+    )
+    .await;
+    sql(&db, "INSERT INTO hist (id, label) VALUES (1, 'one')").await;
+    let mut recording = RecordingSink::new();
+    recording.acknowledge = Some(delegate.clone());
+    let sink = Arc::new(Mutex::new(recording));
+    // The insert retires on its immediate ack. The truncate awaits its ack.
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+    sink.lock().await.acknowledge = None;
+    db.columnar_engine()
+        .truncate("hist", crate::engine::columnar::TruncateEnd::Erase)
+        .await
+        .unwrap();
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+    let truncate = delete_frames(&sink.lock().await.frames)
+        .pop()
+        .expect("truncate frame");
+    assert_eq!(
+        truncate.op,
+        ColumnarDeleteOp::Truncate {
+            erase_history: true
+        }
+    );
+    assert_eq!(truncate.seq, 2);
+
+    let reason = ViolationType::PermissionDenied.to_string();
+    let frame = SyncFrame::try_encode(
+        SyncMessageType::ColumnarDeleteAck,
+        &ColumnarDeleteAckMsg {
+            collection: "hist".into(),
+            batch_id: truncate.batch_id,
+            accepted: 0,
+            rejected: 1,
+            reject_reason: Some(reason.clone()),
+            applied_seq: 2,
+            status: AckStatus::Rejected { reason },
+        },
+    )
+    .unwrap();
+    crate::sync::transport::dispatch::dispatch_frame(&client, &delegate, &frame).await;
+    assert!(!client.is_fenced());
+    assert_eq!(count(&db, EngineKind::Columnar).await, 0);
+    let stream = stream_id_for(EngineKind::Columnar, "hist");
+    assert_eq!(db.stream_seq.last_acked(stream).await, 2);
+    {
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].engine, EngineKind::Columnar);
+        assert_eq!(events[0].mutation_id, truncate.batch_id);
+        assert_eq!(
+            events[0].hint,
+            nodedb_types::sync::compensation::CompensationHint::PermissionDenied
+        );
+    }
+
+    sql(&db, "INSERT INTO hist (id, label) VALUES (2, 'two')").await;
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+    assert_eq!(
+        columnar_frames(&sink.lock().await.frames).last(),
+        Some(&(0xA0, 3))
+    );
+    db.shutdown().await;
 }
 
 #[tokio::test]

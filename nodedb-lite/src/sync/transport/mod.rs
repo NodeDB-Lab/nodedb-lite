@@ -15,7 +15,9 @@
 //! - `inbound_body` — inbound frame body decode, with the undecodable-body log
 //! - `dispatch`  — inbound message dispatch table
 //! - `dispatch_delta` — `DeltaAck` and `DeltaReject` handling
+//! - `dispatch_acks` — columnar, vector, FTS and timeseries ack handling
 //! - `dispatch_kv` — `KvPushAck` handling
+//! - `dispatch_spatial` — `SpatialInsertAck` and `SpatialDeleteAck` handling
 //! - `dispatch_purge` — `CollectionPurged` and `DatabaseResync` handling
 //! - `dispatch_array` — `ArrayReject`, array push-window `PingPong`, and the
 //!   catch-up an undecodable array frame forces
@@ -33,6 +35,7 @@ mod dispatch_kv;
 mod dispatch_purge;
 mod dispatch_schema;
 mod dispatch_snapshot;
+mod dispatch_spatial;
 mod inbound_body;
 mod push;
 mod receive;

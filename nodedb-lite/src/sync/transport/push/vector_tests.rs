@@ -304,6 +304,74 @@ async fn nonconsuming_terminal_ack_preserves_pending_operation_and_halts_push() 
     db.shutdown().await;
 }
 
+/// A missing grant or a missing collection consumes the operation's seq on
+/// Origin. Lite retires it, reports the refusal, keeps the session open, and
+/// sends the next operation at the next seq.
+#[tokio::test]
+async fn a_grant_or_collection_refusal_retires_the_operation_and_reports_it() {
+    use nodedb_types::sync::violation::ViolationType;
+
+    for violation in [
+        ViolationType::PermissionDenied,
+        ViolationType::CollectionNotFound {
+            collection: "vectors".into(),
+        },
+    ] {
+        let (db, client, delegate) = fixture().await;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        client.set_compensation_handler(Arc::new(move |event: crate::sync::CompensationEvent| {
+            recorded.lock().unwrap().push(event);
+        }));
+        let queue = db.vector_outbound.as_ref().unwrap();
+        queue
+            .enqueue_insert("vectors", "one", vec![1.0], 1, "")
+            .await
+            .unwrap();
+        let sink = Arc::new(Mutex::new(RecordingSink::new()));
+        assert!(push(&client, &delegate, &sink).await.is_continue());
+        let reason = violation.to_string();
+        let frame = SyncFrame::try_encode(
+            SyncMessageType::VectorInsertAck,
+            &VectorInsertAckMsg {
+                collection: "vectors".into(),
+                id: "one".into(),
+                batch_id: 1,
+                accepted: false,
+                reject_reason: Some(reason.clone()),
+                applied_seq: 1,
+                status: AckStatus::Rejected { reason },
+            },
+        )
+        .unwrap();
+        crate::sync::transport::dispatch::dispatch_frame(&client, &delegate, &frame).await;
+        assert!(!client.is_fenced(), "{violation:?}");
+        assert_eq!(queue.pending_insert_count().await.unwrap(), 0);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 1, "{violation:?}");
+            assert_eq!(
+                events[0].engine,
+                nodedb_types::sync::wire::EngineKind::Vector
+            );
+            assert_eq!(events[0].mutation_id, 1);
+            assert_eq!(events[0].document_id, "one");
+            assert_eq!(events[0].hint, violation.to_compensation_hint());
+        }
+
+        queue
+            .enqueue_insert("vectors", "two", vec![2.0], 1, "")
+            .await
+            .unwrap();
+        assert!(push(&client, &delegate, &sink).await.is_continue());
+        assert_eq!(
+            sink.lock().await.vector_frames().last(),
+            Some(&(SyncMessageType::VectorInsert, 2, 2))
+        );
+        db.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn sequence_storage_rejection_stops_before_later_frames() {
     use crate::sync::outbound::vector::test_storage::InterruptedStorage;

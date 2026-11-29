@@ -188,6 +188,7 @@ impl SyncClient {
             }
 
             self.compensation.dispatch(CompensationEvent {
+                engine: nodedb_types::sync::wire::EngineKind::Crdt,
                 mutation_id: reject.mutation_id,
                 collection,
                 document_id,

@@ -7,8 +7,9 @@
 //! role needs.
 //!
 //! CRDT delta acks and rejects live in `dispatch_delta`. Engine-level ack
-//! dispatch (with AckStatus handling) lives in `dispatch_acks`. Array reject and push-window pong handling lives in
-//! `dispatch_array`. Collection schema answers, stale-incarnation rejects,
+//! dispatch (with AckStatus handling) lives in `dispatch_acks`, spatial
+//! acks in `dispatch_spatial`, and KV acks in `dispatch_kv`. Array reject
+//! and push-window pong handling lives in `dispatch_array`. Collection schema answers, stale-incarnation rejects,
 //! and the token refresh hint live in `dispatch_schema`. Shape snapshots and
 //! collection resyncs apply their rows in `dispatch_snapshot`.
 
@@ -357,10 +358,10 @@ pub(super) async fn dispatch_frame(
             dispatch_acks::handle_fts_delete_ack(client, delegate, frame).await;
         }
         SyncMessageType::SpatialInsertAck => {
-            dispatch_acks::handle_spatial_insert_ack(client, delegate, frame).await;
+            super::dispatch_spatial::handle_spatial_insert_ack(client, delegate, frame).await;
         }
         SyncMessageType::SpatialDeleteAck => {
-            dispatch_acks::handle_spatial_delete_ack(client, delegate, frame).await;
+            super::dispatch_spatial::handle_spatial_delete_ack(client, delegate, frame).await;
         }
         SyncMessageType::TimeseriesAck => {
             dispatch_acks::handle_timeseries_ack(client, delegate, frame).await;
