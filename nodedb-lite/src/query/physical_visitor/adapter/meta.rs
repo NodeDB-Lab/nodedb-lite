@@ -12,6 +12,7 @@ use crate::query::timeseries_ops::scope as timeseries_scope;
 use crate::storage::engine::StorageEngine;
 
 use super::LitePhysicalFut;
+use super::meta_unsupported as unsupported;
 
 pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
@@ -391,107 +392,29 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 meta_ops::handle_restore_tenant_snapshot(&*storage, tid, &snap).await
             }))
         }
-        // A tenant purge runs on each data group's log, scoped to the group's
-        // vShards, and reads `ListTenantCollections` from every core first.
-        // Lite has no data group to scope it to.
-        MetaOp::PurgeTenant { tenant_id, .. } => Err(cluster_only(
-            "PurgeTenant",
-            &format!("purges tenant {tenant_id} on one data group's vShards"),
-        )),
-        MetaOp::ListTenantCollections { tenant_id } => Err(cluster_only(
-            "ListTenantCollections",
-            &format!("lists tenant {tenant_id}'s stored collections for a data-group purge"),
-        )),
-        MetaOp::PurgeDepartedVShards { .. } => Err(cluster_only(
-            "PurgeDepartedVShards",
-            "removes the rows of vShards another node now serves",
-        )),
-        // Lite hides an expired KV row on read and compacts it locally. It has
-        // no expiry wheel and no leader that proposes a reap.
-        MetaOp::KvDueExpiries { .. } => Err(cluster_only(
-            "KvDueExpiries",
-            "hands a data-group leader the KV expiries it proposes to reap",
-        )),
-        MetaOp::RefreshGraphCount { .. } => Err(cluster_only(
-            "RefreshGraphCount",
-            "counts this core's share of the graph gauges over the hosted vShards",
-        )),
-        MetaOp::QueryStorageBytes { .. } => Err(cluster_only(
-            "QueryStorageBytes",
-            "sums stored bytes per led vShard for the storage sampler",
-        )),
-
-        // Per-core transaction staging overlay. These address the Origin Data
-        // Plane's `CoreLoop`-owned `TxnOverlay`, which buffers not-yet-durable
-        // writes per shard core. Lite executes transactions directly against
-        // its single local store (see `nodedb/collection/transaction.rs`) and
-        // has no per-core overlay to stage into, mark, or roll back, so its
-        // planner never emits these.
-        MetaOp::StageWrite { .. } => Err(cluster_only(
-            "StageWrite",
-            "targets the Data Plane per-core transaction overlay",
-        )),
-        MetaOp::DropTxnOverlay { .. } => Err(cluster_only(
-            "DropTxnOverlay",
-            "releases a Data Plane per-core transaction overlay",
-        )),
-        MetaOp::MarkSavepoint { .. } => Err(cluster_only(
-            "MarkSavepoint",
-            "marks the Data Plane per-core overlay undo journals",
-        )),
-        MetaOp::RollbackToSavepoint { .. } => Err(cluster_only(
-            "RollbackToSavepoint",
-            "replays Data Plane per-core overlay undo journals",
-        )),
-        MetaOp::ResolveTxnPart { .. } => Err(cluster_only(
-            "ResolveTxnPart",
-            "folds staged Data Plane write plans into one redo record, one part at a time",
-        )),
-        MetaOp::ReadRedoStreamPage { .. } => Err(cluster_only(
-            "ReadRedoStreamPage",
-            "reads a committed chunked redo back from the node's WAL",
-        )),
-        MetaOp::ApplyTransactionRedo { .. } => Err(cluster_only(
-            "ApplyTransactionRedo",
-            "installs a committed redo record from a vShard's data-group log",
-        )),
-
-        // Calvin deterministic-scheduling ops. Calvin sequences transactions
-        // across a replicated log; Lite has no sequencer, Raft group, or
-        // cross-core write-version registry, so these are unreachable here.
-        MetaOp::CalvinResolve { .. } => Err(cluster_only(
-            "CalvinResolve",
-            "is a deterministic-scheduler op",
-        )),
-        MetaOp::CalvinDrop { .. } => Err(cluster_only(
-            "CalvinDrop",
-            "is a deterministic-scheduler op",
-        )),
-
-        MetaOp::VerifyHashChain { .. } => Err(cluster_only(
-            "VerifyHashChain",
-            "checks a Data Plane audit hash chain",
-        )),
-        // Origin's version cleanup pass sends this to every Data Plane core.
-        // Lite runs its own version purge from `NodeDbLite::flush`, at each
-        // collection's horizon.
-        MetaOp::PurgeVersionsBelow { horizon, .. } => Err(LiteError::Unsupported {
-            detail: format!(
-                "PurgeVersionsBelow at ordinal {horizon} is one round of Origin's cluster \
-                 version cleanup; Lite purges versions from its own flush pass"
-            ),
-        }),
-        MetaOp::RestoreRedo(_) => Err(cluster_only(
-            "RestoreRedo",
-            "reinstalls a cluster transaction redo record",
-        )),
-    }
-}
-
-/// The refusal of a cluster-only `MetaOp` that `what` describes.
-fn cluster_only(op: &str, what: &str) -> LiteError {
-    LiteError::Unsupported {
-        detail: format!("MetaOp::{op} {what}; unsupported on the single-node Lite engine"),
+        MetaOp::PurgeTenant { tenant_id, .. } => Err(unsupported::purge_tenant(*tenant_id)),
+        MetaOp::ListTenantCollections { tenant_id } => {
+            Err(unsupported::list_tenant_collections(*tenant_id))
+        }
+        MetaOp::PurgeDepartedVShards { .. } => Err(unsupported::purge_departed_vshards()),
+        MetaOp::KvDueExpiries { .. } => Err(unsupported::kv_due_expiries()),
+        MetaOp::RefreshGraphCount { .. } => Err(unsupported::refresh_graph_count()),
+        MetaOp::QueryStorageBytes { .. } => Err(unsupported::query_storage_bytes()),
+        MetaOp::StageWrite { .. } => Err(unsupported::stage_write()),
+        MetaOp::DropTxnOverlay { .. } => Err(unsupported::drop_txn_overlay()),
+        MetaOp::MarkSavepoint { .. } => Err(unsupported::mark_savepoint()),
+        MetaOp::RollbackToSavepoint { .. } => Err(unsupported::rollback_to_savepoint()),
+        MetaOp::ResolveTxnPart { .. } => Err(unsupported::resolve_txn_part()),
+        MetaOp::ReadRedoStreamPage { .. } => Err(unsupported::read_redo_stream_page()),
+        MetaOp::ApplyTransactionRedo { .. } => Err(unsupported::apply_transaction_redo()),
+        MetaOp::CalvinResolve { .. } => Err(unsupported::calvin("CalvinResolve")),
+        MetaOp::CalvinDrop { .. } => Err(unsupported::calvin("CalvinDrop")),
+        MetaOp::VerifyHashChain { .. } => Err(unsupported::verify_hash_chain()),
+        MetaOp::PurgeVersionsBelow { horizon, .. } => {
+            Err(unsupported::purge_versions_below(*horizon))
+        }
+        MetaOp::RestoreRedo(_) => Err(unsupported::restore_redo()),
+        MetaOp::SyncRefuse { collection, .. } => Err(unsupported::sync_refuse(collection)),
     }
 }
 
@@ -681,6 +604,19 @@ mod tests {
             },
             MetaOp::QueryStorageBytes {
                 led_vshards: Vec::new(),
+            },
+            MetaOp::SyncRefuse {
+                collection: nodedb_types::QualifiedCollection::new(
+                    nodedb_types::DatabaseId::DEFAULT,
+                    "cpu",
+                ),
+                provenance: nodedb_types::sync::wire::SyncProvenance {
+                    producer_id: 1,
+                    epoch: 1,
+                    stream_id: 1,
+                    seq: 1,
+                },
+                violation: nodedb_types::sync::violation::ViolationType::PermissionDenied,
             },
         ];
         for op in ops {

@@ -12,6 +12,7 @@ mod graph_resolve;
 mod kv;
 mod lateral;
 mod meta;
+mod meta_unsupported;
 pub(super) mod policy;
 mod query;
 mod query_unsupported;
