@@ -11,6 +11,7 @@ use nodedb_physical::physical_plan::{PARAMETERIZED_AGGREGATE_FUNCTIONS, SortKeyS
 use nodedb_query::expr::GroupKeySpec;
 use nodedb_query::expr::types::SqlExpr as QExpr;
 use nodedb_sql::AggregateVisitArgs;
+use nodedb_sql::planner::agg_naming::group_key_row_name;
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::query::{AggregateExpr, SortKey};
 use nodedb_sql::types_expr::SqlExpr;
@@ -147,28 +148,27 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
     let names = InputFieldNames::of(input);
     let input = input.clone();
     let group_by_aliases = group_by_aliases.to_vec();
-    // A bare column groups by field extraction; anything else is a computed key
-    // (e.g. `GROUP BY date_trunc('day', ts)`) that must be evaluated per row.
-    // Its output name is the SQL text the planner assigned, so HAVING/ORDER BY
-    // and the result columns all agree on one label.
+    // A bare column groups by field extraction. Any other key is computed
+    // per row, such as `GROUP BY date_trunc('day', ts)`. Each key lands under
+    // the planner's row name for it. HAVING, ORDER BY and the grouped SELECT
+    // list bind to that name. The SELECT-list alias renames the key after
+    // HAVING and ORDER BY.
     let group_cols: Vec<GroupKeySpec> = group_by
         .iter()
         .enumerate()
-        .map(|(i, e)| match e {
-            SqlExpr::Column { table, name } => Ok(GroupKeySpec {
-                output_name: name.clone(),
-                field: Some(row_key(table.as_deref(), name)),
-                expr: None,
-            }),
-            other => {
-                let expr = names.expr(other)?;
-                // HAVING and ORDER BY read the positional label. The
-                // SELECT-list alias renames the key after them.
-                Ok(GroupKeySpec {
-                    output_name: format!("group_key_{i}"),
+        .map(|(index, key)| {
+            let output_name = group_key_row_name(key, index);
+            match key {
+                SqlExpr::Column { table, name } => Ok(GroupKeySpec {
+                    output_name,
+                    field: Some(row_key(table.as_deref(), name)),
+                    expr: None,
+                }),
+                other => Ok(GroupKeySpec {
+                    output_name,
                     field: None,
-                    expr: Some(expr),
-                })
+                    expr: Some(names.expr(other)?),
+                }),
             }
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
@@ -213,7 +213,7 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
         let mut result =
             apply_having_result(result, &having_post, &agg_alias_map, &engine.crs_context())?;
         result.rows.truncate(limit);
-        apply_group_key_aliases(&mut result, &group_by_aliases);
+        apply_group_key_aliases(&mut result, group_cols.len(), &group_by_aliases);
         Ok(result)
     }))
 }

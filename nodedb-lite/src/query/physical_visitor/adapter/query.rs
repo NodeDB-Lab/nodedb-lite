@@ -94,7 +94,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     &engine.crs_context(),
                 )?;
                 result.rows.truncate(limit);
-                apply_group_key_aliases(&mut result, &aliases);
+                apply_group_key_aliases(&mut result, group_by.len(), &aliases);
                 Ok(result)
             }))
         }

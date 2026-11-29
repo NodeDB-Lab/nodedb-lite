@@ -14,6 +14,7 @@ use nodedb_physical::physical_plan::{PARAMETERIZED_AGGREGATE_FUNCTIONS, SortKeyS
 use nodedb_query::EvalError;
 use nodedb_query::expr::GroupKeySpec;
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_sql::planner::agg_naming::group_key_final_names;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -405,13 +406,24 @@ fn apply_sort(
 
 /// Rename each group key column to its SELECT-list alias.
 ///
-/// `aliases` runs parallel to the group keys, which lead the result columns.
-/// A `None` entry, or a missing one, keeps the key's own name.
-pub(crate) fn apply_group_key_aliases(result: &mut QueryResult, aliases: &[Option<String>]) {
-    for (column, alias) in result.columns.iter_mut().zip(aliases) {
-        if let Some(alias) = alias {
-            column.clone_from(alias);
-        }
+/// The first `key_count` result columns are the group keys, and the rest
+/// are the aggregates. `aliases` runs parallel to the group keys. The
+/// planner's `group_key_final_names` picks each key's final name. A `None`
+/// entry, a missing one, or an alias another column of the row holds keeps
+/// the key's row name.
+pub(crate) fn apply_group_key_aliases(
+    result: &mut QueryResult,
+    key_count: usize,
+    aliases: &[Option<String>],
+) {
+    if aliases.iter().all(Option::is_none) {
+        return;
+    }
+    let (keys, aggregates) = result.columns.split_at(key_count.min(result.columns.len()));
+    let aggregate_names: Vec<&str> = aggregates.iter().map(String::as_str).collect();
+    let final_names = group_key_final_names(keys, aliases, &aggregate_names);
+    for (column, name) in result.columns.iter_mut().zip(final_names) {
+        *column = name;
     }
 }
 
@@ -608,15 +620,77 @@ mod tests {
         assert_eq!(got, vec![(2, 2), (6, 1)]);
     }
 
-    #[test]
-    fn group_key_aliases_rename_only_the_aliased_keys() {
-        let mut result = QueryResult {
-            columns: vec!["group_key_0".into(), "region".into(), "count".into()],
+    fn columns_only(columns: &[&str]) -> QueryResult {
+        QueryResult {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
             rows: Vec::new(),
             rows_affected: 0,
             command: None,
-        };
-        apply_group_key_aliases(&mut result, &[Some("day".into()), None]);
+        }
+    }
+
+    #[test]
+    fn group_key_aliases_rename_only_the_aliased_keys() {
+        let mut result = columns_only(&["group_0", "region", "count"]);
+        apply_group_key_aliases(&mut result, 2, &[Some("day".into()), None]);
         assert_eq!(result.columns, vec!["day", "region", "count"]);
+    }
+
+    #[test]
+    fn a_group_key_alias_an_aggregate_holds_keeps_the_row_name() {
+        let mut result = columns_only(&["group_0", "n"]);
+        apply_group_key_aliases(&mut result, 1, &[Some("n".into())]);
+        assert_eq!(result.columns, vec!["group_0", "n"]);
+    }
+
+    /// A computed key lands under its row name, and a sort key and a HAVING
+    /// filter that name it read the key's value.
+    #[test]
+    fn sort_and_having_read_a_computed_key_by_its_row_name() {
+        let rows = make_rows(&[("b", 1, 1.0), ("A", 1, 1.0), ("a", 1, 1.0), ("c", 1, 1.0)]);
+        let aggregates = vec![make_spec("COUNT", "*", "count(*)")];
+        let lowered = GroupKeySpec {
+            output_name: "group_0".to_string(),
+            field: None,
+            expr: Some(SqlExpr::Function {
+                name: "lower".to_string(),
+                args: vec![SqlExpr::Column("category".to_string())],
+            }),
+        };
+        let having_filter = ScanFilter {
+            field: "group_0".into(),
+            op: nodedb_query::scan_filter::FilterOp::Ne,
+            value: Value::String("c".into()),
+            clauses: Vec::new(),
+            expr: None,
+        };
+        let having_bytes = zerompk::to_msgpack_vec(&vec![having_filter]).unwrap();
+        let group_by = [lowered];
+        let sort_keys = [SortKeySpec {
+            expr: SqlExpr::Column("group_0".to_string()),
+            ascending: true,
+            nulls_first: false,
+        }];
+        let result = execute_aggregate(
+            rows,
+            AggregatePlan {
+                group_by: &group_by,
+                aggregates: &aggregates,
+                filters: &[],
+                having: &having_bytes,
+                sort_keys: &sort_keys,
+                grouping_sets: &[],
+            },
+            &CrsContext::builtin_only(),
+        )
+        .unwrap();
+        assert_eq!(result.columns, vec!["group_0", "count(*)"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![Value::String("a".into()), Value::Integer(2)],
+                vec![Value::String("b".into()), Value::Integer(1)],
+            ]
+        );
     }
 }
