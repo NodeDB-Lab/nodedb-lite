@@ -109,6 +109,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 });
             }
             self.storage.batch_write(&writes).await?;
+            self.query_engine.forget_field_rules(name)?;
             Ok(())
         }
         .await;

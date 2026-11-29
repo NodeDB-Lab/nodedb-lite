@@ -25,7 +25,8 @@ use nodedb_types::result::QueryResult;
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
-use crate::nodedb::convert::owned_loro_fields;
+use crate::nodedb::convert::loro_fields;
+use crate::query::document_ops::field_rules::{FieldScope, apply_field_rules_ref};
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::policy::native_public_row;
 use crate::query::document_ops::returning::project_rows;
@@ -104,13 +105,21 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         valid_time,
         returning,
     } = request;
-    let fields = owned_loro_fields(fields)?;
-    let field_refs: Vec<(&str, LoroValue)> = fields
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
-
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    let rules = engine.field_rules(collection).await?;
+    // A partial write assigns only the fields it carries.
+    let assigned: Vec<String> = if partial && !rules.is_empty() {
+        fields.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let scope = if partial {
+        FieldScope::Assigned(&assigned)
+    } else {
+        FieldScope::Document
+    };
+    let prepared = apply_field_rules_ref(&rules, None, fields, scope)?;
+    let field_refs = loro_fields(&prepared)?;
     let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
     let named = valid_times
         .resolve(&*engine.storage, document_id, valid_time)

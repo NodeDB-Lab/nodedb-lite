@@ -54,7 +54,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             } else {
                 doc.id.clone()
             };
-            let doc_fields = loro_fields(&doc.fields)?;
+            let prepared = self
+                .query_engine
+                .prepare_document(doc_collection, doc.fields)
+                .await?;
+            let doc_fields = loro_fields(&prepared)?;
             let dim = i64::try_from(embedding.len()).map_err(|_| {
                 NodeDbError::bad_request(format!(
                     "embedding width {} exceeds i64; reduce the vector dimension",
@@ -62,7 +66,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 ))
             })?;
             let vector_fields = [(EMBEDDING_DIM_FIELD, LoroValue::I64(dim))];
-            let sync_doc = self.should_sync_doc(doc_collection, &doc.fields);
+            let sync_doc = self.should_sync_doc(doc_collection, prepared.fields());
 
             let mut collections = vec![doc_collection];
             if with_vector && vector_collection != doc_collection {

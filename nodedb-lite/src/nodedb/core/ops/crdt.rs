@@ -205,6 +205,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         row: RemoteRow<'_>,
     ) -> NodeDbResult<()> {
         use crate::nodedb::convert::{decode_document_fields, loro_fields};
+        use crate::query::document_ops::field_rules::PreparedFields;
         use nodedb_types::value::Value;
 
         // Origin writes a row post-image as a native tagged object, or as a
@@ -234,14 +235,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     check_remote_edge_key(collection, document_id, &(src, label, dst))?;
                 }
             }
-            Some(fields)
+            // Origin already judged the row against its declared fields.
+            Some(PreparedFields::derived(fields))
         } else {
             None
         };
-        let loro_fields = fields
-            .as_ref()
-            .map(|fields| loro_fields(fields.iter()))
-            .transpose()?;
+        let loro_fields = fields.as_ref().map(loro_fields).transpose()?;
         let write = match &loro_fields {
             Some(fields) => CrdtUnitWrite::Upsert(fields),
             None => CrdtUnitWrite::Delete,

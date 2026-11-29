@@ -86,6 +86,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 },
             ])
             .await?;
+        self.query_engine.forget_field_rules(name)?;
         Ok(())
     }
 
@@ -147,6 +148,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 },
             ])
             .await?;
+        self.query_engine.forget_field_rules(name)?;
         Ok(())
     }
 

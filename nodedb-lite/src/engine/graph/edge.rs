@@ -17,7 +17,7 @@ use nodedb_types::id::{EdgeId, NodeId};
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::nodedb::convert::loro_fields;
+use crate::nodedb::convert::value_to_loro;
 
 /// The prefix of every CRDT collection that holds the edge rows of a graph collection.
 pub(crate) const EDGE_CRDT_PREFIX: &str = "__edges__";
@@ -55,7 +55,11 @@ pub(crate) fn edge_crdt_fields<'a>(
         ("label", LoroValue::String(edge_type.into())),
     ];
     if let Some(props) = properties {
-        fields.extend(loro_fields(&props.fields)?);
+        // An edge row lives in its edge collection, which declares no field,
+        // so it stores its properties as given.
+        for (name, value) in &props.fields {
+            fields.push((name.as_str(), value_to_loro(value)?));
+        }
     }
     Ok(fields)
 }

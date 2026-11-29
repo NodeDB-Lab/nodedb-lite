@@ -9,6 +9,11 @@
 //! type and filters at run time. A bad `GENERATED` clause and a bad `DECIMAL`
 //! typmod are refused at the `CREATE`.
 //!
+//! Every write re-types a value stored under a declared integer, float or
+//! decimal column, literal and computed alike. A `DECIMAL(p,s)` value rounds
+//! to `s` digits. A value past the declared precision or width fails with
+//! `22003`, and the row keeps its value.
+//!
 //! Run with:
 //!   cargo nextest run -p nodedb-lite --test sql_schemaless_fields
 
@@ -17,6 +22,7 @@ use std::sync::Arc;
 
 use nodedb_client::NodeDb;
 use nodedb_lite::{Encryption, NodeDbLite, PagedbStorageDefault};
+use nodedb_types::document::Document;
 use nodedb_types::error::{ErrorCode, NodeDbError};
 use nodedb_types::value::Value;
 
@@ -203,5 +209,555 @@ async fn bad_declarations_are_refused_at_create() {
         assert_eq!(error.code(), code, "{statement}: {error}");
         assert_eq!(stored_fields(&db, name).await, None, "{statement}");
     }
+    db.shutdown().await;
+}
+
+/// A fresh database in its own directory. The directory lives as long as
+/// the returned guard.
+async fn fresh(name: &str) -> (tempfile::TempDir, Db) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = open(&dir.path().join(format!("{name}.db"))).await;
+    (dir, db)
+}
+
+/// A schemaless collection `name` keyed by `id` with a `v` column of
+/// `declared` type.
+async fn create_v(db: &Db, name: &str, declared: &str) {
+    exec(
+        db,
+        &format!(
+            "CREATE COLLECTION {name} (id STRING PRIMARY KEY, v {declared}) \
+             WITH (engine='document_schemaless')"
+        ),
+    )
+    .await;
+}
+
+/// The single cell `query` returns.
+async fn cell(db: &Db, query: &str) -> Value {
+    let result = db
+        .execute_sql(query, &[])
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+    assert_eq!(result.rows.len(), 1, "{query}: {:?}", result.rows);
+    result.rows[0][0].clone()
+}
+
+/// A numeric cell as the text PostgreSQL renders it.
+fn text_of(value: &Value) -> String {
+    match value {
+        Value::Decimal(d) => d.to_string(),
+        Value::Integer(i) => i.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::String(s) => s.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The `v` of row `'a'` of `name`, as text.
+async fn read_v(db: &Db, name: &str) -> String {
+    text_of(&cell(db, &format!("SELECT v FROM {name} WHERE id = 'a'")).await)
+}
+
+/// Assert `statement` fails with SQLSTATE 22003.
+async fn assert_out_of_range(db: &Db, statement: &str) {
+    let error = failure(db, statement).await;
+    assert_eq!(error.code(), ErrorCode::OVERFLOW, "{statement}: {error}");
+}
+
+/// A value with more integer digits than `DECIMAL(5,2)` holds is refused as
+/// numeric value out of range, on INSERT, UPDATE and UPSERT.
+#[tokio::test]
+async fn decimal_past_declared_precision_is_22003() {
+    let (_dir, db) = fresh("dec_range").await;
+    create_v(&db, "dec_range", "DECIMAL(5,2)").await;
+    assert_out_of_range(
+        &db,
+        "INSERT INTO dec_range (id, v) VALUES ('a', 123456.789)",
+    )
+    .await;
+    exec(&db, "INSERT INTO dec_range (id, v) VALUES ('a', 1.5)").await;
+    assert_out_of_range(&db, "UPDATE dec_range SET v = 123456.789 WHERE id = 'a'").await;
+    assert_out_of_range(
+        &db,
+        "UPSERT INTO dec_range (id, v) VALUES ('a', 123456.789)",
+    )
+    .await;
+    assert_eq!(read_v(&db, "dec_range").await, "1.50");
+    db.shutdown().await;
+}
+
+/// A value with more fractional digits than the declared scale rounds half
+/// away from zero, and reads back at the declared scale.
+#[tokio::test]
+async fn decimal_rounds_to_declared_scale() {
+    let (_dir, db) = fresh("dec_round").await;
+    create_v(&db, "dec_round", "DECIMAL(5,2)").await;
+    exec(&db, "INSERT INTO dec_round (id, v) VALUES ('a', 1.005)").await;
+    assert_eq!(read_v(&db, "dec_round").await, "1.01");
+    exec(&db, "UPDATE dec_round SET v = 2.675 WHERE id = 'a'").await;
+    assert_eq!(read_v(&db, "dec_round").await, "2.68");
+    db.shutdown().await;
+}
+
+/// A plain `DECIMAL` has no digit limit and keeps every digit it is given.
+#[tokio::test]
+async fn plain_decimal_keeps_every_digit() {
+    let (_dir, db) = fresh("dec_plain").await;
+    let wide = "1234567890123456789.123456789";
+    create_v(&db, "dec_plain", "DECIMAL").await;
+    exec(
+        &db,
+        &format!("INSERT INTO dec_plain (id, v) VALUES ('a', {wide})"),
+    )
+    .await;
+    assert_eq!(read_v(&db, "dec_plain").await, wide);
+    db.shutdown().await;
+}
+
+/// A computed value past `DECIMAL(5,2)` is refused with 22003, on `UPDATE`
+/// and on the conflict branch of an upsert, and the row keeps its value.
+#[tokio::test]
+async fn computed_decimal_past_declared_precision_is_22003() {
+    let (_dir, db) = fresh("dec_computed_range").await;
+    create_v(&db, "dec_computed_range", "DECIMAL(5,2)").await;
+    exec(
+        &db,
+        "INSERT INTO dec_computed_range (id, v) VALUES ('a', 1.5)",
+    )
+    .await;
+    assert_out_of_range(
+        &db,
+        "UPDATE dec_computed_range SET v = v * 1000 WHERE id = 'a'",
+    )
+    .await;
+    assert_out_of_range(
+        &db,
+        "INSERT INTO dec_computed_range (id, v) VALUES ('a', 0) \
+         ON CONFLICT (id) DO UPDATE SET v = v * 1000",
+    )
+    .await;
+    assert_eq!(read_v(&db, "dec_computed_range").await, "1.50");
+    db.shutdown().await;
+}
+
+/// A computed value with more fractional digits than the declared scale
+/// rounds to it.
+#[tokio::test]
+async fn computed_decimal_rounds_to_declared_scale() {
+    let (_dir, db) = fresh("dec_computed_round").await;
+    create_v(&db, "dec_computed_round", "DECIMAL(5,2)").await;
+    exec(
+        &db,
+        "INSERT INTO dec_computed_round (id, v) VALUES ('a', 1)",
+    )
+    .await;
+    exec(
+        &db,
+        "UPDATE dec_computed_round SET v = v / 3 WHERE id = 'a'",
+    )
+    .await;
+    assert_eq!(read_v(&db, "dec_computed_round").await, "0.33");
+    db.shutdown().await;
+}
+
+/// `INSERT ... SELECT` copies a value with more fractional digits than the
+/// target's declared scale, and the target stores it rounded. A copied value
+/// past the target's precision is refused with 22003.
+#[tokio::test]
+async fn insert_select_rounds_to_declared_scale() {
+    let (_dir, db) = fresh("dec_copy").await;
+    create_v(&db, "dec_copy_src", "DECIMAL").await;
+    exec(&db, "INSERT INTO dec_copy_src (id, v) VALUES ('a', 1.005)").await;
+    create_v(&db, "dec_copy", "DECIMAL(5,2)").await;
+    exec(&db, "INSERT INTO dec_copy SELECT * FROM dec_copy_src").await;
+    assert_eq!(read_v(&db, "dec_copy").await, "1.01");
+
+    exec(
+        &db,
+        "INSERT INTO dec_copy_src (id, v) VALUES ('b', 123456.789)",
+    )
+    .await;
+    create_v(&db, "dec_copy_narrow", "DECIMAL(5,2)").await;
+    assert_out_of_range(
+        &db,
+        "INSERT INTO dec_copy_narrow SELECT * FROM dec_copy_src",
+    )
+    .await;
+    db.shutdown().await;
+}
+
+/// A computed value past a declared `INT2` is refused with 22003, and the row
+/// keeps its value.
+#[tokio::test]
+async fn computed_value_past_int2_is_22003() {
+    let (_dir, db) = fresh("int2_computed").await;
+    create_v(&db, "int2_computed", "INT2").await;
+    exec(&db, "INSERT INTO int2_computed (id, v) VALUES ('a', 1)").await;
+    assert_out_of_range(&db, "UPDATE int2_computed SET v = v + 39999 WHERE id = 'a'").await;
+    assert_eq!(read_v(&db, "int2_computed").await, "1");
+    db.shutdown().await;
+}
+
+/// A declared `REAL` stores a float and a declared `INT` an integer, on
+/// INSERT and on UPDATE.
+#[tokio::test]
+async fn schemaless_declared_numeric_widths_round_trip_at_their_widths() {
+    let (_dir, db) = fresh("schemaless_widths").await;
+    exec(
+        &db,
+        "CREATE COLLECTION schemaless_widths (id TEXT PRIMARY KEY, r REAL, n INT)",
+    )
+    .await;
+    exec(
+        &db,
+        "INSERT INTO schemaless_widths (id, r, n) VALUES ('r1', 1.5, 7)",
+    )
+    .await;
+    assert_eq!(
+        cell(&db, "SELECT r FROM schemaless_widths WHERE id = 'r1'").await,
+        Value::Float(1.5)
+    );
+    assert_eq!(
+        cell(&db, "SELECT n FROM schemaless_widths WHERE id = 'r1'").await,
+        Value::Integer(7)
+    );
+    db.shutdown().await;
+}
+
+/// `DOUBLE` stays a float and `BIGINT` stays a 64-bit integer.
+#[tokio::test]
+async fn schemaless_wide_numeric_columns_are_untouched() {
+    let (_dir, db) = fresh("schemaless_wide").await;
+    exec(
+        &db,
+        "CREATE COLLECTION schemaless_wide (id TEXT PRIMARY KEY, d DOUBLE, big BIGINT)",
+    )
+    .await;
+    exec(
+        &db,
+        "INSERT INTO schemaless_wide (id, d, big) VALUES ('r1', 2.25, 9000000000)",
+    )
+    .await;
+    assert_eq!(
+        cell(&db, "SELECT d FROM schemaless_wide WHERE id = 'r1'").await,
+        Value::Float(2.25)
+    );
+    assert_eq!(
+        cell(&db, "SELECT big FROM schemaless_wide WHERE id = 'r1'").await,
+        Value::Integer(9_000_000_000)
+    );
+    db.shutdown().await;
+}
+
+/// An UPDATE of a declared `REAL` and `INT` with fractional and integer
+/// literals stores a float and an integer.
+#[tokio::test]
+async fn schemaless_update_preserves_declared_numeric_widths() {
+    let (_dir, db) = fresh("schemaless_update_widths").await;
+    exec(
+        &db,
+        "CREATE COLLECTION schemaless_update_widths (id TEXT PRIMARY KEY, r REAL, n INT)",
+    )
+    .await;
+    exec(
+        &db,
+        "INSERT INTO schemaless_update_widths (id, r, n) VALUES ('r1', 1.5, 7)",
+    )
+    .await;
+    exec(
+        &db,
+        "UPDATE schemaless_update_widths SET r = 2.5, n = 8 WHERE id = 'r1'",
+    )
+    .await;
+    assert_eq!(
+        cell(
+            &db,
+            "SELECT r FROM schemaless_update_widths WHERE id = 'r1'"
+        )
+        .await,
+        Value::Float(2.5)
+    );
+    assert_eq!(
+        cell(
+            &db,
+            "SELECT n FROM schemaless_update_widths WHERE id = 'r1'"
+        )
+        .await,
+        Value::Integer(8)
+    );
+    db.shutdown().await;
+}
+
+/// A schemaless MERGE target with an `n INT` and an `at TIMESTAMP` column.
+async fn create_merge_pair(db: &Db, target: &str, source: &str) {
+    exec(
+        db,
+        &format!(
+            "CREATE COLLECTION {target} (id TEXT PRIMARY KEY, n INT, at TIMESTAMP) \
+             WITH (engine='document_schemaless')"
+        ),
+    )
+    .await;
+    exec(
+        db,
+        &format!(
+            "CREATE COLLECTION {source} (id TEXT PRIMARY KEY) \
+             WITH (engine='document_schemaless')"
+        ),
+    )
+    .await;
+}
+
+/// Whether `value` is the instant `millis` milliseconds past the epoch.
+fn is_instant(value: &Value, millis: i64) -> bool {
+    matches!(value, Value::NaiveDateTime(at) | Value::DateTime(at) if at.unix_millis() == millis)
+}
+
+/// `MERGE ... WHEN NOT MATCHED THEN INSERT` stores a text literal into
+/// `n INT` as an integer and an epoch-millisecond literal into
+/// `at TIMESTAMP` as that instant.
+#[tokio::test]
+async fn merge_insert_literals_take_the_declared_column_types_document_schemaless() {
+    let (_dir, db) = fresh("merge_insert").await;
+    create_merge_pair(&db, "merge_typed_target", "merge_typed_source").await;
+    exec(&db, "INSERT INTO merge_typed_source (id) VALUES ('1')").await;
+    exec(
+        &db,
+        "MERGE INTO merge_typed_target AS t \
+         USING (SELECT id FROM merge_typed_source) AS s ON t.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id, n, at) VALUES (s.id, '1', 1583402400000)",
+    )
+    .await;
+    assert_eq!(
+        cell(&db, "SELECT n FROM merge_typed_target").await,
+        Value::Integer(1)
+    );
+    let at = cell(&db, "SELECT at FROM merge_typed_target").await;
+    assert!(is_instant(&at, 1_583_402_400_000), "{at:?}");
+    assert_eq!(
+        cell(&db, "SELECT n * 2 FROM merge_typed_target").await,
+        Value::Integer(2)
+    );
+    db.shutdown().await;
+}
+
+/// `MERGE ... WHEN MATCHED THEN UPDATE SET` coerces its literals on the row
+/// it rewrites.
+#[tokio::test]
+async fn merge_update_literals_take_the_declared_column_types_document_schemaless() {
+    let (_dir, db) = fresh("merge_update").await;
+    create_merge_pair(&db, "merge_upd_target", "merge_upd_source").await;
+    exec(
+        &db,
+        "INSERT INTO merge_upd_target (id, n, at) VALUES ('1', 0, 1583402400000)",
+    )
+    .await;
+    exec(&db, "INSERT INTO merge_upd_source (id) VALUES ('1')").await;
+    exec(
+        &db,
+        "MERGE INTO merge_upd_target AS t \
+         USING (SELECT id FROM merge_upd_source) AS s ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET n = '2', at = 1583402400001",
+    )
+    .await;
+    let at = cell(&db, "SELECT at FROM merge_upd_target").await;
+    assert!(is_instant(&at, 1_583_402_400_001), "{at:?}");
+    assert_eq!(
+        cell(&db, "SELECT n * 2 FROM merge_upd_target").await,
+        Value::Integer(4)
+    );
+    db.shutdown().await;
+}
+
+/// A literal the declared column type cannot hold is refused on a MERGE
+/// INSERT arm and a MERGE UPDATE arm. Text that spells no integer fails with
+/// `22P02`. A value of the wrong type names its column.
+#[tokio::test]
+async fn merge_refuses_a_literal_the_column_cannot_hold() {
+    let (_dir, db) = fresh("merge_bad").await;
+    create_merge_pair(&db, "merge_bad_target", "merge_bad_source").await;
+    exec(&db, "INSERT INTO merge_bad_source (id) VALUES ('1')").await;
+    let error = failure(
+        &db,
+        "MERGE INTO merge_bad_target AS t \
+         USING (SELECT id FROM merge_bad_source) AS s ON t.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id, n, at) VALUES (s.id, 'abc', 1583402400000)",
+    )
+    .await;
+    assert_eq!(
+        error.code(),
+        ErrorCode::INVALID_TEXT_REPRESENTATION,
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains("invalid input syntax for type integer: \"abc\""),
+        "{error}"
+    );
+
+    exec(
+        &db,
+        "INSERT INTO merge_bad_target (id, n, at) VALUES ('1', 0, 1583402400000)",
+    )
+    .await;
+    let error = failure(
+        &db,
+        "MERGE INTO merge_bad_target AS t \
+         USING (SELECT id FROM merge_bad_source) AS s ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET at = true",
+    )
+    .await;
+    assert!(error.message().contains("'at'"), "{error}");
+    db.shutdown().await;
+}
+
+/// A declared `SMALLINT` refuses `40000` on INSERT, on a literal UPDATE and
+/// on a computed UPDATE, and the row keeps its value. A declared `REAL`
+/// refuses `1e39`.
+#[tokio::test]
+async fn declared_width_refuses_literal_and_computed_writes() {
+    let (_dir, db) = fresh("dw_small").await;
+    create_v(&db, "dw_small", "SMALLINT").await;
+    exec(&db, "INSERT INTO dw_small (id, v) VALUES ('a', 1)").await;
+    assert_out_of_range(&db, "INSERT INTO dw_small (id, v) VALUES ('b', 40000)").await;
+    assert_out_of_range(&db, "UPDATE dw_small SET v = 40000 WHERE id = 'a'").await;
+    assert_out_of_range(&db, "UPDATE dw_small SET v = v + 39999 WHERE id = 'a'").await;
+    assert_eq!(read_v(&db, "dw_small").await, "1");
+    assert!(
+        keys(&db, "SELECT id FROM dw_small WHERE id = 'b'")
+            .await
+            .is_empty(),
+        "the refused INSERT stores no row"
+    );
+
+    create_v(&db, "dw_real", "REAL").await;
+    exec(&db, "INSERT INTO dw_real (id, v) VALUES ('a', 1.5)").await;
+    assert_out_of_range(&db, "INSERT INTO dw_real (id, v) VALUES ('b', 1e39)").await;
+    assert_out_of_range(&db, "UPDATE dw_real SET v = 1e39 WHERE id = 'a'").await;
+    assert_eq!(read_v(&db, "dw_real").await, "1.5");
+    db.shutdown().await;
+}
+
+/// `document_put` re-types its declared fields as SQL does: a decimal
+/// rounds to its declared scale, and a value past a declared width refuses
+/// the put and stores nothing.
+#[tokio::test]
+async fn document_put_meets_the_declared_types() {
+    let (_dir, db) = fresh("api_put").await;
+    exec(
+        &db,
+        "CREATE COLLECTION api_put (id TEXT PRIMARY KEY, d DECIMAL(5,2), n SMALLINT, r REAL)",
+    )
+    .await;
+    let mut doc = Document::new("a");
+    doc.set(
+        "d",
+        Value::Decimal("1.005".parse().expect("decimal literal")),
+    );
+    doc.set("n", Value::Integer(7));
+    doc.set("r", Value::Integer(2));
+    doc.set("extra", Value::String("kept".into()));
+    db.document_put("api_put", doc).await.expect("document_put");
+    let stored = db
+        .document_get("api_put", "a")
+        .await
+        .expect("document_get")
+        .expect("the row");
+    assert_eq!(stored.fields.get("d").map(text_of).as_deref(), Some("1.01"));
+    assert_eq!(stored.fields.get("n"), Some(&Value::Integer(7)));
+    assert_eq!(stored.fields.get("r"), Some(&Value::Float(2.0)));
+    assert_eq!(
+        stored.fields.get("extra"),
+        Some(&Value::String("kept".into()))
+    );
+
+    let mut wide = Document::new("b");
+    wide.set("n", Value::Integer(40000));
+    let error = db
+        .document_put("api_put", wide)
+        .await
+        .expect_err("40000 is past SMALLINT");
+    assert_eq!(error.code(), ErrorCode::OVERFLOW, "{error}");
+    assert!(
+        db.document_get("api_put", "b")
+            .await
+            .expect("document_get")
+            .is_none(),
+        "the refused put stores no row"
+    );
+    db.shutdown().await;
+}
+
+/// A collection whose fields are declared after its first write meets the
+/// declared types on its next write, and a re-created collection meets its
+/// new declaration.
+#[tokio::test]
+async fn a_changed_declaration_reaches_the_next_write() {
+    let (_dir, db) = fresh("late").await;
+    let mut early = Document::new("a");
+    early.set("n", Value::Integer(40000));
+    db.document_put("late", early)
+        .await
+        .expect("an undeclared field is stored as given");
+    db.create_collection("late", &[("n".to_string(), "SMALLINT".to_string())])
+        .await
+        .expect("create_collection");
+    let mut wide = Document::new("b");
+    wide.set("n", Value::Integer(40000));
+    let error = db
+        .document_put("late", wide)
+        .await
+        .expect_err("40000 is past the declared SMALLINT");
+    assert_eq!(error.code(), ErrorCode::OVERFLOW, "{error}");
+
+    create_v(&db, "recreated", "SMALLINT").await;
+    exec(&db, "INSERT INTO recreated (id, v) VALUES ('a', 1)").await;
+    assert_out_of_range(&db, "UPDATE recreated SET v = v + 39999 WHERE id = 'a'").await;
+    exec(&db, "DROP COLLECTION recreated").await;
+    create_v(&db, "recreated", "BIGINT").await;
+    exec(&db, "INSERT INTO recreated (id, v) VALUES ('a', 1)").await;
+    exec(&db, "UPDATE recreated SET v = v + 39999 WHERE id = 'a'").await;
+    assert_eq!(read_v(&db, "recreated").await, "40000");
+    db.shutdown().await;
+}
+
+/// Inside a transaction block a computed value rounds to its declared
+/// scale, and a computed value past the declared precision fails the
+/// statement and leaves the committed row as it was.
+#[tokio::test]
+async fn a_transaction_block_meets_the_declared_types() {
+    let (_dir, db) = fresh("txn_dec").await;
+    create_v(&db, "txn_dec", "DECIMAL(5,2)").await;
+    {
+        let mut session = db.session();
+        for statement in [
+            "BEGIN",
+            "INSERT INTO txn_dec (id, v) VALUES ('a', 1)",
+            "UPDATE txn_dec SET v = v / 3 WHERE id = 'a'",
+            "COMMIT",
+        ] {
+            session
+                .execute_sql(statement, &[])
+                .await
+                .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        }
+    }
+    assert_eq!(read_v(&db, "txn_dec").await, "0.33");
+    {
+        let mut session = db.session();
+        session.execute_sql("BEGIN", &[]).await.expect("BEGIN");
+        let error = session
+            .execute_sql("UPDATE txn_dec SET v = v * 100000 WHERE id = 'a'", &[])
+            .await
+            .expect_err("33000 is past DECIMAL(5,2)");
+        assert_eq!(error.code(), ErrorCode::OVERFLOW, "{error}");
+        session
+            .execute_sql("ROLLBACK", &[])
+            .await
+            .expect("ROLLBACK");
+    }
+    assert_eq!(read_v(&db, "txn_dec").await, "0.33");
     db.shutdown().await;
 }

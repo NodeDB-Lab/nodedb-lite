@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+pub(crate) mod field_rules;
 pub(crate) mod history_reads;
 pub(crate) mod history_writes;
 pub mod index_reads;

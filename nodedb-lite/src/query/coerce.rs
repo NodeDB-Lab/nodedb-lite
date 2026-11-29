@@ -113,8 +113,17 @@ fn parse_decimal_text(text: &str) -> Option<rust_decimal::Decimal> {
 /// or ULID) passes through. The strict engine checks it against the column
 /// type.
 pub fn coerce_value(v: Value, col_type: &ColumnType) -> Result<Value, LiteError> {
-    let literal = match &v {
-        Value::Null => return Ok(Value::Null),
+    match value_literal(&v) {
+        Some(literal) => coerce_sql_value(&literal, col_type),
+        None => Ok(v),
+    }
+}
+
+/// The SQL literal that spells `value`. `None` for a value no scalar SQL
+/// literal spells: an array, object, vector, geometry, or ULID.
+pub(super) fn value_literal(value: &Value) -> Option<SqlValue> {
+    Some(match value {
+        Value::Null => SqlValue::Null,
         Value::Integer(i) => SqlValue::Int(*i),
         Value::Float(f) => SqlValue::Float(*f),
         Value::Decimal(d) => SqlValue::Decimal(*d),
@@ -125,9 +134,8 @@ pub fn coerce_value(v: Value, col_type: &ColumnType) -> Result<Value, LiteError>
         Value::Duration(d) => SqlValue::Duration(*d),
         Value::NaiveDateTime(at) => SqlValue::Timestamp(*at),
         Value::DateTime(at) => SqlValue::Timestamptz(*at),
-        _ => return Ok(v),
-    };
-    coerce_sql_value(&literal, col_type)
+        _ => return None,
+    })
 }
 
 /// The instant a literal denotes under a timestamp column, mirroring the

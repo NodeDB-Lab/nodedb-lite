@@ -11,6 +11,7 @@ use nodedb_types::Value;
 
 use crate::error::LiteError;
 use crate::nodedb::convert::owned_loro_fields;
+use crate::query::document_ops::field_rules::PreparedFields;
 
 use super::rollback::Rollback;
 use super::types::CrdtEngine;
@@ -36,7 +37,8 @@ impl CrdtEngine {
         fields: &HashMap<String, Value>,
     ) -> Result<(), LiteError> {
         // The raw LoroDoc handle stays encapsulated inside CrdtState.
-        let field_values = owned_loro_fields(fields)?;
+        // A list block is nested inside a row, not a row's declared fields.
+        let field_values = owned_loro_fields(&PreparedFields::derived_ref(fields))?;
 
         self.with_delta_capture(
             collection,

@@ -10,6 +10,7 @@ pub mod columnar_ops;
 mod columnar_projection;
 pub mod crdt_ops;
 pub mod ddl;
+pub(crate) mod declared_value;
 pub(crate) mod dml_targets;
 pub mod document_ops;
 pub(crate) mod document_rows;

@@ -67,7 +67,9 @@ pub(super) fn prepare_row<S: StorageEngine>(
             detail: "vector dimension exceeds i64".into(),
         })?),
     );
-    let fields = crate::nodedb::convert::loro_fields(&fields)?;
+    // A vector-primary row stores a vector sidecar, which keeps no field rule.
+    let prepared = crate::query::document_ops::field_rules::PreparedFields::derived(fields);
+    let fields = crate::nodedb::convert::loro_fields(&prepared)?;
     history.apply(
         &mut engine.crdt.lock_or_recover(),
         collection,

@@ -1,12 +1,16 @@
 //! COPY FROM: NDJSON and CSV file import into collections.
 
+use std::collections::HashMap;
+
+use nodedb_types::Value;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::NodeDbLite;
-use super::super::convert::value_to_loro;
+use super::super::convert::loro_fields;
 use super::reserved::check_user_collection;
 use crate::engine::crdt::engine::{CrdtField, CrdtUnitWrite};
 use crate::error::LiteError;
+use crate::query::document_ops::field_rules::{FieldScope, PreparedFields, apply_field_rules};
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
@@ -21,7 +25,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         check_user_collection(collection)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let mut docs: Vec<(String, Vec<(String, loro::LoroValue)>)> = Vec::new();
+            let rules = self.query_engine.field_rules(collection).await?;
+            let mut docs: Vec<(String, PreparedFields<'static>)> = Vec::new();
             for line in ndjson.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -36,28 +41,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .map(|s| s.to_string())
                     .unwrap_or_else(nodedb_types::id_gen::uuid_v7);
 
-                let mut fields = Vec::new();
-                if let serde_json::Value::Object(map) = &obj {
-                    for (k, v) in map {
-                        if k == "id" {
-                            continue;
-                        }
-                        fields.push((k.clone(), json_to_loro(v)?));
-                    }
-                }
-                docs.push((id, fields));
+                let fields = json_fields(obj);
+                docs.push((
+                    id,
+                    apply_field_rules(&rules, None, fields, FieldScope::Document)?,
+                ));
             }
 
             let count = docs.len() as u64;
             let borrowed_fields: Vec<Vec<CrdtField<'_>>> = docs
                 .iter()
-                .map(|(_, fields)| {
-                    fields
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.clone()))
-                        .collect()
-                })
-                .collect();
+                .map(|(_, fields)| loro_fields(fields))
+                .collect::<Result<_, LiteError>>()?;
             let rows: Vec<(&str, CrdtUnitWrite<'_>)> = docs
                 .iter()
                 .zip(borrowed_fields.iter())
@@ -172,11 +167,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-/// The Loro form of a COPY FROM JSON value. The JSON value reads as a
-/// `nodedb_types::Value` first, so an integer past `i64` stays an exact
-/// number, and it enters Loro through the shared encoding.
-fn json_to_loro(v: &serde_json::Value) -> Result<loro::LoroValue, LiteError> {
-    value_to_loro(&nodedb_types::Value::from(v.clone()))
+/// The fields of a COPY FROM JSON object, its `id` left out. Each value
+/// reads as a `nodedb_types::Value`, so an integer past `i64` stays an exact
+/// number. A JSON value that is not an object has no field.
+fn json_fields(object: serde_json::Value) -> HashMap<String, Value> {
+    let serde_json::Value::Object(map) = object else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter(|(name, _)| name != "id")
+        .map(|(name, value)| (name, Value::from(value)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -184,15 +185,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_to_loro_roundtrip() {
+    fn json_fields_keep_every_field_but_the_id() {
         let json = serde_json::json!({
+            "id": "a",
             "name": "Alice",
             "age": 30,
             "active": true,
             "score": 99.5,
             "tags": ["a", "b"]
         });
-        let loro = json_to_loro(&json).expect("encode");
-        assert!(matches!(loro, loro::LoroValue::Map(_)));
+        let fields = json_fields(json);
+        assert_eq!(fields.len(), 5);
+        assert!(!fields.contains_key("id"));
+        assert_eq!(fields.get("age"), Some(&Value::Integer(30)));
+        let prepared = PreparedFields::derived(fields);
+        let loro = loro_fields(&prepared).expect("encode");
+        assert_eq!(loro.len(), 5);
     }
 }

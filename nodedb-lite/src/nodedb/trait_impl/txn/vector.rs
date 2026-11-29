@@ -24,6 +24,7 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_fields;
+use crate::query::document_ops::field_rules::PreparedFields;
 use crate::query::txn::block::BlockState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::query::vector_source::{outbound_delete, outbound_insert};
@@ -83,8 +84,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // before any write.
         check_insert_widths(&self.vector_state, &index_key, [embedding.len()]).await?;
         let primary = primary_config(self, &index_key).await?;
+        // Vector metadata merges onto the row as a vector sidecar.
+        let metadata = metadata.map(|meta| PreparedFields::derived(meta.fields));
         let metadata_fields = match &metadata {
-            Some(meta) => loro_fields(&meta.fields)?,
+            Some(meta) => loro_fields(meta)?,
             None => Vec::new(),
         };
         let dim = i64::try_from(embedding.len()).map_err(|_| {

@@ -8,7 +8,7 @@ use super::request::DocumentTarget;
 use crate::engine::strict::key::StrictKey;
 use nodedb_crs::CrsContext;
 use nodedb_query::expr::SqlExpr;
-use nodedb_sql::types::{ColumnInfo, SqlValue};
+use nodedb_sql::types::ColumnInfo;
 use nodedb_types::Value;
 use nodedb_types::columnar::{ColumnDef, StrictSchema};
 
@@ -58,7 +58,11 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
         columns: &[ColumnDef],
     ) -> Result<Self, LiteError> {
         let defaults = ColumnarDefaults::new(engine, columns)?;
-        let (infos, _) = crate::query::catalog_columns::columns_from_column_defs(columns);
+        let (mut infos, _) = crate::query::catalog_columns::columns_from_column_defs(columns);
+        // A key cell meets the same rule as any other cell before it is encoded.
+        for info in &mut infos {
+            info.is_primary_key = false;
+        }
         let mut remaining = Vec::new();
         for column in columns {
             if let Some(text) = &column.generated_expr {
@@ -220,25 +224,10 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
                 detail: format!("unknown declared column '{name}'"),
             });
         };
-        let literal = match &value {
-            Value::Null => SqlValue::Null,
-            Value::Integer(value) => SqlValue::Int(*value),
-            Value::Float(value) => SqlValue::Float(*value),
-            Value::Decimal(value) => SqlValue::Decimal(*value),
-            Value::String(value) => SqlValue::String(value.clone()),
-            Value::Bool(value) => SqlValue::Bool(*value),
-            Value::Bytes(value) => SqlValue::Bytes(value.clone()),
-            Value::Uuid(value) => SqlValue::Uuid(value.clone()),
-            Value::Duration(value) => SqlValue::Duration(*value),
-            Value::NaiveDateTime(value) => SqlValue::Timestamp(*value),
-            Value::DateTime(value) => SqlValue::Timestamptz(*value),
-            _ => return Ok(value),
-        };
-        let mut info = self.infos[index].clone();
-        info.is_primary_key = false;
-        let literal =
-            nodedb_sql::planner::declared_type_coerce::coerce_write_literal(&info, literal)?;
-        crate::query::coerce::coerce_sql_value(&literal, &column.column_type)
+        let info = self.infos.get(index).ok_or_else(|| LiteError::Corrupted {
+            detail: format!("declared column '{name}' has no column metadata"),
+        })?;
+        crate::query::declared_value::coerce_declared_value(info, &column.column_type, value)
     }
 }
 

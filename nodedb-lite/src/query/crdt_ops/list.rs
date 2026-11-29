@@ -14,6 +14,7 @@ use crate::engine::crdt::engine::CrdtListEdit;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::nodedb::convert::owned_loro_fields;
+use crate::query::document_ops::field_rules::PreparedFields;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -86,7 +87,8 @@ pub(crate) async fn handle_list_insert_admitted<S: StorageEngine>(
     index: usize,
     fields: &HashMap<String, Value>,
 ) -> Result<QueryResult, LiteError> {
-    let fields = owned_loro_fields(fields)?;
+    // A list block is nested inside a row, not a row's declared fields.
+    let fields = owned_loro_fields(&PreparedFields::derived_ref(fields))?;
     let edit = CrdtListEdit::Insert {
         list_path,
         index,

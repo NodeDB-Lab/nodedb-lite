@@ -194,6 +194,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
+        self.forget_field_rules(name)?;
 
         // Also register the collection name in the CRDT engine so the SQL
         // catalog can resolve it immediately for SELECT queries, even before

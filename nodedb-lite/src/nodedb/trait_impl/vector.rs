@@ -24,6 +24,7 @@ use crate::engine::vector::search::{
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_fields;
+use crate::query::document_ops::field_rules::PreparedFields;
 use crate::query::vector_source::{VectorChange, VectorSourceCommit};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::query::vector_source::{outbound_delete, outbound_insert};
@@ -274,9 +275,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // A vector of another width than the collection's index, loaded back
             // if it was evicted, is refused before any write.
             check_insert_widths(&self.vector_state, &index_key, [embedding.len()]).await?;
-            // Metadata that does not encode is refused before any write.
+            // Metadata that does not encode is refused before any write. It
+            // merges onto the row as a vector sidecar.
+            let metadata = metadata.map(|meta| PreparedFields::derived(meta.fields));
             let metadata_fields = match &metadata {
-                Some(meta) => loro_fields(&meta.fields)?,
+                Some(meta) => loro_fields(meta)?,
                 None => Vec::new(),
             };
             let dim = i64::try_from(embedding.len()).map_err(|_| {

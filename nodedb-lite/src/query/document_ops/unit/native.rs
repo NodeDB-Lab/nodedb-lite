@@ -2,6 +2,9 @@
 
 //! Private native document mutations for one collection statement.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use nodedb_types::{Namespace, Value, result::QueryResult};
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
@@ -11,13 +14,15 @@ use crate::query::assignments::{resolve_updates, resolve_updates_with_excluded};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use nodedb_physical::physical_plan::ValidTimeChange;
+use nodedb_physical::physical_plan::{UpdateValue, ValidTimeChange};
 
+use super::super::field_rules::{FieldScope, SchemalessFieldRules, apply_field_rules};
 use super::super::history_writes::HistoryWrite;
 use super::super::policy::{DocumentWritePolicy, native_public_row};
 use super::super::returning::prepare_result;
 use super::super::row_valid_time::RowValidTimes;
-use super::materialize::{decode_fields, protect_primary_key};
+use super::materialize::decode_fields;
+use super::native_identity::{declared_key_identity, declared_primary_key, protect_assigned_key};
 use super::request::{DocumentMutation, DocumentTarget, DocumentWriteOptions};
 use crate::query::txn::block::BlockState;
 
@@ -83,11 +88,12 @@ pub(super) async fn execute<S: StorageEngine>(
     Ok(staged.result)
 }
 
-/// The identity rules of one native collection.
+/// The identity and field rules of one native collection.
 struct NativeTarget<'c> {
     collection: &'c str,
     declared_crdt: bool,
     primary_key: String,
+    rules: Arc<SchemalessFieldRules>,
 }
 
 impl<'c> NativeTarget<'c> {
@@ -95,6 +101,7 @@ impl<'c> NativeTarget<'c> {
         engine: &LiteQueryEngine<S>,
         collection: &'c str,
     ) -> Result<Self, LiteError> {
+        let generation = engine.field_rules_generation()?;
         let metadata = engine
             .storage
             .get(
@@ -117,10 +124,12 @@ impl<'c> NativeTarget<'c> {
         let declared_crdt = metadata.as_ref().is_some_and(|meta| meta.crdt);
         let primary_key =
             declared_primary_key(collection, metadata.as_ref())?.unwrap_or_else(|| "id".into());
+        let rules = engine.field_rules_of(collection, generation, metadata.as_ref())?;
         Ok(Self {
             collection,
             declared_crdt,
             primary_key,
+            rules,
         })
     }
 }
@@ -149,9 +158,11 @@ async fn stage<S: StorageEngine>(
         collection,
         declared_crdt,
         primary_key,
+        rules,
     } = target;
     let (collection, declared_crdt, primary_key) =
         (*collection, *declared_crdt, primary_key.clone());
+    let rules = rules.as_ref();
     let mut projected = Vec::new();
     let mut changed_ids = Vec::new();
     let crs = engine.crs_context();
@@ -208,10 +219,15 @@ async fn stage<S: StorageEngine>(
             DocumentMutation::Put {
                 body, valid_time, ..
             } => (
-                row_fields
-                    .take()
-                    .map(Ok)
-                    .unwrap_or_else(|| decode_fields(&body))?,
+                apply_field_rules(
+                    rules,
+                    None,
+                    row_fields
+                        .take()
+                        .map(Ok)
+                        .unwrap_or_else(|| decode_fields(&body))?,
+                    FieldScope::Document,
+                )?,
                 true,
                 valid_time,
             ),
@@ -231,10 +247,15 @@ async fn stage<S: StorageEngine>(
                     });
                 }
                 (
-                    row_fields
-                        .take()
-                        .map(Ok)
-                        .unwrap_or_else(|| decode_fields(&body))?,
+                    apply_field_rules(
+                        rules,
+                        None,
+                        row_fields
+                            .take()
+                            .map(Ok)
+                            .unwrap_or_else(|| decode_fields(&body))?,
+                        FieldScope::Document,
+                    )?,
                     true,
                     valid_time,
                 )
@@ -263,7 +284,9 @@ async fn stage<S: StorageEngine>(
                     let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
                     let valid_change = valid_time.on_conflict(assigns);
                     if on_conflict_updates.is_empty() {
-                        (incoming, declared_crdt, valid_change)
+                        let prepared =
+                            apply_field_rules(rules, None, incoming, FieldScope::Document)?;
+                        (prepared, declared_crdt, valid_change)
                     } else {
                         if primary_key == "id" {
                             incoming
@@ -278,7 +301,14 @@ async fn stage<S: StorageEngine>(
                             &crs,
                         )?;
                         protect_assigned_key(collection, &primary_key, &resolved, &current)?;
-                        (resolved, false, valid_change)
+                        let names = assigned_names(rules, &on_conflict_updates);
+                        let prepared = apply_field_rules(
+                            rules,
+                            object_fields(&current),
+                            resolved,
+                            FieldScope::Assigned(&names),
+                        )?;
+                        (prepared, false, valid_change)
                     }
                 } else {
                     // An absent key stores the row's interval, or all time.
@@ -286,7 +316,8 @@ async fn stage<S: StorageEngine>(
                         .row
                         .map(ValidTimeChange::replace_with)
                         .unwrap_or_default();
-                    (incoming, true, valid_change)
+                    let prepared = apply_field_rules(rules, None, incoming, FieldScope::Document)?;
+                    (prepared, true, valid_change)
                 }
             }
             DocumentMutation::Update {
@@ -300,7 +331,14 @@ async fn stage<S: StorageEngine>(
                 let current = native_public_row(&id, previous)?;
                 let resolved = resolve_updates(&updates, &current, &crs)?;
                 protect_assigned_key(collection, &primary_key, &resolved, &current)?;
-                (resolved, false, valid_time)
+                let names = assigned_names(rules, &updates);
+                let prepared = apply_field_rules(
+                    rules,
+                    object_fields(&current),
+                    resolved,
+                    FieldScope::Assigned(&names),
+                )?;
+                (prepared, false, valid_time)
             }
             DocumentMutation::Delete { .. } => {
                 let Some(previous) = previous else {
@@ -354,126 +392,20 @@ async fn stage<S: StorageEngine>(
     })
 }
 
-fn protect_assigned_key(
-    collection: &str,
-    field: &str,
-    assigned: &std::collections::HashMap<String, Value>,
-    current: &Value,
-) -> Result<(), LiteError> {
-    let Some(proposed) = assigned.get(field) else {
-        return Ok(());
-    };
-    let existing = current.get(field).ok_or_else(|| LiteError::Corrupted {
-        detail: format!("native row in '{collection}' omits declared primary-key column '{field}'"),
-    })?;
-    if field == "id" {
-        return protect_primary_key(collection, field, proposed, existing);
+/// The names an assignment list assigns. Empty when `rules` judge no field,
+/// so a collection with no declared column allocates nothing.
+fn assigned_names(rules: &SchemalessFieldRules, updates: &[(String, UpdateValue)]) -> Vec<String> {
+    if rules.is_empty() {
+        return Vec::new();
     }
-    if declared_key_identity(collection, field, proposed)?
-        != declared_key_identity(collection, field, existing)?
-    {
-        return Err(LiteError::BadRequest {
-            detail: format!("primary-key column '{field}' in '{collection}' cannot change"),
-        });
-    }
-    Ok(())
+    updates.iter().map(|(name, _)| name.clone()).collect()
 }
 
-fn declared_primary_key(
-    collection: &str,
-    metadata: Option<&crate::nodedb::CollectionMeta>,
-) -> Result<Option<String>, LiteError> {
-    let Some(metadata) = metadata else {
-        return Ok(None);
-    };
-    if let Some(json) = metadata.descriptor_json.as_deref() {
-        let descriptor: nodedb_types::sync::wire::CollectionDescriptor =
-            sonic_rs::from_str(json).map_err(|error| LiteError::Corrupted {
-                detail: format!("collection descriptor for '{collection}' is invalid: {error}"),
-            })?;
-        // A native document write keys a row by one column.
-        match descriptor.declared_primary_key.as_slice() {
-            [] => {}
-            [key] => return Ok(Some(key.clone())),
-            keys => {
-                return Err(LiteError::Unsupported {
-                    detail: format!(
-                        "native collection '{collection}' declares a composite PRIMARY KEY ({}); \
-                         a native document write keys a row by one column",
-                        keys.join(", ")
-                    ),
-                });
-            }
-        }
-        if let nodedb_types::collection::CollectionType::Document(
-            nodedb_types::columnar::DocumentMode::Strict(schema),
-        ) = descriptor.collection_type
-        {
-            return schema_primary_key(collection, &schema);
-        }
-    }
-    if metadata.collection_type == "document_strict"
-        && let Some(json) = metadata.config_json.as_deref()
-    {
-        let schema: nodedb_types::columnar::StrictSchema =
-            sonic_rs::from_str(json).map_err(|error| LiteError::Corrupted {
-                detail: format!("native strict schema for '{collection}' is invalid: {error}"),
-            })?;
-        return schema_primary_key(collection, &schema);
-    }
-    Ok(None)
-}
-
-fn schema_primary_key(
-    collection: &str,
-    schema: &nodedb_types::columnar::StrictSchema,
-) -> Result<Option<String>, LiteError> {
-    let keys: Vec<_> = schema
-        .columns
-        .iter()
-        .filter(|column| column.primary_key)
-        .collect();
-    match keys.as_slice() {
-        [] => Ok(None),
-        [column] => Ok(Some(column.name.clone())),
-        _ => Err(LiteError::BadRequest {
-            detail: format!(
-                "native collection '{collection}' requires an explicit declared document primary-key field"
-            ),
-        }),
-    }
-}
-
-fn declared_key_identity(
-    collection: &str,
-    field: &str,
-    value: &Value,
-) -> Result<String, LiteError> {
-    match value {
-        Value::String(_)
-        | Value::Integer(_)
-        | Value::Float(_)
-        | Value::Bool(_)
-        | Value::Uuid(_) => Ok(crate::query::value_utils::value_to_string(value)),
-        Value::Decimal(value) => Ok(crate::query::coerce::sql_value_to_string(
-            &nodedb_sql::types::SqlValue::Decimal(*value),
-        )),
-        Value::DateTime(value) => Ok(crate::query::coerce::sql_value_to_string(
-            &nodedb_sql::types::SqlValue::Timestamptz(*value),
-        )),
-        Value::NaiveDateTime(value) => Ok(crate::query::coerce::sql_value_to_string(
-            &nodedb_sql::types::SqlValue::Timestamp(*value),
-        )),
-        Value::Null => Err(LiteError::BadRequest {
-            detail: format!(
-                "declared primary-key column '{field}' in '{collection}' cannot be NULL"
-            ),
-        }),
-        _ => Err(LiteError::BadRequest {
-            detail: format!(
-                "declared primary-key column '{field}' in '{collection}' has no native scalar document identity; supply a scalar key"
-            ),
-        }),
+/// The fields of a public row object.
+fn object_fields(row: &Value) -> Option<&HashMap<String, Value>> {
+    match row {
+        Value::Object(fields) => Some(fields),
+        _ => None,
     }
 }
 

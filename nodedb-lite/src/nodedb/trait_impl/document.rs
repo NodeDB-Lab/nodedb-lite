@@ -87,14 +87,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             let mut history =
                 HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
-            let fields = loro_fields(&doc.fields)?;
+            let prepared = self
+                .query_engine
+                .prepare_document(collection, doc.fields)
+                .await?;
+            let fields = loro_fields(&prepared)?;
             {
                 let mut crdt = self.crdt.lock_or_recover();
                 history.apply_with_sync(
                     &mut crdt,
                     collection,
                     &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
-                    self.should_sync_doc(collection, &doc.fields),
+                    self.should_sync_doc(collection, prepared.fields()),
                 )?;
             }
             // The put replaces the whole document, so the row is valid for all time.
@@ -249,7 +253,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             };
             let mut history =
                 HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
-            let fields = loro_fields(&doc.fields)?;
+            let prepared = self
+                .query_engine
+                .prepare_document(collection, doc.fields)
+                .await?;
+            let fields = loro_fields(&prepared)?;
             {
                 // The outbound delta carries the interval, since a CRDT row
                 // body never holds valid time.
@@ -258,7 +266,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     &mut crdt,
                     collection,
                     &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
-                    self.should_sync_doc(collection, &doc.fields),
+                    self.should_sync_doc(collection, prepared.fields()),
                     interval,
                 )?;
             }

@@ -51,8 +51,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .batch_write(&ops)
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
-
-        Ok(())
+        self.forget_field_rules(name)
     }
 
     /// Remove a typed-engine collection's persisted `CollectionMeta` on drop,
@@ -65,7 +64,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .batch_write(&collection_meta_deletes(name))
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
-        Ok(())
+        self.forget_field_rules(name)
     }
 }
 

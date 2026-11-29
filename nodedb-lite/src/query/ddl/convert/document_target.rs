@@ -201,6 +201,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             ))
             .execute()
             .await?;
+        self.forget_field_rules(name)?;
         Ok(stamp)
     }
 }

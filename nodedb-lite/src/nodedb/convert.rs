@@ -15,27 +15,32 @@ use nodedb_types::document::Document;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
+use crate::query::document_ops::field_rules::PreparedFields;
 
 /// The Loro form of `v`.
 pub(crate) fn value_to_loro(v: &Value) -> Result<LoroValue, LiteError> {
     nodedb_crdt::loro_value::value_to_loro(v).map_err(LiteError::from)
 }
 
-/// The Loro form of each `(name, value)` field, in iteration order.
+/// The Loro form of each field of `fields`, in iteration order.
+///
+/// Only a field set the schemaless field rules judged converts, so every
+/// stored document field met its declared type.
 pub(crate) fn loro_fields<'a>(
-    fields: impl IntoIterator<Item = (&'a String, &'a Value)>,
+    fields: &'a PreparedFields<'_>,
 ) -> Result<Vec<(&'a str, LoroValue)>, LiteError> {
     fields
-        .into_iter()
+        .fields()
+        .iter()
         .map(|(name, value)| Ok((name.as_str(), value_to_loro(value)?)))
         .collect()
 }
 
 /// The Loro form of each field of `fields`, keyed by an owned name.
 pub(crate) fn owned_loro_fields(
-    fields: &HashMap<String, Value>,
+    fields: &PreparedFields<'_>,
 ) -> Result<Vec<(String, LoroValue)>, LiteError> {
-    Ok(nodedb_crdt::loro_value::fields_to_loro_map(fields)
+    Ok(nodedb_crdt::loro_value::fields_to_loro_map(fields.fields())
         .map_err(LiteError::from)?
         .into_iter()
         .collect())

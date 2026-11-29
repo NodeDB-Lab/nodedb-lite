@@ -99,14 +99,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 check_insert_widths(&self.vector_state, key, list.iter().copied()).await?;
             }
 
-            let mut resolved: Vec<ResolvedBatchItem<'_>> = Vec::with_capacity(items.len());
+            let mut prepared = Vec::with_capacity(items.len());
             for item in items {
+                prepared.push(
+                    self.query_engine
+                        .prepare_document_ref(item.doc_collection, &item.doc.fields)
+                        .await?,
+                );
+            }
+            let mut resolved: Vec<ResolvedBatchItem<'_>> = Vec::with_capacity(items.len());
+            for (item, fields) in items.iter().zip(&prepared) {
                 let doc_id = if item.doc.id.is_empty() {
                     nodedb_types::id_gen::uuid_v7()
                 } else {
                     item.doc.id.clone()
                 };
-                let doc_fields = loro_fields(&item.doc.fields)?;
+                let doc_fields = loro_fields(fields)?;
                 let vector_fields = match nonempty_embedding(item) {
                     Some(emb) => {
                         let dim = i64::try_from(emb.len()).map_err(|_| {

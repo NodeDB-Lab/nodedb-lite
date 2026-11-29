@@ -85,6 +85,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
+        self.forget_field_rules(name)?;
 
         let ttl_info = match &config.ttl {
             Some(nodedb_types::KvTtlPolicy::FixedDuration { duration_ms }) => {

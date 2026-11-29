@@ -83,6 +83,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             )
             .await;
         drop(lease);
-        dropped
+        dropped?;
+        self.forget_field_rules(name)
     }
 }

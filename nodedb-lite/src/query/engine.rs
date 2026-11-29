@@ -73,6 +73,8 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     /// The user-defined CRSs every expression and filter evaluation resolves
     /// against. The owning `NodeDbLite` reads the same catalog.
     pub(crate) crs: Arc<CrsCatalog>,
+    /// The compiled field rules of each schemaless collection a write reached.
+    pub(in crate::query) field_rule_cache: Arc<super::document_ops::field_rules::FieldRulesCache>,
     /// Durable outbound queue for FTS sync — `None` when sync is disabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fts_outbound: Option<Arc<crate::sync::FtsOutbound<S>>>,
@@ -157,6 +159,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             kv_local: params.kv_local,
             indexes,
             crs,
+            field_rule_cache: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             fts_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]

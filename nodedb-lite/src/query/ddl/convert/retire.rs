@@ -172,6 +172,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .with_publication((vector_sources, (sparse, dropped)))
             .execute()
             .await?;
+        self.forget_field_rules(name)?;
         Ok(ordinal)
     }
 

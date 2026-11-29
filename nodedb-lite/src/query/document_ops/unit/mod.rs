@@ -3,6 +3,7 @@
 mod dispatch;
 mod materialize;
 mod native;
+mod native_identity;
 mod request;
 mod strict;
 mod strict_block;
