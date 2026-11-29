@@ -10,9 +10,10 @@ use nodedb_lite::LiteError;
 use nodedb_lite::engine::crdt::engine::PendingDelta;
 use nodedb_lite::nodedb::CollectionMeta;
 use nodedb_lite::sync::array::PendingArrayOp;
+use nodedb_lite::sync::outbound::columnar::PendingColumnarEntry;
 use nodedb_lite::sync::{
-    PendingColumnarBatch, PendingKvWrite, PendingSpatialDelete, PendingSpatialInsert,
-    PendingTimeseriesBatch, SyncCatchUpDelegate, SyncDelegate,
+    PendingKvWrite, PendingSpatialDelete, PendingSpatialInsert, PendingTimeseriesBatch,
+    SyncCatchUpDelegate, SyncDelegate,
 };
 
 pub struct MockDelegate {
@@ -419,20 +420,21 @@ impl SyncDelegate for MockDelegate {
 
     async fn pending_columnar_batches(
         &self,
-    ) -> Result<Vec<(Vec<u8>, PendingColumnarBatch)>, LiteError> {
+    ) -> Result<Vec<(Vec<u8>, PendingColumnarEntry)>, LiteError> {
         Ok(Vec::new())
     }
     async fn stamp_columnar_batch(
         &self,
         _key: &[u8],
-        batch: &mut PendingColumnarBatch,
+        _batch: &mut PendingColumnarEntry,
     ) -> Result<bool, LiteError> {
-        batch.seq = 1;
+        // The mock holds no pending columnar entries, so the transport never
+        // stamps one.
         Ok(true)
     }
     async fn mark_columnar_batch_in_flight(
         &self,
-        _batch: &PendingColumnarBatch,
+        _batch: &PendingColumnarEntry,
     ) -> Result<(), LiteError> {
         Ok(())
     }

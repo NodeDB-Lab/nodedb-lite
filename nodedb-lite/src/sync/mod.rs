@@ -29,9 +29,10 @@ pub use delegate_catch_up::SyncCatchUpDelegate;
 pub use flow_control::{FlowControlConfig, FlowController, SyncMetrics, SyncMetricsSnapshot};
 pub use outbound::{
     ColumnarOutbound, DurableOutboundQueue, FtsOutbound, FtsPreparedBatch, KvOutbound,
-    PendingColumnarBatch, PendingFtsDelete, PendingFtsIndex, PendingFtsOperation, PendingKvOp,
-    PendingKvWrite, PendingSpatialDelete, PendingSpatialInsert, PendingTimeseriesBatch,
-    PendingVectorDelete, PendingVectorInsert, SpatialOutbound, TimeseriesOutbound, VectorOutbound,
+    PendingColumnarBatch, PendingColumnarDelete, PendingColumnarDeleteOp, PendingColumnarEntry,
+    PendingFtsDelete, PendingFtsIndex, PendingFtsOperation, PendingKvOp, PendingKvWrite,
+    PendingSpatialDelete, PendingSpatialInsert, PendingTimeseriesBatch, PendingVectorDelete,
+    PendingVectorInsert, SpatialOutbound, TimeseriesOutbound, VectorOutbound,
 };
 pub use shapes::ShapeManager;
 pub use stream_seq::StreamSeqTracker;

@@ -46,13 +46,13 @@ async fn columnar_nested_objects_reopen_stamp_correlate_and_retire() {
     for (key, batch) in &batches {
         assert_eq!(
             queue.stamp(&tracker, key, batch).await.unwrap(),
-            PendingStamp::Ready(batch.seq)
+            PendingStamp::Ready(batch.seq())
         );
         queue.mark_in_flight(batch).await.unwrap();
     }
     for (_, batch) in batches {
         queue
-            .retire_applied(&tracker, batch.batch_id, &batch.collection, batch.seq)
+            .retire_applied(&tracker, batch.batch_id(), batch.collection(), batch.seq())
             .await
             .unwrap();
     }

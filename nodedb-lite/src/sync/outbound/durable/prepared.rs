@@ -21,6 +21,9 @@ pub struct PreparedQueueBatch<S: StorageEngine> {
     prior_high_water: u64,
     next_high_water: u64,
     next_count: u64,
+    /// The first key a removal batch deletes. After a write error its
+    /// absence shows the batch committed. `None` for an allocation.
+    removal_probe: Option<Vec<u8>>,
     armed: bool,
 }
 impl<S: StorageEngine> DurableOutboundQueue<S> {
@@ -119,6 +122,43 @@ impl<S: StorageEngine> DurableOutboundQueue<S> {
             prior_high_water,
             next_high_water,
             next_count: current_count + count as u64,
+            removal_probe: None,
+            armed: false,
+        })
+    }
+
+    /// Prepare the deletion of the entries at `keys` under `lease`, this
+    /// queue's IO lease. The high water stays. The count drops by one per
+    /// key once the batch publishes.
+    pub(super) fn prepare_removal_leased(
+        &self,
+        lease: OwnedMutexGuard<()>,
+        keys: Vec<Vec<u8>>,
+    ) -> Result<PreparedQueueBatch<S>, LiteError> {
+        let (high_water, current_count) = {
+            let state = self.shared.state.lock_or_recover();
+            (state.high_water, state.count)
+        };
+        let next_count = current_count
+            .checked_sub(keys.len() as u64)
+            .ok_or_else(|| invalid("outbound count is below the entries staged for removal"))?;
+        let removal_probe = keys.first().cloned();
+        let writes = keys
+            .into_iter()
+            .map(|key| WriteOp::Delete {
+                ns: self.namespace,
+                key,
+            })
+            .collect();
+        Ok(PreparedQueueBatch {
+            queue: self.clone(),
+            _lease: lease,
+            writes,
+            metadata_key: codec::high_water_key(self.namespace)?,
+            prior_high_water: high_water,
+            next_high_water: high_water,
+            next_count,
+            removal_probe,
             armed: false,
         })
     }
@@ -160,22 +200,44 @@ impl<S: StorageEngine> PreparedQueueBatch<S> {
             let outcome = match outcome {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    let actual = self
-                        .queue
-                        .storage
-                        .get(Namespace::Meta, &self.metadata_key)
-                        .await;
-                    let prior = if self.prior_high_water == 0 {
-                        None
-                    } else {
-                        Some(self.prior_high_water.to_be_bytes().to_vec())
+                    // A removal resolves by its first key: absent means the
+                    // atomic batch committed. An allocation resolves by its
+                    // high water.
+                    let resolved = match self.removal_probe.clone() {
+                        Some(probe) => {
+                            match self.queue.storage.get(self.queue.namespace, &probe).await {
+                                Ok(None) => Ok(Ok(())),
+                                Ok(Some(_)) => Ok(Err(error)),
+                                actual => Err((error, format!("{actual:?}"))),
+                            }
+                        }
+                        None => {
+                            let actual = self
+                                .queue
+                                .storage
+                                .get(Namespace::Meta, &self.metadata_key)
+                                .await;
+                            let prior = if self.prior_high_water == 0 {
+                                None
+                            } else {
+                                Some(self.prior_high_water.to_be_bytes().to_vec())
+                            };
+                            match actual {
+                                Ok(Some(actual))
+                                    if actual == self.next_high_water.to_be_bytes() =>
+                                {
+                                    Ok(Ok(()))
+                                }
+                                Ok(actual) if actual == prior => Ok(Err(error)),
+                                actual => Err((error, format!("{actual:?}"))),
+                            }
+                        }
                     };
-                    match actual {
-                        Ok(Some(actual)) if actual == self.next_high_water.to_be_bytes() => Ok(()),
-                        Ok(actual) if actual == prior => Err(error),
-                        actual => {
+                    match resolved {
+                        Ok(outcome) => outcome,
+                        Err((error, actual)) => {
                             self.fence_unknown();
-                            let _ = send.send(Err(LiteError::Storage { detail: format!("outbound allocation outcome unresolved after {error}: {actual:?}: close and reopen before writing or syncing") }));
+                            let _ = send.send(Err(LiteError::Storage { detail: format!("outbound batch outcome unresolved after {error}: {actual}: close and reopen before writing or syncing") }));
                             self.queue.closed().await;
                             self.abandon();
                             return;

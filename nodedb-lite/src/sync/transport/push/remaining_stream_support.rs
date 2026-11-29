@@ -1,6 +1,8 @@
 use super::*;
 use futures::Sink;
-use nodedb_types::sync::wire::{ColumnarInsertMsg, KvPushMsg, TimeseriesPushMsg};
+use nodedb_types::sync::wire::{
+    ColumnarDeleteMsg, ColumnarInsertMsg, KvPushMsg, TimeseriesPushMsg,
+};
 use std::{
     future::Future,
     pin::Pin,
@@ -43,6 +45,11 @@ impl Sink<Message> for RecordingSink {
         let identity = match frame.msg_type {
             SyncMessageType::ColumnarInsert => {
                 let msg: ColumnarInsertMsg = frame.decode_body().ok_or("invalid columnar frame")?;
+                Some((0, msg.batch_id, msg.collection, msg.seq))
+            }
+            SyncMessageType::ColumnarDelete => {
+                let msg: ColumnarDeleteMsg =
+                    frame.decode_body().ok_or("invalid columnar delete frame")?;
                 Some((0, msg.batch_id, msg.collection, msg.seq))
             }
             SyncMessageType::TimeseriesPush => {

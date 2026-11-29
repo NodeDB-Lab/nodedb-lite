@@ -8,6 +8,7 @@ use crate::sync::{
     },
 };
 use crate::{LiteConfig, NodeDbLite, PagedbStorageMem};
+use nodedb_client::NodeDb;
 use nodedb_types::{
     Namespace,
     sync::wire::{EngineKind, stream_id_for},
@@ -199,7 +200,7 @@ async fn sequence_storage_error_stops_at_the_first_pending_entry() {
             .await
             .unwrap()
             .iter()
-            .all(|(_, batch)| batch.seq == 0)
+            .all(|(_, batch)| PendingPayload::seq(batch) == 0)
     );
     assert!(push(&client, &delegate, &sink).await.is_continue());
     delegate.clear_engine_in_flight().await;
@@ -207,7 +208,7 @@ async fn sequence_storage_error_stops_at_the_first_pending_entry() {
     assert_eq!(
         pending
             .iter()
-            .map(|(_, batch)| batch.seq)
+            .map(|(_, batch)| PendingPayload::seq(batch))
             .collect::<Vec<_>>(),
         [1, 2]
     );
@@ -278,9 +279,11 @@ async fn unresolved_ack_retains_correlation_and_requires_reopen_to_recover() {
         .await
         .unwrap()
         .unwrap();
-    let original =
-        zerompk::from_msgpack::<crate::sync::outbound::columnar::PendingColumnarBatch>(&payload)
-            .unwrap();
+    let PendingColumnarEntry::Insert(original) =
+        <PendingColumnarEntry as PendingPayload>::decode(&payload).unwrap()
+    else {
+        panic!("the durable entry is an insert");
+    };
     assert_eq!(
         (
             original.batch_id,
@@ -345,7 +348,7 @@ async fn unresolved_ack_retains_correlation_and_requires_reopen_to_recover() {
         .await
         .unwrap();
     let (key, batch) = reopened.drain_batch(1).await.unwrap().remove(0);
-    assert_eq!(batch.batch_id, 2);
+    assert_eq!(PendingPayload::batch_id(&batch), 2);
     assert_eq!(
         reopened.stamp(&tracker, &key, &batch).await.unwrap(),
         crate::sync::stream_seq::PendingStamp::Ready(2)
@@ -395,6 +398,167 @@ async fn stream_sequence_assignment_returns_storage_errors() {
             .await
             .unwrap(),
         1
+    );
+    db.shutdown().await;
+}
+
+/// Run one SQL statement on Lite and panic with the statement on error.
+async fn sql<S: StorageEngine>(db: &NodeDbLite<S>, statement: &str) {
+    db.execute_sql(statement, &[])
+        .await
+        .unwrap_or_else(|error| panic!("{statement}: {error}"));
+}
+
+/// A Lite columnar collection `cols` keyed by `id`, with rows 1 and 2.
+async fn columnar_with_two_rows<S: StorageEngine>(db: &NodeDbLite<S>) {
+    sql(
+        db,
+        "CREATE COLLECTION cols (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR) \
+         WITH storage = 'columnar'",
+    )
+    .await;
+    sql(db, "INSERT INTO cols (id, label) VALUES (1, 'one')").await;
+    sql(db, "INSERT INTO cols (id, label) VALUES (2, 'two')").await;
+}
+
+/// Every recorded columnar data frame as (type code, seq), in send order.
+fn columnar_frames(frames: &[SyncFrame]) -> Vec<(u8, u64)> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame.msg_type {
+            SyncMessageType::ColumnarInsert => {
+                let msg: ColumnarInsertMsg = frame.decode_body().unwrap();
+                Some((frame.msg_type as u8, msg.seq))
+            }
+            SyncMessageType::ColumnarDelete => {
+                let msg: ColumnarDeleteMsg = frame.decode_body().unwrap();
+                Some((frame.msg_type as u8, msg.seq))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every recorded `ColumnarDelete` frame body, in send order.
+fn delete_frames(frames: &[SyncFrame]) -> Vec<ColumnarDeleteMsg> {
+    frames
+        .iter()
+        .filter(|frame| frame.msg_type == SyncMessageType::ColumnarDelete)
+        .map(|frame| frame.decode_body().unwrap())
+        .collect()
+}
+
+/// The decoded keys of a `Keys` delete.
+fn delete_keys(msg: &ColumnarDeleteMsg) -> Vec<Value> {
+    let ColumnarDeleteOp::Keys { pks } = &msg.op else {
+        panic!("expected a key delete, got {:?}", msg.op);
+    };
+    pks.iter()
+        .map(|pk| zerompk::from_msgpack::<Value>(pk).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn delete_frame_carries_key_identity_and_shares_the_insert_sequence() {
+    let (db, client, delegate) = fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+    client.load_producer_state(41, 5).await;
+    columnar_with_two_rows(&db).await;
+    sql(&db, "DELETE FROM cols WHERE id = 2").await;
+    let sink = Arc::new(Mutex::new(RecordingSink::new()));
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+
+    let recording = sink.lock().await;
+    assert_eq!(
+        columnar_frames(&recording.frames),
+        [(0xA0, 1), (0xA0, 2), (0xB0, 3)]
+    );
+    let deletes = delete_frames(&recording.frames);
+    assert_eq!(deletes.len(), 1);
+    let delete = &deletes[0];
+    assert_eq!(delete.collection, "cols");
+    assert_eq!(delete.lite_id, delegate.sync_identity().lite_id);
+    assert_eq!((delete.producer_id, delete.epoch, delete.seq), (41, 5, 3));
+    assert_eq!(delete_keys(delete), vec![Value::Integer(2)]);
+    drop(recording);
+
+    delegate.clear_engine_in_flight().await;
+    let pending = delegate.pending_columnar_batches().await.unwrap();
+    let (_, last) = pending.last().unwrap();
+    assert!(matches!(last, PendingColumnarEntry::Delete(_)));
+    assert_eq!(PendingPayload::batch_id(last), delete.batch_id);
+    assert_eq!(PendingPayload::seq(last), 3);
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn composite_key_delete_sends_every_key_column_as_one_array() {
+    let (db, client, delegate) = fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+    sql(
+        &db,
+        "CREATE COLLECTION cck (region TEXT PRIMARY KEY, id INT PRIMARY KEY, x INT) \
+         WITH (engine='columnar')",
+    )
+    .await;
+    sql(
+        &db,
+        "INSERT INTO cck (region, id, x) VALUES ('eu', 1, 10), ('eu', 2, 20)",
+    )
+    .await;
+    sql(&db, "DELETE FROM cck WHERE region = 'eu' AND id = 1").await;
+    let sink = Arc::new(Mutex::new(RecordingSink::new()));
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+
+    let deletes = delete_frames(&sink.lock().await.frames);
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].collection, "cck");
+    assert_eq!(
+        delete_keys(&deletes[0]),
+        vec![Value::Array(vec![
+            Value::String("eu".into()),
+            Value::Integer(1)
+        ])]
+    );
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn truncate_sends_a_truncate_frame_after_the_inserts() {
+    let (db, client, delegate) = fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+    columnar_with_two_rows(&db).await;
+    sql(&db, "TRUNCATE cols").await;
+    let sink = Arc::new(Mutex::new(RecordingSink::new()));
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+
+    let recording = sink.lock().await;
+    assert_eq!(
+        columnar_frames(&recording.frames),
+        [(0xA0, 1), (0xA0, 2), (0xB0, 3)]
+    );
+    let deletes = delete_frames(&recording.frames);
+    assert_eq!(deletes[0].op, ColumnarDeleteOp::Truncate);
+    assert_eq!(deletes[0].collection, "cols");
+    drop(recording);
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn immediate_ack_retires_a_delete_and_the_inserts_before_it() {
+    let (db, client, delegate) = fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+    columnar_with_two_rows(&db).await;
+    sql(&db, "DELETE FROM cols WHERE id = 1").await;
+    let mut recording = RecordingSink::new();
+    recording.acknowledge = Some(delegate.clone());
+    let sink = Arc::new(Mutex::new(recording));
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+    assert_eq!(
+        db.columnar_outbound.as_ref().unwrap().len().await.unwrap(),
+        0
+    );
+    assert_eq!(
+        db.stream_seq
+            .last_acked(stream_id_for(EngineKind::Columnar, "cols"))
+            .await,
+        3
     );
     db.shutdown().await;
 }

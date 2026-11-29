@@ -42,33 +42,28 @@ async fn truncate_admitted<S: StorageEngine>(
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
     let end = TruncateMode::Now.resolve(permit.ordinal_admission());
-    let spatial =
-        crate::query::spatial_ops::writes::prepare_clear(engine, permit, collection).await?;
-    truncate_source(engine, permit, collection, end, spatial).await?;
+    truncate_source(engine, permit, collection, end).await?;
     columnar_ops::writes::clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }
 
 /// Commit both native source snapshots before publishing either candidate.
 ///
-/// `spatial`, the clear of the collection's R-tree entries, and the clear
-/// of its sparse entries commit in the same batch as the columnar rows, or
-/// as the metric samples of a collection with no columnar schema. The one
-/// batch commits under `permit` and publishes the truncate's ordinal.
+/// The clear of the collection's R-tree entries and of its sparse entries
+/// commit in the same batch as the columnar rows and the columnar truncate
+/// entry, or as the metric samples of a collection with no columnar schema.
+/// The one batch commits under `permit` and publishes the truncate's
+/// ordinal.
+///
+/// Fails with `Unsupported` for a truncate that erases the history of a
+/// bitemporal collection with columnar sync attached. The refusal commits
+/// nothing.
 pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
     collection: &str,
     end: TruncateEnd,
-    spatial: crate::query::spatial_ops::writes::PreparedClear<S>,
 ) -> Result<(), LiteError> {
-    let crate::query::spatial_ops::writes::PreparedClear {
-        mutation: mut spatial,
-        queues,
-    } = spatial;
-    // Lite on wasm keeps no spatial outbound queue.
-    #[cfg(target_arch = "wasm32")]
-    drop(queues);
     use crate::engine::sparse_vector::clear::PreparedSparseClear;
     use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
     use crate::storage::source_commit::OwnedPreparedSource;
@@ -83,6 +78,12 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
         PreparedSparseClear::prepare(&engine.sparse_state, engine.storage.as_ref(), &[collection])
             .await?;
     if let Some(schema) = engine.columnar.schema(collection)? {
+        // The leases come in the order a columnar row write takes them: the
+        // collection's preparation lease, the vector lease, the columnar
+        // queue lease, then the spatial queue leases. A block's COMMIT takes
+        // the columnar queue lease before the spatial ones too.
+        let (columnar, _, retired) = engine.columnar.prepare_truncate(collection, end).await?;
+        let _retirement_lease = columnar.retain_lease();
         // Every current row ends, so its vector nodes leave in the batch. The
         // R-tree entries leave with the spatial clear.
         let ended = ended_rows(engine, collection, &schema.columns).await?;
@@ -101,8 +102,6 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
                 ordinal,
             )?
         };
-        let (columnar, _, retired) = engine.columnar.prepare_truncate(collection, end).await?;
-        let _retirement_lease = columnar.retain_lease();
         // The vector lease follows the collection's preparation lease.
         let columnar_ops::writes::VectorParts {
             writes: vector_writes,
@@ -110,6 +109,21 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
             guards,
         } = columnar_ops::writes::RowDerived::vector_parts(&engine.vector_state, derived.vectors)
             .await?;
+        // The truncate entry joins the batch that clears the rows.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut queues = engine
+            .columnar
+            .prepare_outbound(collection, &columnar, &[])
+            .await?;
+        let crate::query::spatial_ops::writes::PreparedClear {
+            mutation: mut spatial,
+            queues: spatial_queues,
+        } = crate::query::spatial_ops::writes::prepare_clear(engine, permit, collection).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        queues.extend(spatial_queues);
+        // Lite on wasm keeps no outbound queue.
+        #[cfg(target_arch = "wasm32")]
+        drop(spatial_queues);
         let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
         writes.extend(columnar.source_writes(collection)?);
         writes.extend(spatial.take_writes()?);
@@ -132,6 +146,13 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
             .await?;
     } else {
         // The metric samples and the spatial and sparse clears commit in one batch.
+        let crate::query::spatial_ops::writes::PreparedClear {
+            mutation: mut spatial,
+            queues,
+        } = crate::query::spatial_ops::writes::prepare_clear(engine, permit, collection).await?;
+        // Lite on wasm keeps no spatial outbound queue.
+        #[cfg(target_arch = "wasm32")]
+        drop(queues);
         engine.fts_state.commits.check_available()?;
         let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
         writes.extend(spatial.take_writes()?);

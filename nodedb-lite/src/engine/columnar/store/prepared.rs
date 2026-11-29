@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use nodedb_columnar::mutation::MutationEngine;
 use nodedb_types::Value;
-#[cfg(not(target_arch = "wasm32"))]
-use nodedb_types::columnar::ColumnarProfile;
 use tokio::sync::OwnedMutexGuard;
 
 use super::checked_insert::insert_rows;
@@ -41,12 +39,20 @@ pub(crate) struct PreparedColumnarSource<S: StorageEngine> {
 pub(crate) struct ColumnarRowEffect {
     pub(crate) ordinal: i64,
     pub(crate) encoded_key: Vec<u8>,
+    /// The row's key: the one key column's value, or a `Value::Array` of
+    /// every key column in schema column order. Only the sync outbound
+    /// reads it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pk: Value,
     pub(crate) values: Option<Vec<Value>>,
 }
 
 pub(crate) struct PreparedColumnarMutation {
     pub(super) effects: Vec<ColumnarRowEffect>,
     pub(in crate::engine::columnar) candidate: CollectionState,
+    /// The candidate truncated the collection. Its effects are the rows
+    /// written after the last truncate.
+    pub(in crate::engine::columnar) truncated: bool,
     live: Arc<Mutex<CollectionState>>,
     _lease: Arc<OwnedMutexGuard<()>>,
     /// The write admission the mutation commits under. `None` for a commit no text admission covers.
@@ -103,6 +109,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         Ok(PreparedColumnarMutation {
             effects: Vec::new(),
             candidate,
+            truncated: false,
             live,
             _lease: Arc::new(lease),
             admission: None,
@@ -214,59 +221,11 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         }
         let mut writes = state_ops(collection, &prepared.candidate)?;
         writes.append(&mut extra);
+        // The outbound entries join the batch that writes the rows.
         #[cfg(not(target_arch = "wasm32"))]
-        let mut queues = Vec::new();
+        let queues = self.prepare_outbound(collection, &prepared, rows).await?;
         #[cfg(target_arch = "wasm32")]
         let _ = rows;
-        #[cfg(not(target_arch = "wasm32"))]
-        if !rows.is_empty() {
-            if matches!(
-                prepared.candidate.profile,
-                ColumnarProfile::Timeseries { .. }
-            ) {
-                if let Some(queue) = &self.timeseries_outbound {
-                    let schema = prepared.candidate.mutation.schema();
-                    let descriptor = crate::nodedb::collection::identity::load_descriptor(
-                        self.storage.as_ref(),
-                        collection,
-                    )
-                    .await?;
-                    let private = descriptor.as_ref().and_then(|descriptor| {
-                        crate::nodedb::collection::identity::private_storage_index(
-                            descriptor, schema,
-                        )
-                    });
-                    let names = schema
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| Some(*index) != private)
-                        .map(|(_, column)| column.name.clone())
-                        .collect();
-                    let public_rows = rows
-                        .iter()
-                        .map(|row| {
-                            row.iter()
-                                .enumerate()
-                                .filter(|(index, _)| Some(*index) != private)
-                                .map(|(_, value)| value.clone())
-                                .collect()
-                        })
-                        .collect();
-                    queues.push(queue.prepare_rows(collection, names, public_rows).await?);
-                }
-            } else if let Some(queue) = &self.outbound {
-                let schema_bytes = zerompk::to_msgpack_vec(prepared.candidate.mutation.schema())
-                    .map_err(|error| LiteError::Serialization {
-                        detail: format!("encode columnar schema of '{collection}': {error}"),
-                    })?;
-                queues.push(
-                    queue
-                        .prepare_rows(collection, rows.to_vec(), schema_bytes)
-                        .await?,
-                );
-            }
-        }
         prepared.candidate.dirty = false;
         Ok(PreparedColumnarSource {
             storage: Arc::clone(&self.storage),
@@ -311,6 +270,7 @@ impl PreparedColumnarMutation {
                 dirty: state.dirty,
                 memtable_epoch: state.memtable_epoch,
             },
+            truncated: self.truncated,
             live: Arc::clone(&self.live),
             _lease: Arc::clone(&self._lease),
             admission: self.admission.clone(),
@@ -369,6 +329,7 @@ impl PreparedSourcePublication for PreparedColumnarMutation {
         let Self {
             effects,
             mut candidate,
+            truncated: _,
             live,
             _lease: lease,
             admission,

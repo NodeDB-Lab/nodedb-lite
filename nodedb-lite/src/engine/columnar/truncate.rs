@@ -72,7 +72,13 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     /// the truncate. Any other truncate removes the memtable, the primary-key
     /// index, every delete bitmap, every version, and every flushed segment.
     ///
-    /// Errors when `collection` is not a columnar collection.
+    /// The truncate queues one columnar sync entry in its batch when the
+    /// columnar queue is attached.
+    ///
+    /// Errors when `collection` is not a columnar collection. Fails with
+    /// `Unsupported` for [`TruncateEnd::Erase`] on a bitemporal collection
+    /// with the columnar queue attached: the sync wire carries no history
+    /// erase.
     pub async fn truncate(&self, collection: &str, end: TruncateEnd) -> Result<usize, LiteError> {
         let (prepared, truncated, retired) = self.prepare_truncate(collection, end).await?;
         let _retirement_lease = prepared.retain_lease();
@@ -97,13 +103,19 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     ///
     /// A transaction block calls it on its own candidate. The candidate's
     /// derived effects drop, since the block's COMMIT clears every overlay
-    /// of the collection before the candidate's later effects publish.
+    /// of the collection before the candidate's later effects publish. The
+    /// candidate records the truncate, so its COMMIT queues a truncate entry
+    /// before the entries of its later rows.
+    ///
+    /// Fails with `Unsupported` for [`TruncateEnd::Erase`] on a bitemporal
+    /// collection with the columnar queue attached, and changes nothing.
     pub(crate) async fn truncate_candidate(
         &self,
         collection: &str,
         prepared: &mut PreparedColumnarMutation,
         end: TruncateEnd,
     ) -> Result<Vec<u32>, LiteError> {
+        self.check_truncate_syncs(collection, prepared, end)?;
         let close = end
             .close_stamp()
             .filter(|_| prepared.candidate.is_bitemporal());
@@ -130,6 +142,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         };
         prepared.candidate.memtable_changed();
         prepared.discard_effects();
+        prepared.truncated = true;
         Ok(segments
             .into_iter()
             .map(|segment| segment.blob_id)
@@ -142,6 +155,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         end: TruncateEnd,
     ) -> Result<(PreparedColumnarMutation, usize, Vec<u32>), LiteError> {
         let mut prepared = self.prepare_mutation(collection).await?;
+        self.check_truncate_syncs(collection, &prepared, end)?;
         let truncated = prepared.candidate.mutation.live_row_count();
         let close = end
             .close_stamp()
@@ -166,6 +180,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             std::mem::take(&mut prepared.candidate.segments)
         };
         prepared.candidate.memtable_changed();
+        prepared.truncated = true;
         Ok((
             prepared,
             truncated,

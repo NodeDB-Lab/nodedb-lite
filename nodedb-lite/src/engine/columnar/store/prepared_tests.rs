@@ -11,9 +11,11 @@ use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile, ColumnarSch
 
 use super::segment_test_storage::SegmentFaultStorage;
 use super::state::ColumnarEngine;
+use crate::engine::columnar::TruncateEnd;
 use crate::engine::fts::ordinal_admission::SystemStamp;
+use crate::error::LiteError;
 use crate::query::engine::{test_governor, test_scoped_memory};
-use crate::sync::outbound::ColumnarOutbound;
+use crate::sync::outbound::{ColumnarOutbound, PendingColumnarDeleteOp, PendingColumnarEntry};
 
 /// An input row: the three audit cells are null, so the store stamps them.
 fn row(id: i64, value: i64) -> Vec<Value> {
@@ -366,4 +368,273 @@ async fn maintenance_and_schema_keep_the_published_source_after_absent_commits()
     assert_eq!(engine.list_rows("c").await.expect("rows"), expected);
     assert!(engine.drop_collection("c").await.is_err());
     assert_eq!(engine.list_rows("c").await.expect("rows"), expected);
+}
+
+/// The delete op of a queued entry. Panics on an insert.
+fn delete_op(entry: &PendingColumnarEntry) -> &PendingColumnarDeleteOp {
+    match entry {
+        PendingColumnarEntry::Delete(delete) => &delete.op,
+        PendingColumnarEntry::Insert(batch) => panic!("expected a delete, got {batch:?}"),
+    }
+}
+
+/// The rows of a queued insert entry. Panics on a delete.
+fn inserted(entry: &PendingColumnarEntry) -> &[Vec<Value>] {
+    match entry {
+        PendingColumnarEntry::Insert(batch) => &batch.rows,
+        PendingColumnarEntry::Delete(delete) => panic!("expected an insert, got {delete:?}"),
+    }
+}
+
+async fn queued(queue: &ColumnarOutbound<SegmentFaultStorage>) -> Vec<PendingColumnarEntry> {
+    queue
+        .drain_batch(100)
+        .await
+        .expect("drain")
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_delete_entry_and_its_row_end_commit_in_one_batch() {
+    for mode in [1, 0] {
+        let (storage, engine, queue) = setup(Some(10)).await;
+        let queue = queue.expect("queue");
+        engine.insert("c", &row(1, 10), 100).await.expect("seed");
+        let mut prepared = engine.prepare_mutation("c").await.expect("candidate");
+        let ended = prepared
+            .delete_keys(storage.as_ref(), "c", &[Value::Integer(1)], 200)
+            .await
+            .expect("delete");
+        assert_eq!(ended, vec![stored(100, 1, 10)]);
+        storage.source_error.store(mode, Ordering::SeqCst);
+        let result = engine.commit_prepared("c", prepared, &[]).await;
+        storage.source_error.store(0, Ordering::SeqCst);
+        assert_eq!(result.is_ok(), mode == 0);
+        let entries = queued(&queue).await;
+        if mode == 0 {
+            assert!(engine.list_rows("c").await.expect("rows").is_empty());
+            assert_eq!(entries.len(), 2);
+            assert_eq!(
+                delete_op(&entries[1]),
+                &PendingColumnarDeleteOp::Keys(vec![Value::Integer(1)])
+            );
+        } else {
+            assert_eq!(
+                engine.list_rows("c").await.expect("rows"),
+                vec![stored(100, 1, 10)]
+            );
+            assert_eq!(entries.len(), 1);
+            assert_eq!(queue.len().await.expect("count"), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delete_then_insert_of_one_key_queues_the_delete_then_the_row() {
+    let (storage, engine, queue) = setup(Some(10)).await;
+    let queue = queue.expect("queue");
+    engine.insert("c", &row(1, 10), 100).await.expect("seed");
+    let mut prepared = engine.prepare_mutation("c").await.expect("candidate");
+    prepared
+        .delete_keys(storage.as_ref(), "c", &[Value::Integer(1)], 200)
+        .await
+        .expect("delete");
+    let written = prepared
+        .insert_rows("c", vec![row(1, 11)], false, false, SystemStamp::At(300))
+        .expect("insert");
+    engine
+        .commit_prepared("c", prepared, &written)
+        .await
+        .expect("commit");
+    let entries = queued(&queue).await;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        delete_op(&entries[1]),
+        &PendingColumnarDeleteOp::Keys(vec![Value::Integer(1)])
+    );
+    assert_eq!(inserted(&entries[2]), &[stored(300, 1, 11)]);
+}
+
+#[tokio::test]
+async fn an_insert_then_delete_of_one_key_queues_the_delete_alone() {
+    let (storage, engine, queue) = setup(Some(10)).await;
+    let queue = queue.expect("queue");
+    let mut prepared = engine.prepare_mutation("c").await.expect("candidate");
+    let written = prepared
+        .insert_rows("c", vec![row(2, 20)], false, false, SystemStamp::At(100))
+        .expect("insert");
+    let ended = prepared
+        .delete_keys(storage.as_ref(), "c", &[Value::Integer(2)], 200)
+        .await
+        .expect("delete");
+    assert_eq!(ended.len(), 1);
+    engine
+        .commit_prepared("c", prepared, &written)
+        .await
+        .expect("commit");
+    let entries = queued(&queue).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        delete_op(&entries[0]),
+        &PendingColumnarDeleteOp::Keys(vec![Value::Integer(2)])
+    );
+}
+
+#[tokio::test]
+async fn a_key_moving_update_queues_the_old_key_delete_then_the_new_row() {
+    let (_, engine, queue) = setup(Some(10)).await;
+    let queue = queue.expect("queue");
+    engine.insert("c", &row(1, 10), 100).await.expect("seed");
+    let mut prepared = engine.prepare_mutation("c").await.expect("candidate");
+    let written = prepared
+        .update_row("c", &stored(100, 1, 10), row(2, 10), 200)
+        .expect("update");
+    assert_eq!(written, stored(200, 2, 10));
+    engine
+        .commit_prepared("c", prepared, std::slice::from_ref(&written))
+        .await
+        .expect("commit");
+    let entries = queued(&queue).await;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        delete_op(&entries[1]),
+        &PendingColumnarDeleteOp::Keys(vec![Value::Integer(1)])
+    );
+    assert_eq!(inserted(&entries[2]), &[written]);
+}
+
+#[tokio::test]
+async fn a_composite_key_delete_queues_an_array_in_schema_column_order() {
+    let storage = Arc::new(SegmentFaultStorage::open().await);
+    let governor = test_governor();
+    let memory = test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar);
+    let mut engine = ColumnarEngine::new(Arc::clone(&storage), memory);
+    let queue = Arc::new(
+        ColumnarOutbound::open(Arc::clone(&storage))
+            .await
+            .expect("queue"),
+    );
+    engine.set_outbound(Arc::clone(&queue));
+    let schema = ColumnarSchema::new(vec![
+        ColumnDef::required("region", ColumnType::String).with_primary_key(),
+        ColumnDef::required("v", ColumnType::Int64),
+        ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+    ])
+    .expect("schema");
+    engine
+        .create_collection("k", schema, ColumnarProfile::Plain, false)
+        .await
+        .expect("create");
+    let values = vec![
+        Value::String("eu".into()),
+        Value::Integer(5),
+        Value::Integer(7),
+    ];
+    engine.insert("k", &values, 100).await.expect("seed");
+    let key = Value::Array(vec![Value::String("eu".into()), Value::Integer(7)]);
+    let mut prepared = engine.prepare_mutation("k").await.expect("candidate");
+    let ended = prepared
+        .delete_keys(storage.as_ref(), "k", std::slice::from_ref(&key), 200)
+        .await
+        .expect("delete");
+    assert_eq!(ended.len(), 1);
+    assert_eq!(prepared.effects()[0].pk, key);
+    engine
+        .commit_prepared("k", prepared, &[])
+        .await
+        .expect("commit");
+    let entries = queued(&queue).await;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        delete_op(&entries[1]),
+        &PendingColumnarDeleteOp::Keys(vec![key])
+    );
+}
+
+#[tokio::test]
+async fn a_truncate_then_insert_queues_the_truncate_then_the_row() {
+    let (_, engine, queue) = setup(Some(10)).await;
+    let queue = queue.expect("queue");
+    engine.insert("c", &row(1, 10), 100).await.expect("seed");
+    let mut prepared = engine.prepare_mutation("c").await.expect("candidate");
+    let written = prepared
+        .insert_rows("c", vec![row(2, 20)], false, false, SystemStamp::At(200))
+        .expect("pre-truncate insert");
+    assert_eq!(written.len(), 1);
+    engine
+        .truncate_candidate("c", &mut prepared, TruncateEnd::CloseAt(300))
+        .await
+        .expect("truncate");
+    let written = prepared
+        .insert_rows("c", vec![row(3, 30)], false, false, SystemStamp::At(400))
+        .expect("insert");
+    engine
+        .commit_prepared("c", prepared, &written)
+        .await
+        .expect("commit");
+    let entries = queued(&queue).await;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(delete_op(&entries[1]), &PendingColumnarDeleteOp::Truncate);
+    assert_eq!(inserted(&entries[2]), &[stored(400, 3, 30)]);
+}
+
+#[tokio::test]
+async fn a_history_erasing_truncate_is_refused_only_with_sync_attached() {
+    let (_, engine, queue) = setup(Some(10)).await;
+    let queue = queue.expect("queue");
+    engine.insert("c", &row(1, 10), 100).await.expect("seed");
+    let error = engine
+        .truncate("c", TruncateEnd::Erase)
+        .await
+        .expect_err("erase with sync");
+    assert!(
+        matches!(&error, LiteError::Unsupported { detail } if detail.contains("'c'")),
+        "{error:?}"
+    );
+    assert_eq!(
+        engine.list_rows("c").await.expect("rows"),
+        vec![stored(100, 1, 10)]
+    );
+    assert_eq!(queue.len().await.expect("count"), 1);
+    let mut prepared = engine.prepare_mutation("c").await.expect("candidate");
+    assert!(matches!(
+        engine
+            .truncate_candidate("c", &mut prepared, TruncateEnd::Erase)
+            .await,
+        Err(LiteError::Unsupported { .. })
+    ));
+    drop(prepared);
+    engine
+        .truncate("c", TruncateEnd::CloseAt(200))
+        .await
+        .expect("close at");
+    let entries = queued(&queue).await;
+    assert_eq!(delete_op(&entries[1]), &PendingColumnarDeleteOp::Truncate);
+
+    let (_, unsynced, _) = setup(None).await;
+    unsynced.insert("c", &row(1, 10), 100).await.expect("seed");
+    unsynced
+        .truncate("c", TruncateEnd::Erase)
+        .await
+        .expect("erase without sync");
+    assert!(unsynced.list_rows("c").await.expect("rows").is_empty());
+}
+
+#[tokio::test]
+async fn a_drop_removes_the_collections_queued_entries_in_its_batch() {
+    for mode in [1, 0] {
+        let (storage, engine, queue) = setup(Some(10)).await;
+        let queue = queue.expect("queue");
+        engine.insert("c", &row(1, 10), 100).await.expect("seed");
+        engine.insert("c", &row(2, 20), 101).await.expect("seed");
+        storage.source_error.store(mode, Ordering::SeqCst);
+        let result = engine.drop_collection("c").await;
+        storage.source_error.store(0, Ordering::SeqCst);
+        assert_eq!(result.is_ok(), mode == 0);
+        let expected = if mode == 0 { 0 } else { 2 };
+        assert_eq!(queue.len().await.expect("count"), expected);
+        assert_eq!(queued(&queue).await.len(), expected as usize);
+    }
 }

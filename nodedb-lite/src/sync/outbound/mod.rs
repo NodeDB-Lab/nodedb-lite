@@ -7,7 +7,10 @@ pub mod spatial;
 pub mod timeseries;
 pub mod vector;
 
-pub use columnar::{ColumnarOutbound, PendingColumnarBatch};
+pub use columnar::{
+    ColumnarOutbound, ColumnarOutboundPlan, PendingColumnarBatch, PendingColumnarDelete,
+    PendingColumnarDeleteOp, PendingColumnarEntry,
+};
 pub use durable_queue::DurableOutboundQueue;
 pub use fts::{
     FtsOutbound, FtsPreparedBatch, PendingFtsDelete, PendingFtsIndex, PendingFtsOperation,

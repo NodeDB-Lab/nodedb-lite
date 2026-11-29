@@ -4,7 +4,8 @@
 //!
 //! One batch removes a collection from the catalog: its mutation state, its
 //! segment metadata, its schema, and its place in the collection list. The
-//! live catalog changes once the batch commits. The segment bytes live
+//! same batch removes every entry the collection queued for columnar sync.
+//! The live catalog changes once the batch commits. The segment bytes live
 //! outside the batch, so they go once the batch is durable.
 
 use std::sync::Arc;
@@ -72,13 +73,17 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             segments,
         } = self.prepare_drop(name).await?;
         writes.extend(extra_writes);
+        // The collection's queued columnar entries leave in the same batch.
+        // The queue lease follows the catalog and preparation leases.
+        #[cfg(not(target_arch = "wasm32"))]
+        let queues = self.prepare_outbound_discard(name).await?;
         OwnedPreparedSource {
             storage: Arc::clone(&self.storage),
             registry: Arc::clone(&self.commits),
             writes,
             publication: (catalog, publication),
             #[cfg(not(target_arch = "wasm32"))]
-            queues: Vec::new(),
+            queues,
             guards: Vec::new(),
         }
         .execute_under(permit)

@@ -12,7 +12,7 @@
 use super::delegate_catch_up::SyncCatchUpDelegate;
 use crate::engine::crdt::engine::PendingDelta;
 use crate::sync::array::PendingArrayOp;
-use crate::sync::outbound::columnar::PendingColumnarBatch;
+use crate::sync::outbound::columnar::PendingColumnarEntry;
 use crate::sync::outbound::fts::PendingFtsOperation;
 use crate::sync::outbound::kv::PendingKvWrite;
 use crate::sync::outbound::spatial::{PendingSpatialDelete, PendingSpatialInsert};
@@ -240,20 +240,21 @@ pub trait SyncDelegate: SyncCatchUpDelegate + Send + Sync + 'static {
     ) -> Result<Option<nodedb_types::sync::wire::ArraySchemaSyncMsg>, crate::error::LiteError>;
 
     // ── Columnar ─────────────────────────────────────────────────────────────
-    /// Read a bounded durable prefix, excluding in-flight entries.
+    /// Read a bounded durable prefix of inserts and deletes, excluding
+    /// in-flight entries.
     async fn pending_columnar_batches(
         &self,
-    ) -> Result<Vec<(Vec<u8>, PendingColumnarBatch)>, crate::error::LiteError>;
+    ) -> Result<Vec<(Vec<u8>, PendingColumnarEntry)>, crate::error::LiteError>;
     /// Atomically stamp pending bytes. False means the entry already retired.
     async fn stamp_columnar_batch(
         &self,
         key: &[u8],
-        batch: &mut PendingColumnarBatch,
+        batch: &mut PendingColumnarEntry,
     ) -> Result<bool, crate::error::LiteError>;
     /// Register exact durable bytes before sending.
     async fn mark_columnar_batch_in_flight(
         &self,
-        batch: &PendingColumnarBatch,
+        batch: &PendingColumnarEntry,
     ) -> Result<(), crate::error::LiteError>;
     /// Retire exact identity. A consumed ACK atomically records its frontier.
     async fn acknowledge_columnar_batch(

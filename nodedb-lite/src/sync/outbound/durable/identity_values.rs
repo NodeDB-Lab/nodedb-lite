@@ -5,7 +5,7 @@ use crate::{
         engine::{KvPair, StorageEngine},
         pagedb_storage::PagedbStorageMem,
     },
-    sync::outbound::{PendingColumnarBatch, PendingTimeseriesBatch},
+    sync::outbound::{PendingColumnarEntry, PendingTimeseriesBatch},
 };
 use nodedb_types::{Namespace, array_cell::ArrayCell, value::Value};
 use std::collections::HashMap;
@@ -102,7 +102,10 @@ fn change_row(row: &mut [Value], change: Change) {
         }
     }
 }
-pub(super) fn change_columnar(batch: &mut PendingColumnarBatch, change: Change) {
+pub(super) fn change_columnar(entry: &mut PendingColumnarEntry, change: Change) {
+    let PendingColumnarEntry::Insert(batch) = entry else {
+        panic!("expected an insert entry");
+    };
     match change {
         Change::Collection => batch.collection = "other".into(),
         Change::Metadata => batch.schema_bytes.reverse(),

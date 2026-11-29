@@ -177,7 +177,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
     ) -> Result<
         Vec<(
             Vec<u8>,
-            crate::sync::outbound::columnar::PendingColumnarBatch,
+            crate::sync::outbound::columnar::PendingColumnarEntry,
         )>,
         crate::error::LiteError,
     > {
@@ -186,13 +186,13 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
     async fn stamp_columnar_batch(
         &self,
         key: &[u8],
-        batch: &mut crate::sync::outbound::columnar::PendingColumnarBatch,
+        batch: &mut crate::sync::outbound::columnar::PendingColumnarEntry,
     ) -> Result<bool, crate::error::LiteError> {
         super::columnar_handlers::stamp_columnar_batch_impl(self, key, batch).await
     }
     async fn mark_columnar_batch_in_flight(
         &self,
-        batch: &crate::sync::outbound::columnar::PendingColumnarBatch,
+        batch: &crate::sync::outbound::columnar::PendingColumnarEntry,
     ) -> Result<(), crate::error::LiteError> {
         super::columnar_handlers::mark_columnar_batch_in_flight_impl(self, batch).await
     }

@@ -8,6 +8,7 @@ use nodedb_types::columnar::ColumnarProfile;
 
 use super::identity::encoded_key_of_components;
 use super::prepared::PreparedColumnarMutation;
+use super::prepared_rows::row_effect;
 use super::segments::columnar_err_to_lite;
 use super::upsert_lookup::{load_flushed_rows, stored_row};
 use crate::error::LiteError;
@@ -20,6 +21,8 @@ impl PreparedColumnarMutation {
     /// A key is one primary-key value, or a `Value::Array` of every component
     /// of a composite key in schema order. A key with no current row ends
     /// nothing, and a repeated key ends its row once.
+    ///
+    /// Each ended row records its end effect, stamped `stamp`.
     ///
     /// Returns the image of every row that ended, in `keys` order. The images
     /// are read from this candidate under its collection lease, so they are
@@ -69,6 +72,8 @@ impl PreparedColumnarMutation {
                 .delete_row(&row, stamp)
                 .map_err(columnar_err_to_lite)?;
             self.candidate.dirty = true;
+            self.effects
+                .push(row_effect(&self.candidate, &row, stamp, true)?);
             ended.push(row);
         }
         Ok(ended)

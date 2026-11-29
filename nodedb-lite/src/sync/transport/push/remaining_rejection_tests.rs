@@ -1,5 +1,7 @@
 use super::*;
-use nodedb_types::sync::wire::{AckStatus, ColumnarInsertAckMsg, KvPushAckMsg, TimeseriesAckMsg};
+use nodedb_types::sync::wire::{
+    AckStatus, ColumnarDeleteAckMsg, ColumnarInsertAckMsg, KvPushAckMsg, TimeseriesAckMsg,
+};
 
 async fn enqueue(db: &NodeDbLite<PagedbStorageMem>, kind: EngineKind) {
     match kind {
@@ -153,7 +155,10 @@ async fn consumed_rejection_retires_and_next_write_uses_the_next_sequence() {
         let (id, seq) = match kind {
             EngineKind::Columnar => {
                 let pending = delegate.pending_columnar_batches().await.unwrap();
-                (pending[0].1.batch_id, pending[0].1.seq)
+                (
+                    PendingPayload::batch_id(&pending[0].1),
+                    PendingPayload::seq(&pending[0].1),
+                )
             }
             EngineKind::Timeseries => {
                 let pending = delegate.pending_timeseries_batches().await.unwrap();
@@ -248,4 +253,145 @@ async fn unusable_timeseries_batch_retains_data_without_consuming_a_new_sequence
         );
         db.shutdown().await;
     }
+}
+
+type Fixture = (
+    Arc<NodeDbLite<PagedbStorageMem>>,
+    Arc<SyncClient>,
+    Arc<dyn SyncDelegate>,
+    Arc<Mutex<RecordingSink>>,
+);
+
+/// Rows 1 and 2 of `cols` sent and retired, then `DELETE ... id = 2` sent
+/// and awaiting its ACK. Returns the fixture and the delete's batch ID.
+async fn in_flight_delete() -> (Fixture, u64) {
+    let (db, client, delegate) = fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+    columnar_with_two_rows(&db).await;
+    let mut recording = RecordingSink::new();
+    recording.acknowledge = Some(delegate.clone());
+    let sink = Arc::new(Mutex::new(recording));
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+    assert_eq!(count(&db, EngineKind::Columnar).await, 0);
+
+    sink.lock().await.acknowledge = None;
+    sql(&db, "DELETE FROM cols WHERE id = 2").await;
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+    let deletes = delete_frames(&sink.lock().await.frames);
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].seq, 3);
+    let batch_id = deletes[0].batch_id;
+    ((db, client, delegate, sink), batch_id)
+}
+
+/// Route a `ColumnarDeleteAck` for `cols` through frame dispatch.
+async fn delete_ack(
+    client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
+    batch_id: u64,
+    applied_seq: u64,
+    status: AckStatus,
+) {
+    let rejected = u64::from(matches!(status, AckStatus::Rejected { .. }));
+    let reject_reason = match &status {
+        AckStatus::Rejected { reason } => Some(reason.clone()),
+        _ => None,
+    };
+    let frame = SyncFrame::try_encode(
+        SyncMessageType::ColumnarDeleteAck,
+        &ColumnarDeleteAckMsg {
+            collection: "cols".into(),
+            batch_id,
+            accepted: 1 - rejected,
+            rejected,
+            reject_reason,
+            applied_seq,
+            status,
+        },
+    )
+    .unwrap();
+    assert_eq!(frame.msg_type as u8, 0xB1);
+    crate::sync::transport::dispatch::dispatch_frame(client, delegate, &frame).await;
+}
+
+#[tokio::test]
+async fn terminal_delete_acks_retire_the_entry_and_advance_the_frontier() {
+    for status in [
+        AckStatus::Applied,
+        AckStatus::Duplicate,
+        AckStatus::Rejected {
+            reason: "key refused".into(),
+        },
+    ] {
+        let ((db, client, delegate, sink), batch_id) = in_flight_delete().await;
+        delete_ack(&client, &delegate, batch_id, 3, status.clone()).await;
+        assert!(!client.is_fenced(), "{status:?} must not fence");
+        assert_eq!(count(&db, EngineKind::Columnar).await, 0, "{status:?}");
+        let stream = stream_id_for(EngineKind::Columnar, "cols");
+        assert_eq!(db.stream_seq.last_acked(stream).await, 3, "{status:?}");
+
+        sql(&db, "INSERT INTO cols (id, label) VALUES (3, 'three')").await;
+        assert!(push(&client, &delegate, &sink).await.is_continue());
+        assert_eq!(
+            columnar_frames(&sink.lock().await.frames).last(),
+            Some(&(0xA0, 4)),
+            "{status:?}"
+        );
+        db.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn fenced_delete_ack_fences_and_retains_the_entry() {
+    let ((db, client, delegate, sink), batch_id) = in_flight_delete().await;
+    delete_ack(&client, &delegate, batch_id, 0, AckStatus::Fenced).await;
+    assert!(client.is_fenced());
+    assert_eq!(count(&db, EngineKind::Columnar).await, 1);
+    // A reconnect clears in-flight. The fence still stops the re-send.
+    delegate.clear_engine_in_flight().await;
+    let sent = sink.lock().await.frames.len();
+    assert!(push(&client, &delegate, &sink).await.is_break());
+    assert_eq!(sink.lock().await.frames.len(), sent);
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepted_delete_ack_keeps_the_entry_in_flight() {
+    let ((db, client, delegate, _sink), batch_id) = in_flight_delete().await;
+    delete_ack(&client, &delegate, batch_id, 2, AckStatus::Accepted).await;
+    assert!(!client.is_fenced());
+    assert_eq!(count(&db, EngineKind::Columnar).await, 1);
+    assert!(
+        delegate
+            .pending_columnar_batches()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn gap_delete_ack_clears_in_flight_and_resends_the_same_sequence() {
+    let ((db, client, delegate, sink), batch_id) = in_flight_delete().await;
+    delete_ack(
+        &client,
+        &delegate,
+        batch_id,
+        2,
+        AckStatus::Gap { expected: 3 },
+    )
+    .await;
+    assert!(!client.is_fenced());
+    assert_eq!(count(&db, EngineKind::Columnar).await, 1);
+    let pending = delegate.pending_columnar_batches().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(pending[0].1, PendingColumnarEntry::Delete(_)));
+    assert_eq!(PendingPayload::seq(&pending[0].1), 3);
+
+    assert!(push(&client, &delegate, &sink).await.is_continue());
+    let deletes = delete_frames(&sink.lock().await.frames);
+    assert_eq!(deletes.len(), 2);
+    assert_eq!((deletes[1].batch_id, deletes[1].seq), (batch_id, 3));
+    assert_eq!(delete_keys(&deletes[1]), vec![Value::Integer(2)]);
+    db.shutdown().await;
 }

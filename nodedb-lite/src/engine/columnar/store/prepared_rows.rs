@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use nodedb_types::Value;
 use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
 
-use super::identity::storage_id_for_encoded_key;
+use super::identity::{encoded_key_of_components, storage_id_for_encoded_key};
 use super::prepared::{ColumnarRowEffect, PreparedColumnarMutation};
 use super::segments::columnar_err_to_lite;
 use super::upsert_lookup::{checked_key, load_flushed_rows, stored_row};
@@ -83,6 +83,9 @@ impl PreparedColumnarMutation {
     /// order, the stored values of each replaced row. A key with no current
     /// row replaces nothing and returns `None`.
     ///
+    /// Each replaced row records its write effect. A row whose values
+    /// name another key first records the end of its old key.
+    ///
     /// Fails with `BadRequest` on a timeseries collection, which is
     /// append-only. Fails with `BadRequest` when a composite key is not an
     /// array of one value per key column.
@@ -92,16 +95,10 @@ impl PreparedColumnarMutation {
         rows: Vec<(Value, Vec<Value>)>,
         stamp: i64,
     ) -> Result<Vec<Option<Vec<Value>>>, LiteError> {
-        let state = &mut self.candidate;
-        if matches!(state.profile, ColumnarProfile::Timeseries { .. }) {
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "UPDATE not allowed on timeseries collection '{collection}' (append-only)"
-                ),
-            });
-        }
+        self.check_mutable(collection, "UPDATE")?;
         let mut written = Vec::with_capacity(rows.len());
         for (key, mut values) in rows {
+            let state = &mut self.candidate;
             super::reserved_cells::stamp_audit_cells(
                 state.mutation.schema(),
                 state.bitemporal,
@@ -112,6 +109,7 @@ impl PreparedColumnarMutation {
             match state.mutation.update(&key, &values, None, stamp) {
                 Ok(_) => {
                     state.memtable_changed();
+                    self.record_update(collection, key, &values, stamp)?;
                     written.push(Some(values));
                 }
                 Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => written.push(None),
@@ -119,6 +117,35 @@ impl PreparedColumnarMutation {
             }
         }
         Ok(written)
+    }
+
+    /// Record the effects of the update of `key` to `values` at `stamp`: the
+    /// end of `key` when the values name another key, then the write.
+    fn record_update(
+        &mut self,
+        collection: &str,
+        key: Value,
+        values: &[Value],
+        stamp: i64,
+    ) -> Result<(), LiteError> {
+        let schema = self.candidate.mutation.schema();
+        let key_columns = schema.columns.iter().filter(|c| c.primary_key).count();
+        // A one-column key is its value, even when that value is an array.
+        let components = match &key {
+            Value::Array(parts) if key_columns > 1 => parts.as_slice(),
+            value => std::slice::from_ref(value),
+        };
+        let old = encoded_key_of_components(schema, collection, components)?;
+        if old != checked_key(&self.candidate, collection, values)? {
+            self.effects.push(ColumnarRowEffect {
+                ordinal: stamp,
+                encoded_key: old,
+                #[cfg(not(target_arch = "wasm32"))]
+                pk: key,
+                values: None,
+            });
+        }
+        self.record_written(collection, values)
     }
 
     /// Read this private candidate while retaining its collection lease.
@@ -217,24 +244,15 @@ impl PreparedColumnarMutation {
             }
             return self.replace_row(collection, prior, values, stamp);
         };
-        let written = self
-            .update_rows(collection, vec![(key, values)], stamp)?
+        // The update records the end of a moved key and the write.
+        self.update_rows(collection, vec![(key, values)], stamp)?
             .pop()
             .flatten()
             .ok_or_else(|| LiteError::BadRequest {
                 detail: format!(
                     "columnar candidate for '{collection}' does not bind its selected row"
                 ),
-            })?;
-        if moves {
-            self.effects.push(ColumnarRowEffect {
-                ordinal: stamp,
-                encoded_key: old_key,
-                values: None,
-            });
-        }
-        self.record_written(collection, &written)?;
-        Ok(written)
+            })
     }
 
     /// Refuse `statement` on a timeseries collection, which is append-only,
@@ -301,6 +319,8 @@ pub(super) fn row_effect(
             .mutation
             .encode_pk_from_row(row)
             .map_err(columnar_err_to_lite)?,
+        #[cfg(not(target_arch = "wasm32"))]
+        pk: super::identity::key_of_row(&state.mutation.schema().columns, row),
         values: (!deleted).then(|| row.to_vec()),
     })
 }

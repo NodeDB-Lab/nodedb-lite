@@ -66,7 +66,7 @@ pub(super) fn check(
 ) -> Result<DurableEntry, LiteError> {
     match namespace {
         Namespace::ColumnarPending => {
-            checked::<crate::sync::outbound::columnar::PendingColumnarBatch>(key, payload)
+            checked::<crate::sync::outbound::columnar::PendingColumnarEntry>(key, payload)
         }
         Namespace::TimeseriesPending => {
             checked::<crate::sync::outbound::timeseries::PendingTimeseriesBatch>(key, payload)

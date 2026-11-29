@@ -12,7 +12,7 @@ use crate::{
         source_commit::{OwnedPreparedSource, PreparedSourcePublication},
     },
     sync::outbound::{
-        ColumnarOutbound, DurableOutboundQueue, PendingColumnarBatch,
+        ColumnarOutbound, DurableOutboundQueue, PendingColumnarBatch, PendingColumnarEntry,
         durable_queue::{
             PendingPayload,
             test_storage::{InterruptedStorage, Interruption},
@@ -48,7 +48,11 @@ async fn source(
     published: Arc<AtomicUsize>,
 ) -> OwnedPreparedSource<InterruptedStorage, Publication> {
     let queue = ColumnarOutbound::open(Arc::clone(&storage)).await.unwrap();
-    let batch = queue.prepare_rows("a", vec![vec![]], vec![]).await.unwrap();
+    let plan = crate::sync::outbound::ColumnarOutboundPlan {
+        inserts: vec![vec![]],
+        ..Default::default()
+    };
+    let batch = queue.prepare_ops("a", plan).await.unwrap();
     OwnedPreparedSource {
         storage,
         registry,
@@ -615,13 +619,13 @@ async fn outbound_queues_publish_after_the_exposed_publication() {
 fn columnar_payloads(ids: &[u64]) -> Result<Vec<Vec<u8>>, LiteError> {
     ids.iter()
         .map(|id| {
-            PendingColumnarBatch {
+            PendingColumnarEntry::Insert(PendingColumnarBatch {
                 batch_id: *id,
                 collection: "a".into(),
                 rows: vec![vec![]],
                 schema_bytes: Vec::new(),
                 seq: 0,
-            }
+            })
             .encode()
         })
         .collect()

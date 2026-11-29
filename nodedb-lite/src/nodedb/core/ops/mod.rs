@@ -14,6 +14,8 @@ mod timeseries;
 
 #[cfg(test)]
 mod columnar_derived_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod columnar_outbound_tests;
 #[cfg(test)]
 mod derived_sources_tests;
 #[cfg(test)]

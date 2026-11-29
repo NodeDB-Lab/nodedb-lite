@@ -13,7 +13,7 @@ use crate::storage::prepared_outbound::PreparedOutboundBatch;
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
 use crate::sync::outbound::{
-    DurableOutboundQueue, PendingColumnarBatch,
+    DurableOutboundQueue, PendingColumnarBatch, PendingColumnarEntry,
     durable_queue::{
         PendingPayload,
         test_storage::{InterruptedStorage, Interruption},
@@ -335,13 +335,13 @@ async fn native_queues_publish_after_the_exposed_finalizer() {
 fn columnar_payloads(ids: &[u64]) -> Result<Vec<Vec<u8>>, LiteError> {
     ids.iter()
         .map(|id| {
-            PendingColumnarBatch {
+            PendingColumnarEntry::Insert(PendingColumnarBatch {
                 batch_id: *id,
                 collection: "a".into(),
                 rows: vec![vec![]],
                 schema_bytes: Vec::new(),
                 seq: 0,
-            }
+            })
             .encode()
         })
         .collect()

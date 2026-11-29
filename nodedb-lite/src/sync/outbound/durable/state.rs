@@ -259,11 +259,22 @@ impl<S: StorageEngine> DurableOutboundQueue<S> {
     /// queue's capacity.
     pub async fn payloads(&self) -> Result<Vec<Vec<u8>>, LiteError> {
         let _lease = self.enter().await?;
+        Ok(self
+            .entries_leased()
+            .await?
+            .into_iter()
+            .map(|entry| entry.payload)
+            .collect())
+    }
+
+    /// Every queued entry, sent or not, in queue order. Bounded by the
+    /// queue's capacity. The caller holds this queue's IO lease.
+    pub(super) async fn entries_leased(&self) -> Result<Vec<DurableEntry>, LiteError> {
         let keys = self
             .storage
             .scan_keys_range(self.namespace, None, None, self.cap)
             .await?;
-        let mut payloads = Vec::with_capacity(keys.len());
+        let mut entries = Vec::with_capacity(keys.len());
         for key in keys {
             let payload = self
                 .storage
@@ -277,9 +288,9 @@ impl<S: StorageEngine> DurableOutboundQueue<S> {
                     return Err(error);
                 }
             };
-            payloads.push(entry.payload);
+            entries.push(entry);
         }
-        Ok(payloads)
+        Ok(entries)
     }
 
     fn corruption(&self, detail: &str) -> LiteError {

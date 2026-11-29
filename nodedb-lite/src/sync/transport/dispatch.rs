@@ -392,6 +392,9 @@ pub(super) async fn dispatch_frame(
         SyncMessageType::ColumnarInsertAck => {
             dispatch_acks::handle_columnar_insert_ack(client, delegate, frame).await;
         }
+        SyncMessageType::ColumnarDeleteAck => {
+            dispatch_acks::handle_columnar_delete_ack(client, delegate, frame).await;
+        }
         SyncMessageType::VectorInsertAck => {
             dispatch_acks::handle_vector_insert_ack(client, delegate, frame).await;
         }
@@ -439,6 +442,7 @@ pub(super) async fn dispatch_frame(
         | SyncMessageType::ArrayCatchupRequest
         | SyncMessageType::ArrayOpResults
         | SyncMessageType::ColumnarInsert
+        | SyncMessageType::ColumnarDelete
         | SyncMessageType::VectorInsert
         | SyncMessageType::VectorDelete
         | SyncMessageType::FtsIndex

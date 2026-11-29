@@ -19,29 +19,83 @@ pub(super) async fn handle_columnar_insert_ack(
     let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::ColumnarInsertAckMsg>() else {
         return;
     };
-    match &ack.status {
+    handle_columnar_ack(
+        client,
+        delegate,
+        ack.batch_id,
+        &ack.collection,
+        ack.applied_seq,
+        &ack.status,
+    )
+    .await;
+}
+
+pub(super) async fn handle_columnar_delete_ack(
+    client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
+    frame: &SyncFrame,
+) {
+    let Some(ack) = frame.decode_body::<nodedb_types::sync::wire::ColumnarDeleteAckMsg>() else {
+        return;
+    };
+    if let (AckStatus::Rejected { .. }, Some(reason)) = (&ack.status, &ack.reject_reason) {
+        tracing::error!(collection = %ack.collection, batch_id = ack.batch_id,
+            accepted = ack.accepted, rejected = ack.rejected, %reason,
+            "Origin rejected columnar delete");
+    }
+    handle_columnar_ack(
+        client,
+        delegate,
+        ack.batch_id,
+        &ack.collection,
+        ack.applied_seq,
+        &ack.status,
+    )
+    .await;
+}
+
+/// Apply one columnar ACK. Inserts and deletes share one durable queue and
+/// one sequence stream, so both ACK kinds retire through the same path.
+async fn handle_columnar_ack(
+    client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
+    batch_id: u64,
+    collection: &str,
+    applied_seq: u64,
+    status: &AckStatus,
+) {
+    match status {
         AckStatus::Applied | AckStatus::Duplicate | AckStatus::Rejected { .. } => {
-            if let AckStatus::Rejected { reason } = &ack.status {
-                tracing::error!(collection = %ack.collection, batch_id = ack.batch_id, %reason,
-                    "Origin rejected columnar batch; retirement requires its consumed frontier");
+            if let AckStatus::Rejected { reason } = status {
+                tracing::error!(collection, batch_id, %reason,
+                    "Origin rejected columnar entry; retirement requires its consumed frontier");
             }
-            let applied_seq = ack.applied_seq;
             if let Err(error) = delegate
-                .acknowledge_columnar_batch(ack.batch_id, &ack.collection, applied_seq)
+                .acknowledge_columnar_batch(batch_id, collection, applied_seq)
                 .await
             {
-                tracing::error!(collection = %ack.collection, batch_id = ack.batch_id, %error,
+                tracing::error!(collection, batch_id, %error,
                     "columnar ACK retirement failed; correlation retained and push halted");
                 client.set_fenced();
             }
         }
         AckStatus::Accepted => {}
         AckStatus::Fenced => {
+            tracing::error!(
+                collection,
+                batch_id,
+                "Origin fenced columnar producer; push halted"
+            );
             client.set_fenced();
         }
         AckStatus::Gap { expected } => {
-            tracing::warn!(collection = %ack.collection, batch_id = ack.batch_id, expected,
-                "columnar sequence gap; durable entries retry in order");
+            tracing::warn!(
+                collection,
+                batch_id,
+                expected,
+                applied_seq,
+                "columnar sequence gap; durable entries retry in order"
+            );
             delegate.clear_engine_in_flight().await;
         }
     }

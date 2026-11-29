@@ -110,7 +110,7 @@ async fn columnar_ack_rejects_changed_identity_and_preserves_pending_bytes_and_f
         let PendingStamp::Ready(seq) = queue.stamp(&tracker, &key, &batch).await.unwrap() else {
             panic!("entry retired");
         };
-        batch.seq = seq;
+        batch.set_seq(seq);
         queue.mark_in_flight(&batch).await.unwrap();
         let mut changed = batch.clone();
         change_columnar(&mut changed, change);
@@ -121,7 +121,7 @@ async fn columnar_ack_rejects_changed_identity_and_preserves_pending_bytes_and_f
         let before = snapshot(&storage, Namespace::ColumnarPending, &key).await;
         assert!(
             queue
-                .retire_applied(&tracker, batch.batch_id, "records", seq)
+                .retire_applied(&tracker, batch.batch_id(), "records", seq)
                 .await
                 .is_err(),
             "{change:?}"

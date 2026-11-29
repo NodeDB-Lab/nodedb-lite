@@ -50,12 +50,8 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
         return Err(LiteError::collection_not_found("columnar", collection));
     }
     let end = mode.resolve(permit.ordinal_admission());
-    let spatial =
-        crate::query::spatial_ops::writes::prepare_clear(engine, permit, collection).await?;
-    crate::query::timeseries_ops::truncate::truncate_source(
-        engine, permit, collection, end, spatial,
-    )
-    .await?;
+    crate::query::timeseries_ops::truncate::truncate_source(engine, permit, collection, end)
+        .await?;
     clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }

@@ -1,15 +1,18 @@
-//! Durable columnar delivery callbacks.
+//! Durable columnar delivery callbacks for inserts and deletes.
 
 use crate::{
     error::LiteError,
     nodedb::core::NodeDbLite,
     storage::engine::StorageEngine,
-    sync::{outbound::columnar::PendingColumnarBatch, stream_seq::PendingStamp},
+    sync::{
+        outbound::{columnar::PendingColumnarEntry, durable_queue::PendingPayload},
+        stream_seq::PendingStamp,
+    },
 };
 
 pub(super) async fn pending_columnar_batches_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
-) -> Result<Vec<(Vec<u8>, PendingColumnarBatch)>, LiteError> {
+) -> Result<Vec<(Vec<u8>, PendingColumnarEntry)>, LiteError> {
     match &db.columnar_outbound {
         Some(queue) => queue.drain_batch(crate::sync::PUSH_DRAIN_LIMIT).await,
         None => Ok(Vec::new()),
@@ -19,14 +22,14 @@ pub(super) async fn pending_columnar_batches_impl<S: StorageEngine>(
 pub(super) async fn stamp_columnar_batch_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     key: &[u8],
-    batch: &mut PendingColumnarBatch,
+    batch: &mut PendingColumnarEntry,
 ) -> Result<bool, LiteError> {
     let Some(queue) = &db.columnar_outbound else {
         return Ok(false);
     };
     match queue.stamp(&db.stream_seq, key, batch).await? {
         PendingStamp::Ready(seq) => {
-            batch.seq = seq;
+            PendingPayload::set_seq(batch, seq);
             Ok(true)
         }
         PendingStamp::Retired => Ok(false),
@@ -35,7 +38,7 @@ pub(super) async fn stamp_columnar_batch_impl<S: StorageEngine>(
 
 pub(super) async fn mark_columnar_batch_in_flight_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
-    batch: &PendingColumnarBatch,
+    batch: &PendingColumnarEntry,
 ) -> Result<(), LiteError> {
     match &db.columnar_outbound {
         Some(queue) => queue.mark_in_flight(batch).await,
