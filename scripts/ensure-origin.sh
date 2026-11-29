@@ -66,41 +66,47 @@ fi
 # suite rather than silently skip every test while the run still reports green.
 #
 # Request the same features as Origin's own local test runs (`--all-features`).
-# Both workspaces resolve to one shared target dir, so matching the feature set
-# means this reuses the closure Origin already built instead of compiling a
-# second, near-identical copy of it. The profile stays `dev` — `ci` is the
-# GitHub-runner profile and is never built locally.
+# When this Origin tree shares a target dir with Origin's own builds, the same
+# feature set reuses the closure they built. The profile stays `dev`: `ci` is
+# the GitHub-runner profile and is never built locally.
 # Build from inside the Origin workspace rather than via `--manifest-path` from
 # here: cargo reads `.cargo/config.toml` relative to the CWD, so building from
 # Lite applied LITE's `[patch.crates-io]` table to Origin — which is how the
 # "patch `pagedb` was not used in the crate graph" warning appeared. Origin
 # resolves correctly only under its own config.
 echo "ensure-origin: building Origin binary (cargo build -p nodedb in $origin_root) ..." >&2
-if ! (cd "$origin_root" && cargo build -p nodedb --bin nodedb --all-features) >&2; then
+build_log="$(mktemp)"
+trap 'rm -f "$build_log"' EXIT
+if ! (cd "$origin_root" && cargo build -p nodedb --bin nodedb --all-features \
+        --message-format=json-render-diagnostics) > "$build_log"; then
     echo "ensure-origin: Origin build FAILED; failing the interop suite (Origin source is present, so this is a real error, not a skip)" >&2
     exit 1
 fi
 
-# Locate the built binary via the workspace's ACTUAL target directory, not a
-# hardcoded `<root>/target`. The Origin workspace may redirect its output with a
-# `target-dir` in `.cargo/config.toml`, a `CARGO_TARGET_DIR` env var, or a shared
-# target dir — all of which move the binary out from under `<root>/target`. Ask
-# cargo where it actually put things (`cargo metadata`'s `target_directory`),
-# falling back to the default layout when metadata can't be read.
-origin_target="$(cargo metadata --format-version 1 --no-deps \
-    --manifest-path "$origin_root/Cargo.toml" 2>/dev/null \
-    | grep -o '"target_directory":"[^"]*"' \
-    | head -n1 \
-    | sed 's/.*"target_directory":"//; s/"$//')"
-if [ -z "$origin_target" ]; then
-    origin_target="$origin_root/target"
-fi
-
-bin="$origin_target/debug/nodedb"
-if [ ! -x "$bin" ]; then
-    echo "ensure-origin: Origin build reported success but binary not found at $bin (target dir: $origin_target); failing the interop suite" >&2
+# The build's own artifact record names the binary it produced and whether
+# cargo rebuilt it. A target dir from `cargo metadata` is the wrong source:
+# run from this repo, it answers with Lite's target dir, not Origin's.
+artifact="$(grep '"executable":"[^"]' "$build_log" | grep '"name":"nodedb"' | tail -n1)"
+bin="$(printf '%s' "$artifact" | grep -o '"executable":"[^"]*"' | sed 's/^"executable":"//; s/"$//')"
+fresh="$(printf '%s' "$artifact" | grep -o '"fresh":[a-z]*' | sed 's/^"fresh"://')"
+if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+    echo "ensure-origin: Origin build reported success but named no nodedb binary (got '$bin'); failing the interop suite" >&2
     exit 1
 fi
 
-echo "NODEDB_BIN=$bin" >> "$NEXTEST_ENV"
-echo "ensure-origin: NODEDB_BIN=$bin" >&2
+# A target dir shared by several Origin trees holds one `debug/nodedb`. The
+# tree that builds last replaces it, and a fresh build of another tree does
+# not write it again. A hard link named for this Origin root, made when this
+# tree rebuilds its binary, keeps that binary: cargo writes `debug/nodedb`
+# as a new file, and the link holds the old one.
+root_tag="$(printf '%s' "$origin_root" | cksum | cut -d' ' -f1)"
+pinned_bin="$(dirname "$bin")/nodedb-interop-$root_tag"
+if [ "$fresh" != "true" ] || [ ! -x "$pinned_bin" ]; then
+    if ! ln -f "$bin" "$pinned_bin"; then
+        echo "ensure-origin: could not link $bin to $pinned_bin; failing the interop suite" >&2
+        exit 1
+    fi
+fi
+
+echo "NODEDB_BIN=$pinned_bin" >> "$NEXTEST_ENV"
+echo "ensure-origin: NODEDB_BIN=$pinned_bin (built from $origin_root)" >&2
