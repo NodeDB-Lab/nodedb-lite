@@ -67,7 +67,6 @@ pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
                 plan_merge_rows(
                     engine,
                     MergeRows {
-                        target_collection: &target,
                         targets,
                         sources: &source_maps,
                         source_alias: &alias,

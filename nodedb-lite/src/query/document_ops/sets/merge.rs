@@ -81,7 +81,6 @@ async fn merge_admitted<S: StorageEngine>(
     let mutations = plan_merge_rows(
         engine,
         MergeRows {
-            target_collection: join.target_collection,
             targets: &targets,
             sources: &sources,
             source_alias: join.source_alias,

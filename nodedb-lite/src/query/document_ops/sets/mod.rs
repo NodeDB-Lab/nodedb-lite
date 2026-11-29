@@ -3,6 +3,7 @@
 mod actions;
 mod copy;
 mod join;
+mod join_source;
 mod materialize;
 mod merge;
 mod planning;
@@ -10,6 +11,7 @@ mod source;
 pub use copy::insert_select;
 pub use join::update_from_join;
 pub(crate) use join::{JoinRows, plan_join_rows};
+pub(in crate::query) use join_source::JoinSource;
 pub use materialize::materialize_scan;
 pub use merge::merge;
 use nodedb_physical::physical_plan::document::types::UpdateValue;

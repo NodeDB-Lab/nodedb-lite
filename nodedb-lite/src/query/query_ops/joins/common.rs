@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::JoinProjection;
 use nodedb_physical::physical_plan::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_LEFT_JOIN};
+use nodedb_query::join_match::{JoinBuckets, MatchScratch};
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
@@ -95,6 +96,16 @@ pub fn join_key(row: &HashMap<String, Value>, cols: &[String]) -> Vec<Value> {
     cols.iter()
         .map(|c| row.get(c).cloned().unwrap_or(Value::Null))
         .collect()
+}
+
+/// `rows` filed by their key over `keys`, numbered by position. A row with
+/// a NULL key component files nowhere and matches no row.
+pub(crate) fn file_rows(rows: &[HashMap<String, Value>], keys: &[String]) -> JoinBuckets {
+    let mut buckets = JoinBuckets::default();
+    for (index, row) in rows.iter().enumerate() {
+        buckets.insert(index, join_key(row, keys));
+    }
+    buckets
 }
 
 // ─── Merge rows ───────────────────────────────────────────────────────────────
@@ -293,36 +304,36 @@ pub(super) fn hash_join_into(
         }
         _ => {}
     }
-    let mut buckets: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
-    for (index, row) in build.iter().enumerate() {
-        if let Some(key) = encoded_join_key(row, build_keys)? {
-            buckets.entry(key).or_default().push(index);
-        }
-    }
+    let buckets = file_rows(build, build_keys);
+    let mut scratch = MatchScratch::default();
     let mut matched_build = vec![false; build.len()];
     for left in probe {
-        let key = encoded_join_key(left, probe_keys)?;
-        let candidates = key.as_ref().and_then(|key| buckets.get(key));
+        // The hits are the build rows whose keys order `Equal` with the
+        // probe keys under `sql_order`, once each, in build order.
+        buckets.matches_into(&join_key(left, probe_keys), &mut scratch);
         let semi = stage.join_type() == "semi";
         let anti = stage.join_type() == "anti";
         if (semi || anti) && !stage.has_residual() {
-            let matched = candidates.is_some_and(|indices| !indices.is_empty());
+            let matched = !scratch.hits.is_empty();
             if ((semi && matched) || (anti && !matched)) && stage.emit(left.clone(), emit)? {
                 return Ok(());
             }
             continue;
         }
         let mut matched = false;
-        if let Some(candidates) = candidates {
-            for &index in candidates {
-                let Some(row) = stage.accept(merge_rows(left, &build[index], right_alias))? else {
-                    continue;
-                };
-                matched = true;
-                matched_build[index] = true;
-                if !semi && !anti && stage.emit(row, emit)? {
-                    return Ok(());
-                }
+        for &index in &scratch.hits {
+            let Some(right) = build.get(index) else {
+                continue;
+            };
+            let Some(row) = stage.accept(merge_rows(left, right, right_alias))? else {
+                continue;
+            };
+            matched = true;
+            if let Some(flag) = matched_build.get_mut(index) {
+                *flag = true;
+            }
+            if !semi && !anti && stage.emit(row, emit)? {
+                return Ok(());
             }
         }
         if semi && matched && stage.emit(left.clone(), emit)? {
@@ -347,34 +358,109 @@ pub(super) fn hash_join_into(
     Ok(())
 }
 
-/// The join identity of `keys` in `row`. `None` when a key component is
-/// NULL or missing: `NULL = x` is never true, so the row matches no row.
-///
-/// The identity is the GROUP BY key encoding over canonical values, the
-/// identity Origin's hash join matches on. Numbers equal by exact value
-/// share it, whatever their numeric type, so `1` joins `1.0`. Values of
-/// different kinds never share it.
-pub(in crate::query) fn encoded_join_key(
-    row: &HashMap<String, Value>,
-    keys: &[String],
-) -> Result<Option<Vec<u8>>, LiteError> {
-    let values = join_key(row, keys);
-    if values.iter().any(|value| matches!(value, Value::Null)) {
-        return Ok(None);
-    }
-    encode_identity(&values).map(Some)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// The join identity of one non-NULL key component. `None` for NULL.
-pub(in crate::query) fn encoded_key_component(value: &Value) -> Result<Option<Vec<u8>>, LiteError> {
-    match value {
-        Value::Null => Ok(None),
-        value => encode_identity(std::slice::from_ref(value)).map(Some),
+    fn text(s: &str) -> Value {
+        Value::String(s.into())
     }
-}
 
-fn encode_identity(values: &[Value]) -> Result<Vec<u8>, LiteError> {
-    nodedb_query::msgpack_scan::group_key::encode_group_values(values)
-        .map(String::into_bytes)
-        .map_err(LiteError::from)
+    /// The fixture of the join match rule: `'5'`, 5, 5.0, `'5.0'`, `'abc'`,
+    /// NULL.
+    fn fixture() -> Vec<Value> {
+        vec![
+            text("5"),
+            Value::Integer(5),
+            Value::Float(5.0),
+            text("5.0"),
+            text("abc"),
+            Value::Null,
+        ]
+    }
+
+    /// One build row per fixture value, numbered by position.
+    fn build_rows() -> Vec<HashMap<String, Value>> {
+        fixture()
+            .into_iter()
+            .zip(0i64..)
+            .map(|(k, id)| {
+                [("k".to_owned(), k), ("id".to_owned(), Value::Integer(id))]
+                    .into_iter()
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn probe_row(k: Value) -> HashMap<String, Value> {
+        [("p".to_owned(), k)].into_iter().collect()
+    }
+
+    fn join(probe: Vec<HashMap<String, Value>>, join_type: &str) -> Vec<HashMap<String, Value>> {
+        hash_join(
+            build_rows(),
+            probe,
+            &["k".into()],
+            &["p".into()],
+            join_type,
+            Some("r"),
+            usize::MAX,
+        )
+        .expect("join")
+    }
+
+    /// The build ids an inner join pairs with a probe of `k`.
+    fn matched_ids(k: Value) -> Vec<i64> {
+        join(vec![probe_row(k)], "inner")
+            .iter()
+            .filter_map(|row| match row.get("r.id") {
+                Some(Value::Integer(id)) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A probe pairs with the build rows `sql_order` reports equal.
+    #[test]
+    fn a_hash_join_matches_by_sql_order() {
+        assert_eq!(matched_ids(Value::Integer(5)), vec![0, 1, 2, 3]);
+        assert_eq!(matched_ids(Value::Float(5.0)), vec![0, 1, 2, 3]);
+        assert_eq!(matched_ids(text("5")), vec![0, 1, 2]);
+        assert_eq!(matched_ids(text("5.0")), vec![1, 2, 3]);
+        assert_eq!(matched_ids(text("abc")), vec![4]);
+        assert!(matched_ids(Value::Null).is_empty());
+        assert!(matched_ids(Value::Bool(true)).is_empty());
+    }
+
+    /// Semi and anti joins read whether any build row matches.
+    #[test]
+    fn semi_and_anti_read_any_match() {
+        let probes = || {
+            vec![
+                probe_row(text("5")),
+                probe_row(text("xyz")),
+                probe_row(Value::Null),
+            ]
+        };
+        assert_eq!(join(probes(), "semi"), vec![probe_row(text("5"))]);
+        assert_eq!(
+            join(probes(), "anti"),
+            vec![probe_row(text("xyz")), probe_row(Value::Null)]
+        );
+    }
+
+    /// A right join null-extends exactly the build rows no probe matches.
+    #[test]
+    fn a_right_join_flags_each_matched_build_row() {
+        let rows = join(vec![probe_row(text("5"))], "right");
+        let unmatched: Vec<&Value> = rows
+            .iter()
+            .filter(|row| !row.contains_key("p"))
+            .filter_map(|row| row.get("r.id"))
+            .collect();
+        assert_eq!(
+            unmatched,
+            vec![&Value::Integer(3), &Value::Integer(4), &Value::Integer(5)]
+        );
+    }
 }

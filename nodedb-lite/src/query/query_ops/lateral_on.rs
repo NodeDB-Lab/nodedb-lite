@@ -4,11 +4,14 @@
 //! Each subquery runs once, before the outer loop. A correlated subquery
 //! runs decorrelated: its rows carry each correlation column under a working
 //! key. Each test then reads the subquery's rows in one of these forms:
-//! - A semi or anti test keeps the encoded inner keys of the rows and probes
-//!   each merged row by its merged keys.
-//! - A `NOT IN` test follows SQL null semantics over every row.
+//! - A semi or anti test files the rows by inner key and probes each merged
+//!   row by its merged keys. A pair matches when every key pair orders
+//!   `Equal` under `Value::sql_order`.
+//! - A `NOT IN` test follows SQL null semantics over every row. A NULL or
+//!   incomparable pair is UNKNOWN and drops the merged row.
 //! - A correlated `NOT IN` groups the rows by correlation identity and
-//!   applies the null semantics within the merged row's group.
+//!   applies the null semantics within every group the merged row's
+//!   correlation values match.
 //! - An uncorrelated scalar reads its one value once.
 //! - A correlated scalar indexes the rows by correlation keys and reads the
 //!   merged row's one row when the row reaches the comparisons.
@@ -17,10 +20,12 @@
 //! comparisons then run over the merged row with every scalar value
 //! attached under its row field.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::{LateralOnSubquery, LateralOnTest};
+use nodedb_query::join_match::{JoinBuckets, MatchScratch};
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_sql::types::{LateralOnKind, SqlPlan};
 use nodedb_types::value::Value;
@@ -30,7 +35,7 @@ use crate::query::engine::LiteQueryEngine;
 use crate::query::statement_rows::ExecutionContext;
 use crate::storage::engine::StorageEngine;
 
-use super::joins::common::{decode_filters, encoded_join_key, rows_to_maps};
+use super::joins::common::{decode_filters, file_rows, join_key, rows_to_maps};
 use super::joins::null_aware::NotInBuild;
 use super::joins::null_aware_correlated::CorrelatedNotIn;
 use super::joins::scalar_cross::{ScalarKeyIndex, check_scalar_rows};
@@ -39,9 +44,9 @@ use super::lateral_top_k::{execute_nested_plan, passes_on};
 /// How a keyed test reads its probe.
 enum Keyed {
     /// `IN` and `EXISTS`: some subquery row matches.
-    Semi(HashSet<Vec<u8>>),
+    Semi(JoinBuckets),
     /// `NOT EXISTS`: no subquery row matches.
-    Anti(HashSet<Vec<u8>>),
+    Anti(JoinBuckets),
     /// `NOT IN`: no subquery row matches or possibly matches through a NULL.
     AntiNullAware(NotInBuild),
     /// Correlated `NOT IN`: the null semantics of `NOT IN` within the merged
@@ -54,6 +59,8 @@ struct KeyedTest {
     /// The merged-row fields each probe reads, in key order.
     merged_keys: Vec<String>,
     keyed: Keyed,
+    /// Probe buffers, reused across merged rows.
+    scratch: RefCell<MatchScratch>,
 }
 
 /// One correlated scalar: the subquery's rows by their correlation keys.
@@ -134,10 +141,10 @@ impl OnSubqueryTests {
             let (merged_keys, inner_keys): (Vec<String>, Vec<String>) =
                 result.keys.iter().cloned().unzip();
             let keyed = match result.test {
-                LateralOnTest::Semi => Keyed::Semi(key_set(&result.rows, &inner_keys)?),
-                LateralOnTest::Anti => Keyed::Anti(key_set(&result.rows, &inner_keys)?),
+                LateralOnTest::Semi => Keyed::Semi(file_rows(&result.rows, &inner_keys)),
+                LateralOnTest::Anti => Keyed::Anti(file_rows(&result.rows, &inner_keys)),
                 LateralOnTest::AntiNullAware => {
-                    Keyed::AntiNullAware(NotInBuild::new(&result.rows, &inner_keys)?)
+                    Keyed::AntiNullAware(NotInBuild::new(&result.rows, &inner_keys, false)?)
                 }
                 LateralOnTest::AntiNullAwareCorrelated => Keyed::AntiNullAwareCorrelated(
                     CorrelatedNotIn::build(&result.rows, &inner_keys)?,
@@ -156,7 +163,7 @@ impl OnSubqueryTests {
                     present_field,
                     present_row_field,
                 } => {
-                    let index = ScalarKeyIndex::build(&result.rows, &inner_keys)?;
+                    let index = ScalarKeyIndex::build(&result.rows, &inner_keys);
                     tests.keyed_scalars.push(KeyedScalar {
                         merged_keys,
                         rows: result.rows,
@@ -169,7 +176,11 @@ impl OnSubqueryTests {
                     continue;
                 }
             };
-            tests.keyed.push(KeyedTest { merged_keys, keyed });
+            tests.keyed.push(KeyedTest {
+                merged_keys,
+                keyed,
+                scratch: RefCell::default(),
+            });
         }
         Ok(tests)
     }
@@ -187,8 +198,8 @@ impl OnSubqueryTests {
         for test in &self.keyed {
             let keys = test.merged_keys.as_slice();
             let passes = match &test.keyed {
-                Keyed::Semi(set) => probe(set, merged, keys)?,
-                Keyed::Anti(set) => !probe(set, merged, keys)?,
+                Keyed::Semi(rows) => has_match(rows, &test.scratch, merged, keys),
+                Keyed::Anti(rows) => !has_match(rows, &test.scratch, merged, keys),
                 Keyed::AntiNullAware(build) => {
                     build.keeps(merged, keys, |indices| Ok(!indices.is_empty()))?
                 }
@@ -213,29 +224,17 @@ impl OnSubqueryTests {
     }
 }
 
-/// The encoded keys of `rows` over `keys`. A row with a NULL key matches
-/// nothing, so the set leaves it out.
-fn key_set(
-    rows: &[HashMap<String, Value>],
-    keys: &[String],
-) -> Result<HashSet<Vec<u8>>, LiteError> {
-    let mut set = HashSet::with_capacity(rows.len());
-    for row in rows {
-        if let Some(key) = encoded_join_key(row, keys)? {
-            set.insert(key);
-        }
-    }
-    Ok(set)
-}
-
-/// Whether `set` holds the key of `row` over `keys`. A NULL key matches
-/// nothing.
-fn probe(
-    set: &HashSet<Vec<u8>>,
+/// Whether some row of `rows` matches the key of `row` over `keys`. A NULL
+/// key matches nothing.
+fn has_match(
+    rows: &JoinBuckets,
+    scratch: &RefCell<MatchScratch>,
     row: &HashMap<String, Value>,
     keys: &[String],
-) -> Result<bool, LiteError> {
-    Ok(encoded_join_key(row, keys)?.is_some_and(|key| set.contains(&key)))
+) -> bool {
+    let mut scratch = scratch.borrow_mut();
+    rows.matches_into(&join_key(row, keys), &mut scratch);
+    !scratch.hits.is_empty()
 }
 
 /// The value of a scalar subquery with `rows` as its result: NULL for no
@@ -451,6 +450,81 @@ mod tests {
         );
     }
 
+    /// Keyed tests match by `sql_order`: text that reads as a number equals
+    /// it, two strings compare as text, and a pair with no order is UNKNOWN
+    /// for `NOT IN`.
+    #[test]
+    fn keyed_tests_match_by_sql_order() {
+        let keys = amount_keys();
+        let s = |v: &str| Value::String(v.into());
+        let semi = tests_of(
+            amounts(&[s("5"), s("abc")]),
+            &keys,
+            &LateralOnTest::Semi,
+            Vec::new(),
+        )
+        .expect("build");
+        assert!(passes(&semi, &merged(Value::Integer(5))));
+        assert!(passes(&semi, &merged(Value::Float(5.0))));
+        assert!(!passes(&semi, &merged(s("5.0"))), "'5.0' <> '5' as text");
+        assert!(passes(&semi, &merged(s("abc"))));
+
+        let anti = tests_of(
+            amounts(&[Value::Integer(5)]),
+            &keys,
+            &LateralOnTest::Anti,
+            Vec::new(),
+        )
+        .expect("build");
+        assert!(!passes(&anti, &merged(s("5.0"))));
+        assert!(passes(&anti, &merged(s("abc"))));
+
+        let not_in = tests_of(
+            amounts(&[s("5")]),
+            &keys,
+            &LateralOnTest::AntiNullAware,
+            Vec::new(),
+        )
+        .expect("build");
+        assert!(!passes(&not_in, &merged(Value::Integer(5))));
+        assert!(passes(&not_in, &merged(s("5.0"))));
+        assert!(passes(&not_in, &merged(s("abc"))));
+
+        let incomparable = tests_of(
+            amounts(&[Value::Bool(true)]),
+            &keys,
+            &LateralOnTest::AntiNullAware,
+            Vec::new(),
+        )
+        .expect("build");
+        assert!(
+            !passes(&incomparable, &merged(Value::Integer(5))),
+            "5 = true is unknown"
+        );
+        assert!(passes(&incomparable, &merged(Value::Bool(false))));
+
+        let correlated = correlated_not_in(vec![
+            grouped(s("5"), Value::Integer(1)),
+            grouped(Value::Integer(5), Value::Integer(2)),
+        ]);
+        assert!(!passes(
+            &correlated,
+            &user_row(Value::Integer(5), Value::Integer(1))
+        ));
+        assert!(!passes(
+            &correlated,
+            &user_row(Value::Integer(5), Value::Integer(2))
+        ));
+        assert!(passes(
+            &correlated,
+            &user_row(Value::Integer(5), Value::Integer(3))
+        ));
+        assert!(
+            passes(&correlated, &user_row(s("5.0"), Value::Integer(1))),
+            "'5.0' reads the group 5, never the group '5'"
+        );
+    }
+
     fn scalar_test() -> LateralOnTest {
         LateralOnTest::Scalar {
             value_field: "v".into(),
@@ -595,7 +669,7 @@ mod tests {
             &LateralOnTest::AntiNullAwareCorrelated,
             Vec::new(),
         );
-        assert!(matches!(built, Err(LiteError::BadRequest { .. })));
+        assert!(matches!(built, Err(LiteError::DataException { .. })));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{DocumentJoin, UpdateValue, read_documents};
+use super::{DocumentJoin, JoinSource, UpdateValue, read_documents};
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::assignments::{joined_row, literal_updates, resolve_updates};
@@ -7,7 +7,6 @@ use crate::query::document_ops::unit::{
     self, DocumentMutation, DocumentTarget, DocumentWriteOptions,
 };
 use crate::query::engine::LiteQueryEngine;
-use crate::query::query_ops::joins::common::encoded_join_key;
 use crate::query::scan_filter_convert::decode_scan_filters;
 use crate::storage::engine::StorageEngine;
 use nodedb_query::scan_filter::ScanFilter;
@@ -128,14 +127,12 @@ pub(crate) fn plan_join_rows<S: StorageEngine>(
         target_filters,
     } = request;
 
-    let source_keys = [join.source_join_col.to_owned()];
-    let target_keys = [join.target_join_col.to_owned()];
-    let mut source_index = HashMap::new();
-    for source in sources {
-        if let Some(key) = encoded_join_key(source, &source_keys)? {
-            source_index.insert(key, source);
-        }
-    }
+    let source_index = JoinSource::build(
+        "UPDATE ... FROM",
+        join.source_collection,
+        join.source_join_col,
+        sources,
+    )?;
     let filters = decode_scan_filters(target_filters)?;
     let crs = engine.crs_context();
     let mut mutations = Vec::new();
@@ -143,10 +140,10 @@ pub(crate) fn plan_join_rows<S: StorageEngine>(
         if !ScanFilter::all_match_value(&filters, &Value::Object(target.clone()), &crs)? {
             continue;
         }
-        let Some(key) = encoded_join_key(target, &target_keys)? else {
-            continue;
-        };
-        let Some(source) = source_index.get(&key) else {
+        let Some(source) = source_index
+            .probe(target.get(join.target_join_col))?
+            .and_then(|index| sources.get(index))
+        else {
             continue;
         };
         let row = Value::Object(joined_row(target, source, join.source_alias));

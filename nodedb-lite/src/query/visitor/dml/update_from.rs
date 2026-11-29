@@ -15,9 +15,9 @@ use crate::error::LiteError;
 use crate::query::assignments::{
     convert_assignments_with_source, joined_row, literal_updates, resolve_updates,
 };
+use crate::query::document_ops::sets::JoinSource;
 use crate::query::document_ops::unit::DocumentMutation;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::query_ops::joins::common::encoded_join_key;
 use crate::storage::engine::StorageEngine;
 
 use crate::query::visitor::adapter::LiteFut;
@@ -65,24 +65,18 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
         let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
         let plan =
             |targets: &super::set_target::TargetRows| -> Result<Vec<DocumentMutation>, LiteError> {
-                let source_keys = [s_join];
-                let target_keys = [t_join];
-                let mut source_index = HashMap::new();
-                for source in source_maps {
-                    if let Some(key) = encoded_join_key(&source, &source_keys)? {
-                        source_index.insert(key, source);
-                    }
-                }
+                let source_index =
+                    JoinSource::build("UPDATE ... FROM", &source_alias, &s_join, &source_maps)?;
                 let crs = engine.crs_context();
                 let mut mutations = Vec::new();
                 for (id, target_row) in targets {
                     if !target_matches(target_row, &target_filters, &crs)? {
                         continue;
                     }
-                    let Some(key) = encoded_join_key(target_row, &target_keys)? else {
-                        continue;
-                    };
-                    let Some(source_row) = source_index.get(&key) else {
+                    let Some(source_row) = source_index
+                        .probe(target_row.get(&t_join))?
+                        .and_then(|index| source_maps.get(index))
+                    else {
                         continue;
                     };
                     let row = update_from_row(target_row, source_row, &source_alias);

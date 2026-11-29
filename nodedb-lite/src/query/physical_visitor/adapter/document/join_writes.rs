@@ -111,7 +111,6 @@ pub(super) async fn merge<S: StorageEngine>(
     let mutations = document_ops::sets::plan_merge_rows(
         engine,
         document_ops::sets::MergeRows {
-            target_collection: target_collection.as_str(),
             targets: &targets,
             sources: &sources,
             source_alias: &source_alias,

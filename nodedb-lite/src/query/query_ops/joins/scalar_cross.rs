@@ -11,17 +11,19 @@
 //! no match attaches NULL, and one with two or more matches fails the
 //! statement with SQLSTATE `21000`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use nodedb_physical::physical_plan::{
     ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_CROSS_JOIN, SCALAR_LEFT_JOIN,
 };
+use nodedb_query::join_match::{JoinBuckets, MatchScratch};
 use nodedb_sql::types::JoinType;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
-use super::common::{encoded_join_key, merge_rows};
+use super::common::{file_rows, join_key, merge_rows};
 use super::emission::JoinEmission;
 
 /// The message of a scalar subquery that returns more than one row.
@@ -101,27 +103,23 @@ fn too_many_rows() -> LiteError {
     }
 }
 
-/// The rows of a correlated scalar subquery by encoded key. A row with a
-/// NULL key holds no bucket. The scalar left join and the LATERAL ON test
-/// share it.
+/// The rows of a correlated scalar subquery by key, under the join match
+/// rule. A row with a NULL key files nowhere. The scalar left join and the
+/// LATERAL ON test share it.
 #[derive(Debug)]
 pub(crate) struct ScalarKeyIndex {
-    buckets: HashMap<Vec<u8>, Vec<usize>>,
+    buckets: JoinBuckets,
+    /// Probe buffers, reused across probes.
+    scratch: RefCell<MatchScratch>,
 }
 
 impl ScalarKeyIndex {
     /// The positions of `rows` by their key over `keys`.
-    pub(crate) fn build(
-        rows: &[HashMap<String, Value>],
-        keys: &[String],
-    ) -> Result<Self, LiteError> {
-        let mut buckets: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
-        for (index, row) in rows.iter().enumerate() {
-            if let Some(key) = encoded_join_key(row, keys)? {
-                buckets.entry(key).or_default().push(index);
-            }
+    pub(crate) fn build(rows: &[HashMap<String, Value>], keys: &[String]) -> Self {
+        Self {
+            buckets: file_rows(rows, keys),
+            scratch: RefCell::default(),
         }
-        Ok(Self { buckets })
     }
 
     /// The one row of `rows` whose key matches `probe` over `probe_keys`.
@@ -134,10 +132,10 @@ impl ScalarKeyIndex {
         probe: &HashMap<String, Value>,
         probe_keys: &[String],
     ) -> Result<Option<&'r HashMap<String, Value>>, LiteError> {
-        let candidates = encoded_join_key(probe, probe_keys)?
-            .and_then(|key| self.buckets.get(&key))
-            .map_or(&[][..], Vec::as_slice);
-        match candidates {
+        let mut scratch = self.scratch.borrow_mut();
+        self.buckets
+            .matches_into(&join_key(probe, probe_keys), &mut scratch);
+        match scratch.hits.as_slice() {
             [] => Ok(None),
             [only] => Ok(rows.get(*only)),
             [_, _, ..] => Err(too_many_rows()),
@@ -161,7 +159,7 @@ pub(super) fn scalar_left_into(
     stage: &mut JoinEmission<'_, '_>,
     emit: &mut impl FnMut(HashMap<String, Value>) -> bool,
 ) -> Result<(), LiteError> {
-    let index = ScalarKeyIndex::build(build, build_keys)?;
+    let index = ScalarKeyIndex::build(build, build_keys);
     let mut full = false;
     for left in probe {
         let matched = index.matched(build, left, probe_keys)?;
@@ -246,6 +244,36 @@ mod tests {
             probe(vec![keyed(Value::String("b".into()))], side(), usize::MAX).expect("probe");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("q.v"), Some(&Value::Integer(3)));
+    }
+
+    /// Keys match under `sql_order`: two build rows that both equal a probe
+    /// key are two matches, though their keys differ.
+    #[test]
+    fn scalar_keys_match_by_sql_order() {
+        let side = || {
+            vec![
+                row(&[("c", Value::String("5".into())), ("v", Value::Integer(1))]),
+                row(&[("c", Value::Integer(5)), ("v", Value::Integer(2))]),
+                row(&[("c", Value::String("abc".into())), ("v", Value::Integer(3))]),
+                row(&[("c", Value::Null), ("v", Value::Integer(4))]),
+            ]
+        };
+        let one = |key: Value| {
+            let rows = probe(vec![keyed(key)], side(), usize::MAX).expect("probe");
+            rows.first().and_then(|row| row.get("q.v")).cloned()
+        };
+        assert!(matches!(
+            probe(vec![keyed(Value::Integer(5))], side(), usize::MAX),
+            Err(LiteError::CardinalityViolation { .. })
+        ));
+        assert!(matches!(
+            probe(vec![keyed(Value::String("5".into()))], side(), usize::MAX),
+            Err(LiteError::CardinalityViolation { .. })
+        ));
+        assert_eq!(one(Value::String("5.0".into())), Some(Value::Integer(2)));
+        assert_eq!(one(Value::String("abc".into())), Some(Value::Integer(3)));
+        assert_eq!(one(Value::Null), None);
+        assert_eq!(one(Value::Float(6.0)), None);
     }
 
     #[test]

@@ -2,12 +2,12 @@
 
 //! Snapshot match decisions lowered to one document statement.
 
+use super::JoinSource;
 use super::actions::{MergeWrite, merge_mutation, plan_merge_write};
 use crate::error::LiteError;
 use crate::query::assignments::joined_row;
 use crate::query::document_ops::unit::{DocumentMutation, DocumentTarget};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::query_ops::joins::common::encoded_join_key;
 use crate::query::scan_filter_convert::decode_scan_filters;
 use crate::storage::engine::StorageEngine;
 use nodedb_physical::physical_plan::document::merge_types::{MergeClauseKind, MergeClauseOp};
@@ -16,7 +16,6 @@ use nodedb_types::Value;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) struct MergeRows<'a> {
-    pub target_collection: &'a str,
     pub targets: &'a [(DocumentTarget, HashMap<String, Value>)],
     pub sources: &'a [HashMap<String, Value>],
     pub source_alias: &'a str,
@@ -29,14 +28,12 @@ pub(crate) fn plan_merge_rows<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     request: MergeRows<'_>,
 ) -> Result<Vec<DocumentMutation>, LiteError> {
-    let target_keys = vec![request.target_join_col.to_owned()];
-    let source_keys = vec![request.source_join_col.to_owned()];
-    let mut source_index: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
-    for (index, source) in request.sources.iter().enumerate() {
-        if let Some(key) = encoded_join_key(source, &source_keys)? {
-            source_index.entry(key).or_default().push(index);
-        }
-    }
+    let source_index = JoinSource::build(
+        "MERGE",
+        request.source_alias,
+        request.source_join_col,
+        request.sources,
+    )?;
     let predicates = request
         .clauses
         .iter()
@@ -47,34 +44,22 @@ pub(crate) fn plan_merge_rows<S: StorageEngine>(
     let mut matched_sources = HashSet::new();
     let mut mutations = Vec::new();
     for (id, target) in request.targets {
-        let source_indices =
-            encoded_join_key(target, &target_keys)?.and_then(|key| source_index.get(&key));
-        if let Some(source_indices) = source_indices {
-            let mut written = false;
-            for index in source_indices {
-                matched_sources.insert(*index);
-                let source = &request.sources[*index];
-                if let Some(write) = matching_write(
-                    request.clauses,
-                    &predicates,
-                    MergeClauseKind::Matched,
-                    target,
-                    source,
-                    request.source_alias,
-                    &crs,
-                )? && let Some(mutation) = merge_mutation(id.clone(), write)?
-                {
-                    if written {
-                        return Err(LiteError::BadRequest {
-                            detail: format!(
-                                "MERGE source matches target identity {id:?} in '{}' more than once",
-                                request.target_collection
-                            ),
-                        });
-                    }
-                    mutations.push(mutation);
-                    written = true;
-                }
+        let matched = source_index
+            .probe(target.get(request.target_join_col))?
+            .and_then(|index| request.sources.get(index).map(|source| (index, source)));
+        if let Some((index, source)) = matched {
+            matched_sources.insert(index);
+            if let Some(write) = matching_write(
+                request.clauses,
+                &predicates,
+                MergeClauseKind::Matched,
+                target,
+                source,
+                request.source_alias,
+                &crs,
+            )? && let Some(mutation) = merge_mutation(id.clone(), write)?
+            {
+                mutations.push(mutation);
             }
         } else if let Some(write) = matching_write(
             request.clauses,
