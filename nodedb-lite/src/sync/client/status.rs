@@ -24,11 +24,12 @@ pub enum SyncFault {
         refusal: CollectionSchemaRefusal,
         detail: String,
     },
-    /// Origin refused a shape subscription with a refusal no retry in this
-    /// session clears. A `PolicyRefused` or `InvalidPredicate` shape is
-    /// dropped locally: a re-subscribe fails the same way. A
-    /// `MalformedRows` or `ShapeLimitReached` shape stays, and the next
-    /// connect subscribes it again.
+    /// Origin refused a shape subscribe or resync with a permanent refusal.
+    /// No retry in this session clears it. A `PolicyRefused`,
+    /// `InvalidPredicate` or `InvalidCollection` shape is dropped locally: a
+    /// re-subscribe fails the same way. Any other refused shape stays, and
+    /// the next connect subscribes it again. An empty `shape_id` names a
+    /// request whose body Origin failed to decode.
     #[error(
         "Origin refused shape '{shape_id}' ({refusal:?}): {detail}; fix the cause, then \
          subscribe the shape again"

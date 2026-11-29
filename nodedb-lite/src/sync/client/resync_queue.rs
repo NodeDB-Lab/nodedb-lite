@@ -6,6 +6,10 @@
 //! its answer asks for nothing more. An answer whose body does not decode
 //! names no shape. So every resync awaiting an answer is owed again, after
 //! the backoff a refused shape subscribe waits.
+//!
+//! A reject carries a refusal class. A retryable one owes the resync again
+//! after the same backoff. A permanent one releases it: the shape holds no
+//! resync, so a later gap asks for a new one.
 
 use std::collections::BTreeMap;
 
@@ -20,7 +24,8 @@ pub(crate) struct ResyncQueue {
     owed: BTreeMap<String, (ResyncRequestMsg, u64)>,
     /// Shape ID → the request that went out and awaits Origin's answer.
     awaiting: BTreeMap<String, ResyncRequestMsg>,
-    /// Shape ID → undecodable answers in a row since the last answer.
+    /// Shape ID → retries in a row since the last answer: undecodable
+    /// answers and retryable refusals.
     attempts: BTreeMap<String, u32>,
 }
 
@@ -85,13 +90,42 @@ impl ResyncQueue {
         let awaiting = std::mem::take(&mut self.awaiting);
         let mut shapes = Vec::with_capacity(awaiting.len());
         for (shape_id, request) in awaiting {
-            let attempts = self.attempts.entry(shape_id.clone()).or_insert(0);
-            let not_before = now_ms.saturating_add(backoff_ms(*attempts));
-            *attempts = attempts.saturating_add(1);
-            self.owed.insert(shape_id.clone(), (request, not_before));
+            self.owe_after_backoff(request, now_ms);
             shapes.push(shape_id);
         }
         shapes
+    }
+
+    /// Owe the resync of `shape_id` again after its backoff counted from
+    /// `now_ms`, when one awaits Origin's answer. Returns the wait in
+    /// milliseconds, or `None` when no resync of the shape awaits.
+    pub(super) fn retry(&mut self, shape_id: &str, now_ms: u64) -> Option<u64> {
+        let request = self.awaiting.remove(shape_id)?;
+        Some(self.owe_after_backoff(request, now_ms))
+    }
+
+    /// Release every resync that awaits an answer. Returns the shapes
+    /// released, sorted.
+    pub(super) fn release_unanswered(&mut self) -> Vec<String> {
+        let awaiting = std::mem::take(&mut self.awaiting);
+        let shapes: Vec<String> = awaiting.into_keys().collect();
+        for shape_id in &shapes {
+            self.attempts.remove(shape_id);
+        }
+        shapes
+    }
+
+    /// Owe `request` after its shape's backoff counted from `now_ms`.
+    /// Returns the wait in milliseconds.
+    fn owe_after_backoff(&mut self, request: ResyncRequestMsg, now_ms: u64) -> u64 {
+        let attempts = self.attempts.entry(request.shape_id.clone()).or_insert(0);
+        let wait_ms = backoff_ms(*attempts);
+        *attempts = attempts.saturating_add(1);
+        self.owed.insert(
+            request.shape_id.clone(),
+            (request, now_ms.saturating_add(wait_ms)),
+        );
+        wait_ms
     }
 
     /// Drop every resync. A reconnect starts a session that holds no shape

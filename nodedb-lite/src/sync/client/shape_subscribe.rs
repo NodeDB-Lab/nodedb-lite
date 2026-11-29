@@ -6,14 +6,12 @@
 //! shape set is the source: a restart re-subscribes it.
 //!
 //! Origin answers a subscribe with a `ShapeSnapshot` or a
-//! `ShapeSnapshotReject`. A retryable refusal owes the subscribe again after
-//! a capped backoff. Any other refusal is a [`SyncFault::ShapeRefused`].
+//! `ShapeSnapshotReject`. `shape_reject` applies the reject by its class.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 use nodedb_types::sync::shape::ShapeDefinition;
-use nodedb_types::sync::wire::{ShapeSnapshotRefusal, ShapeSnapshotRejectMsg};
 
 use super::state::SyncClient;
 
@@ -38,7 +36,7 @@ pub(crate) struct ShapeSubscribeQueue {
 impl ShapeSubscribeQueue {
     /// Owe the subscribe of `shape_id` again after its backoff, counted
     /// from `now_ms`. Returns the wait in milliseconds.
-    fn owe_after_backoff(&mut self, shape_id: &str, now_ms: u64) -> u64 {
+    pub(super) fn owe_after_backoff(&mut self, shape_id: &str, now_ms: u64) -> u64 {
         let attempts = self.attempts.entry(shape_id.to_string()).or_insert(0);
         let wait_ms = backoff_ms(*attempts);
         *attempts = attempts.saturating_add(1);
@@ -47,17 +45,29 @@ impl ShapeSubscribeQueue {
             .insert(shape_id.to_string(), now_ms.saturating_add(wait_ms));
         wait_ms
     }
-}
 
-/// What a `ShapeSnapshotReject` did to the shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ShapeRejectOutcome {
-    /// The subscribe goes out again after a backoff.
-    Retry,
-    /// The shape stays; the next connect subscribes it again.
-    Held,
-    /// The shape left the shape set: no re-subscribe can succeed.
-    Dropped,
+    /// Whether the subscribe of `shape_id` went out and awaits Origin's
+    /// answer.
+    pub(super) fn is_awaiting(&self, shape_id: &str) -> bool {
+        self.awaiting.contains(shape_id)
+    }
+
+    /// Stop awaiting the subscribe of `shape_id`. An owed subscribe of it
+    /// stays owed.
+    pub(super) fn release(&mut self, shape_id: &str) {
+        self.attempts.remove(shape_id);
+        self.awaiting.remove(shape_id);
+    }
+
+    /// Stop awaiting every subscribe that awaits an answer. Returns the
+    /// shapes released, sorted.
+    pub(super) fn release_unanswered(&mut self) -> Vec<String> {
+        let awaiting: Vec<String> = std::mem::take(&mut self.awaiting).into_iter().collect();
+        for shape_id in &awaiting {
+            self.attempts.remove(shape_id);
+        }
+        awaiting
+    }
 }
 
 /// The wait before retry number `attempts` of one shape's snapshot read, in
@@ -165,66 +175,6 @@ impl SyncClient {
         }
         awaiting
     }
-
-    /// Apply a `ShapeSnapshotReject`. Every refusal is handled by name: a
-    /// new one is a compile error here.
-    pub(crate) async fn handle_shape_snapshot_reject(
-        &self,
-        reject: &ShapeSnapshotRejectMsg,
-        now_ms: u64,
-    ) -> ShapeRejectOutcome {
-        match reject.refusal {
-            // The subscribe goes out again. Its snapshot also answers a
-            // resync of the shape that awaits Origin.
-            ShapeSnapshotRefusal::RateLimited | ShapeSnapshotRefusal::QueryFailed => {
-                let wait_ms = self
-                    .shape_subscribes
-                    .lock()
-                    .await
-                    .owe_after_backoff(&reject.shape_id, now_ms);
-                tracing::debug!(
-                    shape_id = %reject.shape_id,
-                    refusal = ?reject.refusal,
-                    wait_ms,
-                    "Origin refused the shape subscribe for now; subscribing again after backoff"
-                );
-                ShapeRejectOutcome::Retry
-            }
-            // The shape can never subscribe as defined: it leaves the set.
-            ShapeSnapshotRefusal::PolicyRefused | ShapeSnapshotRefusal::InvalidPredicate => {
-                self.refuse_shape(reject).await;
-                self.shapes.lock().await.unsubscribe(&reject.shape_id);
-                self.last_seen_lsn.lock().await.remove(&reject.shape_id);
-                ShapeRejectOutcome::Dropped
-            }
-            // Stored rows can change, and the application can unsubscribe
-            // another shape: the shape stays for the next connect.
-            ShapeSnapshotRefusal::MalformedRows | ShapeSnapshotRefusal::ShapeLimitReached => {
-                self.refuse_shape(reject).await;
-                ShapeRejectOutcome::Held
-            }
-        }
-    }
-
-    /// Record a refusal no retry this session can lift. It answers the
-    /// shape's subscribe and its resync, so neither awaits Origin.
-    async fn refuse_shape(&self, reject: &ShapeSnapshotRejectMsg) {
-        let mut queue = self.shape_subscribes.lock().await;
-        queue.attempts.remove(&reject.shape_id);
-        queue.awaiting.remove(&reject.shape_id);
-        drop(queue);
-        self.resyncs.lock().await.answered(&reject.shape_id);
-        self.faults
-            .lock()
-            .await
-            .refuse_shape(&reject.shape_id, reject.refusal, &reject.detail);
-        tracing::error!(
-            shape_id = %reject.shape_id,
-            refusal = ?reject.refusal,
-            detail = %reject.detail,
-            "Origin refused the shape subscription"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -232,7 +182,7 @@ mod tests {
     use nodedb_types::sync::shape::ShapeType;
 
     use super::*;
-    use crate::sync::client::{SyncConfig, SyncFault};
+    use crate::sync::client::SyncConfig;
 
     fn client() -> SyncClient {
         SyncClient::new(SyncConfig::new("wss://localhost:9090/sync", "t"))
@@ -248,14 +198,6 @@ mod tests {
             },
             description: String::new(),
             field_filter: vec![],
-        }
-    }
-
-    fn reject(id: &str, refusal: ShapeSnapshotRefusal) -> ShapeSnapshotRejectMsg {
-        ShapeSnapshotRejectMsg {
-            shape_id: id.into(),
-            refusal,
-            detail: "refused".into(),
         }
     }
 
@@ -280,23 +222,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rate_limited_subscribe_retries_after_a_growing_backoff() {
-        let client = client();
-        client.shapes().lock().await.subscribe(shape("s"));
-        let limited = reject("s", ShapeSnapshotRefusal::RateLimited);
-        assert_eq!(
-            client.handle_shape_snapshot_reject(&limited, 1_000).await,
-            ShapeRejectOutcome::Retry
-        );
-        assert!(client.due_shape_subscribes(1_100).await.is_empty());
-        assert_eq!(client.due_shape_subscribes(1_200).await.len(), 1);
-        client.handle_shape_snapshot_reject(&limited, 2_000).await;
-        assert!(client.due_shape_subscribes(2_300).await.is_empty());
-        assert_eq!(client.due_shape_subscribes(2_400).await.len(), 1);
-        assert!(client.sync_faults().await.is_empty());
-    }
-
-    #[tokio::test]
     async fn an_undecodable_answer_owes_every_unanswered_subscribe_again() {
         let client = client();
         for id in ["answered", "pending"] {
@@ -318,36 +243,6 @@ mod tests {
             .map(|s| s.shape_id)
             .collect();
         assert_eq!(due, vec!["pending".to_string()]);
-        assert!(client.sync_faults().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_permanent_refusal_drops_the_shape_and_is_a_fault() {
-        let client = client();
-        client.shapes().lock().await.subscribe(shape("p"));
-        let refused = reject("p", ShapeSnapshotRefusal::PolicyRefused);
-        assert_eq!(
-            client.handle_shape_snapshot_reject(&refused, 0).await,
-            ShapeRejectOutcome::Dropped
-        );
-        assert!(!client.shapes().lock().await.is_subscribed("p"));
-        assert!(matches!(
-            client.sync_faults().await.as_slice(),
-            [SyncFault::ShapeRefused { shape_id, .. }] if shape_id == "p"
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_shape_limit_refusal_keeps_the_shape() {
-        let client = client();
-        client.shapes().lock().await.subscribe(shape("l"));
-        let refused = reject("l", ShapeSnapshotRefusal::ShapeLimitReached);
-        assert_eq!(
-            client.handle_shape_snapshot_reject(&refused, 0).await,
-            ShapeRejectOutcome::Held
-        );
-        assert!(client.shapes().lock().await.is_subscribed("l"));
-        client.shape_subscribe_answered("l").await;
         assert!(client.sync_faults().await.is_empty());
     }
 }

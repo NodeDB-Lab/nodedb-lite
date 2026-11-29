@@ -19,7 +19,8 @@ use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_lite::sync::*;
 use nodedb_types::sync::shape::{ShapeDefinition, ShapeType};
 use nodedb_types::sync::wire::{
-    ResyncReason, ShapeDeltaMsg, ShapeSnapshotMsg, ShapeSubscribeMsg, SyncFrame, SyncMessageType,
+    ResyncReason, ShapeDeltaMsg, ShapeRefusalClass, ShapeSnapshotMsg, ShapeSnapshotRefusal,
+    ShapeSubscribeMsg, SyncFrame, SyncMessageType,
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -389,3 +390,60 @@ async fn shape_snapshot_data_queryable_after_import() {
 //     persisted watermark against real storage.
 //   - Origin's `sync_purge_catch_up` in-process suite: the replay a real
 //     Origin sends after a purge.
+
+// ── Shape refusal class ──────────────────────────────────────────────────────
+
+/// Origin refuses a shape whose collection is not valid in the session
+/// database with `InvalidCollection`, a permanent refusal. Lite drops the
+/// shape and surfaces the refusal as a `SyncFault::ShapeRefused`.
+#[tokio::test]
+async fn an_invalid_collection_shape_is_refused_permanently() {
+    let Some(server) = OriginServer::try_spawn() else {
+        eprintln!("SKIP: Origin binary unavailable (set NODEDB_BIN or run via `cargo nextest`)");
+        return;
+    };
+    const SHAPE: &str = "foreign-database-shape";
+
+    let client = Arc::new(SyncClient::new(SyncConfig::new(server.ws_url, "")));
+    // A database qualifier other than the session's own is not a valid
+    // collection name in the session database.
+    client.shapes().lock().await.subscribe(ShapeDefinition {
+        shape_id: SHAPE.into(),
+        tenant_id: 0,
+        shape_type: ShapeType::Document {
+            collection: "7/orders".into(),
+            predicate: Vec::new(),
+        },
+        description: "refusal class interop test".into(),
+        field_filter: vec![],
+    });
+    let delegate: Arc<dyn SyncDelegate> = Arc::new(common::mock_delegate::MockDelegate::new());
+    let sync = tokio::spawn(run_sync_loop(Arc::clone(&client), delegate));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let refusal = loop {
+        let faults = client.sync_faults().await;
+        let refused = faults.iter().find_map(|fault| match fault {
+            SyncFault::ShapeRefused {
+                shape_id, refusal, ..
+            } if shape_id == SHAPE => Some(*refusal),
+            _ => None,
+        });
+        if let Some(refusal) = refused {
+            break refusal;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Origin did not refuse the shape; faults: {faults:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    sync.abort();
+
+    assert_eq!(refusal, ShapeSnapshotRefusal::InvalidCollection);
+    assert_eq!(refusal.class(), ShapeRefusalClass::Permanent);
+    assert!(
+        !client.shapes().lock().await.is_subscribed(SHAPE),
+        "a shape whose collection is not valid stayed in the shape set"
+    );
+}

@@ -196,11 +196,11 @@ async fn a_connect_subscribes_every_persisted_shape_and_retries_a_rate_limited_o
     assert_eq!(subscribed, "stored");
     assert!(client.shapes().lock().await.is_subscribed("stored"));
 
-    let refusal = nodedb_types::sync::wire::ShapeSnapshotRejectMsg {
-        shape_id: "stored".into(),
-        refusal: nodedb_types::sync::wire::ShapeSnapshotRefusal::RateLimited,
-        detail: "slow down".into(),
-    };
+    let refusal = nodedb_types::sync::wire::ShapeSnapshotRejectMsg::new(
+        "stored",
+        nodedb_types::sync::wire::ShapeSnapshotRefusal::RateLimited,
+        "slow down",
+    );
     common::ws_origin::send_frame(&mut ws, SyncMessageType::ShapeSnapshotReject, &refusal).await;
     loop {
         let frame = next_data_frame(&mut ws)
