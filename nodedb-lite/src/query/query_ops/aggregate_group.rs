@@ -14,8 +14,8 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
-/// Each group: its key values and its rows, by key discriminant.
-pub(super) type GroupMap = HashMap<String, (Vec<Value>, Vec<HashMap<String, Value>>)>;
+/// Each group: its key values and borrowed row references, by key discriminant.
+pub(super) type GroupMap<'a> = HashMap<String, (Vec<Value>, Vec<&'a HashMap<String, Value>>)>;
 
 /// Group rows by the specified key columns.
 ///
@@ -23,14 +23,14 @@ pub(super) type GroupMap = HashMap<String, (Vec<Value>, Vec<HashMap<String, Valu
 /// of the key is the `HashMap` discriminant, and the first row's
 /// `Vec<Value>` rides beside it for output. An empty `group_by` gives one
 /// group, empty or not.
-pub(super) fn group_rows(
-    rows: &[HashMap<String, Value>],
+pub(super) fn group_rows<'a>(
+    rows: &'a [HashMap<String, Value>],
     group_by: &[GroupKeySpec],
     crs: &CrsContext<'_>,
-) -> Result<GroupMap, LiteError> {
-    let mut groups: GroupMap = HashMap::new();
+) -> Result<GroupMap<'a>, LiteError> {
+    let mut groups: GroupMap<'a> = HashMap::new();
     if group_by.is_empty() {
-        groups.insert(String::new(), (Vec::new(), rows.to_vec()));
+        groups.insert(String::new(), (Vec::new(), rows.iter().collect()));
         return Ok(groups);
     }
     for row in rows {
@@ -43,23 +43,24 @@ pub(super) fn group_rows(
             .entry(key_str)
             .or_insert_with(|| (key, Vec::new()))
             .1
-            .push(row.clone());
+            .push(row);
     }
     Ok(groups)
 }
 
+const NULL_VALUE: Value = Value::Null;
+
 /// The value `field` names in `row`. A qualified field `t.col` reads a
 /// join's merged row under that key, and a single relation's row under the
 /// bare column name. A missing field reads `Null`.
-pub(super) fn read_field(row: &HashMap<String, Value>, field: &str) -> Value {
+pub(super) fn read_field_ref<'a>(row: &'a HashMap<String, Value>, field: &str) -> &'a Value {
     row.get(field)
         .or_else(|| {
             field
                 .rsplit_once('.')
                 .and_then(|(_, column)| row.get(column))
         })
-        .cloned()
-        .unwrap_or(Value::Null)
+        .unwrap_or(&NULL_VALUE)
 }
 
 /// Resolve one group key for a row.
@@ -73,8 +74,8 @@ fn group_key_value(
     crs: &CrsContext<'_>,
 ) -> Result<Value, LiteError> {
     match (&spec.expr, &spec.field) {
-        (Some(expr), _) => Ok(expr.eval(&Value::Object(row.clone()), crs)?),
-        (None, Some(field)) => Ok(read_field(row, field)),
+        (Some(expr), _) => Ok(expr.eval_borrowed(row, crs)?),
+        (None, Some(field)) => Ok(read_field_ref(row, field).clone()),
         (None, None) => Ok(Value::Null),
     }
 }
