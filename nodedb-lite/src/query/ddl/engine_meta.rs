@@ -136,6 +136,7 @@ pub(in crate::query) fn engine_collection_meta_ops(
         bitemporal,
         crdt: false,
         descriptor_version: 1,
+        type_guards: Vec::new(),
     };
 
     let key = format!("collection:{name}");

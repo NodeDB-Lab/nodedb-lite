@@ -123,8 +123,8 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         FieldScope::Document
     };
     // A partial write merges onto the stored row, which a generated column
-    // reads.
-    let current = if partial && rules.has_generated() {
+    // or typeguard reads.
+    let current = if partial && (rules.has_generated() || rules.has_type_guards()) {
         let stored = engine
             .crdt
             .lock()

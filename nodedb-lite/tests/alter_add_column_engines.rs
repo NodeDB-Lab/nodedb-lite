@@ -99,6 +99,7 @@ async fn seed_vector_primary<S: StorageEngine>(db: &NodeDbLite<S>, name: &str) {
         bitemporal: false,
         crdt: false,
         descriptor_version: 1,
+        type_guards: Vec::new(),
     };
     db.storage()
         .put(

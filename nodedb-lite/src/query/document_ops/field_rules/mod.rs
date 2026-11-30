@@ -5,6 +5,7 @@ mod cache;
 mod generated;
 mod infer;
 mod rules;
+pub(crate) mod typeguard;
 
 pub(crate) use apply::{FieldScope, PreparedFields, apply_field_rules, apply_field_rules_ref};
 pub(crate) use cache::FieldRulesCache;

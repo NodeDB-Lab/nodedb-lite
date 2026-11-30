@@ -192,6 +192,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             bitemporal,
             crdt,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         };
         let key = format!("collection:{name}");
         let bytes =

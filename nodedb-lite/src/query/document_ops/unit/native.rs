@@ -278,8 +278,10 @@ async fn stage<S: StorageEngine>(
                     let valid_change = valid_time.on_conflict(assigns);
                     if on_conflict_updates.is_empty() {
                         // The body merges onto the stored row, so a generated
-                        // column reads the stored fields the body omits.
-                        let current = if rules.has_generated() && !declared_crdt {
+                        // column or typeguard reads the stored fields the body omits.
+                        let current = if (rules.has_generated() || rules.has_type_guards())
+                            && !declared_crdt
+                        {
                             Some(native_public_row(&id, previous, primary_key)?)
                         } else {
                             None

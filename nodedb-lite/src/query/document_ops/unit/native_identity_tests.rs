@@ -57,6 +57,7 @@ async fn declared_custom_key_row_upsert_keeps_scalar_and_text_hydration_on_one_i
         bitemporal: false,
         crdt: true,
         descriptor_version: 1,
+        type_guards: Vec::new(),
     };
     db.storage
         .put(

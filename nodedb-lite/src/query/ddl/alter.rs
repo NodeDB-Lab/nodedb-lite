@@ -142,7 +142,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         Ok(AlterTarget::Missing)
     }
 
-    fn has_crdt_collection(&self, table_name: &str) -> Result<bool, LiteError> {
+    pub(super) fn has_crdt_collection(&self, table_name: &str) -> Result<bool, LiteError> {
         Ok(self
             .crdt
             .lock()
@@ -337,7 +337,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         guard.finish(result)
     }
 
-    async fn materialize_implicit_document_meta(
+    pub(super) async fn materialize_implicit_document_meta(
         &self,
         table_name: &str,
     ) -> Result<CollectionMeta, LiteError> {
@@ -357,11 +357,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             bitemporal,
             crdt: false,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         })
     }
 }
 
-fn advance_descriptor_meta(
+pub(super) fn advance_descriptor_meta(
     table_name: &str,
     meta: &mut CollectionMeta,
     descriptor: Option<CollectionDescriptor>,
@@ -397,7 +398,7 @@ fn alter_ok(engine: &str, table_name: &str) -> QueryResult {
     }
 }
 
-async fn persist_collection_meta<S: StorageEngine>(
+pub(super) async fn persist_collection_meta<S: StorageEngine>(
     storage: &S,
     name: &str,
     meta: &CollectionMeta,

@@ -25,6 +25,8 @@ use crate::nodedb::CollectionMeta;
 use crate::query::catalog_columns::{DOCUMENT_KEY, declared_column_info, declares_key};
 use crate::query::generated_columns::{GeneratedColumn, GeneratedColumns};
 
+use super::typeguard::{CompiledTypeGuard, compile_type_guards};
+
 /// One declared column a write re-types, with the column metadata the
 /// shared coercion reads.
 #[derive(Debug, Clone)]
@@ -97,6 +99,8 @@ pub(crate) struct SchemalessFieldRules {
     pub(super) declared: Vec<DeclaredField>,
     /// The `GENERATED ALWAYS AS` columns, the primary key left out.
     pub(super) generated: GeneratedColumns,
+    /// The typeguard field rules for this collection.
+    pub(super) type_guards: Vec<CompiledTypeGuard>,
     /// Whether the collection is declared `WITH (crdt=true)`.
     pub(super) crdt: bool,
     /// The collection's primary key field (`"id"` unless declared otherwise).
@@ -121,6 +125,7 @@ impl SchemalessFieldRules {
             collection: collection.to_owned(),
             declared: Vec::new(),
             generated: GeneratedColumns::default(),
+            type_guards: Vec::new(),
             crdt: false,
             primary_key: DOCUMENT_KEY.to_string(),
             known_fields,
@@ -140,6 +145,11 @@ impl SchemalessFieldRules {
         }
         let crdt = meta.crdt || parsed.descriptor.as_ref().is_some_and(|d| d.crdt);
         let vector_primary = parsed.vector_primary;
+        let type_guards = if vector_primary {
+            Vec::new()
+        } else {
+            compile_type_guards(&meta.type_guards)?
+        };
         // A schemaless collection declares at most one key column.
         let primary_key = parsed.primary_key(&meta.fields);
         let mut known_fields: HashSet<String> =
@@ -152,6 +162,7 @@ impl SchemalessFieldRules {
                 collection: meta.name.clone(),
                 declared: Vec::new(),
                 generated: GeneratedColumns::default(),
+                type_guards,
                 crdt,
                 primary_key: primary_key.to_string(),
                 known_fields,
@@ -184,6 +195,7 @@ impl SchemalessFieldRules {
             collection: meta.name.clone(),
             declared,
             generated: GeneratedColumns::order(generated)?,
+            type_guards,
             crdt,
             primary_key: primary_key.to_string(),
             known_fields,
@@ -193,13 +205,18 @@ impl SchemalessFieldRules {
 
     /// Whether no rule changes a write.
     pub(crate) fn is_empty(&self) -> bool {
-        self.declared.is_empty() && self.generated.is_empty()
+        self.declared.is_empty() && self.generated.is_empty() && self.type_guards.is_empty()
     }
 
     /// Whether the collection declares a generated column. A write that
     /// merges onto a stored row then reads that row.
     pub(crate) fn has_generated(&self) -> bool {
         !self.generated.is_empty()
+    }
+
+    /// Whether the collection declares any typeguard.
+    pub(crate) fn has_type_guards(&self) -> bool {
+        !self.type_guards.is_empty()
     }
 
     /// Whether the collection is declared `WITH (crdt=true)`.
@@ -241,6 +258,7 @@ mod tests {
             bitemporal: false,
             crdt: false,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         }
     }
 

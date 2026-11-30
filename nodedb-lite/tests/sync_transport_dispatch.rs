@@ -620,6 +620,7 @@ async fn collection_schema_announced_before_first_delta_and_deduped() {
             bitemporal: false,
             crdt: false,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         },
     );
     // Never acknowledged, so the collection still has pending work on every

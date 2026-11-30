@@ -44,6 +44,10 @@ pub struct CollectionMeta {
     /// infer new `'any'` fields into `fields`.
     #[serde(default = "default_descriptor_version")]
     pub descriptor_version: u64,
+    /// Write-time type, requirement, CHECK, and DEFAULT/VALUE rules for
+    /// schemaless document collections.
+    #[serde(default)]
+    pub type_guards: Vec<nodedb_types::TypeGuardFieldDef>,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -80,6 +84,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             bitemporal: false,
             crdt: false,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         };
         let key = format!("collection:{name}");
         let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
@@ -144,6 +149,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             bitemporal: false,
             crdt: false,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         };
         let key = format!("collection:{name}");
         let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
@@ -260,6 +266,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     bitemporal: false,
                     crdt: false,
                     descriptor_version: 1,
+                    type_guards: Vec::new(),
                 });
             }
         }
@@ -315,5 +322,6 @@ pub(crate) fn implicit_collection_meta_for(
         bitemporal: false,
         crdt: false,
         descriptor_version: 1,
+        type_guards: Vec::new(),
     })
 }

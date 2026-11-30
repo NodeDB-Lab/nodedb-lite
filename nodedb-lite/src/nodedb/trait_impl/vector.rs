@@ -384,6 +384,7 @@ mod tests {
             bitemporal: false,
             crdt: false,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         };
         db.storage
             .put(

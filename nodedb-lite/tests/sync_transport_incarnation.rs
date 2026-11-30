@@ -66,6 +66,7 @@ fn mock_with_pending() -> Arc<MockDelegate> {
             bitemporal: false,
             crdt: true,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         },
     );
     mock.set_pending(vec![PendingDelta {

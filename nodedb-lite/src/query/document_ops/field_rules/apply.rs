@@ -182,6 +182,31 @@ fn judge<'a>(
             *slot = stored;
         }
     }
+    if rules.has_type_guards() {
+        let (merged, injected) = if rules.crdt() {
+            (
+                super::typeguard::build_merged_view(prior, &fields),
+                Vec::new(),
+            )
+        } else {
+            super::typeguard::inject_type_guards(
+                &rules.collection,
+                &rules.type_guards,
+                prior,
+                &mut fields,
+                crs,
+            )?
+        };
+        super::typeguard::check_type_guards(
+            &rules.collection,
+            &rules.type_guards,
+            &merged,
+            scope,
+            &injected,
+            &computed,
+            crs,
+        )?;
+    }
     Ok(PreparedFields { fields })
 }
 
@@ -204,6 +229,7 @@ mod tests {
             bitemporal: false,
             crdt: false,
             descriptor_version: 1,
+            type_guards: Vec::new(),
         };
         SchemalessFieldRules::compile(Some(&meta)).expect("compile")
     }

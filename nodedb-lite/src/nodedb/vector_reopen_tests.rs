@@ -139,6 +139,7 @@ async fn declare_vector_primary(storage: &ControlledStorage) {
         bitemporal: false,
         crdt: false,
         descriptor_version: 1,
+        type_guards: Vec::new(),
     };
     storage
         .batch_write(&[crate::storage::engine::WriteOp::Put {

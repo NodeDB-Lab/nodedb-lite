@@ -206,6 +206,7 @@ async fn seed_vector_primary(storage: &PagedbStorageMem, name: &str) {
         bitemporal: false,
         crdt: false,
         descriptor_version: 1,
+        type_guards: Vec::new(),
     };
     storage
         .put(

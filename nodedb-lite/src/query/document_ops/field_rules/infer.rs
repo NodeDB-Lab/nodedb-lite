@@ -114,6 +114,7 @@ pub(crate) async fn prepare_meta_infer_op<S: StorageEngine>(
                 bitemporal,
                 crdt: false,
                 descriptor_version: 2,
+                type_guards: Vec::new(),
             }
         }
     };

@@ -317,6 +317,7 @@ async fn declared_select_and_returning_share_typed_rows_and_column_order() {
         bitemporal: false,
         crdt: false,
         descriptor_version: 1,
+        type_guards: Vec::new(),
     };
     engine
         .storage

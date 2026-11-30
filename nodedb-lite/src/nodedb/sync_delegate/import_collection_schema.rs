@@ -95,6 +95,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 bitemporal: descriptor.bitemporal,
                 crdt: descriptor.crdt,
                 descriptor_version: version,
+                type_guards: Vec::new(),
             };
             let bytes =
                 sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
