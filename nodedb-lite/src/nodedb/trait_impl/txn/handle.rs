@@ -47,7 +47,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
         let db = self.session.db;
         let result = async {
             check_user_collection(collection)?;
-            let call = BlockCall::read(self.session.stage_mut()?)?;
+            let call = BlockCall::read(self.session.stage_mut()?, &db.query_engine).await?;
             call.run(db.staged_document_get(&call.block, collection, id))
                 .await
         }
@@ -241,7 +241,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
         let db = self.session.db;
         let result = async {
             check_user_collection(search.collection)?;
-            let call = BlockCall::read(self.session.stage_mut()?)?;
+            let call = BlockCall::read(self.session.stage_mut()?, &db.query_engine).await?;
             let collection = search.collection;
             let allowed = search.allowed_ids;
             call.run(async {
@@ -274,7 +274,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
         let db = self.session.db;
         let result = async {
             check_user_collection(collection)?;
-            let call = BlockCall::read(self.session.stage_mut()?)?;
+            let call = BlockCall::read(self.session.stage_mut()?, &db.query_engine).await?;
             call.run(db.staged_text_search(
                 &call.block,
                 BlockTextSearch {
@@ -379,7 +379,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
     ) -> NodeDbResult<SubGraph> {
         let db = self.session.db;
         let result = async {
-            let call = BlockCall::read(self.session.stage_mut()?)?;
+            let call = BlockCall::read(self.session.stage_mut()?, &db.query_engine).await?;
             call.run(db.staged_traverse(
                 &call.block,
                 BlockTraverse {

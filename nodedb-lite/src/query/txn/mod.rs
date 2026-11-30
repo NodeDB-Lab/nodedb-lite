@@ -10,6 +10,8 @@ pub(crate) mod kv;
 mod overlays;
 pub(crate) mod routing;
 pub(crate) mod scope;
+#[cfg(test)]
+mod snapshot_tests;
 pub(crate) mod sparse;
 pub(crate) mod stage;
 pub(crate) mod text;

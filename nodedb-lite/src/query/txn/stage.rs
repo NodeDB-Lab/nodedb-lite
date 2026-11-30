@@ -16,6 +16,9 @@ use crate::nodedb::KvLocalState;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::kv_ops::source::WriteOrderLease;
 use crate::storage::engine::StorageEngine;
+use crate::storage::pinned_read::SharedPin;
+use crate::storage::snapshot::SnapshotCore;
+use crate::storage::snapshot_scope::unscoped;
 
 use super::block::{BlockCheckpoint, TxnBlock, TxnRegistry};
 
@@ -34,6 +37,10 @@ pub(crate) struct TxnStage {
     block: Arc<TxnBlock>,
     /// The block's admission, from its first write on.
     admission: Option<TextMutationGuard>,
+    /// Snapshot pin captured lazily before the block's first write.
+    pin: Option<SharedPin>,
+    /// Whether the block executed a read under `pin` before its first write.
+    has_read: bool,
     savepoints: Vec<Savepoint>,
 }
 
@@ -46,8 +53,30 @@ impl TxnStage {
             kv: Arc::clone(&engine.kv_local),
             block: Arc::new(TxnBlock::default()),
             admission: None,
+            pin: None,
+            has_read: false,
             savepoints: Vec::new(),
         }
+    }
+
+    /// Return the block's pinned snapshot, capturing one lazily on first use
+    /// before the block's first write.
+    pub(crate) async fn ensure_pin<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+    ) -> Result<SharedPin, LiteError> {
+        if let Some(pin) = &self.pin {
+            pin.check_active()?;
+            return Ok(SharedPin::clone(pin));
+        }
+        let pin = engine.capture_snapshot_pin().await?;
+        self.pin = Some(SharedPin::clone(&pin));
+        Ok(pin)
+    }
+
+    /// Record that the block ran a read under its snapshot pin.
+    pub(crate) fn mark_read(&mut self) {
+        self.has_read = true;
     }
 
     /// Take the engine's text mutation admission before the block's first write.
@@ -67,12 +96,21 @@ impl TxnStage {
             Some(guard) => guard,
             None => {
                 let guard = engine.fts_state.admit_mutation().await?;
+                if let Some(pin) = self.pin.take()
+                    && self.has_read
+                    && let Err(error) =
+                        check_pin_serializable(&pin, &engine.fts_state.commits.snapshots)
+                {
+                    drop(pin);
+                    let _ = guard.finish::<(), ()>(Ok(()));
+                    return Err(error);
+                }
                 self.registry.open(guard.permit(), &self.block);
                 guard
             }
         };
         let begun = match self.block.state() {
-            Ok(mut state) => state.begin_write(engine, guard.permit()).await,
+            Ok(mut state) => unscoped(state.begin_write(engine, guard.permit())).await,
             Err(error) => Err(error),
         };
         self.claim();
@@ -139,6 +177,7 @@ impl TxnStage {
         mut self,
         engine: &LiteQueryEngine<S>,
     ) -> Result<(), LiteError> {
+        self.pin = None;
         let Some(guard) = self.admission.take() else {
             return Ok(());
         };
@@ -157,6 +196,7 @@ impl TxnStage {
     }
 
     fn discard(&mut self) -> Result<(), LiteError> {
+        self.pin = None;
         self.savepoints.clear();
         drop(std::mem::take(&mut *self.block.state()?));
         self.registry.close(&self.block);
@@ -207,6 +247,7 @@ impl TxnStage {
 impl Drop for TxnStage {
     /// A block dropped without COMMIT rolls back.
     fn drop(&mut self) {
+        self.pin = None;
         self.savepoints.clear();
         if let Ok(mut state) = self.block.state() {
             drop(std::mem::take(&mut *state));
@@ -217,4 +258,20 @@ impl Drop for TxnStage {
             let _kept: Result<(), LiteError> = self.end_admission(guard, Ok(()));
         }
     }
+}
+
+fn check_pin_serializable(pin: &SharedPin, snapshots: &SnapshotCore) -> Result<(), LiteError> {
+    pin.check_active()?;
+    let captured = pin.cut().source_seq;
+    let current = snapshots.source_seq();
+    if captured != current {
+        return Err(TxnError::SerializationFailure {
+            detail: format!(
+                "could not serialize access due to concurrent update \
+                 (captured source_seq {captured}, current {current}): retry the transaction"
+            ),
+        }
+        .into());
+    }
+    Ok(())
 }

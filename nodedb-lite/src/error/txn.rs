@@ -65,6 +65,11 @@ pub enum TxnError {
          Run it through the Transaction, or commit or roll back first"
     )]
     WriteOutsideBlock,
+
+    /// Concurrent commits invalidated the snapshot a transaction block read
+    /// before its first write. SQLSTATE `40001`.
+    #[error("{detail}")]
+    SerializationFailure { detail: String },
 }
 
 impl TxnError {
@@ -78,6 +83,7 @@ impl TxnError {
             Self::OwnedBlock { .. } | Self::WriteOutsideBlock => "25000",
             Self::UnsupportedMode { .. } | Self::RequiresSession { .. } => "0A000",
             Self::StageBusy => "XX000",
+            Self::SerializationFailure { .. } => "40001",
         }
     }
 }
@@ -97,6 +103,9 @@ pub(super) fn txn_error(error: TxnError) -> NodeDbError {
             NodeDbError::from_wire(ErrorCode::SQL_NOT_ENABLED, message)
         }
         TxnError::StageBusy => NodeDbError::from_wire(ErrorCode::INTERNAL, message),
+        TxnError::SerializationFailure { .. } => {
+            NodeDbError::from_wire(ErrorCode::WRITE_CONFLICT, message)
+        }
     }
 }
 
@@ -149,12 +158,25 @@ mod tests {
                 TxnError::WriteOutsideBlock,
                 ErrorCode::INVALID_TRANSACTION_STATE,
             ),
+            (
+                TxnError::SerializationFailure {
+                    detail: "concurrent commit".into(),
+                },
+                ErrorCode::WRITE_CONFLICT,
+            ),
         ] {
             let text = error.to_string();
             let mapped = txn_error(error);
             assert_eq!(mapped.code(), code, "{text}");
             assert!(mapped.to_string().contains(&text), "{mapped} lacks {text}");
         }
+        assert_eq!(
+            TxnError::SerializationFailure {
+                detail: "concurrent commit".into(),
+            }
+            .sqlstate(),
+            "40001"
+        );
     }
 
     #[test]

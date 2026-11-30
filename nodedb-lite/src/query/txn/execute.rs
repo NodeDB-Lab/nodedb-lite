@@ -2,6 +2,7 @@
 
 //! One statement of a transaction block, from planning to staged execution.
 
+use nodedb_sql::types::SqlPlan;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -11,6 +12,8 @@ use crate::query::engine::{LiteQueryEngine, plan_mutates_source};
 use crate::query::kv_ops::source::WRITE_ORDER;
 use crate::query::statement_rows::ExecutionContext;
 use crate::storage::engine::StorageEngine;
+use crate::storage::pinned_read::SharedPin;
+use crate::storage::snapshot_scope::with_snapshot_scope;
 
 use super::control::TxnControl;
 use super::routing;
@@ -61,20 +64,56 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if claims_ddl(sql) {
             routing::refuse_ddl(sql)?;
             // A read the DDL dispatcher answers merges the block's writes too.
-            if let Some(result) = in_scope(stage, self.try_handle_ddl(sql)).await? {
+            let handled = if stage.permit().is_none() {
+                let pin = stage.ensure_pin(self).await?;
+                let out =
+                    with_snapshot_scope(pin, in_scope(stage, self.try_handle_ddl(sql))).await?;
+                if out.as_ref().is_some_and(Result::is_ok) {
+                    stage.mark_read();
+                }
+                out
+            } else {
+                in_scope(stage, self.try_handle_ddl(sql)).await?
+            };
+            if let Some(result) = handled {
                 return result;
             }
+        }
+        if stage.permit().is_none() {
+            let pin = stage.ensure_pin(self).await?;
+            let (plans, catalog) =
+                with_snapshot_scope(SharedPin::clone(&pin), self.plan_statement(sql, params))
+                    .await?;
+            let engine_of = |name: &str| catalog.engine_of(name);
+            for plan in &plans {
+                routing::admit_plan(plan, &engine_of)?;
+            }
+            if !plans.iter().any(plan_mutates_source) {
+                stage.mark_read();
+                return with_snapshot_scope(pin, self.execute_block_plans(stage, &plans)).await;
+            }
+            drop(pin);
+            stage.admit(self).await?;
+            return self.execute_block_plans(stage, &plans).await;
         }
         let (plans, catalog) = self.plan_statement(sql, params).await?;
         let engine_of = |name: &str| catalog.engine_of(name);
         for plan in &plans {
             routing::admit_plan(plan, &engine_of)?;
         }
+        if plans.iter().any(plan_mutates_source) {
+            stage.admit(self).await?;
+        }
+        self.execute_block_plans(stage, &plans).await
+    }
+
+    async fn execute_block_plans(
+        &self,
+        stage: &mut TxnStage,
+        plans: &[SqlPlan],
+    ) -> Result<QueryResult, LiteError> {
         let mut result = QueryResult::empty();
-        for plan in &plans {
-            if plan_mutates_source(plan) {
-                stage.admit(self).await?;
-            }
+        for plan in plans {
             let rows = self.execute_rows(
                 plan,
                 ExecutionContext {
@@ -97,14 +136,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 /// Once the block holds the KV write-order lock, the statement runs under
 /// it with the block in scope. Its KV, sorted-index and text reads then
 /// merge the block's writes, and its KV writes stage there.
-async fn in_scope<F: std::future::Future>(
+fn in_scope<F: std::future::Future>(
     stage: &TxnStage,
     statement: F,
-) -> Result<F::Output, LiteError> {
-    Ok(match stage.write_order()? {
-        Some(order) => {
-            super::scope::scope(stage.block_arc(), WRITE_ORDER.scope(order, statement)).await
-        }
-        None => statement.await,
-    })
+) -> impl std::future::Future<Output = Result<F::Output, LiteError>> {
+    let setup = stage.write_order().map(|order| (order, stage.block_arc()));
+    async move {
+        let (order, block) = setup?;
+        Ok(match order {
+            Some(order) => super::scope::scope(block, WRITE_ORDER.scope(order, statement)).await,
+            None => statement.await,
+        })
+    }
 }
