@@ -50,9 +50,11 @@ async fn execute_predicate_admitted<S: StorageEngine>(
     // not a row matches it.
     if let PredicateMutation::Update(updates, _) = &request.mutation {
         engine
-            .field_rules(request.collection)
-            .await?
-            .refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
+            .refuse_assigned_generated(
+                request.collection,
+                updates.iter().map(|(name, _)| name.as_str()),
+            )
+            .await?;
     }
     let rows = read_documents(engine, request.collection, request.scope).await?;
     let filters = decode_scan_filters(request.filters)?;

@@ -138,9 +138,14 @@ pub(crate) async fn update_strict_admitted<S: StorageEngine>(
         .strict
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
+    let updates = convert_typed_assignments(assignments, &schema.columns)?;
+    crate::query::generated_columns::refuse_strict_assigned_generated(
+        collection,
+        &schema,
+        updates.iter().map(|(name, _)| name.as_str()),
+    )?;
     let named = named_keys(&schema, target_keys)?;
     let keys = strict_targets(engine, collection, filters, named).await?;
-    let updates = convert_typed_assignments(assignments, &schema.columns)?;
     let mutations = keys
         .into_iter()
         .map(|key| DocumentMutation::Update {

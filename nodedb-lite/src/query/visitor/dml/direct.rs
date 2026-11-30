@@ -91,9 +91,11 @@ pub(crate) async fn update<S: StorageEngine>(
     // An assignment to a generated column refuses the statement, whether or
     // not a row matches it.
     engine
-        .field_rules(request.collection)
-        .await?
-        .refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
+        .refuse_assigned_generated(
+            request.collection,
+            updates.iter().map(|(name, _)| name.as_str()),
+        )
+        .await?;
     let mutations = selected_targets(
         engine,
         permit,

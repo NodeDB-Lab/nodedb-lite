@@ -14,10 +14,18 @@
 use std::collections::{HashMap, HashSet};
 
 use nodedb_crs::CrsContext;
+use nodedb_physical::physical_plan::document::merge_types::{MergeActionOp, MergeClauseOp};
 use nodedb_query::expr::SqlExpr;
 use nodedb_types::Value;
+use nodedb_types::columnar::{ColumnDef, StrictSchema};
 
 use crate::error::LiteError;
+use crate::query::engine::LiteQueryEngine;
+use crate::storage::engine::StorageEngine;
+
+/// The constraint name a refused generated-column write carries. It renders
+/// SQLSTATE `428C9`.
+pub(crate) const GENERATED_ALWAYS: &str = "generated_always";
 
 /// One generated column: its name, its expression and the fields the
 /// expression reads.
@@ -109,6 +117,30 @@ pub(crate) struct GeneratedColumns {
 }
 
 impl GeneratedColumns {
+    /// Compile and order every declared generated column in `columns`,
+    /// refusing unknown column dependencies and dependency cycles.
+    pub(crate) fn from_columns(columns: &[ColumnDef]) -> Result<Self, LiteError> {
+        let mut declared = Vec::new();
+        for column in columns {
+            if let Some(stored) = &column.generated_expr {
+                let generated =
+                    GeneratedColumn::from_stored(&column.name, stored, &column.generated_deps)?;
+                for dependency in generated.deps() {
+                    if !columns.iter().any(|c| c.name == *dependency) {
+                        return Err(LiteError::BadRequest {
+                            detail: format!(
+                                "generated column '{}' names unknown column '{dependency}'",
+                                column.name
+                            ),
+                        });
+                    }
+                }
+                declared.push(generated);
+            }
+        }
+        Self::order(declared)
+    }
+
     /// Order `columns` so that each column runs after every generated column
     /// it reads. A dependency cycle is a bad request.
     pub(crate) fn order(mut columns: Vec<GeneratedColumn>) -> Result<Self, LiteError> {
@@ -204,6 +236,166 @@ impl GeneratedColumns {
             computed.push(column.name.clone());
         }
         Ok(computed)
+    }
+}
+
+fn generated_refusal(collection: &str, detail: String) -> LiteError {
+    LiteError::ConstraintViolation {
+        collection: collection.to_owned(),
+        constraint: GENERATED_ALWAYS.to_owned(),
+        detail,
+    }
+}
+
+/// Refuse a write whose body supplies a generated column identified by `is_generated`.
+pub(crate) fn refuse_supplied_generated_by<'n>(
+    collection: &str,
+    supplied: impl IntoIterator<Item = &'n str>,
+    is_generated: impl Fn(&str) -> bool,
+) -> Result<(), LiteError> {
+    match supplied.into_iter().find(|name| is_generated(name)) {
+        Some(column) => Err(generated_refusal(
+            collection,
+            format!("cannot insert a value into generated column '{column}'"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuse an assignment list that assigns a generated column identified by `is_generated`.
+pub(crate) fn refuse_assigned_generated_by<'n>(
+    collection: &str,
+    assigned: impl IntoIterator<Item = &'n str>,
+    is_generated: impl Fn(&str) -> bool,
+) -> Result<(), LiteError> {
+    match assigned.into_iter().find(|name| is_generated(name)) {
+        Some(column) => Err(generated_refusal(
+            collection,
+            format!(
+                "cannot UPDATE generated column '{column}': \
+                 generated columns are computed automatically"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuse any MERGE clause that assigns or inserts a generated column identified by `is_generated`.
+pub(crate) fn refuse_merge_generated_by(
+    collection: &str,
+    clauses: &[MergeClauseOp],
+    is_generated: impl Fn(&str) -> bool,
+) -> Result<(), LiteError> {
+    for clause in clauses {
+        match &clause.action {
+            MergeActionOp::Update { updates } => {
+                refuse_assigned_generated_by(
+                    collection,
+                    updates.iter().map(|(name, _)| name.as_str()),
+                    &is_generated,
+                )?;
+            }
+            MergeActionOp::Insert { columns, .. } => {
+                refuse_supplied_generated_by(
+                    collection,
+                    columns.iter().map(String::as_str),
+                    &is_generated,
+                )?;
+            }
+            MergeActionOp::Delete | MergeActionOp::DoNothing => {}
+        }
+    }
+    Ok(())
+}
+
+fn strict_has_generated(schema: &StrictSchema) -> bool {
+    schema
+        .columns
+        .iter()
+        .any(|column| column.generated_expr.is_some())
+}
+
+fn strict_is_generated(schema: &StrictSchema, name: &str) -> bool {
+    schema
+        .columns
+        .iter()
+        .any(|column| column.name == name && column.generated_expr.is_some())
+}
+
+/// Refuse a write to strict `collection` whose body supplies a generated column.
+pub(crate) fn refuse_strict_supplied_generated<'n>(
+    collection: &str,
+    schema: &StrictSchema,
+    supplied: impl IntoIterator<Item = &'n str>,
+) -> Result<(), LiteError> {
+    if !strict_has_generated(schema) {
+        return Ok(());
+    }
+    refuse_supplied_generated_by(collection, supplied, |name| {
+        strict_is_generated(schema, name)
+    })
+}
+
+/// Refuse an assignment list on strict `collection` that assigns a generated column.
+pub(crate) fn refuse_strict_assigned_generated<'n>(
+    collection: &str,
+    schema: &StrictSchema,
+    assigned: impl IntoIterator<Item = &'n str>,
+) -> Result<(), LiteError> {
+    if !strict_has_generated(schema) {
+        return Ok(());
+    }
+    refuse_assigned_generated_by(collection, assigned, |name| {
+        strict_is_generated(schema, name)
+    })
+}
+
+impl<S: StorageEngine> LiteQueryEngine<S> {
+    /// Refuse a write to `collection` whose body supplies a generated column.
+    pub(crate) async fn refuse_supplied_generated<'n>(
+        &self,
+        collection: &str,
+        supplied: impl IntoIterator<Item = &'n str>,
+    ) -> Result<(), LiteError> {
+        if let Some(schema) = self.strict.schema(collection) {
+            return refuse_strict_supplied_generated(collection, &schema, supplied);
+        }
+        self.field_rules(collection)
+            .await?
+            .refuse_supplied_generated(supplied)
+    }
+
+    /// Refuse an assignment list on `collection` that assigns a generated column.
+    pub(crate) async fn refuse_assigned_generated<'n>(
+        &self,
+        collection: &str,
+        assigned: impl IntoIterator<Item = &'n str>,
+    ) -> Result<(), LiteError> {
+        if let Some(schema) = self.strict.schema(collection) {
+            return refuse_strict_assigned_generated(collection, &schema, assigned);
+        }
+        self.field_rules(collection)
+            .await?
+            .refuse_assigned_generated(assigned)
+    }
+
+    /// Refuse any MERGE clause on `collection` that assigns or inserts a generated column.
+    pub(crate) async fn refuse_merge_generated(
+        &self,
+        collection: &str,
+        clauses: &[MergeClauseOp],
+    ) -> Result<(), LiteError> {
+        if let Some(schema) = self.strict.schema(collection) {
+            if !strict_has_generated(&schema) {
+                return Ok(());
+            }
+            return refuse_merge_generated_by(collection, clauses, |name| {
+                strict_is_generated(&schema, name)
+            });
+        }
+        self.field_rules(collection)
+            .await?
+            .refuse_merge_generated(clauses)
     }
 }
 

@@ -72,7 +72,8 @@ pub(super) async fn apply<S: StorageEngine>(
     policy: &DocumentWritePolicy,
 ) -> Result<Vec<nodedb_types::Value>, LiteError> {
     let schema = source.schema().clone();
-    let materializer = StrictMaterializer::new(engine, &schema)?;
+    let materializer = StrictMaterializer::new(engine, source.collection(), &schema)?;
+    refuse_generated_assignments(&materializer, &mutations)?;
     let crs = engine.crs_context();
     let mut projected = Vec::new();
     for mutation in mutations {
@@ -122,6 +123,8 @@ pub(super) async fn apply<S: StorageEngine>(
             DocumentMutation::Insert {
                 body, if_absent, ..
             } => {
+                let fields = decode_fields(&body)?;
+                materializer.refuse_supplied_generated(fields.keys().map(String::as_str))?;
                 if if_absent
                     && !matches!(&target, DocumentTarget::Row)
                     && (matches!(&target, DocumentTarget::StrictKey(_))
@@ -137,7 +140,7 @@ pub(super) async fn apply<S: StorageEngine>(
                         continue;
                     }
                 }
-                let values = materializer.insert(&target, decode_fields(&body)?, &crs)?;
+                let values = materializer.insert(&target, fields, &crs)?;
                 if if_absent && source.read(&source.key_from_row(&values)?).await?.is_some() {
                     continue;
                 }
@@ -154,6 +157,28 @@ pub(super) async fn apply<S: StorageEngine>(
         }
     }
     Ok(projected)
+}
+
+/// Refuse any strict mutation in `mutations` whose assignment list targets a
+/// generated column, even when no row matches.
+fn refuse_generated_assignments<S: StorageEngine>(
+    materializer: &StrictMaterializer<S>,
+    mutations: &[DocumentMutation],
+) -> Result<(), LiteError> {
+    for mutation in mutations {
+        let updates = match mutation {
+            DocumentMutation::Update { updates, .. } => updates,
+            DocumentMutation::Upsert {
+                on_conflict_updates,
+                ..
+            } => on_conflict_updates,
+            DocumentMutation::Put { .. }
+            | DocumentMutation::Insert { .. }
+            | DocumentMutation::Delete { .. } => continue,
+        };
+        materializer.refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
+    }
+    Ok(())
 }
 
 /// The result of a strict statement that changed the rows `projected`.

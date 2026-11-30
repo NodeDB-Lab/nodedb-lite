@@ -6,7 +6,9 @@ use std::collections::HashMap;
 
 use super::request::DocumentTarget;
 use crate::engine::strict::key::StrictKey;
-use crate::query::generated_columns::{GeneratedColumn, GeneratedColumns, Recompute};
+use crate::query::generated_columns::{
+    GeneratedColumns, Recompute, refuse_strict_assigned_generated, refuse_strict_supplied_generated,
+};
 use nodedb_crs::CrsContext;
 use nodedb_sql::types::ColumnInfo;
 use nodedb_types::Value;
@@ -63,25 +65,7 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
         for info in &mut infos {
             info.is_primary_key = false;
         }
-        let mut declared = Vec::new();
-        for column in columns {
-            if let Some(stored) = &column.generated_expr {
-                let generated =
-                    GeneratedColumn::from_stored(&column.name, stored, &column.generated_deps)?;
-                for dependency in generated.deps() {
-                    if !columns.iter().any(|column| column.name == *dependency) {
-                        return Err(LiteError::BadRequest {
-                            detail: format!(
-                                "generated column '{}' names unknown column '{dependency}'",
-                                column.name
-                            ),
-                        });
-                    }
-                }
-                declared.push(generated);
-            }
-        }
-        let generated = GeneratedColumns::order(declared)?;
+        let generated = GeneratedColumns::from_columns(columns)?;
         Ok(Self {
             columns: columns.to_vec(),
             defaults,
@@ -128,6 +112,9 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
                     self.columns.len()
                 ),
             });
+        }
+        if self.generated.is_empty() {
+            return Ok(values);
         }
         let mut materialized = self
             .columns
@@ -186,7 +173,8 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
     fn coerce_fields(&self, fields: HashMap<String, Value>) -> Result<Vec<Value>, LiteError> {
         let mut materialized = HashMap::with_capacity(self.columns.len());
         for (name, value) in fields {
-            materialized.insert(name.clone(), self.coerce(&name, value)?);
+            let coerced = self.coerce(&name, value)?;
+            materialized.insert(name, coerced);
         }
         Ok(self
             .columns
@@ -214,6 +202,7 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
 }
 
 pub(super) struct StrictMaterializer<S: StorageEngine> {
+    collection: String,
     schema: StrictSchema,
     rows: DeclaredRowMaterializer<S>,
 }
@@ -221,12 +210,28 @@ pub(super) struct StrictMaterializer<S: StorageEngine> {
 impl<S: StorageEngine> StrictMaterializer<S> {
     pub(super) fn new(
         engine: &LiteQueryEngine<S>,
+        collection: impl Into<String>,
         schema: &StrictSchema,
     ) -> Result<Self, LiteError> {
         Ok(Self {
+            collection: collection.into(),
             schema: schema.clone(),
             rows: DeclaredRowMaterializer::new(engine, &schema.columns)?,
         })
+    }
+
+    pub(super) fn refuse_supplied_generated<'n>(
+        &self,
+        supplied: impl IntoIterator<Item = &'n str>,
+    ) -> Result<(), LiteError> {
+        refuse_strict_supplied_generated(&self.collection, &self.schema, supplied)
+    }
+
+    pub(super) fn refuse_assigned_generated<'n>(
+        &self,
+        assigned: impl IntoIterator<Item = &'n str>,
+    ) -> Result<(), LiteError> {
+        refuse_strict_assigned_generated(&self.collection, &self.schema, assigned)
     }
 
     pub(super) fn identity_fields(
@@ -287,6 +292,7 @@ impl<S: StorageEngine> StrictMaterializer<S> {
         mut fields: HashMap<String, Value>,
         crs: &CrsContext<'_>,
     ) -> Result<Vec<Value>, LiteError> {
+        self.refuse_supplied_generated(fields.keys().map(String::as_str))?;
         let pk_count = self
             .schema
             .columns
@@ -323,6 +329,7 @@ impl<S: StorageEngine> StrictMaterializer<S> {
         assigned: HashMap<String, Value>,
         crs: &CrsContext<'_>,
     ) -> Result<Vec<Value>, LiteError> {
+        self.refuse_assigned_generated(assigned.keys().map(String::as_str))?;
         let mut values = self.rows.update(current, assigned, crs)?;
         super::super::write_helpers::default_temporal_slots(&self.schema, &mut values);
         Ok(values)

@@ -59,9 +59,11 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
 
     Ok(Box::pin(async move {
         engine
-            .field_rules(&target)
-            .await?
-            .refuse_supplied_generated(source_columns.iter().map(|(field, _)| field.as_str()))?;
+            .refuse_supplied_generated(
+                &target,
+                source_columns.iter().map(|(field, _)| field.as_str()),
+            )
+            .await?;
         let mut source_result = engine.execute_rows(&source, context).await?.relational()?;
         // The source rows leave the query here, so a working key never lands
         // in the target.
@@ -69,6 +71,11 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
         // Source columns align with target columns by position.
         crate::query::visitor::select_list::show_select_list(&source, &mut source_result)?;
         let cols = source_result.columns;
+        if source_columns.is_empty() {
+            engine
+                .refuse_supplied_generated(&target, cols.iter().map(String::as_str))
+                .await?;
+        }
         // The output position each target column reads.
         let positions: Vec<(String, usize)> = source_columns
             .iter()

@@ -126,6 +126,10 @@ impl<S: StorageEngine> PreparedStrictUnit<S> {
         })
     }
 
+    pub(crate) fn collection(&self) -> &str {
+        &self.collection
+    }
+
     pub(crate) fn schema(&self) -> &StrictSchema {
         &self.state.schema
     }
@@ -244,14 +248,15 @@ impl<S: StorageEngine> PreparedStrictUnit<S> {
                 value: history_value(&tuple, i64::MAX),
             });
         }
+        let storage_id = crate::index::key::doc_id_of_key(self.key_suffix(&key)?);
         self.writes.push(WriteOp::Put {
             ns: Namespace::Strict,
             key: key.clone(),
             value: tuple.clone(),
         });
-        self.pending.insert(key.clone(), Some(tuple));
+        self.pending.insert(key, Some(tuple));
         let change = StrictRowChange {
-            storage_id: crate::index::key::doc_id_of_key(self.key_suffix(&key)?),
+            storage_id,
             document_id: self.state.key_from_row(&actual)?.storage_id()?,
             before,
             after: Some(public_row(&self.state.schema, &actual)),

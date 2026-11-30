@@ -44,9 +44,11 @@ pub(super) async fn update_from_join<S: StorageEngine>(
         return Err(not_routed("UPDATE ... FROM"));
     };
     engine
-        .field_rules(target_collection.as_str())
-        .await?
-        .refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
+        .refuse_assigned_generated(
+            target_collection.as_str(),
+            updates.iter().map(|(name, _)| name.as_str()),
+        )
+        .await?;
     let sources = read_source(engine, admission, &source, source_rows.as_deref()).await?;
     let targets =
         document_ops::sets::read_documents(engine, target_collection.as_str(), target_system_time)
@@ -109,9 +111,8 @@ pub(super) async fn merge<S: StorageEngine>(
         return Err(not_routed("MERGE"));
     };
     engine
-        .field_rules(target_collection.as_str())
-        .await?
-        .refuse_merge_generated(&clauses)?;
+        .refuse_merge_generated(target_collection.as_str(), &clauses)
+        .await?;
     let sources = read_source(engine, admission, &source, source_rows.as_deref()).await?;
     let targets =
         document_ops::sets::read_documents(engine, target_collection.as_str(), target_system_time)

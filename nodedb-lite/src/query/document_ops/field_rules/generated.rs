@@ -15,17 +15,19 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
-use nodedb_physical::physical_plan::document::merge_types::{MergeActionOp, MergeClauseOp};
+use nodedb_physical::physical_plan::document::merge_types::MergeClauseOp;
 use nodedb_types::Value;
 
 use crate::error::LiteError;
-use crate::query::generated_columns::Recompute;
+use crate::query::generated_columns::{
+    Recompute, refuse_assigned_generated_by, refuse_merge_generated_by,
+    refuse_supplied_generated_by,
+};
 
 use super::rules::SchemalessFieldRules;
 
-/// The constraint name a refused generated-column write carries. It renders
-/// SQLSTATE `428C9`.
-const GENERATED_ALWAYS: &str = "generated_always";
+#[cfg(test)]
+use crate::query::generated_columns::GENERATED_ALWAYS;
 
 impl SchemalessFieldRules {
     /// Refuse a write whose body supplies a generated column. `supplied`
@@ -34,12 +36,12 @@ impl SchemalessFieldRules {
         &self,
         supplied: impl IntoIterator<Item = &'n str>,
     ) -> Result<(), LiteError> {
-        match self.first_generated(supplied) {
-            Some(column) => Err(self.generated_refusal(format!(
-                "cannot insert a value into generated column '{column}'"
-            ))),
-            None => Ok(()),
+        if !self.has_generated() {
+            return Ok(());
         }
+        refuse_supplied_generated_by(&self.collection, supplied, |name| {
+            self.generated.contains(name)
+        })
     }
 
     /// Refuse an assignment list that assigns a generated column.
@@ -47,13 +49,12 @@ impl SchemalessFieldRules {
         &self,
         assigned: impl IntoIterator<Item = &'n str>,
     ) -> Result<(), LiteError> {
-        match self.first_generated(assigned) {
-            Some(column) => Err(self.generated_refusal(format!(
-                "cannot UPDATE generated column '{column}': \
-                 generated columns are computed automatically"
-            ))),
-            None => Ok(()),
+        if !self.has_generated() {
+            return Ok(());
         }
+        refuse_assigned_generated_by(&self.collection, assigned, |name| {
+            self.generated.contains(name)
+        })
     }
 
     /// Refuse any MERGE clause that assigns or inserts a generated column.
@@ -64,33 +65,9 @@ impl SchemalessFieldRules {
         if !self.has_generated() {
             return Ok(());
         }
-        for clause in clauses {
-            match &clause.action {
-                MergeActionOp::Update { updates } => {
-                    self.refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
-                }
-                MergeActionOp::Insert { columns, .. } => {
-                    self.refuse_supplied_generated(columns.iter().map(String::as_str))?;
-                }
-                MergeActionOp::Delete | MergeActionOp::DoNothing => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn first_generated<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
-        if self.generated.is_empty() {
-            return None;
-        }
-        names.into_iter().find(|name| self.generated.contains(name))
-    }
-
-    fn generated_refusal(&self, detail: String) -> LiteError {
-        LiteError::ConstraintViolation {
-            collection: self.collection.clone(),
-            constraint: GENERATED_ALWAYS.to_owned(),
-            detail,
-        }
+        refuse_merge_generated_by(&self.collection, clauses, |name| {
+            self.generated.contains(name)
+        })
     }
 }
 
@@ -340,7 +317,9 @@ mod tests {
     #[test]
     fn refuse_merge_generated_checks_update_and_insert_clauses() {
         use nodedb_physical::physical_plan::UpdateValue;
-        use nodedb_physical::physical_plan::document::merge_types::MergeClauseKind;
+        use nodedb_physical::physical_plan::document::merge_types::{
+            MergeActionOp, MergeClauseKind,
+        };
 
         let clause = |kind, action| MergeClauseOp {
             kind,
