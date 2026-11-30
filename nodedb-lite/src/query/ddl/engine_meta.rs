@@ -14,6 +14,9 @@
 //! and `spatial` (defaults the geometry column), so the descriptor is stored
 //! rather than relying on the tag.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use nodedb_types::collection::CollectionType;
 use nodedb_types::collection_config::{PartitionStrategy, PrimaryEngine};
 use nodedb_types::columnar::ColumnarProfile;
@@ -22,10 +25,60 @@ use nodedb_types::sync::wire::CollectionDescriptor;
 use nodedb_types::{KvConfig, Namespace};
 
 use crate::error::LiteError;
+use crate::nodedb::LockExt;
 use crate::nodedb::collection::ddl::CollectionMeta;
 use crate::nodedb::collection::identity::{DECLARATION_RECORDED, declaration_marker_key};
+use crate::query::document_ops::field_rules::FieldRulesCache;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::publish_hook::{CommitId, PublishHook};
+use crate::storage::snapshot::SnapshotCore;
+
+struct EngineMetaHook {
+    schema_versions: Arc<Mutex<HashMap<String, u64>>>,
+    field_rule_cache: Arc<FieldRulesCache>,
+    snapshots: Arc<SnapshotCore>,
+    name: String,
+    persist: bool,
+    forget_error: Option<LiteError>,
+    ran: bool,
+}
+
+impl EngineMetaHook {
+    fn new<S: StorageEngine>(engine: &LiteQueryEngine<S>, name: &str, persist: bool) -> Self {
+        Self {
+            schema_versions: Arc::clone(&engine.schema_versions),
+            field_rule_cache: Arc::clone(&engine.field_rule_cache),
+            snapshots: Arc::clone(&engine.fts_state.commits.snapshots),
+            name: name.to_owned(),
+            persist,
+            forget_error: None,
+            ran: false,
+        }
+    }
+}
+
+impl PublishHook for EngineMetaHook {
+    fn at_publish(&mut self, _commit: CommitId) {
+        {
+            let mut versions = self.schema_versions.lock_or_recover();
+            if self.persist {
+                versions.insert(self.name.clone(), 1);
+            } else {
+                versions.remove(&self.name);
+            }
+        }
+        if let Err(error) = self.field_rule_cache.forget(&self.name) {
+            self.forget_error = Some(error);
+        }
+        self.snapshots.bump_structural(&self.name);
+        self.ran = true;
+    }
+
+    fn ran(&self) -> bool {
+        self.ran
+    }
+}
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Persist a `CollectionMeta` (with a lossless `descriptor_json`) for a
@@ -50,12 +103,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             bitemporal,
             declared_primary_key,
         )?;
+        let mut hook = EngineMetaHook::new(self, name, true);
         self.storage
-            .batch_write(&ops)
+            .batch_write_published(&ops, &mut hook)
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
-        self.set_schema_version(name, 1);
-        self.forget_field_rules(name)
+        match hook.forget_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Remove a typed-engine collection's persisted `CollectionMeta` on drop,
@@ -64,12 +120,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         name: &str,
     ) -> Result<(), LiteError> {
+        let mut hook = EngineMetaHook::new(self, name, false);
         self.storage
-            .batch_write(&collection_meta_deletes(name))
+            .batch_write_published(&collection_meta_deletes(name), &mut hook)
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
-        self.remove_schema_version(name);
-        self.forget_field_rules(name)
+        match hook.forget_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
