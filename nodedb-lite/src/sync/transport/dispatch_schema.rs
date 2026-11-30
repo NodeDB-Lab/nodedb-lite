@@ -204,7 +204,7 @@ mod tests {
                 let mut announces = client.announces().lock().await;
                 announces.reset();
                 for name in ["answered", "pending", "refused"] {
-                    announces.mark_sent(name);
+                    announces.mark_sent(name, 1);
                 }
                 announces.record_answer("answered");
                 announces.record_permanent("refused");

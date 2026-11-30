@@ -30,6 +30,8 @@ pub(crate) struct AnnounceTracker {
     awaiting: HashSet<String>,
     /// Collections this session holds a `CollectionSchema` answer for.
     answered: HashSet<String>,
+    /// Last `descriptor_version` Lite sent per collection in this session.
+    sent_version: HashMap<String, u64>,
     /// Backoff state of collections a retryable refusal answered.
     retry: HashMap<String, AnnounceRetry>,
     /// Collections whose incarnation Lite forgot. Each is announced with no
@@ -49,9 +51,26 @@ impl AnnounceTracker {
             .is_none_or(|retry| now_ms >= retry.not_before_ms)
     }
 
-    pub(crate) fn mark_sent(&mut self, collection: &str) {
+    pub(crate) fn mark_sent(&mut self, collection: &str, version: u64) {
         self.sent.insert(collection.to_string());
         self.awaiting.insert(collection.to_string());
+        self.sent_version.insert(collection.to_string(), version);
+    }
+
+    /// Re-mark `collection` due if its local `current_version` exceeds the
+    /// version Lite sent in this session. Compares against Lite's own
+    /// `sent_version` rather than Origin's echoed version to avoid loops.
+    pub(crate) fn mark_bumped(&mut self, collection: &str, current_version: u64) -> bool {
+        let Some(&sent_version) = self.sent_version.get(collection) else {
+            return false;
+        };
+        if current_version <= sent_version {
+            return false;
+        }
+        self.sent.remove(collection);
+        self.awaiting.remove(collection);
+        self.retry.remove(collection);
+        true
     }
 
     /// Collections announced this session and not answered yet, sorted.
@@ -88,6 +107,7 @@ impl AnnounceTracker {
         self.sent.remove(collection);
         self.answered.remove(collection);
         self.awaiting.remove(collection);
+        self.sent_version.remove(collection);
         let attempts = self
             .retry
             .get(collection)
@@ -119,6 +139,7 @@ impl AnnounceTracker {
         self.answered.remove(collection);
         self.awaiting.remove(collection);
         self.retry.remove(collection);
+        self.sent_version.remove(collection);
         self.relearn.insert(collection.to_string());
     }
 
@@ -129,6 +150,7 @@ impl AnnounceTracker {
         self.answered.clear();
         self.awaiting.clear();
         self.retry.clear();
+        self.sent_version.clear();
     }
 }
 
@@ -148,7 +170,7 @@ mod tests {
     fn an_answer_ends_the_announce() {
         let mut tracker = AnnounceTracker::default();
         assert!(tracker.is_due("orders", 0));
-        tracker.mark_sent("orders");
+        tracker.mark_sent("orders", 1);
         assert!(!tracker.is_due("orders", 0));
         assert!(!tracker.is_answered("orders"));
         tracker.record_answer("orders");
@@ -159,11 +181,11 @@ mod tests {
     #[test]
     fn a_retryable_refusal_backs_off_with_a_cap() {
         let mut tracker = AnnounceTracker::default();
-        tracker.mark_sent("orders");
+        tracker.mark_sent("orders", 1);
         assert_eq!(tracker.record_retryable("orders", 10_000), 1_000);
         assert!(!tracker.is_due("orders", 10_999));
         assert!(tracker.is_due("orders", 11_000));
-        tracker.mark_sent("orders");
+        tracker.mark_sent("orders", 1);
         assert_eq!(tracker.record_retryable("orders", 0), 2_000);
         for _ in 0..20 {
             tracker.record_retryable("orders", 0);
@@ -181,7 +203,7 @@ mod tests {
         tracker.forget("orders");
         assert_eq!(tracker.relearn_names(), vec!["orders".to_string()]);
         assert!(tracker.is_due("orders", 0));
-        tracker.mark_sent("orders");
+        tracker.mark_sent("orders", 1);
         tracker.reset();
         assert_eq!(tracker.relearn_names(), vec!["orders".to_string()]);
         tracker.record_answer("orders");
@@ -192,7 +214,7 @@ mod tests {
     fn only_an_unanswered_announce_awaits_an_answer() {
         let mut tracker = AnnounceTracker::default();
         for name in ["answered", "pending", "refused", "retried"] {
-            tracker.mark_sent(name);
+            tracker.mark_sent(name, 1);
         }
         tracker.record_answer("answered");
         tracker.record_permanent("refused");
@@ -205,10 +227,39 @@ mod tests {
     #[test]
     fn a_permanent_refusal_holds_until_the_next_session() {
         let mut tracker = AnnounceTracker::default();
-        tracker.mark_sent("orders");
+        tracker.mark_sent("orders", 1);
         tracker.record_permanent("orders");
         assert!(!tracker.is_due("orders", u64::MAX));
         tracker.reset();
+        assert!(tracker.is_due("orders", 0));
+    }
+
+    #[test]
+    fn mark_bumped_reannounces_and_prevents_echo_loops() {
+        let mut tracker = AnnounceTracker::default();
+        assert!(!tracker.mark_bumped("unseen", 2));
+
+        tracker.mark_sent("orders", 2);
+        tracker.record_answer("orders");
+        // Lower or equal version (e.g. Origin echoing version 1) does not loop.
+        assert!(!tracker.mark_bumped("orders", 1));
+        assert!(!tracker.mark_bumped("orders", 2));
+        assert!(!tracker.is_due("orders", 0));
+
+        // Local bump above Lite's sent_version (2 -> 3) marks due again.
+        assert!(tracker.mark_bumped("orders", 3));
+        assert!(tracker.is_due("orders", 0));
+        tracker.mark_sent("orders", 3);
+        assert!(!tracker.is_due("orders", 0));
+
+        // Retryable refusal and session reset both clear sent_version.
+        tracker.record_retryable("orders", 1_000);
+        assert!(!tracker.mark_bumped("orders", 4));
+        assert!(!tracker.is_due("orders", 1_000));
+
+        tracker.mark_sent("orders", 4);
+        tracker.reset();
+        assert!(!tracker.mark_bumped("orders", 5));
         assert!(tracker.is_due("orders", 0));
     }
 }

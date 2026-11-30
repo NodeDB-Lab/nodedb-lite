@@ -157,16 +157,26 @@ where
         else {
             tracing::error!(
                 array = %request.array,
+                request_id = request.request_id,
                 "failed to encode ArrayCatchupRequest frame; array not caught up this session"
             );
             continue;
         };
-        delegate.array_catchup_sent(&request.array);
+        delegate.array_catchup_sent(&request.array, request.request_id);
         if let Err(e) = send_binary(sink, frame).await {
-            tracing::warn!(array = %request.array, error = %e, "ArrayCatchupRequest send failed");
+            tracing::warn!(
+                array = %request.array,
+                request_id = request.request_id,
+                error = %e,
+                "ArrayCatchupRequest send failed"
+            );
             return ControlFlow::Break(());
         }
-        tracing::debug!(array = %request.array, "sent ArrayCatchupRequest to Origin");
+        tracing::debug!(
+            array = %request.array,
+            request_id = request.request_id,
+            "sent ArrayCatchupRequest to Origin"
+        );
     }
 
     ControlFlow::Continue(())
@@ -220,6 +230,7 @@ where
         return ControlFlow::Continue(());
     };
 
+    let version = descriptor.descriptor_version;
     // A client announce states no incarnation: Origin assigns it and answers
     // with it.
     let msg = CollectionSchemaSyncMsg {
@@ -233,7 +244,7 @@ where
     // Marked before the send: the answer can arrive before the send returns,
     // and a refusal recorded first must not be overwritten. A failed send
     // ends the session, and the next session announces again.
-    client.announces().lock().await.mark_sent(name);
+    client.announces().lock().await.mark_sent(name, version);
     if let Err(e) = send_binary(sink, frame).await {
         tracing::warn!(collection = %name, error = %e, "CollectionSchema send failed");
         return ControlFlow::Break(());
@@ -259,7 +270,17 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let mut names = client.announces().lock().await.relearn_names();
+    let versions = delegate.collection_schema_versions();
+    let mut names = {
+        let mut announces = client.announces().lock().await;
+        let mut names = announces.relearn_names();
+        for (collection, version) in versions {
+            if announces.mark_bumped(&collection, version) {
+                names.push(collection);
+            }
+        }
+        names
+    };
     names.extend(delegate.pending_deltas().into_iter().map(|d| d.collection));
     if names.is_empty() {
         return ControlFlow::Continue(());

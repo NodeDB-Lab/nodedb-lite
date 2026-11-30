@@ -638,6 +638,15 @@ impl SyncDelegate for MockDelegate {
             .cloned()
     }
 
+    fn collection_schema_versions(&self) -> std::collections::HashMap<String, u64> {
+        self.collection_metas
+            .lock()
+            .expect("collection_metas lock")
+            .iter()
+            .map(|(name, meta)| (name.clone(), meta.descriptor_version.max(1)))
+            .collect()
+    }
+
     async fn load_collection_incarnations(
         &self,
     ) -> std::collections::HashMap<String, nodedb_types::hlc::Hlc> {
@@ -760,21 +769,22 @@ impl SyncCatchUpDelegate for MockDelegate {
 
 #[async_trait::async_trait]
 impl SyncArrayCatchUpDelegate for MockDelegate {
-    fn array_catchup_sent(&self, array: &str) {
-        self.array.record_catchup_event(format!("sent:{array}"));
+    fn array_catchup_sent(&self, array: &str, request_id: u64) {
+        self.array
+            .record_catchup_event(format!("sent:{array}:{request_id}"));
     }
     async fn handle_array_catchup_complete(
         &self,
         msg: &nodedb_types::sync::wire::ArrayCatchupCompleteMsg,
     ) {
         self.array
-            .record_catchup_event(format!("complete:{}", msg.array));
+            .record_catchup_event(format!("complete:{}:{:?}", msg.array, msg.request_id));
     }
     fn handle_array_catchup_refused(
         &self,
         msg: &nodedb_types::sync::wire::ArrayAdvisoryRefusedMsg,
     ) {
         self.array
-            .record_catchup_event(format!("refused:{}", msg.array));
+            .record_catchup_event(format!("refused:{}:{:?}", msg.array, msg.request_id));
     }
 }

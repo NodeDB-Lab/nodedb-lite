@@ -239,7 +239,7 @@ mod tests {
     #[tokio::test]
     async fn a_retryable_refusal_is_no_fault() {
         let client = client();
-        client.announces().lock().await.mark_sent("orders");
+        client.announces().lock().await.mark_sent("orders", 1);
         client
             .record_schema_reject(&CollectionSchemaRejectMsg {
                 name: "orders".into(),
