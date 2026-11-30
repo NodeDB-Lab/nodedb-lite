@@ -96,11 +96,18 @@ where
                 ),
             });
         }
+        let scoped = crate::storage::snapshot_scope::scoped_pin();
+        if let Some(pin) = &scoped {
+            pin.check_collection(&collection)?;
+        }
         let rank = |k: usize| {
-            sparse_state
-                .manager
-                .lock_or_recover()
-                .search(&collection, &field_name, &query, k)
+            let manager = sparse_state.manager.lock_or_recover();
+            match &scoped {
+                Some(pin) => {
+                    manager.search_at(&collection, &field_name, &query, k, pin.cut().ordinal)
+                }
+                None => manager.search(&collection, &field_name, &query, k),
+            }
         };
         let hits = if residual.is_empty() {
             rank(top_k)

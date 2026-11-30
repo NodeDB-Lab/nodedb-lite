@@ -34,15 +34,26 @@ impl SparseVectorManager {
         doc_id: &str,
         vector: Option<&SparseVector>,
     ) {
+        self.apply_public_at(key, doc_id, vector, super::index::UNVERSIONED);
+    }
+
+    /// [`Self::apply_public`] stamped at `ordinal`.
+    pub(crate) fn apply_public_at(
+        &mut self,
+        key: &SparseIndexKey,
+        doc_id: &str,
+        vector: Option<&SparseVector>,
+        ordinal: i64,
+    ) {
         match vector {
             Some(vector) => self
                 .indices
                 .entry(key.clone())
                 .or_default()
-                .insert(doc_id, vector),
+                .insert_at(doc_id, vector, ordinal),
             None => {
                 if let Some(index) = self.indices.get_mut(key) {
-                    index.delete(doc_id);
+                    index.delete_at(doc_id, ordinal);
                 }
             }
         }

@@ -64,17 +64,43 @@ impl SparseVectorManager {
         doc_id: &str,
         vector: &SparseVector,
     ) {
+        self.index_document_at(collection, field, doc_id, vector, super::index::UNVERSIONED);
+    }
+
+    /// Insert or replace `doc_id`'s sparse vector for `(collection, field)` at `ordinal`.
+    pub fn index_document_at(
+        &mut self,
+        collection: &str,
+        field: &str,
+        doc_id: &str,
+        vector: &SparseVector,
+        ordinal: i64,
+    ) {
         let key = Self::index_key(collection, field);
-        self.indices.entry(key).or_default().insert(doc_id, vector);
+        self.indices
+            .entry(key)
+            .or_default()
+            .insert_at(doc_id, vector, ordinal);
     }
 
     /// Remove `doc_id` from one `(collection, field)` index.
     ///
     /// Returns `true` when the document was present.
     pub fn remove_document(&mut self, collection: &str, field: &str, doc_id: &str) -> bool {
+        self.remove_document_at(collection, field, doc_id, super::index::UNVERSIONED)
+    }
+
+    /// Remove `doc_id` from one `(collection, field)` index at `ordinal`.
+    pub fn remove_document_at(
+        &mut self,
+        collection: &str,
+        field: &str,
+        doc_id: &str,
+        ordinal: i64,
+    ) -> bool {
         let key = Self::index_key(collection, field);
         match self.indices.get_mut(&key) {
-            Some(index) => index.delete(doc_id),
+            Some(index) => index.delete_at(doc_id, ordinal),
             None => false,
         }
     }
@@ -125,16 +151,26 @@ impl SparseVectorManager {
         doc_id: &str,
         fields: &[(SparseIndexKey, SparseVector)],
     ) {
+        self.reconcile_document_fields_at(collection, doc_id, fields, super::index::UNVERSIONED);
+    }
+
+    pub(super) fn reconcile_document_fields_at(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        fields: &[(SparseIndexKey, SparseVector)],
+        ordinal: i64,
+    ) {
         let indexed_fields: HashSet<_> = fields.iter().map(|(key, _)| key).collect();
         for (key, vector) in fields {
             self.indices
                 .entry(key.clone())
                 .or_default()
-                .insert(doc_id, vector);
+                .insert_at(doc_id, vector, ordinal);
         }
         for (key, index) in self.indices.iter_mut() {
             if key.collection() == collection && !indexed_fields.contains(key) {
-                index.delete(doc_id);
+                index.delete_at(doc_id, ordinal);
             }
         }
     }
@@ -150,11 +186,68 @@ impl SparseVectorManager {
         query: &SparseVector,
         top_k: usize,
     ) -> Vec<SparseHit> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            if pin.check_collection(collection).is_err() {
+                return Vec::new();
+            }
+            return self.search_at(collection, field, query, top_k, pin.cut().ordinal);
+        }
         let key = Self::index_key(collection, field);
         match self.indices.get(&key) {
             Some(index) => index.search(query, top_k),
             None => Vec::new(),
         }
+    }
+
+    /// Top-`k` documents visible at ordinal `at` for `(collection, field)`.
+    pub fn search_at(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &SparseVector,
+        top_k: usize,
+        at: i64,
+    ) -> Vec<SparseHit> {
+        let key = Self::index_key(collection, field);
+        match self.indices.get(&key) {
+            Some(index) => index.search_at(query, top_k, at),
+            None => Vec::new(),
+        }
+    }
+
+    /// Names of collections that own at least one sparse index.
+    pub(crate) fn collections(&self) -> HashSet<String> {
+        self.indices
+            .keys()
+            .map(|key| key.collection().to_owned())
+            .collect()
+    }
+
+    /// Number of retained ended versions in `(collection, field)`.
+    pub fn ended_len(&self, collection: &str, field: &str) -> usize {
+        self.indices
+            .get(&Self::index_key(collection, field))
+            .map_or(0, SparseInvertedIndex::ended_len)
+    }
+
+    /// Drop ended sparse versions below each collection's purge horizon.
+    pub(crate) fn purge_versions_below_collections(
+        &mut self,
+        horizon_of: &dyn Fn(&str) -> Option<i64>,
+    ) -> (usize, HashSet<String>) {
+        let mut dropped = 0;
+        let mut changed = HashSet::new();
+        for (key, index) in self.indices.iter_mut() {
+            let collection = key.collection();
+            if let Some(horizon) = horizon_of(collection) {
+                let count = index.purge_versions_below(horizon);
+                if count > 0 {
+                    dropped += count;
+                    changed.insert(collection.to_owned());
+                }
+            }
+        }
+        (dropped, changed)
     }
 
     /// Borrow every index for checkpoint serialization.

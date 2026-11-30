@@ -15,6 +15,24 @@ use std::collections::HashMap;
 
 use nodedb_types::SparseVector;
 
+/// Start ordinal for unversioned writes (rebuilds and checkpoint restores).
+pub const UNVERSIONED: i64 = i64::MIN;
+
+/// An ended sparse vector version visible at cuts in `[sys_from, sys_to)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndedSparseVersion {
+    pub doc_id: String,
+    pub entries: Vec<(u32, f32)>,
+    pub sys_from: i64,
+    pub sys_to: i64,
+}
+
+impl EndedSparseVersion {
+    fn visible_at(&self, at: i64) -> bool {
+        self.sys_from <= at && at < self.sys_to
+    }
+}
+
 /// A scored hit from the sparse inverted index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparseHit {
@@ -40,6 +58,10 @@ pub struct SparseInvertedIndex {
     doc_id_forward: HashMap<String, u32>,
     /// Internal doc ID → string doc ID.
     doc_id_reverse: HashMap<u32, String>,
+    /// Internal doc ID → system-time start ordinal of its current version.
+    live_from: HashMap<u32, i64>,
+    /// Ended document versions retained for snapshot and cut reads.
+    ended: Vec<EndedSparseVersion>,
     /// Next internal doc ID to hand out.
     next_id: u32,
 }
@@ -58,18 +80,25 @@ impl SparseInvertedIndex {
             doc_entries: HashMap::new(),
             doc_id_forward: HashMap::new(),
             doc_id_reverse: HashMap::new(),
+            live_from: HashMap::new(),
+            ended: Vec::new(),
             next_id: 0,
         }
     }
 
-    /// Insert or replace the sparse vector for `doc_id`.
+    /// Insert or replace the sparse vector for `doc_id` without versioning history.
+    pub fn insert(&mut self, doc_id: &str, vector: &SparseVector) {
+        self.insert_at(doc_id, vector, UNVERSIONED);
+    }
+
+    /// Insert or replace the sparse vector for `doc_id` stamped at `ordinal`.
     ///
     /// Upsert semantics: any postings previously recorded for `doc_id` are
-    /// removed before the new ones are appended, so re-indexing a document
-    /// never duplicates its postings.
-    pub fn insert(&mut self, doc_id: &str, vector: &SparseVector) {
+    /// ended at `ordinal` and detached before the new postings are appended.
+    pub fn insert_at(&mut self, doc_id: &str, vector: &SparseVector, ordinal: i64) {
         let internal_id = match self.doc_id_forward.get(doc_id).copied() {
             Some(existing) => {
+                self.record_ended(existing, doc_id, ordinal);
                 self.detach_postings(existing);
                 existing
             }
@@ -90,17 +119,46 @@ impl SparseInvertedIndex {
                 .push((internal_id, weight));
         }
         self.doc_entries.insert(internal_id, entries);
+        self.live_from.insert(internal_id, ordinal);
     }
 
-    /// Remove a document entirely. Returns `true` when it was present.
+    /// Remove a document without recording version history. Returns `true` when present.
     pub fn delete(&mut self, doc_id: &str) -> bool {
+        self.delete_at(doc_id, UNVERSIONED)
+    }
+
+    /// Remove a document at `ordinal`, retaining its replaced version for reads below `ordinal`.
+    pub fn delete_at(&mut self, doc_id: &str, ordinal: i64) -> bool {
         let Some(internal_id) = self.doc_id_forward.remove(doc_id) else {
             return false;
         };
+        self.record_ended(internal_id, doc_id, ordinal);
         self.detach_postings(internal_id);
         self.doc_entries.remove(&internal_id);
         self.doc_id_reverse.remove(&internal_id);
+        self.live_from.remove(&internal_id);
         true
+    }
+
+    fn record_ended(&mut self, internal_id: u32, doc_id: &str, ordinal: i64) {
+        if ordinal == UNVERSIONED {
+            return;
+        }
+        let from = self
+            .live_from
+            .get(&internal_id)
+            .copied()
+            .unwrap_or(UNVERSIONED);
+        if from < ordinal
+            && let Some(old_entries) = self.doc_entries.get(&internal_id)
+        {
+            self.ended.push(EndedSparseVersion {
+                doc_id: doc_id.to_owned(),
+                entries: old_entries.clone(),
+                sys_from: from,
+                sys_to: ordinal,
+            });
+        }
     }
 
     /// Drop every posting-list entry pointing at `internal_id`, leaving the
@@ -128,6 +186,15 @@ impl SparseInvertedIndex {
     /// Ties on score are broken by ascending `doc_id` so ordering is stable
     /// across runs and across a checkpoint round-trip.
     pub fn search(&self, query: &SparseVector, top_k: usize) -> Vec<SparseHit> {
+        self.rank_hits(query, top_k, None)
+    }
+
+    /// Top-`k` documents visible at ordinal `at` by dot product against `query`, descending.
+    pub fn search_at(&self, query: &SparseVector, top_k: usize, at: i64) -> Vec<SparseHit> {
+        self.rank_hits(query, top_k, Some(at))
+    }
+
+    fn rank_hits(&self, query: &SparseVector, top_k: usize, at: Option<i64>) -> Vec<SparseHit> {
         if top_k == 0 || query.is_empty() {
             return Vec::new();
         }
@@ -138,6 +205,16 @@ impl SparseInvertedIndex {
                 continue;
             };
             for &(internal_id, doc_weight) in list {
+                if let Some(cut) = at {
+                    let from = self
+                        .live_from
+                        .get(&internal_id)
+                        .copied()
+                        .unwrap_or(UNVERSIONED);
+                    if from > cut {
+                        continue;
+                    }
+                }
                 *accumulator.entry(internal_id).or_insert(0.0) += query_weight * doc_weight;
             }
         }
@@ -155,6 +232,21 @@ impl SparseInvertedIndex {
             })
             .collect();
 
+        if let Some(cut) = at {
+            let q = query.entries();
+            for version in &self.ended {
+                if version.visible_at(cut) {
+                    let score = sorted_dot(q, &version.entries);
+                    if score != 0.0 {
+                        hits.push(SparseHit {
+                            doc_id: version.doc_id.clone(),
+                            score,
+                        });
+                    }
+                }
+            }
+        }
+
         hits.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -163,6 +255,23 @@ impl SparseInvertedIndex {
         });
         hits.truncate(top_k);
         hits
+    }
+
+    /// Drop every ended version with `sys_to <= horizon` and lower live starts `<= horizon`.
+    pub fn purge_versions_below(&mut self, horizon: i64) -> usize {
+        let before = self.ended.len();
+        self.ended.retain(|version| version.sys_to > horizon);
+        for from in self.live_from.values_mut() {
+            if *from <= horizon {
+                *from = UNVERSIONED;
+            }
+        }
+        before - self.ended.len()
+    }
+
+    /// Number of retained ended versions.
+    pub fn ended_len(&self) -> usize {
+        self.ended.len()
     }
 
     /// Number of documents currently indexed.
@@ -216,6 +325,23 @@ impl SparseInvertedIndex {
         }
         index
     }
+}
+
+fn sorted_dot(a: &[(u32, f32)], b: &[(u32, f32)]) -> f32 {
+    let (mut i, mut j) = (0, 0);
+    let mut sum = 0.0f32;
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                sum += a[i].1 * b[j].1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    sum
 }
 
 #[cfg(test)]

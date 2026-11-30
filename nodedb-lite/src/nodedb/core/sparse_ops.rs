@@ -87,13 +87,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<Vec<(String, f32)>> {
         crate::nodedb::collection::check_user_collection(collection)?;
         self.fts_state.commits.check_readable()?;
+        let scoped = crate::storage::snapshot_scope::scoped_pin();
+        if let Some(pin) = &scoped {
+            pin.check_collection(collection)?;
+        }
         let query =
             SparseVector::from_entries(query_entries.to_vec()).map_err(NodeDbError::bad_request)?;
-        let hits = self
-            .sparse_state
-            .manager
-            .lock_or_recover()
-            .search(collection, field, &query, top_k);
+        let hits = {
+            let manager = self.sparse_state.manager.lock_or_recover();
+            match &scoped {
+                Some(pin) => manager.search_at(collection, field, &query, top_k, pin.cut().ordinal),
+                None => manager.search(collection, field, &query, top_k),
+            }
+        };
         let (mut ids, scores): (Vec<String>, Vec<f32>) =
             hits.into_iter().map(|hit| (hit.doc_id, hit.score)).unzip();
         crate::query::text_index::publish_native_ids(&self.query_engine, collection, &mut ids)

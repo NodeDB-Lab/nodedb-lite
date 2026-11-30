@@ -8,6 +8,8 @@ mod live;
 pub mod manager;
 pub(crate) mod mutation;
 pub(crate) mod prepared;
+#[cfg(test)]
+mod snapshot_tests;
 pub(crate) mod source;
 mod source_rows;
 pub mod state;

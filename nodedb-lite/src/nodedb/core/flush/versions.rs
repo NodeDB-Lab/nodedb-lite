@@ -34,17 +34,19 @@ use crate::storage::engine::StorageEngine;
 use super::super::types::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Purge the ended vector nodes, R-tree entries, and text versions of
-    /// every collection that is not bitemporal at the snapshot horizon.
+    /// Purge ended vector, R-tree, text, and sparse versions of
+    /// non-bitemporal collections at the snapshot horizon.
     pub(super) async fn purge_index_versions(&self) -> NodeDbResult<()> {
         let vector_keys = self.vector_state.node_spans.lock_or_recover().index_keys();
         let tree_keys = self.spatial.lock_or_recover().tree_keys();
         let text_collections = self.fts_state.manager.lock_or_recover().text_collections();
+        let sparse_collections = self.sparse_state.manager.lock_or_recover().collections();
         let names = vector_keys
             .iter()
             .map(|key| key.collection())
             .chain(tree_keys.iter().map(|(collection, _)| collection.as_str()))
-            .chain(text_collections.iter().map(String::as_str));
+            .chain(text_collections.iter().map(String::as_str))
+            .chain(sparse_collections.iter().map(String::as_str));
         let collections = self.history_keepers(names).await?;
         let horizon = self.fts_state.commits.snapshots.horizon();
         let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
@@ -72,11 +74,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
         for collection in &text_changed {
             self.fts_state.commits.snapshots.bump_structural(collection);
         }
-        if vector_purged > 0 || tree_purged > 0 || text_purged > 0 {
+        let (sparse_purged, sparse_changed) = self
+            .sparse_state
+            .manager
+            .lock_or_recover()
+            .purge_versions_below_collections(&|collection| purges(collection).then_some(horizon));
+        for collection in &sparse_changed {
+            self.fts_state.commits.snapshots.bump_structural(collection);
+        }
+        if vector_purged > 0 || tree_purged > 0 || text_purged > 0 || sparse_purged > 0 {
             tracing::debug!(
                 vector_purged,
                 tree_purged,
                 text_purged,
+                sparse_purged,
                 "index version purge"
             );
         }

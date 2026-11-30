@@ -6,7 +6,7 @@
 //! collection. Its batch rewrites the checkpoint blob of each index it
 //! changes and removes every public source row of the document.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use nodedb_types::{SparseVector, Value};
 
@@ -14,17 +14,19 @@ use crate::error::LiteError;
 use crate::storage::engine::WriteOp;
 
 use super::checkpoint::{SerDocument, serialize_checkpoint_marker, serialize_index_documents};
+use super::index::UNVERSIONED;
 use super::key::SparseIndexKey;
 use super::manager::SparseVectorManager;
 
 struct PreparedSparseRow {
     id: String,
     fields: Vec<(SparseIndexKey, SparseVector)>,
+    ordinal: i64,
 }
 
 pub(crate) struct PreparedSparseDocuments {
     collection: String,
-    rows: Vec<PreparedSparseRow>,
+    rows: VecDeque<PreparedSparseRow>,
     writes: Vec<WriteOp>,
 }
 
@@ -41,14 +43,37 @@ impl SparseVectorManager {
         collection: &str,
         rows: &[(&str, Option<Value>)],
     ) -> Result<PreparedSparseDocuments, LiteError> {
+        self.prepare_document_changes_at(collection, rows, UNVERSIONED)
+    }
+
+    /// [`Self::prepare_document_changes`] stamped at `ordinal`.
+    pub(crate) fn prepare_document_changes_at(
+        &self,
+        collection: &str,
+        rows: &[(&str, Option<Value>)],
+        ordinal: i64,
+    ) -> Result<PreparedSparseDocuments, LiteError> {
+        let versions: Vec<_> = rows
+            .iter()
+            .map(|(id, row)| (*id, row.as_ref(), ordinal))
+            .collect();
+        self.prepare_document_versions(collection, &versions)
+    }
+
+    /// Parse versioned rows `(id, body, ordinal)` and serialize affected checkpoint blobs.
+    pub(crate) fn prepare_document_versions(
+        &self,
+        collection: &str,
+        rows: &[(&str, Option<&Value>, i64)],
+    ) -> Result<PreparedSparseDocuments, LiteError> {
         let rows: BTreeMap<_, _> = rows
             .iter()
-            .map(|(id, row)| {
+            .map(|&(id, row, ordinal)| {
                 let fields = match row {
                     Some(Value::Object(fields)) => parse_fields(collection, fields),
                     _ => Vec::new(),
                 };
-                ((*id).to_owned(), fields)
+                (id.to_owned(), (fields, ordinal))
             })
             .collect();
         let changed_ids: HashSet<_> = rows.keys().map(String::as_str).collect();
@@ -64,7 +89,7 @@ impl SparseVectorManager {
             .map(|(key, _)| key.clone())
             .collect();
         let mut additions: BTreeMap<&SparseIndexKey, Vec<SerDocument>> = BTreeMap::new();
-        for (id, fields) in &rows {
+        for (id, (fields, _)) in &rows {
             for (key, vector) in fields {
                 affected.insert(key.clone());
                 additions
@@ -100,7 +125,11 @@ impl SparseVectorManager {
             collection: collection.to_owned(),
             rows: rows
                 .into_iter()
-                .map(|(id, fields)| PreparedSparseRow { id, fields })
+                .map(|(id, (fields, ordinal))| PreparedSparseRow {
+                    id,
+                    fields,
+                    ordinal,
+                })
                 .collect(),
             writes,
         })
@@ -148,10 +177,41 @@ impl SparseVectorManager {
         Ok(writes)
     }
 
-    /// Apply only touched documents, and forget their removed source rows.
+    /// Apply up to `chunk_size` touched documents while the reader gate is free.
+    ///
+    /// Skips while a clear covers the collection so clears expose first.
+    pub(crate) fn apply_chunk(
+        &mut self,
+        prepared: &mut PreparedSparseDocuments,
+        chunk_size: usize,
+    ) -> bool {
+        if chunk_size == 0 || self.is_clearing(&prepared.collection) {
+            return false;
+        }
+        for _ in 0..chunk_size {
+            let Some(row) = prepared.rows.pop_front() else {
+                break;
+            };
+            self.reconcile_document_fields_at(
+                &prepared.collection,
+                &row.id,
+                &row.fields,
+                row.ordinal,
+            );
+            self.sources.remove_document(&prepared.collection, &row.id);
+        }
+        !prepared.rows.is_empty()
+    }
+
+    /// Apply remaining touched documents under the gate, and forget their removed source rows.
     pub(crate) fn publish_document_changes(&mut self, prepared: PreparedSparseDocuments) {
         for row in prepared.rows {
-            self.reconcile_document_fields(&prepared.collection, &row.id, &row.fields);
+            self.reconcile_document_fields_at(
+                &prepared.collection,
+                &row.id,
+                &row.fields,
+                row.ordinal,
+            );
             self.sources.remove_document(&prepared.collection, &row.id);
         }
     }

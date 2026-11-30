@@ -163,7 +163,7 @@ async fn flush_purges_the_text_a_plain_write_ended() {
                 10,
                 CutScope {
                     params: &params,
-                    allowed: &allowed,
+                    allowed: Some(&allowed),
                     at,
                 },
             )
@@ -268,7 +268,7 @@ async fn a_pin_holds_the_flush_purge_of_text() {
                 10,
                 CutScope {
                     params: &params,
-                    allowed: &allowed,
+                    allowed: Some(&allowed),
                     at,
                 },
             )
@@ -396,4 +396,83 @@ async fn a_pin_holds_the_flush_purge_of_vectors_and_rtrees() {
         "the purge drops every plain version once the pin drops"
     );
     assert_eq!(ended(), 0);
+}
+
+/// An open pin holds the sparse version purge at its ordinal, and dropping it lets flush purge plain collections while keeping bitemporal ones.
+#[tokio::test]
+async fn a_pin_holds_the_flush_purge_of_sparse_versions() {
+    use crate::nodedb::lock_ext::LockExt;
+    use crate::storage::engine::StorageEngine;
+    use crate::storage::pinned_read::SharedPin;
+    use crate::storage::snapshot_scope::with_snapshot_scope;
+
+    let db = plain_db().await;
+    db.execute_sql("CREATE COLLECTION kept WITH (bitemporal=true)", &[])
+        .await
+        .expect("create kept");
+    for collection in ["plain", "kept"] {
+        db.sparse_insert(collection, "emb", "a", &[(1, 1.0)])
+            .await
+            .expect("sparse insert");
+    }
+
+    let pin = SharedPin::new(
+        db.storage
+            .begin_snapshot_read(&db.fts_state.commits.snapshots)
+            .await
+            .expect("pin"),
+    );
+
+    for collection in ["plain", "kept"] {
+        db.sparse_insert(collection, "emb", "a", &[(2, 2.0)])
+            .await
+            .expect("sparse overwrite");
+    }
+
+    let ended = |collection: &str| {
+        db.sparse_state
+            .manager
+            .lock_or_recover()
+            .ended_len(collection, "emb")
+    };
+    assert_eq!(ended("plain"), 1);
+    assert_eq!(ended("kept"), 1);
+
+    db.flush().await.expect("flush while pinned");
+    assert_eq!(
+        ended("plain"),
+        1,
+        "open pin holds the replaced sparse version"
+    );
+    assert_eq!(ended("kept"), 1);
+
+    with_snapshot_scope(SharedPin::clone(&pin), async {
+        assert_eq!(
+            db.sparse_search("plain", "emb", &[(1, 1.0)], 10)
+                .await
+                .expect("pinned dim 1"),
+            vec![("a".into(), 1.0)]
+        );
+        assert!(
+            db.sparse_search("plain", "emb", &[(2, 1.0)], 10)
+                .await
+                .expect("pinned dim 2")
+                .is_empty()
+        );
+    })
+    .await;
+
+    drop(pin);
+    db.flush().await.expect("flush after pin drops");
+    assert_eq!(
+        ended("plain"),
+        0,
+        "plain ended sparse versions purge once pin drops"
+    );
+    assert_eq!(
+        ended("kept"),
+        1,
+        "bitemporal sparse history stays after purge"
+    );
+    db.shutdown().await;
 }

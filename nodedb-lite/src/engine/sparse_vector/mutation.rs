@@ -17,7 +17,11 @@
 //! statement wins: a document write staged after a public write of the
 //! same document drops that public write at COMMIT.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+
+/// Steps applied per lock hold outside the reader gate.
+const SPARSE_APPLY_CHUNK: usize = 64;
 
 use nodedb_types::SparseVector;
 
@@ -106,7 +110,7 @@ pub(crate) struct PreparedSparseMutation {
     state: Arc<SparseVectorState>,
     /// The system-time ordinal every source row stores.
     ordinal: i64,
-    steps: Vec<SparseStep>,
+    steps: VecDeque<SparseStep>,
     writes: Vec<WriteOp>,
 }
 
@@ -117,7 +121,7 @@ impl PreparedSparseMutation {
         Self {
             state,
             ordinal,
-            steps: Vec::new(),
+            steps: VecDeque::new(),
             writes: Vec::new(),
         }
     }
@@ -149,7 +153,7 @@ impl PreparedSparseMutation {
     pub(crate) fn stage_committed(&mut self, step: SparseStep) -> Result<(), LiteError> {
         let write = source::put_op(&step.key, &step.doc_id, step.vector.as_ref(), self.ordinal)?;
         self.writes.push(write);
-        self.steps.push(step);
+        self.steps.push_back(step);
         Ok(())
     }
 
@@ -179,16 +183,47 @@ impl PreparedSparseMutation {
         Ok(writes)
     }
 
-    /// Apply every staged step to the live indexes, in staging order.
-    fn apply_steps(self) {
+    fn apply_chunks(&mut self) {
+        while self.apply_chunk(SPARSE_APPLY_CHUNK) {}
+    }
+
+    fn apply_chunk(&mut self, limit: usize) -> bool {
+        if self.steps.is_empty() || limit == 0 {
+            return false;
+        }
         let mut manager = self.state.manager.lock_or_recover();
-        for step in &self.steps {
-            manager.apply_public(&step.key, &step.doc_id, step.vector.as_ref());
+        let mut applied = 0;
+        while applied < limit {
+            if self
+                .steps
+                .front()
+                .is_some_and(|step| manager.is_clearing(step.collection()))
+            {
+                return false;
+            }
+            let Some(step) = self.steps.pop_front() else {
+                break;
+            };
+            manager.apply_public_at(&step.key, &step.doc_id, step.vector.as_ref(), self.ordinal);
+            applied += 1;
+        }
+        !self.steps.is_empty()
+    }
+
+    /// Apply every remaining staged step to the live indexes, in staging order.
+    fn apply_steps(mut self) {
+        let mut manager = self.state.manager.lock_or_recover();
+        while let Some(step) = self.steps.pop_front() {
+            manager.apply_public_at(&step.key, &step.doc_id, step.vector.as_ref(), self.ordinal);
         }
     }
 }
 
 impl PreparedSourcePublication for PreparedSparseMutation {
+    fn apply(&mut self, _commit: CommitId) {
+        self.apply_chunks();
+    }
+
     fn expose(self, _commit: CommitId) -> PublishNotes {
         self.apply_steps();
         PublishNotes::new()
@@ -202,6 +237,10 @@ impl PreparedSourcePublication for PreparedSparseMutation {
 }
 
 impl SourceCommitFinalizer for PreparedSparseMutation {
+    fn apply(&mut self, _commit: CommitId) {
+        self.apply_chunks();
+    }
+
     fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
         self.apply_steps();
         PublishNotes::new()
