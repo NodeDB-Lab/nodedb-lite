@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Private collection candidates and owned publication after durable source commits.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use nodedb_columnar::mutation::MutationEngine;
 use nodedb_types::Value;
 use tokio::sync::OwnedMutexGuard;
 
 use super::checked_insert::insert_rows;
 use super::persist::state_ops;
-use super::segments::columnar_err_to_lite;
-use super::state::{CollectionState, ColumnarEngine};
+use super::state::{CollectionSlot, CollectionState, ColumnarEngine};
 use crate::engine::columnar::truncate::CandidateTruncate;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
+use crate::nodedb::LockExt;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
@@ -54,7 +53,7 @@ pub(crate) struct PreparedColumnarMutation {
     /// The truncate the candidate applied, `None` when it truncated
     /// nothing. Its effects are the rows written after the last truncate.
     pub(in crate::engine::columnar) truncated: Option<CandidateTruncate>,
-    live: Arc<Mutex<CollectionState>>,
+    live: Arc<CollectionSlot>,
     _lease: Arc<OwnedMutexGuard<()>>,
     /// The write admission the mutation commits under. `None` for a commit no text admission covers.
     admission: Option<TextMutationPermit>,
@@ -70,7 +69,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     ) -> Result<OwnedMutexGuard<()>, LiteError> {
         self.commits.check_available()?;
         let live = self.lookup(collection)?;
-        let preparation = Arc::clone(&Self::lock_state(&live)?.preparation);
+        let preparation = Arc::clone(&live.preparation);
         let lease = tokio::select! {
             lease = preparation.lock_owned() => lease,
             error = self.commits.unavailable() => return Err(error),
@@ -88,28 +87,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     ) -> Result<PreparedColumnarMutation, LiteError> {
         let lease = self.preparation_lease(collection).await?;
         let live = self.lookup(collection)?;
-        let candidate = {
-            let state = Self::lock_state(&live)?;
-            let snapshot = state
-                .mutation
-                .export_snapshot(&[], &[])
-                .map_err(columnar_err_to_lite)?;
-            let (mut mutation, _, _) =
-                MutationEngine::from_snapshot(snapshot).map_err(columnar_err_to_lite)?;
-            mutation
-                .memtable_mut()
-                .set_flush_threshold(state.mutation.memtable().flush_threshold());
-            CollectionState {
-                mutation,
-                preparation: Arc::clone(&state.preparation),
-                profile: state.profile.clone(),
-                bitemporal: state.bitemporal,
-                segments: state.segments.clone(),
-                next_blob_id: state.next_blob_id,
-                dirty: false,
-                memtable_epoch: state.memtable_epoch,
-            }
-        };
+        let candidate = Self::read_state(&live)?.try_clone(false)?;
         Ok(PreparedColumnarMutation {
             effects: Vec::new(),
             candidate,
@@ -231,7 +209,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         let queues = self.prepare_outbound(collection, &prepared, rows).await?;
         #[cfg(target_arch = "wasm32")]
         let _ = rows;
-        prepared.candidate.dirty = false;
+        prepared.candidate.clear_dirty();
         Ok(PreparedColumnarSource {
             storage: Arc::clone(&self.storage),
             writes,
@@ -254,27 +232,10 @@ impl PreparedColumnarMutation {
     /// holds while any copy lives.
     pub(crate) fn fork(&self) -> Result<Self, LiteError> {
         let state = &self.candidate;
-        let snapshot = state
-            .mutation
-            .export_snapshot(&[], &[])
-            .map_err(columnar_err_to_lite)?;
-        let (mut mutation, _, _) =
-            MutationEngine::from_snapshot(snapshot).map_err(columnar_err_to_lite)?;
-        mutation
-            .memtable_mut()
-            .set_flush_threshold(state.mutation.memtable().flush_threshold());
+        let candidate = state.try_clone(state.is_dirty())?;
         Ok(Self {
             effects: self.effects.clone(),
-            candidate: CollectionState {
-                mutation,
-                preparation: Arc::clone(&state.preparation),
-                profile: state.profile.clone(),
-                bitemporal: state.bitemporal,
-                segments: state.segments.clone(),
-                next_blob_id: state.next_blob_id,
-                dirty: state.dirty,
-                memtable_epoch: state.memtable_epoch,
-            },
+            candidate,
             truncated: self.truncated,
             live: Arc::clone(&self.live),
             _lease: Arc::clone(&self._lease),
@@ -341,20 +302,17 @@ impl PreparedSourcePublication for PreparedColumnarMutation {
     fn expose(self, commit: CommitId) -> PublishNotes {
         let Self {
             effects,
-            mut candidate,
+            candidate,
             truncated: _,
             live,
             _lease: lease,
             admission,
             structural_bump,
         } = self;
-        candidate.dirty = false;
+        candidate.clear_dirty();
         let replaced = {
-            let mut live = match live.lock() {
-                Ok(live) => live,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            std::mem::replace(&mut *live, candidate)
+            let mut guard = live.state.lock_or_recover();
+            std::mem::replace(&mut *guard, Arc::new(candidate))
         };
         let mut notes = PublishNotes::new();
         if let Some(bump) = structural_bump {

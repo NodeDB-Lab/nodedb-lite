@@ -5,11 +5,13 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use super::clock::PublishedClock;
 use super::limits::SnapshotLimits;
+use crate::engine::columnar::{CollectionMap, CollectionState};
 use crate::engine::crdt::CrdtPublished;
+use crate::engine::timeseries::TimeseriesPublished;
 use crate::error::LiteError;
 use crate::nodedb::{KvLocalState, KvOverlay, LockExt};
 use crate::storage::pinned_read::SnapshotCut;
@@ -25,6 +27,8 @@ pub struct SnapshotCore {
     state: Mutex<CoreState>,
     kv_local: OnceLock<Weak<KvLocalState>>,
     crdt_published: OnceLock<Weak<Mutex<Arc<CrdtPublished>>>>,
+    columnar_collections: OnceLock<Weak<RwLock<CollectionMap>>>,
+    timeseries_published: OnceLock<Weak<Mutex<Arc<TimeseriesPublished>>>>,
 }
 
 struct CoreState {
@@ -42,13 +46,15 @@ struct PinRecord {
     expiring: Arc<AtomicBool>,
 }
 
-/// A captured cut, the lease that registers it, and the captured structural epochs, KV overlay, and CRDT directory.
+/// A captured cut, the lease that registers it, and the captured structural epochs and engine snapshots.
 pub struct SnapshotCapture {
     pub(crate) cut: SnapshotCut,
     pub(crate) lease: SnapshotLease,
     pub(crate) structural_seq: Arc<HashMap<String, u64>>,
     pub(crate) kv_overlay: Arc<KvOverlay>,
     pub(crate) crdt: Option<Arc<CrdtPublished>>,
+    pub(crate) columnar: HashMap<String, Arc<CollectionState>>,
+    pub(crate) timeseries: Option<Arc<TimeseriesPublished>>,
 }
 
 /// Holds the purge horizon at or below one pin's ordinal until it drops.
@@ -139,6 +145,8 @@ impl SnapshotCore {
             }),
             kv_local: OnceLock::new(),
             crdt_published: OnceLock::new(),
+            columnar_collections: OnceLock::new(),
+            timeseries_published: OnceLock::new(),
         }
     }
 
@@ -150,6 +158,21 @@ impl SnapshotCore {
     /// Wire the CRDT published directory handle so snapshot captures freeze `CrdtPublished`.
     pub(crate) fn set_crdt_published(&self, crdt_published: &Arc<Mutex<Arc<CrdtPublished>>>) {
         let _ = self.crdt_published.set(Arc::downgrade(crdt_published));
+    }
+
+    /// Wire the columnar collection map so snapshot captures freeze each collection's state.
+    pub(crate) fn set_columnar_collections(&self, collections: &Arc<RwLock<CollectionMap>>) {
+        let _ = self.columnar_collections.set(Arc::downgrade(collections));
+    }
+
+    /// Wire the timeseries published handle so snapshot captures freeze `TimeseriesPublished`.
+    pub(crate) fn set_timeseries_published(
+        &self,
+        timeseries_published: &Arc<Mutex<Arc<TimeseriesPublished>>>,
+    ) {
+        let _ = self
+            .timeseries_published
+            .set(Arc::downgrade(timeseries_published));
     }
 
     fn capture_kv_overlay(&self) -> Arc<KvOverlay> {
@@ -164,6 +187,27 @@ impl SnapshotCore {
 
     fn capture_crdt(&self) -> Option<Arc<CrdtPublished>> {
         self.crdt_published
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|handle| Arc::clone(&*handle.lock_or_recover()))
+    }
+
+    fn capture_columnar(&self) -> HashMap<String, Arc<CollectionState>> {
+        let Some(collections) = self.columnar_collections.get().and_then(Weak::upgrade) else {
+            return HashMap::new();
+        };
+        let guard = match collections.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .iter()
+            .map(|(name, slot)| (name.clone(), slot.snapshot()))
+            .collect()
+    }
+
+    fn capture_timeseries(&self) -> Option<Arc<TimeseriesPublished>> {
+        self.timeseries_published
             .get()
             .and_then(Weak::upgrade)
             .map(|handle| Arc::clone(&*handle.lock_or_recover()))
@@ -267,6 +311,8 @@ impl SnapshotCore {
         };
         let kv_overlay = self.capture_kv_overlay();
         let crdt = self.capture_crdt();
+        let columnar = self.capture_columnar();
+        let timeseries = self.capture_timeseries();
         SnapshotCapture {
             cut: SnapshotCut {
                 commit,
@@ -283,6 +329,8 @@ impl SnapshotCore {
             structural_seq,
             kv_overlay,
             crdt,
+            columnar,
+            timeseries,
         }
     }
 

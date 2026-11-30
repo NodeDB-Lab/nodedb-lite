@@ -101,7 +101,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         let catalog_lease = Arc::new(self.catalog_lease().await?);
         let collection_lease = self.preparation_lease(name).await?;
         let live = self.lookup(name)?;
-        let blob_ids = Self::lock_state(&live)?
+        let blob_ids = Self::read_state(&live)?
             .segments
             .iter()
             .map(|segment| segment.blob_id)

@@ -47,6 +47,8 @@ mod schema_witness_tests;
 #[cfg(test)]
 mod segment_test_storage;
 mod segments;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod snapshot_tests;
 mod state;
 mod upsert;
 mod upsert_batch;
@@ -61,5 +63,6 @@ pub(crate) use prepared::{ColumnarRowEffect, PreparedColumnarMutation};
 pub use read::VersionedRow;
 pub(super) use segments::remove_segment_bytes;
 pub use state::ColumnarEngine;
+pub(crate) use state::{CollectionMap, CollectionState};
 
 pub(crate) use identity::{key_of_row, storage_id_for_encoded_key};

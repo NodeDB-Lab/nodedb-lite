@@ -87,18 +87,15 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         &self,
         collection: &str,
     ) -> Result<bool, LiteError> {
-        let state_arc = self.lookup(collection)?;
-        let ops = {
-            let mut s = Self::lock_state(&state_arc)?;
-            if !s.dirty {
-                return Ok(false);
-            }
-            let ops = state_ops(collection, &s)?;
-            s.dirty = false;
-            ops
-        };
+        let slot = self.lookup(collection)?;
+        let state = Self::read_state(&slot)?;
+        if !state.is_dirty() {
+            return Ok(false);
+        }
+        let ops = state_ops(collection, &state)?;
+        state.clear_dirty();
         if let Err(e) = self.storage.batch_write(&ops).await {
-            Self::lock_state(&state_arc)?.dirty = true;
+            state.mark_dirty();
             return Err(e);
         }
         Ok(true)

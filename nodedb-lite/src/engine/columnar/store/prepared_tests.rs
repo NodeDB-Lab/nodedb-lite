@@ -289,12 +289,9 @@ async fn accepted_rows_keep_input_ordinals_and_repeated_key_history() {
 #[tokio::test]
 async fn candidate_preserves_flush_threshold_and_segment_history() {
     let (_, engine, _) = setup(None).await;
-    let live = engine.lookup("c").expect("state");
-    ColumnarEngine::<SegmentFaultStorage>::lock_state(&live)
-        .expect("lock")
-        .mutation
-        .memtable_mut()
-        .set_flush_threshold(7);
+    engine.mutate_state_for_test("c", |state| {
+        state.mutation.memtable_mut().set_flush_threshold(7);
+    });
     engine.insert("c", &row(1, 10), 100).await.expect("first");
     engine.flush_collection("c").await.expect("flush");
     engine
@@ -302,7 +299,8 @@ async fn candidate_preserves_flush_threshold_and_segment_history() {
         .await
         .expect("upsert");
     {
-        let state = ColumnarEngine::<SegmentFaultStorage>::lock_state(&live).expect("lock");
+        let live = engine.lookup("c").expect("state");
+        let state = ColumnarEngine::<SegmentFaultStorage>::read_state(&live).expect("state");
         assert_eq!(state.mutation.memtable().flush_threshold(), 7);
     }
     assert_eq!(

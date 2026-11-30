@@ -6,7 +6,9 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::engine::columnar::CollectionState;
 use crate::engine::crdt::CrdtPublished;
+use crate::engine::timeseries::TimeseriesPublished;
 use crate::error::LiteError;
 use crate::nodedb::KvOverlay;
 use crate::storage::publish_hook::CommitId;
@@ -73,6 +75,8 @@ pub struct PinnedRead {
     structural_seq: Arc<HashMap<String, u64>>,
     kv_overlay: Arc<KvOverlay>,
     crdt: Option<Arc<CrdtPublished>>,
+    columnar: HashMap<String, Arc<CollectionState>>,
+    timeseries: Option<Arc<TimeseriesPublished>>,
     /// Holds the purge horizon at or below `cut.ordinal`. It drops after the backend reader.
     lease: SnapshotLease,
 }
@@ -89,6 +93,8 @@ impl PinnedRead {
             structural_seq: capture.structural_seq,
             kv_overlay: capture.kv_overlay,
             crdt: capture.crdt,
+            columnar: capture.columnar,
+            timeseries: capture.timeseries,
             lease: capture.lease,
         }
     }
@@ -101,6 +107,8 @@ impl PinnedRead {
             structural_seq: capture.structural_seq,
             kv_overlay: capture.kv_overlay,
             crdt: capture.crdt,
+            columnar: capture.columnar,
+            timeseries: capture.timeseries,
             lease: capture.lease,
         }
     }
@@ -123,6 +131,21 @@ impl PinnedRead {
     /// The CRDT directory captured at this pin's commit, when wired.
     pub(crate) fn crdt(&self) -> Option<&Arc<CrdtPublished>> {
         self.crdt.as_ref()
+    }
+
+    /// The immutable columnar state for `collection` captured at this pin's commit.
+    pub(crate) fn columnar_state(&self, collection: &str) -> Option<&Arc<CollectionState>> {
+        self.columnar.get(collection)
+    }
+
+    /// Columnar collection names present when this pin was captured.
+    pub(crate) fn columnar_collection_names(&self) -> Vec<String> {
+        self.columnar.keys().cloned().collect()
+    }
+
+    /// The timeseries state captured at this pin's commit, when wired.
+    pub(crate) fn timeseries(&self) -> Option<&Arc<TimeseriesPublished>> {
+        self.timeseries.as_ref()
     }
 
     /// Fail with [`LiteError::SnapshotExpired`] if this pin has expired or was marked expiring.

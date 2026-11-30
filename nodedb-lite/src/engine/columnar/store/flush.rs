@@ -62,10 +62,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         collection: &str,
         permit: Option<&TextMutationPermit>,
     ) -> Result<bool, LiteError> {
-        let due = {
-            let state = self.lookup(collection)?;
-            Self::lock_state(&state)?.mutation.should_flush()
-        };
+        let due = self.state_for_read(collection)?.mutation.should_flush();
         if due {
             self.flush_collection_admitted(collection, permit).await?;
         }

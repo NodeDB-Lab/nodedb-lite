@@ -120,8 +120,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         collection: &str,
         row: &[Value],
     ) -> Result<String, LiteError> {
-        let live = self.lookup(collection)?;
-        let state = Self::lock_state(&live)?;
+        let state = self.state_for_read(collection)?;
         Ok(storage_id_for_encoded_key(
             &super::upsert_lookup::checked_key(&state, collection, row)?,
         ))
@@ -133,8 +132,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         collection: &str,
         components: &[Value],
     ) -> Result<String, LiteError> {
-        let live = self.lookup(collection)?;
-        let state = Self::lock_state(&live)?;
+        let state = self.state_for_read(collection)?;
         Ok(storage_id_for_encoded_key(&encoded_key_of_components(
             state.mutation.schema(),
             collection,
@@ -151,73 +149,80 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         let key = crate::index::key::key_of_doc_id(id).ok_or_else(|| LiteError::BadRequest {
             detail: format!("columnar storage identity '{id}' in '{collection}' is malformed"),
         })?;
-        let _lease = self.preparation_lease(collection).await?;
-        let live = self.lookup(collection)?;
-        let (location, meta, schema, profile) = {
-            let state = Self::lock_state(&live)?;
-            let Some(location) = state.mutation.pk_index().get(&key).copied() else {
-                return Ok(None);
-            };
-            if state.mutation.sys_from_at(location).is_none()
-                || !state.mutation.row_visible(
-                    location.segment_id,
-                    location.row_index,
-                    nodedb_columnar::VersionCut::Current,
-                )
-            {
+        let (_lease, state) = if crate::storage::snapshot_scope::in_snapshot_scope() {
+            (None, self.state_for_read(collection)?)
+        } else {
+            let lease = self.preparation_lease(collection).await?;
+            let state = Self::read_state(&self.lookup(collection)?)?;
+            (Some(lease), state)
+        };
+        let Some(location) = state.mutation.pk_index().get(&key).copied() else {
+            return Ok(None);
+        };
+        if state.mutation.sys_from_at(location).is_none()
+            || !state.mutation.row_visible(
+                location.segment_id,
+                location.row_index,
+                nodedb_columnar::VersionCut::Current,
+            )
+        {
+            return Err(LiteError::Storage {
+                detail: format!(
+                    "columnar storage identity '{id}' in '{collection}' binds an unstamped or ended row"
+                ),
+            });
+        }
+        if location.segment_id == state.mutation.memtable_segment_id() {
+            let row = state
+                .mutation
+                .lookup_memtable_row_by_pk(&key)
+                .map_err(columnar_err_to_lite)?
+                .ok_or_else(|| LiteError::Storage {
+                    detail: format!(
+                        "columnar storage identity '{id}' in '{collection}' binds an unreadable memtable row"
+                    ),
+                })?;
+            if encoded_key(state.mutation.schema(), &row)? != key {
                 return Err(LiteError::Storage {
                     detail: format!(
-                        "columnar storage identity '{id}' in '{collection}' binds an unstamped or ended row"
+                        "columnar storage identity '{id}' in '{collection}' contradicts its row"
                     ),
                 });
             }
-            if location.segment_id == state.mutation.memtable_segment_id() {
-                let row = state.mutation.lookup_memtable_row_by_pk(&key).map_err(columnar_err_to_lite)?
-                    .ok_or_else(|| LiteError::Storage { detail: format!("columnar storage identity '{id}' in '{collection}' binds an unreadable memtable row") })?;
-                if encoded_key(state.mutation.schema(), &row)? != key {
-                    return Err(LiteError::Storage {
-                        detail: format!(
-                            "columnar storage identity '{id}' in '{collection}' contradicts its row"
-                        ),
-                    });
-                }
-                self.commits.check_readable()?;
-                return Ok(Some(row));
-            }
-            let meta = state
-                .segments
-                .iter()
-                .find(|meta| u64::from(meta.segment_id) == location.segment_id)
-                .cloned()
-                .ok_or_else(|| LiteError::Storage {
-                    detail: format!(
-                        "columnar storage identity '{id}' in '{collection}' binds a missing segment"
-                    ),
-                })?;
-            (
-                location,
-                meta,
-                state.mutation.schema().clone(),
-                state.profile_tag(),
-            )
-        };
+            self.commits.check_readable()?;
+            return Ok(Some(row));
+        }
+        let meta = state
+            .segments
+            .iter()
+            .find(|meta| u64::from(meta.segment_id) == location.segment_id)
+            .ok_or_else(|| LiteError::Storage {
+                detail: format!(
+                    "columnar storage identity '{id}' in '{collection}' binds a missing segment"
+                ),
+            })?;
+        let schema = state.mutation.schema();
+        let profile = state.profile_tag();
         let mut requested = BTreeMap::new();
         requested.insert(key.clone(), location);
         let mut rows = super::upsert_lookup::read_segment_rows(
             self.storage.as_ref(),
             collection,
-            &meta,
+            meta,
             profile,
-            &schema,
+            schema,
             requested,
         )
         .await?;
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+        }
         let (_, row) = rows.pop().ok_or_else(|| LiteError::Storage {
             detail: format!(
                 "columnar storage identity '{id}' in '{collection}' binds a missing row"
             ),
         })?;
-        if encoded_key(&schema, &row)? != key {
+        if encoded_key(schema, &row)? != key {
             return Err(LiteError::Storage {
                 detail: format!(
                     "columnar storage identity '{id}' in '{collection}' contradicts its flushed row"

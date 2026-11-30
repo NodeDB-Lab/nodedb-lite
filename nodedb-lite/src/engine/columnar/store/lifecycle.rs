@@ -3,7 +3,7 @@
 //! Collection restoration and engine lock access.
 
 use super::persist;
-use super::state::{CollectionMap, CollectionState, ColumnarEngine, SegmentList};
+use super::state::{CollectionMap, CollectionSlot, CollectionState, ColumnarEngine, SegmentList};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,7 +15,8 @@ use nodedb_mem::ScopedMemory;
 use nodedb_types::Namespace;
 use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 
 pub(super) const META_COLUMNAR_SCHEMA_PREFIX: &str = "columnar_schema:";
 pub(super) const META_COLUMNAR_COLLECTIONS: &[u8] = b"meta:columnar_collections";
@@ -32,10 +33,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         memory: ScopedMemory,
         commits: Arc<crate::engine::fts::critical::CriticalCommits>,
     ) -> Self {
+        let collections = Arc::new(RwLock::new(HashMap::new()));
+        commits.snapshots.set_columnar_collections(&collections);
         Self {
             storage,
             commits,
-            collections: Arc::new(RwLock::new(HashMap::new())),
+            collections,
             catalog_preparation: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(not(target_arch = "wasm32"))]
             outbound: None,
@@ -126,14 +129,13 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
             loaded.insert(
                 name,
-                Arc::new(Mutex::new(CollectionState {
+                Arc::new(CollectionSlot::new(CollectionState {
                     mutation,
-                    preparation: Arc::new(tokio::sync::Mutex::new(())),
                     profile: stored.profile,
                     bitemporal: stored.bitemporal,
                     segments: list.segments,
                     next_blob_id: list.next_blob_id,
-                    dirty: false,
+                    dirty: AtomicBool::new(false),
                     memtable_epoch: 0,
                 })),
             );
@@ -153,7 +155,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     pub(in crate::engine::columnar) fn lookup(
         &self,
         name: &str,
-    ) -> Result<Arc<Mutex<CollectionState>>, LiteError> {
+    ) -> Result<Arc<CollectionSlot>, LiteError> {
         self.commits.check_readable()?;
         let guard = self
             .collections
@@ -165,9 +167,55 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             .ok_or_else(|| LiteError::collection_not_found("columnar", name))
     }
 
-    pub(in crate::engine::columnar) fn lock_state<'a>(
-        state: &'a Arc<Mutex<CollectionState>>,
-    ) -> Result<std::sync::MutexGuard<'a, CollectionState>, LiteError> {
-        state.lock().map_err(|_| LiteError::LockPoisoned)
+    pub(in crate::engine::columnar) fn read_state(
+        slot: &Arc<CollectionSlot>,
+    ) -> Result<Arc<CollectionState>, LiteError> {
+        slot.state
+            .lock()
+            .map(|guard| Arc::clone(&*guard))
+            .map_err(|_| LiteError::LockPoisoned)
+    }
+
+    /// Read `collection`'s state from the scoped snapshot pin if active (checking
+    /// structural epoch), or from the live slot otherwise.
+    pub(in crate::engine::columnar) fn state_for_read(
+        &self,
+        collection: &str,
+    ) -> Result<Arc<CollectionState>, LiteError> {
+        self.optional_state_for_read(collection)?
+            .ok_or_else(|| LiteError::collection_not_found("columnar", collection))
+    }
+
+    /// Like [`Self::state_for_read`], returning `Ok(None)` when absent.
+    pub(in crate::engine::columnar) fn optional_state_for_read(
+        &self,
+        collection: &str,
+    ) -> Result<Option<Arc<CollectionState>>, LiteError> {
+        self.commits.check_readable()?;
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return Ok(pin.columnar_state(collection).cloned());
+        }
+        let guard = self
+            .collections
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        match guard.get(collection) {
+            Some(slot) => Self::read_state(slot).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::columnar) fn mutate_state_for_test(
+        &self,
+        collection: &str,
+        mutate: impl FnOnce(&mut CollectionState),
+    ) {
+        let slot = self.lookup(collection).expect("lookup");
+        let mut guard = slot.state.lock().expect("lock");
+        let mut next = guard.try_clone(guard.is_dirty()).expect("clone");
+        mutate(&mut next);
+        *guard = Arc::new(next);
     }
 }

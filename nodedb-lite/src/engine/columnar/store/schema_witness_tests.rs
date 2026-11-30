@@ -113,13 +113,9 @@ async fn flushed_preimage_uses_retained_schema_after_add_and_reopen() {
 #[tokio::test]
 async fn contradictory_retained_schema_precedes_resolver_and_source_writes() {
     let (storage, engine) = setup().await;
-    let live = engine.lookup("c").expect("state");
-    ColumnarEngine::<SegmentFaultStorage>::lock_state(&live)
-        .expect("lock")
-        .segments[0]
-        .written_schema
-        .columns[4]
-        .column_type = ColumnType::String;
+    engine.mutate_state_for_test("c", |state| {
+        state.segments[0].written_schema.columns[4].column_type = ColumnType::String;
+    });
     let mut calls = 0;
     let mut candidate = engine.prepare_mutation("c").await.expect("candidate");
     let error = candidate

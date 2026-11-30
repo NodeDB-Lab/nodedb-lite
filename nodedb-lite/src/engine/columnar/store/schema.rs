@@ -5,7 +5,7 @@
 
 use super::lifecycle::{META_COLUMNAR_COLLECTIONS, META_COLUMNAR_SCHEMA_PREFIX};
 use super::segments::columnar_err_to_lite;
-use super::state::{CollectionMap, CollectionState, ColumnarEngine};
+use super::state::{CollectionMap, CollectionSlot, CollectionState, ColumnarEngine};
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -16,7 +16,8 @@ use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublicati
 use nodedb_columnar::mutation::MutationEngine;
 use nodedb_types::Namespace;
 use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 use tokio::sync::OwnedMutexGuard;
 
 #[derive(serde::Serialize, zerompk::ToMessagePack)]
@@ -110,12 +111,11 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         let mutation = MutationEngine::new(name.to_string(), schema);
         let state = CollectionState {
             mutation,
-            preparation: Arc::new(tokio::sync::Mutex::new(())),
             profile,
             bitemporal,
             segments: Vec::new(),
             next_blob_id: 1,
-            dirty: false,
+            dirty: AtomicBool::new(false),
             memtable_epoch: 0,
         };
 
@@ -124,7 +124,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             .read()
             .map_err(|_| LiteError::LockPoisoned)?
             .clone();
-        candidate.insert(name.to_string(), Arc::new(Mutex::new(state)));
+        candidate.insert(name.to_string(), Arc::new(CollectionSlot::new(state)));
         OwnedPreparedSource {
             storage: Arc::clone(&self.storage),
             registry: Arc::clone(&self.commits),
@@ -226,35 +226,25 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
     /// Get the schema for a collection.
     pub fn schema(&self, name: &str) -> Result<Option<ColumnarSchema>, LiteError> {
-        self.commits.check_readable()?;
-        let collections = self
-            .collections
-            .read()
-            .map_err(|_| LiteError::LockPoisoned)?;
-        let Some(state) = collections.get(name) else {
-            return Ok(None);
-        };
-        let state = Self::lock_state(state)?;
-        Ok(Some(state.mutation.schema().clone()))
+        Ok(self
+            .optional_state_for_read(name)?
+            .map(|state| state.mutation.schema().clone()))
     }
 
     /// Get the profile for a collection.
     pub fn profile(&self, name: &str) -> Result<Option<ColumnarProfile>, LiteError> {
-        self.commits.check_readable()?;
-        let collections = self
-            .collections
-            .read()
-            .map_err(|_| LiteError::LockPoisoned)?;
-        let Some(state) = collections.get(name) else {
-            return Ok(None);
-        };
-        let state = Self::lock_state(state)?;
-        Ok(Some(state.profile.clone()))
+        Ok(self
+            .optional_state_for_read(name)?
+            .map(|state| state.profile.clone()))
     }
 
     /// List all columnar collection names.
     pub fn collection_names(&self) -> Result<Vec<String>, LiteError> {
         self.commits.check_readable()?;
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_active()?;
+            return Ok(pin.columnar_collection_names());
+        }
         let collections = self
             .collections
             .read()

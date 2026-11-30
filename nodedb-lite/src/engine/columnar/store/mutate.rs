@@ -101,7 +101,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         for key in keys {
             match state.mutation.delete(&key, stamp) {
                 Ok(_) => {
-                    state.dirty = true;
+                    state.mark_dirty();
                     deleted.push(key);
                 }
                 Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => {}

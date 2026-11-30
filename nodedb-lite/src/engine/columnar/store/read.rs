@@ -8,9 +8,10 @@
 
 use super::decode::decoded_column_value;
 use super::segments::load_segment_bytes;
-use super::state::{ColumnarEngine, SegmentMeta};
+use super::state::{CollectionState, ColumnarEngine, SegmentMeta};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
+use crate::storage::snapshot_scope::scoped_pin;
 use nodedb_columnar::VersionCut;
 use nodedb_columnar::delete_bitmap::DeleteBitmap;
 use nodedb_columnar::pk_index::RowLocation;
@@ -29,9 +30,9 @@ pub struct VersionedRow {
     pub values: Vec<Value>,
 }
 
-/// The rows of one flushed segment a scan reads, planned under the lock.
-struct SegmentPlan {
-    meta: SegmentMeta,
+/// The rows of one flushed segment a scan reads, planned from the active state.
+struct SegmentPlan<'a> {
+    meta: &'a SegmentMeta,
     /// `(row index, sys_from)` of every row the cut sees.
     rows: Vec<(u32, i64)>,
 }
@@ -61,8 +62,31 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         collection: &str,
         cut: VersionCut,
     ) -> Result<Vec<VersionedRow>, LiteError> {
+        if let Some(pin) = scoped_pin() {
+            pin.check_collection(collection)?;
+            let state = pin
+                .columnar_state(collection)
+                .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
+            let rows = self
+                .scan_state(collection, state, cut)
+                .await?
+                .ok_or_else(|| {
+                    pin.check_collection(collection)
+                        .err()
+                        .unwrap_or_else(|| LiteError::Storage {
+                            detail: format!(
+                                "columnar snapshot scan of '{collection}' lost a pinned segment"
+                            ),
+                        })
+                })?;
+            pin.check_collection(collection)?;
+            self.commits.check_readable()?;
+            return Ok(rows);
+        }
         for _ in 0..SCAN_ATTEMPTS {
-            if let Some(rows) = self.scan_once(collection, cut).await? {
+            let slot = self.lookup(collection)?;
+            let state = Self::read_state(&slot)?;
+            if let Some(rows) = self.scan_state(collection, &state, cut).await? {
                 self.commits.check_readable()?;
                 return Ok(rows);
             }
@@ -75,65 +99,56 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         })
     }
 
-    /// One scan attempt. `None` when a segment changed between the plan and
-    /// the read.
-    async fn scan_once(
+    /// Scan `s` without holding any mutex. Returns `None` when a segment
+    /// changed concurrently between planning and loading.
+    async fn scan_state(
         &self,
         collection: &str,
+        s: &CollectionState,
         cut: VersionCut,
     ) -> Result<Option<Vec<VersionedRow>>, LiteError> {
-        let state_arc = self.lookup(collection)?;
+        let engine = &s.mutation;
+        let memtable_segment = engine.memtable_segment_id();
+        let mut out: Vec<VersionedRow> = Vec::new();
+        for row in engine.scan_memtable_versions(cut) {
+            let (row_index, _, values) = row.map_err(|e| LiteError::Storage {
+                detail: format!("read memtable row of '{collection}': {e}"),
+            })?;
+            let sys_from = engine
+                .sys_from_at(RowLocation {
+                    segment_id: memtable_segment,
+                    row_index,
+                })
+                .unwrap_or(i64::MIN);
+            out.push(VersionedRow { sys_from, values });
+        }
 
-        // Plan under the inner lock (briefly): visible memtable rows are
-        // decoded here, segment rows are only selected.
-        let (mut out, plans, col_count) = {
-            let s = Self::lock_state(&state_arc)?;
-            let engine = &s.mutation;
-            let memtable_segment = engine.memtable_segment_id();
-            let mut out: Vec<VersionedRow> = Vec::new();
-            for row in engine.scan_memtable_versions(cut) {
-                let (row_index, _, values) = row.map_err(|e| LiteError::Storage {
-                    detail: format!("read memtable row of '{collection}': {e}"),
-                })?;
-                let sys_from = engine
-                    .sys_from_at(RowLocation {
-                        segment_id: memtable_segment,
-                        row_index,
-                    })
-                    .unwrap_or(i64::MIN);
-                out.push(VersionedRow { sys_from, values });
+        let mut plans: Vec<SegmentPlan<'_>> = Vec::new();
+        for meta in &s.segments {
+            let segment_id = u64::from(meta.segment_id);
+            if engine.segment_skippable(segment_id, cut) {
+                continue;
             }
-
-            let mut plans: Vec<SegmentPlan> = Vec::new();
-            for meta in &s.segments {
-                let segment_id = u64::from(meta.segment_id);
-                if engine.segment_skippable(segment_id, cut) {
-                    continue;
-                }
-                let rows: Vec<(u32, i64)> = (0..meta.row_count)
-                    .filter_map(|row| u32::try_from(row).ok())
-                    .filter(|&row| engine.row_visible(segment_id, row, cut))
-                    .map(|row_index| {
-                        let sys_from = engine
-                            .sys_from_at(RowLocation {
-                                segment_id,
-                                row_index,
-                            })
-                            .unwrap_or(i64::MIN);
-                        (row_index, sys_from)
-                    })
-                    .collect();
-                if !rows.is_empty() {
-                    plans.push(SegmentPlan {
-                        meta: meta.clone(),
-                        rows,
-                    });
-                }
+            let rows: Vec<(u32, i64)> = (0..meta.row_count)
+                .filter_map(|row| u32::try_from(row).ok())
+                .filter(|&row| engine.row_visible(segment_id, row, cut))
+                .map(|row_index| {
+                    let sys_from = engine
+                        .sys_from_at(RowLocation {
+                            segment_id,
+                            row_index,
+                        })
+                        .unwrap_or(i64::MIN);
+                    (row_index, sys_from)
+                })
+                .collect();
+            if !rows.is_empty() {
+                plans.push(SegmentPlan { meta, rows });
             }
-            (out, plans, engine.schema().columns.len())
-        };
+        }
+        let col_count = engine.schema().columns.len();
 
-        // Read each planned segment from storage (lock dropped).
+        // Read each planned segment from storage.
         for plan in plans {
             let seg_id = plan.meta.segment_id;
             let Some(seg_bytes) =
@@ -188,21 +203,18 @@ impl<S: StorageEngine> ColumnarEngine<S> {
 
     /// Read all segment bytes for a collection, as `(segment id, bytes)`.
     pub async fn read_segments(&self, collection: &str) -> Result<Vec<(u32, Vec<u8>)>, LiteError> {
-        let state_arc = self.lookup(collection)?;
-        let seg_metas: Vec<SegmentMeta> = {
-            let s = Self::lock_state(&state_arc)?;
-            s.segments.clone()
-        };
-
-        let mut segments = Vec::with_capacity(seg_metas.len());
-        for seg_meta in &seg_metas {
+        let state = self.state_for_read(collection)?;
+        let mut segments = Vec::with_capacity(state.segments.len());
+        for seg_meta in &state.segments {
             if let Some(bytes) =
                 load_segment_bytes(&*self.storage, collection, seg_meta.blob_id).await?
             {
                 segments.push((seg_meta.segment_id, bytes));
             }
         }
-
+        if let Some(pin) = scoped_pin() {
+            pin.check_collection(collection)?;
+        }
         self.commits.check_readable()?;
         Ok(segments)
     }
@@ -214,45 +226,29 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         collection: &str,
         segment_id: u32,
     ) -> Result<Option<DeleteBitmap>, LiteError> {
-        self.commits.check_readable()?;
-        let collections = self
-            .collections
-            .read()
-            .map_err(|_| LiteError::LockPoisoned)?;
-        let Some(state) = collections.get(collection) else {
-            return Ok(None);
-        };
-        let state = Self::lock_state(state)?;
-        Ok(state.mutation.delete_bitmap(u64::from(segment_id)).cloned())
+        Ok(self
+            .optional_state_for_read(collection)?
+            .and_then(|state| state.mutation.delete_bitmap(u64::from(segment_id)).cloned()))
     }
 
     /// Stored rows across all segments + memtable for a collection: current
     /// rows and ended rows kept as history.
     pub fn row_count(&self, collection: &str) -> Result<usize, LiteError> {
-        let state = self.lookup(collection)?;
-        let state = Self::lock_state(&state)?;
+        let state = self.state_for_read(collection)?;
         let segments: u64 = state.segments.iter().map(|meta| meta.row_count).sum();
         Ok(segments as usize + state.mutation.memtable().row_count())
     }
 
     /// Number of current rows: one per bound primary key.
     pub fn live_row_count(&self, collection: &str) -> Result<usize, LiteError> {
-        let state_arc = self.lookup(collection)?;
-        let s = Self::lock_state(&state_arc)?;
-        Ok(s.mutation.live_row_count())
+        let state = self.state_for_read(collection)?;
+        Ok(state.mutation.live_row_count())
     }
 
     /// Whether a collection has bitemporal tracking enabled.
     pub fn is_bitemporal(&self, collection: &str) -> Result<bool, LiteError> {
-        self.commits.check_readable()?;
-        let collections = self
-            .collections
-            .read()
-            .map_err(|_| LiteError::LockPoisoned)?;
-        let Some(state) = collections.get(collection) else {
-            return Ok(false);
-        };
-        let state = Self::lock_state(state)?;
-        Ok(state.bitemporal)
+        Ok(self
+            .optional_state_for_read(collection)?
+            .is_some_and(|state| state.bitemporal))
     }
 }

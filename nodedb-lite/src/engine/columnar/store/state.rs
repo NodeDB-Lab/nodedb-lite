@@ -11,7 +11,10 @@ use nodedb_columnar::mutation::MutationEngine;
 use nodedb_mem::ScopedMemory;
 use nodedb_types::columnar::ColumnarProfile;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+use crate::nodedb::LockExt;
 
 /// Per-collection segment metadata.
 #[derive(
@@ -43,14 +46,13 @@ pub(in crate::engine::columnar) struct SegmentList {
     pub(in crate::engine::columnar) next_blob_id: u32,
 }
 
-/// Per-collection state. Wrapped in `Mutex` inside `ColumnarEngine`.
+/// Per-collection state, immutable once published inside `Arc<CollectionState>`.
 ///
 /// `mutation` holds every row version: each row's `sys_from` ordinal, the
 /// `sys_to` of each ended row, and each key's chain of ended versions. A
 /// version purge removes ended rows below its horizon.
-pub(in crate::engine::columnar) struct CollectionState {
+pub(crate) struct CollectionState {
     pub(in crate::engine::columnar) mutation: MutationEngine,
-    pub(super) preparation: Arc<tokio::sync::Mutex<()>>,
     pub(super) profile: ColumnarProfile,
     /// Whether this collection has bitemporal system-time tracking. A
     /// bitemporal collection keeps history for its audit window. Any other
@@ -61,7 +63,7 @@ pub(in crate::engine::columnar) struct CollectionState {
     /// The next unused blob id. Blob ids never repeat within a collection.
     pub(in crate::engine::columnar) next_blob_id: u32,
     /// Whether `mutation` changed since its state was last persisted.
-    pub(in crate::engine::columnar) dirty: bool,
+    pub(in crate::engine::columnar) dirty: AtomicBool,
     /// Counts every change to the memtable's rows or columns. A flush
     /// installs its segment only while the count still matches its plan.
     pub(in crate::engine::columnar) memtable_epoch: u64,
@@ -72,7 +74,44 @@ impl CollectionState {
     /// dirty after it.
     pub(in crate::engine::columnar) fn memtable_changed(&mut self) {
         self.memtable_epoch = self.memtable_epoch.wrapping_add(1);
-        self.dirty = true;
+        *self.dirty.get_mut() = true;
+    }
+
+    pub(in crate::engine::columnar) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    pub(in crate::engine::columnar) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    pub(in crate::engine::columnar) fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::Release);
+    }
+
+    /// Build a private mutable copy of this state for candidate preparation or tests.
+    pub(in crate::engine::columnar) fn try_clone(
+        &self,
+        dirty: bool,
+    ) -> Result<Self, crate::error::LiteError> {
+        let snapshot = self
+            .mutation
+            .export_snapshot(&[], &[])
+            .map_err(super::segments::columnar_err_to_lite)?;
+        let (mut mutation, _, _) = MutationEngine::from_snapshot(snapshot)
+            .map_err(super::segments::columnar_err_to_lite)?;
+        mutation
+            .memtable_mut()
+            .set_flush_threshold(self.mutation.memtable().flush_threshold());
+        Ok(Self {
+            mutation,
+            profile: self.profile.clone(),
+            bitemporal: self.bitemporal,
+            segments: self.segments.clone(),
+            next_blob_id: self.next_blob_id,
+            dirty: AtomicBool::new(dirty),
+            memtable_epoch: self.memtable_epoch,
+        })
     }
 
     /// Take the next unused blob id.
@@ -123,7 +162,27 @@ impl CollectionState {
     }
 }
 
-pub(super) type CollectionMap = HashMap<String, Arc<Mutex<CollectionState>>>;
+/// Serialization gate and CoW publication slot for one columnar collection.
+pub(crate) struct CollectionSlot {
+    pub(super) preparation: Arc<tokio::sync::Mutex<()>>,
+    pub(super) state: Mutex<Arc<CollectionState>>,
+}
+
+impl CollectionSlot {
+    pub(in crate::engine::columnar) fn new(state: CollectionState) -> Self {
+        Self {
+            preparation: Arc::new(tokio::sync::Mutex::new(())),
+            state: Mutex::new(Arc::new(state)),
+        }
+    }
+
+    /// Clone the currently published `Arc<CollectionState>` without blocking writes.
+    pub(crate) fn snapshot(&self) -> Arc<CollectionState> {
+        Arc::clone(&*self.state.lock_or_recover())
+    }
+}
+
+pub(crate) type CollectionMap = HashMap<String, Arc<CollectionSlot>>;
 
 /// Manages all columnar collections for a NodeDbLite instance.
 pub struct ColumnarEngine<S: StorageEngine> {
@@ -147,4 +206,11 @@ pub struct ColumnarEngine<S: StorageEngine> {
     /// Governor handle bound to the columnar engine budget. Cloned into every
     /// `SegmentWriter` this engine creates.
     pub(super) memory: ScopedMemory,
+}
+
+impl<S: StorageEngine> ColumnarEngine<S> {
+    /// Shared map handle for wiring snapshot capture.
+    pub(crate) fn collections_handle(&self) -> Arc<RwLock<CollectionMap>> {
+        Arc::clone(&self.collections)
+    }
 }

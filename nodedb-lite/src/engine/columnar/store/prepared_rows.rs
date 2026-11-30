@@ -302,7 +302,7 @@ impl PreparedColumnarMutation {
                 })?;
         self.effects
             .push(row_effect(&self.candidate, row, ordinal, true)?);
-        self.candidate.dirty = true;
+        self.candidate.mark_dirty();
         Ok(())
     }
 }

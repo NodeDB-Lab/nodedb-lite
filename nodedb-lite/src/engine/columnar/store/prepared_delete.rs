@@ -71,7 +71,7 @@ impl PreparedColumnarMutation {
                 .mutation
                 .delete_row(&row, stamp)
                 .map_err(columnar_err_to_lite)?;
-            self.candidate.dirty = true;
+            self.candidate.mark_dirty();
             self.effects
                 .push(row_effect(&self.candidate, &row, stamp, true)?);
             ended.push(row);

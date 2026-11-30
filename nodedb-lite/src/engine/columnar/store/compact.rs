@@ -78,8 +78,8 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         permit: Option<&TextMutationPermit>,
     ) -> Result<u64, LiteError> {
         let bitemporal = {
-            let state = self.lookup(collection)?;
-            Self::lock_state(&state)?.bitemporal
+            let slot = self.lookup(collection)?;
+            Self::read_state(&slot)?.bitemporal
         };
         if !bitemporal {
             return Ok(0);
@@ -217,7 +217,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             retired.push(meta.blob_id);
             erased = erased.saturating_add(u64::try_from(doomed.len()).unwrap_or(u64::MAX));
         }
-        state.dirty = true;
+        state.mark_dirty();
         if erased > 0 {
             prepared.set_structural_bump(crate::storage::snapshot::StructuralEpochBump::new(
                 &self.commits.snapshots,
