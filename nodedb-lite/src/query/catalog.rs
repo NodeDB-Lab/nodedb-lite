@@ -31,8 +31,8 @@ use crate::storage::engine::StorageEngine;
 use super::catalog_array::array_catalog_view;
 use super::catalog_columns::{
     DOCUMENT_KEY, columns_from_columnar_schema, columns_from_fields,
-    columns_from_schemaless_fields, columns_from_strict_schema, parse_kv_config,
-    parse_strict_config,
+    columns_from_schemaless_fields, columns_from_strict_schema, declared_schemaless_key,
+    parse_kv_config, parse_strict_config,
 };
 
 /// Catalog adapter for Lite that resolves collections from local engines.
@@ -168,12 +168,17 @@ impl<S: StorageEngine> LiteCatalog<S> {
         desc: &CollectionDescriptor,
     ) -> Result<CollectionInfo, LiteError> {
         let (engine, columns, primary_key) = match &desc.collection_type {
-            // A schemaless document is keyed by its `id`, whatever else it holds.
-            CollectionType::Document(DocumentMode::Schemaless) => (
-                EngineType::DocumentSchemaless,
-                columns_from_schemaless_fields(&desc.fields),
-                Some(DOCUMENT_KEY.into()),
-            ),
+            CollectionType::Document(DocumentMode::Schemaless) => {
+                let declared_pk = match desc.declared_primary_key.as_slice() {
+                    [key] => Some(key.as_str()),
+                    _ => declared_schemaless_key(&desc.fields),
+                };
+                (
+                    EngineType::DocumentSchemaless,
+                    columns_from_schemaless_fields(&desc.fields, declared_pk),
+                    Some(declared_pk.unwrap_or(DOCUMENT_KEY).into()),
+                )
+            }
             CollectionType::Document(DocumentMode::Strict(schema)) => {
                 // Prefer the freshest in-memory schema (post-ALTER) if present.
                 let schema = self.strict.schema(name).unwrap_or_else(|| schema.clone());
@@ -261,12 +266,15 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 ),
             },
             // "document", "document_schemaless", or anything else → schemaless,
-            // keyed by the document `id`.
-            _ => (
-                EngineType::DocumentSchemaless,
-                columns_from_schemaless_fields(&meta.fields),
-                Some(DOCUMENT_KEY.into()),
-            ),
+            // keyed by the declared PRIMARY KEY or `id`.
+            _ => {
+                let declared_pk = declared_schemaless_key(&meta.fields);
+                (
+                    EngineType::DocumentSchemaless,
+                    columns_from_schemaless_fields(&meta.fields, declared_pk),
+                    Some(declared_pk.unwrap_or(DOCUMENT_KEY).into()),
+                )
+            }
         };
         Ok(CollectionInfo {
             name: name.into(),

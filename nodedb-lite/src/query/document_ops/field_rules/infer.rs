@@ -140,7 +140,7 @@ fn build_updated_meta(
     if !parsed.schemaless || parsed.vector_primary {
         return Ok(None);
     }
-    let primary_key = parsed.primary_key();
+    let primary_key = parsed.primary_key(&meta.fields);
     let mut absent = BTreeSet::new();
     for name in names {
         if is_inferable_field(name, primary_key, |n| {

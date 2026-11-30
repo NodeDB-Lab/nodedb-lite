@@ -56,8 +56,21 @@ pub(super) fn columns_from_columnar_schema(
     columns_from_column_defs(&schema.columns)
 }
 
-/// The column a schemaless document is keyed by.
-pub(super) const DOCUMENT_KEY: &str = "id";
+/// The column a schemaless document is keyed by when no key is declared.
+pub(crate) const DOCUMENT_KEY: &str = "id";
+
+/// Whether `type_text` declares its column as `PRIMARY KEY`.
+pub(crate) fn declares_key(type_text: &str) -> bool {
+    nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_text).1
+}
+
+/// The column name a schemaless field list declares as `PRIMARY KEY`, if any.
+pub(crate) fn declared_schemaless_key(fields: &[(String, String)]) -> Option<&str> {
+    fields
+        .iter()
+        .find(|(_, type_hint)| declares_key(type_hint))
+        .map(|(name, _)| name.as_str())
+}
 
 /// Build column metadata from `(name, type_hint)` descriptor field pairs.
 ///
@@ -74,22 +87,26 @@ pub(super) fn columns_from_fields(fields: &[(String, String)]) -> Vec<ColumnInfo
 /// Build the column metadata of a schemaless document collection from its
 /// declared `(name, type_hint)` fields.
 ///
-/// The first column is the document key `id`. It is a non-null text key,
-/// whatever type its declaration names. It carries the `DEFAULT` a declared
-/// `id` field spells. Every other field follows in declaration order.
+/// The first column is `declared_pk` when given, else `id`. It is a non-null
+/// text key, whatever type its declaration names, and carries the `DEFAULT` the
+/// matching field spells. Every other field follows in declaration order.
 ///
 /// A collection with no declared field has no catalog column.
-pub(super) fn columns_from_schemaless_fields(fields: &[(String, String)]) -> Vec<ColumnInfo> {
+pub(super) fn columns_from_schemaless_fields(
+    fields: &[(String, String)],
+    declared_pk: Option<&str>,
+) -> Vec<ColumnInfo> {
     if fields.is_empty() {
         return Vec::new();
     }
-    let is_key = |name: &str| name.eq_ignore_ascii_case(DOCUMENT_KEY);
+    let pk_name = declared_pk.unwrap_or(DOCUMENT_KEY);
+    let is_key = |name: &str| name.eq_ignore_ascii_case(pk_name);
     let key_default = fields
         .iter()
         .find(|(name, _)| is_key(name))
         .and_then(|(_, type_hint)| declared_default(type_hint));
     let key = ColumnInfo {
-        name: DOCUMENT_KEY.to_string(),
+        name: pk_name.to_string(),
         data_type: SqlDataType::String,
         nullable: false,
         is_primary_key: true,
@@ -270,14 +287,15 @@ mod tests {
     /// A schemaless collection with no declared field has no catalog column.
     #[test]
     fn an_undeclared_schemaless_collection_has_no_columns() {
-        assert!(columns_from_schemaless_fields(&[]).is_empty());
+        assert!(columns_from_schemaless_fields(&[], None).is_empty());
     }
 
     /// The document key comes first, marked as the primary key, and every
     /// other field follows in declaration order.
     #[test]
     fn the_schemaless_key_leads_and_is_the_primary_key() {
-        let infos = columns_from_schemaless_fields(&declared(&[("n", "INT"), ("tag", "TEXT")]));
+        let infos =
+            columns_from_schemaless_fields(&declared(&[("n", "INT"), ("tag", "TEXT")]), None);
         let names: Vec<&str> = infos.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["id", "n", "tag"]);
         assert!(infos[0].is_primary_key);
@@ -291,10 +309,8 @@ mod tests {
     /// declared DEFAULT.
     #[test]
     fn a_declared_key_keeps_its_default() {
-        let infos = columns_from_schemaless_fields(&declared(&[
-            ("n", "INT"),
-            ("id", "INT PRIMARY KEY DEFAULT 'k1'"),
-        ]));
+        let fields = declared(&[("n", "INT"), ("id", "INT PRIMARY KEY DEFAULT 'k1'")]);
+        let infos = columns_from_schemaless_fields(&fields, declared_schemaless_key(&fields));
         let names: Vec<&str> = infos.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["id", "n"]);
         assert!(infos[0].is_primary_key);
@@ -303,14 +319,44 @@ mod tests {
         assert_eq!(infos[0].raw_type, None);
     }
 
+    /// A custom declared key leads, preserves its DEFAULT, and leaves a
+    /// non-key `id` field as a regular nullable column.
+    #[test]
+    fn a_custom_declared_key_leads_and_detects_primary_key_case_insensitively() {
+        let fields = declared(&[
+            ("qty", "INT"),
+            ("SKU", "TEXT PRIMARY KEY DEFAULT 'p0'"),
+            ("id", "TEXT"),
+        ]);
+        assert_eq!(declared_schemaless_key(&fields), Some("SKU"));
+        let infos = columns_from_schemaless_fields(&fields, Some("sku"));
+        let names: Vec<&str> = infos.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["sku", "qty", "id"]);
+        assert!(infos[0].is_primary_key);
+        assert!(!infos[0].nullable);
+        assert_eq!(infos[0].default.as_deref(), Some("'p0'"));
+        assert!(!infos[2].is_primary_key);
+        assert!(infos[2].nullable);
+
+        let synced = declared(&[("slug", "string"), ("title", "TEXT")]);
+        assert_eq!(declared_schemaless_key(&synced), None);
+        let synced_infos = columns_from_schemaless_fields(&synced, Some("slug"));
+        assert_eq!(synced_infos[0].name, "slug");
+        assert!(synced_infos[0].is_primary_key);
+        assert_eq!(synced_infos[1].name, "title");
+    }
+
     /// A declared field keeps its DEFAULT expression.
     #[test]
     fn a_declared_field_keeps_its_default() {
-        let infos = columns_from_schemaless_fields(&declared(&[
-            ("n", "INT DEFAULT 5"),
-            ("u", "TEXT DEFAULT UUID_V7"),
-            ("plain", "INT"),
-        ]));
+        let infos = columns_from_schemaless_fields(
+            &declared(&[
+                ("n", "INT DEFAULT 5"),
+                ("u", "TEXT DEFAULT UUID_V7"),
+                ("plain", "INT"),
+            ]),
+            None,
+        );
         assert_eq!(infos[1].default.as_deref(), Some("5"));
         assert_eq!(infos[2].default.as_deref(), Some("UUID_V7"));
         assert_eq!(infos[3].default, None);
@@ -320,11 +366,14 @@ mod tests {
     /// intact, the same as a bare `INT`.
     #[test]
     fn integer_modifiers_keep_the_declared_type() {
-        let infos = columns_from_schemaless_fields(&declared(&[
-            ("d", "INT DEFAULT 5"),
-            ("nn", "INT NOT NULL"),
-            ("plain", "INT"),
-        ]));
+        let infos = columns_from_schemaless_fields(
+            &declared(&[
+                ("d", "INT DEFAULT 5"),
+                ("nn", "INT NOT NULL"),
+                ("plain", "INT"),
+            ]),
+            None,
+        );
         let plain = &infos[3];
         assert_eq!(plain.data_type, SqlDataType::Int64);
         for column in &infos[1..3] {
@@ -336,7 +385,7 @@ mod tests {
     /// An `any` field carries no plan-time type and keeps its raw text.
     #[test]
     fn an_any_field_is_unknown_in_the_schemaless_catalog() {
-        let infos = columns_from_schemaless_fields(&declared(&[("v", "any")]));
+        let infos = columns_from_schemaless_fields(&declared(&[("v", "any")]), None);
         assert_eq!(infos[1].data_type, SqlDataType::Unknown);
         assert_eq!(infos[1].raw_type.as_deref(), Some("any"));
     }

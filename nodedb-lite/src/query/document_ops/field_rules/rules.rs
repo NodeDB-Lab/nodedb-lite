@@ -22,7 +22,7 @@ use nodedb_types::sync::wire::CollectionDescriptor;
 
 use crate::error::LiteError;
 use crate::nodedb::CollectionMeta;
-use crate::query::catalog_columns::{DOCUMENT_KEY, declared_column_info};
+use crate::query::catalog_columns::{DOCUMENT_KEY, declared_column_info, declares_key};
 use crate::query::generated_columns::{GeneratedColumn, GeneratedColumns};
 
 /// One declared column a write re-types, with the column metadata the
@@ -75,14 +75,15 @@ impl ParsedDescriptor {
     }
 
     /// Declared single-column primary key, or [`DOCUMENT_KEY`] when none.
-    pub(super) fn primary_key(&self) -> &str {
+    pub(super) fn primary_key<'a>(&'a self, fields: &'a [(String, String)]) -> &'a str {
         match self
             .descriptor
             .as_ref()
             .map(|d| d.declared_primary_key.as_slice())
         {
             Some([key]) => key.as_str(),
-            _ => DOCUMENT_KEY,
+            _ => crate::query::catalog_columns::declared_schemaless_key(fields)
+                .unwrap_or(DOCUMENT_KEY),
         }
     }
 }
@@ -140,7 +141,7 @@ impl SchemalessFieldRules {
         let crdt = meta.crdt || parsed.descriptor.as_ref().is_some_and(|d| d.crdt);
         let vector_primary = parsed.vector_primary;
         // A schemaless collection declares at most one key column.
-        let primary_key = parsed.primary_key();
+        let primary_key = parsed.primary_key(&meta.fields);
         let mut known_fields: HashSet<String> =
             meta.fields.iter().map(|(name, _)| name.clone()).collect();
         known_fields.insert(DOCUMENT_KEY.to_string());
@@ -222,11 +223,6 @@ impl SchemalessFieldRules {
     }
 }
 
-/// Whether `type_text` declares its column the primary key.
-fn declares_key(type_text: &str) -> bool {
-    nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full(type_text).1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +283,7 @@ mod tests {
         let rules =
             SchemalessFieldRules::compile(Some(&meta(&[("k", "INT PRIMARY KEY"), ("n", "INT")])))
                 .expect("compile");
+        assert_eq!(rules.primary_key(), "k");
         assert_eq!(names(&rules), ["n"]);
     }
 
