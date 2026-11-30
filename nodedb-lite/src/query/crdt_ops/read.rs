@@ -14,7 +14,7 @@ pub async fn handle_read<S: StorageEngine>(
     collection: &str,
     document_id: &str,
 ) -> Result<QueryResult, LiteError> {
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
     let value = crdt.read_document(collection, document_id);
     let row = match value {
         Some(v) => {
@@ -38,6 +38,9 @@ pub async fn handle_get_policy<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
+    if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+        pin.check_collection(collection)?;
+    }
     let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
     let policy = crdt.policies().get_owned(collection);
     let json = sonic_rs::to_string(&policy).map_err(|e| LiteError::Serialization {

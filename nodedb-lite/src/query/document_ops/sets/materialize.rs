@@ -83,7 +83,7 @@ pub async fn materialize_scan<S: StorageEngine>(
         }
         out
     } else {
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
         let ids = crdt.list_ids(collection);
         let mut out = Vec::new();
         let mut past_cursor = cursor_str.is_none();
@@ -108,7 +108,6 @@ pub async fn materialize_scan<S: StorageEngine>(
                 out.push((id, bytes));
             }
         }
-        drop(crdt);
         out
     };
 

@@ -43,12 +43,10 @@ fn hydrate_field(
         None => return Ok(None),
     };
 
-    let crdt = ctx.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let loro_val = match crdt.read(ctx.collection, node_id) {
+    let loro_val = match ctx.crdt.read(ctx.collection, node_id) {
         Some(v) => v,
         None => return Ok(None),
     };
-    drop(crdt);
 
     let ndb_val = loro_value_to_value(&loro_val)?;
     match ndb_val {

@@ -2,8 +2,11 @@
 
 //! Dropping one collection's local document, for a resync from Origin.
 
+use std::sync::Arc;
+
 use nodedb_crdt::CrdtState;
 
+use super::cell::CrdtCell;
 use super::types::CrdtEngine;
 use crate::error::LiteError;
 
@@ -55,7 +58,10 @@ impl CrdtEngine {
         self.acked_versions.remove(collection);
 
         if let Some(fresh) = fresh {
-            if let Some(old) = self.states.insert(collection.to_string(), fresh) {
+            if let Some(old) = self
+                .states
+                .insert(collection.to_string(), Arc::new(CrdtCell::new(fresh)))
+            {
                 forgotten.doc_ids = old.row_ids(collection);
             }
             // No persisted frontier: the next flush writes a fresh base and
@@ -63,7 +69,10 @@ impl CrdtEngine {
             self.flushed_versions.remove(collection);
             // A write planned against the old document is stale.
             self.advance_state_epoch(collection);
-            self.reconcile_live_collection(collection)?;
+            let reconciled = self.reconcile_live_collection(collection);
+            self.sync_published();
+            self.bump_structural_epoch(collection);
+            reconciled?;
         }
         Ok(forgotten)
     }

@@ -4,6 +4,7 @@
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::crdt::crdt_view_for_collection;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_value;
 use crate::query::engine::LiteQueryEngine;
@@ -63,11 +64,10 @@ pub async fn point_get<S: StorageEngine>(
     } else {
         let identity_col =
             crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        let crdt = crdt_view_for_collection(&engine.crdt, collection)?;
         match crdt.read_document(collection, document_id) {
             Some(val) => {
                 let bytes = crdt_value_to_msgpack(&val)?;
-                drop(crdt);
                 Ok(QueryResult {
                     columns: crate::query::document_rows::data_columns_for(&identity_col),
                     rows: vec![vec![
@@ -112,7 +112,7 @@ pub async fn scan<S: StorageEngine>(
     } else {
         let identity_col =
             crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        let crdt = crdt_view_for_collection(&engine.crdt, collection)?;
         let ids = crdt.list_ids(collection);
         let mut rows = Vec::with_capacity(ids.len().min(limit));
         for id in ids.iter().skip(offset).take(limit) {
@@ -121,7 +121,6 @@ pub async fn scan<S: StorageEngine>(
                 rows.push(vec![Value::String(id.clone()), Value::Bytes(bytes)]);
             }
         }
-        drop(crdt);
         Ok(QueryResult {
             columns: crate::query::document_rows::data_columns_for(&identity_col),
             rows,
@@ -226,11 +225,8 @@ pub async fn range_scan<S: StorageEngine>(
     } else {
         let identity_col =
             crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
-        let documents = engine
-            .crdt
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .scan_documents(collection);
+        let documents =
+            crdt_view_for_collection(&engine.crdt, collection)?.scan_documents(collection);
         candidates = document_range(documents, field, lower, upper)?;
         crate::query::document_rows::data_columns_for(&identity_col)
     };
@@ -267,11 +263,7 @@ pub(crate) async fn range_scan_in_block<S: StorageEngine>(
     };
     let identity_col =
         crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
-    let published = engine
-        .crdt
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?
-        .scan_documents(collection);
+    let published = crdt_view_for_collection(&engine.crdt, collection)?.scan_documents(collection);
     let candidates = document_range(own_writes.overlay_documents(published), field, lower, upper)?;
     Ok(ranged(
         crate::query::document_rows::data_columns_for(&identity_col),
@@ -360,8 +352,9 @@ pub async fn estimate_count<S: StorageEngine>(
     } else if is_strict(engine, collection) {
         engine.strict.count(collection).await? as u64
     } else {
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        crdt.list_ids(collection).len() as u64
+        crdt_view_for_collection(&engine.crdt, collection)?
+            .list_ids(collection)
+            .len() as u64
     };
     Ok(QueryResult {
         columns: vec!["count".into()],

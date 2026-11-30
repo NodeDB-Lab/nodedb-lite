@@ -75,9 +75,14 @@ impl<S: StorageEngine> LiteCatalog<S> {
         }
 
         // CRDT (schemaless) collections: dynamic schema, synthesize an id key.
-        if let Ok(crdt) = self.crdt.lock()
-            && crdt.collection_names().iter().any(|n| n == name)
-        {
+        let scoped = if self.pin.is_none() {
+            crate::storage::snapshot_scope::scoped_pin()
+        } else {
+            None
+        };
+        let pin = self.pin.as_deref().or(scoped.as_deref());
+        let crdt = crate::engine::crdt::crdt_view_with_pin(pin, &self.crdt, Some(name))?;
+        if crdt.has_collection(name) {
             return Ok(Some(CollectionInfo {
                 name: name.into(),
                 engine: EngineType::DocumentSchemaless,

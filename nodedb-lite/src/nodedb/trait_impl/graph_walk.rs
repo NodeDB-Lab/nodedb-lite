@@ -14,7 +14,7 @@ use nodedb_types::{
 
 use crate::{
     engine::{
-        crdt::CrdtEngine,
+        crdt::CrdtPublished,
         graph::{
             edge::edge_crdt_collection,
             index::CsrIndex,
@@ -52,7 +52,7 @@ pub(super) struct WalkParams<'a> {
 
 pub(super) fn walk(
     csr: &CsrIndex,
-    crdt: &CrdtEngine,
+    crdt: &CrdtPublished,
     params: WalkParams<'_>,
 ) -> NodeDbResult<WalkResult> {
     let mut result = WalkResult {
@@ -210,7 +210,7 @@ fn invalid_adjacency(detail: impl std::fmt::Display) -> NodeDbError {
 /// The edge `key` with the properties of its CRDT row. Every edge write
 /// stores that row, so an edge without one carries no properties.
 fn materialize(
-    crdt: &CrdtEngine,
+    crdt: &CrdtPublished,
     params: &WalkParams<'_>,
     key: &EdgeKey,
     budget: &mut EdgeBudget,

@@ -2,8 +2,11 @@
 
 //! Install a private candidate at open, before any reader exists.
 
+use std::sync::Arc;
+
 use crate::error::LiteError;
 
+use super::cell::CrdtCell;
 use super::prepared::PreparedCrdtUnit;
 use super::types::CrdtEngine;
 
@@ -31,7 +34,9 @@ impl CrdtEngine {
             lease,
             ..
         } = unit;
-        self.states.insert(collection.clone(), state);
+        self.states
+            .insert(collection.clone(), Arc::new(CrdtCell::new(state)));
+        self.sync_published();
         if let Some(ops) = fresh_ops {
             self.local_rebuilt_ops.insert(collection.clone(), ops);
         }

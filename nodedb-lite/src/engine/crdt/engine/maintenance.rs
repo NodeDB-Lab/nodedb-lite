@@ -2,8 +2,12 @@
 
 //! CRDT history compaction and retained memory accounting.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use crate::error::LiteError;
 
+use super::cell::CrdtCell;
 use super::types::CrdtEngine;
 
 impl CrdtEngine {
@@ -16,13 +20,23 @@ impl CrdtEngine {
     /// instead, so deleted keys leave memory too.
     pub fn compact_history(&mut self) -> Result<(), LiteError> {
         if self.local_only {
-            return self.rebuild_all_fresh();
+            let collections = self.state_collections();
+            self.rebuild_all_fresh()?;
+            for collection in &collections {
+                self.bump_structural_epoch(collection);
+            }
+            return Ok(());
         }
         self.check_all_preparation_leases()?;
-        for (collection, state) in &mut self.states {
-            state.compact_history().map_err(|e| {
+        let mut next_states = BTreeMap::new();
+        for (collection, cell) in &self.states {
+            let mut forked = cell.fork_for_write().map_err(|e| {
                 LiteError::crdt(&format!("history compaction for '{collection}'"), e)
             })?;
+            forked.compact_history().map_err(|e| {
+                LiteError::crdt(&format!("history compaction for '{collection}'"), e)
+            })?;
+            next_states.insert(collection.clone(), Arc::new(CrdtCell::new(forked)));
         }
         // Compaction rewrites the document without advancing its frontier, so
         // neither the persisted base nor the updates on top of it describe the
@@ -35,12 +49,17 @@ impl CrdtEngine {
         // Advancing the epoch is what keeps a flush that is committing right
         // now from putting the marks back: its writes were exported from the
         // document this call just replaced.
+        let compacted: Vec<String> = next_states.keys().cloned().collect();
+        self.states = next_states;
         self.flushed_versions.clear();
         self.checkpoint_bytes.clear();
         self.delta_bytes.clear();
-        let compacted: Vec<String> = self.states.keys().cloned().collect();
-        for collection in compacted {
-            self.advance_state_epoch(&collection);
+        for collection in &compacted {
+            self.advance_state_epoch(collection);
+        }
+        self.sync_published();
+        for collection in &compacted {
+            self.bump_structural_epoch(collection);
         }
         Ok(())
     }

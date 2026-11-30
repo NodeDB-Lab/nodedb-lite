@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Declared vector-primary reads share statement row materialization.
 
+use crate::engine::crdt::crdt_view_for_collection;
 use crate::error::LiteError;
-use crate::nodedb::LockExt;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::physical_visitor::vector_direct::metadata::RowMetadata;
 use crate::storage::engine::StorageEngine;
@@ -31,17 +31,13 @@ pub(crate) async fn read<S: StorageEngine>(
     };
     let field = &primary.vector_field;
     let payloads = {
-        let native = engine.crdt.lock_or_recover();
+        let native = crdt_view_for_collection(&engine.crdt, collection)?;
         match id {
             Some(id) => native
                 .read_document(collection, id)
                 .map(|row| vec![(id.to_owned(), row)])
                 .unwrap_or_default(),
-            None => native
-                .list_ids(collection)
-                .into_iter()
-                .filter_map(|id| native.read_document(collection, &id).map(|row| (id, row)))
-                .collect(),
+            None => native.scan_documents(collection),
         }
     };
     let key = crate::engine::vector::VectorIndexKey::new(collection, field);

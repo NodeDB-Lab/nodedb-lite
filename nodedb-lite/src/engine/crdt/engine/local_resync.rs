@@ -209,7 +209,11 @@ mod tests {
         old.upsert("docs", "a", &[("v", LoroValue::String("v1".into()))])
             .unwrap();
         let origin_bytes = old.export_snapshot("docs").unwrap();
-        let floor = next_lamport("docs", old.state("docs").unwrap()).unwrap();
+        let floor = old
+            .state("docs")
+            .unwrap()
+            .with_state(|s| next_lamport("docs", s))
+            .unwrap();
         assert!(floor > 50);
 
         let rows = BTreeMap::from([("docs".to_owned(), vec![("a".to_owned(), row("v2"))])]);

@@ -6,6 +6,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::engine::crdt::CrdtPublished;
 use crate::error::LiteError;
 use crate::nodedb::KvOverlay;
 use crate::storage::publish_hook::CommitId;
@@ -71,6 +72,7 @@ pub struct PinnedRead {
     cut: SnapshotCut,
     structural_seq: Arc<HashMap<String, u64>>,
     kv_overlay: Arc<KvOverlay>,
+    crdt: Option<Arc<CrdtPublished>>,
     /// Holds the purge horizon at or below `cut.ordinal`. It drops after the backend reader.
     lease: SnapshotLease,
 }
@@ -86,6 +88,7 @@ impl PinnedRead {
             cut: capture.cut,
             structural_seq: capture.structural_seq,
             kv_overlay: capture.kv_overlay,
+            crdt: capture.crdt,
             lease: capture.lease,
         }
     }
@@ -97,6 +100,7 @@ impl PinnedRead {
             cut: capture.cut,
             structural_seq: capture.structural_seq,
             kv_overlay: capture.kv_overlay,
+            crdt: capture.crdt,
             lease: capture.lease,
         }
     }
@@ -114,6 +118,11 @@ impl PinnedRead {
     /// The KV write-buffer overlay frozen when this read was captured.
     pub(crate) fn kv_overlay(&self) -> &KvOverlay {
         &self.kv_overlay
+    }
+
+    /// The CRDT directory captured at this pin's commit, when wired.
+    pub(crate) fn crdt(&self) -> Option<&Arc<CrdtPublished>> {
+        self.crdt.as_ref()
     }
 
     /// Fail with [`LiteError::SnapshotExpired`] if this pin has expired or was marked expiring.

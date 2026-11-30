@@ -187,7 +187,7 @@ async fn hit_rows<S: StorageEngine>(
             })
             .collect());
     }
-    let crdt = engine.crdt.lock_or_recover();
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
     ids.iter()
         .map(|id| {
             let Some(row) = crdt.read(collection, id) else {

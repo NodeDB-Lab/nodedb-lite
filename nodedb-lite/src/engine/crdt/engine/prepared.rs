@@ -202,7 +202,7 @@ impl CrdtEngine {
         let bytes = self
             .states
             .get(collection)
-            .map_or(0, CrdtState::estimated_memory_bytes)
+            .map_or(0, |cell| cell.estimated_memory_bytes())
             .max(1024);
         let bytes = bytes.saturating_add(self.live_ids.get(collection).map_or(0, |ids| {
             ids.iter().fold(0usize, |bytes, id| {

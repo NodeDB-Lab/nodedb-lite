@@ -11,7 +11,7 @@ use nodedb_physical::physical_plan::{UpdateValue, ValidTimeChange};
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
-use super::super::{LockExt, NodeDbLite};
+use super::super::NodeDbLite;
 use super::reserved::check_user_collection;
 use crate::error::LiteError;
 use crate::query::document_ops::unit::{
@@ -102,7 +102,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         filters: &[nodedb_query::ScanFilter],
     ) -> NodeDbResult<Vec<String>> {
         let crs = self.query_engine.crs_context();
-        let crdt = self.crdt.lock_or_recover();
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
         let mut matching = Vec::new();
         for id in crdt.list_ids(collection) {
             if let Some(row) = crdt.read(collection, &id)

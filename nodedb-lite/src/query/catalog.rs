@@ -54,7 +54,7 @@ pub struct LiteCatalog<S: StorageEngine> {
     /// `None` refuses every accessor.
     sequences: Option<Arc<LiteSequenceRegistry>>,
     /// Optional snapshot pin governing planning for this statement.
-    pin: Option<SharedPin>,
+    pub(super) pin: Option<SharedPin>,
     /// Collections and arrays inspected during planning, for post-plan epoch checks.
     touched: Mutex<HashSet<String>>,
     /// First snapshot invalidation or expiry failure observed during lookup.

@@ -146,6 +146,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .commits
             .snapshots
             .set_kv_local(&params.kv_local);
+        {
+            let crdt = params.crdt.lock_or_recover();
+            crdt.set_snapshots(&params.fts_state.commits.snapshots);
+            params
+                .fts_state
+                .commits
+                .snapshots
+                .set_crdt_published(&crdt.published_handle());
+        }
         Self {
             _source_owner: params.fts_state.commits.owner(),
             crdt: params.crdt,

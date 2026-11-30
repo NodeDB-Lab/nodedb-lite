@@ -17,6 +17,7 @@
 //! deltas then wait to sync to Origin.
 
 mod bound;
+mod cell;
 mod checkpoint;
 mod durability;
 mod forget;
@@ -52,10 +53,13 @@ mod rollback;
 mod rotate;
 mod row_write;
 #[cfg(test)]
+mod snapshot_tests;
+#[cfg(test)]
 mod test_support;
 pub mod types;
 
 pub(crate) use bound::{BoundPreparedCrdtCommit, PublishedCrdtLease};
+pub(crate) use cell::{CrdtPublished, crdt_view, crdt_view_for_collection, crdt_view_with_pin};
 pub use checkpoint::{CrdtPersisted, CrdtWrite, CrdtWriteKind, LocalRowWrite};
 pub(crate) use durability::PreparedCrdtDurability;
 pub use forget::ForgottenCollection;

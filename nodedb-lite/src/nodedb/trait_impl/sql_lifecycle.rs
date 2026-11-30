@@ -56,6 +56,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
         let witness = self.fts_state.commits.read_witness()?;
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+        }
         let indexed = self
             .fts_state
             .manager

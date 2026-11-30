@@ -55,7 +55,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             ));
         }
 
-        if let Some(meta) = implicit_collection_meta_for(&self.crdt, &name) {
+        if let Some(meta) = implicit_collection_meta_for(&self.crdt, &name)? {
             return Ok(describe_fields_result(
                 &name,
                 "document",

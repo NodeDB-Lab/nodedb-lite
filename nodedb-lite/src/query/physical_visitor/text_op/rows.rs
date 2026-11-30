@@ -9,17 +9,16 @@
 //! applies.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nodedb_columnar::VersionCut;
 use nodedb_crs::CrsContext;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::value::Value;
 
-use crate::engine::crdt::CrdtEngine;
+use crate::engine::crdt::{CrdtEngine, crdt_view_for_collection};
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
-use crate::nodedb::lock_ext::LockExt;
 use crate::query::document_ops::history_reads::{HistoryCut, documents_at};
 use crate::query::engine::LiteQueryEngine;
 use crate::query::scan_filter_convert::decode_scan_filters;
@@ -54,21 +53,23 @@ impl TextRowGate {
 }
 
 /// The document id of every stored row of `collection`.
-pub(super) fn collection_ids(crdt: &Mutex<CrdtEngine>, collection: &str) -> Vec<String> {
-    crdt.lock_or_recover().list_ids(collection)
+pub(super) fn collection_ids(
+    crdt: &Arc<Mutex<CrdtEngine>>,
+    collection: &str,
+) -> Result<Vec<String>, LiteError> {
+    Ok(crdt_view_for_collection(crdt, collection)?.list_ids(collection))
 }
 
 /// Every stored row of `collection`.
 pub(super) fn collection_rows(
-    crdt: &Mutex<CrdtEngine>,
+    crdt: &Arc<Mutex<CrdtEngine>>,
     collection: &str,
 ) -> Result<Vec<TextRow>, LiteError> {
-    let guard = crdt.lock_or_recover();
-    guard
-        .list_ids(collection)
+    let view = crdt_view_for_collection(crdt, collection)?;
+    view.list_ids(collection)
         .into_iter()
         .filter_map(|id| {
-            let value = guard.read(collection, &id)?;
+            let value = view.read(collection, &id)?;
             Some(loro_value_to_document(&id, &value).map(|doc| (id, doc.fields)))
         })
         .collect()
@@ -77,12 +78,13 @@ pub(super) fn collection_rows(
 /// The ids of the stored rows of `collection` the gate admits. `None` when
 /// the gate is open: every document is eligible.
 pub(super) fn admitted_ids(
-    crdt: &Mutex<CrdtEngine>,
+    crdt: &Arc<Mutex<CrdtEngine>>,
     collection: &str,
     gate: &TextRowGate,
     crs: &CrsContext<'_>,
 ) -> Result<Option<HashSet<String>>, LiteError> {
     if gate.is_open() {
+        let _ = crdt_view_for_collection(crdt, collection)?;
         return Ok(None);
     }
     let mut admitted = HashSet::new();

@@ -167,7 +167,7 @@ async fn current_documents<S: StorageEngine>(
             .collect();
     }
     let id_col = identity_column.unwrap_or(crate::query::document_rows::ID_COLUMN);
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
     crdt.list_ids(collection)
         .into_iter()
         .map(|id| {
@@ -254,7 +254,7 @@ pub(super) async fn collect_ids<S: StorageEngine>(
             })
             .collect()
     } else {
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
         Ok(crdt.list_ids(collection))
     }
 }
@@ -302,7 +302,7 @@ pub(super) async fn fetch_document_value<S: StorageEngine>(
     } else {
         let id_col =
             crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
         match crdt.read_document(collection, doc_id) {
             Some(val) => match loro_value_to_value(&val)? {
                 Value::Object(mut map) => {

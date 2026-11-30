@@ -2,10 +2,12 @@
 
 //! Adopting a new base peer id across every collection.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::error::LiteError;
 
+use super::cell::CrdtCell;
 use super::types::{CrdtEngine, PendingDelta};
 
 /// A pending row: its collection and its document id.
@@ -135,7 +137,7 @@ impl CrdtEngine {
                 );
                 live_ids.insert(key, ids);
             }
-            rotated.insert(collection.clone(), rekeyed.state);
+            rotated.insert(collection.clone(), Arc::new(CrdtCell::new(rekeyed.state)));
         }
 
         drop(named_valid_time);
@@ -160,8 +162,12 @@ impl CrdtEngine {
         self.checkpoint_bytes.clear();
         self.delta_bytes.clear();
         let rotated: Vec<String> = self.states.keys().cloned().collect();
-        for collection in rotated {
-            self.advance_state_epoch(&collection);
+        for collection in &rotated {
+            self.advance_state_epoch(collection);
+        }
+        self.sync_published();
+        for collection in &rotated {
+            self.bump_structural_epoch(collection);
         }
 
         Ok(())

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::clock::PublishedClock;
 use super::limits::SnapshotLimits;
+use crate::engine::crdt::CrdtPublished;
 use crate::error::LiteError;
 use crate::nodedb::{KvLocalState, KvOverlay, LockExt};
 use crate::storage::pinned_read::SnapshotCut;
@@ -23,6 +24,7 @@ use crate::storage::source_commit::PreparedSourcePublication;
 pub struct SnapshotCore {
     state: Mutex<CoreState>,
     kv_local: OnceLock<Weak<KvLocalState>>,
+    crdt_published: OnceLock<Weak<Mutex<Arc<CrdtPublished>>>>,
 }
 
 struct CoreState {
@@ -40,12 +42,13 @@ struct PinRecord {
     expiring: Arc<AtomicBool>,
 }
 
-/// A captured cut, the lease that registers it, and the captured structural epochs and KV overlay.
+/// A captured cut, the lease that registers it, and the captured structural epochs, KV overlay, and CRDT directory.
 pub struct SnapshotCapture {
     pub(crate) cut: SnapshotCut,
     pub(crate) lease: SnapshotLease,
     pub(crate) structural_seq: Arc<HashMap<String, u64>>,
     pub(crate) kv_overlay: Arc<KvOverlay>,
+    pub(crate) crdt: Option<Arc<CrdtPublished>>,
 }
 
 /// Holds the purge horizon at or below one pin's ordinal until it drops.
@@ -135,12 +138,18 @@ impl SnapshotCore {
                 structural_seq: Arc::new(HashMap::new()),
             }),
             kv_local: OnceLock::new(),
+            crdt_published: OnceLock::new(),
         }
     }
 
     /// Wire `kv_local` so snapshot captures freeze its KV write-buffer overlay.
     pub(crate) fn set_kv_local(&self, kv_local: &Arc<KvLocalState>) {
         let _ = self.kv_local.set(Arc::downgrade(kv_local));
+    }
+
+    /// Wire the CRDT published directory handle so snapshot captures freeze `CrdtPublished`.
+    pub(crate) fn set_crdt_published(&self, crdt_published: &Arc<Mutex<Arc<CrdtPublished>>>) {
+        let _ = self.crdt_published.set(Arc::downgrade(crdt_published));
     }
 
     fn capture_kv_overlay(&self) -> Arc<KvOverlay> {
@@ -151,6 +160,13 @@ impl SnapshotCore {
             }
             None => Arc::new(HashMap::new()),
         }
+    }
+
+    fn capture_crdt(&self) -> Option<Arc<CrdtPublished>> {
+        self.crdt_published
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|handle| Arc::clone(&*handle.lock_or_recover()))
     }
 
     /// A core of no store, for tests that capture outside a database.
@@ -250,6 +266,7 @@ impl SnapshotCore {
             (ordinal, id, max_age_ms, structural_seq)
         };
         let kv_overlay = self.capture_kv_overlay();
+        let crdt = self.capture_crdt();
         SnapshotCapture {
             cut: SnapshotCut {
                 commit,
@@ -265,6 +282,7 @@ impl SnapshotCore {
             },
             structural_seq,
             kv_overlay,
+            crdt,
         }
     }
 

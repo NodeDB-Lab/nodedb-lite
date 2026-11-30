@@ -193,12 +193,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
             if row_collections.contains_key(&collection) {
                 continue;
             }
-            let Some(state) = crdt.state(&collection) else {
+            let Some(cell) = crdt.state(&collection) else {
                 continue;
             };
-            let stored = CrdtEngine::stored_rows(&collection, state).map_err(NodeDbError::from)?;
-            // Documents rebuilt for sync later author above this floor.
-            let floor = next_lamport(&collection, state).map_err(NodeDbError::from)?;
+            let (stored, floor) = cell.with_state(|state| -> NodeDbResult<_> {
+                let stored =
+                    CrdtEngine::stored_rows(&collection, state).map_err(NodeDbError::from)?;
+                // Documents rebuilt for sync later author above this floor.
+                let floor = next_lamport(&collection, state).map_err(NodeDbError::from)?;
+                Ok((stored, floor))
+            })?;
             ops.push(WriteOp::Put {
                 ns: Namespace::LoroState,
                 key: local_lamport_key(&collection),

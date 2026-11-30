@@ -225,6 +225,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
+        crdt.set_snapshots(&fts_state.commits.snapshots);
+        fts_state
+            .commits
+            .snapshots
+            .set_crdt_published(&crdt.published_handle());
         let crdt = Arc::new(Mutex::new(crdt));
         let strict = Arc::new(strict);
         let columnar = Arc::new(columnar);

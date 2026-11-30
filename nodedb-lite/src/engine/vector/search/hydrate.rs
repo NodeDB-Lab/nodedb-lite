@@ -9,7 +9,7 @@ use nodedb_types::filter::MetadataFilter;
 use nodedb_types::result::SearchResult;
 use nodedb_vector::rerank::Ranked;
 
-use crate::engine::crdt::CrdtEngine;
+use crate::engine::crdt::CrdtPublished;
 use crate::engine::vector::IndexIdMap;
 use crate::error::LiteError;
 
@@ -19,7 +19,7 @@ use super::filter::{NativeFields, RowFields, search_fields};
 pub(super) struct Hydration<'a> {
     /// The searched index's node bindings.
     pub ids: Option<&'a IndexIdMap>,
-    pub crdt: &'a CrdtEngine,
+    pub crdt: &'a CrdtPublished,
     /// The stored rows of a strict or columnar collection.
     pub native: Option<&'a NativeFields>,
     pub collection: &'a str,

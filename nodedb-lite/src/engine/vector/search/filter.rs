@@ -13,7 +13,7 @@ use nodedb_query::metadata_filter::{matches_metadata_fields, matches_metadata_fi
 use nodedb_types::filter::MetadataFilter;
 use nodedb_types::value::Value;
 
-use crate::engine::crdt::CrdtEngine;
+use crate::engine::crdt::CrdtPublished;
 use crate::engine::vector::IndexIdMap;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
@@ -21,7 +21,7 @@ use crate::nodedb::convert::loro_value_to_document;
 /// Where a search reads the rows of `collection`.
 #[derive(Clone, Copy)]
 pub(super) struct RowSource<'a> {
-    pub(super) crdt: &'a CrdtEngine,
+    pub(super) crdt: &'a CrdtPublished,
     pub(super) native: Option<&'a NativeFields>,
     pub(super) collection: &'a str,
 }
@@ -30,7 +30,7 @@ pub(super) struct RowSource<'a> {
 /// except the vector-internal ones named in `exclude_fields`. `None` when the
 /// row does not exist.
 pub(super) fn row_fields(
-    crdt: &CrdtEngine,
+    crdt: &CrdtPublished,
     collection: &str,
     doc_id: &str,
     exclude_fields: &[&str],
@@ -108,7 +108,7 @@ impl RowFields<'_> {
 /// write names, and every id of a schemaless collection read their CRDT
 /// row. `None` when no row exists.
 pub(super) fn search_fields<'a>(
-    crdt: &CrdtEngine,
+    crdt: &CrdtPublished,
     native: Option<&'a NativeFields>,
     collection: &str,
     doc_id: &str,

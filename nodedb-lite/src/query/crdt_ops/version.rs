@@ -61,15 +61,8 @@ pub async fn handle_read_at_version<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let vv = parse_version_vector(version_vector_json)?;
 
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-    crdt.check_history_available("ReadAtVersion")?;
-    let state = crdt
-        .state(collection)
-        .ok_or_else(|| missing_collection("ReadAtVersion", collection))?;
-
-    let value = state
-        .read_at_version(collection, document_id, &vv)
-        .map_err(|e| LiteError::crdt("ReadAtVersion", e))?;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
+    let value = crdt.read_at_version(collection, document_id, &vv)?;
 
     let row = match value {
         Some(v) => {
@@ -93,7 +86,7 @@ pub async fn handle_read_at_version<S: StorageEngine>(
 pub async fn handle_get_version_vector<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
 ) -> Result<QueryResult, LiteError> {
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let crdt = crate::engine::crdt::crdt_view(&engine.crdt)?;
     // Local-only documents are rebuilt without history, so a version vector
     // names no stable point to read at.
     crdt.check_history_available("GetVersionVector")?;
@@ -117,7 +110,7 @@ pub async fn handle_export_delta<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let vv = parse_version_vector(from_version_json)?;
 
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
     crdt.check_history_available("ExportDelta")?;
     if crdt.state(collection).is_none() {
         return Err(missing_collection("ExportDelta", collection));

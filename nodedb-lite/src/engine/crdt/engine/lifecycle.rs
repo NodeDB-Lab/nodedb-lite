@@ -4,14 +4,15 @@
 //! and history compaction.
 
 use std::collections::HashMap;
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nodedb_crdt::{CrdtState, ImportAdmission};
 
 use crate::error::LiteError;
 
+use super::cell::{CrdtCell, CrdtPublished};
 #[cfg(test)]
 use super::rollback::Rollback;
 use super::types::CrdtEngine;
@@ -69,6 +70,8 @@ impl CrdtEngine {
             preparation_leases: HashMap::new(),
             persistence_revisions: HashMap::new(),
             states: BTreeMap::new(),
+            published: Arc::new(Mutex::new(Arc::new(CrdtPublished::default()))),
+            snapshots: OnceLock::new(),
             live_ids: BTreeMap::new(),
             live_id_bytes: 0,
             next_mutation_id: AtomicU64::new(1),
@@ -137,22 +140,42 @@ impl CrdtEngine {
         if id == 0 { 1 } else { id }
     }
 
-    /// Get this collection's document, creating an empty one if absent.
-    pub(in crate::engine::crdt) fn state_mut(
+    /// Mutate `collection`'s document via CoW, creating an empty one if absent.
+    ///
+    /// Published `Arc<CrdtCell>`s are immutable to concurrent snapshot readers:
+    /// if the existing cell is shared (`strong_count > 1`), this forks an
+    /// isolated `CrdtState`, runs `f` on it, installs a fresh `Arc<CrdtCell>`,
+    /// and updates `published`.
+    pub(in crate::engine::crdt) fn state_mut<R>(
         &mut self,
         collection: &str,
-    ) -> Result<&mut CrdtState, LiteError> {
+        f: impl FnOnce(&CrdtState) -> R,
+    ) -> Result<R, LiteError> {
         self.check_preparation_lease(collection)?;
-        let peer_id = Self::collection_peer_id(self.peer_id, collection);
-        match self.states.entry(collection.to_string()) {
-            Entry::Occupied(e) => Ok(e.into_mut()),
-            Entry::Vacant(e) => {
+        let out = match self.states.get(collection) {
+            Some(cell) if Arc::strong_count(cell) > 1 => {
+                let forked = cell
+                    .fork_for_write()
+                    .map_err(|err| LiteError::crdt(&format!("CoW fork for '{collection}'"), err))?;
+                let out = f(&forked);
+                self.states
+                    .insert(collection.to_string(), Arc::new(CrdtCell::new(forked)));
+                out
+            }
+            Some(cell) => cell.with_state(f),
+            None => {
+                let peer_id = Self::collection_peer_id(self.peer_id, collection);
                 let state = CrdtState::new(peer_id).map_err(|err| {
                     LiteError::crdt(&format!("creating CrdtState for '{collection}'"), err)
                 })?;
-                Ok(e.insert(state))
+                let out = f(&state);
+                self.states
+                    .insert(collection.to_string(), Arc::new(CrdtCell::new(state)));
+                out
             }
-        }
+        };
+        self.sync_published();
+        Ok(out)
     }
 
     /// This device's base peer ID.
@@ -172,7 +195,7 @@ impl CrdtEngine {
         collection: &str,
         data: &[u8],
     ) -> Result<TrackedImport, LiteError> {
-        let tracked = self.state_mut(collection)?.import_tracked(collection, data);
+        let tracked = self.state_mut(collection, |state| state.import_tracked(collection, data))?;
         let changed_rows = tracked.changed_rows;
         let admission = match tracked.outcome {
             Ok(admission) => admission,
@@ -219,8 +242,7 @@ impl CrdtEngine {
         snapshot: &[u8],
     ) -> Result<ImportAdmission, LiteError> {
         let result = self
-            .state_mut(collection)?
-            .import_local(snapshot)
+            .state_mut(collection, |state| state.import_local(snapshot))?
             .map_err(|e| LiteError::crdt(&format!("snapshot import for '{collection}'"), e));
         let reconciled = self.reconcile_live_collection(collection);
         let admission = result?;
@@ -241,9 +263,9 @@ impl CrdtEngine {
         collection: &str,
         bytes: &[u8],
     ) -> Result<TrackedImport, LiteError> {
-        let tracked = self
-            .state_mut(collection)?
-            .import_local_tracked(collection, bytes);
+        let tracked = self.state_mut(collection, |state| {
+            state.import_local_tracked(collection, bytes)
+        })?;
         let changed_rows = tracked.changed_rows;
         let admission = match tracked.outcome {
             Ok(admission) => admission,
@@ -267,18 +289,18 @@ impl CrdtEngine {
     ///
     /// Returns an empty vector when the collection has no document yet.
     pub fn export_snapshot(&self, collection: &str) -> Result<Vec<u8>, LiteError> {
-        let Some(state) = self.states.get(collection) else {
+        let Some(cell) = self.states.get(collection) else {
             return Ok(Vec::new());
         };
-        self.export_one(collection, state)
+        cell.with_state(|state| self.export_one(collection, state))
     }
 
     /// Export every collection's snapshot as `(collection, snapshot_bytes)`,
     /// in deterministic collection order.
     pub fn export_all_snapshots(&self) -> Result<Vec<(String, Vec<u8>)>, LiteError> {
         let mut out = Vec::with_capacity(self.states.len());
-        for (collection, state) in &self.states {
-            let bytes = self.export_one(collection, state)?;
+        for (collection, cell) in &self.states {
+            let bytes = cell.with_state(|state| self.export_one(collection, state))?;
             out.push((collection.clone(), bytes));
         }
         Ok(out)
@@ -304,7 +326,7 @@ impl CrdtEngine {
 
     /// Read native version history inside the crate.
     /// Content mutations must use guarded engine methods.
-    pub(crate) fn state(&self, collection: &str) -> Option<&CrdtState> {
+    pub(crate) fn state(&self, collection: &str) -> Option<&Arc<CrdtCell>> {
         self.states.get(collection)
     }
 
@@ -322,11 +344,10 @@ impl CrdtEngine {
         from_version: &loro::VersionVector,
     ) -> Result<Vec<u8>, LiteError> {
         self.check_history_available("ExportDelta")?;
-        let Some(state) = self.states.get(collection) else {
+        let Some(cell) = self.states.get(collection) else {
             return Ok(Vec::new());
         };
-        state
-            .export_updates_since(from_version)
+        cell.export_updates_since(from_version)
             .map_err(|e| LiteError::crdt(&format!("export_delta_from '{collection}'"), e))
     }
 
@@ -376,12 +397,17 @@ impl CrdtEngine {
     ) -> Result<(), LiteError> {
         self.check_history_available("CompactAtVersion")?;
         self.check_preparation_lease(collection)?;
-        let Some(state) = self.states.get_mut(collection) else {
+        let Some(cell) = self.states.get(collection) else {
             return Ok(());
         };
-        state
+        let mut forked = cell
+            .fork_for_write()
+            .map_err(|e| LiteError::crdt(&format!("compact_at_version '{collection}'"), e))?;
+        forked
             .compact_at_version(version)
             .map_err(|e| LiteError::crdt(&format!("compact_at_version '{collection}'"), e))?;
+        self.states
+            .insert(collection.to_string(), Arc::new(CrdtCell::new(forked)));
         // See `compact_history`: the frontier is unchanged but the exported
         // bytes are not, so the collection must be re-persisted — as a fresh
         // checkpoint, since the updates on top of the old base no longer
@@ -390,131 +416,12 @@ impl CrdtEngine {
         self.checkpoint_bytes.remove(collection);
         self.delta_bytes.remove(collection);
         self.advance_state_epoch(collection);
+        self.sync_published();
+        self.bump_structural_epoch(collection);
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::CrdtEngine;
-    use crate::engine::crdt::engine::test_support::{crdt_memory, publish};
-    use crate::error::LiteError;
-    use loro::LoroValue;
-
-    #[test]
-    fn create_engine() {
-        let engine = CrdtEngine::new(1).unwrap();
-        assert_eq!(engine.peer_id(), 1);
-        assert_eq!(engine.pending_count(), 0);
-    }
-
-    #[test]
-    fn snapshot_and_restore() {
-        let mut engine1 = CrdtEngine::new(1).unwrap();
-        engine1
-            .upsert(
-                "docs",
-                "d1",
-                &[("title", LoroValue::String("Hello".into()))],
-            )
-            .unwrap();
-        engine1
-            .upsert(
-                "docs",
-                "d2",
-                &[("title", LoroValue::String("World".into()))],
-            )
-            .unwrap();
-
-        let snapshot = engine1.export_snapshot("docs").unwrap();
-        assert!(!snapshot.is_empty());
-
-        let engine2 = CrdtEngine::from_snapshot(2, "docs", &snapshot).unwrap();
-        assert!(engine2.exists("docs", "d1"));
-        assert!(engine2.exists("docs", "d2"));
-    }
-
-    #[test]
-    fn import_remote_deltas() {
-        let mut engine1 = CrdtEngine::new(1).unwrap();
-        engine1
-            .upsert("items", "i1", &[("val", LoroValue::I64(42))])
-            .unwrap();
-
-        // Export engine1's state as a snapshot and import into engine2.
-        let snapshot = engine1.export_snapshot("items").unwrap();
-        let mut engine2 = CrdtEngine::new(2).unwrap();
-        let unit = engine2
-            .prepare_remote_import("items", &snapshot, crdt_memory())
-            .unwrap();
-        assert!(
-            unit.changed_ids().eq(["i1"]),
-            "the import must report the row it created"
-        );
-        assert!(
-            !engine2.exists("items", "i1"),
-            "the fork leaves the row unpublished"
-        );
-        assert_eq!(engine2.pending_count(), 0, "a remote import queues nothing");
-        publish(&mut engine2, unit);
-
-        assert!(engine2.exists("items", "i1"));
-        assert_eq!(engine2.pending_count(), 0);
-    }
-
-    #[test]
-    fn restoring_a_row_absent_at_the_version_is_an_undefined_object() {
-        let mut engine = CrdtEngine::new(1).unwrap();
-        engine
-            .upsert("notes", "a", &[("v", LoroValue::I64(1))])
-            .unwrap();
-        let pending_before = engine.pending_count();
-
-        let err = engine
-            .restore_to_version("notes", "a", &loro::VersionVector::default())
-            .unwrap_err();
-
-        assert!(matches!(err, LiteError::UndefinedObject { .. }), "{err:?}");
-        assert_eq!(
-            nodedb_types::error::NodeDbError::from(err).code(),
-            nodedb_types::error::ErrorCode::UNDEFINED_OBJECT
-        );
-        assert_eq!(engine.pending_count(), pending_before);
-    }
-
-    #[test]
-    fn a_restore_joins_the_sync_queue() {
-        let mut engine = CrdtEngine::new(1).unwrap();
-        engine
-            .upsert("notes", "a", &[("v", LoroValue::I64(1))])
-            .unwrap();
-        let version = engine.state("notes").unwrap().oplog_version_vector();
-        engine
-            .upsert("notes", "a", &[("v", LoroValue::I64(2))])
-            .unwrap();
-
-        let delta = engine.restore_to_version("notes", "a", &version).unwrap();
-
-        assert!(!delta.is_empty());
-        assert_eq!(
-            engine.read_field("notes", "a", "v"),
-            Some(LoroValue::I64(1))
-        );
-        assert_eq!(engine.pending_count(), 3);
-        let peer = nodedb_crdt::CrdtState::new(CrdtEngine::collection_peer_id(2, "notes")).unwrap();
-        for pending in engine.pending_deltas() {
-            peer.import(&pending.delta_bytes).unwrap();
-        }
-        assert_eq!(peer.read_field("notes", "a", "v"), Some(LoroValue::I64(1)));
-    }
-
-    #[test]
-    fn restoring_in_an_absent_collection_is_an_undefined_object() {
-        let mut engine = CrdtEngine::new(1).unwrap();
-        let err = engine
-            .restore_to_version("missing", "a", &loro::VersionVector::default())
-            .unwrap_err();
-        assert!(matches!(err, LiteError::UndefinedObject { .. }), "{err:?}");
-        assert!(engine.state("missing").is_none());
-    }
-}
+#[path = "lifecycle_tests.rs"]
+mod tests;

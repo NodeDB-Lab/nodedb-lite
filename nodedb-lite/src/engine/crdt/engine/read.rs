@@ -2,9 +2,14 @@
 
 //! Read paths, collection-name registry, and conflict-policy binding.
 
+use std::sync::{Arc, Mutex, Weak};
+
 use loro::LoroValue;
 
+use super::cell::CrdtPublished;
 use super::types::CrdtEngine;
+use crate::nodedb::LockExt;
+use crate::storage::snapshot::SnapshotCore;
 
 impl CrdtEngine {
     /// Read a single field from a row without cloning the entire row.
@@ -33,10 +38,10 @@ impl CrdtEngine {
 
     /// Read every current document with its live containers materialized.
     pub fn scan_documents(&self, collection: &str) -> Vec<(String, LoroValue)> {
-        self.list_ids(collection)
-            .into_iter()
-            .filter_map(|id| self.read_document(collection, &id).map(|row| (id, row)))
-            .collect()
+        self.states
+            .get(collection)
+            .map(|cell| cell.scan_documents(collection))
+            .unwrap_or_default()
     }
 
     /// Check if a document exists.
@@ -71,7 +76,9 @@ impl CrdtEngine {
     /// method ensures the SQL catalog can resolve the collection name immediately
     /// after `CREATE COLLECTION … WITH (bitemporal=true)`.
     pub fn register_collection(&mut self, name: &str) {
-        self.registered_collections.insert(name.to_owned());
+        if self.registered_collections.insert(name.to_owned()) {
+            self.sync_published();
+        }
     }
 
     /// List all known collection names.
@@ -94,6 +101,54 @@ impl CrdtEngine {
     /// Get the policy registry (for sync conflict resolution).
     pub fn policies(&self) -> &nodedb_crdt::PolicyRegistry {
         &self.policies
+    }
+
+    // ─── Published Snapshot Directory ────────────────────────────────
+
+    /// Handle to the atomic publication slot shared with [`SnapshotCore`].
+    pub(crate) fn published_handle(&self) -> Arc<Mutex<Arc<CrdtPublished>>> {
+        Arc::clone(&self.published)
+    }
+
+    /// Clone the latest published immutable CRDT directory.
+    pub(crate) fn published_snapshot(&self) -> Arc<CrdtPublished> {
+        Arc::clone(&*self.published.lock_or_recover())
+    }
+
+    /// Wire the database's [`SnapshotCore`] so structural rewrites bump epochs.
+    pub(crate) fn set_snapshots(&self, snapshots: &Arc<SnapshotCore>) {
+        let _ = self.snapshots.set(Arc::downgrade(snapshots));
+    }
+
+    /// Replace the published directory and return the superseded `Arc` for
+    /// optional deferred drop outside reader-gate critical sections.
+    pub(in crate::engine::crdt) fn swap_published(&self) -> Arc<CrdtPublished> {
+        let next = Arc::new(CrdtPublished::new(
+            self.states.clone(),
+            self.registered_collections.iter().cloned().collect(),
+            self.local_only,
+        ));
+        let mut guard = self.published.lock_or_recover();
+        std::mem::replace(&mut *guard, next)
+    }
+
+    /// Publish a fresh [`CrdtPublished`] matching the current `states`,
+    /// `registered_collections`, and `local_only`.
+    pub(in crate::engine::crdt) fn sync_published(&self) {
+        let old = self.swap_published();
+        drop(old);
+    }
+
+    /// Notify [`SnapshotCore`] that `collection`'s history was structurally
+    /// rewritten (compacted, forgotten, or peer-id rotated).
+    pub(in crate::engine::crdt) fn bump_structural_epoch(&self, collection: &str) {
+        let Some(snapshots) = self.snapshots.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        snapshots.bump_structural(collection);
+        if let Some(logical) = collection.strip_prefix("__edges__") {
+            snapshots.bump_structural(logical);
+        }
     }
 }
 

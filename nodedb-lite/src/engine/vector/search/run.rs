@@ -10,7 +10,7 @@ use nodedb_types::filter::MetadataFilter;
 use nodedb_types::result::SearchResult;
 use nodedb_vector::rerank::{Candidate, IndexShape, recall_scale, validate_options};
 
-use crate::engine::crdt::CrdtEngine;
+use crate::engine::crdt::{CrdtEngine, crdt_view_for_collection};
 use crate::engine::vector::sidecar::install_sidecar_for_index;
 use crate::engine::vector::{IndexIdMap, VectorState};
 use crate::error::LiteError;
@@ -156,6 +156,10 @@ where
         .or(ef_search_caller)
         .unwrap_or(scaled_ef);
 
+    // Capture the CRDT view before the absent-index shortcut so snapshot
+    // expiry/invalidation is enforced uniformly.
+    let crdt_guard = crdt_view_for_collection(crdt, collection)?;
+
     // ── Resident HNSW: loaded from storage when cold or evicted ──────────────
 
     let indices = crate::engine::vector::resident::lock_resident(vector_state, index_key).await?;
@@ -177,7 +181,6 @@ where
     // Only this index's bindings: another index's node ids must never reach
     // this graph, whatever its key shares with this one.
     let ids = id_map.index(index_key);
-    let crdt_guard = crdt.lock_or_recover();
 
     // ── Fetch-k: scale by oversample, triple when post-filtering ─────────────
 

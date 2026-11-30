@@ -153,7 +153,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .as_ref()
             .and_then(|history| history.candidate_rows(&edge_crdt_collection(collection)))
             .unwrap_or_default();
-        let crdt = self.crdt.lock_or_recover();
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
         let csr_map = map.lock_or_recover();
         let Some(csr) = csr_map.get(collection) else {
             return Ok(SubGraph {

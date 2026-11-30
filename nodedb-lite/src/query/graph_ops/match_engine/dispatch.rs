@@ -10,7 +10,7 @@ use nodedb_types::SurrogateBitmap;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
-use crate::engine::crdt::CrdtEngine;
+use crate::engine::crdt::{CrdtEngine, crdt_view_for_collection};
 use crate::error::LiteError;
 
 use super::ast::MatchQuery;
@@ -49,8 +49,9 @@ pub async fn graph_match(
         return Ok(QueryResult::empty());
     };
 
-    let hydration = crdt.map(|c| HydrationCtx {
-        crdt: c.as_ref(),
+    let hydration_view = crdt.map(|c| crdt_view_for_collection(c, col)).transpose()?;
+    let hydration = hydration_view.as_deref().map(|view| HydrationCtx {
+        crdt: view,
         collection: col.as_str(),
     });
     let rows = execute_query(&query, csr, frontier_bitmap, hydration.as_ref())?;

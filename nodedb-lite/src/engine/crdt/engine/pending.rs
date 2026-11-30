@@ -155,16 +155,7 @@ impl CrdtEngine {
     /// merge takes the maximum counter so an id shared with a remote peer is
     /// never regressed.
     pub fn export_vector_clock(&self) -> HashMap<String, u64> {
-        let mut clock: HashMap<String, u64> = HashMap::new();
-        // Loro's VersionVector maps PeerID → Counter.
-        // We encode PeerID as hex string for wire compatibility.
-        for state in self.states.values() {
-            for (peer, counter) in state.oplog_version_vector().iter() {
-                let entry = clock.entry(format!("{peer:016x}")).or_insert(0);
-                *entry = (*entry).max(*counter as u64);
-            }
-        }
-        clock
+        super::cell::export_vector_clock_from_states(&self.states)
     }
 
     /// Set the acked version for a collection (after sync handshake).

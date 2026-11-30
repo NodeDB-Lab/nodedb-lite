@@ -5,9 +5,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use loro::LoroValue;
-use nodedb_crdt::CrdtState;
+
+use super::cell::{CrdtCell, CrdtPublished};
+use crate::storage::snapshot::SnapshotCore;
 
 /// A single field in a CRDT operation: `(field_name, value)`.
 pub type CrdtField<'a> = (&'a str, LoroValue);
@@ -99,8 +102,16 @@ pub struct CrdtEngine {
     /// collection makes every exported slice causally complete on its own.
     ///
     /// `BTreeMap` so `collection_names()` and snapshot export are
-    /// deterministic across runs.
-    pub(in crate::engine::crdt) states: std::collections::BTreeMap<String, CrdtState>,
+    /// deterministic across runs. Each collection wraps its `CrdtState` in an
+    /// `Arc<CrdtCell>` so snapshots capture immutable collection states via CoW.
+    pub(in crate::engine::crdt) states: std::collections::BTreeMap<String, Arc<CrdtCell>>,
+    /// Atomic publication slot updated after every committed/rebuilt state or
+    /// catalog registration change so snapshot captures read without contending
+    /// on the engine mutex.
+    pub(super) published: Arc<Mutex<Arc<CrdtPublished>>>,
+    /// Snapshot registry for bumping per-collection structural epochs when
+    /// history compaction, forget, or peer-id rotation rewrites history.
+    pub(super) snapshots: OnceLock<Weak<SnapshotCore>>,
     /// Ordered applied rows for bounded enumeration.
     pub(super) live_ids: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Retained ID capacities and conservative tree-node overhead.

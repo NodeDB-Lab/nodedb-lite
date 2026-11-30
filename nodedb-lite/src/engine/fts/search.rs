@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use nodedb_types::result::SearchResult;
 use nodedb_types::text_search::TextSearchParams;
 
-use crate::engine::crdt::CrdtEngine;
+use crate::engine::crdt::{CrdtEngine, crdt_view_for_collection};
 use crate::engine::fts::manager::{BlockDocuments, BlockSearch, CutScope};
 use crate::engine::fts::state::FtsState;
 use crate::error::LiteError;
@@ -50,10 +50,10 @@ pub(crate) fn run_text_search(
     crdt: &Arc<Mutex<CrdtEngine>>,
     req: TextSearchRequest<'_>,
 ) -> Result<Vec<SearchResult>, LiteError> {
+    let crdt_view = crdt_view_for_collection(crdt, req.collection)?;
     let mut hits = text_search_hits(fts_state, &req)?;
-    let crdt_guard = crdt.lock_or_recover();
     for hit in &mut hits {
-        hit.metadata = crdt_guard
+        hit.metadata = crdt_view
             .read(req.collection, &hit.id)
             .map(|value| loro_value_to_document(&hit.id, &value).map(|doc| doc.fields))
             .transpose()?
@@ -99,6 +99,7 @@ pub(crate) fn run_text_search_staged(
     req: TextSearchRequest<'_>,
     staged: &BlockDocuments,
 ) -> Result<Vec<SearchResult>, LiteError> {
+    let crdt_view = crdt_view_for_collection(crdt, req.collection)?;
     let raw = fts_state
         .manager
         .lock_or_recover()
@@ -111,12 +112,11 @@ pub(crate) fn run_text_search_staged(
             allowed: req.allowed_ids,
             staged,
         })?;
-    let crdt_guard = crdt.lock_or_recover();
     raw.into_iter()
         .map(|hit| {
             let metadata = match staged.get(&hit.doc_id) {
                 Some(fields) => fields.clone().unwrap_or_default(),
-                None => crdt_guard
+                None => crdt_view
                     .read(req.collection, &hit.doc_id)
                     .map(|value| loro_value_to_document(&hit.doc_id, &value).map(|doc| doc.fields))
                     .transpose()?

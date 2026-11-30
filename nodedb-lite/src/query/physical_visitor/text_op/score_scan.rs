@@ -119,7 +119,7 @@ pub(super) fn bm25_score_scan<'a, S: StorageEngine + 'a>(
                     Some(ids) => ids.into_iter().collect(),
                     None => {
                         let mut ids =
-                            overlay_ids(collection_ids(&crdt, &collection), staged.as_ref());
+                            overlay_ids(collection_ids(&crdt, &collection)?, staged.as_ref());
                         ids.extend(scores.held_ids().cloned());
                         ids
                     }

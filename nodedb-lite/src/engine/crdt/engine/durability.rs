@@ -198,12 +198,12 @@ impl CrdtEngine {
         let native_bytes = self
             .states
             .iter()
-            .filter(|(collection, state)| {
+            .filter(|(collection, cell)| {
                 !candidates.contains(collection.as_str())
-                    && self.collection_needs_write(collection, state)
+                    && cell.with_state(|state| self.collection_needs_write(collection, state))
             })
-            .fold(0usize, |bytes, (_, state)| {
-                bytes.saturating_add(state.estimated_memory_bytes())
+            .fold(0usize, |bytes, (_, cell)| {
+                bytes.saturating_add(cell.estimated_memory_bytes())
             });
         let retirement_bytes = self.retired_deltas.len().saturating_mul(128);
         let estimate = pending_bytes
@@ -216,9 +216,10 @@ impl CrdtEngine {
             ),
         })?;
         let mut state_writes = Vec::new();
-        for (collection, state) in &self.states {
+        for (collection, cell) in &self.states {
             if !candidates.contains(collection.as_str())
-                && let Some(write) = self.plan_collection_state(collection, state)?
+                && let Some(write) =
+                    cell.with_state(|state| self.plan_collection_state(collection, state))?
             {
                 state_writes.push(write);
             }

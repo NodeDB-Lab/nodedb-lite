@@ -201,8 +201,10 @@ impl CrdtEngine {
     /// retried rather than silently skipped.
     pub fn plan_persistence(&self) -> Result<Vec<CrdtWrite>, LiteError> {
         let mut out = Vec::new();
-        for (collection, state) in &self.states {
-            if let Some(write) = self.plan_collection_state(collection, state)? {
+        for (collection, cell) in &self.states {
+            if let Some(write) =
+                cell.with_state(|state| self.plan_collection_state(collection, state))?
+            {
                 out.push(write);
             }
         }

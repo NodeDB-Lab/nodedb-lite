@@ -31,6 +31,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         direction: Direction,
         edge_filter: Option<&EdgeFilter>,
     ) -> NodeDbResult<SubGraph> {
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
         let zero_without_edges = {
             let csr_map = self.csr.lock_or_recover();
             let Some(csr) = csr_map.get(collection) else {
@@ -58,7 +59,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 })
         };
         if zero_without_edges {
-            let crdt = self.crdt.lock_or_recover();
             let properties = crdt
                 .read("__nodes", start.as_str())
                 .map(|row| loro_row_fields(&row))
@@ -73,9 +73,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 edges: Vec::new(),
             });
         }
-        // CRDT precedes CSR.
         let (result, nodes) = {
-            let crdt = self.crdt.lock_or_recover();
             let csr_map = self.csr.lock_or_recover();
             let Some(csr) = csr_map.get(collection) else {
                 return Ok(SubGraph {
@@ -128,6 +126,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         max_depth: u8,
         edge_filter: Option<&EdgeFilter>,
     ) -> NodeDbResult<Option<Vec<NodeId>>> {
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
         if !has_properties(edge_filter) {
             let labels: Vec<&str> = edge_filter
                 .map(|filter| filter.labels.iter().map(String::as_str).collect())
@@ -163,7 +162,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 return Ok(None);
             }
         }
-        let crdt = self.crdt.lock_or_recover();
         let csr_map = self.csr.lock_or_recover();
         let Some(csr) = csr_map.get(collection) else {
             return Ok(None);

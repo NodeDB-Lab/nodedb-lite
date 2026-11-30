@@ -327,7 +327,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         let guards = compile_type_guards(&meta.type_guards)?;
         let docs = {
-            let crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
             let mut ids = crdt.list_ids(collection);
             ids.sort();
             ids.into_iter()

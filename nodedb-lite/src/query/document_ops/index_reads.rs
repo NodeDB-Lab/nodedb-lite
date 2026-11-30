@@ -169,7 +169,7 @@ async fn candidate_rows<S: StorageEngine>(
         }
         return Ok(rows);
     }
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
     for id in ids {
         let Some(doc) = crdt.read_document(collection, &id) else {
             continue;

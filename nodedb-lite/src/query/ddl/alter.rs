@@ -143,13 +143,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     pub(super) fn has_crdt_collection(&self, table_name: &str) -> Result<bool, LiteError> {
-        Ok(self
-            .crdt
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .collection_names()
-            .iter()
-            .any(|n| n == table_name))
+        Ok(
+            crate::engine::crdt::crdt_view_for_collection(&self.crdt, table_name)?
+                .has_collection(table_name),
+        )
     }
 
     async fn columnar_family_name(

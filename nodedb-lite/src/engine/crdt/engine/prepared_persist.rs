@@ -2,7 +2,10 @@
 
 //! Freeze native collection payloads before durable storage, then publish owned state.
 
+use std::sync::Arc;
+
 use super::bound::PublishedCrdtLease;
+use super::cell::CrdtCell;
 use super::checkpoint::CrdtWrite;
 use super::prepared::PreparedCrdtUnit;
 use super::types::CrdtEngine;
@@ -118,7 +121,10 @@ impl CrdtEngine {
             fresh_ops,
         } = unit;
         notes.defer_drop((memory, reservations, rows, touched_at));
-        notes.defer_drop(self.states.insert(collection.clone(), state));
+        notes.defer_drop(
+            self.states
+                .insert(collection.clone(), Arc::new(CrdtCell::new(state))),
+        );
         if let Some(ops) = fresh_ops {
             self.local_rebuilt_ops.insert(collection.clone(), ops);
         }
@@ -158,6 +164,7 @@ impl CrdtEngine {
             self.mark_persisted([write.persisted()]);
         }
         self.mark_pending_deltas_persisted(new_revisions);
+        notes.defer_drop(self.swap_published());
         PublishedCrdtLease::new(lease)
     }
 }

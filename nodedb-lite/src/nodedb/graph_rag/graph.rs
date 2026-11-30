@@ -99,7 +99,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         );
         let vector_map: HashMap<&str, &SearchResult> =
             vector_results.iter().map(|r| (r.id.as_str(), r)).collect();
-        let crdt = self.crdt.lock_or_recover();
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, params.collection)?;
         let results = fused
             .into_iter()
             .map(|f| {

@@ -42,10 +42,7 @@ pub(super) async fn scoped_rows<S: StorageEngine>(
     };
     let identity_col =
         crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
-    let published = engine
-        .crdt
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?
+    let published = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?
         .scan_documents(collection);
     let rows = own_writes
         .overlay_documents(published)

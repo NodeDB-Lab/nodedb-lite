@@ -120,7 +120,7 @@ async fn candidate_rows<S: StorageEngine>(
     };
     match (indexed, cut) {
         (Some(ids), None) => {
-            let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
             ids.into_iter()
                 .filter_map(|id| {
                     let row = crdt.read(collection, &id)?;
@@ -140,7 +140,7 @@ async fn candidate_rows<S: StorageEngine>(
             Ok(rows)
         }
         (None, None) => {
-            let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
             crdt.list_ids(collection)
                 .into_iter()
                 .filter_map(|id| {

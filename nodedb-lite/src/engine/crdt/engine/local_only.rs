@@ -6,15 +6,21 @@
 //! row holding its current value. The in-memory documents are rebuilt from
 //! their current values, so deleted keys and old values leave memory too.
 
+use std::sync::Arc;
+
 use crate::error::LiteError;
 
+use super::cell::{CrdtCell, history_unavailable_error};
 use super::local_rows::{StoredNode, build_state};
 use super::types::{CrdtEngine, LOCAL_REBUILD_MIN_OPS};
 
 impl CrdtEngine {
     /// Switch local-only mode on or off. Open sets it before it loads state.
     pub fn set_local_only(&mut self, local_only: bool) {
-        self.local_only = local_only;
+        if self.local_only != local_only {
+            self.local_only = local_only;
+            self.sync_published();
+        }
     }
 
     /// Whether this engine runs in local-only mode.
@@ -27,12 +33,7 @@ impl CrdtEngine {
     /// Local-only mode keeps no history, so `op` has nothing to read.
     pub(crate) fn check_history_available(&self, op: &str) -> Result<(), LiteError> {
         if self.local_only {
-            return Err(LiteError::Unsupported {
-                detail: format!(
-                    "{op} reads CRDT version history, and local-only mode keeps none. \
-                     Open the database with sync_enabled = true to keep history"
-                ),
-            });
+            return Err(history_unavailable_error(op));
         }
         Ok(())
     }
@@ -71,10 +72,10 @@ impl CrdtEngine {
     /// memory and the document a reopen loads are the same.
     pub(crate) fn rebuild_fresh(&mut self, collection: &str) -> Result<(), LiteError> {
         self.check_preparation_lease(collection)?;
-        let Some(state) = self.states.get(collection) else {
+        let Some(cell) = self.states.get(collection) else {
             return Ok(());
         };
-        let rows = Self::stored_rows(collection, state)?;
+        let rows = cell.with_state(|state| Self::stored_rows(collection, state))?;
         let rebuilt = self.fresh_state(collection, &rows)?;
         self.install_fresh(collection, rebuilt);
         Ok(())
@@ -95,11 +96,13 @@ impl CrdtEngine {
 
     pub(super) fn install_fresh(&mut self, collection: &str, state: nodedb_crdt::CrdtState) {
         let ops = state.local_op_counter();
-        self.states.insert(collection.to_owned(), state);
+        self.states
+            .insert(collection.to_owned(), Arc::new(CrdtCell::new(state)));
         self.local_rebuilt_ops.insert(collection.to_owned(), ops);
         // A write planned against the replaced document is stale.
         self.flushed_versions.remove(collection);
         self.advance_state_epoch(collection);
+        self.sync_published();
     }
 
     /// Rebuild `collection` once its operations since the last rebuild reach

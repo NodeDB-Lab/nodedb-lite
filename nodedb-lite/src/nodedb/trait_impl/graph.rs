@@ -80,7 +80,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }));
         }
 
-        let crdt = self.crdt.lock_or_recover();
+        let crdt = match collection {
+            Some(name) => crate::engine::crdt::crdt_view_for_collection(&self.crdt, name)?,
+            None => crate::engine::crdt::crdt_view(&self.crdt)?,
+        };
 
         // Determine which CRDT collections to aggregate.
         let edge_colls: Vec<String> = match collection {

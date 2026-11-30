@@ -74,6 +74,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         search: TraitVectorSearch<'_>,
     ) -> NodeDbResult<Vec<SearchResult>> {
         let witness = self.fts_state.commits.read_witness()?;
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(search.collection)?;
+        }
 
         let TraitVectorSearch {
             index_key,

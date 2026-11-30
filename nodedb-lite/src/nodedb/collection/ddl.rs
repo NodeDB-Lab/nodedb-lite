@@ -2,7 +2,7 @@
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use super::super::{LockExt, NodeDbLite};
+use super::super::NodeDbLite;
 use super::identity::declaration_marker_key;
 use super::reserved::{check_user_collection, is_reserved_collection};
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -187,6 +187,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// (`collection_type = "document"`, no `descriptor_json`).
     pub(crate) fn implicit_collection_meta(&self, name: &str) -> Option<CollectionMeta> {
         implicit_collection_meta_for(&self.crdt, name)
+            .ok()
+            .flatten()
     }
 
     /// Drop a collection — deletes all documents and metadata.
@@ -220,12 +222,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// CRDT (schemaless) collection, a strict or columnar collection, or one
     /// with persisted metadata.
     pub(crate) async fn collection_known(&self, name: &str) -> NodeDbResult<bool> {
-        if self
-            .crdt
-            .lock_or_recover()
-            .collection_names()
-            .iter()
-            .any(|n| n == name)
+        if crate::engine::crdt::crdt_view_for_collection(&self.crdt, name)
+            .map_err(NodeDbError::from)?
+            .has_collection(name)
             || self.strict.schema(name).is_some()
             || self.columnar.schema(name)?.is_some()
         {
@@ -252,7 +251,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
         // Also include implicit collections (from CRDT state without explicit DDL).
-        let crdt = self.crdt.lock_or_recover();
+        let crdt = crate::engine::crdt::crdt_view(&self.crdt).map_err(NodeDbError::from)?;
         let crdt_names = crdt.collection_names();
         let explicit: std::collections::HashSet<String> =
             result.iter().map(|m| m.name.clone()).collect();
@@ -304,17 +303,17 @@ pub(crate) async fn load_persisted_collection_metas<S: StorageEngine>(
 /// Synthesize a base document [`CollectionMeta`] when `name` exists only in
 /// CRDT state and is not reserved.
 pub(crate) fn implicit_collection_meta_for(
-    crdt: &std::sync::Mutex<crate::engine::crdt::CrdtEngine>,
+    crdt: &std::sync::Arc<std::sync::Mutex<crate::engine::crdt::CrdtEngine>>,
     name: &str,
-) -> Option<CollectionMeta> {
+) -> Result<Option<CollectionMeta>, crate::error::LiteError> {
     if is_reserved_collection(name) {
-        return None;
+        return Ok(None);
     }
-    let crdt = crdt.lock_or_recover();
-    if !crdt.collection_names().iter().any(|n| n == name) {
-        return None;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(crdt, name)?;
+    if !crdt.has_collection(name) {
+        return Ok(None);
     }
-    Some(CollectionMeta {
+    Ok(Some(CollectionMeta {
         name: name.to_string(),
         collection_type: "document".to_string(),
         created_at_ms: 0,
@@ -325,5 +324,5 @@ pub(crate) fn implicit_collection_meta_for(
         crdt: false,
         descriptor_version: 1,
         type_guards: Vec::new(),
-    })
+    }))
 }
