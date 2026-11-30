@@ -33,5 +33,6 @@ pub mod timeseries;
 #[cfg(test)]
 mod timeseries_identity_tests;
 mod tokens;
+mod typeguard;
 
 pub(in crate::query) use convert::default_convert_schema;

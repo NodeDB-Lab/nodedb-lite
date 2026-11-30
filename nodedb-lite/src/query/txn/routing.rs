@@ -32,11 +32,11 @@ pub(crate) fn refuse_ddl(sql: &str) -> Result<(), LiteError> {
 }
 
 /// Whether a statement the DDL dispatcher claims only reads: a `DESCRIBE`,
-/// a `SHOW`, or a sorted-index `SELECT`.
+/// a `SHOW`, a `VALIDATE`, or a sorted-index `SELECT`.
 pub(crate) fn ddl_reads_only(sql: &str) -> bool {
     let label = statement_label(sql);
     let verb = label.split(' ').next().unwrap_or_default();
-    matches!(verb, "DESCRIBE" | "SHOW" | "SELECT")
+    matches!(verb, "DESCRIBE" | "SHOW" | "SELECT" | "VALIDATE")
 }
 
 /// Refuse `plan` inside a block unless the block can stage every write in it.
@@ -190,6 +190,8 @@ pub(crate) fn statement_label(sql: &str) -> String {
         "SPATIAL_REF_SYS",
         "TABLE",
         "TIMESERIES",
+        "TYPEGUARD",
+        "TYPEGUARDS",
         "UNIQUE",
         "VIEW",
     ];
@@ -244,6 +246,14 @@ mod tests {
         ));
         assert!(refuse_ddl("DESCRIBE COLLECTION docs").is_ok());
         assert!(refuse_ddl("SHOW CONTINUOUS AGGREGATES").is_ok());
+        assert!(refuse_ddl("SHOW TYPEGUARDS").is_ok());
+        assert!(refuse_ddl("VALIDATE TYPEGUARD ON docs").is_ok());
+        assert_eq!(
+            statement_label("ALTER TYPEGUARD ON docs DROP a"),
+            "ALTER TYPEGUARD"
+        );
+        assert_eq!(statement_label("DROP TYPEGUARD ON docs"), "DROP TYPEGUARD");
+        assert!(refuse_ddl("ALTER TYPEGUARD ON docs DROP a").is_err());
     }
 
     #[test]

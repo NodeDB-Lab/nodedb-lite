@@ -105,6 +105,12 @@ const CLAIMED_PREFIXES: &[&str] = &[
     "SHOW CONTINUOUS AGGREGATES",
     "CREATE TIMESERIES ",
     "CONVERT ",
+    "CREATE TYPEGUARD ",
+    "CREATE OR REPLACE TYPEGUARD ",
+    "ALTER TYPEGUARD ",
+    "DROP TYPEGUARD ",
+    "SHOW TYPEGUARD",
+    "VALIDATE TYPEGUARD",
 ];
 
 /// Whether `sql` belongs to the DDL dispatcher rather than the planner.
@@ -115,6 +121,7 @@ const CLAIMED_PREFIXES: &[&str] = &[
 pub(in crate::query) fn claims_ddl(sql: &str) -> bool {
     if super::search_index::parse_search_index_ddl(sql).is_some()
         || super::sorted_index::parse_sorted_index_sql(sql).is_some()
+        || super::typeguard::claims_typeguard_ddl(sql)
     {
         return true;
     }
@@ -183,7 +190,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 Err(error) => Err(error),
             });
         }
+        if let Some(statement) = super::typeguard::parse_typeguard_ddl(sql) {
+            return Some(match statement {
+                Ok(stmt) => self.handle_typeguard_ddl(stmt).await,
+                Err(error) => Err(error),
+            });
+        }
         let upper = sql.trim().to_uppercase();
+        let norm_upper = sql
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase();
 
         // ── Forms with no typed representation in the shared DDL parser ──
         //
@@ -216,14 +234,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             return Some(self.handle_create_timeseries_shortcut(sql).await);
         }
 
-        if upper.starts_with("CONVERT COLLECTION ") || upper.starts_with("CONVERT ") {
-            if upper.contains(" TO STRICT") {
+        if norm_upper.starts_with("CONVERT COLLECTION ") || norm_upper.starts_with("CONVERT ") {
+            if norm_upper.contains(" TO STRICT") || norm_upper.contains(" TO DOCUMENT_STRICT") {
                 return Some(self.handle_convert_to_strict(sql).await);
             }
-            if upper.contains(" TO COLUMNAR") {
+            if norm_upper.contains(" TO COLUMNAR") {
                 return Some(self.handle_convert_to_columnar(sql).await);
             }
-            if upper.contains(" TO DOCUMENT") || upper.contains(" TO DOC") {
+            if norm_upper.contains(" TO DOCUMENT") || norm_upper.contains(" TO DOC") {
                 return Some(self.handle_convert_to_document(sql).await);
             }
         }
