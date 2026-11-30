@@ -61,10 +61,49 @@ pub(super) fn check_schemaless_columns(
     GeneratedColumns::order(generated).map(|_| ())
 }
 
+/// Validate one added column `(column, type_text)` on a schemaless document
+/// collection against its existing `fields` and `crdt` mode.
+pub(super) fn check_schemaless_add_column(
+    existing: &[(String, String)],
+    column: &str,
+    type_text: &str,
+    crdt: bool,
+) -> Result<(), LiteError> {
+    check_declared_typmod(column, type_text)?;
+    check_column_default(column, type_text)?;
+    let generated_clause = GeneratedColumn::from_type_text(column, type_text)?;
+    if generated_clause.is_none()
+        && super::column_lex::find_keyword_outside(type_text, "GENERATED").is_some()
+    {
+        return Err(LiteError::BadRequest {
+            detail: format!("malformed GENERATED clause in column '{column}'"),
+        });
+    }
+    if let Some(clause) = generated_clause {
+        if super::column_lex::find_keyword_outside(type_text, "DEFAULT").is_some() {
+            return Err(LiteError::BadRequest {
+                detail: format!("generated column '{column}' cannot have a DEFAULT value"),
+            });
+        }
+        refuse_crdt_generated(crdt, column)?;
+        let mut generated = Vec::new();
+        for (existing_name, existing_type) in existing {
+            if let Some(existing_clause) =
+                GeneratedColumn::from_type_text(existing_name, existing_type)?
+            {
+                generated.push(existing_clause);
+            }
+        }
+        generated.push(clause);
+        GeneratedColumns::order(generated)?;
+    }
+    Ok(())
+}
+
 /// Refuse generated column `column` on a CRDT collection. Every replica
 /// merges the collection's state on its own, so a value one replica
 /// computes diverges from the replica that wrote the row. `0A000`.
-fn refuse_crdt_generated(crdt: bool, column: &str) -> Result<(), LiteError> {
+pub(super) fn refuse_crdt_generated(crdt: bool, column: &str) -> Result<(), LiteError> {
     if !crdt {
         return Ok(());
     }
@@ -91,7 +130,7 @@ pub(super) fn column_type_parse_error(column: &str, error: ColumnTypeParseError)
 ///
 /// Every other parse error passes: a schemaless column can name a type the
 /// column-type parser does not know.
-fn check_declared_typmod(column: &str, type_text: &str) -> Result<(), LiteError> {
+pub(super) fn check_declared_typmod(column: &str, type_text: &str) -> Result<(), LiteError> {
     let Err(error) = ColumnType::parse_declared_type(type_text) else {
         return Ok(());
     };
@@ -146,7 +185,7 @@ pub(super) fn check_typed_column_default(column: &ColumnDef) -> Result<(), LiteE
 
 /// Refuse the `DEFAULT` a type text declares when it cannot produce a value
 /// the column holds.
-fn check_column_default(column: &str, type_text: &str) -> Result<(), LiteError> {
+pub(super) fn check_column_default(column: &str, type_text: &str) -> Result<(), LiteError> {
     let (_, primary_key, _, default) = parse_column_type_str_full(type_text);
     let Some(expr) = default else {
         return Ok(());

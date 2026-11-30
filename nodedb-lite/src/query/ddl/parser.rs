@@ -2,8 +2,6 @@
 //!
 //! Parses `CREATE COLLECTION` and column definition syntax into typed schema objects.
 
-use nodedb_types::value::Value;
-
 use crate::error::LiteError;
 
 use super::column_lex::{
@@ -120,19 +118,7 @@ pub(crate) fn parse_column_def(s: &str) -> Result<nodedb_types::columnar::Column
     use nodedb_types::columnar::{ColumnDef, ColumnType};
     use std::borrow::Cow;
 
-    let trimmed = s.trim();
-    let Some(first_ws) = trimmed.find(char::is_whitespace) else {
-        return Err(LiteError::Query(format!(
-            "column definition requires at least name and type, got: '{s}'"
-        )));
-    };
-    let name = trimmed[..first_ws].to_lowercase();
-    let after_name = trimmed[first_ws..].trim_start();
-    if after_name.is_empty() {
-        return Err(LiteError::Query(format!(
-            "column definition requires at least name and type, got: '{s}'"
-        )));
-    }
+    let (name, after_name) = super::alter_parse::split_col_def(s)?;
 
     // Find the type — may span multiple tokens for VECTOR(dim) or DOUBLE PRECISION.
     let type_end = find_keyword_start(after_name);
@@ -242,53 +228,4 @@ pub(crate) fn find_keyword_start(s: &str) -> usize {
         ],
     )
     .unwrap_or(s.len())
-}
-
-/// Build a DESCRIBE result for a strict collection.
-pub(crate) fn describe_strict_collection(
-    name: &str,
-    schema: &nodedb_types::columnar::StrictSchema,
-) -> nodedb_types::result::QueryResult {
-    use nodedb_types::columnar::SchemaOps;
-
-    let mut rows = Vec::with_capacity(schema.len() + 2);
-
-    // Collection name and storage mode info.
-    rows.push(vec![
-        Value::String("__collection".into()),
-        Value::String(name.to_string()),
-        Value::String(String::new()),
-        Value::String(String::new()),
-        Value::String(String::new()),
-    ]);
-    rows.push(vec![
-        Value::String("__storage".into()),
-        Value::String("document".into()),
-        Value::String("strict".into()),
-        Value::String(String::new()),
-        Value::String(format!("v{}", schema.version)),
-    ]);
-
-    for col in &schema.columns {
-        rows.push(vec![
-            Value::String(col.name.clone()),
-            Value::String(col.column_type.to_string()),
-            Value::String(if col.nullable { "YES" } else { "NO" }.into()),
-            Value::String(if col.primary_key { "YES" } else { "NO" }.into()),
-            Value::String(col.default.clone().unwrap_or_default()),
-        ]);
-    }
-
-    nodedb_types::result::QueryResult {
-        columns: vec![
-            "field".into(),
-            "type".into(),
-            "nullable".into(),
-            "primary_key".into(),
-            "default".into(),
-        ],
-        rows,
-        rows_affected: 0,
-        command: None,
-    }
 }

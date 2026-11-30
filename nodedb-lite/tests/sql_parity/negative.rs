@@ -152,18 +152,13 @@ async fn create_index_registers_field_index() {
     );
 }
 
-// ── ALTER COLLECTION (schema evolution on strict) ─────────────────────────────
+// ── ALTER COLLECTION (missing collection) ────────────────────────────────────
 
 #[tokio::test]
 async fn alter_strict_collection_is_rejected() {
-    // ALTER COLLECTION for schema evolution (ADD COLUMN etc.) is not supported
-    // on Lite. The nodedb-sql parser does not recognise the `ALTER COLLECTION`
-    // syntax (it expects ALTER TABLE/VIEW/etc.), so Lite returns a parse-level
-    // error rather than a typed Unsupported error. This is the same documented
-    // pattern as MATCH syntax.
-    //
-    // Contract: the query must return *some* error — not succeed silently, not
-    // panic. The exact error variant is a parse error (storage/query).
+    // `ALTER COLLECTION ... ADD COLUMN` is routed through Lite's DDL handler.
+    // `strict_schema` does not exist in this fresh DB, so Lite returns a
+    // `COLLECTION_NOT_FOUND` (`42P01`) error rather than succeeding or panicking.
     let db = open_lite().await;
     let result = db
         .execute_sql(
@@ -173,7 +168,7 @@ async fn alter_strict_collection_is_rejected() {
         .await;
     assert!(
         result.is_err(),
-        "ALTER COLLECTION must return an error on Lite (schema evolution is not supported)"
+        "ALTER COLLECTION on missing strict_schema must return an error on Lite"
     );
 }
 

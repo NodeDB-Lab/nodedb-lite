@@ -122,7 +122,7 @@ pub(in crate::query) fn claims_ddl(sql: &str) -> bool {
     if CLAIMED_PREFIXES
         .iter()
         .any(|prefix| upper.starts_with(prefix))
-        || (upper.starts_with("ALTER TABLE ") && upper.contains("ADD "))
+        || super::alter::is_alter_add_column(sql)
     {
         return true;
     }
@@ -228,9 +228,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             }
         }
 
-        if upper.starts_with("ALTER TABLE ")
-            && (upper.contains("ADD COLUMN") || upper.contains("ADD "))
-        {
+        if super::alter::is_alter_add_column(sql) {
             return Some(self.handle_alter_add_column(sql).await);
         }
 
@@ -372,9 +370,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             } => Some(indexes::reindex(self, &collection, index_name.as_deref()).await),
 
             CollectionStmt::DescribeCollection { name } => {
-                let name = name.to_lowercase();
-                let schema = self.strict.schema(&name)?;
-                Some(Ok(super::describe_strict_collection(&name, &schema)))
+                Some(self.handle_describe_collection(&name).await)
             }
 
             _ => None,

@@ -16,10 +16,13 @@
 
 use nodedb_types::collection::CollectionType;
 use nodedb_types::collection_config::{PartitionStrategy, PrimaryEngine};
+use nodedb_types::columnar::ColumnarProfile;
 use nodedb_types::id::DatabaseId;
 use nodedb_types::sync::wire::CollectionDescriptor;
+use nodedb_types::{KvConfig, Namespace};
 
 use crate::error::LiteError;
+use crate::nodedb::collection::ddl::CollectionMeta;
 use crate::nodedb::collection::identity::{DECLARATION_RECORDED, declaration_marker_key};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -149,4 +152,68 @@ pub(in crate::query) fn engine_collection_meta_ops(
             value: DECLARATION_RECORDED.to_vec(),
         },
     ])
+}
+
+/// Read and decode persisted `CollectionMeta` for `name` from `Namespace::Meta`.
+pub(super) async fn read_collection_meta<S: StorageEngine>(
+    storage: &S,
+    name: &str,
+) -> Result<Option<CollectionMeta>, LiteError> {
+    let key = format!("collection:{name}");
+    let Some(bytes) = storage.get(Namespace::Meta, key.as_bytes()).await? else {
+        return Ok(None);
+    };
+    sonic_rs::from_slice::<CollectionMeta>(&bytes)
+        .map(Some)
+        .map_err(|e| LiteError::Internal {
+            detail: format!("collection '{name}' metadata is undecodable: {e}"),
+        })
+}
+
+/// Decode `meta.descriptor_json`, if present.
+pub(super) fn decode_descriptor(
+    name: &str,
+    meta: &CollectionMeta,
+) -> Result<Option<CollectionDescriptor>, LiteError> {
+    meta.descriptor_json
+        .as_deref()
+        .map(|json| {
+            sonic_rs::from_str::<CollectionDescriptor>(json).map_err(|e| LiteError::Internal {
+                detail: format!("collection '{name}' descriptor is undecodable: {e}"),
+            })
+        })
+        .transpose()
+}
+
+/// Decode a KV collection's [`KvConfig`] and optional [`CollectionDescriptor`]
+/// from `meta`, returning `Ok(None)` when neither JSON field is present.
+pub(super) fn decode_kv_config_opt(
+    name: &str,
+    meta: &CollectionMeta,
+) -> Result<Option<(KvConfig, Option<CollectionDescriptor>)>, LiteError> {
+    if let Some(desc) = decode_descriptor(name, meta)? {
+        let CollectionType::KeyValue(config) = &desc.collection_type else {
+            return Err(LiteError::Internal {
+                detail: format!("kv collection '{name}' descriptor carries non-kv type"),
+            });
+        };
+        let config = config.clone();
+        return Ok(Some((config, Some(desc))));
+    }
+    let Some(config_json) = meta.config_json.as_deref() else {
+        return Ok(None);
+    };
+    let config = sonic_rs::from_str::<KvConfig>(config_json).map_err(|e| LiteError::Internal {
+        detail: format!("kv collection '{name}' config is undecodable: {e}"),
+    })?;
+    Ok(Some((config, None)))
+}
+
+/// Map a [`ColumnarProfile`] onto its engine name string.
+pub(super) fn profile_engine_name(profile: &ColumnarProfile) -> &'static str {
+    match profile {
+        ColumnarProfile::Plain => "columnar",
+        ColumnarProfile::Timeseries { .. } => "timeseries",
+        ColumnarProfile::Spatial { .. } => "spatial",
+    }
 }

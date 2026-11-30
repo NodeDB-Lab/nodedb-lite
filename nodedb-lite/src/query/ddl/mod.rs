@@ -1,11 +1,13 @@
 //! DDL statement interception and dispatch for the Lite query engine.
 
 pub mod alter;
+mod alter_parse;
 mod column_lex;
 pub mod columnar;
 mod composite_key;
 pub mod continuous_agg;
 pub mod convert;
+mod describe;
 pub mod dispatch;
 pub mod document;
 pub mod engine_meta;
@@ -33,4 +35,3 @@ mod timeseries_identity_tests;
 mod tokens;
 
 pub(in crate::query) use convert::default_convert_schema;
-pub(crate) use parser::describe_strict_collection;

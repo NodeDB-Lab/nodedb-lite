@@ -178,24 +178,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Equivalent to the meta an explicit `create_collection` would persist
     /// (`collection_type = "document"`, no `descriptor_json`).
     pub(crate) fn implicit_collection_meta(&self, name: &str) -> Option<CollectionMeta> {
-        if is_reserved_collection(name) {
-            return None;
-        }
-        let crdt = self.crdt.lock_or_recover();
-        if !crdt.collection_names().iter().any(|n| n == name) {
-            return None;
-        }
-        Some(CollectionMeta {
-            name: name.to_string(),
-            collection_type: "document".to_string(),
-            created_at_ms: 0,
-            fields: Vec::new(),
-            config_json: None,
-            descriptor_json: None,
-            bitemporal: false,
-            crdt: false,
-            descriptor_version: 1,
-        })
+        implicit_collection_meta_for(&self.crdt, name)
     }
 
     /// Drop a collection — deletes all documents and metadata.
@@ -307,4 +290,30 @@ pub(crate) async fn load_persisted_collection_metas<S: StorageEngine>(
         }
     }
     Ok(map)
+}
+
+/// Synthesize a base document [`CollectionMeta`] when `name` exists only in
+/// CRDT state and is not reserved.
+pub(crate) fn implicit_collection_meta_for(
+    crdt: &std::sync::Mutex<crate::engine::crdt::CrdtEngine>,
+    name: &str,
+) -> Option<CollectionMeta> {
+    if is_reserved_collection(name) {
+        return None;
+    }
+    let crdt = crdt.lock_or_recover();
+    if !crdt.collection_names().iter().any(|n| n == name) {
+        return None;
+    }
+    Some(CollectionMeta {
+        name: name.to_string(),
+        collection_type: "document".to_string(),
+        created_at_ms: 0,
+        fields: Vec::new(),
+        config_json: None,
+        descriptor_json: None,
+        bitemporal: false,
+        crdt: false,
+        descriptor_version: 1,
+    })
 }
