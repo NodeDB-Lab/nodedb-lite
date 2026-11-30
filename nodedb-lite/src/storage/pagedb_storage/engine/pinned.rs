@@ -44,7 +44,7 @@ impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     }
 
     /// The reader `pin` holds on this store.
-    pub(super) fn pinned_txn<'p>(
+    pub(crate) fn pinned_txn<'p>(
         &self,
         pin: &'p PinnedRead,
     ) -> Result<&'p OwnedReadTxn<V>, LiteError> {

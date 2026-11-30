@@ -17,6 +17,7 @@
 
 use crate::error::LiteError;
 use crate::storage::engine::WriteOp;
+use crate::storage::pinned_read::PinnedRead;
 
 /// One checkpoint envelope staged before its atomic catalog publication.
 pub struct SpatialSegmentWrite<'a> {
@@ -69,6 +70,17 @@ pub trait SpatialSegmentExt: Send + Sync {
         collection: &str,
         field: &str,
     ) -> Result<Option<Box<[u8]>>, LiteError>;
+
+    /// Open an R-tree segment through `pin`.
+    async fn open_spatial_segment_in(
+        &self,
+        pin: &PinnedRead,
+        collection: &str,
+        field: &str,
+    ) -> Result<Option<Box<[u8]>>, LiteError> {
+        pin.require_unpinned()?;
+        self.open_spatial_segment(collection, field).await
+    }
 
     /// Delete the R-tree segment for `(collection, field)`.
     ///

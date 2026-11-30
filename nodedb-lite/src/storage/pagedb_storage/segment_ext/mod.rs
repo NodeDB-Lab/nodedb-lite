@@ -5,4 +5,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod array;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod read;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod vector;

@@ -15,4 +15,6 @@ pub(crate) mod native;
 pub(crate) mod wasm;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use reader::ReadSlot;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use rows::apply_write_ops;

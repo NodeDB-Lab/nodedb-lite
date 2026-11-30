@@ -256,6 +256,13 @@ mod tests {
         ) -> Result<Option<PagedbBacking>, LiteError> {
             self.inner.open_vector_segment(name).await
         }
+        async fn open_vector_segment_in(
+            &self,
+            pin: &crate::storage::pinned_read::PinnedRead,
+            name: &str,
+        ) -> Result<Option<PagedbBacking>, LiteError> {
+            self.inner.open_vector_segment_in(pin, name).await
+        }
         async fn delete_vector_segment(&self, name: &str) -> Result<(), LiteError> {
             self.inner.delete_vector_segment(name).await
         }
@@ -271,6 +278,13 @@ mod tests {
         }
         async fn open_graph_segment(&self, name: &str) -> Result<Option<Box<[u8]>>, LiteError> {
             self.inner.open_graph_segment(name).await
+        }
+        async fn open_graph_segment_in(
+            &self,
+            pin: &crate::storage::pinned_read::PinnedRead,
+            name: &str,
+        ) -> Result<Option<Box<[u8]>>, LiteError> {
+            self.inner.open_graph_segment_in(pin, name).await
         }
         async fn delete_graph_segment(&self, name: &str) -> Result<(), LiteError> {
             self.inner.delete_graph_segment(name).await

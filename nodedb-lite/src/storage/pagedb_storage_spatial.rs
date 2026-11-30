@@ -30,7 +30,7 @@ use async_trait::async_trait;
 #[cfg(not(target_arch = "wasm32"))]
 use pagedb::vfs::Vfs;
 #[cfg(not(target_arch = "wasm32"))]
-use pagedb::{RealmId, SegmentKind};
+use pagedb::{ReadTxn, RealmId, SegmentKind};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::spatial::identity::segment_name;
@@ -41,9 +41,25 @@ use crate::storage::engine::WriteOp;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::storage::pagedb_storage::PagedbStorage;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::storage::pagedb_storage::engine::apply_write_ops;
+use crate::storage::pagedb_storage::engine::{ReadSlot, apply_write_ops};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::storage::pagedb_storage::segment_ext::read::open_length_prefixed_segment;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::storage::pinned_read::PinnedRead;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::storage::spatial_segment_ext::{SpatialSegmentExt, SpatialSegmentWrite};
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn open_spatial_segment_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    collection: &str,
+    field: &str,
+) -> Result<Option<Box<[u8]>>, LiteError> {
+    let name = segment_name(collection, field).map_err(|error| LiteError::Storage {
+        detail: error.to_string(),
+    })?;
+    open_length_prefixed_segment(txn, &name, "spatial", &name).await
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
@@ -130,83 +146,18 @@ where
         collection: &str,
         field: &str,
     ) -> Result<Option<Box<[u8]>>, LiteError> {
-        let name = segment_name(collection, field).map_err(|error| LiteError::Storage {
-            detail: error.to_string(),
-        })?;
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        open_spatial_segment_in_txn(txn, collection, field).await
+    }
 
-        let reader = match txn.open_segment(&name).await {
-            Ok(r) => r,
-            Err(pagedb::PagedbError::NotFound) => return Ok(None),
-            Err(e) => return Err(LiteError::from(e)),
-        };
-
-        let meta_page_count = reader.meta().page_count;
-        let index_pages = u64::from(reader.index_page_count());
-        let data_page_count = meta_page_count
-            .checked_sub(2 + index_pages)
-            .ok_or_else(|| LiteError::Storage {
-                detail: format!(
-                    "spatial segment '{name}' page_count={meta_page_count} too small \
-                     (index_pages={index_pages})"
-                ),
-            })?;
-
-        if data_page_count == 0 {
-            return Ok(Some(Box::default()));
-        }
-
-        let count_u32 = u32::try_from(data_page_count).map_err(|_| LiteError::Storage {
-            detail: format!("spatial segment '{name}' has too many data pages: {data_page_count}"),
-        })?;
-
-        let pages = reader
-            .read_range(1, count_u32)
-            .await
-            .map_err(|e| LiteError::Storage {
-                detail: format!("pagedb spatial segment read_range failed for '{name}': {e}"),
-            })?;
-
-        let total: usize = pages.iter().map(|p| p.len()).sum();
-        let mut flat = Vec::with_capacity(total);
-        for page in pages {
-            flat.extend_from_slice(&page);
-        }
-
-        // Strip the 8-byte length prefix.
-        if flat.len() < 8 {
-            return Err(LiteError::Storage {
-                detail: format!(
-                    "spatial segment '{name}' too small to contain length prefix: {} bytes",
-                    flat.len()
-                ),
-            });
-        }
-        let prefix: [u8; 8] = flat[..8].try_into().map_err(|_| LiteError::Storage {
-            detail: format!("spatial segment {name:?} has an invalid length prefix"),
-        })?;
-        let byte_len =
-            usize::try_from(u64::from_le_bytes(prefix)).map_err(|_| LiteError::Storage {
-                detail: format!("spatial segment {name:?} byte length exceeds addressable memory"),
-            })?;
-        let end = 8_usize
-            .checked_add(byte_len)
-            .ok_or_else(|| LiteError::Storage {
-                detail: format!("spatial segment '{name}' length prefix overflows: {byte_len}"),
-            })?;
-        if end > flat.len() {
-            return Err(LiteError::Storage {
-                detail: format!(
-                    "spatial segment '{name}' declared byte_len={byte_len} exceeds \
-                     available data ({} bytes after prefix)",
-                    flat.len() - 8
-                ),
-            });
-        }
-
-        flat.copy_within(8..end, 0);
-        flat.truncate(byte_len);
-        Ok(Some(flat.into_boxed_slice()))
+    async fn open_spatial_segment_in(
+        &self,
+        pin: &PinnedRead,
+        collection: &str,
+        field: &str,
+    ) -> Result<Option<Box<[u8]>>, LiteError> {
+        open_spatial_segment_in_txn(self.pinned_txn(pin)?, collection, field).await
     }
 
     async fn delete_spatial_segment(&self, collection: &str, field: &str) -> Result<(), LiteError> {
@@ -467,6 +418,59 @@ mod tests {
         assert!(
             s.as_spatial_segment_ext().is_some(),
             "PagedbStorage must return Some from as_spatial_segment_ext"
+        );
+    }
+
+    #[tokio::test]
+    async fn spatial_segment_pinned_read_isolates_replace_and_delete() {
+        use crate::storage::pinned_read::SharedPin;
+        use crate::storage::snapshot::SnapshotCore;
+        use crate::storage::snapshot_scope::with_snapshot_scope;
+
+        let s = make_storage().await;
+        s.write_spatial_segment("orders", "loc", b"tree-v1")
+            .await
+            .unwrap();
+        let pin = SharedPin::new(
+            s.begin_snapshot_read(&SnapshotCore::for_tests())
+                .await
+                .unwrap(),
+        );
+        s.write_spatial_segment("orders", "loc", b"tree-v2")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            s.open_spatial_segment_in(&pin, "orders", "loc")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"tree-v1"
+        );
+        let scoped = with_snapshot_scope(
+            SharedPin::clone(&pin),
+            s.open_spatial_segment("orders", "loc"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(scoped.as_ref(), b"tree-v1");
+
+        s.delete_spatial_segment("orders", "loc").await.unwrap();
+        assert_eq!(
+            s.open_spatial_segment_in(&pin, "orders", "loc")
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"tree-v1"
+        );
+        assert!(
+            s.open_spatial_segment("orders", "loc")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

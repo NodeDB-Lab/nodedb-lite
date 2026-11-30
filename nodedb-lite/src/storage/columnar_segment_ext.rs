@@ -24,6 +24,7 @@
 //! Only compiled on non-WASM targets.  WASM stays on the KV blob path.
 
 use crate::error::LiteError;
+use crate::storage::pinned_read::PinnedRead;
 
 /// Extension trait: write, open, and delete columnar segment data backed by
 /// pagedb encrypted segment files.
@@ -67,6 +68,17 @@ pub trait ColumnarSegmentExt: Send + Sync {
         collection: &str,
         segment_id: u32,
     ) -> Result<Option<Box<[u8]>>, LiteError>;
+
+    /// Open a columnar segment through `pin`.
+    async fn open_columnar_segment_in(
+        &self,
+        pin: &PinnedRead,
+        collection: &str,
+        segment_id: u32,
+    ) -> Result<Option<Box<[u8]>>, LiteError> {
+        pin.require_unpinned()?;
+        self.open_columnar_segment(collection, segment_id).await
+    }
 
     /// Delete the columnar segment for `(collection, segment_id)`.
     ///

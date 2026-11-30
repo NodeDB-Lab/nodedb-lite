@@ -13,6 +13,7 @@
 
 use crate::engine::vector::pagedb_backing::PagedbBacking;
 use crate::error::LiteError;
+use crate::storage::pinned_read::PinnedRead;
 
 /// Extension trait: write, open, and delete HNSW vector segments backed by
 /// pagedb encrypted segment files.
@@ -49,6 +50,16 @@ pub trait VectorSegmentExt: Send + Sync {
         &self,
         collection_name: &str,
     ) -> Result<Option<PagedbBacking>, LiteError>;
+
+    /// Open a vector segment through `pin`.
+    async fn open_vector_segment_in(
+        &self,
+        pin: &PinnedRead,
+        collection_name: &str,
+    ) -> Result<Option<PagedbBacking>, LiteError> {
+        pin.require_unpinned()?;
+        self.open_vector_segment(collection_name).await
+    }
 
     /// Delete the vector segment for `collection_name`.
     ///

@@ -11,6 +11,7 @@
 //! Only compiled on non-WASM targets.  WASM stays on the KV blob path.
 
 use crate::error::LiteError;
+use crate::storage::pinned_read::PinnedRead;
 
 /// Extension trait: write, open, and delete array tile segments backed by
 /// pagedb encrypted segment files.
@@ -48,6 +49,17 @@ pub trait ArraySegmentExt: Send + Sync {
         array_name: &str,
         seg_id: u64,
     ) -> Result<Option<Box<[u8]>>, LiteError>;
+
+    /// Open an array segment through `pin`.
+    async fn open_array_segment_in(
+        &self,
+        pin: &PinnedRead,
+        array_name: &str,
+        seg_id: u64,
+    ) -> Result<Option<Box<[u8]>>, LiteError> {
+        pin.require_unpinned()?;
+        self.open_array_segment(array_name, seg_id).await
+    }
 
     /// Delete the array segment for `array_name` / `seg_id`.
     ///

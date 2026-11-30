@@ -3,11 +3,24 @@
 //! `ArraySegmentExt` over pagedb segments.
 
 use async_trait::async_trait;
-use pagedb::PagedbError;
 use pagedb::vfs::Vfs;
+use pagedb::{PagedbError, ReadTxn};
 
 use crate::error::LiteError;
+use crate::storage::pagedb_storage::engine::ReadSlot;
+use crate::storage::pagedb_storage::segment_ext::read::open_length_prefixed_segment;
 use crate::storage::pagedb_storage::types::PagedbStorage;
+use crate::storage::pinned_read::PinnedRead;
+
+async fn open_array_segment_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    array_name: &str,
+    seg_id: u64,
+) -> Result<Option<Box<[u8]>>, LiteError> {
+    let segment_name = format!("arr/tile/{array_name}/{seg_id}");
+    let label = format!("{array_name}/{seg_id}");
+    open_length_prefixed_segment(txn, &segment_name, "array", &label).await
+}
 
 #[async_trait]
 impl<V: Vfs + Clone + Send + Sync + 'static> crate::storage::array_segment_ext::ArraySegmentExt
@@ -67,78 +80,18 @@ where
         array_name: &str,
         seg_id: u64,
     ) -> Result<Option<Box<[u8]>>, LiteError> {
-        let segment_name = format!("arr/tile/{array_name}/{seg_id}");
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        open_array_segment_in_txn(txn, array_name, seg_id).await
+    }
 
-        let reader = match txn.open_segment(&segment_name).await {
-            Ok(r) => r,
-            Err(PagedbError::NotFound) => return Ok(None),
-            Err(e) => return Err(LiteError::from(e)),
-        };
-
-        // Read all data pages and concatenate into a flat byte buffer.
-        let meta_page_count = reader.meta().page_count;
-        let index_pages = u64::from(reader.index_page_count());
-        let data_page_count = meta_page_count
-            .checked_sub(2 + index_pages)
-            .ok_or_else(|| LiteError::Storage {
-                detail: format!(
-                    "array segment page_count={meta_page_count} too small \
-                     (index_pages={index_pages})"
-                ),
-            })?;
-
-        if data_page_count == 0 {
-            return Ok(Some(Box::default()));
-        }
-
-        let count_u32 = u32::try_from(data_page_count).map_err(|_| LiteError::Storage {
-            detail: format!("array segment has too many data pages: {data_page_count}"),
-        })?;
-
-        let pages = reader
-            .read_range(1, count_u32)
-            .await
-            .map_err(|e| LiteError::Storage {
-                detail: format!("pagedb array segment read_range failed: {e}"),
-            })?;
-
-        let total: usize = pages.iter().map(|p| p.len()).sum();
-        let mut flat = Vec::with_capacity(total);
-        for page in pages {
-            flat.extend_from_slice(&page);
-        }
-
-        // Strip the 8-byte length prefix written by `write_array_segment`.
-        if flat.len() < 8 {
-            return Err(LiteError::Storage {
-                detail: format!(
-                    "array segment {array_name}/{seg_id} too small to contain length prefix: \
-                     {} bytes",
-                    flat.len()
-                ),
-            });
-        }
-        let byte_len = u64::from_le_bytes(flat[..8].try_into().expect("8-byte slice")) as usize;
-        let end = 8_usize
-            .checked_add(byte_len)
-            .ok_or_else(|| LiteError::Storage {
-                detail: format!(
-                    "array segment {array_name}/{seg_id} length prefix overflows: {byte_len}"
-                ),
-            })?;
-        if end > flat.len() {
-            return Err(LiteError::Storage {
-                detail: format!(
-                    "array segment {array_name}/{seg_id} declared byte_len={byte_len} \
-                     exceeds available data ({} bytes after prefix)",
-                    flat.len() - 8
-                ),
-            });
-        }
-        let segment_bytes = flat[8..end].to_vec();
-
-        Ok(Some(segment_bytes.into_boxed_slice()))
+    async fn open_array_segment_in(
+        &self,
+        pin: &PinnedRead,
+        array_name: &str,
+        seg_id: u64,
+    ) -> Result<Option<Box<[u8]>>, LiteError> {
+        open_array_segment_in_txn(self.pinned_txn(pin)?, array_name, seg_id).await
     }
 
     async fn delete_array_segment(&self, array_name: &str, seg_id: u64) -> Result<(), LiteError> {
@@ -150,5 +103,53 @@ where
             Err(e) => return Err(LiteError::from(e)),
         }
         txn.commit().await.map(|_| ()).map_err(LiteError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::storage::array_segment_ext::ArraySegmentExt;
+    use crate::storage::engine::StorageEngine;
+    use crate::storage::pagedb_storage::PagedbStorage;
+    use crate::storage::pinned_read::SharedPin;
+    use crate::storage::snapshot::SnapshotCore;
+    use crate::storage::snapshot_scope::with_snapshot_scope;
+    use pagedb::vfs::memory::MemVfs;
+
+    #[tokio::test]
+    async fn array_segment_pinned_read_isolates_replace_and_delete() {
+        let s = PagedbStorage::<MemVfs>::open_in_memory().await.unwrap();
+        s.write_array_segment("grid", 7, b"tile-v1").await.unwrap();
+        let pin = SharedPin::new(
+            s.begin_snapshot_read(&SnapshotCore::for_tests())
+                .await
+                .unwrap(),
+        );
+        s.write_array_segment("grid", 7, b"tile-v2").await.unwrap();
+
+        assert_eq!(
+            s.open_array_segment_in(&pin, "grid", 7)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"tile-v1"
+        );
+        let scoped = with_snapshot_scope(SharedPin::clone(&pin), s.open_array_segment("grid", 7))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.as_ref(), b"tile-v1");
+
+        s.delete_array_segment("grid", 7).await.unwrap();
+        assert_eq!(
+            s.open_array_segment_in(&pin, "grid", 7)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"tile-v1"
+        );
+        assert!(s.open_array_segment("grid", 7).await.unwrap().is_none());
     }
 }

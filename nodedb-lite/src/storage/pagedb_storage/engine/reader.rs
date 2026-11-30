@@ -11,7 +11,7 @@ use crate::storage::pinned_read::SharedPin;
 use crate::storage::snapshot_scope::scoped_pin;
 
 /// Holds the reader [`PagedbStorage::row_reader`] hands out, for one read.
-pub(super) struct ReadSlot<'db, V: Vfs + Clone> {
+pub(crate) struct ReadSlot<'db, V: Vfs + Clone> {
     scope: Option<SharedPin>,
     fresh: Option<ReadTxn<'db, V>>,
 }
@@ -32,7 +32,7 @@ impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     /// Otherwise it is a fresh reader, which observes completed publication.
     /// Pagedb refuses a fresh reader when a header outcome or durable publication is uncertain.
     /// That keeps reads in receipt order.
-    pub(super) async fn row_reader<'s, 'db>(
+    pub(crate) async fn row_reader<'s, 'db>(
         &'db self,
         slot: &'s mut ReadSlot<'db, V>,
     ) -> Result<&'s ReadTxn<'db, V>, LiteError> {
