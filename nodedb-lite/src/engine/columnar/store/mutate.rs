@@ -5,12 +5,14 @@
 //! These writes derive no R-tree entry and no vector node. A user
 //! collection writes through `columnar_ops::writes`, which derives both.
 
+#[cfg(test)]
 use super::segments::columnar_err_to_lite;
 use super::state::ColumnarEngine;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
+#[cfg(test)]
 use nodedb_types::columnar::ColumnarProfile;
 use nodedb_types::value::Value;
 
@@ -81,6 +83,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     /// End the current row of each key in `keys` at `stamp`, under `permit`
     /// when one is given. The caller draws `stamp` under that admission.
     /// Derived index entries stay.
+    #[cfg(test)]
     pub(crate) async fn delete_durable_batch_admitted(
         &self,
         collection: &str,
