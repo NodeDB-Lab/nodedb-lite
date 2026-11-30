@@ -23,10 +23,11 @@ use nodedb_sql::SqlError;
 use nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full;
 use nodedb_sql::planner::declared_type_coerce::coerce_write_literal;
 use nodedb_sql::planner::defaults::{CompiledDefault, default_value_to_sql};
-use nodedb_types::columnar::{ColumnType, ColumnTypeParseError};
+use nodedb_sql::types::ColumnInfo;
+use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnTypeParseError};
 
 use crate::error::LiteError;
-use crate::query::catalog_columns::declared_column_info;
+use crate::query::catalog_columns::{column_info_from_def, declared_column_info};
 use crate::query::generated_columns::{GeneratedColumn, GeneratedColumns};
 
 /// Refuse a schemaless column list that declares a bad typmod, a bad
@@ -75,6 +76,17 @@ fn refuse_crdt_generated(crdt: bool, column: &str) -> Result<(), LiteError> {
     })
 }
 
+/// Map a declared column-type parse failure onto its wire error class:
+/// `22023` (`DATA_EXCEPTION`) for an out-of-range `DECIMAL` typmod and
+/// `42601` (`BAD_REQUEST`) for every other invalid declaration.
+pub(super) fn column_type_parse_error(column: &str, error: ColumnTypeParseError) -> LiteError {
+    let detail = format!("column '{column}': {error}");
+    match error {
+        ColumnTypeParseError::InvalidDecimalTypmod(_) => LiteError::DataException { detail },
+        _ => LiteError::BadRequest { detail },
+    }
+}
+
 /// Refuse a `DECIMAL` or `NUMERIC` type text whose typmod is invalid.
 ///
 /// Every other parse error passes: a schemaless column can name a type the
@@ -83,28 +95,28 @@ fn check_declared_typmod(column: &str, type_text: &str) -> Result<(), LiteError>
     let Err(error) = ColumnType::parse_declared_type(type_text) else {
         return Ok(());
     };
-    let detail = format!("column '{column}': {error}");
     match error {
-        ColumnTypeParseError::InvalidDecimalTypmod(_) => Err(LiteError::DataException { detail }),
-        ColumnTypeParseError::InvalidDecimalParams(_) => Err(LiteError::BadRequest { detail }),
+        ColumnTypeParseError::InvalidDecimalTypmod(_)
+        | ColumnTypeParseError::InvalidDecimalParams(_) => {
+            Err(column_type_parse_error(column, error))
+        }
         _ => Ok(()),
     }
 }
 
-/// Refuse the `DEFAULT` a type text declares when it cannot produce a value
-/// the column holds.
+/// Check `expr`, the `DEFAULT` expression declared on `column`, against `info`.
 ///
 /// The expression is classified and parsed, never evaluated, so a
 /// `DEFAULT nextval('s')` never advances its sequence here. A literal is
 /// coerced and range-checked as an INSERT coerces the same literal. The
 /// primary key keeps its literal as written, so its literal passes as is.
-fn check_column_default(column: &str, type_text: &str) -> Result<(), LiteError> {
-    let (_, primary_key, _, default) = parse_column_type_str_full(type_text);
-    let Some(expr) = default else {
-        return Ok(());
-    };
+pub(super) fn check_column_default_expr(
+    column: &str,
+    info: &ColumnInfo,
+    expr: &str,
+) -> Result<(), LiteError> {
     let compiled =
-        CompiledDefault::declare(column, &expr).map_err(|error| default_error(column, error))?;
+        CompiledDefault::declare(column, expr).map_err(|error| default_error(column, error))?;
     if let Some(referenced) = compiled.referenced_columns().first() {
         return Err(LiteError::Unsupported {
             detail: format!(
@@ -116,13 +128,32 @@ fn check_column_default(column: &str, type_text: &str) -> Result<(), LiteError> 
     let Some(literal) = compiled.literal() else {
         return Ok(());
     };
-    let mut info = declared_column_info(column, type_text);
-    info.is_primary_key = primary_key;
     let value = default_value_to_sql(column, literal.clone())
         .map_err(|error| default_error(column, error))?;
-    coerce_write_literal(&info, value)
+    coerce_write_literal(info, value)
         .map(|_| ())
         .map_err(|error| default_error(column, error))
+}
+
+/// Check the `DEFAULT` expression on a typed [`ColumnDef`], if one is declared.
+pub(super) fn check_typed_column_default(column: &ColumnDef) -> Result<(), LiteError> {
+    let Some(expr) = column.default.as_deref() else {
+        return Ok(());
+    };
+    let info = column_info_from_def(column);
+    check_column_default_expr(&column.name, &info, expr)
+}
+
+/// Refuse the `DEFAULT` a type text declares when it cannot produce a value
+/// the column holds.
+fn check_column_default(column: &str, type_text: &str) -> Result<(), LiteError> {
+    let (_, primary_key, _, default) = parse_column_type_str_full(type_text);
+    let Some(expr) = default else {
+        return Ok(());
+    };
+    let mut info = declared_column_info(column, type_text);
+    info.is_primary_key = primary_key;
+    check_column_default_expr(column, &info, &expr)
 }
 
 /// The error a refused `DEFAULT` on `column` raises, in the class of its
@@ -151,12 +182,17 @@ fn default_error(column: &str, error: SqlError) -> LiteError {
         SqlError::FeatureNotSupported { .. } | SqlError::SequencePerRowUnsupported { .. } => {
             LiteError::Unsupported { detail }
         }
+        SqlError::RecursionDepthExceeded { .. } => LiteError::ProgramLimitExceeded { detail },
         SqlError::Parse { .. }
         | SqlError::Arity { .. }
         | SqlError::Unsupported { .. }
         | SqlError::UnevaluableDefault { .. }
         | SqlError::SetvalInColumnDefault { .. }
-        | SqlError::InvalidFunction { .. } => LiteError::BadRequest { detail },
+        | SqlError::InvalidFunction { .. }
+        | SqlError::InvalidLimitValue { .. }
+        | SqlError::InvalidIdentifier { .. }
+        | SqlError::ReservedIdentifier { .. }
+        | SqlError::MissingField { .. } => LiteError::BadRequest { detail },
         // A planner error a DEFAULT declaration does not raise keeps the
         // class every planner error of its kind has.
         other => LiteError::from(other),

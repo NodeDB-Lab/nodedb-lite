@@ -111,6 +111,39 @@ pub(super) fn parse_default_expr(s: &str, find_keyword_start: fn(&str) -> usize)
     }
 }
 
+/// Find the byte index of the closing `)` matching the `(` at `open_paren`,
+/// ignoring parentheses inside single-quoted SQL literals.
+fn matching_paren_end(s: &str, open_paren: usize) -> Option<usize> {
+    let rel_end = walk_outside_quotes(&s[open_paren..], |pos, b, depth| {
+        if b == b')' && *depth == 1 {
+            ControlFlow::Break(pos)
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+    Some(open_paren + rel_end)
+}
+
+/// Extract the substring inside the first top-level `(...)` in `sql`, ignoring
+/// parentheses inside single-quoted SQL literals.
+pub(super) fn extract_paren_body<'a>(
+    sql: &'a str,
+    missing_err: &str,
+) -> Result<&'a str, LiteError> {
+    let paren_start = walk_outside_quotes(sql, |i, b, _| {
+        if b == b'(' {
+            ControlFlow::Break(i)
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .ok_or_else(|| LiteError::Query(missing_err.into()))?;
+
+    let paren_end = matching_paren_end(sql, paren_start)
+        .ok_or_else(|| LiteError::Query("unmatched parenthesis".into()))?;
+    Ok(&sql[paren_start + 1..paren_end])
+}
+
 /// Find the byte length of `GENERATED [ALWAYS] AS (...)` starting at index 0.
 pub(super) fn find_generated_span(s: &str) -> Result<usize, LiteError> {
     let bytes = s.as_bytes();
@@ -119,7 +152,7 @@ pub(super) fn find_generated_span(s: &str) -> Result<usize, LiteError> {
         i += 1;
     }
     if keyword_matches_at(s, i, "ALWAYS") {
-        i += 6;
+        i += "ALWAYS".len();
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -132,29 +165,23 @@ pub(super) fn find_generated_span(s: &str) -> Result<usize, LiteError> {
             .get(i + 2)
             .is_some_and(|b| b.is_ascii_whitespace() || *b == b'('))
     {
-        return Err(LiteError::Query(format!(
-            "malformed GENERATED clause near '{s}'"
-        )));
+        return Err(LiteError::BadRequest {
+            detail: format!("malformed GENERATED clause near '{s}'"),
+        });
     }
     i += 2;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
     if bytes.get(i) != Some(&b'(') {
-        return Err(LiteError::Query(format!(
-            "expected '(' after GENERATED AS near '{s}'"
-        )));
+        return Err(LiteError::BadRequest {
+            detail: format!("expected '(' after GENERATED AS near '{s}'"),
+        });
     }
-    let open_paren = i;
-    let rel_end = walk_outside_quotes(&s[open_paren..], |pos, b, depth| {
-        if b == b')' && *depth == 1 {
-            ControlFlow::Break(pos)
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
-    .ok_or_else(|| LiteError::Query("unmatched parenthesis in GENERATED clause".into()))?;
-    Ok(open_paren + rel_end + 1)
+    let paren_end = matching_paren_end(s, i).ok_or_else(|| LiteError::BadRequest {
+        detail: "unmatched parenthesis in GENERATED clause".into(),
+    })?;
+    Ok(paren_end + 1)
 }
 
 /// Validate tokens following the closing `)` of a `GENERATED ... (...)` clause.
@@ -166,9 +193,11 @@ pub(super) fn validate_generated_trailing(trailing: &str) -> Result<(), LiteErro
     while let Some(tok) = tokens.next() {
         if tok.eq_ignore_ascii_case("STORED") || tok.eq_ignore_ascii_case("VIRTUAL") {
             if seen_kind {
-                return Err(LiteError::Query(format!(
-                    "duplicate or conflicting generated column storage modifier near '{tok}'"
-                )));
+                return Err(LiteError::BadRequest {
+                    detail: format!(
+                        "duplicate or conflicting generated column storage modifier near '{tok}'"
+                    ),
+                });
             }
             seen_kind = true;
         } else if tok.eq_ignore_ascii_case("NOT")
@@ -177,9 +206,9 @@ pub(super) fn validate_generated_trailing(trailing: &str) -> Result<(), LiteErro
                 .is_some_and(|next| next.eq_ignore_ascii_case("NULL"))
         {
             if seen_not_null {
-                return Err(LiteError::Query(
-                    "duplicate NOT NULL modifier on generated column".into(),
-                ));
+                return Err(LiteError::BadRequest {
+                    detail: "duplicate NOT NULL modifier on generated column".into(),
+                });
             }
             seen_not_null = true;
             tokens.next();
@@ -189,16 +218,16 @@ pub(super) fn validate_generated_trailing(trailing: &str) -> Result<(), LiteErro
                 .is_some_and(|next| next.eq_ignore_ascii_case("KEY"))
         {
             if seen_pk {
-                return Err(LiteError::Query(
-                    "duplicate PRIMARY KEY modifier on generated column".into(),
-                ));
+                return Err(LiteError::BadRequest {
+                    detail: "duplicate PRIMARY KEY modifier on generated column".into(),
+                });
             }
             seen_pk = true;
             tokens.next();
         } else {
-            return Err(LiteError::Query(format!(
-                "unexpected token '{tok}' after GENERATED clause"
-            )));
+            return Err(LiteError::BadRequest {
+                detail: format!("unexpected token '{tok}' after GENERATED clause"),
+            });
         }
     }
     Ok(())

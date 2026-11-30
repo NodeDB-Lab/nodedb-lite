@@ -117,7 +117,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 ///
 /// If no column definitions are provided, defaults to:
 ///   `time TIMESTAMP NOT NULL, value FLOAT64`
-fn parse_timeseries_create(
+pub(super) fn parse_timeseries_create(
     sql: &str,
 ) -> Result<(String, ColumnarSchema, String, Vec<String>), LiteError> {
     let normalized = normalized_timeseries_sql(sql);
@@ -185,31 +185,10 @@ fn default_timeseries_columns() -> Vec<ColumnDef> {
 
 /// Parse column definitions from the CREATE TIMESERIES statement.
 fn parse_ts_columns(sql: &str) -> Result<Vec<ColumnDef>, LiteError> {
+    use super::column_lex::extract_paren_body;
     use super::parser::{parse_column_def, split_top_level_commas};
 
-    let paren_start = sql
-        .find('(')
-        .ok_or(LiteError::Query("expected column definitions".into()))?;
-
-    // Find matching close paren.
-    let mut depth = 0;
-    let mut paren_end = None;
-    for (i, b) in sql.bytes().enumerate().skip(paren_start) {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    paren_end = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let paren_end = paren_end.ok_or(LiteError::Query("unmatched parenthesis".into()))?;
-
-    let col_defs_str = &sql[paren_start + 1..paren_end];
+    let col_defs_str = extract_paren_body(sql, "expected column definitions")?;
     let parts = split_top_level_commas(col_defs_str);
 
     let mut columns = Vec::new();

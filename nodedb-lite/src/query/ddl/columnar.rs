@@ -28,8 +28,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         // Preserve declarations while resolving the collection identity.
         let mut columnar_schema =
-            nodedb_types::columnar::ColumnarSchema::new(with_columnar_identity(columns))
-                .map_err(|e| LiteError::Query(e.to_string()))?;
+            nodedb_types::columnar::ColumnarSchema::new(with_columnar_identity(columns))?;
 
         // Determine profile from SQL (plain by default).
         let upper = sql.to_uppercase();

@@ -286,3 +286,88 @@ fn strict_create_rejects_unknown_dep_and_cycle_accepts_out_of_order() {
     assert!(schema.columns[1].generated_expr.is_some());
     assert!(schema.columns[2].generated_expr.is_some());
 }
+
+// -- Typmod & DEFAULT gate error-class tests --
+
+#[test]
+fn typed_column_def_gates_return_origin_error_codes() {
+    use nodedb_types::error::{ErrorCode, NodeDbError};
+
+    let refusal = |def: &str| NodeDbError::from(parse_column_def(def).expect_err(def));
+
+    for def in [
+        "v DECIMAL(1001,0)",
+        "v NUMERIC(5,6)",
+        "v DECIMAL(29,0) NOT NULL",
+    ] {
+        let err = refusal(def);
+        assert_eq!(err.code(), ErrorCode::DATA_EXCEPTION, "{def}: {err}");
+    }
+
+    for def in [
+        "v DECIMAL(a,2)",
+        "v DATETIME",
+        "v VECTOR(0)",
+        "v VARCHAR(0)",
+        "v INT DEFAULT",
+        "v INT DEFAULT NOT NULL",
+        "v INT GENERATED ALWAYS AS (n +)",
+    ] {
+        let err = refusal(def);
+        assert_eq!(err.code(), ErrorCode::BAD_REQUEST, "{def}: {err}");
+    }
+
+    assert_eq!(
+        refusal("v SMALLINT DEFAULT 999999").code(),
+        ErrorCode::OVERFLOW
+    );
+    assert_eq!(
+        refusal("v TIMESTAMP DEFAULT 'not a date'").code(),
+        ErrorCode::DATATYPE_MISMATCH
+    );
+    assert_eq!(
+        refusal("v INT DEFAULT 'abc'").code(),
+        ErrorCode::INVALID_TEXT_REPRESENTATION
+    );
+    assert_eq!(
+        refusal("v TEXT DEFAULT no_such_fn('x')").code(),
+        ErrorCode::UNDEFINED_FUNCTION
+    );
+    assert_eq!(
+        refusal("v TEXT DEFAULT LOWER(other)").code(),
+        ErrorCode::SQL_NOT_ENABLED
+    );
+
+    let pk_lit = parse_column_def("id INT PRIMARY KEY DEFAULT 'k'")
+        .expect("primary key literal keeps its literal");
+    assert_eq!(pk_lit.default.as_deref(), Some("'k'"));
+}
+
+#[test]
+fn duplicate_column_in_strict_schema_is_bad_request() {
+    use nodedb_types::error::{ErrorCode, NodeDbError};
+
+    let err = NodeDbError::from(
+        parse_strict_create_sql(
+            "CREATE COLLECTION dup (id BIGINT PRIMARY KEY, x INT, x TEXT) WITH storage = 'strict'",
+        )
+        .expect_err("duplicate column"),
+    );
+    assert_eq!(err.code(), ErrorCode::BAD_REQUEST, "{err}");
+}
+
+#[test]
+fn timeseries_quoted_paren_in_default_does_not_close_columns() {
+    let sql = "CREATE TIMESERIES COLLECTION metrics (
+        ts TIMESTAMP NOT NULL,
+        note TEXT DEFAULT 'a)b',
+        val FLOAT64
+    ) PARTITION BY TIME(1d)";
+    let (name, schema, interval, _) =
+        super::timeseries::parse_timeseries_create(sql).expect("parse timeseries");
+    assert_eq!(name, "metrics");
+    assert_eq!(interval, "1d");
+    assert_eq!(schema.columns.len(), 3);
+    assert_eq!(schema.columns[1].name, "note");
+    assert_eq!(schema.columns[1].default.as_deref(), Some("'a)b'"));
+}

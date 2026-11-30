@@ -6,6 +6,20 @@
 use nodedb_sql::types::*;
 use nodedb_types::columnar::{ColumnarSchema, FloatWidth, IntWidth, StrictSchema};
 
+/// Build column metadata for one typed [`ColumnDef`].
+pub(super) fn column_info_from_def(c: &nodedb_types::columnar::ColumnDef) -> ColumnInfo {
+    ColumnInfo {
+        name: c.name.clone(),
+        data_type: convert_column_type(&c.column_type),
+        nullable: c.nullable,
+        is_primary_key: c.primary_key,
+        default: c.default.clone(),
+        raw_type: None,
+        int_width: c.int_width,
+        float_width: c.float_width,
+    }
+}
+
 /// Build column metadata + primary key from a slice of `ColumnDef`.
 ///
 /// Shared by `StrictSchema`/`KvConfig::schema` and `ColumnarSchema`, which
@@ -18,19 +32,7 @@ use nodedb_types::columnar::{ColumnarSchema, FloatWidth, IntWidth, StrictSchema}
 pub(super) fn columns_from_column_defs(
     columns: &[nodedb_types::columnar::ColumnDef],
 ) -> (Vec<ColumnInfo>, Option<String>) {
-    let cols = columns
-        .iter()
-        .map(|c| ColumnInfo {
-            name: c.name.clone(),
-            data_type: convert_column_type(&c.column_type),
-            nullable: c.nullable,
-            is_primary_key: c.primary_key,
-            default: c.default.clone(),
-            raw_type: None,
-            int_width: c.int_width,
-            float_width: c.float_width,
-        })
-        .collect();
+    let cols = columns.iter().map(column_info_from_def).collect();
     let pk = columns
         .iter()
         .find(|c| c.primary_key)

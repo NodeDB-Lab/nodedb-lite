@@ -7,8 +7,8 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 
 use super::column_lex::{
-    contains_keyword_pair, find_any_keyword_outside, find_generated_span, find_keyword_outside,
-    parse_default_expr, validate_generated_trailing, walk_outside_quotes,
+    contains_keyword_pair, extract_paren_body, find_any_keyword_outside, find_generated_span,
+    find_keyword_outside, parse_default_expr, validate_generated_trailing, walk_outside_quotes,
 };
 
 /// Parse `CREATE COLLECTION <name> (<col_defs>) WITH storage = 'strict'`.
@@ -41,11 +41,10 @@ fn strict_schema(
         );
     }
     let schema = if bitemporal {
-        StrictSchema::new_bitemporal(columns)
+        StrictSchema::new_bitemporal(columns)?
     } else {
-        StrictSchema::new(columns)
-    }
-    .map_err(|error| LiteError::Query(error.to_string()))?;
+        StrictSchema::new(columns)?
+    };
     crate::query::generated_columns::GeneratedColumns::from_columns(&schema.columns)?;
     Ok(schema)
 }
@@ -80,28 +79,7 @@ fn parse_create_columns(
 pub(super) fn parse_columns(
     sql: &str,
 ) -> Result<Vec<nodedb_types::columnar::ColumnDef>, LiteError> {
-    // Extract column definitions between parentheses outside single-quoted literals.
-    let paren_start = walk_outside_quotes(sql, |i, b, _| {
-        if b == b'(' {
-            std::ops::ControlFlow::Break(i)
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    })
-    .ok_or_else(|| LiteError::Query("expected column definitions in parentheses".into()))?;
-
-    // Find the matching closing paren (handle nested parens and '...' literals with '' escapes).
-    let rel_end = walk_outside_quotes(&sql[paren_start..], |i, b, depth| {
-        if b == b')' && *depth == 1 {
-            std::ops::ControlFlow::Break(i)
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    })
-    .ok_or_else(|| LiteError::Query("unmatched parenthesis".into()))?;
-    let paren_end = paren_start + rel_end;
-
-    let col_defs_str = &sql[paren_start + 1..paren_end];
+    let col_defs_str = extract_paren_body(sql, "expected column definitions in parentheses")?;
 
     // Split by comma, respecting parentheses and single-quoted string literals.
     let col_parts = split_top_level_commas(col_defs_str);
@@ -163,40 +141,42 @@ pub(crate) fn parse_column_def(s: &str) -> Result<nodedb_types::columnar::Column
         .collect::<Vec<_>>()
         .join(" ");
 
-    let column_type: ColumnType =
-        type_str
-            .parse()
-            .map_err(|e: nodedb_types::columnar::ColumnTypeParseError| {
-                LiteError::Query(e.to_string())
-            })?;
+    let column_type: ColumnType = type_str
+        .parse()
+        .map_err(|e| super::schemaless_columns::column_type_parse_error(&name, e))?;
 
     let suffix = after_name[type_end..].trim_start();
-    let (generated_clause, stripped) =
-        if let Some(gen_pos) = find_keyword_outside(suffix, "GENERATED") {
-            let gen_tail = &suffix[gen_pos..];
-            let clause = nodedb_sql::ddl_ast::collection_type::parse_generated_clause(gen_tail)
-                .map_err(|e| LiteError::Query(e.to_string()))?
-                .ok_or_else(|| {
-                    LiteError::Query(format!("malformed GENERATED clause in column '{name}'"))
-                })?;
-            let span_len = find_generated_span(gen_tail)?;
-            let before = &suffix[..gen_pos];
-            if find_any_keyword_outside(before, &["STORED", "VIRTUAL"]).is_some() {
-                return Err(LiteError::Query(format!(
+    let (generated_clause, stripped) = if let Some(gen_pos) =
+        find_keyword_outside(suffix, "GENERATED")
+    {
+        let gen_tail = &suffix[gen_pos..];
+        let clause = nodedb_sql::ddl_ast::collection_type::parse_generated_clause(gen_tail)
+            .map_err(|e| LiteError::BadRequest {
+                detail: e.to_string(),
+            })?
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("malformed GENERATED clause in column '{name}'"),
+            })?;
+        let span_len = find_generated_span(gen_tail)?;
+        let before = &suffix[..gen_pos];
+        if find_any_keyword_outside(before, &["STORED", "VIRTUAL"]).is_some() {
+            return Err(LiteError::BadRequest {
+                detail: format!(
                     "STORED/VIRTUAL must follow the GENERATED expression in column '{name}'"
-                )));
-            }
-            let trailing = gen_tail[span_len..].trim();
-            validate_generated_trailing(trailing)?;
-            (Some(clause), Cow::Owned(format!("{before} {trailing}")))
-        } else {
-            if find_any_keyword_outside(suffix, &["STORED", "VIRTUAL"]).is_some() {
-                return Err(LiteError::Query(format!(
-                    "STORED/VIRTUAL requires a GENERATED clause in column '{name}'"
-                )));
-            }
-            (None, Cow::Borrowed(suffix))
-        };
+                ),
+            });
+        }
+        let trailing = gen_tail[span_len..].trim();
+        validate_generated_trailing(trailing)?;
+        (Some(clause), Cow::Owned(format!("{before} {trailing}")))
+    } else {
+        if find_any_keyword_outside(suffix, &["STORED", "VIRTUAL"]).is_some() {
+            return Err(LiteError::BadRequest {
+                detail: format!("STORED/VIRTUAL requires a GENERATED clause in column '{name}'"),
+            });
+        }
+        (None, Cow::Borrowed(suffix))
+    };
 
     let is_not_null = contains_keyword_pair(&stripped, "NOT", "NULL");
     let is_pk = contains_keyword_pair(&stripped, "PRIMARY", "KEY");
@@ -205,19 +185,25 @@ pub(crate) fn parse_column_def(s: &str) -> Result<nodedb_types::columnar::Column
 
     if let Some(clause) = generated_clause {
         if is_pk {
-            return Err(LiteError::Query(format!(
-                "generated column '{name}' cannot be PRIMARY KEY"
-            )));
+            return Err(LiteError::BadRequest {
+                detail: format!("generated column '{name}' cannot be PRIMARY KEY"),
+            });
         }
         if has_default {
-            return Err(LiteError::Query(format!(
-                "generated column '{name}' cannot have a DEFAULT value"
-            )));
+            return Err(LiteError::BadRequest {
+                detail: format!("generated column '{name}' cannot have a DEFAULT value"),
+            });
         }
         let mut col = ColumnDef::nullable(name, column_type).with_declared_width(&type_str);
         col.generated_expr = Some(clause.expr_json);
         col.generated_deps = clause.deps;
         return Ok(col);
+    }
+
+    if has_default && default.is_none() {
+        return Err(LiteError::BadRequest {
+            detail: format!("column '{name}': DEFAULT requires an expression"),
+        });
     }
 
     let nullable = !is_not_null && !is_pk;
@@ -234,6 +220,8 @@ pub(crate) fn parse_column_def(s: &str) -> Result<nodedb_types::columnar::Column
     if let Some(d) = default {
         col = col.with_default(d);
     }
+
+    super::schemaless_columns::check_typed_column_default(&col)?;
 
     Ok(col)
 }
