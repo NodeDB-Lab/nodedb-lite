@@ -48,6 +48,11 @@ pub(super) fn check_schemaless_columns(
     let mut generated = Vec::new();
     for (column, type_text) in columns {
         if let Some(clause) = GeneratedColumn::from_type_text(column, type_text)? {
+            if super::column_lex::contains_keyword_pair(type_text, "PRIMARY", "KEY") {
+                return Err(LiteError::BadRequest {
+                    detail: format!("generated column '{column}' cannot be PRIMARY KEY"),
+                });
+            }
             refuse_crdt_generated(crdt, column)?;
             generated.push(clause);
         }
@@ -284,5 +289,17 @@ mod tests {
     fn the_key_default_keeps_its_literal() {
         check_schemaless_columns(&declared("id", "INT PRIMARY KEY DEFAULT 'k'"), false)
             .expect("the key literal is not re-typed");
+    }
+
+    #[test]
+    fn a_generated_column_cannot_be_primary_key() {
+        for type_text in [
+            "INT PRIMARY KEY GENERATED ALWAYS AS (n * 2)",
+            "INT GENERATED ALWAYS AS (n * 2) PRIMARY KEY",
+        ] {
+            let error = refusal("g", type_text);
+            assert_eq!(error.code(), ErrorCode::BAD_REQUEST, "{type_text}");
+            assert!(error.message().contains("PRIMARY KEY"), "{error}");
+        }
     }
 }
