@@ -41,7 +41,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .await
                 .map_err(|e| LiteError::Query(e.to_string()))?;
 
-            self.register_document_collection(name, true, columns)
+            self.register_document_collection(name, true, crdt, columns)
                 .await?;
 
             Ok(QueryResult {
@@ -79,7 +79,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
-            self.register_document_collection(name, false, columns)
+            self.register_document_collection(name, false, crdt, columns)
                 .await?;
 
             Ok(QueryResult {
@@ -169,6 +169,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         name: &str,
         bitemporal: bool,
+        crdt: bool,
         columns: &[(String, String)],
     ) -> Result<(), LiteError> {
         // Persist `CollectionMeta` under `collection:{name}` in `Namespace::Meta`,
@@ -189,7 +190,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             config_json: None,
             descriptor_json: None,
             bitemporal,
-            crdt: false,
+            crdt,
         };
         let key = format!("collection:{name}");
         let bytes =

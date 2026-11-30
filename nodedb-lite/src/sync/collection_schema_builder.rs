@@ -207,6 +207,18 @@ mod tests {
     }
 
     #[test]
+    fn synthesized_descriptor_preserves_crdt_flag() {
+        let mut meta = base_meta("document");
+        meta.crdt = true;
+        let out = descriptor_from_meta(&meta, 1).expect("document should synthesize");
+        assert!(out.crdt);
+
+        let plain = base_meta("document");
+        let plain_out = descriptor_from_meta(&plain, 1).expect("document should synthesize");
+        assert!(!plain_out.crdt);
+    }
+
+    #[test]
     fn document_synthesizes_schemaless() {
         let mut meta = base_meta("document");
         meta.fields = vec![

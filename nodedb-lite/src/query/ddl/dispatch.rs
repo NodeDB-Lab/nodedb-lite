@@ -43,14 +43,13 @@ struct CreateClauses<'a> {
 /// two into `engine` and leaves the third among the options.
 fn requested_engine(engine: Option<&str>, options: &[(String, String)]) -> Option<String> {
     engine
-        .map(|e| e.to_ascii_lowercase())
         .or_else(|| {
             options
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case("storage"))
-                .map(|(_, value)| value.to_ascii_lowercase())
+                .map(|(_, value)| value.as_str())
         })
-        .map(|value| value.trim_matches(['\'', '"']).to_string())
+        .map(|value| value.trim_matches(['\'', '"']).to_ascii_lowercase())
 }
 
 /// Whether the statement carries `bitemporal=true`, as a flag or an option.
@@ -64,11 +63,36 @@ pub(super) fn wants_bitemporal(options: &[(String, String)], flags: &[String]) -
     })
 }
 
-/// Whether the statement carries the `crdt=true` option.
-fn wants_crdt(options: &[(String, String)]) -> bool {
-    options.iter().any(|(key, value)| {
-        key.eq_ignore_ascii_case("crdt")
-            && value.trim_matches(['\'', '"']).eq_ignore_ascii_case("true")
+/// Whether the statement carries `crdt=true`, validating every `crdt` option.
+fn wants_crdt(options: &[(String, String)]) -> Result<bool, LiteError> {
+    let mut enabled = false;
+    for (key, value) in options {
+        if !key.eq_ignore_ascii_case("crdt") {
+            continue;
+        }
+        let trimmed = value.trim().trim_matches(['\'', '"']).trim();
+        if trimmed.eq_ignore_ascii_case("true") {
+            enabled = true;
+        } else if trimmed.eq_ignore_ascii_case("false") {
+            enabled = false;
+        } else {
+            return Err(LiteError::BadRequest {
+                detail: format!("invalid crdt option '{value}': expected 'true' or 'false'"),
+            });
+        }
+    }
+    Ok(enabled)
+}
+
+/// Refuse `WITH (crdt=true)` on non-schemaless engines.
+fn refuse_crdt_on_engine(crdt: bool, engine: &str, name: &str) -> Result<(), LiteError> {
+    if !crdt {
+        return Ok(());
+    }
+    Err(LiteError::BadRequest {
+        detail: format!(
+            "collection '{name}': WITH (crdt=true) is only supported on schemaless document collections, not '{engine}'"
+        ),
     })
 }
 
@@ -380,7 +404,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         } = clauses;
         let name = name.to_lowercase();
         let bitemporal = wants_bitemporal(options, flags);
-        let crdt = wants_crdt(options);
+        let crdt = wants_crdt(options)?;
         let requested = requested_engine(engine, options);
 
         // A columnar collection, plain or spatial, keys a row by every key
@@ -393,11 +417,21 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if let Some(engine) = requested {
             return match engine.as_str() {
                 "strict" | "document_strict" => {
+                    refuse_crdt_on_engine(crdt, &engine, &name)?;
                     self.handle_create_strict(sql, &name, bitemporal).await
                 }
-                "columnar" => self.handle_create_columnar(sql, &name, bitemporal).await,
-                "kv" => self.handle_create_kv(sql, &name, bitemporal).await,
-                "timeseries" => self.handle_create_timeseries(sql, bitemporal).await,
+                "columnar" => {
+                    refuse_crdt_on_engine(crdt, &engine, &name)?;
+                    self.handle_create_columnar(sql, &name, bitemporal).await
+                }
+                "kv" => {
+                    refuse_crdt_on_engine(crdt, &engine, &name)?;
+                    self.handle_create_kv(sql, &name, bitemporal).await
+                }
+                "timeseries" => {
+                    refuse_crdt_on_engine(crdt, &engine, &name)?;
+                    self.handle_create_timeseries(sql, bitemporal).await
+                }
                 "document" | "document_schemaless" => {
                     self.create_schemaless(&name, columns, bitemporal, crdt)
                         .await
@@ -409,7 +443,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
 
         match default_engine {
-            DefaultEngine::Strict => self.handle_create_strict(sql, &name, bitemporal).await,
+            DefaultEngine::Strict => {
+                refuse_crdt_on_engine(crdt, "strict", &name)?;
+                self.handle_create_strict(sql, &name, bitemporal).await
+            }
             DefaultEngine::Document => {
                 self.create_schemaless(&name, columns, bitemporal, crdt)
                     .await

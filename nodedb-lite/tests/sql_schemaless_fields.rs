@@ -88,12 +88,16 @@ async fn keys(db: &Db, query: &str) -> Vec<String> {
 
 /// The stored fields of collection `name`, `None` when it does not exist.
 async fn stored_fields(db: &Db, name: &str) -> Option<Vec<(String, String)>> {
+    stored_meta(db, name).await.map(|meta| meta.fields)
+}
+
+/// The stored metadata of collection `name`, `None` when it does not exist.
+async fn stored_meta(db: &Db, name: &str) -> Option<nodedb_lite::nodedb::CollectionMeta> {
     db.list_collections()
         .await
         .expect("list_collections")
         .into_iter()
         .find(|meta| meta.name == name)
-        .map(|meta| meta.fields)
 }
 
 /// A declared `INT` against text that spells no integer is `22P02`, and
@@ -1037,5 +1041,172 @@ async fn a_crdt_collection_refuses_a_generated_column() {
          its state is merged by every replica"
     );
     assert_eq!(stored_fields(&db, "gen_crdt").await, None);
+    db.shutdown().await;
+}
+
+/// `WITH (crdt=true)` persists `meta.crdt == true` across reopen,
+/// `WITH (crdt=false)` and default store `false`, and `WITH (crdt=true, bitemporal=true)`
+/// persists both flags.
+#[tokio::test]
+async fn crdt_flag_persists_across_a_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("crdt_reopen.db");
+    let cases = [
+        ("crdt_on", "WITH (crdt=true)", true, false),
+        ("crdt_quoted", "WITH (crdt='TRUE')", true, false),
+        ("crdt_bi", "WITH (crdt=true, bitemporal=true)", true, true),
+        ("crdt_off", "WITH (crdt=false)", false, false),
+        ("crdt_default", "", false, false),
+    ];
+
+    {
+        let db = open(&path).await;
+        for (name, suffix, want_crdt, want_bi) in cases {
+            exec(
+                &db,
+                &format!("CREATE COLLECTION {name} (id TEXT PRIMARY KEY, v INT) {suffix}"),
+            )
+            .await;
+            let meta = stored_meta(&db, name).await.expect("collection meta");
+            assert_eq!(meta.crdt, want_crdt, "{name} before reopen");
+            assert_eq!(meta.bitemporal, want_bi, "{name} bitemporal before reopen");
+        }
+        db.flush().await.expect("flush");
+        db.shutdown().await;
+    }
+
+    let db = open(&path).await;
+    for (name, _, want_crdt, want_bi) in cases {
+        let meta = stored_meta(&db, name).await.expect("reopened meta");
+        assert_eq!(meta.crdt, want_crdt, "{name} after reopen");
+        assert_eq!(meta.bitemporal, want_bi, "{name} bitemporal after reopen");
+    }
+    db.shutdown().await;
+}
+
+/// `WITH (crdt=true)` skips declared-column coercion on `document_put`,
+/// `INSERT ... SELECT`, and computed `UPDATE`.
+#[tokio::test]
+async fn crdt_collection_skips_declared_column_coercion() {
+    let (_dir, db) = fresh("crdt_no_coerce").await;
+    exec(
+        &db,
+        "CREATE COLLECTION crdt_put (id TEXT PRIMARY KEY, d DECIMAL(5,2), n SMALLINT, r REAL) \
+         WITH (crdt=true)",
+    )
+    .await;
+    let mut doc = Document::new("a");
+    doc.set(
+        "d",
+        Value::Decimal("1.005".parse().expect("decimal literal")),
+    );
+    doc.set("n", Value::Integer(40000));
+    doc.set("r", Value::Integer(2));
+    db.document_put("crdt_put", doc)
+        .await
+        .expect("document_put");
+    let stored = db
+        .document_get("crdt_put", "a")
+        .await
+        .expect("document_get")
+        .expect("the row");
+    assert_eq!(
+        stored.fields.get("d").map(text_of).as_deref(),
+        Some("1.005")
+    );
+    assert_eq!(stored.fields.get("n"), Some(&Value::Integer(40000)));
+    assert_eq!(stored.fields.get("r"), Some(&Value::Integer(2)));
+
+    create_v(&db, "crdt_copy_src", "DECIMAL").await;
+    exec(&db, "INSERT INTO crdt_copy_src (id, v) VALUES ('a', 1.005)").await;
+    exec(
+        &db,
+        "INSERT INTO crdt_copy_src (id, v) VALUES ('b', 123456.789)",
+    )
+    .await;
+    exec(
+        &db,
+        "CREATE COLLECTION crdt_copy (id TEXT PRIMARY KEY, v DECIMAL(5,2)) WITH (crdt=true)",
+    )
+    .await;
+    exec(&db, "INSERT INTO crdt_copy SELECT * FROM crdt_copy_src").await;
+    assert_eq!(
+        text_of(&cell(&db, "SELECT v FROM crdt_copy WHERE id = 'a'").await),
+        "1.005"
+    );
+    assert_eq!(
+        text_of(&cell(&db, "SELECT v FROM crdt_copy WHERE id = 'b'").await),
+        "123456.789"
+    );
+
+    exec(
+        &db,
+        "CREATE COLLECTION crdt_upd (id TEXT PRIMARY KEY, v SMALLINT) WITH (crdt=true)",
+    )
+    .await;
+    exec(&db, "INSERT INTO crdt_upd (id, v) VALUES ('a', 1)").await;
+    exec(&db, "UPDATE crdt_upd SET v = v + 39999 WHERE id = 'a'").await;
+    assert_eq!(read_v(&db, "crdt_upd").await, "40000");
+    db.shutdown().await;
+}
+
+/// `WITH (crdt=true, bitemporal=true)` still refuses `GENERATED ALWAYS AS`
+/// with `0A000`, and no collection is created.
+#[tokio::test]
+async fn a_bitemporal_crdt_collection_refuses_a_generated_column() {
+    let (_dir, db) = fresh("gen_crdt_bi").await;
+    let error = failure(
+        &db,
+        "CREATE COLLECTION gen_crdt_bi (id TEXT PRIMARY KEY, price FLOAT, \
+         tax FLOAT GENERATED ALWAYS AS (price * 0.1)) WITH (crdt=true, bitemporal=true)",
+    )
+    .await;
+    assert_eq!(error.code(), ErrorCode::SQL_NOT_ENABLED, "{error}");
+    assert_eq!(
+        error.message(),
+        "field 'tax': GENERATED ALWAYS AS is not supported on a CRDT collection; \
+         its state is merged by every replica"
+    );
+    assert_eq!(stored_fields(&db, "gen_crdt_bi").await, None);
+    db.shutdown().await;
+}
+
+/// Invalid `crdt` option values and `crdt=true` on non-document engines are
+/// refused with `BAD_REQUEST`, and no collection is created.
+#[tokio::test]
+async fn invalid_crdt_option_and_non_document_engines_are_refused() {
+    let (_dir, db) = fresh("crdt_refused").await;
+    for (name, statement) in [
+        (
+            "crdt_bad_val",
+            "CREATE COLLECTION crdt_bad_val (id TEXT PRIMARY KEY) WITH (crdt=maybe)",
+        ),
+        (
+            "crdt_kv",
+            "CREATE COLLECTION crdt_kv (id TEXT PRIMARY KEY, v TEXT) WITH (engine='kv', crdt=true)",
+        ),
+        (
+            "crdt_col",
+            "CREATE COLLECTION crdt_col (id TEXT PRIMARY KEY, v INT) WITH (engine='columnar', crdt=true)",
+        ),
+        (
+            "crdt_strict",
+            "CREATE COLLECTION crdt_strict (id TEXT PRIMARY KEY, v INT) WITH (engine='strict', crdt=true)",
+        ),
+        (
+            "crdt_table",
+            "CREATE TABLE crdt_table (id TEXT PRIMARY KEY, v INT) WITH (crdt=true)",
+        ),
+    ] {
+        let error = failure(&db, statement).await;
+        assert_eq!(error.code(), ErrorCode::BAD_REQUEST, "{statement}: {error}");
+        assert!(stored_meta(&db, name).await.is_none(), "{statement}");
+        assert!(
+            db.execute_sql(&format!("SELECT * FROM {name}"), &[])
+                .await
+                .is_err(),
+            "{statement}: collection must not exist"
+        );
+    }
     db.shutdown().await;
 }
