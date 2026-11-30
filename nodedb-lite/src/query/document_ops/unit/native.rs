@@ -163,6 +163,7 @@ async fn stage<S: StorageEngine>(
     let (collection, declared_crdt, primary_key) =
         (*collection, *declared_crdt, primary_key.clone());
     let rules = rules.as_ref();
+    refuse_generated_assignments(rules, &mutations)?;
     let mut projected = Vec::new();
     let mut changed_ids = Vec::new();
     let crs = engine.crs_context();
@@ -227,6 +228,7 @@ async fn stage<S: StorageEngine>(
                         .map(Ok)
                         .unwrap_or_else(|| decode_fields(&body))?,
                     FieldScope::Document,
+                    &crs,
                 )?,
                 true,
                 valid_time,
@@ -237,7 +239,13 @@ async fn stage<S: StorageEngine>(
                 valid_time,
                 ..
             } => {
+                let incoming = row_fields
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| decode_fields(&body))?;
                 if previous.is_some() {
+                    // A supplied generated column refuses the row before its key does.
+                    rules.refuse_supplied_generated(incoming.keys().map(String::as_str))?;
                     if if_absent {
                         continue;
                     }
@@ -247,15 +255,7 @@ async fn stage<S: StorageEngine>(
                     });
                 }
                 (
-                    apply_field_rules(
-                        rules,
-                        None,
-                        row_fields
-                            .take()
-                            .map(Ok)
-                            .unwrap_or_else(|| decode_fields(&body))?,
-                        FieldScope::Document,
-                    )?,
+                    apply_field_rules(rules, None, incoming, FieldScope::Document, &crs)?,
                     true,
                     valid_time,
                 )
@@ -284,10 +284,25 @@ async fn stage<S: StorageEngine>(
                     let assigns = valid_time.conflict_assigns(!on_conflict_updates.is_empty());
                     let valid_change = valid_time.on_conflict(assigns);
                     if on_conflict_updates.is_empty() {
-                        let prepared =
-                            apply_field_rules(rules, None, incoming, FieldScope::Document)?;
+                        // The body merges onto the stored row, so a generated
+                        // column reads the stored fields the body omits.
+                        let current = if rules.has_generated() && !declared_crdt {
+                            Some(native_public_row(&id, previous)?)
+                        } else {
+                            None
+                        };
+                        let prepared = apply_field_rules(
+                            rules,
+                            current.as_ref().and_then(object_fields),
+                            incoming,
+                            FieldScope::Document,
+                            &crs,
+                        )?;
                         (prepared, declared_crdt, valid_change)
                     } else {
+                        // The conflict branch stores no body field, but a body
+                        // that names a generated column is refused.
+                        rules.refuse_supplied_generated(incoming.keys().map(String::as_str))?;
                         if primary_key == "id" {
                             incoming
                                 .entry("id".into())
@@ -307,6 +322,7 @@ async fn stage<S: StorageEngine>(
                             object_fields(&current),
                             resolved,
                             FieldScope::Assigned(&names),
+                            &crs,
                         )?;
                         (prepared, false, valid_change)
                     }
@@ -316,7 +332,8 @@ async fn stage<S: StorageEngine>(
                         .row
                         .map(ValidTimeChange::replace_with)
                         .unwrap_or_default();
-                    let prepared = apply_field_rules(rules, None, incoming, FieldScope::Document)?;
+                    let prepared =
+                        apply_field_rules(rules, None, incoming, FieldScope::Document, &crs)?;
                     (prepared, true, valid_change)
                 }
             }
@@ -337,6 +354,7 @@ async fn stage<S: StorageEngine>(
                     object_fields(&current),
                     resolved,
                     FieldScope::Assigned(&names),
+                    &crs,
                 )?;
                 (prepared, false, valid_time)
             }
@@ -394,11 +412,39 @@ async fn stage<S: StorageEngine>(
 
 /// The names an assignment list assigns. Empty when `rules` judge no field,
 /// so a collection with no declared column allocates nothing.
-fn assigned_names(rules: &SchemalessFieldRules, updates: &[(String, UpdateValue)]) -> Vec<String> {
+fn assigned_names<'a>(
+    rules: &SchemalessFieldRules,
+    updates: &'a [(String, UpdateValue)],
+) -> Vec<&'a str> {
     if rules.is_empty() {
         return Vec::new();
     }
-    updates.iter().map(|(name, _)| name.clone()).collect()
+    updates.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+/// Refuse a statement that assigns a generated column, whether or not a row
+/// matches it.
+fn refuse_generated_assignments(
+    rules: &SchemalessFieldRules,
+    mutations: &[DocumentMutation],
+) -> Result<(), LiteError> {
+    if !rules.has_generated() {
+        return Ok(());
+    }
+    for mutation in mutations {
+        let updates = match mutation {
+            DocumentMutation::Update { updates, .. } => updates,
+            DocumentMutation::Upsert {
+                on_conflict_updates,
+                ..
+            } => on_conflict_updates,
+            DocumentMutation::Put { .. }
+            | DocumentMutation::Insert { .. }
+            | DocumentMutation::Delete { .. } => continue,
+        };
+        rules.refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
+    }
+    Ok(())
 }
 
 /// The fields of a public row object.

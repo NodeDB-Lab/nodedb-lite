@@ -25,13 +25,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// (CRDT) needs no special setup — the flag alone governs the routing.
     ///
     /// `columns` is the declared column list. It is checked, then stored as
-    /// the collection's fields.
+    /// the collection's fields. `crdt` is set for `WITH (crdt=true)`, which
+    /// takes no generated column.
     pub(in crate::query) async fn handle_create_bitemporal_document(
         &self,
         name: &str,
         columns: &[(String, String)],
+        crdt: bool,
     ) -> Result<QueryResult, LiteError> {
-        super::schemaless_columns::check_schemaless_columns(columns)?;
+        super::schemaless_columns::check_schemaless_columns(columns, crdt)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
@@ -65,13 +67,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// implicitly.
     ///
     /// `columns` is the declared column list. It is checked, then stored as
-    /// the collection's fields.
+    /// the collection's fields. `crdt` is set for `WITH (crdt=true)`, which
+    /// takes no generated column.
     pub(in crate::query) async fn handle_create_document(
         &self,
         name: &str,
         columns: &[(String, String)],
+        crdt: bool,
     ) -> Result<QueryResult, LiteError> {
-        super::schemaless_columns::check_schemaless_columns(columns)?;
+        super::schemaless_columns::check_schemaless_columns(columns, crdt)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;

@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
 use crate::error::LiteError;
@@ -19,6 +20,7 @@ use crate::query::declared_value::coerce_declared_value;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use super::generated::compute_generated;
 use super::rules::SchemalessFieldRules;
 
 /// Which fields of a write the rules judge.
@@ -28,8 +30,9 @@ pub(crate) enum FieldScope<'a> {
     /// field the write carries is judged.
     Document,
     /// The assignments of an UPDATE or an UPSERT conflict branch. Only the
-    /// assigned names are judged.
-    Assigned(&'a [String]),
+    /// assigned names are judged, with each generated column that reads one
+    /// of them.
+    Assigned(&'a [&'a str]),
 }
 
 /// A field set the rules judged, ready to store.
@@ -68,31 +71,43 @@ impl<'a> PreparedFields<'a> {
 
 /// Judge the field set `incoming` of one write by `rules`.
 ///
-/// `prior` is the row the write merges onto, when the caller holds it. No
-/// declared-type rule reads it.
+/// `prior` is the row the write merges onto, when the caller holds it. The
+/// generated columns read it.
 ///
-/// Each declared integer, float or decimal field in scope is re-typed and
-/// checked against its declared width. A value past the width fails with
-/// `22003`, and a value of the wrong kind with `42804`. Every other field
-/// is stored as given.
+/// The rules run in this order:
+///
+/// 1. A generated column the write supplies or assigns refuses the write
+///    with `428C9`.
+/// 2. The generated columns compute over `prior` with `incoming` applied.
+///    A whole document computes every one. An assignment computes each one
+///    that reads an assigned field and adds it to the write. An expression
+///    error fails the write.
+/// 3. Each declared integer, float or decimal field in scope is re-typed
+///    and checked against its declared width, the computed columns
+///    included. A value past the width fails with `22003`, and a value of
+///    the wrong kind with `42804`.
+///
+/// Every other field is stored as given.
 pub(crate) fn apply_field_rules(
     rules: &SchemalessFieldRules,
     prior: Option<&HashMap<String, Value>>,
     incoming: HashMap<String, Value>,
     scope: FieldScope<'_>,
+    crs: &CrsContext<'_>,
 ) -> Result<PreparedFields<'static>, LiteError> {
-    judge(rules, prior, Cow::Owned(incoming), scope)
+    judge(rules, prior, Cow::Owned(incoming), scope, crs)
 }
 
 /// [`apply_field_rules`] for a borrowed field set. The fields are copied
-/// only when a rule re-types one of them.
+/// only when a rule re-types or computes one of them.
 pub(crate) fn apply_field_rules_ref<'a>(
     rules: &SchemalessFieldRules,
     prior: Option<&HashMap<String, Value>>,
     incoming: &'a HashMap<String, Value>,
     scope: FieldScope<'_>,
+    crs: &CrsContext<'_>,
 ) -> Result<PreparedFields<'a>, LiteError> {
-    judge(rules, prior, Cow::Borrowed(incoming), scope)
+    judge(rules, prior, Cow::Borrowed(incoming), scope, crs)
 }
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
@@ -104,7 +119,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         fields: HashMap<String, Value>,
     ) -> Result<PreparedFields<'static>, LiteError> {
         let rules = self.field_rules(collection).await?;
-        apply_field_rules(&rules, None, fields, FieldScope::Document)
+        apply_field_rules(
+            &rules,
+            None,
+            fields,
+            FieldScope::Document,
+            &self.crs_context(),
+        )
     }
 
     /// [`Self::prepare_document`] for a borrowed field set.
@@ -114,23 +135,39 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         fields: &'a HashMap<String, Value>,
     ) -> Result<PreparedFields<'a>, LiteError> {
         let rules = self.field_rules(collection).await?;
-        apply_field_rules_ref(&rules, None, fields, FieldScope::Document)
+        apply_field_rules_ref(
+            &rules,
+            None,
+            fields,
+            FieldScope::Document,
+            &self.crs_context(),
+        )
     }
 }
 
 fn judge<'a>(
     rules: &SchemalessFieldRules,
-    _prior: Option<&HashMap<String, Value>>,
+    prior: Option<&HashMap<String, Value>>,
     mut fields: Cow<'a, HashMap<String, Value>>,
     scope: FieldScope<'_>,
+    crs: &CrsContext<'_>,
 ) -> Result<PreparedFields<'a>, LiteError> {
     let assigned = match scope {
-        FieldScope::Document => None,
-        FieldScope::Assigned(names) => Some(names),
+        FieldScope::Document => {
+            rules.refuse_supplied_generated(fields.keys().map(String::as_str))?;
+            None
+        }
+        FieldScope::Assigned(names) => {
+            rules.refuse_assigned_generated(names.iter().copied())?;
+            Some(names)
+        }
     };
+    let computed = compute_generated(rules, prior, &mut fields, assigned, crs)?;
     for field in &rules.declared {
         let name = &field.column.name;
-        if assigned.is_some_and(|names| !names.iter().any(|assigned| assigned == name)) {
+        let in_scope =
+            assigned.is_none_or(|names| names.contains(&name.as_str())) || computed.contains(name);
+        if !in_scope {
             continue;
         }
         let Some(given) = fields.get(name) else {
@@ -164,6 +201,10 @@ mod tests {
             crdt: false,
         };
         SchemalessFieldRules::compile(Some(&meta)).expect("compile")
+    }
+
+    fn crs() -> CrsContext<'static> {
+        CrsContext::builtin_only()
     }
 
     fn decimal(text: &str) -> Value {
@@ -203,6 +244,7 @@ mod tests {
                 ("extra", decimal("9.999")),
             ]),
             FieldScope::Document,
+            &crs(),
         )
         .expect("apply");
         let fields = prepared.fields();
@@ -217,9 +259,14 @@ mod tests {
     fn a_value_past_its_width_refuses_the_write() {
         let rules = rules(&[("d", "DECIMAL(5,2)"), ("n", "INT2")]);
         for (field, value) in [("d", decimal("123456.789")), ("n", Value::Integer(40001))] {
-            let error =
-                apply_field_rules(&rules, None, row(&[(field, value)]), FieldScope::Document)
-                    .expect_err("past the width");
+            let error = apply_field_rules(
+                &rules,
+                None,
+                row(&[(field, value)]),
+                FieldScope::Document,
+                &crs(),
+            )
+            .expect_err("past the width");
             assert!(
                 matches!(error, LiteError::NumericValueOutOfRange { .. }),
                 "{field}: {error:?}"
@@ -231,12 +278,13 @@ mod tests {
     #[test]
     fn an_assignment_judges_only_its_names() {
         let rules = rules(&[("d", "DECIMAL(5,2)"), ("n", "INT2")]);
-        let assigned = ["d".to_string()];
+        let assigned = ["d"];
         let prepared = apply_field_rules(
             &rules,
             None,
             row(&[("d", decimal("2.675")), ("n", Value::Integer(40001))]),
             FieldScope::Assigned(&assigned),
+            &crs(),
         )
         .expect("apply");
         assert_eq!(text(prepared.fields().get("d")), "2.68");
@@ -257,12 +305,13 @@ mod tests {
         let rules = rules(&[("d", "DECIMAL(5,2)")]);
         let untouched = row(&[("t", Value::String("x".into()))]);
         let prepared =
-            apply_field_rules_ref(&rules, None, &untouched, FieldScope::Document).expect("apply");
+            apply_field_rules_ref(&rules, None, &untouched, FieldScope::Document, &crs())
+                .expect("apply");
         assert!(matches!(prepared.fields, Cow::Borrowed(_)));
 
         let retyped = row(&[("d", Value::Integer(1))]);
-        let prepared =
-            apply_field_rules_ref(&rules, None, &retyped, FieldScope::Document).expect("apply");
+        let prepared = apply_field_rules_ref(&rules, None, &retyped, FieldScope::Document, &crs())
+            .expect("apply");
         assert!(matches!(prepared.fields, Cow::Owned(_)));
         assert_eq!(text(prepared.fields().get("d")), "1.00");
         assert_eq!(retyped.get("d"), Some(&Value::Integer(1)));
@@ -277,6 +326,7 @@ mod tests {
             None,
             given.clone(),
             FieldScope::Document,
+            &crs(),
         )
         .expect("apply");
         assert_eq!(prepared.fields(), &given);

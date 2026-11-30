@@ -108,8 +108,8 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     let rules = engine.field_rules(collection).await?;
     // A partial write assigns only the fields it carries.
-    let assigned: Vec<String> = if partial && !rules.is_empty() {
-        fields.keys().cloned().collect()
+    let assigned: Vec<&str> = if partial && !rules.is_empty() {
+        fields.keys().map(String::as_str).collect()
     } else {
         Vec::new()
     };
@@ -118,7 +118,25 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
     } else {
         FieldScope::Document
     };
-    let prepared = apply_field_rules_ref(&rules, None, fields, scope)?;
+    // A partial write merges onto the stored row, which a generated column
+    // reads.
+    let current = if partial && rules.has_generated() {
+        let stored = engine
+            .crdt
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?
+            .read_document(collection, document_id);
+        stored
+            .map(|row| native_public_row(document_id, &row))
+            .transpose()?
+    } else {
+        None
+    };
+    let prior = match &current {
+        Some(Value::Object(row)) => Some(row),
+        _ => None,
+    };
+    let prepared = apply_field_rules_ref(&rules, prior, fields, scope, &engine.crs_context())?;
     let field_refs = loro_fields(&prepared)?;
     let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
     let named = valid_times

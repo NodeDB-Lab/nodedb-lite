@@ -2,12 +2,12 @@
 
 //! Declared strict candidates before exact tuple encoding.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::request::DocumentTarget;
 use crate::engine::strict::key::StrictKey;
+use crate::query::generated_columns::{GeneratedColumn, GeneratedColumns, Recompute};
 use nodedb_crs::CrsContext;
-use nodedb_query::expr::SqlExpr;
 use nodedb_sql::types::ColumnInfo;
 use nodedb_types::Value;
 use nodedb_types::columnar::{ColumnDef, StrictSchema};
@@ -49,7 +49,7 @@ pub(crate) struct DeclaredRowMaterializer<S: StorageEngine> {
     columns: Vec<ColumnDef>,
     defaults: ColumnarDefaults<S>,
     infos: Vec<ColumnInfo>,
-    generated: Vec<(String, SqlExpr)>,
+    generated: GeneratedColumns,
 }
 
 impl<S: StorageEngine> DeclaredRowMaterializer<S> {
@@ -63,16 +63,12 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
         for info in &mut infos {
             info.is_primary_key = false;
         }
-        let mut remaining = Vec::new();
+        let mut declared = Vec::new();
         for column in columns {
-            if let Some(text) = &column.generated_expr {
-                let (expr, deps) =
-                    nodedb_query::expr_parse::parse_generated_expr(text).map_err(|error| {
-                        LiteError::BadRequest {
-                            detail: format!("generated column '{}': {error}", column.name),
-                        }
-                    })?;
-                for dependency in &deps {
+            if let Some(stored) = &column.generated_expr {
+                let generated =
+                    GeneratedColumn::from_stored(&column.name, stored, &column.generated_deps)?;
+                for dependency in generated.deps() {
                     if !columns.iter().any(|column| column.name == *dependency) {
                         return Err(LiteError::BadRequest {
                             detail: format!(
@@ -82,24 +78,10 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
                         });
                     }
                 }
-                remaining.push((column.name.clone(), expr, deps));
+                declared.push(generated);
             }
         }
-        let mut generated = Vec::with_capacity(remaining.len());
-        while !remaining.is_empty() {
-            let unresolved: HashSet<_> =
-                remaining.iter().map(|(name, _, _)| name.clone()).collect();
-            let Some(index) = remaining
-                .iter()
-                .position(|(_, _, deps)| deps.iter().all(|name| !unresolved.contains(name)))
-            else {
-                return Err(LiteError::BadRequest {
-                    detail: "generated columns contain a dependency cycle".into(),
-                });
-            };
-            let (name, expr, _) = remaining.remove(index);
-            generated.push((name, expr));
-        }
+        let generated = GeneratedColumns::order(declared)?;
         Ok(Self {
             columns: columns.to_vec(),
             defaults,
@@ -153,10 +135,10 @@ impl<S: StorageEngine> DeclaredRowMaterializer<S> {
             .zip(values)
             .map(|(column, value)| (column.name.clone(), value))
             .collect::<HashMap<_, _>>();
-        for (name, expression) in &self.generated {
-            let value = expression.eval(&Value::Object(materialized.clone()), crs)?;
-            materialized.insert(name.clone(), self.coerce(name, value)?);
-        }
+        self.generated
+            .evaluate(&mut materialized, Recompute::All, crs, |name, value| {
+                self.coerce(name, value)
+            })?;
         Ok(self
             .columns
             .iter()

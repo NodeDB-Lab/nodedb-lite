@@ -20,6 +20,7 @@ mod engine_execute;
 pub(crate) mod engine_read;
 pub(crate) mod expr_convert;
 pub(crate) mod filter_convert;
+pub(crate) mod generated_columns;
 pub(crate) mod graph_ops;
 pub mod kv_ops;
 pub mod meta_ops;

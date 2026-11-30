@@ -88,6 +88,12 @@ pub(crate) async fn update<S: StorageEngine>(
         .map(|schema| schema.columns)
         .unwrap_or_default();
     let updates = convert_typed_assignments(request.assignments, &columns)?;
+    // An assignment to a generated column refuses the statement, whether or
+    // not a row matches it.
+    engine
+        .field_rules(request.collection)
+        .await?
+        .refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
     let mutations = selected_targets(
         engine,
         permit,

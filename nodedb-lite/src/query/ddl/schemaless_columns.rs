@@ -11,38 +11,63 @@
 //! - A `DEFAULT` the server cannot evaluate, that reads a row column, or
 //!   whose literal the declared type cannot hold, takes the class of its
 //!   error: `42883`, `0A000`, `42804`, `22003` or `42601`.
-//! - A `GENERATED ALWAYS AS (expr)` whose expression does not parse is
-//!   `42601`.
+//! - A `GENERATED ALWAYS AS (expr)` whose expression does not parse, or a
+//!   set of generated columns that read each other in a cycle, is `42601`.
+//! - A `GENERATED ALWAYS AS (expr)` on a `WITH (crdt=true)` collection is
+//!   `0A000`.
 //!
 //! Every column passes the typmod check before any column passes the
 //! `DEFAULT` check, because the `DEFAULT` check reads the declared type.
 
 use nodedb_sql::SqlError;
-use nodedb_sql::ddl_ast::collection_type::{parse_column_type_str_full, parse_generated_clause};
+use nodedb_sql::ddl_ast::collection_type::parse_column_type_str_full;
 use nodedb_sql::planner::declared_type_coerce::coerce_write_literal;
 use nodedb_sql::planner::defaults::{CompiledDefault, default_value_to_sql};
 use nodedb_types::columnar::{ColumnType, ColumnTypeParseError};
 
 use crate::error::LiteError;
 use crate::query::catalog_columns::declared_column_info;
+use crate::query::generated_columns::{GeneratedColumn, GeneratedColumns};
 
 /// Refuse a schemaless column list that declares a bad typmod, a bad
 /// `DEFAULT` or a bad `GENERATED` clause.
 ///
 /// Each pair is a column name and its raw type text, modifiers included.
-pub(super) fn check_schemaless_columns(columns: &[(String, String)]) -> Result<(), LiteError> {
+/// `crdt` is set for a `WITH (crdt=true)` collection, which takes no
+/// generated column.
+pub(super) fn check_schemaless_columns(
+    columns: &[(String, String)],
+    crdt: bool,
+) -> Result<(), LiteError> {
     for (column, type_text) in columns {
         check_declared_typmod(column, type_text)?;
     }
     for (column, type_text) in columns {
         check_column_default(column, type_text)?;
     }
-    for (_, type_text) in columns {
-        parse_generated_clause(type_text).map_err(|error| LiteError::BadRequest {
-            detail: error.to_string(),
-        })?;
+    let mut generated = Vec::new();
+    for (column, type_text) in columns {
+        if let Some(clause) = GeneratedColumn::from_type_text(column, type_text)? {
+            refuse_crdt_generated(crdt, column)?;
+            generated.push(clause);
+        }
     }
-    Ok(())
+    GeneratedColumns::order(generated).map(|_| ())
+}
+
+/// Refuse generated column `column` on a CRDT collection. Every replica
+/// merges the collection's state on its own, so a value one replica
+/// computes diverges from the replica that wrote the row. `0A000`.
+fn refuse_crdt_generated(crdt: bool, column: &str) -> Result<(), LiteError> {
+    if !crdt {
+        return Ok(());
+    }
+    Err(LiteError::Unsupported {
+        detail: format!(
+            "field '{column}': GENERATED ALWAYS AS is not supported on a CRDT collection; \
+             its state is merged by every replica"
+        ),
+    })
 }
 
 /// Refuse a `DECIMAL` or `NUMERIC` type text whose typmod is invalid.
@@ -145,7 +170,7 @@ mod tests {
 
     fn refusal(name: &str, type_text: &str) -> NodeDbError {
         NodeDbError::from(
-            check_schemaless_columns(&declared(name, type_text)).expect_err(type_text),
+            check_schemaless_columns(&declared(name, type_text), false).expect_err(type_text),
         )
     }
 
@@ -165,7 +190,40 @@ mod tests {
         .iter()
         .map(|(name, type_text)| (name.to_string(), type_text.to_string()))
         .collect();
-        check_schemaless_columns(&columns).expect("every declaration is valid");
+        check_schemaless_columns(&columns, false).expect("every declaration is valid");
+    }
+
+    #[test]
+    fn a_generated_cycle_is_a_bad_request() {
+        let columns: Vec<(String, String)> = [
+            ("a", "INT GENERATED ALWAYS AS (b + 1)"),
+            ("b", "INT GENERATED ALWAYS AS (a + 1)"),
+        ]
+        .iter()
+        .map(|(name, type_text)| (name.to_string(), type_text.to_string()))
+        .collect();
+        let error =
+            NodeDbError::from(check_schemaless_columns(&columns, false).expect_err("cycle"));
+        assert_eq!(error.code(), ErrorCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_generated_field_on_a_crdt_collection_is_unsupported() {
+        let error = NodeDbError::from(
+            check_schemaless_columns(
+                &declared("tax", "FLOAT GENERATED ALWAYS AS (p * 0.1)"),
+                true,
+            )
+            .expect_err("crdt"),
+        );
+        assert_eq!(error.code(), ErrorCode::SQL_NOT_ENABLED);
+        assert_eq!(
+            error.message(),
+            "field 'tax': GENERATED ALWAYS AS is not supported on a CRDT collection; its state \
+             is merged by every replica"
+        );
+        check_schemaless_columns(&declared("p", "FLOAT"), true)
+            .expect("a plain field on a CRDT collection is accepted");
     }
 
     #[test]
@@ -224,7 +282,7 @@ mod tests {
 
     #[test]
     fn the_key_default_keeps_its_literal() {
-        check_schemaless_columns(&declared("id", "INT PRIMARY KEY DEFAULT 'k'"))
+        check_schemaless_columns(&declared("id", "INT PRIMARY KEY DEFAULT 'k'"), false)
             .expect("the key literal is not re-typed");
     }
 }

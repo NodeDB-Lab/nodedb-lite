@@ -14,6 +14,12 @@
 //! to `s` digits. A value past the declared precision or width fails with
 //! `22003`, and the row keeps its value.
 //!
+//! A `GENERATED ALWAYS AS (expr)` column is computed on every write. A
+//! write that supplies or assigns one fails with `428C9`. An UPDATE of a
+//! field the expression reads recomputes it. An expression error fails the
+//! write. A `WITH (crdt=true)` collection refuses a generated column at the
+//! `CREATE` with `0A000`.
+//!
 //! Run with:
 //!   cargo nextest run -p nodedb-lite --test sql_schemaless_fields
 
@@ -23,7 +29,7 @@ use std::sync::Arc;
 use nodedb_client::NodeDb;
 use nodedb_lite::{Encryption, NodeDbLite, PagedbStorageDefault};
 use nodedb_types::document::Document;
-use nodedb_types::error::{ErrorCode, NodeDbError};
+use nodedb_types::error::{ErrorCode, ErrorDetails, NodeDbError};
 use nodedb_types::value::Value;
 
 type Db = Arc<NodeDbLite<PagedbStorageDefault>>;
@@ -759,5 +765,277 @@ async fn a_transaction_block_meets_the_declared_types() {
             .expect("ROLLBACK");
     }
     assert_eq!(read_v(&db, "txn_dec").await, "0.33");
+    db.shutdown().await;
+}
+
+/// A schemaless collection `name` whose `tax` is generated from `price`.
+async fn create_generated(db: &Db, name: &str) {
+    exec(
+        db,
+        &format!(
+            "CREATE COLLECTION {name} (id TEXT PRIMARY KEY, price FLOAT, \
+             tax FLOAT GENERATED ALWAYS AS (price * 0.1)) \
+             WITH (engine='document_schemaless')"
+        ),
+    )
+    .await;
+}
+
+/// Assert `error` is the `428C9` refusal of a write to a generated column.
+fn assert_generated_always(error: &NodeDbError, context: &str) {
+    assert_eq!(
+        error.code(),
+        ErrorCode::CONSTRAINT_VIOLATION,
+        "{context}: {error}"
+    );
+    assert!(
+        matches!(
+            error.details(),
+            ErrorDetails::ConstraintViolation { constraint, .. } if constraint == "generated_always"
+        ),
+        "{context}: {error:?}"
+    );
+    assert!(error.message().contains("'tax'"), "{context}: {error}");
+}
+
+/// Assert `statement` fails with `428C9`.
+async fn assert_refused_generated(db: &Db, statement: &str) {
+    let error = failure(db, statement).await;
+    assert_generated_always(&error, statement);
+}
+
+/// The `tax` of row `id` of `name`, as text.
+async fn read_tax(db: &Db, name: &str, id: &str) -> String {
+    text_of(&cell(db, &format!("SELECT tax FROM {name} WHERE id = '{id}'")).await)
+}
+
+/// The ids `name` stores, in order.
+async fn ids(db: &Db, name: &str) -> Vec<String> {
+    keys(db, &format!("SELECT id FROM {name} ORDER BY id")).await
+}
+
+/// INSERT, UPSERT and `INSERT ... SELECT` that name a generated column are
+/// refused with `428C9`, and store nothing.
+#[tokio::test]
+async fn a_write_naming_a_generated_column_is_428c9() {
+    let (_dir, db) = fresh("gen_refused").await;
+    create_generated(&db, "gen_ins").await;
+    assert_refused_generated(
+        &db,
+        "INSERT INTO gen_ins (id, price, tax) VALUES ('a', 10, 99)",
+    )
+    .await;
+    assert!(ids(&db, "gen_ins").await.is_empty());
+
+    create_generated(&db, "gen_ups").await;
+    assert_refused_generated(
+        &db,
+        "UPSERT INTO gen_ups (id, price, tax) VALUES ('a', 10, 99)",
+    )
+    .await;
+    assert!(ids(&db, "gen_ups").await.is_empty());
+
+    create_generated(&db, "gen_sel").await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_src (id TEXT PRIMARY KEY, price FLOAT, tax FLOAT)",
+    )
+    .await;
+    exec(
+        &db,
+        "INSERT INTO gen_src (id, price, tax) VALUES ('s', 10, 99)",
+    )
+    .await;
+    assert_refused_generated(
+        &db,
+        "INSERT INTO gen_sel (id, price, tax) SELECT id, price, tax FROM gen_src",
+    )
+    .await;
+    assert!(ids(&db, "gen_sel").await.is_empty());
+    db.shutdown().await;
+}
+
+/// An omitted generated column is computed from the row.
+#[tokio::test]
+async fn an_omitted_generated_column_is_computed() {
+    let (_dir, db) = fresh("gen_ok").await;
+    create_generated(&db, "gen_ok").await;
+    exec(&db, "INSERT INTO gen_ok (id, price) VALUES ('a', 10)").await;
+    let tax = read_tax(&db, "gen_ok", "a").await;
+    assert!(tax.starts_with('1'), "tax must be computed: {tax}");
+    db.shutdown().await;
+}
+
+/// An UPDATE that assigns a generated column is refused with `428C9`,
+/// whether it names the row by key or by predicate, and whether or not a
+/// row matches. The row keeps its computed value.
+#[tokio::test]
+async fn an_update_of_a_generated_column_is_428c9() {
+    let (_dir, db) = fresh("gen_update").await;
+    create_generated(&db, "gen_upd").await;
+    exec(&db, "INSERT INTO gen_upd (id, price) VALUES ('a', 10)").await;
+    for statement in [
+        "UPDATE gen_upd SET tax = 5 WHERE id = 'a'",
+        "UPDATE gen_upd SET tax = 5 WHERE price = 10",
+        "UPDATE gen_upd SET tax = 5 WHERE id = 'missing'",
+        "UPDATE gen_upd SET tax = 5 WHERE price = 99",
+        "INSERT INTO gen_upd (id, price) VALUES ('a', 0) \
+         ON CONFLICT (id) DO UPDATE SET tax = 5",
+    ] {
+        assert_refused_generated(&db, statement).await;
+    }
+    assert!(read_tax(&db, "gen_upd", "a").await.starts_with('1'));
+    db.shutdown().await;
+}
+
+/// A write that changes a field the expression reads recomputes the
+/// generated column: a point UPDATE, a predicate UPDATE, an upsert conflict
+/// branch and an UPSERT that merges onto the stored row.
+#[tokio::test]
+async fn a_change_to_a_dependency_recomputes_the_generated_column() {
+    let (_dir, db) = fresh("gen_recompute").await;
+    create_generated(&db, "gen_dep").await;
+    exec(&db, "INSERT INTO gen_dep (id, price) VALUES ('a', 10)").await;
+    for (statement, want) in [
+        ("UPDATE gen_dep SET price = 20 WHERE id = 'a'", '2'),
+        ("UPDATE gen_dep SET price = 30 WHERE price = 20", '3'),
+        (
+            "INSERT INTO gen_dep (id, price) VALUES ('a', 0) \
+             ON CONFLICT (id) DO UPDATE SET price = 40",
+            '4',
+        ),
+        ("UPSERT INTO gen_dep (id, price) VALUES ('a', 50)", '5'),
+    ] {
+        exec(&db, statement).await;
+        let tax = read_tax(&db, "gen_dep", "a").await;
+        assert!(tax.starts_with(want), "{statement}: tax is {tax}");
+    }
+    db.shutdown().await;
+}
+
+/// A division by zero in a generated expression fails the INSERT and the
+/// UPDATE, and the row keeps its value.
+#[tokio::test]
+async fn a_division_by_zero_fails_the_write() {
+    let (_dir, db) = fresh("gen_div").await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_div (id TEXT PRIMARY KEY, n INT, d INT, \
+         q INT GENERATED ALWAYS AS (n / d)) WITH (engine='document_schemaless')",
+    )
+    .await;
+    let error = failure(&db, "INSERT INTO gen_div (id, n, d) VALUES ('a', 1, 0)").await;
+    assert_eq!(error.code(), ErrorCode::DIVISION_BY_ZERO, "{error}");
+    assert!(ids(&db, "gen_div").await.is_empty());
+
+    exec(&db, "INSERT INTO gen_div (id, n, d) VALUES ('a', 8, 2)").await;
+    let error = failure(&db, "UPDATE gen_div SET d = 0 WHERE id = 'a'").await;
+    assert_eq!(error.code(), ErrorCode::DIVISION_BY_ZERO, "{error}");
+    assert_eq!(
+        cell(&db, "SELECT q FROM gen_div WHERE id = 'a'").await,
+        Value::Integer(4)
+    );
+    db.shutdown().await;
+}
+
+/// A MERGE that inserts or assigns a generated column is refused with
+/// `428C9`. A MERGE insert that omits it computes it.
+#[tokio::test]
+async fn merge_meets_the_generated_column_rule() {
+    let (_dir, db) = fresh("gen_merge").await;
+    create_generated(&db, "gen_merge").await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_merge_src (id TEXT PRIMARY KEY, price FLOAT) \
+         WITH (engine='document_schemaless')",
+    )
+    .await;
+    exec(
+        &db,
+        "INSERT INTO gen_merge_src (id, price) VALUES ('a', 10)",
+    )
+    .await;
+    assert_refused_generated(
+        &db,
+        "MERGE INTO gen_merge AS t \
+         USING (SELECT id, price FROM gen_merge_src) AS s ON t.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id, price, tax) VALUES (s.id, s.price, 1)",
+    )
+    .await;
+    assert!(ids(&db, "gen_merge").await.is_empty());
+
+    exec(
+        &db,
+        "MERGE INTO gen_merge AS t \
+         USING (SELECT id, price FROM gen_merge_src) AS s ON t.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id, price) VALUES (s.id, s.price)",
+    )
+    .await;
+    assert!(read_tax(&db, "gen_merge", "a").await.starts_with('1'));
+
+    assert_refused_generated(
+        &db,
+        "MERGE INTO gen_merge AS t \
+         USING (SELECT id FROM gen_merge_src) AS s ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET tax = 5",
+    )
+    .await;
+    assert!(read_tax(&db, "gen_merge", "a").await.starts_with('1'));
+    db.shutdown().await;
+}
+
+/// `document_put` computes an omitted generated column, and a put that
+/// supplies one is refused with `428C9` and stores nothing.
+#[tokio::test]
+async fn document_put_meets_the_generated_column_rule() {
+    let (_dir, db) = fresh("gen_put").await;
+    create_generated(&db, "gen_put").await;
+    let mut doc = Document::new("a");
+    doc.set("price", Value::Float(10.0));
+    db.document_put("gen_put", doc).await.expect("document_put");
+    let stored = db
+        .document_get("gen_put", "a")
+        .await
+        .expect("document_get")
+        .expect("the row");
+    let tax = stored.fields.get("tax").map(text_of).unwrap_or_default();
+    assert!(tax.starts_with('1'), "tax must be computed: {tax}");
+
+    let mut supplied = Document::new("b");
+    supplied.set("price", Value::Float(10.0));
+    supplied.set("tax", Value::Float(99.0));
+    let error = db
+        .document_put("gen_put", supplied)
+        .await
+        .expect_err("tax is generated");
+    assert_generated_always(&error, "document_put");
+    assert!(
+        db.document_get("gen_put", "b")
+            .await
+            .expect("document_get")
+            .is_none(),
+        "the refused put stores no row"
+    );
+    db.shutdown().await;
+}
+
+/// A `WITH (crdt=true)` collection refuses a generated column at the
+/// `CREATE` with `0A000`, and no collection is created.
+#[tokio::test]
+async fn a_crdt_collection_refuses_a_generated_column() {
+    let (_dir, db) = fresh("gen_crdt").await;
+    let error = failure(
+        &db,
+        "CREATE COLLECTION gen_crdt (id TEXT PRIMARY KEY, price FLOAT, \
+         tax FLOAT GENERATED ALWAYS AS (price * 0.1)) WITH (crdt=true)",
+    )
+    .await;
+    assert_eq!(error.code(), ErrorCode::SQL_NOT_ENABLED, "{error}");
+    assert_eq!(
+        error.message(),
+        "field 'tax': GENERATED ALWAYS AS is not supported on a CRDT collection; \
+         its state is merged by every replica"
+    );
+    assert_eq!(stored_fields(&db, "gen_crdt").await, None);
     db.shutdown().await;
 }

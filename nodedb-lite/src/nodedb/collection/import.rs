@@ -44,7 +44,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let fields = json_fields(obj);
                 docs.push((
                     id,
-                    apply_field_rules(&rules, None, fields, FieldScope::Document)?,
+                    apply_field_rules(
+                        &rules,
+                        None,
+                        fields,
+                        FieldScope::Document,
+                        &self.query_engine.crs_context(),
+                    )?,
                 ));
             }
 

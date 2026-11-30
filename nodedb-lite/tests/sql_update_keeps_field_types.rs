@@ -121,6 +121,29 @@ async fn an_update_keeps_undeclared_fields_typed() {
     }
 }
 
+/// An UPDATE that recomputes a generated column keeps the undeclared
+/// fields typed, and stores the recomputed value.
+#[tokio::test]
+async fn a_generated_column_rewrite_keeps_undeclared_fields_typed() {
+    let db = open().await;
+    for (collection, update) in [
+        ("ukt_gen_bulk", bulk_update("ukt_gen_bulk")),
+        ("ukt_gen_staged", staged_update("ukt_gen_staged")),
+    ] {
+        exec_all(
+            &db,
+            &[format!(
+                "CREATE COLLECTION {collection} (id TEXT PRIMARY KEY, n INT, \
+                 twice INT GENERATED ALWAYS AS (n * 2)) WITH (engine='document_schemaless')"
+            )],
+        )
+        .await;
+        check_types_survive(&db, collection, &update).await;
+        let sql = format!("SELECT twice FROM {collection} WHERE id = 'r1'");
+        assert_eq!(keys(&db, &sql).await, vec!["4".to_string()], "{sql}");
+    }
+}
+
 /// A point UPDATE by the document identity keeps the untouched fields typed
 /// too.
 #[tokio::test]

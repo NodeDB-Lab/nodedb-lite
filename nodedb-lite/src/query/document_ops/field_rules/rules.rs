@@ -4,7 +4,9 @@
 //!
 //! A declared integer, float or decimal column re-types every value a write
 //! stores under it, by the rule a strict column applies. Every other
-//! declared type is stored as given. The rules leave out the primary key:
+//! declared type is stored as given. A `GENERATED ALWAYS AS` column is
+//! computed on every write, and a write that supplies one is refused. The
+//! rules leave out the primary key:
 //! a row is keyed on its key literal as written, and a lookup renders its
 //! own literal the same way. A vector-primary collection stores vector
 //! sidecars, not field maps, and keeps no rule. A CRDT collection stores
@@ -19,6 +21,7 @@ use nodedb_types::sync::wire::CollectionDescriptor;
 use crate::error::LiteError;
 use crate::nodedb::CollectionMeta;
 use crate::query::catalog_columns::{DOCUMENT_KEY, declared_column_info};
+use crate::query::generated_columns::{GeneratedColumn, GeneratedColumns};
 
 /// One declared column a write re-types, with the column metadata the
 /// shared coercion reads.
@@ -31,8 +34,12 @@ pub(super) struct DeclaredField {
 /// The rules every write to one schemaless collection meets.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemalessFieldRules {
+    /// The collection the rules belong to.
+    pub(super) collection: String,
     /// The declared numeric columns, the primary key left out.
     pub(super) declared: Vec<DeclaredField>,
+    /// The `GENERATED ALWAYS AS` columns, the primary key left out.
+    pub(super) generated: GeneratedColumns,
     /// Whether the collection is declared `WITH (crdt=true)`.
     pub(super) crdt: bool,
 }
@@ -80,7 +87,9 @@ impl SchemalessFieldRules {
         });
         if crdt || vector_primary {
             return Ok(Self {
+                collection: meta.name.clone(),
                 declared: Vec::new(),
+                generated: GeneratedColumns::default(),
                 crdt,
             });
         }
@@ -92,12 +101,15 @@ impl SchemalessFieldRules {
             Some([key]) => key.as_str(),
             _ => DOCUMENT_KEY,
         };
-        let declared = meta
+        let columns: Vec<_> = meta
             .fields
             .iter()
             .filter(|(name, type_text)| {
                 !name.eq_ignore_ascii_case(primary_key) && !declares_key(type_text)
             })
+            .collect();
+        let declared = columns
+            .iter()
             .filter_map(|(name, type_text)| {
                 DeclaredColumn::from_declared(name, type_text).map(|column| DeclaredField {
                     column,
@@ -105,12 +117,29 @@ impl SchemalessFieldRules {
                 })
             })
             .collect();
-        Ok(Self { declared, crdt })
+        let mut generated = Vec::new();
+        for (name, type_text) in &columns {
+            if let Some(column) = GeneratedColumn::from_type_text(name, type_text)? {
+                generated.push(column);
+            }
+        }
+        Ok(Self {
+            collection: meta.name.clone(),
+            declared,
+            generated: GeneratedColumns::order(generated)?,
+            crdt,
+        })
     }
 
     /// Whether no rule changes a write.
     pub(crate) fn is_empty(&self) -> bool {
-        self.declared.is_empty()
+        self.declared.is_empty() && self.generated.is_empty()
+    }
+
+    /// Whether the collection declares a generated column. A write that
+    /// merges onto a stored row then reads that row.
+    pub(crate) fn has_generated(&self) -> bool {
+        !self.generated.is_empty()
     }
 
     /// Whether the collection is declared `WITH (crdt=true)`.
@@ -184,6 +213,31 @@ mod tests {
             SchemalessFieldRules::compile(Some(&meta(&[("k", "INT PRIMARY KEY"), ("n", "INT")])))
                 .expect("compile");
         assert_eq!(names(&rules), ["n"]);
+    }
+
+    /// Generated columns compile in dependency order, and a cycle refuses
+    /// the compile.
+    #[test]
+    fn generated_columns_compile_in_dependency_order() {
+        let rules = SchemalessFieldRules::compile(Some(&meta(&[
+            ("id", "TEXT PRIMARY KEY"),
+            ("quad", "INT GENERATED ALWAYS AS (twice * 2)"),
+            ("twice", "INT GENERATED ALWAYS AS (n * 2)"),
+            ("n", "INT"),
+        ])))
+        .expect("compile");
+        assert!(rules.has_generated());
+        assert!(rules.generated.contains("twice"));
+        assert!(rules.generated.contains("quad"));
+        assert!(!rules.generated.contains("n"));
+        assert_eq!(names(&rules), ["quad", "twice", "n"]);
+
+        let error = SchemalessFieldRules::compile(Some(&meta(&[
+            ("a", "INT GENERATED ALWAYS AS (b + 1)"),
+            ("b", "INT GENERATED ALWAYS AS (a + 1)"),
+        ])))
+        .expect_err("cycle");
+        assert!(matches!(error, LiteError::BadRequest { .. }), "{error:?}");
     }
 
     /// A CRDT collection keeps no declared rule. A collection with no

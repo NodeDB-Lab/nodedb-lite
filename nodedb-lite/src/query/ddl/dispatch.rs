@@ -64,6 +64,14 @@ pub(super) fn wants_bitemporal(options: &[(String, String)], flags: &[String]) -
     })
 }
 
+/// Whether the statement carries the `crdt=true` option.
+fn wants_crdt(options: &[(String, String)]) -> bool {
+    options.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("crdt")
+            && value.trim_matches(['\'', '"']).eq_ignore_ascii_case("true")
+    })
+}
+
 /// The statement prefixes [`LiteQueryEngine::try_handle_ddl`] claims before it parses.
 const CLAIMED_PREFIXES: &[&str] = &[
     "CREATE MATERIALIZED VIEW ",
@@ -372,6 +380,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         } = clauses;
         let name = name.to_lowercase();
         let bitemporal = wants_bitemporal(options, flags);
+        let crdt = wants_crdt(options);
         let requested = requested_engine(engine, options);
 
         // A columnar collection, plain or spatial, keys a row by every key
@@ -390,7 +399,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 "kv" => self.handle_create_kv(sql, &name, bitemporal).await,
                 "timeseries" => self.handle_create_timeseries(sql, bitemporal).await,
                 "document" | "document_schemaless" => {
-                    self.create_schemaless(&name, columns, bitemporal).await
+                    self.create_schemaless(&name, columns, bitemporal, crdt)
+                        .await
                 }
                 other => Err(LiteError::Query(format!(
                     "unsupported engine '{other}' for collection '{name}'"
@@ -400,22 +410,28 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         match default_engine {
             DefaultEngine::Strict => self.handle_create_strict(sql, &name, bitemporal).await,
-            DefaultEngine::Document => self.create_schemaless(&name, columns, bitemporal).await,
+            DefaultEngine::Document => {
+                self.create_schemaless(&name, columns, bitemporal, crdt)
+                    .await
+            }
         }
     }
 
     /// Create schemaless document collection `name` with its declared
-    /// `columns`, bitemporal when `bitemporal` is set.
+    /// `columns`, bitemporal when `bitemporal` is set. `crdt` is set for
+    /// `WITH (crdt=true)`.
     async fn create_schemaless(
         &self,
         name: &str,
         columns: &[(String, String)],
         bitemporal: bool,
+        crdt: bool,
     ) -> Result<QueryResult, LiteError> {
         if bitemporal {
-            self.handle_create_bitemporal_document(name, columns).await
+            self.handle_create_bitemporal_document(name, columns, crdt)
+                .await
         } else {
-            self.handle_create_document(name, columns).await
+            self.handle_create_document(name, columns, crdt).await
         }
     }
 }
