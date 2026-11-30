@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `TRUNCATE` of a timeseries collection.
 
+use std::sync::Arc;
+
 use nodedb_types::result::QueryResult;
 
 use crate::engine::columnar::{TruncateEnd, TruncateMode};
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::{FtsState, manager::TextStamp};
 use crate::error::LiteError;
+use crate::nodedb::LockExt;
 use crate::query::columnar_ops;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::truncate::truncated;
 use crate::storage::engine::StorageEngine;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
+use crate::storage::source_commit::PreparedSourcePublication;
 
 /// Clear every sample of `collection`: the metric engine's memtable and
 /// partitions, and, when the collection carries a columnar schema, its
@@ -43,7 +50,6 @@ async fn truncate_admitted<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let end = TruncateMode::Now.resolve(permit.ordinal_admission());
     truncate_source(engine, permit, collection, end).await?;
-    columnar_ops::writes::clear_overlays(engine, collection, end)?;
     Ok(truncated())
 }
 
@@ -52,8 +58,8 @@ async fn truncate_admitted<S: StorageEngine>(
 /// The clear of the collection's R-tree entries and of its sparse entries
 /// commit in the same batch as the columnar rows and the columnar truncate
 /// entry, or as the metric samples of a collection with no columnar schema.
-/// The one batch commits under `permit` and publishes the truncate's
-/// ordinal.
+/// The one batch commits under `permit`, marks the text checkpoint incomplete,
+/// clears text overlays inside `at_publish`, and publishes the truncate's ordinal.
 ///
 /// Fails with `Unsupported` for a truncate that erases the history of a
 /// bitemporal collection with columnar sync attached. The refusal commits
@@ -67,7 +73,6 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     use crate::engine::sparse_vector::clear::PreparedSparseClear;
     use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
     use crate::storage::source_commit::OwnedPreparedSource;
-    use std::sync::Arc;
     let mut native = PreparedTimeseriesMutation::prepare(
         Arc::clone(&engine.timeseries),
         &engine.fts_state.commits,
@@ -77,6 +82,12 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
     let mut sparse =
         PreparedSparseClear::prepare(&engine.sparse_state, engine.storage.as_ref(), &[collection])
             .await?;
+    let clear_text = ClearTextOverlays {
+        fts: Arc::clone(&engine.fts_state),
+        collection: collection.to_owned(),
+        end,
+    };
+    let checkpoint_incomplete = crate::engine::fts::checkpoint::checkpoint_incomplete_op()?;
     if let Some(schema) = engine.columnar.schema(collection)? {
         // The leases come in the order a columnar row write takes them: the
         // collection's preparation lease, the vector lease, the columnar
@@ -125,6 +136,7 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
         #[cfg(target_arch = "wasm32")]
         drop(spatial_queues);
         let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
+        writes.push(checkpoint_incomplete);
         writes.extend(columnar.source_writes(collection)?);
         writes.extend(spatial.take_writes()?);
         writes.extend(sparse.take_writes());
@@ -133,7 +145,10 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
             storage: Arc::clone(&engine.storage),
             registry: Arc::clone(&engine.fts_state.commits),
             writes,
-            publication: ((((native, columnar), spatial), sparse), vector_sources),
+            publication: (
+                ((((native, columnar), spatial), sparse), vector_sources),
+                clear_text,
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             queues,
             guards,
@@ -155,13 +170,14 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
         drop(queues);
         engine.fts_state.commits.check_available()?;
         let mut writes = native.source_writes(Arc::clone(&engine.governor))?;
+        writes.push(checkpoint_incomplete);
         writes.extend(spatial.take_writes()?);
         writes.extend(sparse.take_writes());
         OwnedPreparedSource {
             storage: Arc::clone(&engine.storage),
             registry: Arc::clone(&engine.fts_state.commits),
             writes,
-            publication: ((native, spatial), sparse),
+            publication: (((native, spatial), sparse), clear_text),
             #[cfg(not(target_arch = "wasm32"))]
             queues,
             guards: Vec::new(),
@@ -170,6 +186,50 @@ pub(in crate::query) async fn truncate_source<S: StorageEngine>(
         .await?;
     }
     Ok(())
+}
+
+/// Clears the text indexes of `collection` inside `at_publish`, before the reader
+/// gate opens. A release error fences the store after the gate.
+struct ClearTextOverlays {
+    fts: Arc<FtsState>,
+    collection: String,
+    end: TruncateEnd,
+}
+
+impl PreparedSourcePublication for ClearTextOverlays {
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let Self {
+            fts,
+            collection,
+            end,
+        } = self;
+        let cleared = {
+            let mut manager = fts.manager.lock_or_recover();
+            match end {
+                TruncateEnd::CloseAt(ordinal) => {
+                    manager.end_collection_text(&collection, TextStamp::transient(ordinal))
+                }
+                TruncateEnd::Erase => manager
+                    .remove_collection_postings(&collection)
+                    .and_then(|()| manager.ensure_declaration_indices()),
+            }
+        };
+        let mut notes = PublishNotes::new();
+        if let Err(error) = cleared {
+            notes.after_gate(move || {
+                fts.commits.fence(format!(
+                    "a committed TRUNCATE could not clear or restore its text indexes: {error}"
+                ));
+            });
+        }
+        notes
+    }
+
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+
+    fn abandon(self) {}
 }
 
 /// Every current row of columnar collection `collection`, whose schema
@@ -193,37 +253,5 @@ pub(in crate::query) async fn ended_rows<S: StorageEngine>(
 }
 
 #[cfg(test)]
-mod tests {
-    use nodedb_types::timeseries::{MetricSample, TimeRange};
-
-    use super::*;
-    use crate::query::engine::test_engine;
-
-    #[tokio::test]
-    async fn truncate_without_schema_clears_metric_engine() {
-        let engine = test_engine().await;
-        for i in 0..3 {
-            engine.timeseries.lock().expect("ts").ingest_metric(
-                "raw",
-                "cpu",
-                Vec::new(),
-                MetricSample {
-                    timestamp_ms: i,
-                    value: 1.0,
-                },
-            );
-        }
-        let r = truncate(&engine, "raw").await.expect("truncate");
-        assert_eq!(r.command.as_deref(), Some("TRUNCATE"));
-        assert_eq!(r.rows_affected, 0);
-        assert!(
-            engine
-                .timeseries
-                .lock()
-                .expect("ts")
-                .scan("raw", &TimeRange::new(0, i64::MAX))
-                .expect("native rows")
-                .is_empty()
-        );
-    }
-}
+#[path = "truncate_tests.rs"]
+mod tests;

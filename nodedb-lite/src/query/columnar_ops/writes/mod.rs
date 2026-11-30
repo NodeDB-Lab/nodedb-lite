@@ -18,4 +18,4 @@ pub(crate) use ops::{InsertParams, delete, insert, update};
 pub(crate) use remove::delete_rows;
 pub(crate) use replace::{Replacement, replace_rows};
 pub use truncate::truncate;
-pub(crate) use truncate::{clear_overlays, truncate_coordinated};
+pub(crate) use truncate::truncate_coordinated;

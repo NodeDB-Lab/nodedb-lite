@@ -11,7 +11,7 @@ pub(crate) use super::keys::{
 };
 
 /// Existing per-field layout value. Identity encoding does not change its version.
-pub(super) const LAYOUT_PER_FIELD: u8 = 2;
+pub(crate) const LAYOUT_PER_FIELD: u8 = 2;
 pub(super) const META_SUBKEYS: &[&str] = &["fieldnorms", "analyzer", "language", "fuzzy"];
 pub(super) const DB: u64 = 0;
 pub(super) const TID: u64 = 0;
