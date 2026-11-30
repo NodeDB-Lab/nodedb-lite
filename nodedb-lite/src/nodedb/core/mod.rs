@@ -16,3 +16,4 @@ mod types;
 pub use types::{NodeDbLite, SyncGate};
 
 pub(crate) use flush::execute::{append_crdt_state_write, append_incremental_crdt_queue_metadata};
+pub(crate) use kv_local::KvOverlay;

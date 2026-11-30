@@ -141,6 +141,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         params
             .vector_state
             .set_snapshots(Arc::clone(&params.fts_state.commits.snapshots));
+        params
+            .fts_state
+            .commits
+            .snapshots
+            .set_kv_local(&params.kv_local);
         Self {
             _source_owner: params.fts_state.commits.owner(),
             crdt: params.crdt,

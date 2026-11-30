@@ -12,10 +12,13 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::WriteOp;
+
+/// Read overlay mapping composite KV keys to encoded values (`None` = tombstone).
+pub(crate) type KvOverlay = HashMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// Buffered KV writes for batch commit.
 ///
@@ -26,9 +29,10 @@ use crate::storage::engine::WriteOp;
 pub(crate) struct KvWriteBuffer {
     /// Pending write operations for batch commit.
     pub ops: Vec<WriteOp>,
-    /// Read overlay: maps composite KV key → value (None = deleted).
-    /// Lets `kv_get` see uncommitted writes without hitting storage.
-    pub overlay: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// CoW read overlay: maps composite KV key → value (None = deleted).
+    /// Lets `kv_get` see uncommitted writes without hitting storage and lets
+    /// snapshot capture clone the overlay in O(1).
+    pub overlay: Arc<KvOverlay>,
 }
 
 /// The write buffer and read cache of the public KV API.
@@ -61,7 +65,7 @@ impl KvLocalState {
         Self {
             write_buf: Mutex::new(KvWriteBuffer {
                 ops: Vec::with_capacity(1024),
-                overlay: HashMap::new(),
+                overlay: Arc::new(HashMap::new()),
             }),
             cache: Mutex::new(lru::LruCache::new(cache_capacity)),
             write_order: std::sync::Arc::new(tokio::sync::Mutex::new(())),
@@ -101,7 +105,7 @@ impl KvLocalState {
                 };
                 !key.starts_with(&prefix)
             });
-            buf.overlay.retain(|key, _| !key.starts_with(&prefix));
+            Arc::make_mut(&mut buf.overlay).retain(|key, _| !key.starts_with(&prefix));
             before - buf.ops.len()
         };
         let mut cache = self.cache.lock_or_recover();
@@ -141,7 +145,7 @@ mod tests {
                     key: key(c, k),
                     value: vec![1],
                 });
-                buf.overlay.insert(key(c, k), Some(vec![1]));
+                Arc::make_mut(&mut buf.overlay).insert(key(c, k), Some(vec![1]));
             }
             buf.ops.push(WriteOp::Delete {
                 ns: Namespace::Kv,

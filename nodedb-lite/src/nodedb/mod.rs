@@ -19,6 +19,7 @@ mod trait_impl;
 
 pub use crate::query::document_ops::purge::PurgeOutcome;
 pub use collection::{CollectionMeta, TransactionOp};
+pub(crate) use core::KvOverlay;
 pub use core::kv_local::KvLocalState;
 pub use core::{NodeDbLite, SyncGate};
 pub use diagnostic::DiagnosticDump;

@@ -441,7 +441,7 @@ async fn refused_buffer_flush_preserves_overlay_and_later_sql_follows_buffer_ord
             key: key.clone(),
             value: encoded.clone(),
         });
-        buffer.overlay.insert(key.clone(), Some(encoded));
+        Arc::make_mut(&mut buffer.overlay).insert(key.clone(), Some(encoded));
     }
     db.storage.interrupt(Interruption::Absent);
     assert!(db.kv_flush().await.is_err());

@@ -100,13 +100,30 @@ impl PreparedSourcePublication for KvPublication {
         self.indexes.publish_durable_rows(self.rows);
         self.indexes.forget_sorted(&self.sorted_names);
         if self.buffered > 0 {
-            let mut buffer = self.local.write_buf.lock_or_recover();
+            let mut guard = self.local.write_buf.lock_or_recover();
+            let buffer = &mut *guard;
             let flushed_len = self.buffered.min(buffer.ops.len());
             let kept = buffer.ops.split_off(flushed_len);
             let flushed = std::mem::replace(&mut buffer.ops, kept);
-            let overlay = std::mem::take(&mut buffer.overlay);
-            drop(buffer);
-            notes.defer_drop((flushed, overlay));
+            let new_overlay = if buffer.ops.is_empty() {
+                Arc::new(std::collections::HashMap::new())
+            } else {
+                let mut overlay = std::collections::HashMap::with_capacity(buffer.ops.len());
+                for op in &buffer.ops {
+                    match op {
+                        WriteOp::Put { key, value, .. } => {
+                            overlay.insert(key.clone(), Some(value.clone()));
+                        }
+                        WriteOp::Delete { key, .. } => {
+                            overlay.insert(key.clone(), None);
+                        }
+                    }
+                }
+                Arc::new(overlay)
+            };
+            let old_overlay = std::mem::replace(&mut buffer.overlay, new_overlay);
+            drop(guard);
+            notes.defer_drop((flushed, old_overlay));
         }
         let mut cache = self.local.cache.lock_or_recover();
         for key in &self.keys {
@@ -415,6 +432,11 @@ mod tests;
 pub(crate) async fn flush<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
 ) -> Result<usize, LiteError> {
+    if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+        pin.check_active()?;
+        engine.fts_state.commits.check_readable()?;
+        return Ok(0);
+    }
     // An empty buffer holds nothing to commit. A reader then does not wait
     // for the write-order lock, which an open transaction block can hold.
     if engine.kv_local.write_buf.lock_or_recover().ops.is_empty() {

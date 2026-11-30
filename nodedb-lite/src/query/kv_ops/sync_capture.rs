@@ -174,7 +174,7 @@ mod tests {
         {
             let mut buf = engine.kv_local.write_buf.lock_or_recover();
             let rkey = kv_key("kv", b"b");
-            buf.overlay.insert(rkey.clone(), Some(vec![0; 8]));
+            Arc::make_mut(&mut buf.overlay).insert(rkey.clone(), Some(vec![0; 8]));
             buf.ops.push(WriteOp::Put {
                 ns: Namespace::Kv,
                 key: rkey,

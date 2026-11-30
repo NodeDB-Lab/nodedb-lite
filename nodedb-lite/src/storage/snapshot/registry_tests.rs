@@ -159,3 +159,40 @@ fn structural_epoch_bump_invalidates_only_changed_collection() {
     ));
     assert!(core.check_collection_epoch("users", captured_users).is_ok());
 }
+
+#[test]
+fn capture_freezes_kv_overlay_via_cow() {
+    use std::num::NonZeroUsize;
+
+    use crate::nodedb::{KvLocalState, LockExt};
+
+    let core = core(1);
+    let empty = core.capture(CommitId::new(1));
+    assert!(empty.kv_overlay.is_empty());
+
+    let kv_local = Arc::new(KvLocalState::new(NonZeroUsize::new(8).expect("cap")));
+    core.set_kv_local(&kv_local);
+    {
+        let mut buf = kv_local.write_buf.lock_or_recover();
+        Arc::make_mut(&mut buf.overlay).insert(b"col\0k1".to_vec(), Some(b"v1".to_vec()));
+    }
+
+    let captured = core.capture(CommitId::new(2));
+    assert_eq!(
+        captured.kv_overlay.get(b"col\0k1".as_slice()),
+        Some(&Some(b"v1".to_vec()))
+    );
+
+    // Later CoW mutation must not mutate the captured overlay.
+    {
+        let mut buf = kv_local.write_buf.lock_or_recover();
+        let overlay = Arc::make_mut(&mut buf.overlay);
+        overlay.insert(b"col\0k1".to_vec(), None);
+        overlay.insert(b"col\0k2".to_vec(), Some(b"v2".to_vec()));
+    }
+    assert_eq!(
+        captured.kv_overlay.get(b"col\0k1".as_slice()),
+        Some(&Some(b"v1".to_vec()))
+    );
+    assert!(!captured.kv_overlay.contains_key(b"col\0k2".as_slice()));
+}

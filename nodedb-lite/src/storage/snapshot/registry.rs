@@ -5,12 +5,12 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::clock::PublishedClock;
 use super::limits::SnapshotLimits;
 use crate::error::LiteError;
-use crate::nodedb::LockExt;
+use crate::nodedb::{KvLocalState, KvOverlay, LockExt};
 use crate::storage::pinned_read::SnapshotCut;
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
@@ -22,6 +22,7 @@ use crate::storage::source_commit::PreparedSourcePublication;
 /// The mutex is a leaf: no lock is taken and nothing awaits while it is held.
 pub struct SnapshotCore {
     state: Mutex<CoreState>,
+    kv_local: OnceLock<Weak<KvLocalState>>,
 }
 
 struct CoreState {
@@ -39,11 +40,12 @@ struct PinRecord {
     expiring: Arc<AtomicBool>,
 }
 
-/// A captured cut, the lease that registers it, and the captured structural epochs.
+/// A captured cut, the lease that registers it, and the captured structural epochs and KV overlay.
 pub struct SnapshotCapture {
     pub(crate) cut: SnapshotCut,
     pub(crate) lease: SnapshotLease,
     pub(crate) structural_seq: Arc<HashMap<String, u64>>,
+    pub(crate) kv_overlay: Arc<KvOverlay>,
 }
 
 /// Holds the purge horizon at or below one pin's ordinal until it drops.
@@ -132,6 +134,22 @@ impl SnapshotCore {
                 pins: BTreeMap::new(),
                 structural_seq: Arc::new(HashMap::new()),
             }),
+            kv_local: OnceLock::new(),
+        }
+    }
+
+    /// Wire `kv_local` so snapshot captures freeze its KV write-buffer overlay.
+    pub(crate) fn set_kv_local(&self, kv_local: &Arc<KvLocalState>) {
+        let _ = self.kv_local.set(Arc::downgrade(kv_local));
+    }
+
+    fn capture_kv_overlay(&self) -> Arc<KvOverlay> {
+        match self.kv_local.get().and_then(Weak::upgrade) {
+            Some(kv_local) => {
+                let buf = kv_local.write_buf.lock_or_recover();
+                Arc::clone(&buf.overlay)
+            }
+            None => Arc::new(HashMap::new()),
         }
     }
 
@@ -231,6 +249,7 @@ impl SnapshotCore {
             let structural_seq = Arc::clone(&state.structural_seq);
             (ordinal, id, max_age_ms, structural_seq)
         };
+        let kv_overlay = self.capture_kv_overlay();
         SnapshotCapture {
             cut: SnapshotCut {
                 commit,
@@ -245,6 +264,7 @@ impl SnapshotCore {
                 max_age_ms,
             },
             structural_seq,
+            kv_overlay,
         }
     }
 
