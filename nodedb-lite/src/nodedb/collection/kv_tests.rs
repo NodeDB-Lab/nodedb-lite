@@ -114,17 +114,7 @@ async fn cache_capacity_eviction() {
 }
 #[tokio::test]
 async fn lazy_expiry_preserves_a_newer_buffered_put() {
-    let storage = PagedbStorageMem::open_in_memory().await.unwrap();
-    let db = NodeDbLite::open_with_config(
-        storage,
-        LiteConfig {
-            auto_flush_ms: 0,
-            sync_enabled: false,
-            ..LiteConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let db = open_unflushed_db().await;
     let key = kv_key("cfg", b"k");
     db.storage
         .put(Namespace::Kv, &key, &encode_value(1, b"expired"))
@@ -147,17 +137,7 @@ async fn lazy_expiry_preserves_a_newer_buffered_put() {
 #[tokio::test]
 async fn fenced_source_gate_waiters_leave_buffer_and_storage_unchanged() {
     for operation in 0..3 {
-        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
-        let db = NodeDbLite::open_with_config(
-            storage,
-            LiteConfig {
-                auto_flush_ms: 0,
-                sync_enabled: false,
-                ..LiteConfig::default()
-            },
-        )
-        .await
-        .unwrap();
+        let db = open_unflushed_db().await;
         let key = kv_key("cfg", b"k");
         let original = encode_value(if operation == 2 { 1 } else { 0 }, b"original");
         db.storage
@@ -203,7 +183,7 @@ async fn fenced_source_gate_waiters_leave_buffer_and_storage_unchanged() {
 }
 
 /// A pin of `db`'s storage at its latest commit.
-async fn snapshot_pin(db: &NodeDbLite<PagedbStorageMem>) -> SharedPin {
+pub(super) async fn snapshot_pin(db: &NodeDbLite<PagedbStorageMem>) -> SharedPin {
     let pin = db
         .storage
         .begin_snapshot_read(&db.fts_state.commits.snapshots)
@@ -254,6 +234,20 @@ async fn a_snapshot_read_never_deletes_a_rewritten_expired_key() {
         db.kv_get("col", "key").await.unwrap().as_deref(),
         Some(b"fresh".as_ref())
     );
+}
+
+pub(super) async fn open_unflushed_db() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
+    let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+    NodeDbLite::open_with_config(
+        storage,
+        LiteConfig {
+            auto_flush_ms: 0,
+            sync_enabled: false,
+            ..LiteConfig::default()
+        },
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

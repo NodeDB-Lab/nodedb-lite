@@ -32,7 +32,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         limit: Option<usize>,
     ) -> NodeDbResult<Vec<(Vec<u8>, Vec<u8>)>> {
         check_user_collection(collection)?;
-        crate::storage::snapshot_scope::check_scoped_active().map_err(NodeDbError::from)?;
+        if let Some(pin) = self.pinned_read_scope()? {
+            return self
+                .kv_range_scan_pinned(&pin, collection, start, end, limit)
+                .await;
+        }
         self.fts_state
             .commits
             .check_available()
@@ -42,28 +46,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map_err(NodeDbError::from)?;
         self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
-        let col_prefix_end = {
-            let mut p = collection.as_bytes().to_vec();
-            p.push(0);
-            p
-        };
-
-        // Build absolute start key (collection\0[user_start]).
-        let start_key: Option<Vec<u8>> = Some(match start {
-            Some(s) => {
-                let mut k = col_prefix_end.clone();
-                k.extend_from_slice(s);
-                k
-            }
-            None => col_prefix_end.clone(),
-        });
-
-        // Build absolute end key (collection\0[user_end]).
-        let end_key: Option<Vec<u8>> = end.map(|e| {
-            let mut k = col_prefix_end.clone();
-            k.extend_from_slice(e);
-            k
-        });
+        let (start_key, end_key) = range_bounds(collection, start, end);
 
         let entries = self
             .storage
@@ -109,9 +92,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             && !crate::storage::snapshot_scope::in_snapshot_scope()
         {
             let should_flush = {
-                let mut buf = self.kv_local.write_buf.lock_or_recover();
+                let mut guard = self.kv_local.write_buf.lock_or_recover();
+                let buf = &mut *guard;
+                let overlay = std::sync::Arc::make_mut(&mut buf.overlay);
                 for rkey in &expired_keys {
-                    buf.overlay.insert(rkey.clone(), None);
+                    overlay.insert(rkey.clone(), None);
                     buf.ops.push(WriteOp::Delete {
                         ns: Namespace::Kv,
                         key: rkey.clone(),
@@ -131,6 +116,42 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
+        Ok(results)
+    }
+
+    async fn kv_range_scan_pinned(
+        &self,
+        pin: &crate::storage::pinned_read::PinnedRead,
+        collection: &str,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> NodeDbResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let (start_key, end_key) = range_bounds(collection, start, end);
+        let overlay_entries = crate::query::kv_ops::overlay::overlay_in_range(
+            pin.kv_overlay(),
+            collection,
+            start,
+            end,
+        );
+        let fetch_limit = limit.map(|l| pinned_fetch_limit(l, overlay_entries.len()));
+        let entries = self
+            .storage
+            .scan_range_bounded(
+                Namespace::Kv,
+                start_key.as_deref(),
+                end_key.as_deref(),
+                fetch_limit,
+            )
+            .await?;
+        let mut results = crate::query::kv_ops::overlay::merge_overlay_entries(
+            collection,
+            entries,
+            &overlay_entries,
+        );
+        if let Some(limit) = limit {
+            results.truncate(limit);
+        }
         Ok(results)
     }
 
@@ -217,7 +238,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         count: usize,
     ) -> NodeDbResult<Vec<(String, Vec<u8>)>> {
         check_user_collection(collection)?;
-        crate::storage::snapshot_scope::check_scoped_active().map_err(NodeDbError::from)?;
+        if let Some(pin) = self.pinned_read_scope()? {
+            return self.kv_scan_pinned(&pin, collection, cursor, count).await;
+        }
         // Flush pending writes so storage is up to date.
         self.fts_state
             .commits
@@ -256,10 +279,48 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(results)
     }
 
+    async fn kv_scan_pinned(
+        &self,
+        pin: &crate::storage::pinned_read::PinnedRead,
+        collection: &str,
+        cursor: &str,
+        count: usize,
+    ) -> NodeDbResult<Vec<(String, Vec<u8>)>> {
+        let overlay_entries = crate::query::kv_ops::overlay::overlay_in_range(
+            pin.kv_overlay(),
+            collection,
+            Some(cursor.as_bytes()),
+            None,
+        );
+        let fetch_limit = pinned_fetch_limit(count, overlay_entries.len());
+        let start = kv_key(collection, cursor.as_bytes());
+        let entries = self
+            .storage
+            .scan_range(Namespace::Kv, &start, fetch_limit)
+            .await?;
+        let merged = crate::query::kv_ops::overlay::merge_overlay_entries(
+            collection,
+            entries,
+            &overlay_entries,
+        );
+        let mut results = Vec::with_capacity(count.min(merged.len()));
+        for (key_bytes, user_bytes) in merged {
+            if results.len() >= count {
+                break;
+            }
+            if let Ok(key_str) = String::from_utf8(key_bytes) {
+                results.push((key_str, user_bytes));
+            }
+        }
+        Ok(results)
+    }
+
     /// List all keys in a KV collection.
     pub async fn kv_keys(&self, collection: &str) -> NodeDbResult<Vec<String>> {
         check_user_collection(collection)?;
-        crate::storage::snapshot_scope::check_scoped_active().map_err(NodeDbError::from)?;
+        if let Some(pin) = self.pinned_read_scope()? {
+            return self.kv_keys_pinned(&pin, collection).await;
+        }
         // Flush pending writes first.
         self.fts_state
             .commits
@@ -297,6 +358,45 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
         Ok(keys)
+    }
+
+    fn pinned_read_scope(&self) -> NodeDbResult<Option<crate::storage::pinned_read::SharedPin>> {
+        let Some(pin) = crate::storage::snapshot_scope::scoped_pin() else {
+            return Ok(None);
+        };
+        pin.check_active().map_err(NodeDbError::from)?;
+        self.fts_state
+            .commits
+            .check_readable()
+            .map_err(NodeDbError::from)?;
+        Ok(Some(pin))
+    }
+
+    async fn kv_keys_pinned(
+        &self,
+        pin: &crate::storage::pinned_read::PinnedRead,
+        collection: &str,
+    ) -> NodeDbResult<Vec<String>> {
+        let overlay_entries = crate::query::kv_ops::overlay::overlay_in_range(
+            pin.kv_overlay(),
+            collection,
+            None,
+            None,
+        );
+        let prefix = kv_key(collection, b"");
+        let entries = self
+            .storage
+            .scan_range(Namespace::Kv, &prefix, usize::MAX)
+            .await?;
+        let merged = crate::query::kv_ops::overlay::merge_overlay_entries(
+            collection,
+            entries,
+            &overlay_entries,
+        );
+        Ok(merged
+            .into_iter()
+            .filter_map(|(key_bytes, _)| String::from_utf8(key_bytes).ok())
+            .collect())
     }
 
     /// Subscribe to a subset of KV keys matching a pattern.
@@ -345,4 +445,35 @@ fn glob_matches(pattern: &str, input: &str) -> bool {
     }
 
     pi == pat.len()
+}
+
+fn pinned_fetch_limit(target: usize, overlay_len: usize) -> usize {
+    if target == 0 {
+        0
+    } else {
+        target.saturating_add(overlay_len).saturating_add(32)
+    }
+}
+
+fn range_bounds(
+    collection: &str,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let mut col_prefix = collection.as_bytes().to_vec();
+    col_prefix.push(0);
+    let start_key = Some(match start {
+        Some(s) => {
+            let mut k = col_prefix.clone();
+            k.extend_from_slice(s);
+            k
+        }
+        None => col_prefix.clone(),
+    });
+    let end_key = end.map(|e| {
+        let mut k = col_prefix;
+        k.extend_from_slice(e);
+        k
+    });
+    (start_key, end_key)
 }

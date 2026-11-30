@@ -83,10 +83,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
         key: &str,
     ) -> NodeDbResult<(Option<Vec<u8>>, u64)> {
         let rkey = kv_key(collection, key.as_bytes());
-        let buffered: Option<Option<Vec<u8>>> = {
-            let buf = self.kv_local.write_buf.lock_or_recover();
-            buf.overlay.get(&rkey).cloned()
-        };
+        let buffered: Option<Option<Vec<u8>>> =
+            if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+                pin.check_active().map_err(NodeDbError::from)?;
+                pin.kv_overlay().get(&rkey).cloned()
+            } else {
+                let buf = self.kv_local.write_buf.lock_or_recover();
+                buf.overlay.get(&rkey).cloned()
+            };
         let stored = match buffered {
             Some(entry) => entry,
             None => self.storage.get(Namespace::Kv, &rkey).await?,

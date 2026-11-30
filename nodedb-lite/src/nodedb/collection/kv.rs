@@ -17,7 +17,6 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use super::super::{LockExt, NodeDbLite};
 use super::reserved::check_user_collection;
 use crate::storage::engine::{StorageEngine, WriteOp};
-use crate::storage::snapshot_scope::in_snapshot_scope;
 
 /// Flush the write buffer when it reaches this many operations.
 pub(super) const KV_FLUSH_THRESHOLD: usize = 1024;
@@ -132,7 +131,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // Scope all mutex work so no guard is live at the await point.
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
-            buf.overlay.insert(rkey.clone(), Some(encoded.clone()));
+            std::sync::Arc::make_mut(&mut buf.overlay).insert(rkey.clone(), Some(encoded.clone()));
             buf.ops.push(WriteOp::Put {
                 ns: Namespace::Kv,
                 key: rkey.clone(),
@@ -163,37 +162,37 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// then falls through to the KV store.
     pub async fn kv_get(&self, collection: &str, key: &str) -> NodeDbResult<Option<Vec<u8>>> {
         check_user_collection(collection)?;
-        crate::storage::snapshot_scope::check_scoped_active().map_err(NodeDbError::from)?;
+        let pin = crate::storage::snapshot_scope::scoped_pin();
+        if let Some(pin) = &pin {
+            pin.check_active().map_err(NodeDbError::from)?;
+        }
         self.fts_state
             .commits
             .check_readable()
             .map_err(NodeDbError::from)?;
-        let _source = tokio::select! {
-            error = self.fts_state.commits.fenced() => return Err(NodeDbError::from(error)),
-            guard = std::sync::Arc::clone(&self.kv_local.source_gate).read_owned() => guard,
+        let _source = if pin.is_none() {
+            let guard = tokio::select! {
+                error = self.fts_state.commits.fenced() => return Err(NodeDbError::from(error)),
+                guard = std::sync::Arc::clone(&self.kv_local.source_gate).read_owned() => guard,
+            };
+            self.fts_state
+                .commits
+                .check_readable()
+                .map_err(NodeDbError::from)?;
+            Some(guard)
+        } else {
+            None
         };
-        self.fts_state
-            .commits
-            .check_readable()
-            .map_err(NodeDbError::from)?;
         let rkey = kv_key(collection, key.as_bytes());
 
-        // Always acquire the write-buffer lock to check the overlay first.
-        // This prevents torn reads that could occur if an unconditional
-        // Acquire load of a length counter raced with a concurrent writer.
-        // Scope the guard so it is not live at any await point.
-        let overlay_result: Option<Option<Vec<u8>>> = {
+        // Always acquire the write-buffer lock to check the overlay first outside
+        // a snapshot scope. Inside a snapshot scope, read the frozen overlay
+        // captured with the pin.
+        let overlay_result: Option<Option<Vec<u8>>> = if let Some(pin) = &pin {
+            crate::query::kv_ops::overlay::decode_overlay_entry(pin.kv_overlay().get(&rkey))
+        } else {
             let buf = self.kv_local.write_buf.lock_or_recover();
-            buf.overlay.get(&rkey).map(|entry| match entry {
-                Some(stored) => decode_value(stored).and_then(|(deadline, user_bytes)| {
-                    if is_expired(deadline) {
-                        None
-                    } else {
-                        Some(user_bytes.to_vec())
-                    }
-                }),
-                None => None,
-            })
+            crate::query::kv_ops::overlay::decode_overlay_entry(buf.overlay.get(&rkey))
         };
         if let Some(result) = overlay_result {
             return Ok(result);
@@ -202,7 +201,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // Cache check: look up the composite key before hitting storage.
         // Guard scoped to the block; no await inside.
         // The cache holds the latest commit's value. A snapshot read reads its own commit.
-        let cache_result: Option<Option<Vec<u8>>> = if in_snapshot_scope() {
+        let cache_result: Option<Option<Vec<u8>>> = if pin.is_some() {
             None
         } else {
             let mut cache = self.kv_local.cache.lock_or_recover();
@@ -240,7 +239,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                             // and keeps it. A snapshot read saw an older commit,
                             // so the key can hold a live value now.
                             drop(_source);
-                            if !self.fts_state.commits.is_read_only() && !in_snapshot_scope() {
+                            if !self.fts_state.commits.is_read_only() && pin.is_none() {
                                 self.kv_lazy_delete(rkey).await?;
                             }
                             Ok(None)
@@ -249,7 +248,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                             // Populate cache with the raw encoded bytes before returning.
                             // A snapshot read leaves the cache alone: it holds the latest commit.
                             // Guard scoped to block; no await follows inside this branch.
-                            if !in_snapshot_scope() {
+                            if pin.is_none() {
                                 self.kv_local.cache.lock_or_recover().put(rkey, raw);
                             }
                             Ok(Some(result))
@@ -297,7 +296,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
-            buf.overlay.insert(rkey.clone(), None);
+            std::sync::Arc::make_mut(&mut buf.overlay).insert(rkey.clone(), None);
             buf.ops.push(WriteOp::Delete {
                 ns: Namespace::Kv,
                 key: rkey.clone(),
@@ -356,7 +355,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
-            buf.overlay.insert(rkey.clone(), None);
+            std::sync::Arc::make_mut(&mut buf.overlay).insert(rkey.clone(), None);
             buf.ops.push(WriteOp::Delete {
                 ns: Namespace::Kv,
                 key: rkey.clone(),
@@ -412,3 +411,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 #[cfg(test)]
 #[path = "kv_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "kv_snapshot_tests.rs"]
+mod snapshot_tests;
