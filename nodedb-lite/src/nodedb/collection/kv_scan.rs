@@ -32,7 +32,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         limit: Option<usize>,
     ) -> NodeDbResult<Vec<(Vec<u8>, Vec<u8>)>> {
         check_user_collection(collection)?;
-        if let Some(pin) = self.pinned_read_scope()? {
+        if let Some(pin) = self.pinned_read_scope(collection)? {
             return self
                 .kv_range_scan_pinned(&pin, collection, start, end, limit)
                 .await;
@@ -238,7 +238,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         count: usize,
     ) -> NodeDbResult<Vec<(String, Vec<u8>)>> {
         check_user_collection(collection)?;
-        if let Some(pin) = self.pinned_read_scope()? {
+        if let Some(pin) = self.pinned_read_scope(collection)? {
             return self.kv_scan_pinned(&pin, collection, cursor, count).await;
         }
         // Flush pending writes so storage is up to date.
@@ -318,7 +318,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// List all keys in a KV collection.
     pub async fn kv_keys(&self, collection: &str) -> NodeDbResult<Vec<String>> {
         check_user_collection(collection)?;
-        if let Some(pin) = self.pinned_read_scope()? {
+        if let Some(pin) = self.pinned_read_scope(collection)? {
             return self.kv_keys_pinned(&pin, collection).await;
         }
         // Flush pending writes first.
@@ -360,11 +360,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(keys)
     }
 
-    fn pinned_read_scope(&self) -> NodeDbResult<Option<crate::storage::pinned_read::SharedPin>> {
+    fn pinned_read_scope(
+        &self,
+        collection: &str,
+    ) -> NodeDbResult<Option<crate::storage::pinned_read::SharedPin>> {
         let Some(pin) = crate::storage::snapshot_scope::scoped_pin() else {
             return Ok(None);
         };
-        pin.check_active().map_err(NodeDbError::from)?;
+        pin.check_collection(collection)
+            .map_err(NodeDbError::from)?;
         self.fts_state
             .commits
             .check_readable()

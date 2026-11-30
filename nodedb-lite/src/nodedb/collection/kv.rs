@@ -165,7 +165,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         check_user_collection(collection)?;
         let pin = crate::storage::snapshot_scope::scoped_pin();
         if let Some(pin) = &pin {
-            pin.check_active().map_err(NodeDbError::from)?;
+            pin.check_collection(collection)
+                .map_err(NodeDbError::from)?;
         }
         self.fts_state
             .commits

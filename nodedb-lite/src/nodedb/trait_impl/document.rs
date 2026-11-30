@@ -48,6 +48,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         id: &str,
     ) -> NodeDbResult<Option<Document>> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+        }
         if is_bitemporal(&*self.storage, collection).await? {
             let version = versioned_get_current(&*self.storage, collection, id).await?;
             return version
@@ -200,6 +203,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         as_of_ms: Option<i64>,
         valid_time_ms: Option<i64>,
     ) -> NodeDbResult<Option<Document>> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+        }
         if !is_bitemporal(&*self.storage, collection).await? {
             return Err(NodeDbError::bad_request(
                 "document_get_as_of requires a collection created WITH (bitemporal=true)",
