@@ -428,6 +428,7 @@ pub(crate) async fn flush<S: StorageEngine>(
 pub(crate) async fn read<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
 ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, LiteError> {
+    crate::storage::snapshot_scope::check_scoped_active()?;
     engine.fts_state.commits.check_readable()?;
     let guard = tokio::select! {
         error = engine.fts_state.commits.fenced() => return Err(error),

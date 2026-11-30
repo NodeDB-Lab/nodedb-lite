@@ -163,6 +163,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// then falls through to the KV store.
     pub async fn kv_get(&self, collection: &str, key: &str) -> NodeDbResult<Option<Vec<u8>>> {
         check_user_collection(collection)?;
+        crate::storage::snapshot_scope::check_scoped_active().map_err(NodeDbError::from)?;
         self.fts_state
             .commits
             .check_readable()

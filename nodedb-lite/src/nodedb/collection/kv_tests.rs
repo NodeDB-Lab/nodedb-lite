@@ -255,3 +255,46 @@ async fn a_snapshot_read_never_deletes_a_rewritten_expired_key() {
         Some(b"fresh".as_ref())
     );
 }
+
+#[tokio::test]
+async fn expired_scoped_pin_fails_kv_read_entrypoints_with_write_conflict() {
+    use crate::storage::snapshot::{SnapshotCore, SnapshotLimits};
+    use nodedb_types::error::ErrorCode;
+
+    let db = open_db().await;
+    db.kv_put("col", "key", b"v1").await.unwrap();
+    db.kv_flush().await.unwrap();
+
+    let limited = std::sync::Arc::new(SnapshotCore::with_limits(
+        0,
+        SnapshotLimits {
+            max_open: 1,
+            ..SnapshotLimits::default()
+        },
+    ));
+    let first = SharedPin::new(db.storage.begin_snapshot_read(&limited).await.unwrap());
+    let _second = SharedPin::new(db.storage.begin_snapshot_read(&limited).await.unwrap());
+
+    let get_err = with_snapshot_scope(SharedPin::clone(&first), db.kv_get("col", "key"))
+        .await
+        .unwrap_err();
+    assert_eq!(get_err.code(), ErrorCode::WRITE_CONFLICT);
+
+    let range_err = with_snapshot_scope(
+        SharedPin::clone(&first),
+        db.kv_range_scan("col", None, None, None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(range_err.code(), ErrorCode::WRITE_CONFLICT);
+
+    let scan_err = with_snapshot_scope(SharedPin::clone(&first), db.kv_scan("col", "", 10))
+        .await
+        .unwrap_err();
+    assert_eq!(scan_err.code(), ErrorCode::WRITE_CONFLICT);
+
+    let keys_err = with_snapshot_scope(first, db.kv_keys("col"))
+        .await
+        .unwrap_err();
+    assert_eq!(keys_err.code(), ErrorCode::WRITE_CONFLICT);
+}

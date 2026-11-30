@@ -32,6 +32,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         limit: Option<usize>,
     ) -> NodeDbResult<Vec<(Vec<u8>, Vec<u8>)>> {
         check_user_collection(collection)?;
+        crate::storage::snapshot_scope::check_scoped_active().map_err(NodeDbError::from)?;
         self.fts_state
             .commits
             .check_available()
@@ -216,6 +217,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         count: usize,
     ) -> NodeDbResult<Vec<(String, Vec<u8>)>> {
         check_user_collection(collection)?;
+        crate::storage::snapshot_scope::check_scoped_active().map_err(NodeDbError::from)?;
         // Flush pending writes so storage is up to date.
         self.fts_state
             .commits
@@ -257,6 +259,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// List all keys in a KV collection.
     pub async fn kv_keys(&self, collection: &str) -> NodeDbResult<Vec<String>> {
         check_user_collection(collection)?;
+        crate::storage::snapshot_scope::check_scoped_active().map_err(NodeDbError::from)?;
         // Flush pending writes first.
         self.fts_state
             .commits
