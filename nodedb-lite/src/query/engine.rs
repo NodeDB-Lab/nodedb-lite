@@ -282,15 +282,54 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if let Some(control) = super::txn::control::classify(sql) {
             return Err(super::txn::execute::requires_session(&control));
         }
-        if let Some(result) = self.try_handle_ddl(sql).await {
+        if crate::storage::snapshot_scope::in_snapshot_scope() {
+            if let Some(result) = self.try_handle_ddl(sql).await {
+                return result;
+            }
+            let (plans, _) = self.plan_statement(sql, params).await?;
+            return self.execute_plans(&plans).await;
+        }
+        if super::ddl::dispatch::claims_ddl(sql) && super::txn::routing::ddl_reads_only(sql) {
+            let pin = self.capture_snapshot_pin().await?;
+            if let Some(result) =
+                crate::storage::snapshot_scope::with_snapshot_scope(pin, self.try_handle_ddl(sql))
+                    .await
+            {
+                return result;
+            }
+        } else if let Some(result) = self.try_handle_ddl(sql).await {
             return result;
         }
-        let (plans, _) = self.plan_statement(sql, params).await?;
+        let pin = self.capture_snapshot_pin().await?;
+        let (plans, _) = crate::storage::snapshot_scope::with_snapshot_scope(
+            crate::storage::pinned_read::SharedPin::clone(&pin),
+            self.plan_statement(sql, params),
+        )
+        .await?;
+        if plans.iter().any(plan_mutates_source) {
+            drop(pin);
+            self.execute_plans(&plans).await
+        } else {
+            crate::storage::snapshot_scope::with_snapshot_scope(pin, self.execute_plans(&plans))
+                .await
+        }
+    }
 
+    pub(in crate::query) async fn capture_snapshot_pin(
+        &self,
+    ) -> Result<crate::storage::pinned_read::SharedPin, LiteError> {
+        Ok(crate::storage::pinned_read::SharedPin::new(
+            self.storage
+                .begin_snapshot_read(&self.fts_state.commits.snapshots)
+                .await?,
+        ))
+    }
+
+    async fn execute_plans(&self, plans: &[SqlPlan]) -> Result<QueryResult, LiteError> {
         // One statement can plan to several units: `TRUNCATE a, b` yields one
         // plan per collection. Every unit runs; the last result is the answer.
         let mut result = QueryResult::empty();
-        for plan in &plans {
+        for plan in plans {
             result = self.execute_plan(plan).await?;
         }
         Ok(result)

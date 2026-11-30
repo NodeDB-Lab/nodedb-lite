@@ -18,7 +18,6 @@ tokio::task_local! {
 }
 
 /// Run `read` with storage reads of `pin`'s store at `pin`'s commit. An inner scope shadows an outer one.
-#[cfg(test)]
 pub(crate) async fn with_snapshot_scope<F: Future>(pin: SharedPin, read: F) -> F::Output {
     SNAPSHOT_SCOPE.scope(Some(pin), read).await
 }
