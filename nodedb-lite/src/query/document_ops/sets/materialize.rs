@@ -71,8 +71,8 @@ pub async fn materialize_scan<S: StorageEngine>(
             }
             let map: HashMap<String, Value> = columns
                 .iter()
-                .enumerate()
-                .filter_map(|(i, col)| row.get(i).map(|value| (col.name.clone(), value.clone())))
+                .zip(row)
+                .map(|(col, value)| (col.name.clone(), value))
                 .collect();
             let bytes = zerompk::to_msgpack_vec(&Value::Object(map)).map_err(|e| {
                 LiteError::Serialization {
