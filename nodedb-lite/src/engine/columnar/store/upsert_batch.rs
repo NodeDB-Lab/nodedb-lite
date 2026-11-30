@@ -74,9 +74,8 @@ impl super::prepared::PreparedColumnarMutation {
         collection: &str,
         incoming: &[Vec<Value>],
         admission: OrdinalAdmission<'_>,
-        mut materialize: impl FnMut(usize, &[Value], i64) -> Result<Vec<Value>, LiteError> + Send,
-        mut resolve: impl FnMut(usize, &[Value], Option<&[Value]>, i64) -> Result<Vec<Value>, LiteError>
-        + Send,
+        mut materialize: impl FnMut(usize, &[Value], i64) -> Result<Vec<Value>, LiteError>,
+        mut resolve: impl FnMut(usize, &[Value], Option<&[Value]>, i64) -> Result<Vec<Value>, LiteError>,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
         let stamps = self.reserve_fresh_stamps(admission, incoming.len())?;
         let Some(&first) = stamps.first() else {
@@ -143,8 +142,7 @@ impl super::prepared::PreparedColumnarMutation {
         collection: &str,
         incoming: &[Vec<Value>],
         system_from: SystemStamp<'_>,
-        mut resolve: impl FnMut(usize, &[Value], Option<&[Value]>, i64) -> Result<Vec<Value>, LiteError>
-        + Send,
+        mut resolve: impl FnMut(usize, &[Value], Option<&[Value]>, i64) -> Result<Vec<Value>, LiteError>,
     ) -> Result<Vec<Vec<Value>>, LiteError> {
         if incoming.is_empty() {
             return Ok(Vec::new());
