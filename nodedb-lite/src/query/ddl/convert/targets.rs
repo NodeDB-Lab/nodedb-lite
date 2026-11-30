@@ -34,12 +34,15 @@ use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::AnyPublication;
 
 use super::super::composite_key::{declared_key_columns, refuse_unsupported_composite_key};
-use super::super::engine_meta::collection_meta_deletes;
+use super::super::engine_meta::{collection_meta_deletes, read_collection_meta};
 use super::retire::{Landing, SourceRemoval};
-use super::schema::{conversion_refused, document_to_row, parse_convert_sql};
+use super::schema::{
+    conversion_refused, default_convert_schema, document_to_row_with_id, parse_convert_strict_sql,
+    schema_from_type_guards,
+};
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
-    /// Handle: CONVERT COLLECTION <name> TO strict (<col_defs>)
+    /// Handle: CONVERT [COLLECTION] <name> TO strict|document_strict [(<col_defs>)]
     ///
     /// Reads all schemaless documents from the CRDT engine, validates each
     /// against the target schema, and writes as Binary Tuples in the strict engine.
@@ -48,8 +51,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
-        let (source_name, target_schema) = parse_convert_sql(sql, "strict")?;
+        let (source_name, explicit_schema) = parse_convert_strict_sql(sql)?;
         crate::nodedb::collection::check_user_collection(&source_name)?;
+        let target_schema = match explicit_schema {
+            Some(schema) => schema,
+            None => match read_collection_meta(&*self.storage, &source_name).await? {
+                Some(meta) if !meta.type_guards.is_empty() => {
+                    schema_from_type_guards(&meta.type_guards)?
+                }
+                _ => default_convert_schema(),
+            },
+        };
         self.convert_to_strict(&source_name, target_schema).await
     }
 
@@ -124,7 +136,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         let rows: Vec<Vec<Value>> = docs
             .iter()
-            .map(|doc| document_to_row(&doc.fields, &target_schema.columns))
+            .map(|doc| document_to_row_with_id(Some(&doc.id), &doc.fields, &target_schema.columns))
             .collect();
         let landed = match self
             .land_strict_rows(permit, source_name, &docs, &rows)

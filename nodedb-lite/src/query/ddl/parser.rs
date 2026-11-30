@@ -26,7 +26,7 @@ pub(super) fn parse_strict_schema(
     strict_schema(parse_columns(sql)?, bitemporal)
 }
 
-fn strict_schema(
+pub(super) fn strict_schema(
     mut columns: Vec<nodedb_types::columnar::ColumnDef>,
     bitemporal: bool,
 ) -> Result<nodedb_types::columnar::StrictSchema, LiteError> {
