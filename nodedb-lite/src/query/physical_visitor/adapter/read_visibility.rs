@@ -12,16 +12,14 @@ pub(super) fn read_operation<'a, S: StorageEngine>(
     operation: impl FnOnce() -> Result<LitePhysicalFut<'a>, LiteError>,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     let witness = if read {
-        Some(engine.fts_state.commits.read_witness()?)
+        engine.fts_state.commits.scoped_read_witness()?
     } else {
         None
     };
     let future = operation()?;
     Ok(Box::pin(async move {
         let result = future.await;
-        if let Some(witness) = witness {
-            engine.fts_state.commits.check_witness(witness)?;
-        }
+        engine.fts_state.commits.check_scoped_witness(witness)?;
         result
     }))
 }

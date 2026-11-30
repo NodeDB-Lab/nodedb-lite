@@ -105,7 +105,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .text_search_impl(collection, field, query, top_k, params, allowed_ids)
                 .await;
         };
-        let witness = self.fts_state.commits.read_witness()?;
+        let witness = self.fts_state.commits.scoped_read_witness()?;
         let native_allowed =
             crate::query::text_index::native_text_allowed_ids(engine, collection, allowed_ids)
                 .await?;
@@ -119,7 +119,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
         let mut result = run_text_search_staged(&self.fts_state, &self.crdt, request, &staged)?;
         crate::query::text_index::hydrate_native_text_hits(engine, collection, &mut result).await?;
-        self.fts_state.commits.check_witness(witness)?;
+        self.fts_state.commits.check_scoped_witness(witness)?;
         Ok(result)
     }
 }

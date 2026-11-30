@@ -19,10 +19,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         params: &HybridSearchParams<'_>,
     ) -> NodeDbResult<Vec<SearchResult>> {
-        let witness = self.fts_state.commits.read_witness()?;
+        let witness = self.fts_state.commits.scoped_read_witness()?;
 
         if params.top_k == 0 || params.allowed_ids.is_some_and(HashSet::is_empty) {
-            self.fts_state.commits.check_witness(witness)?;
+            self.fts_state.commits.check_scoped_witness(witness)?;
             return Ok(Vec::new());
         }
         let vector_results = if params.vector_k == 0 {
@@ -88,7 +88,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             })
             .collect();
-        self.fts_state.commits.check_witness(witness)?;
+        self.fts_state.commits.check_scoped_witness(witness)?;
         Ok(results)
     }
 }

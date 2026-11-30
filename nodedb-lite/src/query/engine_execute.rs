@@ -51,17 +51,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         plan: &SqlPlan,
         context: ExecutionContext<'_>,
     ) -> Result<StatementResult, LiteError> {
-        self.fts_state.commits.check_readable()?;
         let witness = if plan_mutates_source(plan) {
+            self.fts_state.commits.check_readable()?;
             None
         } else {
-            Some(self.fts_state.commits.read_witness()?)
+            self.fts_state.commits.scoped_read_witness()?
         };
 
         if let Some(result) = super::statement_scan::bound_read(self, plan, &context)? {
-            if let Some(witness) = witness {
-                self.fts_state.commits.check_witness(witness)?;
-            }
+            self.fts_state.commits.check_scoped_witness(witness)?;
             return Ok(StatementResult {
                 result,
                 shape: RowShape::Relational,
@@ -127,9 +125,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 source_shape,
             )?;
         }
-        if let Some(witness) = witness {
-            self.fts_state.commits.check_witness(witness)?;
-        }
+        self.fts_state.commits.check_scoped_witness(witness)?;
         Ok(StatementResult { result, shape })
     }
 }

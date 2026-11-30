@@ -24,7 +24,7 @@ pub(crate) async fn read<S: StorageEngine>(
     collection: &str,
     id: Option<&str>,
 ) -> Result<Option<QueryResult>, LiteError> {
-    let witness = engine.fts_state.commits.read_witness()?;
+    let witness = engine.fts_state.commits.scoped_read_witness()?;
     let metadata = RowMetadata::read(engine, collection, "").await?;
     let Some(primary) = &metadata.primary else {
         return Ok(None);
@@ -80,7 +80,7 @@ pub(crate) async fn read<S: StorageEngine>(
             columns.push(column);
         }
     }
-    engine.fts_state.commits.check_witness(witness)?;
+    engine.fts_state.commits.check_scoped_witness(witness)?;
     Ok(Some(ordered_result(columns, rows)))
 }
 

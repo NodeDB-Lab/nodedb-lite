@@ -97,6 +97,27 @@ impl CriticalCommits {
         Ok(())
     }
 
+    /// Capture an optimistic read witness outside a snapshot scope.
+    ///
+    /// Inside a snapshot scope, checks readability and returns `None` because
+    /// the pinned snapshot already isolates the read from concurrent commits.
+    pub(crate) fn scoped_read_witness(&self) -> Result<Option<u64>, LiteError> {
+        if crate::storage::snapshot_scope::in_snapshot_scope() {
+            self.check_readable()?;
+            Ok(None)
+        } else {
+            Ok(Some(self.read_witness()?))
+        }
+    }
+
+    /// Verify a witness returned by [`Self::scoped_read_witness`].
+    pub(crate) fn check_scoped_witness(&self, witness: Option<u64>) -> Result<(), LiteError> {
+        if let Some(witness) = witness {
+            self.check_witness(witness)?;
+        }
+        Ok(())
+    }
+
     /// The receipt lease serializes reservations. Check both increments before storage I/O.
     pub(crate) fn begin_publication(&self) -> Result<u64, LiteError> {
         let mut state = self.state.lock_or_recover();

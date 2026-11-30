@@ -55,7 +55,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         params: TextSearchParams,
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
-        let witness = self.fts_state.commits.read_witness()?;
+        let witness = self.fts_state.commits.scoped_read_witness()?;
         if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
             pin.check_collection(collection)?;
         }
@@ -95,7 +95,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             &mut result,
         )
         .await?;
-        self.fts_state.commits.check_witness(witness)?;
+        self.fts_state.commits.check_scoped_witness(witness)?;
         Ok(result)
     }
 }
