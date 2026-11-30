@@ -17,22 +17,24 @@ use nodedb_types::sync::wire::{ArrayAdvisoryRefusedMsg, ArrayCatchupCompleteMsg}
 /// [`SyncDelegate`](super::SyncDelegate).
 #[async_trait::async_trait]
 pub trait SyncArrayCatchUpDelegate: Send + Sync + 'static {
-    /// The catch-up request for `array` is about to go out. The push loop
-    /// calls it right before the send, so Origin's answer never arrives
-    /// first.
-    fn array_catchup_sent(&self, array: &str);
+    /// The catch-up request for `array` with `request_id` is about to go out.
+    /// The push loop calls it right before the send, so Origin's answer never
+    /// arrives first.
+    fn array_catchup_sent(&self, array: &str, request_id: u64);
 
     /// Apply an `ArrayCatchupComplete`.
     ///
-    /// The marker releases the holds its catch-up covers: each one set
-    /// before the catch-up began. When no hold on the array remains, the
+    /// When `request_id` is `Some(id)`, the marker releases the holds covered
+    /// by that request: each one set before it began. `None` (Origin lag
+    /// recovery) releases no hold. When no hold on the array remains, the
     /// array's catch-up mark moves up to the HLC Origin streamed through. A
     /// hold set by a frame skipped after the catch-up began stays, and the
     /// mark stays with it. Errors are logged.
     async fn handle_array_catchup_complete(&self, msg: &ArrayCatchupCompleteMsg);
 
-    /// Apply Origin's refusal of an `ArrayCatchupRequest`. The catch-up ends
-    /// with no marker, and the array's mark holds, as for a skipped op. A
-    /// refusal that names no array holds every mark. Errors are logged.
+    /// Apply Origin's refusal of an `ArrayCatchupRequest`. When `request_id`
+    /// matches a started catch-up, that request ends with no marker and the
+    /// array's mark holds. `None` ends no started catch-up. A refusal that
+    /// names no array holds every mark. Errors are logged.
     fn handle_array_catchup_refused(&self, msg: &ArrayAdvisoryRefusedMsg);
 }

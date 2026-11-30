@@ -19,6 +19,7 @@ use nodedb_types::sync::wire::{
 pub struct MockArrayState {
     catchups: Mutex<Vec<ArrayCatchupRequestMsg>>,
     catchup_rounds: AtomicU64,
+    next_request_id: AtomicU64,
     snapshot_frames: Mutex<Vec<String>>,
     pending: Mutex<Vec<PendingArrayOp>>,
     retired: Mutex<Vec<Hlc>>,
@@ -116,6 +117,7 @@ impl MockArrayState {
             RejectDisposition::CatchUp => Some(ArrayCatchupRequestMsg {
                 array: msg.array.clone(),
                 from_hlc_bytes: [0u8; 18],
+                request_id: self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1,
             }),
             RejectDisposition::ResendSchema | RejectDisposition::Park => None,
         }

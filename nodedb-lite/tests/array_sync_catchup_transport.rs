@@ -75,10 +75,11 @@ fn remote_hlc(ms: u64) -> Hlc {
     hlc(ms, replica(REMOTE_REPLICA))
 }
 
-fn catchup(array: &str, from: Hlc) -> ArrayCatchupRequestMsg {
+fn catchup(array: &str, from: Hlc, request_id: u64) -> ArrayCatchupRequestMsg {
     ArrayCatchupRequestMsg {
         array: array.into(),
         from_hlc_bytes: from.to_bytes(),
+        request_id,
     }
 }
 
@@ -138,24 +139,24 @@ async fn catchup_requests_are_sent_after_every_handshake() {
     let client = make_client(&origin);
     let mock = Arc::new(MockDelegate::new());
     mock.array.set_catchups(vec![
-        catchup("alpha", Hlc::ZERO),
-        catchup("beta", remote_hlc(700)),
+        catchup("alpha", Hlc::ZERO, 1),
+        catchup("beta", remote_hlc(700), 2),
     ]);
     let _guard = spawn_loop(&client, Arc::clone(&mock));
 
     let mut ws = origin.accept_handshaked().await;
-    assert_eq!(next_catchup(&mut ws).await, catchup("alpha", Hlc::ZERO));
+    assert_eq!(next_catchup(&mut ws).await, catchup("alpha", Hlc::ZERO, 1));
     assert_eq!(
         next_catchup(&mut ws).await,
-        catchup("beta", remote_hlc(700))
+        catchup("beta", remote_hlc(700), 2)
     );
     disconnect(ws).await;
 
     let mut ws = origin.accept_handshaked().await;
-    assert_eq!(next_catchup(&mut ws).await, catchup("alpha", Hlc::ZERO));
+    assert_eq!(next_catchup(&mut ws).await, catchup("alpha", Hlc::ZERO, 1));
     assert_eq!(
         next_catchup(&mut ws).await,
-        catchup("beta", remote_hlc(700))
+        catchup("beta", remote_hlc(700), 2)
     );
     assert_eq!(mock.array.catchup_rounds(), 2, "one round per session");
 }
@@ -165,30 +166,35 @@ async fn catchup_end_markers_and_refusals_reach_the_delegate() {
     let origin = MockOrigin::bind().await;
     let client = make_client(&origin);
     let mock = Arc::new(MockDelegate::new());
-    mock.array.set_catchups(vec![catchup("alpha", Hlc::ZERO)]);
+    mock.array
+        .set_catchups(vec![catchup("alpha", Hlc::ZERO, 1)]);
     let _guard = spawn_loop(&client, Arc::clone(&mock));
 
     let mut ws = origin.accept_handshaked().await;
-    assert_eq!(next_catchup(&mut ws).await, catchup("alpha", Hlc::ZERO));
-    assert_eq!(mock.array.catchup_events(), vec!["sent:alpha".to_string()]);
+    assert_eq!(next_catchup(&mut ws).await, catchup("alpha", Hlc::ZERO, 1));
+    assert_eq!(
+        mock.array.catchup_events(),
+        vec!["sent:alpha:1".to_string()]
+    );
 
     // A refused ack names no catch-up, so it reaches no catch-up handler.
-    let refused = |request| ArrayAdvisoryRefusedMsg {
+    let refused = |request, request_id| ArrayAdvisoryRefusedMsg {
         array: "alpha".into(),
         request,
         reason: ArrayRejectReason::EngineUnavailable,
         detail: "refused".into(),
+        request_id,
     };
     send_frame(
         &mut ws,
         SyncMessageType::ArrayAdvisoryRefused,
-        &refused(ArrayAdvisoryKind::Ack),
+        &refused(ArrayAdvisoryKind::Ack, None),
     )
     .await;
     send_frame(
         &mut ws,
         SyncMessageType::ArrayAdvisoryRefused,
-        &refused(ArrayAdvisoryKind::CatchupRequest),
+        &refused(ArrayAdvisoryKind::CatchupRequest, Some(1)),
     )
     .await;
     send_frame(
@@ -197,6 +203,7 @@ async fn catchup_end_markers_and_refusals_reach_the_delegate() {
         &ArrayCatchupCompleteMsg {
             array: "alpha".into(),
             through_hlc_bytes: remote_hlc(900).to_bytes(),
+            request_id: Some(1),
         },
     )
     .await;
@@ -209,9 +216,9 @@ async fn catchup_end_markers_and_refusals_reach_the_delegate() {
     assert_eq!(
         mock.array.catchup_events(),
         vec![
-            "sent:alpha".to_string(),
-            "refused:alpha".to_string(),
-            "complete:alpha".to_string(),
+            "sent:alpha:1".to_string(),
+            "refused:alpha:Some(1)".to_string(),
+            "complete:alpha:Some(1)".to_string(),
         ]
     );
 }
@@ -230,7 +237,7 @@ async fn retention_floor_reject_sends_a_catchup_request_from_zero() {
         &retention_floor(ARRAY),
     )
     .await;
-    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO));
+    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO, 1));
 }
 
 #[tokio::test]
@@ -292,7 +299,7 @@ async fn replica_that_missed_deltas_while_disconnected_converges_after_reconnect
 
     // First session: nothing applied yet, so the request asks for all history.
     let mut ws = origin.accept_handshaked().await;
-    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO));
+    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO, 1));
     let first: Vec<_> = (1..=3)
         .map(|i| remote_put(ARRAY, i, i as u64 * 1_000, schema_hlc))
         .collect();
@@ -310,7 +317,7 @@ async fn replica_that_missed_deltas_while_disconnected_converges_after_reconnect
     let mut ws = origin.accept_handshaked().await;
     assert_eq!(
         next_catchup(&mut ws).await,
-        catchup(ARRAY, remote_hlc(3_000)),
+        catchup(ARRAY, remote_hlc(3_000), 2),
         "the reconnect resumes at the last applied op"
     );
     let missed: Vec<_> = (3..=5)
@@ -342,7 +349,7 @@ async fn retention_floor_reject_resyncs_the_replica_from_a_snapshot() {
     let _guard = spawn_loop(&client, Arc::clone(&lite));
 
     let mut ws = origin.accept_handshaked().await;
-    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO));
+    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO, 1));
     let early = vec![remote_put(ARRAY, 1, 1_000, schema_hlc)];
     send_frame(
         &mut ws,
@@ -361,7 +368,7 @@ async fn retention_floor_reject_resyncs_the_replica_from_a_snapshot() {
     .await;
     assert_eq!(
         next_catchup(&mut ws).await,
-        catchup(ARRAY, Hlc::ZERO),
+        catchup(ARRAY, Hlc::ZERO, 2),
         "the re-request starts below the GC boundary so Origin sends a snapshot"
     );
 
@@ -389,7 +396,7 @@ async fn retention_floor_reject_resyncs_the_replica_from_a_snapshot() {
     // The completed snapshot cleared the flag and moved the mark to the
     // snapshot HLC, so the next session resumes there.
     let mut ws = origin.accept_handshaked().await;
-    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, snapshot_hlc));
+    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, snapshot_hlc, 3));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -401,14 +408,14 @@ async fn interrupted_snapshot_is_requested_again_on_reconnect() {
     let _guard = spawn_loop(&client, Arc::clone(&lite));
 
     let mut ws = origin.accept_handshaked().await;
-    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO));
+    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO, 1));
     send_frame(
         &mut ws,
         SyncMessageType::ArrayReject,
         &retention_floor(ARRAY),
     )
     .await;
-    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO));
+    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO, 2));
 
     let compacted: Vec<_> = (1..=5)
         .map(|i| remote_put(ARRAY, i, i as u64 * 1_000, schema_hlc))
@@ -425,7 +432,7 @@ async fn interrupted_snapshot_is_requested_again_on_reconnect() {
     // The flag survives, so the next session asks for the snapshot again,
     // and the full re-sent transfer applies cleanly.
     let mut ws = origin.accept_handshaked().await;
-    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO));
+    assert_eq!(next_catchup(&mut ws).await, catchup(ARRAY, Hlc::ZERO, 3));
     send_frame(&mut ws, SyncMessageType::ArraySnapshot, &header).await;
     for chunk in &chunks {
         send_frame(&mut ws, SyncMessageType::ArraySnapshotChunk, chunk).await;
@@ -438,4 +445,74 @@ async fn interrupted_snapshot_is_requested_again_on_reconnect() {
         "the re-sent snapshot to apply",
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn out_of_order_request_id_and_none_lag_recovery_over_transport() {
+    let origin = MockOrigin::bind().await;
+    let client = make_client(&origin);
+    let lite = open_lite_with_array(ARRAY).await;
+    let schema_hlc = lite.array_schema_hlc(ARRAY).expect("schema_hlc");
+    let _guard = spawn_loop(&client, Arc::clone(&lite));
+
+    let mut ws = origin.accept_handshaked().await;
+    let req1 = next_catchup(&mut ws).await;
+    assert_eq!(req1, catchup(ARRAY, Hlc::ZERO, 1));
+    let early = vec![remote_put(ARRAY, 1, 1_000, schema_hlc)];
+    send_frame(
+        &mut ws,
+        SyncMessageType::ArrayDeltaBatch,
+        &delta_batch(ARRAY, &early),
+    )
+    .await;
+    await_ack(&mut ws, ARRAY, remote_hlc(1_000)).await;
+
+    // Undecodable frame holds the mark and queues req2.
+    send_frame(&mut ws, SyncMessageType::ArrayDelta, &()).await;
+    let req2 = next_catchup(&mut ws).await;
+    assert_eq!(req2, catchup(ARRAY, remote_hlc(1_000), 2));
+
+    let complete = |ms: u64, request_id| ArrayCatchupCompleteMsg {
+        array: ARRAY.into(),
+        through_hlc_bytes: remote_hlc(ms).to_bytes(),
+        request_id,
+    };
+    send_frame(
+        &mut ws,
+        SyncMessageType::ArrayCatchupComplete,
+        &complete(5_000, None),
+    )
+    .await;
+    send_frame(
+        &mut ws,
+        SyncMessageType::ArrayCatchupComplete,
+        &complete(4_000, Some(req2.request_id)),
+    )
+    .await;
+
+    // New hold + req3; late req1 completion must not release it before op 2 applies.
+    send_frame(&mut ws, SyncMessageType::ArrayDelta, &()).await;
+    let req3 = next_catchup(&mut ws).await;
+    assert_eq!(req3, catchup(ARRAY, remote_hlc(4_000), 3));
+    send_frame(
+        &mut ws,
+        SyncMessageType::ArrayCatchupComplete,
+        &complete(9_000, Some(req1.request_id)),
+    )
+    .await;
+    let later = vec![remote_put(ARRAY, 2, 6_000, schema_hlc)];
+    send_frame(
+        &mut ws,
+        SyncMessageType::ArrayDeltaBatch,
+        &delta_batch(ARRAY, &later),
+    )
+    .await;
+    await_ack(&mut ws, ARRAY, remote_hlc(6_000)).await;
+    disconnect(ws).await;
+
+    let mut ws = origin.accept_handshaked().await;
+    assert_eq!(
+        next_catchup(&mut ws).await,
+        catchup(ARRAY, remote_hlc(4_000), 4)
+    );
 }

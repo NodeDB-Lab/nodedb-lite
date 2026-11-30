@@ -362,20 +362,21 @@ mod tests {
     #[tokio::test]
     async fn array_catchup_queue_keeps_one_request_per_array_in_name_order() {
         use nodedb_types::sync::wire::ArrayCatchupRequestMsg;
-        let req = |array: &str, byte: u8| ArrayCatchupRequestMsg {
+        let req = |array: &str, byte: u8, request_id: u64| ArrayCatchupRequestMsg {
             array: array.into(),
             from_hlc_bytes: [byte; 18],
+            request_id,
         };
         let client = SyncClient::new(make_config());
 
-        client.queue_array_catchup(req("stale", 1)).await;
+        client.queue_array_catchup(req("stale", 1, 1)).await;
         client
-            .reset_array_catchups(vec![req("b", 2), req("a", 3)])
+            .reset_array_catchups(vec![req("b", 2, 2), req("a", 3, 3)])
             .await;
-        client.queue_array_catchup(req("b", 0)).await;
+        client.queue_array_catchup(req("b", 0, 4)).await;
 
         let drained = client.drain_array_catchups().await;
-        assert_eq!(drained, vec![req("a", 3), req("b", 0)]);
+        assert_eq!(drained, vec![req("a", 3, 3), req("b", 0, 4)]);
         assert!(client.drain_array_catchups().await.is_empty());
     }
 

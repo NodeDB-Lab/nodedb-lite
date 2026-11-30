@@ -89,6 +89,7 @@ mod tests {
         assert_eq!(requests[0].from_hlc_bytes, Hlc::ZERO.to_bytes());
         assert_eq!(requests[1].array, "b");
         assert_eq!(requests[1].from_hlc_bytes, hlc(700).to_bytes());
+        assert!(requests[0].request_id < requests[1].request_id);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -113,8 +114,14 @@ mod tests {
         assert_eq!(tracker.last_seen("a"), hlc(500));
 
         // The end marker of the round's catch-up releases the hold.
-        tracker.catchup_sent("a").unwrap();
-        assert!(tracker.complete_catchup("a", hlc(900)).await.unwrap());
+        let req_id = requests[0].request_id;
+        tracker.catchup_sent("a", req_id).unwrap();
+        assert!(
+            tracker
+                .complete_catchup("a", hlc(900), Some(req_id))
+                .await
+                .unwrap()
+        );
         assert_eq!(tracker.last_seen("a"), hlc(900));
 
         // An op that did not apply holds the mark of its own array again.

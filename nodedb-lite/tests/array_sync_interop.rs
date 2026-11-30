@@ -59,11 +59,14 @@ async fn send<T: zerompk::ToMessagePack>(ws: &mut OriginWs, msg_type: SyncMessag
 /// holds them, so a replica's catch-up request observes all of them.
 async fn await_origin_op_log(ws: &mut OriginWs, expected: usize) {
     let deadline = tokio::time::Instant::now() + SYNC_DEADLINE;
+    let mut request_id = 1;
     loop {
         let request = ArrayCatchupRequestMsg {
             array: ARRAY.into(),
             from_hlc_bytes: Hlc::ZERO.to_bytes(),
+            request_id,
         };
+        request_id += 1;
         send(ws, SyncMessageType::ArrayCatchupRequest, &request).await;
 
         let mut streamed = 0;

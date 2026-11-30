@@ -45,10 +45,11 @@ fn retention_floor(array: &str) -> ArrayRejectMsg {
     }
 }
 
-fn catchup_complete(array: &str, through: Hlc) -> ArrayCatchupCompleteMsg {
+fn catchup_complete(array: &str, through: Hlc, request_id: Option<u64>) -> ArrayCatchupCompleteMsg {
     ArrayCatchupCompleteMsg {
         array: array.into(),
         through_hlc_bytes: through.to_bytes(),
+        request_id,
     }
 }
 
@@ -71,10 +72,11 @@ async fn a_catchup_end_marker_releases_the_hold_and_advances_the_mark() {
     let lite = open_lite_with_array(ARRAY).await;
     apply_batch_with_a_skipped_op(&lite).await;
 
-    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY);
+    let req = next_request(&lite);
+    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY, req.request_id);
     SyncArrayCatchUpDelegate::handle_array_catchup_complete(
         lite.as_ref(),
-        &catchup_complete(ARRAY, remote_hlc(5_000)),
+        &catchup_complete(ARRAY, remote_hlc(5_000), Some(req.request_id)),
     )
     .await;
     assert_eq!(
@@ -87,12 +89,13 @@ async fn a_catchup_end_marker_releases_the_hold_and_advances_the_mark() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_frame_skipped_after_the_catchup_began_keeps_its_hold() {
     let lite = open_lite_with_array(ARRAY).await;
-    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY);
+    let req = next_request(&lite);
+    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY, req.request_id);
     apply_batch_with_a_skipped_op(&lite).await;
 
     SyncArrayCatchUpDelegate::handle_array_catchup_complete(
         lite.as_ref(),
-        &catchup_complete(ARRAY, remote_hlc(5_000)),
+        &catchup_complete(ARRAY, remote_hlc(5_000), Some(req.request_id)),
     )
     .await;
     assert_eq!(
@@ -109,7 +112,8 @@ async fn a_refused_catchup_holds_the_mark() {
     let first = vec![remote_put(ARRAY, 1, 1_000, schema_hlc)];
     SyncDelegate::handle_array_delta_batch(lite.as_ref(), &delta_batch(ARRAY, &first)).await;
 
-    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY);
+    let req = next_request(&lite);
+    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY, req.request_id);
     SyncArrayCatchUpDelegate::handle_array_catchup_refused(
         lite.as_ref(),
         &ArrayAdvisoryRefusedMsg {
@@ -117,6 +121,7 @@ async fn a_refused_catchup_holds_the_mark() {
             request: ArrayAdvisoryKind::CatchupRequest,
             reason: ArrayRejectReason::EngineUnavailable,
             detail: "an op does not encode".into(),
+            request_id: Some(req.request_id),
         },
     );
     let later = vec![remote_put(ARRAY, 2, 2_000, schema_hlc)];
@@ -126,6 +131,125 @@ async fn a_refused_catchup_holds_the_mark() {
         remote_hlc(1_000).to_bytes(),
         "a refused catch-up holds the mark like a skipped op"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn out_of_order_request_id_completion_releases_matching_hold() {
+    let lite = open_lite_with_array(ARRAY).await;
+    apply_batch_with_a_skipped_op(&lite).await;
+
+    let req1 = next_request(&lite);
+    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY, req1.request_id);
+
+    let mut held = SyncDelegate::hold_array_catchup(lite.as_ref());
+    let req2 = held.remove(0);
+    assert!(req2.request_id > req1.request_id);
+    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY, req2.request_id);
+
+    // Completing req2 out of order releases both holds and advances the mark.
+    SyncArrayCatchUpDelegate::handle_array_catchup_complete(
+        lite.as_ref(),
+        &catchup_complete(ARRAY, remote_hlc(5_000), Some(req2.request_id)),
+    )
+    .await;
+
+    // A hold set after req2 is not released by late completion of req1.
+    let probe = SyncDelegate::hold_array_catchup(lite.as_ref());
+    assert_eq!(probe[0].from_hlc_bytes, remote_hlc(5_000).to_bytes());
+    SyncArrayCatchUpDelegate::handle_array_catchup_complete(
+        lite.as_ref(),
+        &catchup_complete(ARRAY, remote_hlc(9_000), Some(req1.request_id)),
+    )
+    .await;
+    assert_eq!(
+        next_request(&lite).from_hlc_bytes,
+        remote_hlc(5_000).to_bytes()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lag_recovery_none_releases_no_hold() {
+    let lite = open_lite_with_array(ARRAY).await;
+    apply_batch_with_a_skipped_op(&lite).await;
+
+    let req = next_request(&lite);
+    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), ARRAY, req.request_id);
+
+    // Origin lag recovery (None) releases neither the hold nor req.
+    SyncArrayCatchUpDelegate::handle_array_catchup_complete(
+        lite.as_ref(),
+        &catchup_complete(ARRAY, remote_hlc(5_000), None),
+    )
+    .await;
+    SyncArrayCatchUpDelegate::handle_array_catchup_complete(
+        lite.as_ref(),
+        &catchup_complete(ARRAY, remote_hlc(3_000), Some(req.request_id)),
+    )
+    .await;
+    assert_eq!(
+        next_request(&lite).from_hlc_bytes,
+        remote_hlc(3_000).to_bytes()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refusal_pairs_request_id_including_array_unknown_and_none() {
+    let storage = PagedbStorageMem::open_in_memory()
+        .await
+        .expect("open_in_memory");
+    let lite = NodeDbLite::open(storage).await.expect("open");
+    lite.create_array("a", common::simple_schema("a"))
+        .await
+        .expect("create a");
+    lite.create_array("b", common::simple_schema("b"))
+        .await
+        .expect("create b");
+
+    let mut held = SyncDelegate::hold_array_catchup(lite.as_ref());
+    let req_b = held.pop().expect("b request");
+    let req_a = held.pop().expect("a request");
+    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), &req_a.array, req_a.request_id);
+    SyncArrayCatchUpDelegate::array_catchup_sent(lite.as_ref(), &req_b.array, req_b.request_id);
+
+    // Unassociated refusal on "a" (None) leaves "b" unaffected.
+    SyncArrayCatchUpDelegate::handle_array_catchup_refused(
+        lite.as_ref(),
+        &ArrayAdvisoryRefusedMsg {
+            array: "a".into(),
+            request: ArrayAdvisoryKind::CatchupRequest,
+            reason: ArrayRejectReason::EngineUnavailable,
+            detail: "lag recovery refused".into(),
+            request_id: None,
+        },
+    );
+    SyncArrayCatchUpDelegate::handle_array_catchup_complete(
+        lite.as_ref(),
+        &catchup_complete("b", remote_hlc(4_000), Some(req_b.request_id)),
+    )
+    .await;
+
+    // ArrayUnknown refusal matching req_a fails req_a so a later marker moves nothing.
+    SyncArrayCatchUpDelegate::handle_array_catchup_refused(
+        lite.as_ref(),
+        &ArrayAdvisoryRefusedMsg {
+            array: "a".into(),
+            request: ArrayAdvisoryKind::CatchupRequest,
+            reason: ArrayRejectReason::ArrayUnknown,
+            detail: "array not registered".into(),
+            request_id: Some(req_a.request_id),
+        },
+    );
+    SyncArrayCatchUpDelegate::handle_array_catchup_complete(
+        lite.as_ref(),
+        &catchup_complete("a", remote_hlc(9_000), Some(req_a.request_id)),
+    )
+    .await;
+
+    let next = SyncDelegate::begin_array_catchup(lite.as_ref());
+    assert_eq!(next[0].array, "a");
+    assert_eq!(next[0].from_hlc_bytes, Hlc::ZERO.to_bytes());
+    assert_eq!(next[1].array, "b");
+    assert_eq!(next[1].from_hlc_bytes, remote_hlc(4_000).to_bytes());
 }
 
 #[tokio::test(flavor = "multi_thread")]

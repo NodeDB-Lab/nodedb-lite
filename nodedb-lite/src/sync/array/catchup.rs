@@ -17,6 +17,7 @@
 //! `catchup_holds` for which holds a marker releases.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nodedb_array::sync::hlc::Hlc;
@@ -58,6 +59,8 @@ pub struct CatchupTracker<S: StorageEngine> {
     /// The arrays whose high-water mark stays put, and the catch-ups that
     /// release them.
     holds: Mutex<CatchupHolds>,
+    /// Monotonic identifier generator for outbound `ArrayCatchupRequestMsg`s.
+    next_request_id: AtomicU64,
     /// Serializes every mutation with its storage write.
     ///
     /// A mutation updates memory under a `std::sync` guard, releases it, then
@@ -108,6 +111,7 @@ impl<S: StorageEngine> CatchupTracker<S> {
             state: Mutex::new(state),
             catchup_needed: Mutex::new(catchup_needed),
             holds: Mutex::new(CatchupHolds::default()),
+            next_request_id: AtomicU64::new(1),
             write_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -166,9 +170,9 @@ impl<S: StorageEngine> CatchupTracker<S> {
         Ok(())
     }
 
-    /// Record that the catch-up request for `array` is about to go out.
-    pub fn catchup_sent(&self, array: &str) -> Result<(), LiteError> {
-        self.holds()?.begin(array);
+    /// Record that the catch-up request for `array` with `request_id` is about to go out.
+    pub fn catchup_sent(&self, array: &str, request_id: u64) -> Result<(), LiteError> {
+        self.holds()?.begin(array, request_id);
         Ok(())
     }
 
@@ -180,25 +184,32 @@ impl<S: StorageEngine> CatchupTracker<S> {
         Ok(())
     }
 
-    /// Apply the `ArrayCatchupComplete` of `array`, which streamed through
-    /// `through`.
+    /// Apply the `ArrayCatchupComplete` of `array` with `request_id`, which
+    /// streamed through `through`.
     ///
-    /// The marker releases the holds its catch-up covers. When no hold on
-    /// the array remains, the mark moves up to `through`: every op Origin
-    /// held at or below it went out. A mark never moves back. Returns
-    /// whether the mark was free to move.
-    pub async fn complete_catchup(&self, array: &str, through: Hlc) -> Result<bool, LiteError> {
-        let free = self.holds()?.complete(array);
+    /// When `request_id` matches an active started catch-up, the marker
+    /// releases the holds it covers. `None` (Origin lag recovery) releases no
+    /// hold. When no hold on `array` remains, the mark moves up to `through`:
+    /// every op Origin held at or below it went out. A mark never moves back.
+    /// Returns whether the mark was free to move.
+    pub async fn complete_catchup(
+        &self,
+        array: &str,
+        through: Hlc,
+        request_id: Option<u64>,
+    ) -> Result<bool, LiteError> {
+        let free = self.holds()?.complete(array, request_id);
         if free {
             self.record(array, through).await?;
         }
         Ok(free)
     }
 
-    /// Apply Origin's refusal of a catch-up of `array`. The catch-up ends
-    /// with no marker, and its skipped ops hold the mark.
-    pub fn refuse_catchup(&self, array: &str) -> Result<(), LiteError> {
-        self.holds()?.refuse(array);
+    /// Apply Origin's refusal of a catch-up of `array` with `request_id`.
+    /// When `request_id` matches a started catch-up, it ends without a
+    /// marker, and `array`'s mark holds.
+    pub fn refuse_catchup(&self, array: &str, request_id: Option<u64>) -> Result<(), LiteError> {
+        self.holds()?.refuse(array, request_id);
         Ok(())
     }
 
@@ -211,7 +222,7 @@ impl<S: StorageEngine> CatchupTracker<S> {
         self.holds.lock().map_err(|_| LiteError::LockPoisoned)
     }
 
-    /// Build an [`ArrayCatchupRequestMsg`] for `array`.
+    /// Build an [`ArrayCatchupRequestMsg`] for `array` with a monotonic `request_id`.
     ///
     /// The request starts at the stored last-seen HLC. An array flagged by a
     /// `RetentionFloor` reject starts at [`Hlc::ZERO`] instead: that HLC is
@@ -223,9 +234,11 @@ impl<S: StorageEngine> CatchupTracker<S> {
         } else {
             self.last_seen(array)
         };
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         ArrayCatchupRequestMsg {
             array: array.to_owned(),
             from_hlc_bytes: from.to_bytes(),
+            request_id,
         }
     }
 
@@ -377,9 +390,12 @@ mod tests {
         let h = hlc(9_999);
         tracker.record("feed", h).await.unwrap();
 
-        let req = tracker.build_request("feed");
-        assert_eq!(req.array, "feed");
-        assert_eq!(req.from_hlc_bytes, h.to_bytes());
+        let req1 = tracker.build_request("feed");
+        let req2 = tracker.build_request("feed");
+        assert_eq!(req1.array, "feed");
+        assert_eq!(req1.from_hlc_bytes, h.to_bytes());
+        assert_eq!(req1.request_id, 1);
+        assert_eq!(req2.request_id, 2);
     }
 
     #[tokio::test]
@@ -409,8 +425,14 @@ mod tests {
         tracker.record("a", hlc(700)).await.unwrap();
         assert_eq!(tracker.last_seen("a"), hlc(500), "a held mark stays put");
 
-        tracker.catchup_sent("a").unwrap();
-        assert!(tracker.complete_catchup("a", hlc(900)).await.unwrap());
+        tracker.catchup_sent("a", 1).unwrap();
+        assert!(!tracker.complete_catchup("a", hlc(850), None).await.unwrap());
+        assert!(
+            tracker
+                .complete_catchup("a", hlc(900), Some(1))
+                .await
+                .unwrap()
+        );
         assert_eq!(tracker.last_seen("a"), hlc(900));
         tracker.record("a", hlc(950)).await.unwrap();
         assert_eq!(tracker.last_seen("a"), hlc(950), "the hold is released");
@@ -420,8 +442,13 @@ mod tests {
     async fn a_marker_never_moves_the_mark_back() {
         let tracker = make_tracker().await;
         tracker.record("a", hlc(900)).await.unwrap();
-        tracker.catchup_sent("a").unwrap();
-        assert!(tracker.complete_catchup("a", hlc(400)).await.unwrap());
+        tracker.catchup_sent("a", 1).unwrap();
+        assert!(
+            tracker
+                .complete_catchup("a", hlc(400), Some(1))
+                .await
+                .unwrap()
+        );
         assert_eq!(tracker.last_seen("a"), hlc(900));
     }
 
@@ -429,10 +456,15 @@ mod tests {
     async fn a_frame_skipped_after_the_catchup_began_keeps_its_hold() {
         let tracker = make_tracker().await;
         tracker.record("a", hlc(500)).await.unwrap();
-        tracker.catchup_sent("a").unwrap();
+        tracker.catchup_sent("a", 1).unwrap();
         tracker.hold_mark("a").unwrap();
 
-        assert!(!tracker.complete_catchup("a", hlc(900)).await.unwrap());
+        assert!(
+            !tracker
+                .complete_catchup("a", hlc(900), Some(1))
+                .await
+                .unwrap()
+        );
         assert_eq!(
             tracker.last_seen("a"),
             hlc(500),
@@ -450,10 +482,15 @@ mod tests {
         tracker.record("a", hlc(100)).await.unwrap();
         tracker.record("b", hlc(100)).await.unwrap();
         tracker.hold_every_mark().unwrap();
-        tracker.catchup_sent("a").unwrap();
-        tracker.catchup_sent("b").unwrap();
+        tracker.catchup_sent("a", 1).unwrap();
+        tracker.catchup_sent("b", 2).unwrap();
 
-        assert!(tracker.complete_catchup("a", hlc(300)).await.unwrap());
+        assert!(
+            tracker
+                .complete_catchup("a", hlc(300), Some(1))
+                .await
+                .unwrap()
+        );
         tracker.record("b", hlc(200)).await.unwrap();
         assert_eq!(tracker.last_seen("a"), hlc(300));
         assert_eq!(tracker.last_seen("b"), hlc(100), "b awaits its own marker");
@@ -463,11 +500,16 @@ mod tests {
     async fn a_refused_catchup_holds_the_mark() {
         let tracker = make_tracker().await;
         tracker.record("a", hlc(500)).await.unwrap();
-        tracker.catchup_sent("a").unwrap();
-        tracker.refuse_catchup("a").unwrap();
+        tracker.catchup_sent("a", 1).unwrap();
+        tracker.refuse_catchup("a", Some(1)).unwrap();
         tracker.record("a", hlc(800)).await.unwrap();
         assert_eq!(tracker.last_seen("a"), hlc(500));
-        assert!(!tracker.complete_catchup("a", hlc(900)).await.unwrap());
+        assert!(
+            !tracker
+                .complete_catchup("a", hlc(900), Some(1))
+                .await
+                .unwrap()
+        );
         assert_eq!(tracker.last_seen("a"), hlc(500));
     }
 
