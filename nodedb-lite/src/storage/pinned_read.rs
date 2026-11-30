@@ -28,6 +28,8 @@ pub struct SnapshotCut {
     /// The highest system-time ordinal any commit through `commit` published.
     /// Version engines read at it.
     pub ordinal: i64,
+    /// The published source-write sequence number at capture.
+    pub source_seq: u64,
     /// Wall-clock milliseconds at capture.
     pub captured_at_ms: u64,
 }

@@ -17,10 +17,14 @@ fn capture_reads_the_published_high_water() {
     let core = core(7);
     let first = core.capture(CommitId::new(1));
     assert_eq!(first.cut.ordinal, 7);
+    assert_eq!(first.cut.source_seq, 0);
     assert_eq!(first.cut.commit, CommitId::new(1));
     core.publish_ordinal(12);
+    core.bump_source_seq();
+    assert_eq!(core.source_seq(), 1);
     let second = core.capture(CommitId::new(2));
     assert_eq!(second.cut.ordinal, 12);
+    assert_eq!(second.cut.source_seq, 1);
     assert!(second.cut.captured_at_ms > 0);
 }
 

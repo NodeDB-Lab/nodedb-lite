@@ -29,6 +29,11 @@ impl OrdinalDraws {
         }
     }
 
+    /// The snapshot core this admission's draws publish to.
+    pub(crate) fn snapshots(&self) -> &Arc<SnapshotCore> {
+        &self.core
+    }
+
     /// Record a drawn or caller-chosen ordinal. `last` is the last ordinal of a run.
     pub(crate) fn record(&self, last: i64) {
         self.high.fetch_max(last, Ordering::AcqRel);

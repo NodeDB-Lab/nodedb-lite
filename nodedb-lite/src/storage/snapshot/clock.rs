@@ -9,6 +9,7 @@
 #[derive(Debug, Clone, Copy)]
 pub struct PublishedClock {
     ordinal_hw: i64,
+    source_seq: u64,
 }
 
 impl PublishedClock {
@@ -16,6 +17,7 @@ impl PublishedClock {
     pub(crate) fn starting_at(ordinal: i64) -> Self {
         Self {
             ordinal_hw: ordinal,
+            source_seq: 0,
         }
     }
 
@@ -27,6 +29,16 @@ impl PublishedClock {
     /// The highest system-time ordinal any published commit stamped.
     pub(crate) fn ordinal_hw(&self) -> i64 {
         self.ordinal_hw
+    }
+
+    /// Advance the published source-write sequence number on commit publication.
+    pub(crate) fn advance_source_seq(&mut self) {
+        self.source_seq = self.source_seq.wrapping_add(1);
+    }
+
+    /// The published source-write sequence number.
+    pub(crate) fn source_seq(&self) -> u64 {
+        self.source_seq
     }
 }
 
@@ -41,5 +53,16 @@ mod tests {
         assert_eq!(clock.ordinal_hw(), 10);
         clock.advance(20);
         assert_eq!(clock.ordinal_hw(), 20);
+    }
+
+    #[test]
+    fn advance_source_seq_increments_monotonically() {
+        let mut clock = PublishedClock::starting_at(10);
+        assert_eq!(clock.source_seq(), 0);
+        clock.advance_source_seq();
+        assert_eq!(clock.source_seq(), 1);
+        clock.advance_source_seq();
+        assert_eq!(clock.source_seq(), 2);
+        assert_eq!(clock.ordinal_hw(), 10);
     }
 }

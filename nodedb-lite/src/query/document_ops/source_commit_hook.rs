@@ -157,6 +157,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> PublishHook for SourceHook<
         if let Some(finalizer) = self.finalizer.take() {
             self.notes.extend(finalizer.expose(commit));
         }
+        self.draws.snapshots().bump_source_seq();
         self.ran = true;
     }
 
@@ -188,6 +189,7 @@ impl PublishHook for FinalizerHook {
         if let Some(finalizer) = self.finalizer.take() {
             self.notes.extend(finalizer.expose(commit));
         }
+        self.draws.snapshots().bump_source_seq();
         self.ran = true;
     }
 

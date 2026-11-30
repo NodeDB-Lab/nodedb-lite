@@ -256,6 +256,16 @@ impl SnapshotCore {
         self.state.lock_or_recover().clock.advance(ordinal);
     }
 
+    /// Advance the published source-write sequence number on commit publication.
+    pub(crate) fn bump_source_seq(&self) {
+        self.state.lock_or_recover().clock.advance_source_seq();
+    }
+
+    /// The current published source-write sequence number.
+    pub(crate) fn source_seq(&self) -> u64 {
+        self.state.lock_or_recover().clock.source_seq()
+    }
+
     /// Record a completed structural change on `collection`, invalidating older pins.
     pub(crate) fn bump_structural(&self, collection: &str) {
         let mut state = self.state.lock_or_recover();
@@ -292,7 +302,7 @@ impl SnapshotCore {
     pub(crate) fn capture(self: &Arc<Self>, commit: CommitId) -> SnapshotCapture {
         let now_ms = crate::runtime::now_millis();
         let expiring = Arc::new(AtomicBool::new(false));
-        let (ordinal, id, max_age_ms, structural_seq) = {
+        let (ordinal, source_seq, id, max_age_ms, structural_seq) = {
             let mut state = self.state.lock_or_recover();
             let max_age_ms = state.limits.max_age_ms;
             let max_open = state.limits.max_open;
@@ -328,6 +338,7 @@ impl SnapshotCore {
             }
 
             let ordinal = state.clock.ordinal_hw();
+            let source_seq = state.clock.source_seq();
             let id = state.next_id;
             state.next_id = state.next_id.saturating_add(1);
             state.open.insert(
@@ -339,7 +350,7 @@ impl SnapshotCore {
             );
             *state.pins.entry(ordinal).or_insert(0) += 1;
             let structural_seq = Arc::clone(&state.structural_seq);
-            (ordinal, id, max_age_ms, structural_seq)
+            (ordinal, source_seq, id, max_age_ms, structural_seq)
         };
         let kv_overlay = self.capture_kv_overlay();
         let crdt = self.capture_crdt();
@@ -351,6 +362,7 @@ impl SnapshotCore {
             cut: SnapshotCut {
                 commit,
                 ordinal,
+                source_seq,
                 captured_at_ms: now_ms,
             },
             lease: SnapshotLease {

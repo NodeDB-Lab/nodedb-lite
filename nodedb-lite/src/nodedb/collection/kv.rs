@@ -145,6 +145,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.kv_local.cache.lock_or_recover().pop(&rkey);
         }
 
+        self.fts_state.commits.snapshots.bump_source_seq();
         drop(_source);
         if should_flush {
             self.kv_flush_ordered(order).await?;
@@ -368,6 +369,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.kv_local.cache.lock_or_recover().pop(&rkey);
         }
 
+        self.fts_state.commits.snapshots.bump_source_seq();
         drop(_source);
         if should_flush {
             self.kv_flush_ordered(order).await?;

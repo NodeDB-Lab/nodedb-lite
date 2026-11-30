@@ -7,7 +7,7 @@ use crate::{
         engine::{StorageEngine, WriteOp},
         publish_hook::{CommitId, PublishHook},
         publish_notes::PublishNotes,
-        snapshot::OrdinalDraws,
+        snapshot::{OrdinalDraws, SnapshotCore},
         source_receipt::{SourceOutcome, SourceReceipt},
     },
 };
@@ -162,15 +162,17 @@ struct SourceHook<P: PreparedSourcePublication> {
     notes: PublishNotes,
     /// The ordinals the commit's admission drew. `None` for a commit no admission stamps.
     draws: Option<Arc<OrdinalDraws>>,
+    snapshots: Arc<SnapshotCore>,
     ran: bool,
 }
 
 impl<P: PreparedSourcePublication> SourceHook<P> {
-    fn new(publication: P, draws: Option<Arc<OrdinalDraws>>) -> Self {
+    fn new(publication: P, draws: Option<Arc<OrdinalDraws>>, snapshots: Arc<SnapshotCore>) -> Self {
         Self {
             publication: Some(publication),
             notes: PublishNotes::new(),
             draws,
+            snapshots,
             ran: false,
         }
     }
@@ -187,6 +189,7 @@ impl<P: PreparedSourcePublication> PublishHook for SourceHook<P> {
         if let Some(publication) = self.publication.take() {
             self.notes.extend(publication.expose(commit));
         }
+        self.snapshots.bump_source_seq();
         self.ran = true;
     }
 
@@ -258,7 +261,11 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedPreparedSource<S, P> {
             for queue in &mut self.queues {
                 queue.before_io();
             }
-            let mut hook = SourceHook::new(self.publication, draws);
+            let mut hook = SourceHook::new(
+                self.publication,
+                draws,
+                Arc::clone(&self.registry.snapshots),
+            );
             let outcome = receipt
                 .persist_published(&*self.storage, &self.writes, &mut hook)
                 .await;
