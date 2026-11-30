@@ -1,5 +1,7 @@
 //! Whole-collection `TRUNCATE` on the Lite timeseries engine.
 
+use std::sync::Arc;
+
 use super::core::TimeseriesEngine;
 
 impl TimeseriesEngine {
@@ -25,6 +27,7 @@ impl TimeseriesEngine {
     pub fn truncate_collection(&mut self, collection: &str) -> usize {
         let rows = match self.collections.get_mut(collection) {
             Some(coll) => {
+                let coll = Arc::make_mut(coll);
                 let partition_rows: u64 = coll.partitions.iter().map(|p| p.meta.row_count).sum();
                 let rows = coll.row_count() + partition_rows as usize;
                 coll.timestamps.clear();

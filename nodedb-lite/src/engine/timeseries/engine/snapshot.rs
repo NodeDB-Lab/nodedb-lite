@@ -92,10 +92,20 @@ impl TimeseriesEngine {
         collection: &str,
         replacement: super::FlushResult,
     ) -> Result<(), LiteError> {
-        let partition = self.collections.get_mut(collection).and_then(|state| state.partitions.iter_mut()
-            .find(|partition| partition.key_prefix == replacement.key_prefix)).ok_or_else(|| LiteError::BadRequest {
-                detail: format!("native downsample partition '{}' does not exist in '{collection}': read a current partition", replacement.key_prefix),
-            })?;
+        let exists = self.collections.get(collection).is_some_and(|state| {
+            state
+                .partitions
+                .iter()
+                .any(|partition| partition.key_prefix == replacement.key_prefix)
+        });
+        if !exists {
+            return Err(LiteError::BadRequest {
+                detail: format!(
+                    "native downsample partition '{}' does not exist in '{collection}': read a current partition",
+                    replacement.key_prefix
+                ),
+            });
+        }
         let timestamps = Self::decode_timestamps(&replacement.ts_block);
         let values = Self::decode_values(&replacement.val_block);
         let series = Self::decode_series_ids(&replacement.series_block);
@@ -119,7 +129,14 @@ impl TimeseriesEngine {
             series_block: replacement.series_block,
         };
         replacement.decode_rows()?;
-        *partition = replacement;
+        if let Some(coll) = self.collections.get_mut(collection)
+            && let Some(partition) = Arc::make_mut(coll)
+                .partitions
+                .iter_mut()
+                .find(|partition| partition.key_prefix == replacement.key_prefix)
+        {
+            *partition = replacement;
+        }
         Ok(())
     }
 
@@ -140,6 +157,7 @@ impl TimeseriesEngine {
     pub(crate) fn detached_snapshot(&self) -> Result<Self, LiteError> {
         let mut snapshot = self.candidate()?;
         snapshot.preparation = Arc::new(tokio::sync::Mutex::new(()));
+        snapshot.sync_published();
         Ok(snapshot)
     }
 
@@ -190,6 +208,7 @@ impl TimeseriesEngine {
                         }
                     }
                 }
+                restored.sync_published();
                 Ok(restored)
             }
             None => Ok(Self::new()),
@@ -243,6 +262,47 @@ pub(super) mod float_vec {
     ) -> Result<Vec<f64>, D::Error> {
         Vec::<u64>::deserialize(deserializer)
             .map(|values| values.into_iter().map(f64::from_bits).collect())
+    }
+}
+
+pub(super) mod arc_map {
+    use super::*;
+    pub fn serialize<K: Serialize, V: Serialize, S: serde::Serializer>(
+        map: &HashMap<K, Arc<V>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut state = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            state.serialize_entry(k, v.as_ref())?;
+        }
+        state.end()
+    }
+    pub fn deserialize<
+        'de,
+        K: Deserialize<'de> + Eq + std::hash::Hash,
+        V: Deserialize<'de>,
+        D: serde::Deserializer<'de>,
+    >(
+        deserializer: D,
+    ) -> Result<HashMap<K, Arc<V>>, D::Error> {
+        HashMap::<K, V>::deserialize(deserializer)
+            .map(|map| map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
+    }
+}
+
+pub(super) mod arc_value {
+    use super::*;
+    pub fn serialize<V: Serialize, S: serde::Serializer>(
+        value: &Arc<V>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_ref().serialize(serializer)
+    }
+    pub fn deserialize<'de, V: Deserialize<'de>, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<V>, D::Error> {
+        V::deserialize(deserializer).map(Arc::new)
     }
 }
 

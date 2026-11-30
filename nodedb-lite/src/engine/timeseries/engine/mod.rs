@@ -15,6 +15,7 @@ mod wal;
 pub use compaction::{CompactionResult, MaintenanceResult};
 pub use continuous_agg::LiteContinuousAggManager;
 pub use core::TimeseriesEngine;
+pub(crate) use core::TimeseriesPublished;
 pub use flush::{FlushResult, KvFlushEntry};
 pub use lifecycle::{
     BackupResult, BudgetAction, BudgetCheckResult, BudgetPolicy, CompactionScheduler,
@@ -30,3 +31,5 @@ mod tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod prepared_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod snapshot_tests;

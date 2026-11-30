@@ -11,6 +11,7 @@ use crate::{
         engine::StorageEngine,
         publish_hook::CommitId,
         publish_notes::PublishNotes,
+        snapshot::{SnapshotCore, StructuralEpochBump},
         source_commit::{OwnedPreparedSource, PreparedSourcePublication},
     },
 };
@@ -21,6 +22,7 @@ pub(crate) struct PreparedTimeseriesMutation {
     pub(crate) candidate: TimeseriesEngine,
     live: Arc<Mutex<TimeseriesEngine>>,
     _lease: OwnedMutexGuard<()>,
+    structural_bumps: Vec<StructuralEpochBump>,
 }
 
 impl PreparedTimeseriesMutation {
@@ -40,7 +42,17 @@ impl PreparedTimeseriesMutation {
             candidate,
             live,
             _lease: lease,
+            structural_bumps: Vec::new(),
         })
+    }
+
+    pub(crate) fn bump_structural(
+        &mut self,
+        snapshots: &Arc<SnapshotCore>,
+        collection: impl Into<String>,
+    ) {
+        self.structural_bumps
+            .push(StructuralEpochBump::new(snapshots, collection));
     }
 
     /// Commit the candidate with its source checkpoint.
@@ -86,20 +98,27 @@ impl PreparedTimeseriesMutation {
 }
 
 impl PreparedSourcePublication for PreparedTimeseriesMutation {
-    /// The replaced live engine and the lease drop after the gate.
-    fn expose(self, _commit: CommitId) -> PublishNotes {
+    /// The replaced live engine, previous published snapshot, and lease drop after the gate.
+    fn expose(self, commit: CommitId) -> PublishNotes {
         let Self {
             mut candidate,
             live,
             _lease: lease,
+            structural_bumps,
         } = self;
-        let replaced = {
+        let (replaced, old_published) = {
             let mut live = live.lock_or_recover();
             candidate.battery_state = live.battery_state;
-            std::mem::replace(&mut *live, candidate)
+            candidate.published = Arc::clone(&live.published);
+            let old_published = candidate.swap_published();
+            let replaced = std::mem::replace(&mut *live, candidate);
+            (replaced, old_published)
         };
         let mut notes = PublishNotes::new();
-        notes.defer_drop((replaced, lease));
+        for bump in structural_bumps {
+            notes.extend(bump.expose(commit));
+        }
+        notes.defer_drop((replaced, old_published, lease));
         notes
     }
     fn abort(self, error: LiteError) -> LiteError {

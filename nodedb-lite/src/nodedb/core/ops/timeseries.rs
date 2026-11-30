@@ -84,7 +84,54 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .collect();
             queues.push(outbound.prepare_collections(rows).await?);
         }
+        enum MaintenanceScope {
+            Single(String),
+            Multi(std::collections::HashMap<String, usize>),
+            None,
+        }
+        let scope = match &command {
+            TimeseriesMaintenance::PurgeBefore { collection, .. }
+            | TimeseriesMaintenance::Compact { collection }
+            | TimeseriesMaintenance::RunMaintenance { collection } => {
+                MaintenanceScope::Single(collection.clone())
+            }
+            TimeseriesMaintenance::Retention { .. }
+            | TimeseriesMaintenance::RetentionWithSync { .. }
+            | TimeseriesMaintenance::EnforceBudget { .. } => {
+                MaintenanceScope::Multi(prepared.candidate.partition_counts())
+            }
+            _ => MaintenanceScope::None,
+        };
         let result = command.apply(&mut prepared.candidate)?;
+        match (scope, &result) {
+            (
+                MaintenanceScope::Single(collection),
+                TimeseriesMaintenanceResult::Dropped(dropped),
+            ) if !dropped.is_empty() => {
+                prepared.bump_structural(&self.fts_state.commits.snapshots, collection);
+            }
+            (
+                MaintenanceScope::Single(collection),
+                TimeseriesMaintenanceResult::Compaction(Some(_)),
+            ) => {
+                prepared.bump_structural(&self.fts_state.commits.snapshots, collection);
+            }
+            (MaintenanceScope::Single(collection), TimeseriesMaintenanceResult::Maintenance(m))
+                if m.compaction.is_some() =>
+            {
+                prepared.bump_structural(&self.fts_state.commits.snapshots, collection);
+            }
+            (MaintenanceScope::Multi(before), _) => {
+                let after = prepared.candidate.partition_counts();
+                for (collection, before_count) in before {
+                    let after_count = after.get(&collection).copied().unwrap_or(0);
+                    if after_count < before_count {
+                        prepared.bump_structural(&self.fts_state.commits.snapshots, collection);
+                    }
+                }
+            }
+            _ => {}
+        }
         prepared
             .commit(
                 Arc::clone(&self.storage),

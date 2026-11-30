@@ -14,7 +14,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 
 /// Materialized bucket: pre-computed aggregates for one (bucket_ts, group_key) pair.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MaterializedBucket {
     pub bucket_ts: i64,
     /// GROUP BY key: "\0"-joined tag values. Empty string if no GROUP BY.
@@ -48,6 +48,52 @@ pub struct Accumulator {
     pub tdigest: Option<TDigest>,
     #[serde(with = "super::snapshot::topk")]
     pub topk: Option<SpaceSaving>,
+}
+
+impl Clone for Accumulator {
+    fn clone(&self) -> Self {
+        Self {
+            count: self.count,
+            sum: self.sum,
+            min: self.min,
+            max: self.max,
+            first: self.first,
+            last: self.last,
+            hll: self.hll.as_ref().map(|hll| {
+                zerompk::to_msgpack_vec(hll)
+                    .ok()
+                    .and_then(|bytes| zerompk::from_msgpack(&bytes).ok())
+                    .unwrap_or_else(|| HyperLogLog::from_registers(hll.registers()))
+            }),
+            tdigest: self.tdigest.as_ref().map(|td| {
+                zerompk::to_msgpack_vec(td)
+                    .ok()
+                    .and_then(|bytes| zerompk::from_msgpack(&bytes).ok())
+                    .unwrap_or_else(|| {
+                        let mut copy = TDigest::new();
+                        for (mean, count) in td.centroids() {
+                            copy.add_centroid(mean, count);
+                        }
+                        copy
+                    })
+            }),
+            topk: self.topk.as_ref().map(|ss| {
+                zerompk::to_msgpack_vec(ss)
+                    .ok()
+                    .and_then(|bytes| zerompk::from_msgpack(&bytes).ok())
+                    .unwrap_or_else(|| {
+                        let entries = ss.top_k();
+                        let mut copy = SpaceSaving::new(entries.len().max(1));
+                        for (item, count, _) in entries {
+                            for _ in 0..count {
+                                copy.add(item);
+                            }
+                        }
+                        copy
+                    })
+            }),
+        }
+    }
 }
 
 impl Accumulator {
@@ -193,7 +239,7 @@ type BucketKey = (i64, String);
 ///
 /// Processes flush data and maintains materialized bucketed aggregates
 /// in memory. Supports GROUP BY and multiple aggregate expressions.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct LiteContinuousAggManager {
     definitions: HashMap<String, ContinuousAggregateDef>,
     /// `agg_name → (bucket_ts, group_key) → MaterializedBucket`.

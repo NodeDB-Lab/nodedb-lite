@@ -10,6 +10,7 @@
 use super::core::{FlushedPartition, TimeseriesEngine};
 use nodedb_types::timeseries::{PartitionMeta, PartitionState};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Result of a compaction operation.
 #[derive(Debug)]
@@ -114,7 +115,7 @@ impl TimeseriesEngine {
 
         // Replace merged partitions: remove sources, add merged result.
         // Remove in reverse order to preserve indices.
-        let coll = self.collections.get_mut(collection)?;
+        let coll = Arc::make_mut(self.collections.get_mut(collection)?);
         merge_indices.sort_unstable();
         for &index in merge_indices.iter().rev() {
             coll.partitions.remove(index);

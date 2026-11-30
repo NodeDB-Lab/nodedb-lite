@@ -376,8 +376,7 @@ fn checkpoint_preserves_continuous_aggregate_sketches_and_partition_metadata() {
         AggFunction, AggregateExpr, ContinuousAggregateDef, RefreshPolicy,
     };
     let mut native = TimeseriesEngine::new();
-    native
-        .continuous_agg_mgr
+    std::sync::Arc::make_mut(&mut native.continuous_agg_mgr)
         .register(ContinuousAggregateDef {
             database_id: nodedb_types::DatabaseId::DEFAULT.as_u64(),
             name: "rollup".into(),

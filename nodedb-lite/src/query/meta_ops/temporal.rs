@@ -216,6 +216,9 @@ pub(crate) async fn enforce_retention_admitted<S: StorageEngine>(
             )
             .await?;
         let dropped = prepared.candidate.purge_before_ms(collection, cutoff_ms);
+        if !dropped.is_empty() {
+            prepared.bump_structural(&engine.fts_state.commits.snapshots, collection);
+        }
         prepared
             .commit(
                 std::sync::Arc::clone(&engine.storage),

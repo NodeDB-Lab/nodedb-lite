@@ -1,6 +1,7 @@
 //! Sync watermarks and push payload construction.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nodedb_types::timeseries::SeriesId;
 
@@ -15,6 +16,7 @@ impl TimeseriesEngine {
     /// Update sync watermark after Origin acknowledges a push.
     pub fn acknowledge_sync(&mut self, collection: &str, max_synced_ts: u64) {
         if let Some(coll) = self.collections.get_mut(collection) {
+            let coll = Arc::make_mut(coll);
             for i in 0..coll.series_ids.len() {
                 let sid = coll.series_ids[i];
                 let ts = coll.timestamps[i] as u64;

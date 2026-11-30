@@ -374,7 +374,7 @@ fn scan_combines_live_and_flushed_samples_without_changing_aggregates() {
         engine.aggregate_by_bucket("metrics", &range, 1000).unwrap(),
         vec![(0, 3, 6.0, 1.0, 3.0)]
     );
-    engine.collections.get_mut("metrics").unwrap().partitions[0]
+    std::sync::Arc::make_mut(engine.collections.get_mut("metrics").unwrap()).partitions[0]
         .meta
         .state = nodedb_types::timeseries::PartitionState::Deleted;
     assert_eq!(engine.scan("metrics", &range).unwrap().len(), 1);
@@ -393,7 +393,7 @@ fn malformed_flushed_blocks_return_errors_from_rows_and_aggregates() {
         },
     );
     engine.flush("metrics").unwrap();
-    engine.collections.get_mut("metrics").unwrap().partitions[0]
+    std::sync::Arc::make_mut(engine.collections.get_mut("metrics").unwrap()).partitions[0]
         .ts_block
         .truncate(6);
     let range = TimeRange::new(0, 999);

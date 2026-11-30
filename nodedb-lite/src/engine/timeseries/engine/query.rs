@@ -2,11 +2,92 @@
 
 use crate::error::LiteError;
 use nodedb_types::timeseries::{PartitionState, SeriesId, TimeRange};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::core::{FlushedPartition, TimeseriesEngine};
+use super::core::{CollectionTs, FlushedPartition, TimeseriesEngine};
 
 /// Bucket start, sample count, sum, minimum, and maximum.
 pub type BucketAggregate = (i64, u64, f64, f64, f64);
+
+pub(super) fn scan_collections(
+    collections: &HashMap<String, Arc<CollectionTs>>,
+    collection: &str,
+    range: &TimeRange,
+) -> Result<Vec<(i64, f64, SeriesId)>, LiteError> {
+    let Some(coll) = collections.get(collection) else {
+        return Ok(Vec::new());
+    };
+
+    if coll.timestamps.len() != coll.values.len() || coll.timestamps.len() != coll.series_ids.len()
+    {
+        return Err(LiteError::Storage {
+            detail: format!(
+                "native timeseries collection '{collection}' has inconsistent live columns: restore a valid checkpoint"
+            ),
+        });
+    }
+    let mut results = Vec::new();
+    for partition in &coll.partitions {
+        if partition.meta.ended_at.is_some() || partition.meta.state == PartitionState::Deleted {
+            continue;
+        }
+        if partition.meta.max_ts < range.start_ms || partition.meta.min_ts > range.end_ms {
+            continue;
+        }
+        results.extend(
+            partition
+                .decode_rows()?
+                .into_iter()
+                .filter(|row| range.contains(row.0)),
+        );
+    }
+    for i in 0..coll.timestamps.len() {
+        let ts = coll.timestamps[i];
+        if range.contains(ts) {
+            results.push((ts, coll.values[i], coll.series_ids[i]));
+        }
+    }
+
+    results.sort_by_key(|(ts, _, _)| *ts);
+    Ok(results)
+}
+
+pub(super) fn aggregate_collections_by_bucket(
+    collections: &HashMap<String, Arc<CollectionTs>>,
+    collection: &str,
+    range: &TimeRange,
+    bucket_ms: i64,
+) -> Result<Vec<BucketAggregate>, LiteError> {
+    let rows = scan_collections(collections, collection, range)?;
+    if rows.is_empty() || bucket_ms <= 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut buckets: std::collections::BTreeMap<i64, (u64, f64, f64, f64)> =
+        std::collections::BTreeMap::new();
+
+    for (ts, val, _) in &rows {
+        // The boundary at or before `ts`, as Origin aligns a bucket.
+        let bucket = *ts - ts.rem_euclid(bucket_ms);
+        let entry = buckets
+            .entry(bucket)
+            .or_insert((0, 0.0, f64::INFINITY, f64::NEG_INFINITY));
+        entry.0 += 1;
+        entry.1 += val;
+        if *val < entry.2 {
+            entry.2 = *val;
+        }
+        if *val > entry.3 {
+            entry.3 = *val;
+        }
+    }
+
+    Ok(buckets
+        .into_iter()
+        .map(|(bucket, (count, sum, min, max))| (bucket, count, sum, min, max))
+        .collect())
+}
 
 impl TimeseriesEngine {
     /// Scan metric samples in a time range.
@@ -15,44 +96,7 @@ impl TimeseriesEngine {
         collection: &str,
         range: &TimeRange,
     ) -> Result<Vec<(i64, f64, SeriesId)>, LiteError> {
-        let Some(coll) = self.collections.get(collection) else {
-            return Ok(Vec::new());
-        };
-
-        if coll.timestamps.len() != coll.values.len()
-            || coll.timestamps.len() != coll.series_ids.len()
-        {
-            return Err(LiteError::Storage {
-                detail: format!(
-                    "native timeseries collection '{collection}' has inconsistent live columns: restore a valid checkpoint"
-                ),
-            });
-        }
-        let mut results = Vec::new();
-        for partition in &coll.partitions {
-            if partition.meta.ended_at.is_some() || partition.meta.state == PartitionState::Deleted
-            {
-                continue;
-            }
-            if partition.meta.max_ts < range.start_ms || partition.meta.min_ts > range.end_ms {
-                continue;
-            }
-            results.extend(
-                partition
-                    .decode_rows()?
-                    .into_iter()
-                    .filter(|row| range.contains(row.0)),
-            );
-        }
-        for i in 0..coll.timestamps.len() {
-            let ts = coll.timestamps[i];
-            if range.contains(ts) {
-                results.push((ts, coll.values[i], coll.series_ids[i]));
-            }
-        }
-
-        results.sort_by_key(|(ts, _, _)| *ts);
-        Ok(results)
+        scan_collections(&self.collections, collection, range)
     }
 
     /// Aggregate over a time range with time_bucket grouping.
@@ -62,34 +106,7 @@ impl TimeseriesEngine {
         range: &TimeRange,
         bucket_ms: i64,
     ) -> Result<Vec<BucketAggregate>, LiteError> {
-        let rows = self.scan(collection, range)?;
-        if rows.is_empty() || bucket_ms <= 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut buckets: std::collections::BTreeMap<i64, (u64, f64, f64, f64)> =
-            std::collections::BTreeMap::new();
-
-        for (ts, val, _) in &rows {
-            // The boundary at or before `ts`, as Origin aligns a bucket.
-            let bucket = *ts - ts.rem_euclid(bucket_ms);
-            let entry = buckets
-                .entry(bucket)
-                .or_insert((0, 0.0, f64::INFINITY, f64::NEG_INFINITY));
-            entry.0 += 1;
-            entry.1 += val;
-            if *val < entry.2 {
-                entry.2 = *val;
-            }
-            if *val > entry.3 {
-                entry.3 = *val;
-            }
-        }
-
-        Ok(buckets
-            .into_iter()
-            .map(|(bucket, (count, sum, min, max))| (bucket, count, sum, min, max))
-            .collect())
+        aggregate_collections_by_bucket(&self.collections, collection, range, bucket_ms)
     }
 }
 

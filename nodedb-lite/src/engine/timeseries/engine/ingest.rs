@@ -1,5 +1,7 @@
 //! Timeseries ingest: metric ingestion, downsampling, burst detection.
 
+use std::sync::Arc;
+
 use nodedb_types::timeseries::{MetricSample, SeriesKey};
 
 use super::core::{CollectionTs, TimeseriesEngine};
@@ -171,10 +173,11 @@ impl TimeseriesEngine {
         timestamp_ms: i64,
         value: f64,
     ) {
-        let coll = self
-            .collections
-            .entry(collection.to_string())
-            .or_insert_with(CollectionTs::new);
+        let coll = Arc::make_mut(
+            self.collections
+                .entry(collection.to_string())
+                .or_insert_with(|| Arc::new(CollectionTs::new())),
+        );
 
         coll.timestamps.push(timestamp_ms);
         coll.values.push(value);

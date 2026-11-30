@@ -214,6 +214,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         )
         .await?;
         metric.candidate.drop_collection(name);
+        metric.bump_structural(&self.fts_state.commits.snapshots, name);
         Ok(Some(metric))
     }
 

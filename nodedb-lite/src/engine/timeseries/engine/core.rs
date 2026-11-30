@@ -1,12 +1,54 @@
 //! Core `TimeseriesEngine` struct, constructors, and accessors.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use nodedb_codec::gorilla::GorillaDecoder;
-use nodedb_types::timeseries::{PartitionMeta, SeriesCatalog, SeriesId, TieredPartitionConfig};
+use nodedb_types::timeseries::{
+    PartitionMeta, SeriesCatalog, SeriesId, TieredPartitionConfig, TimeRange,
+};
 
+use super::continuous_agg::LiteContinuousAggManager;
 use super::ingest::{DownsampleAccumulator, IngestRateEstimator};
+use super::query::BucketAggregate;
 use super::wal::WalEntry;
+use crate::error::LiteError;
+use crate::nodedb::LockExt;
+
+/// Immutable CoW snapshot of published timeseries collections and continuous aggregates.
+#[derive(Clone, Default)]
+pub struct TimeseriesPublished {
+    pub(super) collections: HashMap<String, Arc<CollectionTs>>,
+    pub(crate) continuous_agg_mgr: Arc<LiteContinuousAggManager>,
+}
+
+impl TimeseriesPublished {
+    pub(crate) fn scan(
+        &self,
+        collection: &str,
+        range: &TimeRange,
+    ) -> Result<Vec<(i64, f64, SeriesId)>, LiteError> {
+        super::query::scan_collections(&self.collections, collection, range)
+    }
+
+    pub(crate) fn aggregate_by_bucket(
+        &self,
+        collection: &str,
+        range: &TimeRange,
+        bucket_ms: i64,
+    ) -> Result<Vec<BucketAggregate>, LiteError> {
+        super::query::aggregate_collections_by_bucket(
+            &self.collections,
+            collection,
+            range,
+            bucket_ms,
+        )
+    }
+
+    pub(crate) fn continuous_agg_mgr(&self) -> &LiteContinuousAggManager {
+        &self.continuous_agg_mgr
+    }
+}
 
 /// Lite timeseries engine.
 ///
@@ -15,11 +57,12 @@ use super::wal::WalEntry;
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct TimeseriesEngine {
     #[serde(skip)]
-    pub(super) preparation: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(super) preparation: Arc<tokio::sync::Mutex<()>>,
     #[serde(skip)]
     pub(super) reservations: Vec<nodedb_mem::ReservationToken>,
     pub(super) seen_lsns: std::collections::HashSet<(String, u64)>,
-    pub(super) collections: HashMap<String, CollectionTs>,
+    #[serde(with = "super::snapshot::arc_map")]
+    pub(super) collections: HashMap<String, Arc<CollectionTs>>,
     pub(super) catalog: SeriesCatalog,
     pub(super) config: TieredPartitionConfig,
     pub(super) sync_watermarks: HashMap<SeriesId, u64>,
@@ -34,11 +77,14 @@ pub struct TimeseriesEngine {
     pub(super) rate_estimator: IngestRateEstimator,
     pub(super) bulk_import_active: bool,
     /// Continuous aggregate manager: auto-refreshes on flush.
-    pub(crate) continuous_agg_mgr: super::continuous_agg::LiteContinuousAggManager,
+    #[serde(with = "super::snapshot::arc_value")]
+    pub(crate) continuous_agg_mgr: Arc<LiteContinuousAggManager>,
+    #[serde(skip)]
+    pub(super) published: Arc<Mutex<Arc<TimeseriesPublished>>>,
 }
 
 /// Per-collection timeseries state.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct CollectionTs {
     pub timestamps: Vec<i64>,
     #[serde(with = "super::snapshot::float_vec")]
@@ -91,7 +137,7 @@ impl TimeseriesEngine {
     /// Create with custom config.
     pub fn with_config(config: TieredPartitionConfig) -> Self {
         Self {
-            preparation: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            preparation: Arc::new(tokio::sync::Mutex::new(())),
             seen_lsns: Default::default(),
             reservations: Vec::new(),
             collections: HashMap::new(),
@@ -106,8 +152,33 @@ impl TimeseriesEngine {
             wal_seq: 0,
             rate_estimator: IngestRateEstimator::new(),
             bulk_import_active: false,
-            continuous_agg_mgr: super::continuous_agg::LiteContinuousAggManager::new(),
+            continuous_agg_mgr: Arc::new(LiteContinuousAggManager::new()),
+            published: Arc::new(Mutex::new(Arc::new(TimeseriesPublished::default()))),
         }
+    }
+
+    pub(crate) fn published_handle(&self) -> Arc<Mutex<Arc<TimeseriesPublished>>> {
+        Arc::clone(&self.published)
+    }
+
+    pub(crate) fn swap_published(&self) -> Arc<TimeseriesPublished> {
+        let next = Arc::new(TimeseriesPublished {
+            collections: self.collections.clone(),
+            continuous_agg_mgr: Arc::clone(&self.continuous_agg_mgr),
+        });
+        let mut guard = self.published.lock_or_recover();
+        std::mem::replace(&mut *guard, next)
+    }
+
+    pub(crate) fn sync_published(&self) {
+        drop(self.swap_published());
+    }
+
+    pub(crate) fn partition_counts(&self) -> HashMap<String, usize> {
+        self.collections
+            .iter()
+            .map(|(name, coll)| (name.clone(), coll.partitions.len()))
+            .collect()
     }
 
     /// Update battery state (called by host application).
