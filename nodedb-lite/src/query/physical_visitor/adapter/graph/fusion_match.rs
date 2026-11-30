@@ -33,26 +33,44 @@ pub(super) fn rag_fusion<'a, S: StorageEngine + 'a>(
     let bm25_field = args.bm25_field.map(str::to_owned);
     Box::pin(async move {
         // A block's own edge writes join the expansion.
-        let csr_map = crate::query::txn::graph::live_view(&live, &memory)?;
+        let spec = fusion::RagFusionSpec {
+            query_vector: &query_vector,
+            vector_field: &vector_field,
+            vector_top_k,
+            edge_label: edge_label.as_deref(),
+            direction,
+            expansion_depth,
+            final_top_k,
+            rrf_k,
+            rrf_k_triple,
+            bm25_query: bm25_query.as_deref(),
+            bm25_field: bm25_field.as_deref(),
+        };
+        if let Some(block) = crate::query::txn::scope::scoped_block()
+            && let Some(overlay) = crate::query::txn::graph::overlay_map(&block, &live, &memory)?
+        {
+            let csr = overlay
+                .lock()
+                .map_err(|_| crate::error::LiteError::LockPoisoned)?
+                .get(collection.as_str())
+                .cloned();
+            return fusion::rag_fusion_overlay(
+                &vector_state,
+                &crdt,
+                &fts_state,
+                csr,
+                collection.as_str(),
+                spec,
+            )
+            .await;
+        }
         fusion::rag_fusion(
             &vector_state,
             &crdt,
             &fts_state,
-            &csr_map,
+            &live,
             collection.as_str(),
-            fusion::RagFusionSpec {
-                query_vector: &query_vector,
-                vector_field: &vector_field,
-                vector_top_k,
-                edge_label: edge_label.as_deref(),
-                direction,
-                expansion_depth,
-                final_top_k,
-                rrf_k,
-                rrf_k_triple,
-                bm25_query: bm25_query.as_deref(),
-                bm25_field: bm25_field.as_deref(),
-            },
+            spec,
         )
         .await
     })
@@ -70,7 +88,19 @@ pub(super) fn graph_match<'a, S: StorageEngine + 'a>(
     let frontier_bitmap = frontier_bitmap.cloned();
     Box::pin(async move {
         // A block's own edge writes join the pattern's graph.
-        let csr_map = crate::query::txn::graph::live_view(&live, &memory)?;
-        match_engine::graph_match(&csr_map, &query, frontier_bitmap.as_ref(), Some(&crdt)).await
+        if let Some(block) = crate::query::txn::scope::scoped_block()
+            && let Some(overlay) = crate::query::txn::graph::overlay_map(&block, &live, &memory)?
+        {
+            let map = overlay
+                .lock()
+                .map_err(|_| crate::error::LiteError::LockPoisoned)?;
+            return match_engine::graph_match_in_map(
+                &map,
+                &query,
+                frontier_bitmap.as_ref(),
+                Some(&crdt),
+            );
+        }
+        match_engine::graph_match(&live, &query, frontier_bitmap.as_ref(), Some(&crdt)).await
     })
 }

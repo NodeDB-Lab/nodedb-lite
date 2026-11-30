@@ -7,10 +7,13 @@
 //! unscoped `""` CSR collection.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use nodedb_graph::{GraphError, MAX_EDGE_LABELS, MAX_NODES_PER_CSR};
+use nodedb_mem::ScopedMemory;
 
 use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::cow_csr_mut_replaced;
 use crate::error::LiteError;
 
 /// What a CSR pass does to each edge.
@@ -42,21 +45,29 @@ impl StagedPass {
         }
     }
 
-    /// Apply the pass to the CSR of its collection in `map`. An add pass
-    /// creates that CSR when it is absent. A remove pass on an absent CSR
-    /// changes nothing.
+    /// Apply the pass to the CSR of its collection in `map`, forking via
+    /// CoW when pinned and queuing any replaced shared `Arc` into `deferred`.
+    /// An add pass creates that CSR when absent; a remove pass on an absent
+    /// CSR changes nothing.
     pub(crate) fn apply_to(
         &self,
-        map: &mut HashMap<String, CsrIndex>,
-        new_csr: impl FnOnce() -> CsrIndex,
+        map: &mut HashMap<String, Arc<CsrIndex>>,
+        memory: &ScopedMemory,
+        deferred: &mut Vec<Arc<CsrIndex>>,
     ) -> Result<(), LiteError> {
-        let csr = match self.pass {
-            CsrPass::Add => map.entry(self.collection.clone()).or_insert_with(new_csr),
+        let slot = match self.pass {
+            CsrPass::Add => map
+                .entry(self.collection.clone())
+                .or_insert_with(|| Arc::new(CsrIndex::new(memory.clone()))),
             CsrPass::Remove => match map.get_mut(&self.collection) {
-                Some(csr) => csr,
+                Some(slot) => slot,
                 None => return Ok(()),
             },
         };
+        let (csr, replaced) = cow_csr_mut_replaced(slot, memory)?;
+        if let Some(old) = replaced {
+            deferred.push(old);
+        }
         self.apply_to_csr(csr)
     }
 
@@ -95,7 +106,7 @@ struct Growth<'a> {
 /// collection from this check to the apply, so no other edge write interns
 /// a name between them.
 pub(crate) fn check_csr_growth(
-    live: &HashMap<String, CsrIndex>,
+    live: &HashMap<String, Arc<CsrIndex>>,
     passes: &[StagedPass],
     labeled: &[(&str, &str)],
 ) -> Result<(), LiteError> {
@@ -124,8 +135,8 @@ pub(crate) fn check_csr_growth(
     }
     for (collection, growth) in grown {
         let csr = live.get(collection);
-        let nodes = csr.map_or(0, CsrIndex::node_count);
-        let labels = csr.map_or(0, |csr| csr.id_to_label_list().len());
+        let nodes = csr.map_or(0, |c| c.node_count());
+        let labels = csr.map_or(0, |c| c.id_to_label_list().len());
         let refusal = if nodes.saturating_add(growth.nodes.len()) > MAX_NODES_PER_CSR {
             Some(GraphError::NodeOverflow { used: nodes })
         } else if labels.saturating_add(growth.labels.len()) > MAX_EDGE_LABELS {
@@ -146,8 +157,8 @@ pub(crate) fn check_csr_growth(
 mod tests {
     use super::*;
 
-    fn csr() -> CsrIndex {
-        CsrIndex::new(crate::query::graph_ops::test_memory())
+    fn memory() -> ScopedMemory {
+        crate::query::graph_ops::test_memory()
     }
 
     fn has_edge(csr: &CsrIndex, src: &str, label: &str, dst: &str) -> bool {
@@ -156,22 +167,27 @@ mod tests {
 
     #[test]
     fn passes_apply_in_order() {
+        let memory = memory();
         let mut map = HashMap::new();
+        let mut deferred = Vec::new();
         let add = StagedPass::owned("g", &[("a", "E", "b")], CsrPass::Add);
         let remove = StagedPass::owned("g", &[("a", "E", "b")], CsrPass::Remove);
-        add.apply_to(&mut map, csr).unwrap();
-        remove.apply_to(&mut map, csr).unwrap();
+        add.apply_to(&mut map, &memory, &mut deferred).unwrap();
+        remove.apply_to(&mut map, &memory, &mut deferred).unwrap();
         assert!(!has_edge(&map["g"], "a", "E", "b"));
-        remove.apply_to(&mut map, csr).unwrap();
-        add.apply_to(&mut map, csr).unwrap();
+        remove.apply_to(&mut map, &memory, &mut deferred).unwrap();
+        add.apply_to(&mut map, &memory, &mut deferred).unwrap();
         assert!(has_edge(&map["g"], "a", "E", "b"));
+        assert!(deferred.is_empty());
     }
 
     #[test]
     fn a_remove_on_an_absent_csr_creates_none() {
+        let memory = memory();
         let mut map = HashMap::new();
+        let mut deferred = Vec::new();
         StagedPass::owned("g", &[("a", "E", "b")], CsrPass::Remove)
-            .apply_to(&mut map, csr)
+            .apply_to(&mut map, &memory, &mut deferred)
             .unwrap();
         assert!(map.is_empty());
     }
@@ -179,7 +195,7 @@ mod tests {
     #[test]
     fn writes_within_the_id_spaces_pass_the_check() {
         let mut map = HashMap::new();
-        map.insert("g".to_owned(), csr());
+        map.insert("g".to_owned(), Arc::new(CsrIndex::new(memory())));
         let passes = [
             StagedPass::owned("g", &[("a", "E", "b")], CsrPass::Add),
             StagedPass::owned("h", &[("a", "E", "b")], CsrPass::Remove),

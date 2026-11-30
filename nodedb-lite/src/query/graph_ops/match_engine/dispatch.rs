@@ -11,6 +11,7 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::engine::crdt::{CrdtEngine, crdt_view_for_collection};
+use crate::engine::graph::published::{CsrMap, csr_collections_view, csr_view_for_collection};
 use crate::error::LiteError;
 
 use super::ast::MatchQuery;
@@ -25,36 +26,80 @@ use super::executor::{HydrationCtx, execute_query};
 /// are evaluated by hydrating the bound node's CRDT document. When absent and
 /// a predicate references a sub-field, a typed storage error is returned.
 pub async fn graph_match(
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     query_bytes: &[u8],
     frontier_bitmap: Option<&SurrogateBitmap>,
     crdt: Option<&Arc<Mutex<CrdtEngine>>>,
 ) -> Result<QueryResult, LiteError> {
-    let query: MatchQuery = zerompk::from_msgpack(query_bytes).map_err(|e| LiteError::Storage {
+    let query = decode_match_query(query_bytes)?;
+    match query.collection.clone() {
+        Some(col) => {
+            let csr = csr_view_for_collection(csr_map, &col)?;
+            let Some(csr) = csr else {
+                return Ok(QueryResult::empty());
+            };
+            execute_match(&query, &col, &csr, frontier_bitmap, crdt)
+        }
+        None => {
+            let map = csr_collections_view(csr_map)?;
+            graph_match_in_map_query(&query, &map, frontier_bitmap, crdt)
+        }
+    }
+}
+
+/// Execute `GraphOp::Match` against an already materialized collection map
+/// (e.g., a transaction block overlay).
+pub(crate) fn graph_match_in_map(
+    map: &HashMap<String, Arc<CsrIndex>>,
+    query_bytes: &[u8],
+    frontier_bitmap: Option<&SurrogateBitmap>,
+    crdt: Option<&Arc<Mutex<CrdtEngine>>>,
+) -> Result<QueryResult, LiteError> {
+    let query = decode_match_query(query_bytes)?;
+    graph_match_in_map_query(&query, map, frontier_bitmap, crdt)
+}
+
+fn decode_match_query(query_bytes: &[u8]) -> Result<MatchQuery, LiteError> {
+    zerompk::from_msgpack(query_bytes).map_err(|e| LiteError::Storage {
         detail: format!("deserialize MatchQuery: {e}"),
-    })?;
+    })
+}
 
-    let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-
+fn graph_match_in_map_query(
+    query: &MatchQuery,
+    map: &HashMap<String, Arc<CsrIndex>>,
+    frontier_bitmap: Option<&SurrogateBitmap>,
+    crdt: Option<&Arc<Mutex<CrdtEngine>>>,
+) -> Result<QueryResult, LiteError> {
     let collection_name = query
         .collection
         .clone()
         .or_else(|| map.keys().next().cloned());
-
     let Some(ref col) = collection_name else {
         return Ok(QueryResult::empty());
     };
-
+    if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+        pin.check_collection(col)?;
+    }
     let Some(csr) = map.get(col) else {
         return Ok(QueryResult::empty());
     };
+    execute_match(query, col, csr, frontier_bitmap, crdt)
+}
 
+fn execute_match(
+    query: &MatchQuery,
+    col: &str,
+    csr: &CsrIndex,
+    frontier_bitmap: Option<&SurrogateBitmap>,
+    crdt: Option<&Arc<Mutex<CrdtEngine>>>,
+) -> Result<QueryResult, LiteError> {
     let hydration_view = crdt.map(|c| crdt_view_for_collection(c, col)).transpose()?;
     let hydration = hydration_view.as_deref().map(|view| HydrationCtx {
         crdt: view,
-        collection: col.as_str(),
+        collection: col,
     });
-    let rows = execute_query(&query, csr, frontier_bitmap, hydration.as_ref())?;
+    let rows = execute_query(query, csr, frontier_bitmap, hydration.as_ref())?;
 
     let columns: Vec<String> = if query.return_columns.is_empty() {
         query.bound_node_names()
@@ -169,9 +214,9 @@ mod tests {
         }
     }
 
-    fn make_csr_map(csr: CsrIndex) -> Arc<Mutex<HashMap<String, CsrIndex>>> {
+    fn make_csr_map(csr: CsrIndex) -> super::CsrMap {
         let mut map = HashMap::new();
-        map.insert("col".to_string(), csr);
+        map.insert("col".to_string(), Arc::new(csr));
         Arc::new(Mutex::new(map))
     }
 
@@ -385,7 +430,7 @@ mod tests {
 
         // CSR map — collection "people".
         let mut csr_map_inner = HashMap::new();
-        csr_map_inner.insert("people".to_string(), csr);
+        csr_map_inner.insert("people".to_string(), Arc::new(csr));
         let csr_map = Arc::new(Mutex::new(csr_map_inner));
 
         // MATCH (a:Person)-[:KNOWS]->(b) WHERE a.name = 'Alice' RETURN a

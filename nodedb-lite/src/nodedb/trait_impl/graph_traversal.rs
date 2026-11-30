@@ -11,9 +11,9 @@ use nodedb_types::{
 };
 
 use crate::{
-    engine::graph::traversal::DEFAULT_MAX_VISITED,
+    engine::graph::{published::csr_view_for_collection, traversal::DEFAULT_MAX_VISITED},
     error::LiteError,
-    nodedb::{LockExt, NodeDbLite, convert::loro_row_fields},
+    nodedb::{NodeDbLite, convert::loro_row_fields},
     storage::engine::StorageEngine,
 };
 
@@ -32,14 +32,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         edge_filter: Option<&EdgeFilter>,
     ) -> NodeDbResult<SubGraph> {
         let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
+        let Some(csr) = csr_view_for_collection(&self.csr, collection)? else {
+            return Ok(SubGraph {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            });
+        };
         let zero_without_edges = {
-            let csr_map = self.csr.lock_or_recover();
-            let Some(csr) = csr_map.get(collection) else {
-                return Ok(SubGraph {
-                    nodes: Vec::new(),
-                    edges: Vec::new(),
-                });
-            };
             let Some(start_id) = csr.node_id_raw(start.as_str()) else {
                 return Ok(SubGraph {
                     nodes: Vec::new(),
@@ -73,44 +72,34 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 edges: Vec::new(),
             });
         }
-        let (result, nodes) = {
-            let csr_map = self.csr.lock_or_recover();
-            let Some(csr) = csr_map.get(collection) else {
-                return Ok(SubGraph {
-                    nodes: Vec::new(),
-                    edges: Vec::new(),
-                });
-            };
-            let result = walk(
-                csr,
-                &crdt,
-                WalkParams {
-                    collection,
-                    start: start.as_str(),
-                    depth,
-                    direction,
-                    filter: edge_filter,
-                    destination: None,
-                    staged: None,
-                },
-            )?;
-            let nodes = result
-                .nodes
-                .iter()
-                .map(|(name, depth)| {
-                    Ok(SubGraphNode {
-                        id: NodeId::from_validated(name.clone()),
-                        depth: *depth,
-                        properties: crdt
-                            .read("__nodes", name)
-                            .map(|row| loro_row_fields(&row))
-                            .transpose()?
-                            .unwrap_or_default(),
-                    })
+        let result = walk(
+            &csr,
+            &crdt,
+            WalkParams {
+                collection,
+                start: start.as_str(),
+                depth,
+                direction,
+                filter: edge_filter,
+                destination: None,
+                staged: None,
+            },
+        )?;
+        let nodes = result
+            .nodes
+            .iter()
+            .map(|(name, depth)| {
+                Ok(SubGraphNode {
+                    id: NodeId::from_validated(name.clone()),
+                    depth: *depth,
+                    properties: crdt
+                        .read("__nodes", name)
+                        .map(|row| loro_row_fields(&row))
+                        .transpose()?
+                        .unwrap_or_default(),
                 })
-                .collect::<Result<Vec<_>, LiteError>>()?;
-            (result, nodes)
-        };
+            })
+            .collect::<Result<Vec<_>, LiteError>>()?;
         Ok(SubGraph {
             nodes,
             edges: result.edges,
@@ -127,47 +116,37 @@ impl<S: StorageEngine> NodeDbLite<S> {
         edge_filter: Option<&EdgeFilter>,
     ) -> NodeDbResult<Option<Vec<NodeId>>> {
         let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
+        let Some(csr) = csr_view_for_collection(&self.csr, collection)? else {
+            return Ok(None);
+        };
         if !has_properties(edge_filter) {
             let labels: Vec<&str> = edge_filter
                 .map(|filter| filter.labels.iter().map(String::as_str).collect())
                 .unwrap_or_default();
-            let csr_map = self.csr.lock_or_recover();
-            let path = csr_map.get(collection).and_then(|csr| {
-                csr.shortest_path(
-                    nodedb_graph::ShortestPathParams {
-                        src: from.as_str(),
-                        dst: to.as_str(),
-                        label_filter: &labels,
-                        max_depth: max_depth as usize,
-                        max_visited: DEFAULT_MAX_VISITED,
-                        frontier_bitmap: None,
-                    },
-                    None,
-                )
-            });
+            let path = csr.shortest_path(
+                nodedb_graph::ShortestPathParams {
+                    src: from.as_str(),
+                    dst: to.as_str(),
+                    label_filter: &labels,
+                    max_depth: max_depth as usize,
+                    max_visited: DEFAULT_MAX_VISITED,
+                    frontier_bitmap: None,
+                },
+                None,
+            );
             return Ok(path.map(|path| path.into_iter().map(NodeId::from_validated).collect()));
         }
-        {
-            let csr_map = self.csr.lock_or_recover();
-            let Some(csr) = csr_map.get(collection) else {
-                return Ok(None);
-            };
-            if !csr.contains_node(from.as_str()) || !csr.contains_node(to.as_str()) {
-                return Ok(None);
-            }
-            if from == to {
-                return Ok(Some(vec![from.clone()]));
-            }
-            if max_depth == 0 {
-                return Ok(None);
-            }
-        }
-        let csr_map = self.csr.lock_or_recover();
-        let Some(csr) = csr_map.get(collection) else {
+        if !csr.contains_node(from.as_str()) || !csr.contains_node(to.as_str()) {
             return Ok(None);
-        };
+        }
+        if from == to {
+            return Ok(Some(vec![from.clone()]));
+        }
+        if max_depth == 0 {
+            return Ok(None);
+        }
         let result = walk(
-            csr,
+            &csr,
             &crdt,
             WalkParams {
                 collection,

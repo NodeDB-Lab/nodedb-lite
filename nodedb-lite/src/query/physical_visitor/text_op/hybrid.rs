@@ -22,12 +22,14 @@ use crate::engine::fts::manager::CutScope;
 use crate::engine::fts::{
     TextSearchRequest, run_text_search, run_text_search_at, run_text_search_staged,
 };
+use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::csr_view_for_collection;
 use crate::engine::vector::search::{
     AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search, run_vector_search_at,
 };
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::graph_ops::temporal::{CsrMap, HistoricalCut, historical_view};
+use crate::query::graph_ops::temporal::{HistoricalCut, historical_view};
 use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
@@ -247,15 +249,15 @@ impl Legs {
     }
 }
 
-/// The CSR map the graph leg walks and the key its graph sits under: the
-/// live graph, or the graph at the cut of `admission`.
-async fn graph_view<S: StorageEngine>(
+/// Resolve the `Arc<CsrIndex>` the graph leg walks: live/pinned CSR, or
+/// built from edge history at `admission.at()`.
+async fn graph_csr<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     admission: &Admission,
-) -> Result<(CsrMap, String), LiteError> {
+) -> Result<Option<Arc<CsrIndex>>, LiteError> {
     let Some(at) = admission.at() else {
-        return Ok((Arc::clone(&engine.csr), collection.to_owned()));
+        return csr_view_for_collection(&engine.csr, collection);
     };
     let memory = ScopedMemory::new(
         Arc::clone(&engine.governor),
@@ -267,7 +269,10 @@ async fn graph_view<S: StorageEngine>(
         system_as_of: Some(at),
         valid_at_ms: None,
     };
-    historical_view(&engine.storage, &engine.csr, &memory, Some(collection), cut).await
+    let (view, key) =
+        historical_view(&engine.storage, &engine.csr, &memory, Some(collection), cut).await?;
+    let guard = view.lock().map_err(|_| LiteError::LockPoisoned)?;
+    Ok(guard.get(&key).cloned())
 }
 
 /// Rank search results in their returned order under `source`.
@@ -393,9 +398,7 @@ pub(super) fn hybrid_search_triple<'a, S: StorageEngine + 'a>(
 
         // Leg 3: graph BFS from seed node, over the graph at the read's cut.
         let graph_ranked: Vec<RankedResult> = if graph_depth > 0 {
-            let (csr, key) = graph_view(engine, &legs.collection, &admission).await?;
-            let csr_guard = csr.lock().map_err(|_| LiteError::LockPoisoned)?;
-            match csr_guard.get(key.as_str()) {
+            match graph_csr(engine, &legs.collection, &admission).await? {
                 Some(csr_idx) => {
                     let max_vis = graph_depth
                         .saturating_mul(legs.leg_k)

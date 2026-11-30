@@ -9,8 +9,12 @@ pub mod history;
 pub(crate) mod label_clear;
 pub(crate) mod node_labels;
 pub(crate) mod properties;
+pub(crate) mod published;
+#[cfg(test)]
+mod snapshot_tests;
 
 pub use nodedb_graph::csr as index;
 pub use nodedb_graph::traversal;
 
 pub use nodedb_graph::{CsrIndex, Direction};
+pub(crate) use published::CsrPublished;

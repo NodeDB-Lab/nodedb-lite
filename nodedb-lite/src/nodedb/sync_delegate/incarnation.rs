@@ -187,7 +187,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
             storage: Arc::clone(&self.storage),
             registry: Arc::clone(&self.fts_state.commits),
             writes,
-            publication: ClearLabels::new(Arc::clone(&self.csr), graph),
+            publication: ClearLabels::new(
+                Arc::clone(&self.csr),
+                Arc::clone(&self.csr_published),
+                Arc::clone(&self.fts_state.commits.snapshots),
+                self.memory_for(nodedb_mem::EngineId::Graph),
+                graph,
+            ),
             #[cfg(not(target_arch = "wasm32"))]
             queues: Vec::new(),
             guards: Vec::new(),

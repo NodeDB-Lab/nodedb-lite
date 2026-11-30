@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{GraphRagParams, fusion::search_results_to_ranked};
-use crate::engine::graph::{index::Direction, traversal::DEFAULT_MAX_VISITED};
-use crate::{
-    nodedb::{LockExt, NodeDbLite},
-    storage::engine::StorageEngine,
+use crate::engine::graph::{
+    index::Direction, published::csr_view_for_collection, traversal::DEFAULT_MAX_VISITED,
 };
+use crate::{nodedb::NodeDbLite, storage::engine::StorageEngine};
 use nodedb_client::NodeDb;
 use nodedb_types::{
     error::{NodeDbError, NodeDbResult},
@@ -134,11 +133,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut seen: HashSet<String> = seeds.iter().cloned().collect();
         let mut queue: VecDeque<(String, u8)> = seeds.into_iter().map(|id| (id, 0)).collect();
         let mut nodes = Vec::new();
-        let csr_map = self.csr.lock_or_recover();
-        let csr = csr_map.get(params.collection);
+        let csr = csr_view_for_collection(&self.csr, params.collection)?;
         while let Some((id, depth)) = queue.pop_front() {
             if depth < params.graph_depth
-                && let Some(csr) = csr
+                && let Some(csr) = csr.as_deref()
             {
                 let mut neighbors = csr.neighbors(&id, &[], Direction::Out);
                 neighbors.sort_unstable_by(|a, b| a.1.cmp(&b.1));

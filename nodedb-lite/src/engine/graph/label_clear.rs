@@ -5,20 +5,21 @@
 //! the collection's whole CSR the same way. Purge and the sync
 //! re-incarnation path use it, and neither exists on wasm32.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use nodedb_mem::ScopedMemory;
 use nodedb_types::Namespace;
 
 use crate::error::LiteError;
-use crate::nodedb::LockExt;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::prefix_deletes::deletes_under;
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
+use crate::storage::snapshot::SnapshotCore;
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::CsrIndex;
+use super::published::{CsrMap, CsrPublished, cow_csr_mut_replaced, with_csr_write};
 
 /// The writes that remove every node label source row of `collection`, with
 /// the incomplete CSR checkpoint state when there is one.
@@ -41,14 +42,26 @@ pub(crate) async fn collection_deletes<S: StorageEngine>(
 /// The publication of a batch that removes every node label source row of
 /// one collection. It removes the live labels once the batch commits.
 pub(crate) struct ClearLabels {
-    csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr: CsrMap,
+    csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+    snapshots: Arc<SnapshotCore>,
+    memory: ScopedMemory,
     collection: String,
 }
 
 impl ClearLabels {
-    pub(crate) fn new(csr: Arc<Mutex<HashMap<String, CsrIndex>>>, collection: &str) -> Self {
+    pub(crate) fn new(
+        csr: CsrMap,
+        csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+        snapshots: Arc<SnapshotCore>,
+        memory: ScopedMemory,
+        collection: &str,
+    ) -> Self {
         Self {
             csr,
+            csr_published,
+            snapshots,
+            memory,
             collection: collection.to_owned(),
         }
     }
@@ -56,10 +69,36 @@ impl ClearLabels {
 
 impl PreparedSourcePublication for ClearLabels {
     fn expose(self, _commit: CommitId) -> PublishNotes {
-        if let Some(csr) = self.csr.lock_or_recover().get_mut(&self.collection) {
-            remove_all(csr);
+        let mut notes = PublishNotes::new();
+        let touched = [self.collection.as_str()];
+        let changed = with_csr_write(
+            &self.csr,
+            &self.csr_published,
+            &mut notes,
+            Some(&touched),
+            |map, deferred| {
+                let Some(slot) = map.get_mut(&self.collection) else {
+                    return false;
+                };
+                match cow_csr_mut_replaced(slot, &self.memory) {
+                    Ok((csr, replaced)) => {
+                        if let Some(old) = replaced {
+                            deferred.push(old);
+                        }
+                        remove_all(csr);
+                        true
+                    }
+                    Err(error) => {
+                        tracing::error!(collection = %self.collection, %error, "graph label clear CoW failed");
+                        false
+                    }
+                }
+            },
+        );
+        if changed {
+            self.snapshots.bump_structural(&self.collection);
         }
-        PublishNotes::new()
+        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {
@@ -73,14 +112,23 @@ impl PreparedSourcePublication for ClearLabels {
 /// collection. It removes the collection's live CSR, with its nodes, edges
 /// and labels, once the batch commits.
 pub(crate) struct DropCsr {
-    csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr: CsrMap,
+    csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+    snapshots: Arc<SnapshotCore>,
     collection: String,
 }
 
 impl DropCsr {
-    pub(crate) fn new(csr: Arc<Mutex<HashMap<String, CsrIndex>>>, collection: &str) -> Self {
+    pub(crate) fn new(
+        csr: CsrMap,
+        csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+        snapshots: Arc<SnapshotCore>,
+        collection: &str,
+    ) -> Self {
         Self {
             csr,
+            csr_published,
+            snapshots,
             collection: collection.to_owned(),
         }
     }
@@ -89,9 +137,25 @@ impl DropCsr {
 impl PreparedSourcePublication for DropCsr {
     /// The removed CSR drops after the gate.
     fn expose(self, _commit: CommitId) -> PublishNotes {
-        let removed = self.csr.lock_or_recover().remove(&self.collection);
         let mut notes = PublishNotes::new();
-        notes.defer_drop(removed);
+        let touched = [self.collection.as_str()];
+        let removed = with_csr_write(
+            &self.csr,
+            &self.csr_published,
+            &mut notes,
+            Some(&touched),
+            |map, deferred| {
+                if let Some(old) = map.remove(&self.collection) {
+                    deferred.push(old);
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        if removed {
+            self.snapshots.bump_structural(&self.collection);
+        }
         notes
     }
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-mod adapter;
+pub(crate) mod adapter;
 mod text_config;
 mod text_op;
 pub(crate) mod vector_direct;

@@ -13,12 +13,14 @@ use nodedb_mem::{EngineId, ScopedMemory};
 use nodedb_physical::physical_plan::{ALL_VERSIONS_REFUSED, GraphReadScope, GraphSystemCut};
 use nodedb_types::{DatabaseId, QualifiedCollection, TenantId};
 
+use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::{CsrMap, csr_collections_view, csr_view_for_collection};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::graph_ops::temporal::{self, CsrMap, HistoricalCut};
+use crate::query::graph_ops::temporal::{self, HistoricalCut};
 use crate::storage::engine::StorageEngine;
 
-use super::super::graph_resolve::resolve_collection_for_nodes;
+use super::super::graph_resolve::{resolve_collection_for_nodes, resolve_collection_in_map};
 
 /// The historical cut a read at `scope` walks. `None` walks the live CSR.
 ///
@@ -113,36 +115,53 @@ impl<S: StorageEngine> ReadTarget<S> {
         })
     }
 
-    /// The CSR map to walk and the key its graph sits under.
+    /// Resolve the CSR index to walk and the collection name it sits under.
     ///
-    /// A live read with no collection resolves one by the presence of
-    /// `nodes`. A read at a cut with no collection walks every collection.
-    /// A live read inside a block that wrote edges of the collection walks
-    /// a copy with the block's edge writes on it.
-    pub(super) async fn view(&self, nodes: &[String]) -> Result<(CsrMap, String), LiteError> {
+    /// Live reads without a block overlay route through `csr_view_for_collection`
+    /// / `csr_collections_view` so snapshot-pinned queries read `pin.csr()`
+    /// without contending on `live`.
+    pub(super) async fn resolve(
+        &self,
+        nodes: &[String],
+    ) -> Result<(Option<Arc<CsrIndex>>, String), LiteError> {
         match self.cut {
             None => {
-                let key = match &self.collection {
-                    Some(name) => name.clone(),
-                    None => resolve_collection_for_nodes(&self.live, nodes),
-                };
                 if let Some(block) = &self.block
-                    && let Some(map) =
+                    && let Some(overlay) =
                         crate::query::txn::graph::overlay_map(block, &self.live, &self.memory)?
                 {
-                    return Ok((map, key));
+                    let key = match &self.collection {
+                        Some(name) => name.clone(),
+                        None => resolve_collection_for_nodes(&overlay, nodes),
+                    };
+                    let map = overlay.lock().map_err(|_| LiteError::LockPoisoned)?;
+                    return Ok((map.get(&key).cloned(), key));
                 }
-                Ok((Arc::clone(&self.live), key))
+                match &self.collection {
+                    Some(name) => Ok((csr_view_for_collection(&self.live, name)?, name.clone())),
+                    None => {
+                        let map = csr_collections_view(&self.live)?;
+                        let key = resolve_collection_in_map(&map, nodes);
+                        if !key.is_empty()
+                            && let Some(pin) = crate::storage::snapshot_scope::scoped_pin()
+                        {
+                            pin.check_collection(&key)?;
+                        }
+                        Ok((map.get(&key).cloned(), key))
+                    }
+                }
             }
             Some(cut) => {
-                temporal::historical_view(
+                let (view, key) = temporal::historical_view(
                     &self.storage,
                     &self.live,
                     &self.memory,
                     self.collection.as_deref(),
                     cut,
                 )
-                .await
+                .await?;
+                let map = view.lock().map_err(|_| LiteError::LockPoisoned)?;
+                Ok((map.get(&key).cloned(), key))
             }
         }
     }

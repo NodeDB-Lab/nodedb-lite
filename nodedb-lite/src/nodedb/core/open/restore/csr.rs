@@ -29,8 +29,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub(in crate::nodedb::core::open) async fn restore_csr_indices(
         storage: &Arc<S>,
         memory: &ScopedMemory,
-    ) -> NodeDbResult<(HashMap<String, CsrIndex>, bool)> {
-        let mut csr_map: HashMap<String, CsrIndex> = HashMap::new();
+    ) -> NodeDbResult<(HashMap<String, Arc<CsrIndex>>, bool)> {
+        let mut csr_map: HashMap<String, Arc<CsrIndex>> = HashMap::new();
         let Some(collections_bytes) = storage.get(Namespace::Meta, META_CSR_COLLECTIONS).await?
         else {
             return Ok((csr_map, true));
@@ -54,7 +54,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     Ok(Some(bytes)) => {
                         match CsrIndex::from_checkpoint(&bytes, memory.clone()) {
                             Ok(Some(idx)) => {
-                                csr_map.insert(name.clone(), idx);
+                                csr_map.insert(name.clone(), Arc::new(idx));
                             }
                             Ok(None) | Err(_) => {
                                 tracing::warn!(
@@ -84,7 +84,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 match crate::storage::checksum::unwrap(&envelope) {
                     Some(bytes) => match CsrIndex::from_checkpoint(&bytes, memory.clone()) {
                         Ok(Some(idx)) => {
-                            csr_map.insert(name.clone(), idx);
+                            csr_map.insert(name.clone(), Arc::new(idx));
                         }
                         Ok(None) | Err(_) => {
                             tracing::warn!(

@@ -131,6 +131,7 @@ async fn insert_edges_admitted<S: StorageEngine>(
 
     let mut steps = PendingPasses::new(
         handles.csr.clone(),
+        handles.csr_published.clone(),
         handles.admission.clone(),
         gates,
         handles.graph_memory(),

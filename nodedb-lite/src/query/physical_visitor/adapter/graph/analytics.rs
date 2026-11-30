@@ -10,7 +10,7 @@ use nodedb_types::RlsWriteCheck;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::graph_ops::{labels, stats, temporal};
+use crate::query::graph_ops::{algorithms, labels, stats, temporal, traversal};
 use crate::storage::engine::StorageEngine;
 
 use super::super::graph_resolve::resolve_collection_for_nodes;
@@ -32,11 +32,18 @@ pub(super) fn algo<'a, S: StorageEngine + 'a>(
     let params = params.clone();
     Ok(Box::pin(async move {
         // A live run inside a block sees the block's own edge writes.
-        let csr_map = match cut {
-            None => crate::query::txn::graph::live_view(&live, &memory)?,
-            Some(_) => live,
-        };
-        temporal::algorithm_at(&storage, &csr_map, &memory, algorithm, &params, cut).await
+        if cut.is_none()
+            && let Some(block) = crate::query::txn::scope::scoped_block()
+            && let Some(overlay) = crate::query::txn::graph::overlay_map(&block, &live, &memory)?
+        {
+            let csr = overlay
+                .lock()
+                .map_err(|_| LiteError::LockPoisoned)?
+                .get(&params.collection)
+                .cloned();
+            return algorithms::run_algo_on(csr.as_deref(), algorithm, &params);
+        }
+        temporal::algorithm_at(&storage, &live, &memory, algorithm, &params, cut).await
     }))
 }
 
@@ -179,13 +186,25 @@ pub(super) fn temporal_neighbors<'a, S: StorageEngine + 'a>(
     let direction = args.direction;
     Ok(Box::pin(async move {
         // A live read inside a block sees the block's own edge writes.
-        let csr_map = match cut {
-            None => crate::query::txn::graph::live_view(&live, &memory)?,
-            Some(_) => live,
-        };
+        if cut.is_none()
+            && let Some(block) = crate::query::txn::scope::scoped_block()
+            && let Some(overlay) = crate::query::txn::graph::overlay_map(&block, &live, &memory)?
+        {
+            let csr = overlay
+                .lock()
+                .map_err(|_| LiteError::LockPoisoned)?
+                .get(collection.as_str())
+                .cloned();
+            return traversal::neighbors_on(
+                csr.as_deref(),
+                &node_id,
+                edge_label.as_deref().as_slice(),
+                direction,
+            );
+        }
         temporal::temporal_neighbors(
             &storage,
-            &csr_map,
+            &live,
             &memory,
             temporal::TemporalNeighborsParams {
                 collection: collection.as_str(),
@@ -210,10 +229,13 @@ pub(super) fn graph_stats<'a, S: StorageEngine + 'a>(
     let collection = collection.map(str::to_owned);
     Box::pin(async move {
         // A live count inside a block sees the block's own edge writes.
-        let csr_map = match as_of {
-            None => crate::query::txn::graph::live_view(&csr_map, &memory)?,
-            Some(_) => csr_map,
-        };
+        if as_of.is_none()
+            && let Some(block) = crate::query::txn::scope::scoped_block()
+            && let Some(overlay) = crate::query::txn::graph::overlay_map(&block, &csr_map, &memory)?
+        {
+            let map = overlay.lock().map_err(|_| LiteError::LockPoisoned)?;
+            return stats::graph_stats_in_map(&map, collection.as_deref());
+        }
         stats::graph_stats(&storage, &csr_map, &memory, collection.as_deref(), as_of).await
     })
 }

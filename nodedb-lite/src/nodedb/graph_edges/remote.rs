@@ -8,7 +8,7 @@
 //! runs as the last step of the write's source publication, so the CSR
 //! changes only after the rows are durable and live.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use nodedb_graph::GraphError;
@@ -21,6 +21,7 @@ use crate::engine::fts::FtsState;
 use crate::engine::graph::checkpoint::is_edge_collection;
 use crate::engine::graph::edge::EDGE_CRDT_PREFIX;
 use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::{CsrMap, CsrPublished, cow_csr_mut_replaced, with_csr_write};
 use crate::error::LiteError;
 use crate::nodedb::{LockExt, NodeDbLite};
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
@@ -34,7 +35,8 @@ use super::handles::EdgeUnitHandles;
 /// The CSR refresh of one remote write to an `__edges__` collection.
 pub(crate) struct RemoteEdgeRefresh {
     crdt: Arc<Mutex<CrdtEngine>>,
-    csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr: CsrMap,
+    csr_published: Arc<Mutex<Arc<CsrPublished>>>,
     memory: ScopedMemory,
     /// The `__edges__` CRDT collection.
     collection: String,
@@ -85,7 +87,7 @@ impl RemoteEdgeRefresh {
     /// [`Self::run_fencing`] with the log and the fence in `notes`, for a
     /// refresh under the storage reader gate.
     fn run_noting(&self, fts: &Arc<FtsState>, notes: &mut PublishNotes) -> Result<(), LiteError> {
-        match self.run() {
+        match self.run(notes) {
             Ok(()) => Ok(()),
             Err(RefreshError::Refused(error)) => Err(error),
             Err(RefreshError::Diverged(error)) => {
@@ -103,13 +105,13 @@ impl RemoteEdgeRefresh {
     }
 
     /// Bring the CSR of the graph collection in line with the live rows.
-    fn run(&self) -> Result<(), RefreshError> {
+    fn run(&self, notes: &mut PublishNotes) -> Result<(), RefreshError> {
         let Some(graph) = self.collection.strip_prefix(EDGE_CRDT_PREFIX) else {
             return Ok(());
         };
         match &self.scope {
-            RefreshScope::Rows { rows, prior } => self.run_rows(graph, rows, prior),
-            RefreshScope::Whole => self.run_whole(graph),
+            RefreshScope::Rows { rows, prior } => self.run_rows(graph, rows, prior, notes),
+            RefreshScope::Whole => self.run_whole(graph, notes),
         }
     }
 
@@ -118,6 +120,7 @@ impl RemoteEdgeRefresh {
         graph: &str,
         rows: &[String],
         prior: &[(String, String, String)],
+        notes: &mut PublishNotes,
     ) -> Result<(), RefreshError> {
         let collection = self.collection.as_str();
         let crdt = self.crdt.lock_or_recover();
@@ -134,25 +137,40 @@ impl RemoteEdgeRefresh {
                 }
             }
         }
-        let mut indices = self.csr.lock_or_recover();
-        let index = indices
-            .entry(graph.to_string())
-            .or_insert_with(|| CsrIndex::new(self.memory.clone()));
-        for (src, label, dst) in prior {
-            index.remove_edge(src, label, dst);
-        }
-        for (src, label, dst) in current {
-            index.add_edge(&src, &label, &dst).map_err(|error| {
-                let detail = format!("remote edge adjacency rejected '{collection}' ({src})-[{label}]->({dst}): {error}; correct the remote edge and retry");
-                adjacency_error(error, detail)
-            })?;
-        }
+        drop(crdt);
+        let touched = [graph];
+        with_csr_write(
+            &self.csr,
+            &self.csr_published,
+            notes,
+            Some(&touched),
+            |indices, deferred| -> Result<(), RefreshError> {
+                let slot = indices
+                    .entry(graph.to_string())
+                    .or_insert_with(|| Arc::new(CsrIndex::new(self.memory.clone())));
+                let (index, replaced) =
+                    cow_csr_mut_replaced(slot, &self.memory).map_err(RefreshError::Diverged)?;
+                if let Some(old) = replaced {
+                    deferred.push(old);
+                }
+                for (src, label, dst) in prior {
+                    index.remove_edge(src, label, dst);
+                }
+                for (src, label, dst) in current {
+                    index.add_edge(&src, &label, &dst).map_err(|error| {
+                        let detail = format!("remote edge adjacency rejected '{collection}' ({src})-[{label}]->({dst}): {error}; correct the remote edge and retry");
+                        adjacency_error(error, detail)
+                    })?;
+                }
+                Ok(())
+            },
+        )?;
         refused.map_or(Ok(()), |error| Err(RefreshError::Refused(error)))
     }
 
     /// Replace the CSR of `graph` with one built from every live row. The
     /// node labels of the replaced CSR carry over.
-    fn run_whole(&self, graph: &str) -> Result<(), RefreshError> {
+    fn run_whole(&self, graph: &str, notes: &mut PublishNotes) -> Result<(), RefreshError> {
         let collection = self.collection.as_str();
         let mut index = CsrIndex::new(self.memory.clone());
         let crdt = self.crdt.lock_or_recover();
@@ -174,18 +192,30 @@ impl RemoteEdgeRefresh {
                 adjacency_error(error, detail)
             })?;
         }
-        let mut indices = self.csr.lock_or_recover();
-        if let Some(replaced) = indices.get(graph) {
-            for (node, labels) in replaced.labeled_nodes() {
-                for label in labels {
-                    index.add_node_label(node, label).map_err(|error| {
-                        let detail = format!("remote edge adjacency of '{collection}' refused label '{label}' of node '{node}': {error}; inspect the graph memory limits");
-                        adjacency_error(error, detail)
-                    })?;
+        drop(crdt);
+        let touched = [graph];
+        with_csr_write(
+            &self.csr,
+            &self.csr_published,
+            notes,
+            Some(&touched),
+            |indices, deferred| -> Result<(), RefreshError> {
+                if let Some(replaced) = indices.get(graph) {
+                    for (node, labels) in replaced.labeled_nodes() {
+                        for label in labels {
+                            index.add_node_label(node, label).map_err(|error| {
+                                let detail = format!("remote edge adjacency of '{collection}' refused label '{label}' of node '{node}': {error}; inspect the graph memory limits");
+                                adjacency_error(error, detail)
+                            })?;
+                        }
+                    }
                 }
-            }
-        }
-        indices.insert(graph.to_string(), index);
+                if let Some(old) = indices.insert(graph.to_string(), Arc::new(index)) {
+                    deferred.push(old);
+                }
+                Ok(())
+            },
+        )?;
         refused.map_or(Ok(()), |error| Err(RefreshError::Refused(error)))
     }
 }
@@ -239,6 +269,7 @@ impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
         RemoteEdgeRefresh {
             crdt: Arc::clone(self.crdt),
             csr: Arc::clone(self.csr),
+            csr_published: Arc::clone(self.csr_published),
             memory: self.graph_memory(),
             collection: collection.to_owned(),
             scope,

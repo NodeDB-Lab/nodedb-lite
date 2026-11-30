@@ -138,14 +138,45 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Compact all per-collection CSR graph indices (merge buffer into dense arrays).
     pub fn compact_graph(&self) -> NodeDbResult<()> {
-        let mut csr_map = self.csr.lock_or_recover();
-        for (name, csr) in csr_map.iter_mut() {
-            csr.compact().map_err(|e| {
-                NodeDbError::storage(format!("graph csr compact failed for '{name}': {e}"))
-            })?;
-            self.fts_state.commits.snapshots.bump_structural(name);
+        let memory = self.memory_for(nodedb_mem::EngineId::Graph);
+        let mut notes = crate::storage::publish_notes::PublishNotes::new();
+        let (compacted, err) = crate::engine::graph::published::with_csr_write(
+            &self.csr,
+            &self.csr_published,
+            &mut notes,
+            None,
+            |csr_map, deferred| {
+                let mut compacted = Vec::with_capacity(csr_map.len());
+                for (name, slot) in csr_map.iter_mut() {
+                    let (csr, replaced) =
+                        match crate::engine::graph::published::cow_csr_mut_replaced(slot, &memory) {
+                            Ok(pair) => pair,
+                            Err(e) => return (compacted, Some(NodeDbError::from(e))),
+                        };
+                    if let Some(old) = replaced {
+                        deferred.push(old);
+                    }
+                    if let Err(e) = csr.compact() {
+                        return (
+                            compacted,
+                            Some(NodeDbError::storage(format!(
+                                "graph csr compact failed for '{name}': {e}"
+                            ))),
+                        );
+                    }
+                    compacted.push(name.clone());
+                }
+                (compacted, None)
+            },
+        );
+        notes.handle();
+        for name in compacted {
+            self.fts_state.commits.snapshots.bump_structural(&name);
         }
-        Ok(())
+        match err {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Evict HNSW collections to reduce memory usage.

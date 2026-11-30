@@ -149,7 +149,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                             (
                                 (metric, text),
                                 (
-                                    DropCsr::new(Arc::clone(&self.csr), name),
+                                    DropCsr::new(
+                                        Arc::clone(&self.csr),
+                                        Arc::clone(&self.csr_published),
+                                        Arc::clone(&self.fts_state.commits.snapshots),
+                                        name,
+                                    ),
                                     (
                                         ForgetKvCollection {
                                             local: Arc::clone(&self.kv_local),

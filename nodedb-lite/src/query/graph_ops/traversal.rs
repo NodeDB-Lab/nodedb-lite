@@ -2,9 +2,6 @@
 
 //! Hop, Neighbors, NeighborsMulti, Path, Subgraph handlers.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
 use nodedb_graph::traversal::DEFAULT_MAX_VISITED;
 use nodedb_graph::{Direction, GraphTraversalOptions};
 use nodedb_types::SurrogateBitmap;
@@ -12,6 +9,7 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::{CsrMap, csr_view_for_collection};
 use crate::error::LiteError;
 
 fn node_row(node: &str) -> Vec<Value> {
@@ -52,11 +50,18 @@ pub struct PathSpec<'a> {
 }
 
 /// Handle `GraphOp::Hop` — BFS traversal from start nodes.
+#[cfg(test)]
 pub fn hop(
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     collection: &str,
     spec: HopSpec<'_>,
 ) -> Result<QueryResult, LiteError> {
+    let csr = csr_view_for_collection(csr_map, collection)?;
+    hop_on(csr.as_deref(), spec)
+}
+
+/// Handle `GraphOp::Hop` against an already resolved CSR index.
+pub(crate) fn hop_on(csr: Option<&CsrIndex>, spec: HopSpec<'_>) -> Result<QueryResult, LiteError> {
     let HopSpec {
         start_nodes,
         edge_labels,
@@ -65,8 +70,7 @@ pub fn hop(
         options,
         frontier_bitmap,
     } = spec;
-    let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let Some(csr) = map.get(collection) else {
+    let Some(csr) = csr else {
         return Ok(QueryResult::empty());
     };
 
@@ -95,14 +99,24 @@ pub fn hop(
 
 /// Handle `GraphOp::Neighbors` — immediate 1-hop neighbors.
 pub fn neighbors(
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     collection: &str,
     node_id: &str,
     edge_labels: &[&str],
     direction: Direction,
 ) -> Result<QueryResult, LiteError> {
-    let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let Some(csr) = map.get(collection) else {
+    let csr = csr_view_for_collection(csr_map, collection)?;
+    neighbors_on(csr.as_deref(), node_id, edge_labels, direction)
+}
+
+/// Handle `GraphOp::Neighbors` against an already resolved CSR index.
+pub(crate) fn neighbors_on(
+    csr: Option<&CsrIndex>,
+    node_id: &str,
+    edge_labels: &[&str],
+    direction: Direction,
+) -> Result<QueryResult, LiteError> {
+    let Some(csr) = csr else {
         return Ok(QueryResult::empty());
     };
 
@@ -121,16 +135,34 @@ pub fn neighbors(
 }
 
 /// Handle `GraphOp::NeighborsMulti` — batched 1-hop neighbors lookup.
+#[cfg(test)]
 pub fn neighbors_multi(
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     collection: &str,
     node_ids: &[String],
     edge_labels: &[&str],
     direction: Direction,
     max_results: u32,
 ) -> Result<QueryResult, LiteError> {
-    let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let Some(csr) = map.get(collection) else {
+    let csr = csr_view_for_collection(csr_map, collection)?;
+    neighbors_multi_on(
+        csr.as_deref(),
+        node_ids,
+        edge_labels,
+        direction,
+        max_results,
+    )
+}
+
+/// Handle `GraphOp::NeighborsMulti` against an already resolved CSR index.
+pub(crate) fn neighbors_multi_on(
+    csr: Option<&CsrIndex>,
+    node_ids: &[String],
+    edge_labels: &[&str],
+    direction: Direction,
+    max_results: u32,
+) -> Result<QueryResult, LiteError> {
+    let Some(csr) = csr else {
         return Ok(QueryResult::empty());
     };
 
@@ -172,9 +204,19 @@ pub fn neighbors_multi(
 }
 
 /// Handle `GraphOp::Path` — shortest path between two nodes.
+#[cfg(test)]
 pub fn path(
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     collection: &str,
+    spec: PathSpec<'_>,
+) -> Result<QueryResult, LiteError> {
+    let csr = csr_view_for_collection(csr_map, collection)?;
+    path_on(csr.as_deref(), spec)
+}
+
+/// Handle `GraphOp::Path` against an already resolved CSR index.
+pub(crate) fn path_on(
+    csr: Option<&CsrIndex>,
     spec: PathSpec<'_>,
 ) -> Result<QueryResult, LiteError> {
     let PathSpec {
@@ -185,8 +227,7 @@ pub fn path(
         options,
         frontier_bitmap,
     } = spec;
-    let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let Some(csr) = map.get(collection) else {
+    let Some(csr) = csr else {
         return Ok(QueryResult::empty());
     };
 
@@ -221,16 +262,28 @@ pub fn path(
 }
 
 /// Handle `GraphOp::Subgraph` — BFS edge materialization.
+#[cfg(test)]
 pub fn subgraph(
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     collection: &str,
     start_nodes: &[String],
     edge_labels: &[&str],
     depth: usize,
     options: &GraphTraversalOptions,
 ) -> Result<QueryResult, LiteError> {
-    let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let Some(csr) = map.get(collection) else {
+    let csr = csr_view_for_collection(csr_map, collection)?;
+    subgraph_on(csr.as_deref(), start_nodes, edge_labels, depth, options)
+}
+
+/// Handle `GraphOp::Subgraph` against an already resolved CSR index.
+pub(crate) fn subgraph_on(
+    csr: Option<&CsrIndex>,
+    start_nodes: &[String],
+    edge_labels: &[&str],
+    depth: usize,
+    options: &GraphTraversalOptions,
+) -> Result<QueryResult, LiteError> {
+    let Some(csr) = csr else {
         return Ok(QueryResult::empty());
     };
 
@@ -254,15 +307,18 @@ pub fn subgraph(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
-    fn make_csr_map_with_graph() -> Arc<Mutex<HashMap<String, CsrIndex>>> {
+    fn make_csr_map_with_graph() -> CsrMap {
         let mut csr = CsrIndex::new(crate::query::graph_ops::test_memory());
         csr.add_edge("a", "KNOWS", "b").unwrap();
         csr.add_edge("b", "KNOWS", "c").unwrap();
         csr.add_edge("a", "WORKS", "d").unwrap();
         let mut map = HashMap::new();
-        map.insert("social".to_string(), csr);
+        map.insert("social".to_string(), Arc::new(csr));
         Arc::new(Mutex::new(map))
     }
 

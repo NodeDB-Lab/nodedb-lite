@@ -3,84 +3,122 @@
 //! Stats handler — node_count, edge_count, avg_degree, max_degree, density.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nodedb_mem::ScopedMemory;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::{CsrMap, csr_collections_view, csr_view_for_collection};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 use super::temporal;
 
-/// Handle `GraphOp::Stats`.
-pub async fn graph_stats<S: StorageEngine>(
-    storage: &Arc<S>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
-    memory: &ScopedMemory,
-    collection: Option<&str>,
-    as_of: Option<i64>,
-) -> Result<QueryResult, LiteError> {
-    let columns = vec![
+fn stats_columns() -> Vec<String> {
+    vec![
         "collection".to_string(),
         "node_count".to_string(),
         "edge_count".to_string(),
         "avg_degree".to_string(),
         "max_degree".to_string(),
         "density".to_string(),
-    ];
+    ]
+}
 
-    let rows = match collection {
-        Some(coll) => {
-            let stats = single_collection_stats(storage, csr_map, memory, coll, as_of).await?;
-            vec![stats]
+/// Handle `GraphOp::Stats` over live or pinned CSR state.
+pub async fn graph_stats<S: StorageEngine>(
+    storage: &Arc<S>,
+    csr_map: &CsrMap,
+    memory: &ScopedMemory,
+    collection: Option<&str>,
+    as_of: Option<i64>,
+) -> Result<QueryResult, LiteError> {
+    let rows = match (collection, as_of) {
+        (Some(coll), None) => {
+            let csr = csr_view_for_collection(csr_map, coll)?;
+            vec![stats_row_on(coll, csr.as_deref())?]
         }
-        None => {
-            let colls: Vec<String> = {
-                let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-                map.keys().cloned().collect()
-            };
+        (None, None) => {
+            let map = csr_collections_view(csr_map)?;
+            return graph_stats_in_map(&map, None);
+        }
+        (Some(coll), Some(ms)) => {
+            vec![historical_collection_stats(storage, csr_map, memory, coll, ms).await?]
+        }
+        (None, Some(ms)) => {
+            let colls: Vec<String> = csr_collections_view(csr_map)?.into_keys().collect();
             let mut rows = Vec::with_capacity(colls.len());
             for coll in &colls {
-                let stats = single_collection_stats(storage, csr_map, memory, coll, as_of).await?;
-                rows.push(stats);
+                rows.push(historical_collection_stats(storage, csr_map, memory, coll, ms).await?);
             }
             rows
         }
     };
 
     Ok(QueryResult {
-        columns,
+        columns: stats_columns(),
         rows,
         rows_affected: 0,
         command: None,
     })
 }
 
-async fn single_collection_stats<S: StorageEngine>(
+/// Compute `GraphOp::Stats` over an already materialized collection map (e.g., a
+/// transaction block overlay).
+pub(crate) fn graph_stats_in_map(
+    map: &HashMap<String, Arc<CsrIndex>>,
+    collection: Option<&str>,
+) -> Result<QueryResult, LiteError> {
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    let rows = match collection {
+        Some(coll) => {
+            if let Some(pin) = &scoped {
+                pin.check_collection(coll)?;
+            }
+            vec![stats_row_on(coll, map.get(coll).map(Arc::as_ref))?]
+        }
+        None => {
+            let mut rows = Vec::with_capacity(map.len());
+            for (coll, csr) in map {
+                if let Some(pin) = &scoped {
+                    pin.check_collection(coll)?;
+                }
+                rows.push(stats_row_on(coll, Some(csr.as_ref()))?);
+            }
+            rows
+        }
+    };
+    Ok(QueryResult {
+        columns: stats_columns(),
+        rows,
+        rows_affected: 0,
+        command: None,
+    })
+}
+
+async fn historical_collection_stats<S: StorageEngine>(
     storage: &Arc<S>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
     memory: &ScopedMemory,
     collection: &str,
-    as_of: Option<i64>,
+    ms: i64,
 ) -> Result<Vec<Value>, LiteError> {
     // A historical read counts the graph at the cut, built from the edge
     // history. `as_of` is milliseconds, and the cut reads its last ordinal.
-    let (view, key) = match as_of {
-        Some(ms) => {
-            let cut = temporal::HistoricalCut {
-                system_as_of: Some(nodedb_types::ms_to_ordinal_upper(ms)),
-                valid_at_ms: None,
-            };
-            temporal::historical_view(storage, csr_map, memory, Some(collection), cut).await?
-        }
-        None => (Arc::clone(csr_map), collection.to_owned()),
+    let cut = temporal::HistoricalCut {
+        system_as_of: Some(nodedb_types::ms_to_ordinal_upper(ms)),
+        valid_at_ms: None,
     };
-
+    let (view, key) =
+        temporal::historical_view(storage, csr_map, memory, Some(collection), cut).await?;
     let map = view.lock().map_err(|_| LiteError::LockPoisoned)?;
-    if let Some(csr) = map.get(&key) {
+    stats_row_on(collection, map.get(&key).map(Arc::as_ref))
+}
+
+fn stats_row_on(collection: &str, csr: Option<&CsrIndex>) -> Result<Vec<Value>, LiteError> {
+    if let Some(csr) = csr {
         let stats = csr.compute_statistics().map_err(|e| LiteError::Storage {
             detail: e.to_string(),
         })?;

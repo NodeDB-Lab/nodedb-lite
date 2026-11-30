@@ -13,7 +13,7 @@ use nodedb_types::value::Value;
 use nodedb_graph::params::{AlgoParams, GraphAlgorithm};
 
 use crate::engine::graph::edge::{edge_crdt_collection, edge_id_for};
-use crate::nodedb::LockExt;
+use crate::engine::graph::published::csr_view_for_collection;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_value_to_document;
 use crate::nodedb::graph_edges::EdgeInsert;
@@ -142,13 +142,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         damping: Option<f64>,
         max_iterations: Option<u32>,
     ) -> NodeDbResult<Vec<(String, f64)>> {
-        // Fast path: if the collection isn't in the CSR map it has no edges.
-        {
-            let csr_map = self.csr.lock_or_recover();
-            if !csr_map.contains_key(collection) {
-                return Ok(Vec::new());
-            }
-        }
+        // Fast path: if the collection isn't in the CSR view it has no edges.
+        let Some(csr) = csr_view_for_collection(&self.csr, collection)? else {
+            return Ok(Vec::new());
+        };
 
         let params = AlgoParams {
             collection: collection.to_string(),
@@ -158,7 +155,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             ..Default::default()
         };
 
-        let result = algorithms::run_algo(&self.csr, GraphAlgorithm::PageRank, &params)?;
+        let result =
+            algorithms::run_algo_on(Some(csr.as_ref()), GraphAlgorithm::PageRank, &params)?;
 
         // `result.columns` == ["node_id", "rank"]; extract and sort descending.
         let mut pairs: Vec<(String, f64)> = result

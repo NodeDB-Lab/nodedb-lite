@@ -19,6 +19,8 @@ use nodedb_mem::ScopedMemory;
 
 use crate::engine::graph::csr_unit::{CsrPass, StagedPass};
 use crate::engine::graph::index::CsrIndex;
+pub(crate) use crate::engine::graph::published::CsrMap;
+use crate::engine::graph::published::{csr_collections_view, fork_csr};
 use crate::error::LiteError;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
 use crate::query::engine::LiteQueryEngine;
@@ -130,7 +132,7 @@ impl StagedGraph {
         memory: ScopedMemory,
     ) -> Result<CsrIndex, LiteError> {
         let mut fork = match live {
-            Some(live) => fork(live, memory)?,
+            Some(live) => fork_csr(live, &memory)?,
             None => CsrIndex::new(memory),
         };
         for staged in self
@@ -194,29 +196,6 @@ pub(crate) fn apply_labels(csr: &mut CsrIndex, change: &StagedLabels) -> Result<
     Ok(())
 }
 
-/// A copy of `live` with its edges and node labels.
-fn fork(live: &CsrIndex, memory: ScopedMemory) -> Result<CsrIndex, LiteError> {
-    let graph_error = |detail: String| LiteError::Storage {
-        detail: format!("copying the CSR for a transaction read failed: {detail}"),
-    };
-    let bytes = live
-        .checkpoint_to_bytes()
-        .map_err(|error| graph_error(error.to_string()))?;
-    let mut fork = CsrIndex::from_checkpoint(&bytes, memory)
-        .map_err(|error| graph_error(error.to_string()))?
-        .ok_or_else(|| graph_error("the checkpoint copy holds no CSR header".into()))?;
-    for (node, labels) in live.labeled_nodes() {
-        for label in labels {
-            fork.add_node_label(node, label)
-                .map_err(|error| graph_error(error.to_string()))?;
-        }
-    }
-    Ok(fork)
-}
-
-/// A CSR map, as every graph read takes it.
-pub(crate) type CsrMap = Arc<Mutex<HashMap<String, CsrIndex>>>;
-
 /// The CSR map a live graph read inside `block` walks: a copy of `live`
 /// with the block's edge writes on it. `None` when the block wrote no edge,
 /// so `live` answers.
@@ -232,20 +211,22 @@ pub(crate) fn overlay_map(
     if state.graph.is_empty() {
         return Ok(None);
     }
-    let mut copied = HashMap::new();
-    {
-        let live = live.lock().map_err(|_| LiteError::LockPoisoned)?;
-        for (collection, csr) in live.iter() {
-            copied.insert(
-                collection.clone(),
-                state.graph.overlay(collection, Some(csr), memory.clone())?,
-            );
-        }
+    let base = csr_collections_view(live)?;
+    let mut copied: HashMap<String, Arc<CsrIndex>> = HashMap::new();
+    for (collection, csr) in base {
+        copied.insert(
+            collection.clone(),
+            Arc::new(
+                state
+                    .graph
+                    .overlay(&collection, Some(&csr), memory.clone())?,
+            ),
+        );
     }
     for collection in state.graph.collections() {
         if !copied.contains_key(collection) {
             let csr = state.graph.overlay(collection, None, memory.clone())?;
-            copied.insert(collection.clone(), csr);
+            copied.insert(collection.clone(), Arc::new(csr));
         }
     }
     Ok(Some(Arc::new(Mutex::new(copied))))

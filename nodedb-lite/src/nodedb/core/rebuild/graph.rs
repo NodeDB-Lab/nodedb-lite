@@ -18,13 +18,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nodedb_mem::{EngineId, ScopedMemory};
+use nodedb_mem::EngineId;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::id::EdgeId;
-use nodedb_types::{DatabaseId, TenantId};
 
 use crate::engine::graph::history::{self, SYSTEM_TO_CURRENT};
 use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::{cow_csr_mut, publish_csr_map};
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
 
@@ -41,19 +41,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // ── Pass 1: CRDT edge scan ────────────────────────────────────────────
         // Track (collection, src, label, dst) tuples to deduplicate across passes.
         let mut indexed: HashSet<(String, String, String, String)> = HashSet::new();
-        let memory = ScopedMemory::new(
-            Arc::clone(&self.governor),
-            DatabaseId::DEFAULT,
-            TenantId::new(0),
-            EngineId::Graph,
-        );
-
-        self.csr.lock_or_recover().clear();
+        let memory = self.memory_for(EngineId::Graph);
+        let mut rebuilt: HashMap<String, Arc<CsrIndex>> = HashMap::new();
 
         {
             let crdt = self.crdt.lock_or_recover();
             let collections = crdt.collection_names();
-            let mut csr_map = self.csr.lock_or_recover();
 
             for crdt_coll in &collections {
                 // Edge collections are named `__edges__{collection}`.
@@ -65,9 +58,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     continue;
                 }
 
-                let csr = csr_map
+                let slot = rebuilt
                     .entry(collection.to_string())
-                    .or_insert_with(|| CsrIndex::new(memory.clone()));
+                    .or_insert_with(|| Arc::new(CsrIndex::new(memory.clone())));
+                let csr = cow_csr_mut(slot, &memory)?;
 
                 for id in &ids {
                     if let Some(loro_val) = crdt.read(crdt_coll, id) {
@@ -131,11 +125,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
 
             // Add every edge whose latest version is current.
-            let memory = self.memory_for(nodedb_mem::EngineId::Graph);
-            let mut csr_map = self.csr.lock_or_recover();
-            let csr = csr_map
+            let slot = rebuilt
                 .entry(collection.to_string())
-                .or_insert_with(|| CsrIndex::new(memory));
+                .or_insert_with(|| Arc::new(CsrIndex::new(memory.clone())));
+            let csr = cow_csr_mut(slot, &memory)?;
 
             for (edge_key, system_to) in &edge_latest_system_to {
                 if *system_to != SYSTEM_TO_CURRENT {
@@ -176,10 +169,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // ── Node labels from their source rows ────────────────────────────────
         let stored = crate::engine::graph::node_labels::read_all(self.storage.as_ref()).await?;
-        let mut csr_map = self.csr.lock_or_recover();
-        crate::engine::graph::node_labels::install(&mut csr_map, stored, &memory)?;
-        for name in csr_map.keys() {
-            self.fts_state.commits.snapshots.bump_structural(name);
+        crate::engine::graph::node_labels::install(&mut rebuilt, stored, &memory)?;
+        let (old_map, old_pub, old_cols, new_cols) = {
+            let mut csr_map = self.csr.lock_or_recover();
+            let old_cols: Vec<String> = csr_map.keys().cloned().collect();
+            let new_cols: Vec<String> = rebuilt.keys().cloned().collect();
+            let old_map = std::mem::replace(&mut *csr_map, rebuilt);
+            let old_pub = publish_csr_map(&self.csr_published, &csr_map);
+            (old_map, old_pub, old_cols, new_cols)
+        };
+        drop(old_map);
+        drop(old_pub);
+        let mut bumped: HashSet<String> = old_cols.into_iter().collect();
+        bumped.extend(new_cols);
+        for name in bumped {
+            self.fts_state.commits.snapshots.bump_structural(&name);
         }
         Ok(())
     }

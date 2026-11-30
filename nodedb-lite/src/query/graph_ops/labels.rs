@@ -77,10 +77,13 @@ mod tests {
         let mut csr =
             crate::engine::graph::index::CsrIndex::new(crate::query::graph_ops::test_memory());
         csr.add_edge("alice", "KNOWS", "bob").unwrap();
-        engine
-            .csr
-            .lock_or_recover()
-            .insert("social".to_string(), csr);
+        let mut map = engine.csr.lock_or_recover();
+        map.insert("social".to_string(), std::sync::Arc::new(csr));
+        drop(crate::engine::graph::published::publish_csr_map(
+            &engine.csr_published,
+            &map,
+        ));
+        drop(map);
         engine
     }
 

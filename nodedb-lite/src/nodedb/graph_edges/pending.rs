@@ -18,6 +18,7 @@ use crate::engine::fts::FtsState;
 use crate::engine::graph::csr_unit::{CsrPass, StagedPass, check_csr_growth};
 use crate::engine::graph::index::CsrIndex;
 use crate::engine::graph::node_labels::{MAX_NODE_LABEL_NAMES, NodeLabelRows};
+use crate::engine::graph::published::{CsrMap, CsrPublished, cow_csr_mut_replaced, with_csr_write};
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
@@ -32,7 +33,8 @@ use super::gate::EdgeWriteGuard;
 /// The staged CSR passes and node label changes of one unit, with the edge
 /// gates and the memory they hold until the commit resolves.
 pub(super) struct PendingPasses {
-    csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr: CsrMap,
+    csr_published: Arc<Mutex<Arc<CsrPublished>>>,
     fts: Arc<FtsState>,
     _gates: Vec<EdgeWriteGuard>,
     memory: ScopedMemory,
@@ -43,13 +45,15 @@ pub(super) struct PendingPasses {
 
 impl PendingPasses {
     pub(super) fn new(
-        csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+        csr: CsrMap,
+        csr_published: Arc<Mutex<Arc<CsrPublished>>>,
         fts: Arc<FtsState>,
         gates: Vec<EdgeWriteGuard>,
         memory: ScopedMemory,
     ) -> Self {
         Self {
             csr,
+            csr_published,
             fts,
             _gates: gates,
             memory,
@@ -134,29 +138,54 @@ impl PendingPasses {
         check_label_names(&live, &self.labels)
     }
 
-    /// Apply every staged change to the live CSR, in staging order. Every
-    /// change applies. Returns the first refusal.
-    fn apply_all(&self) -> Option<LiteError> {
-        let mut first_error: Option<LiteError> = None;
-        let mut map = self.csr.lock_or_recover();
+    /// Apply every staged change to the live CSR, in staging order,
+    /// forking via CoW when pinned and publishing the updated `CsrPublished`
+    /// snapshot. Every change applies. Returns the first refusal.
+    fn apply_all(&self, notes: &mut PublishNotes) -> Option<LiteError> {
+        let mut touched_set: HashSet<&str> = HashSet::new();
         for staged in &self.passes {
-            if let Err(error) = staged.apply_to(&mut map, || CsrIndex::new(self.memory.clone())) {
-                first_error.get_or_insert(error);
-            }
+            touched_set.insert(staged.collection.as_str());
         }
         for change in &self.labels {
-            if !change.set && !map.contains_key(&change.collection) {
-                continue;
-            }
-            let csr = map
-                .entry(change.collection.clone())
-                .or_insert_with(|| CsrIndex::new(self.memory.clone()));
-            if let Err(error) = apply_labels(csr, change) {
-                first_error.get_or_insert(error);
-            }
+            touched_set.insert(change.collection.as_str());
         }
-        drop(map);
-        first_error
+        let touched: Vec<&str> = touched_set.into_iter().collect();
+        with_csr_write(
+            &self.csr,
+            &self.csr_published,
+            notes,
+            Some(&touched),
+            |map, deferred| {
+                let mut first_error: Option<LiteError> = None;
+                for staged in &self.passes {
+                    if let Err(error) = staged.apply_to(map, &self.memory, deferred) {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                for change in &self.labels {
+                    if !change.set && !map.contains_key(&change.collection) {
+                        continue;
+                    }
+                    let slot = map
+                        .entry(change.collection.clone())
+                        .or_insert_with(|| Arc::new(CsrIndex::new(self.memory.clone())));
+                    match cow_csr_mut_replaced(slot, &self.memory) {
+                        Ok((csr, replaced)) => {
+                            if let Some(old) = replaced {
+                                deferred.push(old);
+                            }
+                            if let Err(error) = apply_labels(csr, change) {
+                                first_error.get_or_insert(error);
+                            }
+                        }
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                }
+                first_error
+            },
+        )
     }
 
     /// Apply every staged change to the live CSR once the batch is durable.
@@ -166,7 +195,7 @@ impl PendingPasses {
     /// until it reopens. The edge gates and reservations drop after the gate.
     fn expose_all(self) -> PublishNotes {
         let mut notes = PublishNotes::new();
-        if let Some(error) = self.apply_all() {
+        if let Some(error) = self.apply_all(&mut notes) {
             let fts = Arc::clone(&self.fts);
             notes.after_gate(move || {
                 let detail = format!(
@@ -212,7 +241,7 @@ impl SourceCommitFinalizer for PendingPasses {
 /// past the bitset is not stored, so the check refuses it before its
 /// source row commits.
 fn check_label_names(
-    live: &HashMap<String, CsrIndex>,
+    live: &HashMap<String, Arc<CsrIndex>>,
     labels: &[StagedLabels],
 ) -> Result<(), LiteError> {
     let mut added: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -228,7 +257,7 @@ fn check_label_names(
     for (collection, names) in added {
         let held = live
             .get(collection)
-            .map_or(0, CsrIndex::node_label_name_count);
+            .map_or(0, |c| c.node_label_name_count());
         if held.saturating_add(names.len()) > MAX_NODE_LABEL_NAMES {
             return Err(LiteError::ProgramLimitExceeded {
                 detail: format!(

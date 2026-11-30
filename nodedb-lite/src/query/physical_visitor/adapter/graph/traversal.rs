@@ -72,11 +72,10 @@ pub(super) fn hop<'a, S: StorageEngine + 'a>(
     let options = args.options.clone();
     let frontier_bitmap = args.frontier_bitmap.cloned();
     Ok(Box::pin(async move {
-        let (csr_map, collection) = target.view(&start_nodes).await?;
+        let (csr, _collection) = target.resolve(&start_nodes).await?;
         let labels = label_refs(&edge_labels);
-        traversal::hop(
-            &csr_map,
-            &collection,
+        traversal::hop_on(
+            csr.as_deref(),
             traversal::HopSpec {
                 start_nodes: &start_nodes,
                 edge_labels: &labels,
@@ -105,9 +104,9 @@ pub(super) fn neighbors<'a, S: StorageEngine + 'a>(
     let node_id = node_id.to_owned();
     let edge_labels = edge_labels.to_vec();
     Ok(Box::pin(async move {
-        let (csr_map, collection) = target.view(std::slice::from_ref(&node_id)).await?;
+        let (csr, _collection) = target.resolve(std::slice::from_ref(&node_id)).await?;
         let labels = label_refs(&edge_labels);
-        traversal::neighbors(&csr_map, &collection, &node_id, &labels, direction)
+        traversal::neighbors_on(csr.as_deref(), &node_id, &labels, direction)
     }))
 }
 
@@ -140,16 +139,9 @@ pub(super) fn neighbors_multi<'a, S: StorageEngine + 'a>(
     let node_ids = node_ids.to_vec();
     let edge_labels = edge_labels.to_vec();
     Ok(Box::pin(async move {
-        let (csr_map, collection) = target.view(&node_ids).await?;
+        let (csr, _collection) = target.resolve(&node_ids).await?;
         let labels = label_refs(&edge_labels);
-        traversal::neighbors_multi(
-            &csr_map,
-            &collection,
-            &node_ids,
-            &labels,
-            direction,
-            max_results,
-        )
+        traversal::neighbors_multi_on(csr.as_deref(), &node_ids, &labels, direction, max_results)
     }))
 }
 
@@ -182,11 +174,10 @@ pub(super) fn path<'a, S: StorageEngine + 'a>(
     let options = args.options.clone();
     let frontier_bitmap = args.frontier_bitmap.cloned();
     Ok(Box::pin(async move {
-        let (csr_map, collection) = target.view(&[src.clone(), dst.clone()]).await?;
+        let (csr, _collection) = target.resolve(&[src.clone(), dst.clone()]).await?;
         let labels = label_refs(&edge_labels);
-        traversal::path(
-            &csr_map,
-            &collection,
+        traversal::path_on(
+            csr.as_deref(),
             traversal::PathSpec {
                 src: &src,
                 dst: &dst,
@@ -229,15 +220,8 @@ pub(super) fn subgraph<'a, S: StorageEngine + 'a>(
     let edge_labels = edge_labels.to_vec();
     let options = options.clone();
     Ok(Box::pin(async move {
-        let (csr_map, collection) = target.view(&start_nodes).await?;
+        let (csr, _collection) = target.resolve(&start_nodes).await?;
         let labels = label_refs(&edge_labels);
-        traversal::subgraph(
-            &csr_map,
-            &collection,
-            &start_nodes,
-            &labels,
-            depth,
-            &options,
-        )
+        traversal::subgraph_on(csr.as_deref(), &start_nodes, &labels, depth, &options)
     }))
 }

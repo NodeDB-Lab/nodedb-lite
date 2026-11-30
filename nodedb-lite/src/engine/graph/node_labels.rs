@@ -19,6 +19,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use nodedb_mem::ScopedMemory;
 use nodedb_types::Namespace;
@@ -208,7 +209,7 @@ pub(crate) async fn read_all<S: StorageEngine>(
 /// A collection with labels and no CSR gets a new CSR that holds only its
 /// labels.
 pub(crate) fn install(
-    csr_map: &mut HashMap<String, CsrIndex>,
+    csr_map: &mut HashMap<String, Arc<CsrIndex>>,
     stored: Vec<StoredLabels>,
     memory: &ScopedMemory,
 ) -> Result<(), LiteError> {
@@ -218,9 +219,10 @@ pub(crate) fn install(
         labels,
     } in stored
     {
-        let csr = csr_map
+        let slot = csr_map
             .entry(collection.clone())
-            .or_insert_with(|| CsrIndex::new(memory.clone()));
+            .or_insert_with(|| Arc::new(CsrIndex::new(memory.clone())));
+        let csr = super::published::cow_csr_mut(slot, memory)?;
         for label in labels {
             let installed = csr.add_node_label(&node, &label).map_err(|error| {
                 LiteError::Storage {
@@ -244,7 +246,7 @@ pub(crate) fn install(
 /// Install every stored node label on the CSRs of `csr_map`.
 pub(crate) async fn restore<S: StorageEngine>(
     storage: &S,
-    csr_map: &mut HashMap<String, CsrIndex>,
+    csr_map: &mut HashMap<String, Arc<CsrIndex>>,
     memory: &ScopedMemory,
 ) -> Result<(), LiteError> {
     install(csr_map, read_all(storage).await?, memory)
@@ -318,7 +320,7 @@ mod tests {
         let mut csr = CsrIndex::new(memory());
         csr.add_edge("b", "E", "a").unwrap();
         let mut map = HashMap::new();
-        map.insert("g".to_string(), csr);
+        map.insert("g".to_string(), Arc::new(csr));
         restore(&storage, &mut map, &memory()).await.unwrap();
         let csr = &map["g"];
         assert_eq!(labels_of(csr, "b"), vec!["Person".to_string()]);

@@ -73,11 +73,26 @@ async fn a_fenced_database_rebuilds_its_csr_on_reopen() {
             .await
             .unwrap();
         // The post-commit apply refused the committed edge.
-        db.csr
-            .lock_or_recover()
-            .get_mut("g")
-            .unwrap()
-            .remove_edge("a", "E", "c");
+        let mut notes = crate::storage::publish_notes::PublishNotes::new();
+        let memory = db.memory_for(nodedb_mem::EngineId::Graph);
+        crate::engine::graph::published::with_csr_write(
+            &db.csr,
+            &db.csr_published,
+            &mut notes,
+            Some(&["g"]),
+            |map, deferred| {
+                let (csr, replaced) = crate::engine::graph::published::cow_csr_mut_replaced(
+                    map.get_mut("g").unwrap(),
+                    &memory,
+                )
+                .unwrap();
+                csr.remove_edge("a", "E", "c");
+                if let Some(old) = replaced {
+                    deferred.push(old);
+                }
+            },
+        );
+        notes.handle();
         db.fts_state
             .commits
             .fence("the graph index refused a committed edge write".into());

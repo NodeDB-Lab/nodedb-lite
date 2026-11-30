@@ -21,15 +21,14 @@ use nodedb_types::result::QueryResult;
 
 use crate::engine::graph::history::{self, EdgeValidTime, SYSTEM_TO_CURRENT, decode_valid_time};
 use crate::engine::graph::index::CsrIndex;
+pub(crate) use crate::engine::graph::published::CsrMap;
+use crate::engine::graph::published::csr_collections_view;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 use super::algorithms;
 
 const TRAILER_LEN: usize = 8;
-
-/// The CSR map of every graph collection, keyed by collection name.
-pub type CsrMap = Arc<Mutex<HashMap<String, CsrIndex>>>;
 
 /// A historical cut of the graph on both temporal axes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,15 +53,25 @@ pub async fn historical_view<S: StorageEngine>(
     collection: Option<&str>,
     cut: HistoricalCut,
 ) -> Result<(CsrMap, String), LiteError> {
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
     let names: BTreeSet<String> = match collection {
-        Some(name) => BTreeSet::from([name.to_owned()]),
+        Some(name) => {
+            if let Some(pin) = &scoped {
+                pin.check_collection(name)?;
+            }
+            BTreeSet::from([name.to_owned()])
+        }
         None => {
             let mut names: BTreeSet<String> = history::bitemporal_collections(storage.as_ref())
                 .await?
                 .into_iter()
                 .collect();
-            let map = live.lock().map_err(|_| LiteError::LockPoisoned)?;
-            names.extend(map.keys().cloned());
+            names.extend(csr_collections_view(live)?.into_keys());
+            if let Some(pin) = &scoped {
+                for name in &names {
+                    pin.check_collection(name)?;
+                }
+            }
             names
         }
     };
@@ -80,7 +89,7 @@ pub async fn historical_view<S: StorageEngine>(
         add_edges_at(storage, name, cut, &mut snapshot).await?;
     }
     let key = collection.unwrap_or_default().to_owned();
-    let view = HashMap::from([(key.clone(), snapshot)]);
+    let view = HashMap::from([(key.clone(), Arc::new(snapshot))]);
     Ok((Arc::new(Mutex::new(view)), key))
 }
 
@@ -220,7 +229,12 @@ pub async fn temporal_neighbors<S: StorageEngine>(
         Some(cut) => {
             let (view, key) =
                 historical_view(storage, csr_map, memory, Some(collection), cut).await?;
-            super::traversal::neighbors(&view, &key, node_id, labels, direction)
+            let csr = view
+                .lock()
+                .map_err(|_| LiteError::LockPoisoned)?
+                .get(&key)
+                .cloned();
+            super::traversal::neighbors_on(csr.as_deref(), node_id, labels, direction)
         }
     }
 }
@@ -237,241 +251,16 @@ pub async fn algorithm_at<S: StorageEngine>(
     let Some(cut) = cut else {
         return algorithms::run_algo(csr_map, algorithm, params);
     };
-    let (view, _) =
+    let (view, key) =
         historical_view(storage, csr_map, memory, Some(&params.collection), cut).await?;
-    algorithms::run_algo(&view, algorithm, params)
+    let csr = view
+        .lock()
+        .map_err(|_| LiteError::LockPoisoned)?
+        .get(&key)
+        .cloned();
+    algorithms::run_algo_on(csr.as_deref(), algorithm, params)
 }
 
 #[cfg(test)]
-mod tests {
-    use nodedb_types::value::Value;
-
-    use super::*;
-
-    /// The graph of `collection` at `cut`.
-    async fn snapshot_at<S: StorageEngine>(
-        storage: &Arc<S>,
-        collection: &str,
-        cut: HistoricalCut,
-        memory: &ScopedMemory,
-    ) -> CsrIndex {
-        let mut snapshot = CsrIndex::new(memory.clone());
-        add_edges_at(storage, collection, cut, &mut snapshot)
-            .await
-            .unwrap();
-        snapshot
-    }
-
-    fn at(system_as_of: Option<i64>, valid_at_ms: Option<i64>) -> HistoricalCut {
-        HistoricalCut {
-            system_as_of,
-            valid_at_ms,
-        }
-    }
-
-    /// The `EdgeId` display form of the edge `(src)-[label]->(dst)`.
-    fn key(src: &str, dst: &str, label: &str) -> String {
-        EdgeId::try_first(
-            nodedb_types::id::NodeId::from_validated(src.to_string()),
-            nodedb_types::id::NodeId::from_validated(dst.to_string()),
-            label,
-        )
-        .unwrap()
-        .to_string()
-    }
-
-    #[test]
-    fn a_history_edge_key_parses_as_an_edge_id() {
-        let parsed = parse_history_edge_key("social", &key("carol", "dave", "LIKES")).unwrap();
-        assert_eq!(parsed, ("carol".into(), "dave".into(), "LIKES".into()));
-        assert!(matches!(
-            parse_history_edge_key("social", "alice->bob:KNOWS"),
-            Err(LiteError::Corrupted { .. })
-        ));
-    }
-
-    /// A label or a node holding `:` reads back whole.
-    #[tokio::test]
-    async fn snapshot_reads_names_that_hold_separators() {
-        use crate::config::LiteConfig;
-        use crate::storage::pagedb_storage::PagedbStorageMem;
-
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        let governor = Arc::new(
-            nodedb_mem::MemoryGovernor::new(LiteConfig::default().to_governor_config()).unwrap(),
-        );
-        let memory = ScopedMemory::new(
-            governor,
-            nodedb_types::DatabaseId::DEFAULT,
-            nodedb_types::TenantId::new(0),
-            nodedb_mem::EngineId::Graph,
-        );
-
-        let open = EdgeValidTime::resolve(None, None).unwrap();
-        let ops = [
-            history::edge_insert_op(
-                "social",
-                &key("alice", "b:o:b", "KNOWS:x"),
-                &Value::Null,
-                1_000,
-                open,
-            )
-            .unwrap(),
-            history::edge_insert_op(
-                "social",
-                &key("carol", "dave", "LIKES"),
-                &Value::Null,
-                1_000,
-                open,
-            )
-            .unwrap(),
-        ];
-        storage.batch_write(&ops).await.unwrap();
-
-        let snapshot = snapshot_at(&storage, "social", at(Some(2_000), None), &memory).await;
-
-        assert_eq!(
-            snapshot.neighbors("alice", &[], nodedb_graph::Direction::Out),
-            vec![("KNOWS:x".to_string(), "b:o:b".to_string())]
-        );
-        assert_eq!(
-            snapshot.neighbors("carol", &[], nodedb_graph::Direction::Out),
-            vec![("LIKES".to_string(), "dave".to_string())]
-        );
-    }
-
-    /// The valid-time cut keeps an edge only while its valid time holds the
-    /// instant. No system cut reads each edge's current version.
-    #[tokio::test]
-    async fn snapshot_filters_on_valid_time() {
-        use crate::storage::pagedb_storage::PagedbStorageMem;
-
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        let memory = crate::query::graph_ops::test_memory();
-        let valid = EdgeValidTime::resolve(Some(100), Some(200)).unwrap();
-        let op = history::edge_insert_op("social", &key("a", "b", "E"), &Value::Null, 1_000, valid)
-            .unwrap();
-        storage.batch_write(&[op]).await.unwrap();
-
-        for (instant, expected) in [(99, 0), (100, 1), (199, 1), (200, 0)] {
-            let snapshot = snapshot_at(&storage, "social", at(None, Some(instant)), &memory).await;
-            assert_eq!(
-                snapshot
-                    .neighbors("a", &[], nodedb_graph::Direction::Out)
-                    .len(),
-                expected,
-                "valid at {instant}"
-            );
-        }
-    }
-
-    /// A shared harness: one bitemporal collection whose edge `a->b` lives
-    /// in `[1_000, 5_000)` and edge `a->c` from 3_000 on.
-    async fn history_fixture() -> (
-        Arc<crate::storage::pagedb_storage::PagedbStorageMem>,
-        CsrMap,
-    ) {
-        use crate::storage::pagedb_storage::PagedbStorageMem;
-
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        history::set_bitemporal(storage.as_ref(), "social", true)
-            .await
-            .unwrap();
-        let open = EdgeValidTime::resolve(None, None).unwrap();
-        let (ab, ac) = (key("a", "b", "E"), key("a", "c", "E"));
-        let ops = [
-            history::edge_insert_op("social", &ab, &Value::Null, 1_000, open).unwrap(),
-            history::edge_insert_op("social", &ac, &Value::Null, 3_000, open).unwrap(),
-        ];
-        storage.batch_write(&ops).await.unwrap();
-        let ended = history::edge_delete_ops(storage.as_ref(), "social", &ab, 5_000)
-            .await
-            .unwrap();
-        storage.batch_write(&ended).await.unwrap();
-        (storage, Arc::new(Mutex::new(HashMap::new())))
-    }
-
-    #[tokio::test]
-    async fn temporal_neighbors_read_the_edges_at_the_cut() {
-        let (storage, live) = history_fixture().await;
-        let memory = crate::query::graph_ops::test_memory();
-        let read = |system_as_of| TemporalNeighborsParams {
-            collection: "social",
-            node_id: "a",
-            edge_label: None,
-            direction: nodedb_graph::Direction::Out,
-            cut: Some(at(Some(system_as_of), None)),
-        };
-        let neighbors_at = |ordinal| {
-            let (storage, live, memory) = (&storage, &live, &memory);
-            async move {
-                let result = temporal_neighbors(storage, live, memory, read(ordinal))
-                    .await
-                    .unwrap();
-                let mut nodes: Vec<Value> = result.rows.into_iter().map(|r| r[1].clone()).collect();
-                nodes.sort_by_key(|v| format!("{v:?}"));
-                nodes
-            }
-        };
-        assert!(neighbors_at(500).await.is_empty());
-        assert_eq!(neighbors_at(2_000).await, vec![Value::String("b".into())]);
-        assert_eq!(
-            neighbors_at(4_000).await,
-            vec![Value::String("b".into()), Value::String("c".into())]
-        );
-        assert_eq!(neighbors_at(5_000).await, vec![Value::String("c".into())]);
-    }
-
-    #[tokio::test]
-    async fn a_cut_on_a_plain_collection_is_refused() {
-        use crate::storage::pagedb_storage::PagedbStorageMem;
-
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        let live: CsrMap = Arc::new(Mutex::new(HashMap::new()));
-        let memory = crate::query::graph_ops::test_memory();
-        let result =
-            historical_view(&storage, &live, &memory, Some("plain"), at(Some(1), None)).await;
-        assert!(matches!(result, Err(LiteError::Unsupported { .. })));
-    }
-
-    #[tokio::test]
-    async fn an_algorithm_runs_over_the_graph_at_the_cut() {
-        let (storage, live) = history_fixture().await;
-        let memory = crate::query::graph_ops::test_memory();
-        let params = AlgoParams {
-            collection: "social".into(),
-            ..AlgoParams::default()
-        };
-        let degree_rows = |ordinal| {
-            let (storage, live, memory, params) = (&storage, &live, &memory, &params);
-            async move {
-                algorithm_at(
-                    storage,
-                    live,
-                    memory,
-                    GraphAlgorithm::Degree,
-                    params,
-                    Some(at(Some(ordinal), None)),
-                )
-                .await
-                .unwrap()
-                .rows
-                .len()
-            }
-        };
-        // Before any edge the graph holds no node; at 4_000 it holds a, b, c.
-        assert_eq!(degree_rows(500).await, 0);
-        assert_eq!(degree_rows(4_000).await, 3);
-        // At 5_000 the edge a->b has ended, so only a and c remain.
-        assert_eq!(degree_rows(5_000).await, 2);
-    }
-
-    #[test]
-    fn decode_system_to_max() {
-        // History stores i64::MAX cast to u64 as the "still current" sentinel.
-        let sentinel = i64::MAX as u64;
-        let mut val = vec![0u8; 8];
-        val.extend_from_slice(&sentinel.to_be_bytes());
-        assert_eq!(decode_system_to(&val), Some(i64::MAX));
-    }
-}
+#[path = "temporal_tests.rs"]
+mod tests;
