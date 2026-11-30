@@ -76,7 +76,9 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
             } => NodeDbError::constraint_violation(collection, constraint, detail),
             // Nothing the caller asked for took effect, and the same request
             // succeeds later: the retriable class, as Origin renders it.
-            e @ LiteError::RetryableRefusal { .. } => {
+            e @ (LiteError::RetryableRefusal { .. }
+            | LiteError::SnapshotInvalidated { .. }
+            | LiteError::SnapshotExpired { .. }) => {
                 NodeDbError::from_wire(ErrorCode::WRITE_CONFLICT, e.to_string())
             }
             LiteError::AuthorizationDenied { resource } => {
@@ -176,5 +178,26 @@ mod tests {
         assert_eq!(guard.code(), ErrorCode::TYPE_GUARD_VIOLATION, "{guard}");
         assert!(guard.is_type_guard_violation(), "{guard}");
         assert!(guard.message().contains("docs"), "{guard}");
+    }
+
+    #[test]
+    fn snapshot_errors_map_to_write_conflict() {
+        let invalidated: NodeDbError = LiteError::SnapshotInvalidated {
+            collection: "orders".into(),
+        }
+        .into();
+        assert_eq!(
+            invalidated.code(),
+            ErrorCode::WRITE_CONFLICT,
+            "{invalidated}"
+        );
+        assert!(invalidated.message().contains("orders"), "{invalidated}");
+
+        let expired: NodeDbError = LiteError::SnapshotExpired {
+            reason: "exceeded max age".into(),
+        }
+        .into();
+        assert_eq!(expired.code(), ErrorCode::WRITE_CONFLICT, "{expired}");
+        assert!(expired.message().contains("exceeded max age"), "{expired}");
     }
 }
