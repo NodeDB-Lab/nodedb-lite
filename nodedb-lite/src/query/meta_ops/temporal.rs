@@ -172,17 +172,14 @@ pub async fn handle_temporal_purge_array<S: StorageEngine>(
     cutoff_system_ms: i64,
 ) -> Result<QueryResult, LiteError> {
     let retain_ms = (crate::runtime::now_millis_i64() - cutoff_system_ms).max(0);
-    let result = crate::engine::array::ops::compact::compact(
+    crate::engine::array::ops::compact::compact(
         &engine.array_state,
         &engine.storage,
         array_id,
         Some(retain_ms),
+        Some(&engine.fts_state.commits.snapshots),
     )
-    .await?;
-    if result.rows_affected > 0 {
-        engine.fts_state.commits.snapshots.bump_structural(array_id);
-    }
-    Ok(result)
+    .await
 }
 
 /// `EnforceTimeseriesRetention` — drop the partitions of `collection` older

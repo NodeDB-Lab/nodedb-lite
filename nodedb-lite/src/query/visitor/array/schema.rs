@@ -167,6 +167,16 @@ pub(super) fn load_schema<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     name: &str,
 ) -> Result<ArraySchema, LiteError> {
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    if let Some(pin_result) =
+        crate::engine::array::published::array_state_from_pin(scoped.as_deref(), name)?
+    {
+        return pin_result
+            .map(|s| s.schema.clone())
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("array '{name}' not found"),
+            });
+    }
     let state = engine
         .array_state
         .try_lock()
@@ -180,13 +190,23 @@ pub(super) fn load_schema<S: StorageEngine>(
         })
 }
 
-/// Read `audit_retain_ms` for `name` from the locked array state.
+/// Read `audit_retain_ms` for `name` from the pinned snapshot or locked array state.
 ///
 /// Uses `try_lock` — same rationale as `load_schema`.
 pub(super) fn load_audit_retain<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     name: &str,
 ) -> Result<Option<i64>, LiteError> {
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    if let Some(pin_result) =
+        crate::engine::array::published::array_state_from_pin(scoped.as_deref(), name)?
+    {
+        return pin_result
+            .map(|s| s.audit_retain_ms)
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("array '{name}' not found"),
+            });
+    }
     let state = engine
         .array_state
         .try_lock()

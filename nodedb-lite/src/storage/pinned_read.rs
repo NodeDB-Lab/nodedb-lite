@@ -6,8 +6,10 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::engine::array::ArrayPublished;
 use crate::engine::columnar::CollectionState;
 use crate::engine::crdt::CrdtPublished;
+use crate::engine::graph::CsrPublished;
 use crate::engine::timeseries::TimeseriesPublished;
 use crate::error::LiteError;
 use crate::nodedb::KvOverlay;
@@ -77,6 +79,8 @@ pub struct PinnedRead {
     crdt: Option<Arc<CrdtPublished>>,
     columnar: HashMap<String, Arc<CollectionState>>,
     timeseries: Option<Arc<TimeseriesPublished>>,
+    csr: Option<Arc<CsrPublished>>,
+    array: Option<Arc<ArrayPublished>>,
     /// Holds the purge horizon at or below `cut.ordinal`. It drops after the backend reader.
     lease: SnapshotLease,
 }
@@ -95,6 +99,8 @@ impl PinnedRead {
             crdt: capture.crdt,
             columnar: capture.columnar,
             timeseries: capture.timeseries,
+            csr: capture.csr,
+            array: capture.array,
             lease: capture.lease,
         }
     }
@@ -109,6 +115,8 @@ impl PinnedRead {
             crdt: capture.crdt,
             columnar: capture.columnar,
             timeseries: capture.timeseries,
+            csr: capture.csr,
+            array: capture.array,
             lease: capture.lease,
         }
     }
@@ -146,6 +154,16 @@ impl PinnedRead {
     /// The timeseries state captured at this pin's commit, when wired.
     pub(crate) fn timeseries(&self) -> Option<&Arc<TimeseriesPublished>> {
         self.timeseries.as_ref()
+    }
+
+    /// The CSR directory captured at this pin's commit, when wired.
+    pub(crate) fn csr(&self) -> Option<&Arc<CsrPublished>> {
+        self.csr.as_ref()
+    }
+
+    /// The array state directory captured at this pin's commit, when wired.
+    pub(crate) fn array(&self) -> Option<&Arc<ArrayPublished>> {
+        self.array.as_ref()
     }
 
     /// Fail with [`LiteError::SnapshotExpired`] if this pin has expired or was marked expiring.

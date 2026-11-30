@@ -2,6 +2,7 @@
 
 //! Array surrogate scans for physical prefilters.
 
+use crate::engine::array::published::array_state_for_read;
 use crate::error::LiteError;
 use crate::runtime::now_millis_i64;
 use crate::storage::engine::StorageEngine;
@@ -32,7 +33,11 @@ pub(crate) async fn execute_surrogate_scan_at<S: StorageEngine>(
         zerompk::from_msgpack(slice_bytes).map_err(|e| LiteError::Serialization {
             detail: format!("decode Slice predicate: {e}"),
         })?;
-    let mut state = array_state.lock().await;
+    let state = array_state_for_read(array_state, name)
+        .await?
+        .ok_or_else(|| LiteError::BadRequest {
+            detail: format!("array '{name}' not found"),
+        })?;
     state
         .surrogate_bitmap_scan(storage, name, slice.dim_ranges, system_as_of)
         .await

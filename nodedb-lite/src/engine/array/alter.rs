@@ -44,12 +44,12 @@ impl ArrayEngineState {
             minimum_audit_retain_ms,
             schema,
         } = alter;
-        let state = self
-            .arrays
-            .get_mut(name)
-            .ok_or_else(|| LiteError::BadRequest {
+        let (cur_schema, cur_schema_hash) = {
+            let state = self.arrays.get(name).ok_or_else(|| LiteError::BadRequest {
                 detail: format!("ALTER ARRAY {name}: array not found"),
             })?;
+            (state.schema.clone(), state.schema_hash)
+        };
         let mut catalog = ArrayCatalog::open(Arc::clone(storage)).await?;
         let mut entry = catalog
             .get(name)
@@ -71,9 +71,9 @@ impl ArrayEngineState {
                 s.content_msgpack()
                     .map_err(|e| crate::engine::array::errors::array_error("ALTER ARRAY", e))
             };
-            if altered.name != state.schema.name
-                || content(altered)? != content(&state.schema)?
-                || hash_schema(altered)? != state.schema_hash
+            if altered.name != cur_schema.name
+                || content(altered)? != content(&cur_schema)?
+                || hash_schema(altered)? != cur_schema_hash
             {
                 return Err(LiteError::BadRequest {
                     detail: format!(
@@ -89,10 +89,18 @@ impl ArrayEngineState {
         }
 
         catalog.insert(entry.clone()).await?;
-        state.audit_retain_ms = entry.audit_retain_ms;
-        if let Some(altered) = schema {
-            state.schema = altered;
-        }
+        self.mutate_array_sync(
+            name,
+            || format!("ALTER ARRAY {name}: array not found"),
+            |state, _| {
+                state.audit_retain_ms = entry.audit_retain_ms;
+                if let Some(altered) = schema {
+                    state.schema = altered;
+                }
+                Ok(())
+            },
+        )?;
+        self.bump_structural(name);
         Ok(())
     }
 }

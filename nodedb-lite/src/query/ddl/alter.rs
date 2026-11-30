@@ -68,12 +68,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     async fn classify_alter_target(&self, table_name: &str) -> Result<AlterTarget, LiteError> {
-        if self
-            .array_state
-            .lock()
-            .await
-            .arrays
-            .contains_key(table_name)
+        if crate::engine::array::published::array_exists_for_read(&self.array_state, table_name)
+            .await?
         {
             return Ok(AlterTarget::UnsupportedEngine("array"));
         }

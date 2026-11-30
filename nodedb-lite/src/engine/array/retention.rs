@@ -16,15 +16,19 @@ use crate::engine::array::manifest::{ArrayManifest, SegmentRef, save_manifest};
 use crate::engine::array::segments::{delete_segment, write_segment};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
+use crate::storage::snapshot::SnapshotCore;
 
 /// Run idle retention compaction for one array.
 ///
 /// For each segment, groups tile entries by `hilbert_prefix`, calls
 /// `merge_for_retention`, and rewrites the segment when any tile-versions
-/// were merged or dropped. The manifest is updated atomically after all
-/// rewrites succeed.
+/// were merged or dropped. When `snapshots` holds an open pin, clamps the
+/// retention cutoff to the pinned horizon (in ms) and bumps `structural_seq`
+/// before deleting any superseded segment. The manifest is updated atomically
+/// after all rewrites succeed.
 ///
 /// Returns the number of segments rewritten.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_retention<S: StorageEngine>(
     storage: &Arc<S>,
     name: &str,
@@ -33,8 +37,12 @@ pub async fn run_retention<S: StorageEngine>(
     schema_hash: u64,
     audit_retain_ms: i64,
     now_ms: i64,
+    snapshots: Option<&SnapshotCore>,
 ) -> Result<usize, LiteError> {
-    let horizon_ms = now_ms.saturating_sub(audit_retain_ms);
+    let mut horizon_ms = now_ms.saturating_sub(audit_retain_ms);
+    if let Some(pin_ord) = snapshots.and_then(SnapshotCore::pin_horizon) {
+        horizon_ms = horizon_ms.min(nodedb_types::ordinal_to_ms(pin_ord));
+    }
     let mut rewritten = 0;
 
     let mut new_segments: Vec<SegmentRef> = Vec::new();
@@ -104,6 +112,13 @@ pub async fn run_retention<S: StorageEngine>(
         // Sort tiles by TileId (required by SegmentWriter: strictly ascending).
         keep_tiles.sort_by_key(|(id, _)| *id);
         keep_tiles.dedup_by_key(|(id, _)| *id);
+
+        // Invalidate open snapshot readers before deleting any referenced segment.
+        if rewritten == 0
+            && let Some(snapshots) = snapshots
+        {
+            snapshots.bump_structural(name);
+        }
 
         // Delete old segment.
         delete_segment(storage, name, seg_ref.id).await?;
@@ -196,9 +211,18 @@ mod tests {
             .unwrap();
         save_manifest(&storage, "r", &manifest).await.unwrap();
 
-        let n = run_retention(&storage, "r", &mut manifest, &s, hash, 60_000, 100_000)
-            .await
-            .unwrap();
+        let n = run_retention(
+            &storage,
+            "r",
+            &mut manifest,
+            &s,
+            hash,
+            60_000,
+            100_000,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 0);
         assert_eq!(manifest.segments.len(), 1);
     }
@@ -224,9 +248,18 @@ mod tests {
         .unwrap();
         save_manifest(&storage, "r", &manifest).await.unwrap();
 
-        let n = run_retention(&storage, "r", &mut manifest, &s, hash, 60_000, 100_000)
-            .await
-            .unwrap();
+        let n = run_retention(
+            &storage,
+            "r",
+            &mut manifest,
+            &s,
+            hash,
+            60_000,
+            100_000,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 0);
     }
 
@@ -256,9 +289,18 @@ mod tests {
         .unwrap();
         save_manifest(&storage, "r", &manifest).await.unwrap();
 
-        let n = run_retention(&storage, "r", &mut manifest, &s, hash, 60_000, 100_000)
-            .await
-            .unwrap();
+        let n = run_retention(
+            &storage,
+            "r",
+            &mut manifest,
+            &s,
+            hash,
+            60_000,
+            100_000,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(n, 1);
     }
 }

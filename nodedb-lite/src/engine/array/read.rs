@@ -17,7 +17,7 @@ use nodedb_array::types::coord::value::CoordValue;
 use nodedb_array::{TilePayload, tile_id_for_cell};
 use nodedb_types::SystemTimeScope;
 
-use crate::engine::array::engine::ArrayEngineState;
+use crate::engine::array::engine::{ArrayEngineState, ArrayState};
 use crate::engine::array::memtable::ArrayMemtable;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -90,30 +90,26 @@ pub struct ResolvedRead {
     pub truncated_before_horizon: bool,
 }
 
-impl ArrayEngineState {
+impl ArrayState {
     /// Read the most recent live payload for `coord` at or before `system_as_of`.
     /// Returns `None` for NotFound, Tombstoned, or Erased results.
-    pub async fn read_coord<S: StorageEngine>(
+    pub(crate) async fn read_coord<S: StorageEngine>(
         &self,
         storage: &Arc<S>,
         name: &str,
         coord: &[CoordValue],
         system_as_of: i64,
     ) -> Result<Option<CellPayload>, LiteError> {
-        let state = self.arrays.get(name).ok_or_else(|| LiteError::BadRequest {
-            detail: format!("array '{name}' not found"),
-        })?;
+        let seg_ids: Vec<u64> = self.manifest.segments.iter().map(|s| s.id).collect();
 
-        let schema = &state.schema;
-        let seg_ids: Vec<u64> = state.manifest.segments.iter().map(|s| s.id).collect();
-
-        let tile_id =
-            tile_id_for_cell(schema, coord, system_as_of).map_err(|e| LiteError::Storage {
+        let tile_id = tile_id_for_cell(&self.schema, coord, system_as_of).map_err(|e| {
+            LiteError::Storage {
                 detail: format!("tile_id_for_cell: {e}"),
-            })?;
+            }
+        })?;
         let hilbert_prefix = tile_id.hilbert_prefix;
 
-        let mem_versions = state
+        let mem_versions = self
             .memtable
             .iter_cell_versions(hilbert_prefix, system_as_of, coord);
 
@@ -153,8 +149,8 @@ impl ArrayEngineState {
 
     /// Return all live cells whose coordinates fall within `ranges` at or
     /// before `system_as_of`.
-    pub async fn slice<S: StorageEngine>(
-        &mut self,
+    pub(crate) async fn slice<S: StorageEngine>(
+        &self,
         storage: &Arc<S>,
         name: &str,
         ranges: Vec<Option<DimRange>>,
@@ -171,17 +167,7 @@ impl ArrayEngineState {
     }
 
     /// Every live cell of `name` inside `region`, resolved at `at`.
-    ///
-    /// Each coordinate yields its one version visible at `at`. Cells come in
-    /// ascending coordinate order.
-    ///
-    /// Every version of a cell sits under the cell's tile prefix. A prefix
-    /// is read whole or skipped whole, never one version alone: a tombstone
-    /// in one version hides a live row of an older one. A footer MBR bounds
-    /// only live rows, so a segment prefix is skipped when no version at the
-    /// cutoff holds an MBR the region can meet. The memtable keeps no MBR, so
-    /// each memtable prefix is read.
-    pub async fn resolve_cells<S: StorageEngine>(
+    pub(crate) async fn resolve_cells<S: StorageEngine>(
         &self,
         storage: &Arc<S>,
         name: &str,
@@ -193,13 +179,9 @@ impl ArrayEngineState {
             valid_at_ms,
             ..
         } = at;
-        let state = self.arrays.get(name).ok_or_else(|| LiteError::BadRequest {
-            detail: format!("array '{name}' not found"),
-        })?;
 
-        let schema = &state.schema;
-        let mut segment_bytes = Vec::with_capacity(state.manifest.segments.len());
-        for seg in &state.manifest.segments {
+        let mut segment_bytes = Vec::with_capacity(self.manifest.segments.len());
+        for seg in &self.manifest.segments {
             segment_bytes
                 .push(crate::engine::array::segments::load_segment(storage, name, seg.id).await?);
         }
@@ -207,16 +189,16 @@ impl ArrayEngineState {
             .iter()
             .map(|bytes| crate::engine::array::segments::open_reader(bytes.as_slice()))
             .collect::<Result<Vec<_>, _>>()?;
-        let mem_ids: Vec<TileId> = state.memtable.tiles_iter().collect();
+        let mem_ids: Vec<TileId> = self.memtable.tiles_iter().collect();
         let truncated_before_horizon = cutoff_predates_versions(&readers, &mem_ids, system_as_of);
         let prefixes = prefixes_to_read(&readers, &mem_ids, system_as_of, region);
 
         // coord_key → Vec<(TileId, cell_bytes)>. The memtable goes first, so
         // at one system time its newer write sorts ahead of a segment's.
         let mut coord_versions: HashMap<Vec<u8>, Vec<(TileId, Vec<u8>)>> = HashMap::new();
-        let mem_tiles = state
+        let mem_tiles = self
             .memtable
-            .drain_all_tiles_read_only(system_as_of, schema)?;
+            .drain_all_tiles_read_only(system_as_of, &self.schema)?;
         for (tile_id, tile) in &mem_tiles {
             collect_tile_into_map(tile, *tile_id, &mut coord_versions)?;
         }
@@ -283,13 +265,8 @@ impl ArrayEngineState {
 
     /// Return the set of surrogates for all live cells whose coordinates
     /// fall within `ranges` at or before `system_as_of`.
-    ///
-    /// This is the cross-engine prefilter primitive: the returned bitmap
-    /// gates the HNSW candidate set in the vector search path so only
-    /// vector records whose array-cell counterpart matches the slice
-    /// predicate are considered.
-    pub async fn surrogate_bitmap_scan<S: StorageEngine>(
-        &mut self,
+    pub(crate) async fn surrogate_bitmap_scan<S: StorageEngine>(
+        &self,
         storage: &Arc<S>,
         name: &str,
         ranges: Vec<Option<DimRange>>,
@@ -301,6 +278,72 @@ impl ArrayEngineState {
             bitmap.insert(payload.surrogate.as_u32());
         }
         Ok(bitmap)
+    }
+}
+
+impl ArrayEngineState {
+    fn array_state(&self, name: &str) -> Result<&ArrayState, LiteError> {
+        self.arrays
+            .get(name)
+            .map(Arc::as_ref)
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("array '{name}' not found"),
+            })
+    }
+
+    /// Read the most recent live payload for `coord` at or before `system_as_of`.
+    /// Returns `None` for NotFound, Tombstoned, or Erased results.
+    pub async fn read_coord<S: StorageEngine>(
+        &self,
+        storage: &Arc<S>,
+        name: &str,
+        coord: &[CoordValue],
+        system_as_of: i64,
+    ) -> Result<Option<CellPayload>, LiteError> {
+        self.array_state(name)?
+            .read_coord(storage, name, coord, system_as_of)
+            .await
+    }
+
+    /// Return all live cells whose coordinates fall within `ranges` at or
+    /// before `system_as_of`.
+    pub async fn slice<S: StorageEngine>(
+        &self,
+        storage: &Arc<S>,
+        name: &str,
+        ranges: Vec<Option<DimRange>>,
+        system_as_of: i64,
+    ) -> Result<Vec<CellPayload>, LiteError> {
+        self.array_state(name)?
+            .slice(storage, name, ranges, system_as_of)
+            .await
+    }
+
+    /// Every live cell of `name` inside `region`, resolved at `at`.
+    pub async fn resolve_cells<S: StorageEngine>(
+        &self,
+        storage: &Arc<S>,
+        name: &str,
+        region: &ArrayRegion,
+        at: ReadAt,
+    ) -> Result<ResolvedRead, LiteError> {
+        self.array_state(name)?
+            .resolve_cells(storage, name, region, at)
+            .await
+    }
+
+    /// Return the set of surrogates for all live cells whose coordinates
+    /// fall within `ranges` at or before `system_as_of`.
+    pub async fn surrogate_bitmap_scan<S: StorageEngine>(
+        &self,
+        storage: &Arc<S>,
+        name: &str,
+        ranges: Vec<Option<DimRange>>,
+        system_as_of: i64,
+    ) -> Result<roaring::RoaringBitmap, LiteError> {
+        self.array_state(name)?
+            .surrogate_bitmap_scan(storage, name, ranges, system_as_of)
+            .await
     }
 }
 

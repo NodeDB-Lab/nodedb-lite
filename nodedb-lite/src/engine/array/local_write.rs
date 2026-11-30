@@ -55,6 +55,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
     ) -> Result<(), LiteError> {
         self.commits.check_writable("create_array")?;
         let mut state = self.state.lock().await;
+        let bumped_internally = state.snapshots_ref().is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let record = self.outbound.map(|outbound| (outbound, schema.clone()));
         state
@@ -73,7 +74,9 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
                 .await
                 .map_err(|e| unrecorded(name, "create", e))?;
         }
-        self.commits.snapshots.bump_structural(name);
+        if !bumped_internally {
+            self.commits.snapshots.bump_structural(name);
+        }
         Ok(())
     }
 
@@ -82,6 +85,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
     pub(crate) async fn alter_array(&self, name: &str, alter: ArrayAlter) -> Result<(), LiteError> {
         self.commits.check_writable("alter_array")?;
         let mut state = self.state.lock().await;
+        let bumped_internally = state.snapshots_ref().is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let record = self
             .outbound
@@ -94,19 +98,24 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
                 .await
                 .map_err(|e| unrecorded(name, "alter", e))?;
         }
-        self.commits.snapshots.bump_structural(name);
+        if !bumped_internally {
+            self.commits.snapshots.bump_structural(name);
+        }
         Ok(())
     }
 
     /// Drop array `name` and every cell it holds.
     pub(crate) async fn drop_array(&self, name: &str) -> Result<(), LiteError> {
         self.commits.check_writable("drop_array")?;
-        self.state
-            .lock()
-            .await
-            .delete_array(self.storage, name)
-            .await?;
-        self.commits.snapshots.bump_structural(name);
+        let bumped_internally = {
+            let mut state = self.state.lock().await;
+            let has = state.snapshots_ref().is_some();
+            state.delete_array(self.storage, name).await?;
+            has
+        };
+        if !bumped_internally {
+            self.commits.snapshots.bump_structural(name);
+        }
         Ok(())
     }
 

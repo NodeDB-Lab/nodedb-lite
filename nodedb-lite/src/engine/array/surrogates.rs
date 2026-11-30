@@ -50,7 +50,7 @@ fn decode_u32(value: &[u8], what: &str) -> Result<u32, LiteError> {
 }
 
 /// Coordinate-to-surrogate bindings for one array.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct CellBindings {
     /// zerompk coordinate key -> bound surrogate.
     bound: HashMap<Vec<u8>, Surrogate>,

@@ -29,6 +29,7 @@ use crate::engine::array::errors::array_error;
 use crate::engine::array::ops::util::cell::coord_value_to_value;
 use crate::engine::array::ops::util::horizon::push_horizon_summary;
 use crate::engine::array::ops::util::resolved::{filter_cells, resolved_tile};
+use crate::engine::array::published::array_state_for_read;
 use crate::engine::array::read::{ReadAt, ResolvedRead};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -69,18 +70,13 @@ pub async fn aggregate<S: StorageEngine>(
     })?;
     let region = region.unwrap_or_default();
 
-    let (schema, read) = {
-        let state = array_state.lock().await;
-        let schema = state
-            .arrays
-            .get(&name)
-            .map(|a| a.schema.clone())
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!("array '{name}' not found"),
-            })?;
-        let read = state.resolve_cells(storage, &name, &region, at).await?;
-        (schema, read)
-    };
+    let state = array_state_for_read(array_state, &name)
+        .await?
+        .ok_or_else(|| LiteError::BadRequest {
+            detail: format!("array '{name}' not found"),
+        })?;
+    let schema = state.schema.clone();
+    let read = state.resolve_cells(storage, &name, &region, at).await?;
     let ResolvedRead {
         cells,
         truncated_before_horizon,

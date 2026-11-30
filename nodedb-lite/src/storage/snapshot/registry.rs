@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use super::clock::PublishedClock;
 use super::limits::SnapshotLimits;
+use crate::engine::array::ArrayPublished;
 use crate::engine::columnar::{CollectionMap, CollectionState};
 use crate::engine::crdt::CrdtPublished;
+use crate::engine::graph::CsrPublished;
 use crate::engine::timeseries::TimeseriesPublished;
 use crate::error::LiteError;
 use crate::nodedb::{KvLocalState, KvOverlay, LockExt};
@@ -29,6 +31,8 @@ pub struct SnapshotCore {
     crdt_published: OnceLock<Weak<Mutex<Arc<CrdtPublished>>>>,
     columnar_collections: OnceLock<Weak<RwLock<CollectionMap>>>,
     timeseries_published: OnceLock<Weak<Mutex<Arc<TimeseriesPublished>>>>,
+    csr_published: OnceLock<Weak<Mutex<Arc<CsrPublished>>>>,
+    array_published: OnceLock<Weak<Mutex<Arc<ArrayPublished>>>>,
 }
 
 struct CoreState {
@@ -55,6 +59,8 @@ pub struct SnapshotCapture {
     pub(crate) crdt: Option<Arc<CrdtPublished>>,
     pub(crate) columnar: HashMap<String, Arc<CollectionState>>,
     pub(crate) timeseries: Option<Arc<TimeseriesPublished>>,
+    pub(crate) csr: Option<Arc<CsrPublished>>,
+    pub(crate) array: Option<Arc<ArrayPublished>>,
 }
 
 /// Holds the purge horizon at or below one pin's ordinal until it drops.
@@ -147,6 +153,8 @@ impl SnapshotCore {
             crdt_published: OnceLock::new(),
             columnar_collections: OnceLock::new(),
             timeseries_published: OnceLock::new(),
+            csr_published: OnceLock::new(),
+            array_published: OnceLock::new(),
         }
     }
 
@@ -173,6 +181,16 @@ impl SnapshotCore {
         let _ = self
             .timeseries_published
             .set(Arc::downgrade(timeseries_published));
+    }
+
+    /// Wire the CSR published handle so snapshot captures freeze `CsrPublished`.
+    pub(crate) fn set_csr_published(&self, csr_published: &Arc<Mutex<Arc<CsrPublished>>>) {
+        let _ = self.csr_published.set(Arc::downgrade(csr_published));
+    }
+
+    /// Wire the array published handle so snapshot captures freeze `ArrayPublished`.
+    pub(crate) fn set_array_published(&self, array_published: &Arc<Mutex<Arc<ArrayPublished>>>) {
+        let _ = self.array_published.set(Arc::downgrade(array_published));
     }
 
     fn capture_kv_overlay(&self) -> Arc<KvOverlay> {
@@ -208,6 +226,20 @@ impl SnapshotCore {
 
     fn capture_timeseries(&self) -> Option<Arc<TimeseriesPublished>> {
         self.timeseries_published
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|handle| Arc::clone(&*handle.lock_or_recover()))
+    }
+
+    fn capture_csr(&self) -> Option<Arc<CsrPublished>> {
+        self.csr_published
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|handle| Arc::clone(&*handle.lock_or_recover()))
+    }
+
+    fn capture_array(&self) -> Option<Arc<ArrayPublished>> {
+        self.array_published
             .get()
             .and_then(Weak::upgrade)
             .map(|handle| Arc::clone(&*handle.lock_or_recover()))
@@ -313,6 +345,8 @@ impl SnapshotCore {
         let crdt = self.capture_crdt();
         let columnar = self.capture_columnar();
         let timeseries = self.capture_timeseries();
+        let csr = self.capture_csr();
+        let array = self.capture_array();
         SnapshotCapture {
             cut: SnapshotCut {
                 commit,
@@ -331,6 +365,8 @@ impl SnapshotCore {
             crdt,
             columnar,
             timeseries,
+            csr,
+            array,
         }
     }
 
@@ -345,6 +381,13 @@ impl SnapshotCore {
             .keys()
             .next()
             .map_or(hw, |&lowest| lowest.min(hw))
+    }
+
+    /// The lowest open pin's horizon ordinal (`lowest.min(hw)`), or `None` when no pin is open.
+    pub(crate) fn pin_horizon(&self) -> Option<i64> {
+        let state = self.state.lock_or_recover();
+        let lowest = *state.pins.keys().next()?;
+        Some(lowest.min(state.clock.ordinal_hw()))
     }
 
     /// The number of open pins.

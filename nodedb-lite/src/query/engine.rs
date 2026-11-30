@@ -17,7 +17,7 @@ use crate::crs::CrsCatalog;
 use crate::engine::columnar::ColumnarEngine;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
-use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::{CsrMap, CsrPublished};
 use crate::engine::htap::HtapBridge;
 use crate::engine::sparse_vector::SparseVectorState;
 use crate::engine::spatial::SpatialIndexManager;
@@ -49,7 +49,9 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     pub(in crate::query) spatial: Arc<Mutex<SpatialIndexManager>>,
     pub(crate) cancellation: CancellationRegistry,
     /// Per-collection CSR graph indices shared with the owning NodeDbLite.
-    pub(crate) csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    pub(crate) csr: CsrMap,
+    /// Published directory of frozen per-collection CSR snapshots.
+    pub(crate) csr_published: Arc<Mutex<Arc<CsrPublished>>>,
     /// The edge write gates of `csr`. The owning `NodeDbLite` graph API
     /// takes these gates too, so an API edge unit and a SQL edge unit on
     /// one collection never interleave.
@@ -111,7 +113,7 @@ pub struct LiteQueryEngineParams<S: StorageEngine> {
     pub fts_state: Arc<FtsState>,
     pub sparse_state: Arc<SparseVectorState>,
     pub spatial: Arc<Mutex<SpatialIndexManager>>,
-    pub csr: Arc<Mutex<HashMap<String, CsrIndex>>>,
+    pub csr: CsrMap,
     pub governor: Arc<MemoryGovernor>,
     pub kv_local: Arc<KvLocalState>,
 }
@@ -141,29 +143,22 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         params
             .vector_state
             .set_snapshots(Arc::clone(&params.fts_state.commits.snapshots));
-        params
-            .fts_state
-            .commits
-            .snapshots
-            .set_kv_local(&params.kv_local);
-        params
-            .fts_state
-            .commits
-            .snapshots
-            .set_columnar_collections(&params.columnar.collections_handle());
-        params
-            .fts_state
-            .commits
-            .snapshots
-            .set_timeseries_published(&params.timeseries.lock_or_recover().published_handle());
+        let snapshots = &params.fts_state.commits.snapshots;
+        snapshots.set_kv_local(&params.kv_local);
+        snapshots.set_columnar_collections(&params.columnar.collections_handle());
+        snapshots.set_timeseries_published(&params.timeseries.lock_or_recover().published_handle());
         {
             let crdt = params.crdt.lock_or_recover();
-            crdt.set_snapshots(&params.fts_state.commits.snapshots);
-            params
-                .fts_state
-                .commits
-                .snapshots
-                .set_crdt_published(&crdt.published_handle());
+            crdt.set_snapshots(snapshots);
+            snapshots.set_crdt_published(&crdt.published_handle());
+        }
+        let csr_published = Arc::new(Mutex::new(Arc::new(CsrPublished::from_map(
+            &params.csr.lock_or_recover(),
+        ))));
+        snapshots.set_csr_published(&csr_published);
+        if let Ok(mut array) = params.array_state.try_lock() {
+            array.set_snapshots(snapshots);
+            snapshots.set_array_published(&array.published_handle());
         }
         Self {
             _source_owner: params.fts_state.commits.owner(),
@@ -180,6 +175,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             spatial: params.spatial,
             cancellation: CancellationRegistry::new(),
             csr: params.csr,
+            csr_published,
             edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates::default(),
             governor: params.governor,
             sequences: Arc::new(LiteSequenceRegistry::new()),
@@ -320,14 +316,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             Err(error) if pin.is_some() => return Err(error),
             Err(_) => HashMap::new(),
         };
-        let arrays: HashMap<String, ArraySchema> = self
-            .array_state
-            .lock()
-            .await
-            .arrays
-            .iter()
-            .map(|(name, state)| (name.clone(), state.schema.clone()))
-            .collect();
+        let arrays: HashMap<String, ArraySchema> = match pin.as_deref().and_then(|p| p.array()) {
+            Some(published) => published.schemas(),
+            None => self
+                .array_state
+                .lock()
+                .await
+                .arrays
+                .iter()
+                .map(|(name, state)| (name.clone(), state.schema.clone()))
+                .collect(),
+        };
         let catalog = LiteCatalog::new(
             Arc::clone(&self.crdt),
             Arc::clone(&self.strict),
@@ -342,7 +341,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         let sql_params = params
             .iter()
-            .map(value_to_param)
+            .map(super::catalog::value_to_param)
             .collect::<Result<Vec<nodedb_sql::ParamValue>, LiteError>>()?;
 
         let planned = if sql_params.is_empty() {
@@ -383,52 +382,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             rows_affected: 0,
             command: None,
         })
-    }
-}
-
-/// The `nodedb_sql::ParamValue` a bound `Value` takes for AST-level binding
-/// in `plan_sql_with_params`. Every typed value keeps its type: a UUID binds
-/// as `UUID '...'`, a decimal stays exact, an instant keeps its kind.
-///
-/// A value no SQL parameter spells (a geometry, vector, set, range, record
-/// or array cell) is a `BadRequest`, never a silent NULL. A UUID that is not
-/// UUID text is an invalid text representation.
-fn value_to_param(v: &Value) -> Result<nodedb_sql::ParamValue, LiteError> {
-    use nodedb_sql::ParamValue;
-    if let Some(typed) = ParamValue::typed_from_value(v) {
-        return Ok(typed);
-    }
-    match v {
-        Value::Null => Ok(ParamValue::Null),
-        Value::Bool(b) => Ok(ParamValue::Bool(*b)),
-        Value::Integer(n) => Ok(ParamValue::Int64(*n)),
-        Value::Float(f) => Ok(ParamValue::Float64(*f)),
-        Value::String(s) | Value::Ulid(s) | Value::Regex(s) => Ok(ParamValue::Text(s.clone())),
-        Value::Uuid(u) => Err(LiteError::InvalidTextRepresentation {
-            detail: format!("invalid input syntax for type uuid: \"{u}\""),
-        }),
-        Value::Array(items) => Ok(ParamValue::Array(
-            items
-                .iter()
-                .map(value_to_param)
-                .collect::<Result<_, LiteError>>()?,
-        )),
-        Value::Object(fields) => {
-            let mut fields: Vec<(&String, &Value)> = fields.iter().collect();
-            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            Ok(ParamValue::Object(
-                fields
-                    .into_iter()
-                    .map(|(name, value)| Ok((name.clone(), value_to_param(value)?)))
-                    .collect::<Result<_, LiteError>>()?,
-            ))
-        }
-        other => Err(LiteError::BadRequest {
-            detail: format!(
-                "a {} value does not bind as a SQL parameter",
-                other.type_name()
-            ),
-        }),
     }
 }
 

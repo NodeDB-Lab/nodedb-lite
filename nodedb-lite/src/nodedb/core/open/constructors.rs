@@ -225,15 +225,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
-        crdt.set_snapshots(&fts_state.commits.snapshots);
-        fts_state
-            .commits
-            .snapshots
-            .set_crdt_published(&crdt.published_handle());
-        fts_state
-            .commits
-            .snapshots
-            .set_columnar_collections(&columnar.collections_handle());
+        let snapshots = &fts_state.commits.snapshots;
+        crdt.set_snapshots(snapshots);
+        snapshots.set_crdt_published(&crdt.published_handle());
+        snapshots.set_columnar_collections(&columnar.collections_handle());
         let crdt = Arc::new(Mutex::new(crdt));
         let strict = Arc::new(strict);
         let columnar = Arc::new(columnar);
@@ -243,10 +238,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         restored_timeseries
             .account_restored(Arc::clone(&governor))
             .map_err(NodeDbError::from)?;
-        fts_state
-            .commits
-            .snapshots
-            .set_timeseries_published(&restored_timeseries.published_handle());
+        snapshots.set_timeseries_published(&restored_timeseries.published_handle());
         let timeseries = Arc::new(Mutex::new(restored_timeseries));
         let vector_memory = nodedb_mem::ScopedMemory::new(
             Arc::clone(&governor),
@@ -264,7 +256,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             memory: vector_memory,
         }));
         let sparse_state = Arc::new(SparseVectorState::from_restored(sparse_manager));
-        let array_engine = crate::engine::array::ArrayEngineState::open(&storage).await?;
+        let mut array_engine = crate::engine::array::ArrayEngineState::open(&storage).await?;
+        array_engine.set_snapshots(snapshots);
+        snapshots.set_array_published(&array_engine.published_handle());
         let array_state = Arc::new(tokio::sync::Mutex::new(array_engine));
 
         // ── Array CRDT sync state (send path and receive path) — native only ──
@@ -333,10 +327,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
 
         let sync_gate = Arc::clone(&query_engine.sync_gate);
+        let csr_published = Arc::clone(&query_engine.csr_published);
         let db = Self {
             storage,
             vector_state,
             csr: csr_arc,
+            csr_published,
             crdt,
             governor,
             vector_mem_token: Mutex::new(None),

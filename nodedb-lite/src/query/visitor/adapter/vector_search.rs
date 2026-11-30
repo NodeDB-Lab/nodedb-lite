@@ -69,17 +69,17 @@ async fn build_prefilter_bitmap<S: StorageEngine>(
     // Resolve named dim ranges to positional Vec<Option<DimRange>> using the
     // array schema stored in the engine's array_state catalog.
     let slice_msgpack = {
-        let state = engine.array_state.lock().await;
-        let array_state =
-            state
-                .arrays
-                .get(&prefilter.array_name)
-                .ok_or_else(|| LiteError::BadRequest {
-                    detail: format!(
-                        "array prefilter: array '{}' not found",
-                        prefilter.array_name
-                    ),
-                })?;
+        let array_state = crate::engine::array::published::array_state_for_read(
+            &engine.array_state,
+            &prefilter.array_name,
+        )
+        .await?
+        .ok_or_else(|| LiteError::BadRequest {
+            detail: format!(
+                "array prefilter: array '{}' not found",
+                prefilter.array_name
+            ),
+        })?;
         let schema = array_state.schema.clone();
         let ndims = schema.dims.len();
         let mut dim_ranges: Vec<Option<DimRange>> = vec![None; ndims];

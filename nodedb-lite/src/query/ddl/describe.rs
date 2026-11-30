@@ -65,7 +65,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             ));
         }
 
-        if self.array_state.lock().await.arrays.contains_key(&name) {
+        if crate::engine::array::published::array_exists_for_read(&self.array_state, &name).await? {
             return Err(LiteError::Unsupported {
                 detail: format!(
                     "DESCRIBE is not supported on array collection '{name}'; use DESCRIBE ARRAY"

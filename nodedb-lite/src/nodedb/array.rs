@@ -12,6 +12,8 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::array::engine::CellWrite;
 use crate::engine::array::local_write::LocalArrayWriter;
+use crate::engine::array::published::array_state_for_read;
+use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
 use super::core::NodeDbLite;
@@ -79,9 +81,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         as_of_system_ms: Option<i64>,
     ) -> NodeDbResult<Vec<CellPayload>> {
         let sys = as_of_system_ms.unwrap_or(i64::MAX);
-        self.array_state
-            .lock()
+        let state = array_state_for_read(&self.array_state, name)
             .await
+            .map_err(NodeDbError::from)?
+            .ok_or_else(|| {
+                NodeDbError::from(LiteError::BadRequest {
+                    detail: format!("array '{name}' not found"),
+                })
+            })?;
+        state
             .slice(&self.storage, name, ranges, sys)
             .await
             .map_err(NodeDbError::from)
@@ -96,9 +104,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         as_of_system_ms: Option<i64>,
     ) -> NodeDbResult<Option<CellPayload>> {
         let sys = as_of_system_ms.unwrap_or(i64::MAX);
-        self.array_state
-            .lock()
+        let state = array_state_for_read(&self.array_state, name)
             .await
+            .map_err(NodeDbError::from)?
+            .ok_or_else(|| {
+                NodeDbError::from(LiteError::BadRequest {
+                    detail: format!("array '{name}' not found"),
+                })
+            })?;
+        state
             .read_coord(&self.storage, name, coord, sys)
             .await
             .map_err(NodeDbError::from)

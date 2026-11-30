@@ -324,17 +324,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let storage = Arc::clone(&engine.storage);
             let snapshots = Arc::clone(&engine.fts_state.commits.snapshots);
             Ok(Box::pin(async move {
-                let result = crate::engine::array::ops::compact::compact(
+                crate::engine::array::ops::compact::compact(
                     &array_state,
                     &storage,
                     &name,
                     retain_ms,
+                    Some(&snapshots),
                 )
-                .await?;
-                if result.rows_affected > 0 {
-                    snapshots.bump_structural(&name);
-                }
-                Ok(result)
+                .await
             }))
         }
 

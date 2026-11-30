@@ -126,8 +126,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             }
         }
 
-        for (name, array) in &self.array_state.lock().await.arrays {
-            scan.array_georef(name, array.schema.georef.as_ref().map(|g| g.srid));
+        for (name, array) in crate::engine::array::published::arrays_view(&self.array_state).await?
+        {
+            scan.array_georef(&name, array.schema.georef.as_ref().map(|g| g.srid));
         }
 
         Ok(scan.into_sorted())

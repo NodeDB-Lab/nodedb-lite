@@ -24,6 +24,7 @@ use crate::engine::array::errors::array_error;
 use crate::engine::array::ops::util::cell::{cell_value_to_value, coord_value_to_value};
 use crate::engine::array::ops::util::horizon::push_horizon_summary;
 use crate::engine::array::ops::util::resolved::{filter_cells, resolved_tile};
+use crate::engine::array::published::array_state_for_read;
 use crate::engine::array::read::ReadAt;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -62,27 +63,27 @@ pub async fn elementwise_op<S: StorageEngine>(
         at,
     } = req;
     let whole = ArrayRegion::default();
-    let (schema, left_read, right_read) = {
-        let state = array_state.lock().await;
-        let side = |name: &str| {
-            state.arrays.get(name).ok_or_else(|| LiteError::BadRequest {
-                detail: format!("array '{name}' not found"),
-            })
-        };
-        let (lstate, rstate) = (side(&left)?, side(&right)?);
-        if lstate.schema_hash != rstate.schema_hash {
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "ARRAY_ELEMENTWISE: arrays '{left}' and '{right}' have different schemas; \
-                     both need the same dims, attrs, tile extents and orders"
-                ),
-            });
-        }
-        let schema = lstate.schema.clone();
-        let left_read = state.resolve_cells(storage, &left, &whole, at).await?;
-        let right_read = state.resolve_cells(storage, &right, &whole, at).await?;
-        (schema, left_read, right_read)
-    };
+    let lstate = array_state_for_read(array_state, &left)
+        .await?
+        .ok_or_else(|| LiteError::BadRequest {
+            detail: format!("array '{left}' not found"),
+        })?;
+    let rstate = array_state_for_read(array_state, &right)
+        .await?
+        .ok_or_else(|| LiteError::BadRequest {
+            detail: format!("array '{right}' not found"),
+        })?;
+    if lstate.schema_hash != rstate.schema_hash {
+        return Err(LiteError::BadRequest {
+            detail: format!(
+                "ARRAY_ELEMENTWISE: arrays '{left}' and '{right}' have different schemas; \
+                 both need the same dims, attrs, tile extents and orders"
+            ),
+        });
+    }
+    let schema = lstate.schema.clone();
+    let left_read = lstate.resolve_cells(storage, &left, &whole, at).await?;
+    let right_read = rstate.resolve_cells(storage, &right, &whole, at).await?;
     let truncated_before_horizon =
         left_read.truncated_before_horizon || right_read.truncated_before_horizon;
     let (left_cells, right_cells) = (left_read.cells, right_read.cells);

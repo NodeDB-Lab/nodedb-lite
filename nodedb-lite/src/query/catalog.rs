@@ -265,6 +265,49 @@ impl<S: StorageEngine> LiteCatalog<S> {
     }
 }
 
+/// Bind a runtime `Value` as an AST `ParamValue` for parameterized SQL planning.
+pub(super) fn value_to_param(
+    v: &nodedb_types::value::Value,
+) -> Result<nodedb_sql::ParamValue, LiteError> {
+    use nodedb_sql::ParamValue;
+    use nodedb_types::value::Value;
+    if let Some(typed) = ParamValue::typed_from_value(v) {
+        return Ok(typed);
+    }
+    match v {
+        Value::Null => Ok(ParamValue::Null),
+        Value::Bool(b) => Ok(ParamValue::Bool(*b)),
+        Value::Integer(n) => Ok(ParamValue::Int64(*n)),
+        Value::Float(f) => Ok(ParamValue::Float64(*f)),
+        Value::String(s) | Value::Ulid(s) | Value::Regex(s) => Ok(ParamValue::Text(s.clone())),
+        Value::Uuid(u) => Err(LiteError::InvalidTextRepresentation {
+            detail: format!("invalid input syntax for type uuid: \"{u}\""),
+        }),
+        Value::Array(items) => Ok(ParamValue::Array(
+            items
+                .iter()
+                .map(value_to_param)
+                .collect::<Result<_, LiteError>>()?,
+        )),
+        Value::Object(fields) => {
+            let mut fields: Vec<(&String, &Value)> = fields.iter().collect();
+            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            Ok(ParamValue::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| Ok((name.clone(), value_to_param(value)?)))
+                    .collect::<Result<_, LiteError>>()?,
+            ))
+        }
+        other => Err(LiteError::BadRequest {
+            detail: format!(
+                "a {} value does not bind as a SQL parameter",
+                other.type_name()
+            ),
+        }),
+    }
+}
+
 #[cfg(test)]
 #[path = "catalog_tests.rs"]
 mod tests;
