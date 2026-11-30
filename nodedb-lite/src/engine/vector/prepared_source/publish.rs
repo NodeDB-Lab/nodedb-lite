@@ -2,7 +2,9 @@
 //! Apply a committed vector source write to the live graph in place.
 use super::{PreparedVectorSource, VectorSourceMutation};
 use crate::{
-    engine::vector::{HnswIndex, VectorIndexKey, VectorState, checkpoint::GraphStamp},
+    engine::vector::{
+        HnswIndex, IndexSpans, VectorIdMap, VectorIndexKey, VectorState, checkpoint::GraphStamp,
+    },
     error::LiteError,
     nodedb::LockExt,
     storage::{
@@ -11,15 +13,82 @@ use crate::{
     },
 };
 use nodedb_vector::rerank::CodecName;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+/// Mutations applied per lock hold outside the reader gate.
+const VECTOR_APPLY_CHUNK: usize = 64;
 
 /// One change a committed write makes to the codec sidecar.
-enum CodeChange {
+pub(super) enum CodeChange {
     Insert(u32, Vec<f32>),
     Remove(u32),
 }
 
+impl<S: StorageEngine> PreparedVectorSource<S> {
+    fn apply_chunk(&mut self, limit: usize) -> Result<bool, LiteError> {
+        if self.mutations.is_empty() || limit == 0 {
+            return Ok(false);
+        }
+        let mut indices = self.state.hnsw_indices.lock_or_recover();
+        if !indices.contains_key(&self.key) {
+            if self.resident || self.config.dim == 0 {
+                // Evicted after preparation; leave cold so expose lets next load rebuild.
+                self.mutations.clear();
+                return Ok(false);
+            }
+            indices.insert(
+                self.key.clone(),
+                HnswIndex::new(self.config.dim, self.config.params.clone()),
+            );
+        }
+        let Some(index) = indices.get_mut(&self.key) else {
+            return Ok(false);
+        };
+        if self.nodes_before.is_none() {
+            self.nodes_before = Some(index.len());
+        }
+        let mut ids = self.state.vector_id_map.lock_or_recover();
+        let mut all_spans = self.state.node_spans.lock_or_recover();
+        let spans = all_spans.index_entry(&self.key);
+        let keep_vectors = self.codec.is_some();
+        let mut applied = 0;
+        while applied < limit {
+            let Some(mutation) = self.mutations.pop_front() else {
+                break;
+            };
+            apply_one(
+                index,
+                &self.key,
+                &mut ids,
+                spans,
+                mutation,
+                keep_vectors,
+                &mut self.codes,
+            )?;
+            applied += 1;
+        }
+        Ok(!self.mutations.is_empty())
+    }
+}
+
 impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
+    fn apply(&mut self, _commit: CommitId) {
+        if self.reset || self.apply_error.is_some() {
+            return;
+        }
+        while !self.mutations.is_empty() {
+            match self.apply_chunk(VECTOR_APPLY_CHUNK) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    self.apply_error = Some(error);
+                    self.mutations.clear();
+                    break;
+                }
+            }
+        }
+    }
+
     /// A failed graph update logs after the gate, and the graph rebuilds at its next load.
     /// The lease, the replaced graph and the replaced sidecar drop after the gate.
     fn expose(self, _commit: CommitId) -> PublishNotes {
@@ -28,6 +97,9 @@ impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
             key,
             config,
             mutations,
+            mut codes,
+            nodes_before,
+            apply_error,
             memory,
             lease,
             stamp,
@@ -44,38 +116,39 @@ impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
         let mut indices = state.hnsw_indices.lock_or_recover();
         let previous = state.graph_revisions.lock_or_recover().get(&key).cloned();
         config.publish(&state, &key);
+        if let Some(error) = apply_error {
+            fail_publish(&state, &mut indices, &key, codes, error, &mut notes);
+            return notes;
+        }
         if !indices.contains_key(&key) {
             // A graph evicted after preparation stays cold.
             // Its checkpoint trails the committed stamp, so its next load rebuilds from rows.
             if resident || dim == 0 {
+                notes.defer_drop(codes);
                 return notes;
             }
             indices.insert(key.clone(), HnswIndex::new(dim, params.clone()));
         }
         let Some(index) = indices.get_mut(&key) else {
+            notes.defer_drop(codes);
             return notes;
         };
-        let nodes_before = index.len();
-        let codes = match apply(&state, index, &key, mutations, codec.is_some()) {
-            Ok(codes) => codes,
-            Err(error) => {
-                // The committed rows stay the truth. A graph without the whole write never serves.
-                discard(&state, &mut indices, &key, &mut notes);
-                notes.after_gate(move || {
-                    tracing::warn!(
-                        index_key = %key,
-                        %error,
-                        "vector graph update failed after commit; the graph rebuilds from committed rows at its next load"
-                    );
-                });
-                return notes;
-            }
-        };
+        let nodes_before = nodes_before.unwrap_or_else(|| index.len());
+        if !mutations.is_empty()
+            && let Err(error) =
+                apply_remaining(&state, index, &key, mutations, codec.is_some(), &mut codes)
+        {
+            fail_publish(&state, &mut indices, &key, codes, error, &mut notes);
+            return notes;
+        }
         if reset {
             let empty = HnswIndex::new(index.dim(), params);
             notes.defer_drop(std::mem::replace(index, empty));
             state.vector_id_map.lock_or_recover().remove_index(&key);
             state.node_spans.lock_or_recover().forget_index(&key);
+            if let Some(snapshots) = state.snapshots.get() {
+                snapshots.bump_structural(key.collection());
+            }
         }
         state
             .graph_revisions
@@ -102,57 +175,89 @@ impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
     fn abandon(self) {}
 }
 
-/// Apply `mutations` to the live graph in order. Each upsert takes a new node.
-///
-/// Returns the sidecar changes, which hold vectors only when `keep_vectors` is set.
-fn apply<S: StorageEngine>(
+fn fail_publish<S: StorageEngine>(
+    state: &VectorState<S>,
+    indices: &mut HashMap<VectorIndexKey, HnswIndex>,
+    key: &VectorIndexKey,
+    codes: Vec<CodeChange>,
+    error: LiteError,
+    notes: &mut PublishNotes,
+) {
+    // The committed rows stay the truth. A graph without the whole write never serves.
+    discard(state, indices, key, notes);
+    notes.defer_drop(codes);
+    let key = key.clone();
+    notes.after_gate(move || {
+        tracing::warn!(
+            index_key = %key,
+            %error,
+            "vector graph update failed after commit; the graph rebuilds from committed rows at its next load"
+        );
+    });
+}
+
+fn apply_remaining<S: StorageEngine>(
     state: &VectorState<S>,
     index: &mut HnswIndex,
     key: &VectorIndexKey,
-    mutations: Vec<VectorSourceMutation>,
+    mutations: VecDeque<VectorSourceMutation>,
     keep_vectors: bool,
-) -> Result<Vec<CodeChange>, LiteError> {
+    codes: &mut Vec<CodeChange>,
+) -> Result<(), LiteError> {
     let mut ids = state.vector_id_map.lock_or_recover();
     let mut all_spans = state.node_spans.lock_or_recover();
     let spans = all_spans.index_entry(key);
-    let mut codes = Vec::new();
     for mutation in mutations {
-        let (document_id, after, ordinal) = match mutation {
-            VectorSourceMutation::Upsert {
-                document_id,
-                vector,
-                ordinal,
-            } => (document_id, Some(vector), ordinal),
-            VectorSourceMutation::Delete {
-                document_id,
-                ordinal,
-            } => (document_id, None, ordinal),
-        };
-        let before = ids.node(key, &document_id);
-        match after {
-            Some(vector) => {
-                let node = u32::try_from(index.len()).map_err(|_| LiteError::BadRequest {
-                    detail: format!("vector index {key} exhausts node IDs; rebuild the index"),
-                })?;
-                let code = keep_vectors.then(|| vector.clone());
-                index.insert(vector)?;
-                ids.bind(key, &document_id, node);
-                spans.record_live(node, &document_id, ordinal);
-                if let Some(vector) = code {
-                    codes.push(CodeChange::Insert(node, vector));
-                }
-            }
-            None => {
-                ids.unbind_doc(key, &document_id);
+        apply_one(index, key, &mut ids, spans, mutation, keep_vectors, codes)?;
+    }
+    Ok(())
+}
+
+/// Apply one mutation to the live graph. Each upsert takes a new node.
+fn apply_one(
+    index: &mut HnswIndex,
+    key: &VectorIndexKey,
+    ids: &mut VectorIdMap,
+    spans: &mut IndexSpans,
+    mutation: VectorSourceMutation,
+    keep_vectors: bool,
+    codes: &mut Vec<CodeChange>,
+) -> Result<(), LiteError> {
+    let (document_id, after, ordinal) = match mutation {
+        VectorSourceMutation::Upsert {
+            document_id,
+            vector,
+            ordinal,
+        } => (document_id, Some(vector), ordinal),
+        VectorSourceMutation::Delete {
+            document_id,
+            ordinal,
+        } => (document_id, None, ordinal),
+    };
+    let before = ids.node(key, &document_id);
+    match after {
+        Some(vector) => {
+            let node = u32::try_from(index.len()).map_err(|_| LiteError::BadRequest {
+                detail: format!("vector index {key} exhausts node IDs; rebuild the index"),
+            })?;
+            let code = keep_vectors.then(|| vector.clone());
+            index.insert(vector)?;
+            ids.bind(key, &document_id, node);
+            spans.record_live(node, &document_id, ordinal);
+            if let Some(vector) = code {
+                codes.push(CodeChange::Insert(node, vector));
             }
         }
-        if let Some(old) = before {
-            index.delete(old);
-            spans.end(old, &document_id, ordinal);
-            codes.push(CodeChange::Remove(old));
+        None => {
+            ids.unbind_doc(key, &document_id);
         }
     }
-    Ok(codes)
+    if let Some(old) = before {
+        index.delete(old);
+        spans.end(old, &document_id, ordinal);
+        codes.push(CodeChange::Remove(old));
+    }
+    Ok(())
 }
 
 /// Drop every derived structure of `key`, so its next load rebuilds it from the committed rows.

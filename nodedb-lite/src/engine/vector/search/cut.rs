@@ -43,8 +43,12 @@ type RankedDoc = (String, f32);
 pub(crate) async fn run_vector_search_at<S: StorageEngine>(
     vector_state: &Arc<VectorState<S>>,
     request: VectorSearchRequest<'_>,
-    at: i64,
+    mut at: i64,
 ) -> Result<Vec<SearchResult>, LiteError> {
+    if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+        pin.check_collection(request.collection)?;
+        at = at.min(pin.cut().ordinal);
+    }
     let VectorSearchRequest {
         index_key,
         collection,

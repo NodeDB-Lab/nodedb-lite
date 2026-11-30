@@ -16,6 +16,10 @@ use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
 use super::adapter::LitePhysicalFut;
+use hooks::{DropIndexHook, SetEmptyParamsHook, SetRebuiltParamsHook};
+
+#[path = "vector_index_hooks.rs"]
+mod hooks;
 
 /// Resolve a string metric name (from `SetParams::metric`) to `DistanceMetric`.
 fn parse_metric(s: &str) -> Result<DistanceMetric, LiteError> {
@@ -148,44 +152,29 @@ where
                         &candidate.spans,
                     )?;
                 prepared.ops.push(sidecar_delete);
-                vector_state.storage.batch_write(&prepared.ops).await?;
-                let mut indices = vector_state.hnsw_indices.lock_or_recover();
-                prepared.publish(&vector_state, &index_key);
-                vector_state
-                    .vector_id_map
-                    .lock_or_recover()
-                    .replace_index(&index_key, candidate.ids);
-                vector_state
-                    .node_spans
-                    .lock_or_recover()
-                    .replace_index(&index_key, candidate.spans);
-                indices.insert(index_key.clone(), index);
-                vector_state.evicted.lock_or_recover().remove(&index_key);
-                vector_state
-                    .codec_sidecars
-                    .lock_or_recover()
-                    .remove(&index_key);
-                vector_state
-                    .sidecar_revisions
-                    .lock_or_recover()
-                    .remove(&index_key);
-            } else {
+                let ops = std::mem::take(&mut prepared.ops);
+                let mut hook = SetRebuiltParamsHook::new(
+                    Arc::clone(&vector_state),
+                    index_key.clone(),
+                    prepared,
+                    index,
+                    candidate.ids,
+                    candidate.spans,
+                );
                 vector_state
                     .storage
-                    .batch_write(&[config.put_op(&index_key)?, sidecar_delete])
+                    .batch_write_published(&ops, &mut hook)
                     .await?;
-                config.publish(&vector_state, &index_key);
+                hook.drop_replaced();
+            } else {
+                let ops = [config.put_op(&index_key)?, sidecar_delete];
+                let mut hook =
+                    SetEmptyParamsHook::new(Arc::clone(&vector_state), index_key.clone(), config);
                 vector_state
-                    .codec_sidecars
-                    .lock_or_recover()
-                    .remove(&index_key);
-                vector_state
-                    .sidecar_revisions
-                    .lock_or_recover()
-                    .remove(&index_key);
-            }
-            if let Some(snapshots) = vector_state.snapshots.get() {
-                snapshots.bump_structural(index_key.collection());
+                    .storage
+                    .batch_write_published(&ops, &mut hook)
+                    .await?;
+                hook.drop_replaced();
             }
             Ok(QueryResult {
                 columns: vec![],
@@ -262,15 +251,6 @@ where
             None
         };
         let result = async {
-            let existed = vector_state
-                .hnsw_indices
-                .lock_or_recover()
-                .contains_key(&index_key)
-                || vector_state.evicted.lock_or_recover().contains(&index_key)
-                || vector_state
-                    .index_configs
-                    .lock_or_recover()
-                    .contains_key(&index_key);
             let mut ops = crate::engine::vector::durable::delete_collection_ops(
                 &*vector_state.storage,
                 &index_key,
@@ -299,7 +279,11 @@ where
                     key,
                 });
             }
-            vector_state.storage.batch_write(&ops).await?;
+            let mut hook = DropIndexHook::new(Arc::clone(&vector_state), index_key.clone());
+            vector_state
+                .storage
+                .batch_write_published(&ops, &mut hook)
+                .await?;
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(segments) = segments {
                 crate::engine::vector::segment_retire::drain_dropped(
@@ -308,44 +292,7 @@ where
                 )
                 .await?;
             }
-
-            vector_state
-                .hnsw_indices
-                .lock_or_recover()
-                .remove(&index_key);
-            vector_state.evicted.lock_or_recover().remove(&index_key);
-            vector_state
-                .cold_tombstones
-                .lock_or_recover()
-                .remove(&index_key);
-            vector_state.unloadable.lock_or_recover().remove(&index_key);
-            vector_state
-                .vector_id_map
-                .lock_or_recover()
-                .remove_index(&index_key);
-            vector_state
-                .node_spans
-                .lock_or_recover()
-                .forget_index(&index_key);
-            vector_state
-                .index_configs
-                .lock_or_recover()
-                .remove(&index_key);
-            vector_state
-                .graph_revisions
-                .lock_or_recover()
-                .remove(&index_key);
-            vector_state
-                .per_index_config
-                .lock_or_recover()
-                .remove(&index_key);
-            vector_state
-                .codec_sidecars
-                .lock_or_recover()
-                .remove(&index_key);
-            if existed && let Some(snapshots) = vector_state.snapshots.get() {
-                snapshots.bump_structural(index_key.collection());
-            }
+            let existed = hook.into_existed();
 
             tracing::info!(index_key = %index_key, existed, "vector index dropped");
             Ok(nodedb_types::result::QueryResult {

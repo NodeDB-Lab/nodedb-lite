@@ -11,6 +11,7 @@ use nodedb_vector::rerank::Ranked;
 
 use crate::engine::crdt::CrdtPublished;
 use crate::engine::vector::IndexIdMap;
+use crate::engine::vector::spans::IndexSpans;
 use crate::error::LiteError;
 
 use super::filter::{NativeFields, RowFields, search_fields};
@@ -19,6 +20,8 @@ use super::filter::{NativeFields, RowFields, search_fields};
 pub(super) struct Hydration<'a> {
     /// The searched index's node bindings.
     pub ids: Option<&'a IndexIdMap>,
+    /// Optional ended-node spans for resolving historical node bindings.
+    pub spans: Option<&'a IndexSpans>,
     pub crdt: &'a CrdtPublished,
     /// The stored rows of a strict or columnar collection.
     pub native: Option<&'a NativeFields>,
@@ -47,6 +50,7 @@ impl Hydration<'_> {
         let doc_id = self
             .ids
             .and_then(|ids| ids.doc_id(r.id))
+            .or_else(|| self.spans.and_then(|spans| spans.ended_doc(r.id)))
             .map_or_else(|| r.id.to_string(), str::to_owned);
 
         let needs_payload = !self.skip_payload_fetch || self.filter.is_some();

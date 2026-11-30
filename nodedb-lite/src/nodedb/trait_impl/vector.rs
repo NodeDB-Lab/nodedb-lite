@@ -74,7 +74,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         search: TraitVectorSearch<'_>,
     ) -> NodeDbResult<Vec<SearchResult>> {
         let witness = self.fts_state.commits.read_witness()?;
-        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+        let scoped = crate::storage::snapshot_scope::scoped_pin();
+        if let Some(pin) = &scoped {
             pin.check_collection(search.collection)?;
         }
 
@@ -89,9 +90,39 @@ impl<S: StorageEngine> NodeDbLite<S> {
         } = search;
         let prefilter = allowed_ids.map(|ids| {
             let id_map = self.vector_state.vector_id_map.lock_or_recover();
+            let spans = self.vector_state.node_spans.lock_or_recover();
+            let index_ids = id_map.index(index_key);
+            let index_spans = spans.index(index_key);
             let mut bm = roaring::RoaringBitmap::new();
-            if let Some(index_ids) = id_map.index(index_key) {
-                bm.extend(ids.iter().filter_map(|doc_id| index_ids.node(doc_id)));
+            match &scoped {
+                Some(pin) => {
+                    let sets = index_spans
+                        .map(|s| s.cut_sets(pin.cut().ordinal))
+                        .unwrap_or_default();
+                    if let Some(index_ids) = index_ids {
+                        for doc_id in ids {
+                            if let Some(node) = index_ids.node(doc_id)
+                                && !sets.hide.contains(node)
+                            {
+                                bm.insert(node);
+                            }
+                        }
+                    }
+                    if let Some(index_spans) = index_spans {
+                        for node in sets.revive.iter() {
+                            if let Some(doc_id) = index_spans.ended_doc(node)
+                                && ids.contains(doc_id)
+                            {
+                                bm.insert(node);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if let Some(index_ids) = index_ids {
+                        bm.extend(ids.iter().filter_map(|doc_id| index_ids.node(doc_id)));
+                    }
+                }
             }
             bm
         });

@@ -17,14 +17,17 @@ use crate::{
 };
 use nodedb_types::collection_config::VectorPrimaryConfig;
 use nodedb_vector::rerank::CodecName;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 pub(crate) struct PreparedVectorSource<S: StorageEngine> {
     pub(super) state: Arc<VectorState<S>>,
     pub(super) key: VectorIndexKey,
     pub(super) config: StoredVectorConfig,
-    pub(super) mutations: Vec<VectorSourceMutation>,
+    pub(super) mutations: VecDeque<VectorSourceMutation>,
+    pub(super) codes: Vec<super::publish::CodeChange>,
+    pub(super) nodes_before: Option<usize>,
+    pub(super) apply_error: Option<LiteError>,
     pub(super) writes: Vec<WriteOp>,
     pub(super) stamp: GraphStamp,
     pub(super) memory: PreparedMemory,
@@ -167,7 +170,10 @@ impl<S: StorageEngine> PreparedVectorSource<S> {
             state,
             key,
             config,
-            mutations,
+            mutations: mutations.into(),
+            codes: Vec::new(),
+            nodes_before: None,
+            apply_error: None,
             writes,
             stamp,
             memory,

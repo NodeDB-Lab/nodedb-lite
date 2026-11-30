@@ -31,6 +31,8 @@ pub use spans::{IndexSpans, VectorSpans};
 pub use state::{RestoredVectorState, VectorState};
 
 #[cfg(test)]
+mod snapshot_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 #[cfg(not(target_arch = "wasm32"))]

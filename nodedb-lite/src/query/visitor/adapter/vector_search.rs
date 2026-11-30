@@ -126,14 +126,53 @@ async fn index_prefilter_nodes<S: StorageEngine>(
     probe: &nodedb_types::value::Value,
 ) -> Result<roaring::RoaringBitmap, LiteError> {
     let matched = index_lookup(engine, collection, field, probe).await?;
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
     let ids = engine.vector_state.vector_id_map.lock_or_recover();
+    let spans = engine.vector_state.node_spans.lock_or_recover();
     let mut nodes = roaring::RoaringBitmap::new();
-    if let Some(index_ids) = ids.index(index_key) {
-        for row in &matched.rows {
-            if let Some(nodedb_types::value::Value::String(doc_id)) = row.first()
-                && let Some(node) = index_ids.node(doc_id)
-            {
-                nodes.insert(node);
+    match &scoped {
+        Some(pin) => {
+            pin.check_collection(collection)?;
+            let index_spans = spans.index(index_key);
+            let sets = index_spans
+                .map(|s| s.cut_sets(pin.cut().ordinal))
+                .unwrap_or_default();
+            let doc_set: HashSet<&str> = matched
+                .rows
+                .iter()
+                .filter_map(|row| match row.first() {
+                    Some(nodedb_types::value::Value::String(doc_id)) => Some(doc_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(index_ids) = ids.index(index_key) {
+                for &doc_id in &doc_set {
+                    if let Some(node) = index_ids.node(doc_id)
+                        && !sets.hide.contains(node)
+                    {
+                        nodes.insert(node);
+                    }
+                }
+            }
+            if let Some(index_spans) = index_spans {
+                for node in sets.revive.iter() {
+                    if let Some(doc_id) = index_spans.ended_doc(node)
+                        && doc_set.contains(doc_id)
+                    {
+                        nodes.insert(node);
+                    }
+                }
+            }
+        }
+        None => {
+            if let Some(index_ids) = ids.index(index_key) {
+                for row in &matched.rows {
+                    if let Some(nodedb_types::value::Value::String(doc_id)) = row.first()
+                        && let Some(node) = index_ids.node(doc_id)
+                    {
+                        nodes.insert(node);
+                    }
+                }
             }
         }
     }

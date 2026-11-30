@@ -133,13 +133,34 @@ pub(crate) async fn native_index_fields<S: StorageEngine>(
     if engine.strict.schema(collection).is_none() && engine.columnar.schema(collection)?.is_none() {
         return Ok(None);
     }
-    let ids: Vec<String> = engine
-        .vector_state
-        .vector_id_map
-        .lock_or_recover()
-        .index(key)
-        .map(|ids| ids.iter().map(|(id, _)| id.to_owned()).collect())
-        .unwrap_or_default();
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    if let Some(pin) = &scoped {
+        pin.check_collection(collection)?;
+    }
+    let ids: Vec<String> = {
+        let id_map = engine.vector_state.vector_id_map.lock_or_recover();
+        let spans = engine.vector_state.node_spans.lock_or_recover();
+        let mut seen = std::collections::HashSet::new();
+        let mut docs = Vec::new();
+        if let Some(index_ids) = id_map.index(key) {
+            for (id, _) in index_ids.iter() {
+                if seen.insert(id.to_owned()) {
+                    docs.push(id.to_owned());
+                }
+            }
+        }
+        if let (Some(pin), Some(index_spans)) = (&scoped, spans.index(key)) {
+            let sets = index_spans.cut_sets(pin.cut().ordinal);
+            for node in sets.revive.iter() {
+                if let Some(doc_id) = index_spans.ended_doc(node)
+                    && seen.insert(doc_id.to_owned())
+                {
+                    docs.push(doc_id.to_owned());
+                }
+            }
+        }
+        docs
+    };
     let Some(rows) = native_rows(engine, collection, &ids).await? else {
         return Ok(None);
     };

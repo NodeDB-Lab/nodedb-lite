@@ -15,6 +15,7 @@ use nodedb_types::value::Value;
 
 use crate::engine::crdt::CrdtPublished;
 use crate::engine::vector::IndexIdMap;
+use crate::engine::vector::spans::{CutSets, IndexSpans};
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
 
@@ -132,27 +133,45 @@ pub(crate) fn fields_match(fields: &HashMap<String, Value>, filter: &MetadataFil
 /// The nodes of one index whose rows satisfy `filter`. Vector-internal
 /// fields never take part in the match.
 ///
-/// `rows` reads each node's row, as [`search_fields`] does.
+/// `rows` reads each node's row, as [`search_fields`] does. When `cut_sets`
+/// is present, live nodes in `hide` are skipped and ended nodes in `revive`
+/// are admitted via `spans`.
 pub(super) fn allowed_nodes(
     ids: Option<&IndexIdMap>,
+    spans: Option<&IndexSpans>,
+    cut_sets: Option<&CutSets>,
     rows: RowSource<'_>,
     filter: &MetadataFilter,
     exclude_fields: &[&str],
 ) -> Result<roaring::RoaringBitmap, LiteError> {
     let mut allowed = roaring::RoaringBitmap::new();
-    let Some(ids) = ids else {
-        return Ok(allowed);
-    };
-    for (doc_id, node) in ids.iter() {
-        if let Some(fields) = search_fields(
+    let matches = |doc_id: &str| -> Result<bool, LiteError> {
+        Ok(search_fields(
             rows.crdt,
             rows.native,
             rows.collection,
             doc_id,
             exclude_fields,
-        )? && fields.matches(filter)
-        {
-            allowed.insert(node);
+        )?
+        .is_some_and(|fields| fields.matches(filter)))
+    };
+    if let Some(ids) = ids {
+        for (doc_id, node) in ids.iter() {
+            if cut_sets.is_some_and(|sets| sets.hide.contains(node)) {
+                continue;
+            }
+            if matches(doc_id)? {
+                allowed.insert(node);
+            }
+        }
+    }
+    if let (Some(sets), Some(spans)) = (cut_sets, spans) {
+        for node in sets.revive.iter() {
+            if let Some(doc_id) = spans.ended_doc(node)
+                && matches(doc_id)?
+            {
+                allowed.insert(node);
+            }
         }
     }
     Ok(allowed)

@@ -158,6 +158,10 @@ where
 
     // Capture the CRDT view before the absent-index shortcut so snapshot
     // expiry/invalidation is enforced uniformly.
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    if let Some(pin) = &scoped {
+        pin.check_collection(collection)?;
+    }
     let crdt_guard = crdt_view_for_collection(crdt, collection)?;
 
     // ── Resident HNSW: loaded from storage when cold or evicted ──────────────
@@ -181,6 +185,13 @@ where
     // Only this index's bindings: another index's node ids must never reach
     // this graph, whatever its key shares with this one.
     let ids = id_map.index(index_key);
+    let all_spans = vector_state.node_spans.lock_or_recover();
+    let spans = all_spans.index(index_key);
+    let cut_sets = scoped.as_ref().map(|pin| {
+        spans
+            .map(|s| s.cut_sets(pin.cut().ordinal))
+            .unwrap_or_default()
+    });
 
     // ── Fetch-k: scale by oversample, triple when post-filtering ─────────────
 
@@ -196,7 +207,7 @@ where
 
     // ── Coarse HNSW search ────────────────────────────────────────────────────
 
-    let searched = if let Some(f) = filter
+    let filtered_bitmap = if let Some(f) = filter
         && collection_size <= 10_000
     {
         let rows = RowSource {
@@ -204,29 +215,54 @@ where
             native: native_fields,
             collection,
         };
-        let mut allowed = allowed_nodes(ids, rows, f, exclude_fields)?;
+        let mut allowed = allowed_nodes(ids, spans, cut_sets.as_ref(), rows, f, exclude_fields)?;
         if let Some(pre) = prefilter_bitmap {
             allowed &= pre;
         }
         if allowed.is_empty() {
             return Ok(Vec::new());
         }
-        index.search_filtered(query, k, ef_search, &allowed)
+        Some(allowed)
+    } else {
+        None
+    };
+
+    let allow = if let Some(allowed) = &filtered_bitmap {
+        Some(allowed)
     } else if let Some(pre) = prefilter_bitmap {
         if pre.is_empty() {
             return Ok(Vec::new());
         }
-        index.search_filtered(query, k, ef_search, pre)
+        Some(pre)
     } else {
-        index.search(query, fetch_k, ef_search)
+        None
     };
-    let raw_results = searched.map_err(LiteError::from)?;
+
+    let raw_results = if let Some(sets) = &cut_sets {
+        let search_k = if allow.is_some() { k } else { fetch_k };
+        let admit = nodedb_vector::NodeFilter {
+            allow,
+            hide: Some(&sets.hide),
+            revive: Some(&sets.revive),
+        };
+        index
+            .search_admitting(query, search_k, ef_search, &admit, 0)
+            .map_err(LiteError::from)?
+    } else if let Some(allowed) = allow {
+        index
+            .search_filtered(query, k, ef_search, allowed)
+            .map_err(LiteError::from)?
+    } else {
+        index
+            .search(query, fetch_k, ef_search)
+            .map_err(LiteError::from)?
+    };
 
     // ── Shared rerank (FP32 exact distance, Matryoshka-truncation aware) ──────
 
     let candidates: Vec<Candidate> = raw_results
         .into_iter()
-        .filter(|r| !index.is_deleted(r.id))
+        .filter(|r| cut_sets.is_some() || !index.is_deleted(r.id))
         .map(|r| Candidate {
             id: r.id,
             index_distance: r.distance,
@@ -236,19 +272,33 @@ where
     // Look up codec sidecar for this index. If opts.quantization is Some(_)
     // but no sidecar exists, the pipeline returns RerankError::BadInput
     // ("no codec sidecar provided") — no need to duplicate the check here.
+    // Revived ended nodes are absent from the live sidecar, so score in FP32.
+    let revive_active = cut_sets
+        .as_ref()
+        .is_some_and(|sets| !sets.revive.is_empty());
     let sidecars = vector_state
         .codec_sidecars
         .lock()
         .map_err(|_| LiteError::LockPoisoned)?;
-    let sidecar = sidecars.get(index_key);
+    let exact_opts;
+    let (rerank_opts, sidecar) = if revive_active {
+        exact_opts = nodedb_types::VectorAnnOptions {
+            quantization: None,
+            ..opts.clone()
+        };
+        (&exact_opts, None)
+    } else {
+        (opts, sidecars.get(index_key))
+    };
 
     let ranked =
-        super::rerank::rank_candidates(index, candidates, query, metric, k, opts, sidecar)?;
+        super::rerank::rank_candidates(index, candidates, query, metric, k, rerank_opts, sidecar)?;
 
     // ── Hydrate metadata and apply post-filter ────────────────────────────────
 
     let hydration = Hydration {
         ids,
+        spans,
         crdt: &crdt_guard,
         native: native_fields,
         collection,
