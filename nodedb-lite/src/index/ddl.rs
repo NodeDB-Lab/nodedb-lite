@@ -125,23 +125,28 @@ impl IndexCatalog {
         registry: &CriticalCommits,
         name: &str,
     ) -> Result<Option<Arc<IndexDef>>, LiteError> {
-        self.apply_ddl(
-            storage,
-            registry,
-            |state| state.defs.get(name).cloned().into_iter().collect(),
-            |state, defs| {
-                let mut ops = Vec::new();
-                let mut dropped = None;
-                for def in defs {
-                    let (removed, written) =
-                        state.collecting(durable(def), |s| s.remove_def(&def.name));
-                    dropped = removed;
-                    ops.extend(written);
-                }
-                Ok((dropped, ops))
-            },
-        )
-        .await
+        let dropped = self
+            .apply_ddl(
+                storage,
+                registry,
+                |state| state.defs.get(name).cloned().into_iter().collect(),
+                |state, defs| {
+                    let mut ops = Vec::new();
+                    let mut dropped = None;
+                    for def in defs {
+                        let (removed, written) =
+                            state.collecting(durable(def), |s| s.remove_def(&def.name));
+                        dropped = removed;
+                        ops.extend(written);
+                    }
+                    Ok((dropped, ops))
+                },
+            )
+            .await?;
+        if let Some(def) = &dropped {
+            registry.snapshots.bump_structural(&def.collection);
+        }
+        Ok(dropped)
     }
 
     /// Remove the index named `name` from memory only: an install whose
@@ -230,7 +235,9 @@ impl IndexCatalog {
             value: def.encode()?,
         });
         write(storage, registry, ops).await?;
+        let collection = def.collection.clone();
         self.lock().sorted.insert(def.name.clone(), def);
+        registry.snapshots.bump_structural(&collection);
         Ok(result)
     }
 
@@ -249,6 +256,7 @@ impl IndexCatalog {
         let removal = self.sorted_removal(storage, vec![Arc::clone(&def)]).await?;
         write(storage, registry, removal.ops).await?;
         self.forget_sorted(&removal.names);
+        registry.snapshots.bump_structural(&def.collection);
         Ok(Some(def))
     }
 
@@ -262,32 +270,37 @@ impl IndexCatalog {
         collection: &str,
         engine: IndexEngine,
     ) -> Result<Vec<Arc<IndexDef>>, LiteError> {
-        self.apply_ddl(
-            storage,
-            registry,
-            |state| defs_of(state, collection),
-            |state, defs| {
-                let mut ops = Vec::new();
-                let mut moved = Vec::new();
-                for def in defs {
-                    let (_, cleared) = state.collecting(durable(def), |s| {
-                        s.clear_prefix(&def.entry_prefix());
-                    });
-                    ops.extend(cleared);
-                    let next = Arc::new(IndexDef {
-                        engine,
-                        ..(**def).clone()
-                    });
-                    let (put, declared) =
-                        state.collecting(durable(&next), |s| s.put_def(Arc::clone(&next)));
-                    put?;
-                    ops.extend(declared);
-                    moved.push(next);
-                }
-                Ok((moved, ops))
-            },
-        )
-        .await
+        let moved = self
+            .apply_ddl(
+                storage,
+                registry,
+                |state| defs_of(state, collection),
+                |state, defs| {
+                    let mut ops = Vec::new();
+                    let mut moved = Vec::new();
+                    for def in defs {
+                        let (_, cleared) = state.collecting(durable(def), |s| {
+                            s.clear_prefix(&def.entry_prefix());
+                        });
+                        ops.extend(cleared);
+                        let next = Arc::new(IndexDef {
+                            engine,
+                            ..(**def).clone()
+                        });
+                        let (put, declared) =
+                            state.collecting(durable(&next), |s| s.put_def(Arc::clone(&next)));
+                        put?;
+                        ops.extend(declared);
+                        moved.push(next);
+                    }
+                    Ok((moved, ops))
+                },
+            )
+            .await?;
+        if !moved.is_empty() {
+            registry.snapshots.bump_structural(collection);
+        }
+        Ok(moved)
     }
 }
 

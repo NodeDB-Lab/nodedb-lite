@@ -67,6 +67,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .manager
                 .lock_or_recover()
                 .publish_replacement(candidate)?;
+            self.fts_state
+                .commits
+                .snapshots
+                .bump_structural(&collection);
         }
         self.rebuild_columnar_text().await?;
         Ok(())
@@ -102,6 +106,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .manager
                 .lock_or_recover()
                 .publish_replacement(candidate)?;
+            self.fts_state
+                .commits
+                .snapshots
+                .bump_structural(&collection);
         }
         Ok(())
     }

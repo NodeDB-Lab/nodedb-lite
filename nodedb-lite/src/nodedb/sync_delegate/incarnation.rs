@@ -164,6 +164,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             )
             .map_err(NodeDbError::from)?;
             self.flush_admitted(guard.permit()).await?;
+            let logical = collection.strip_prefix("__edges__").unwrap_or(collection);
+            self.fts_state.commits.snapshots.bump_structural(logical);
             Ok(forgotten.mutation_ids.len())
         }
         .await;

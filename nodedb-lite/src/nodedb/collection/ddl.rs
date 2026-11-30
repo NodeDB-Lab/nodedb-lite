@@ -103,6 +103,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
         self.query_engine.forget_field_rules(name)?;
         self.query_engine.set_schema_version(name, 1);
+        self.fts_state.commits.snapshots.bump_structural(name);
         Ok(())
     }
 
@@ -168,6 +169,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
         self.query_engine.forget_field_rules(name)?;
         self.query_engine.set_schema_version(name, 1);
+        self.fts_state.commits.snapshots.bump_structural(name);
         Ok(())
     }
 
@@ -286,7 +288,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 /// engine building its catalog) can reuse the same scan-and-decode logic.
 pub(crate) async fn load_persisted_collection_metas<S: StorageEngine>(
     storage: &S,
-) -> NodeDbResult<std::collections::HashMap<String, CollectionMeta>> {
+) -> Result<std::collections::HashMap<String, CollectionMeta>, crate::error::LiteError> {
     let pairs = storage
         .scan_prefix(nodedb_types::Namespace::Meta, b"collection:")
         .await?;

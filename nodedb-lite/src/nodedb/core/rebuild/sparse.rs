@@ -21,14 +21,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// rebuilds in memory and writes no checkpoint.
     pub(crate) async fn rebuild_sparse_checkpoint(&self, access: StoreAccess) -> NodeDbResult<()> {
         let _permit = self.fts_state.admit_exclusive().await?;
-        self.rebuild_sparse_documents().await?;
+        let mut rebuilt = self.rebuild_sparse_documents().await?;
         if !crate::engine::sparse_vector::trust::is_complete(self.storage.as_ref()).await? {
             let rows =
                 crate::engine::sparse_vector::source::read_all(self.storage.as_ref()).await?;
+            for row in &rows {
+                let collection = row.key.collection();
+                if !rebuilt.contains(collection) {
+                    rebuilt.insert(collection.to_owned());
+                }
+            }
             self.sparse_state
                 .manager
                 .lock_or_recover()
                 .apply_sources(rows);
+        }
+        for collection in &rebuilt {
+            self.fts_state.commits.snapshots.bump_structural(collection);
         }
         if !access.persists() {
             return Ok(());
@@ -66,7 +75,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(())
     }
 
-    pub(super) async fn rebuild_sparse_documents(&self) -> Result<(), LiteError> {
+    pub(super) async fn rebuild_sparse_documents(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, LiteError> {
+        let mut rebuilt = std::collections::HashSet::new();
         let collections = self.crdt.lock_or_recover().collection_names();
         for collection in collections {
             if crate::nodedb::collection::is_reserved_collection(&collection)
@@ -74,6 +86,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             {
                 continue;
             }
+            rebuilt.insert(collection.clone());
             let mut cursor: Option<String> = None;
             loop {
                 let ids = self.crdt.lock_or_recover().live_ids_page(
@@ -103,6 +116,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
         for collection in self.list_bitemporal_collections().await? {
+            rebuilt.insert(collection.clone());
             let mut cursor: Option<Vec<u8>> = None;
             loop {
                 let page = current_document_page(
@@ -125,6 +139,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 cursor = Some(last_key);
             }
         }
-        Ok(())
+        Ok(rebuilt)
     }
 }

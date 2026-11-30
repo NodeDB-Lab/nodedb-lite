@@ -211,6 +211,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
             .register_collection(name);
+        self.fts_state.commits.snapshots.bump_structural(name);
 
         Ok(())
     }

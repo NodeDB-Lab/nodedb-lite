@@ -101,6 +101,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             declared_primary_key,
         )
         .await?;
+        self.fts_state.commits.snapshots.bump_structural(&name);
 
         Ok(QueryResult {
             columns: vec!["result".into()],

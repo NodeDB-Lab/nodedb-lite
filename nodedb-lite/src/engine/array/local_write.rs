@@ -73,6 +73,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
                 .await
                 .map_err(|e| unrecorded(name, "create", e))?;
         }
+        self.commits.snapshots.bump_structural(name);
         Ok(())
     }
 
@@ -93,6 +94,7 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
                 .await
                 .map_err(|e| unrecorded(name, "alter", e))?;
         }
+        self.commits.snapshots.bump_structural(name);
         Ok(())
     }
 
@@ -103,7 +105,9 @@ impl<S: StorageEngine> LocalArrayWriter<'_, S> {
             .lock()
             .await
             .delete_array(self.storage, name)
-            .await
+            .await?;
+        self.commits.snapshots.bump_structural(name);
+        Ok(())
     }
 
     /// Write `cells` into array `name` in order. Returns the cells written.

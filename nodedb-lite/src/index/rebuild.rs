@@ -90,20 +90,24 @@ pub(crate) async fn build_index<S: StorageEngine>(
     access: StoreAccess,
 ) -> Result<u64, LiteError> {
     registry.check_available()?;
-    match def.engine {
-        IndexEngine::Document => build_document_index(catalog, storage, registry, crdt, def).await,
+    let collection = def.collection.clone();
+    let built = match def.engine {
+        IndexEngine::Document => {
+            build_document_index(catalog, storage, registry, crdt, def).await?
+        }
         IndexEngine::Strict | IndexEngine::KeyValue => {
             // No row write may land between the row read and the install.
             let _ddl = catalog.admit_ddl(registry).await?;
             let rows = match def.engine {
-                IndexEngine::Strict => strict.rows_with_ids(&def.collection).await?,
-                _ => kv_index_rows(storage, &def.collection).await?,
+                IndexEngine::Strict => strict.rows_with_ids(&collection).await?,
+                _ => kv_index_rows(storage, &collection).await?,
             };
             registry.check_available()?;
             let name = def.name.clone();
             let fresh = catalog.def_named(&name).is_none();
             let (built, ops) = catalog.install(def, rows)?;
             if !access.persists() {
+                registry.snapshots.bump_structural(&collection);
                 return Ok(built);
             }
             if let Err(e) = storage.batch_write(&ops).await {
@@ -113,9 +117,11 @@ pub(crate) async fn build_index<S: StorageEngine>(
                 }
                 return Err(e);
             }
-            Ok(built)
+            built
         }
-    }
+    };
+    registry.snapshots.bump_structural(&collection);
+    Ok(built)
 }
 
 async fn build_document_index<S: StorageEngine>(

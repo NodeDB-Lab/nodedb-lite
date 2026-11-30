@@ -151,6 +151,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         self.register_columnar_collection(source_name);
         self.set_schema_version(source_name, 1);
+        self.fts_state
+            .commits
+            .snapshots
+            .bump_structural(source_name);
 
         let converted = rows.len() as u64;
         Ok(QueryResult {

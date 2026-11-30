@@ -31,6 +31,11 @@ impl<S: StorageEngine> VectorCompaction<S> {
             ops.push(job.sidecar.clone());
         }
         storage.batch_write(&ops).await?;
+        if let Some(snapshots) = self.state.snapshots.get() {
+            for job in &self.jobs {
+                snapshots.bump_structural(job.key.collection());
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ext) = storage.as_vector_segment_ext() {
             for job in &self.jobs {

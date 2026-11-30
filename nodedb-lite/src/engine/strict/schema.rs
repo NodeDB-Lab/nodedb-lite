@@ -80,7 +80,14 @@ impl<S: StorageEngine> StrictEngine<S> {
             });
         }
         guard.insert(name.to_string(), new_state);
+        self.bump_structural(name);
         Ok(())
+    }
+
+    fn bump_structural(&self, name: &str) {
+        if let Some(text) = self.text.get() {
+            text.commits.snapshots.bump_structural(name);
+        }
     }
 
     /// Drop a strict collection and all its rows. Its indexes stay: the
@@ -89,7 +96,9 @@ impl<S: StorageEngine> StrictEngine<S> {
     pub async fn drop_collection(&self, name: &str) -> Result<(), LiteError> {
         let ops = self.drop_ops(name).await?;
         self.storage.batch_write(&ops).await?;
-        self.forget_collection(name)
+        self.forget_collection(name)?;
+        self.bump_structural(name);
+        Ok(())
     }
 
     /// The storage writes that drop `name`: its rows, its schema, and its
@@ -239,6 +248,8 @@ impl<S: StorageEngine> StrictEngine<S> {
             .write()
             .map_err(|_| LiteError::LockPoisoned)?;
         guard.insert(name.to_string(), Arc::new(new_state));
+        drop(guard);
+        self.bump_structural(name);
 
         Ok(())
     }
@@ -318,6 +329,9 @@ impl<S: StorageEngine> StrictEngine<S> {
             }
         }
 
+        if rewritten > 0 {
+            self.bump_structural(name);
+        }
         Ok(rewritten)
     }
 }

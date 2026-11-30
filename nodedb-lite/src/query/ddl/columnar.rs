@@ -94,6 +94,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             declared_primary_key,
         )
         .await?;
+        self.fts_state.commits.snapshots.bump_structural(name);
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -114,7 +115,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         name: &str,
     ) -> Result<QueryResult, LiteError> {
         let guard = self.fts_state.admit_mutation().await?;
-        let result = async {
+        let result: Result<(), LiteError> = async {
             let mut sparse = crate::engine::sparse_vector::clear::PreparedSparseClear::prepare(
                 &self.sparse_state,
                 self.storage.as_ref(),
@@ -125,7 +126,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             self.columnar
                 .drop_collection_with(name, writes, sparse, Some(guard.permit()))
                 .await?;
-            self.remove_engine_collection_meta(name).await
+            self.remove_engine_collection_meta(name).await?;
+            self.fts_state.commits.snapshots.bump_structural(name);
+            Ok(())
         }
         .await;
         guard.finish(result)?;

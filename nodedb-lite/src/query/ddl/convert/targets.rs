@@ -277,6 +277,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let mut commit = commit.with_publication(vec![
             AnyPublication::new(sparse),
             AnyPublication::new(vector_sources),
+            AnyPublication::new(crate::storage::snapshot::StructuralEpochBump::new(
+                &self.fts_state.commits.snapshots,
+                name,
+            )),
         ]);
         match strict_rows {
             BlockStrict::Changed(changed) => commit.absorb_source(*changed)?,

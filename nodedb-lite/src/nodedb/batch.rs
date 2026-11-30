@@ -143,6 +143,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             csr.compact().map_err(|e| {
                 NodeDbError::storage(format!("graph csr compact failed for '{name}': {e}"))
             })?;
+            self.fts_state.commits.snapshots.bump_structural(name);
         }
         Ok(())
     }

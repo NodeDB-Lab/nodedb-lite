@@ -20,6 +20,7 @@ use super::state::ColumnarEngine;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::snapshot::StructuralEpochBump;
 use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
 
 /// The staged catalog removal of one columnar collection, for a batch the
@@ -142,6 +143,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 candidate,
                 _catalog: catalog_lease,
                 _collection: Some(collection_lease),
+                structural_bump: StructuralEpochBump::new(&self.commits.snapshots, name),
             },
             segments: DroppedSegments {
                 collection: name.to_owned(),

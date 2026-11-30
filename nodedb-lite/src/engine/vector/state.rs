@@ -98,6 +98,8 @@ pub struct VectorState<S: StorageEngine> {
     /// The strict engine a search at a cut reads strict row bodies from.
     /// Set once, when the query engine is built.
     pub(crate) strict: OnceLock<Arc<StrictEngine<S>>>,
+    /// The store's snapshot core, set once when the query engine is built.
+    pub(crate) snapshots: OnceLock<Arc<crate::storage::snapshot::SnapshotCore>>,
 }
 
 /// Restored state for [`VectorState::from_restored`].
@@ -137,6 +139,7 @@ impl<S: StorageEngine> VectorState<S> {
             cold_tombstones: Mutex::new(HashMap::new()),
             memory,
             strict: OnceLock::new(),
+            snapshots: OnceLock::new(),
         }
     }
 
@@ -144,6 +147,11 @@ impl<S: StorageEngine> VectorState<S> {
     /// the first engine.
     pub fn set_strict_engine(&self, strict: Arc<StrictEngine<S>>) {
         let _ = self.strict.set(strict);
+    }
+
+    /// Attach `snapshots` so vector compactions and index DDL record structural changes.
+    pub fn set_snapshots(&self, snapshots: Arc<crate::storage::snapshot::SnapshotCore>) {
+        let _ = self.snapshots.set(snapshots);
     }
 
     pub fn from_restored(restored: RestoredVectorState<S>) -> Self {
@@ -182,6 +190,7 @@ impl<S: StorageEngine> VectorState<S> {
             cold_tombstones: Mutex::new(HashMap::new()),
             memory: restored.memory,
             strict: OnceLock::new(),
+            snapshots: OnceLock::new(),
         }
     }
 }

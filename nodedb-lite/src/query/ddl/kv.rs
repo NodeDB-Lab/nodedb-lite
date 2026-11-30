@@ -97,6 +97,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
         self.forget_field_rules(name)?;
         self.set_schema_version(name, 1);
+        self.fts_state.commits.snapshots.bump_structural(name);
 
         let ttl_info = match &config.ttl {
             Some(nodedb_types::KvTtlPolicy::FixedDuration { duration_ms }) => {

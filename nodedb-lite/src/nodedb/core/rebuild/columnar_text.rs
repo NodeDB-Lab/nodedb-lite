@@ -37,6 +37,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     TextStamp::UNVERSIONED,
                 )?;
             }
+            self.fts_state
+                .commits
+                .snapshots
+                .bump_structural(&collection);
         }
         Ok(())
     }

@@ -35,6 +35,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let rows = crate::engine::spatial::source::read_all(self.storage.as_ref()).await?;
         let crdt = self.crdt.lock_or_recover();
         let collections = crdt.collection_names();
+        let mut rebuilt = std::collections::HashSet::new();
         let mut spatial = self.spatial.lock_or_recover();
         spatial.clear_all();
         for row in &rows {
@@ -46,6 +47,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 &crs,
                 row.ordinal,
             )?;
+            if !rebuilt.contains(row.collection.as_str()) {
+                rebuilt.insert(row.collection.clone());
+            }
         }
 
         for collection in &collections {
@@ -53,6 +57,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 continue;
             }
             let ids = crdt.list_ids(collection);
+            let mut collection_rebuilt = false;
             for id in &ids {
                 let Some(loro_val) = crdt.read(collection, id) else {
                     continue;
@@ -70,17 +75,32 @@ impl<S: StorageEngine> NodeDbLite<S> {
                             }
                             None => Ok(()),
                         });
-                    if let Err(e) = indexed {
-                        tracing::warn!(
-                            collection = %collection,
-                            field = %field,
-                            doc_id = %id,
-                            error = %e,
-                            "spatial rebuild: stored geometry not indexable"
-                        );
+                    match indexed {
+                        Ok(()) => {
+                            collection_rebuilt = true;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                collection = %collection,
+                                field = %field,
+                                doc_id = %id,
+                                error = %e,
+                                "spatial rebuild: stored geometry not indexable"
+                            );
+                        }
                     }
                 }
             }
+            if collection_rebuilt && !rebuilt.contains(collection.as_str()) {
+                rebuilt.insert(collection.clone());
+            }
+        }
+        drop(spatial);
+        for collection in rebuilt {
+            self.fts_state
+                .commits
+                .snapshots
+                .bump_structural(&collection);
         }
         Ok(())
     }

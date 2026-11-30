@@ -108,6 +108,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         });
         let retired = self.compact_candidate(collection, &mut prepared).await?;
         let compacted = retired.len() as u64;
+        if purged > 0 || !retired.is_empty() {
+            prepared.set_structural_bump(crate::storage::snapshot::StructuralEpochBump::new(
+                &self.commits.snapshots,
+                collection,
+            ));
+        }
         let _retirement_lease = prepared.retain_lease();
         self.commit_prepared(collection, prepared, &[]).await?;
         for blob_id in retired {
@@ -212,6 +218,12 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             erased = erased.saturating_add(u64::try_from(doomed.len()).unwrap_or(u64::MAX));
         }
         state.dirty = true;
+        if erased > 0 {
+            prepared.set_structural_bump(crate::storage::snapshot::StructuralEpochBump::new(
+                &self.commits.snapshots,
+                collection,
+            ));
+        }
         let _retirement_lease = prepared.retain_lease();
         self.commit_prepared(collection, prepared, &[]).await?;
         for blob_id in retired {

@@ -196,7 +196,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 sparse,
                 (
                     vector_sources,
-                    (spatial, ForgetStrictCollection::new(&self.strict, name)),
+                    (
+                        spatial,
+                        (
+                            ForgetStrictCollection::new(&self.strict, name),
+                            crate::storage::snapshot::StructuralEpochBump::new(
+                                &self.fts_state.commits.snapshots,
+                                name,
+                            ),
+                        ),
+                    ),
                 ),
             ))
             .execute()

@@ -194,6 +194,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         let column = parse_column_def(col_def_raw)?;
         self.strict.alter_add_column(table_name, column).await?;
+        self.fts_state.commits.snapshots.bump_structural(table_name);
         Ok(alter_ok("strict", table_name))
     }
 
@@ -274,6 +275,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             persist_collection_meta(&*self.storage, table_name, &meta).await?;
             self.set_schema_version(table_name, meta.descriptor_version);
             self.forget_field_rules(table_name)?;
+            self.fts_state.commits.snapshots.bump_structural(table_name);
             Ok(alter_ok("kv", table_name))
         }
         .await;
@@ -331,6 +333,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             persist_collection_meta(&*self.storage, table_name, &meta).await?;
             self.forget_field_rules(table_name)?;
             self.set_schema_version(table_name, meta.descriptor_version);
+            self.fts_state.commits.snapshots.bump_structural(table_name);
             Ok(alter_ok("document", table_name))
         }
         .await;

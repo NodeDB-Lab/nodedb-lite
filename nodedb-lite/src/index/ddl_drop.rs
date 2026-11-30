@@ -18,7 +18,7 @@ use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::publish_hook::{CommitId, PublishHook};
 use crate::storage::publish_notes::PublishNotes;
-use crate::storage::snapshot::OrdinalDraws;
+use crate::storage::snapshot::{OrdinalDraws, SnapshotCore};
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::catalog::IndexDef;
@@ -49,6 +49,7 @@ struct CollectionDrop<'a, P: PreparedSourcePublication> {
     sorted: Vec<String>,
     publication: Option<P>,
     notes: PublishNotes,
+    snapshots: Arc<SnapshotCore>,
     /// The ordinals the drop's admission drew. `None` for a drop no admission stamps.
     draws: Option<Arc<OrdinalDraws>>,
     ran: bool,
@@ -67,6 +68,7 @@ impl<P: PreparedSourcePublication> PublishHook for CollectionDrop<'_, P> {
         if let Some(publication) = self.publication.take() {
             self.notes.extend(publication.expose(commit));
         }
+        self.snapshots.bump_structural(self.collection);
         self.ran = true;
     }
 
@@ -129,6 +131,7 @@ impl IndexCatalog {
             sorted,
             publication: Some(publication),
             notes: PublishNotes::new(),
+            snapshots: Arc::clone(&registry.snapshots),
             draws,
             ran: false,
         };
@@ -174,6 +177,7 @@ impl IndexCatalog {
                 collection: collection.to_owned(),
                 defs: staged.defs,
                 sorted: staged.sorted,
+                snapshots: Arc::clone(&registry.snapshots),
             },
         ))
     }
@@ -257,6 +261,7 @@ pub(crate) struct PreparedIndexDrop {
     collection: String,
     defs: Vec<Arc<IndexDef>>,
     sorted: Vec<String>,
+    snapshots: Arc<SnapshotCore>,
 }
 
 impl PreparedSourcePublication for PreparedIndexDrop {
@@ -264,6 +269,7 @@ impl PreparedSourcePublication for PreparedIndexDrop {
         let mut notes = PublishNotes::new();
         self.catalog
             .publish_drop(&self.collection, &self.defs, &self.sorted, &mut notes);
+        self.snapshots.bump_structural(&self.collection);
         notes
     }
 

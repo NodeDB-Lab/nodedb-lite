@@ -128,6 +128,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         persist_collection_meta(&*self.storage, collection, meta).await?;
         self.forget_field_rules(collection)?;
         self.set_schema_version(collection, meta.descriptor_version);
+        self.fts_state.commits.snapshots.bump_structural(collection);
         Ok(())
     }
 

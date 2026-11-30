@@ -11,6 +11,7 @@ use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
+use crate::storage::snapshot::StructuralEpochBump;
 use crate::storage::source_commit::{OwnedPreparedSource, PreparedSourcePublication};
 use nodedb_columnar::mutation::MutationEngine;
 use nodedb_types::Namespace;
@@ -133,6 +134,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 candidate,
                 _catalog: Arc::clone(&catalog_lease),
                 _collection: None,
+                structural_bump: StructuralEpochBump::new(&self.commits.snapshots, name),
             },
             #[cfg(not(target_arch = "wasm32"))]
             queues: Vec::new(),
@@ -206,6 +208,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             detail: e.to_string(),
         })?;
 
+        prepared.set_structural_bump(StructuralEpochBump::new(&self.commits.snapshots, name));
         self.commit_prepared_with_writes(
             name,
             prepared,
@@ -268,16 +271,18 @@ pub(crate) struct PreparedCatalog {
     pub(super) candidate: CollectionMap,
     pub(super) _catalog: Arc<OwnedMutexGuard<()>>,
     pub(super) _collection: Option<OwnedMutexGuard<()>>,
+    pub(super) structural_bump: StructuralEpochBump,
 }
 
 impl PreparedSourcePublication for PreparedCatalog {
     /// The replaced catalog and both leases drop after the gate.
-    fn expose(self, _commit: CommitId) -> PublishNotes {
+    fn expose(self, commit: CommitId) -> PublishNotes {
         let Self {
             live,
             candidate,
             _catalog: catalog,
             _collection: collection,
+            structural_bump,
         } = self;
         let replaced = {
             let mut live = match live.write() {
@@ -287,6 +292,7 @@ impl PreparedSourcePublication for PreparedCatalog {
             std::mem::replace(&mut *live, candidate)
         };
         let mut notes = PublishNotes::new();
+        notes.extend(structural_bump.expose(commit));
         notes.defer_drop((replaced, catalog, collection));
         notes
     }

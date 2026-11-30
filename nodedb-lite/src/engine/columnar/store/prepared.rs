@@ -58,6 +58,9 @@ pub(crate) struct PreparedColumnarMutation {
     _lease: Arc<OwnedMutexGuard<()>>,
     /// The write admission the mutation commits under. `None` for a commit no text admission covers.
     admission: Option<TextMutationPermit>,
+    /// Bumps the collection's structural epoch inside `at_publish` when the
+    /// commit performs compaction, purge, erasure, or schema alteration.
+    structural_bump: Option<crate::storage::snapshot::StructuralEpochBump>,
 }
 
 impl<S: StorageEngine> ColumnarEngine<S> {
@@ -114,6 +117,7 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             live,
             _lease: Arc::new(lease),
             admission: None,
+            structural_bump: None,
         })
     }
 
@@ -275,7 +279,15 @@ impl PreparedColumnarMutation {
             live: Arc::clone(&self.live),
             _lease: Arc::clone(&self._lease),
             admission: self.admission.clone(),
+            structural_bump: self.structural_bump.clone(),
         })
+    }
+
+    pub(super) fn set_structural_bump(
+        &mut self,
+        bump: crate::storage::snapshot::StructuralEpochBump,
+    ) {
+        self.structural_bump = Some(bump);
     }
 
     /// Commit this candidate under `permit`. The commit task holds the
@@ -326,7 +338,7 @@ impl PreparedColumnarMutation {
 
 impl PreparedSourcePublication for PreparedColumnarMutation {
     /// The replaced live state, the effects and the lease drop after the gate.
-    fn expose(self, _commit: CommitId) -> PublishNotes {
+    fn expose(self, commit: CommitId) -> PublishNotes {
         let Self {
             effects,
             mut candidate,
@@ -334,6 +346,7 @@ impl PreparedSourcePublication for PreparedColumnarMutation {
             live,
             _lease: lease,
             admission,
+            structural_bump,
         } = self;
         candidate.dirty = false;
         let replaced = {
@@ -344,6 +357,9 @@ impl PreparedSourcePublication for PreparedColumnarMutation {
             std::mem::replace(&mut *live, candidate)
         };
         let mut notes = PublishNotes::new();
+        if let Some(bump) = structural_bump {
+            notes.extend(bump.expose(commit));
+        }
         notes.defer_drop((replaced, effects, lease, admission));
         notes
     }

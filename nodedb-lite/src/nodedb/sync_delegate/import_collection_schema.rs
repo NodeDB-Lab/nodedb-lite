@@ -77,6 +77,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .await?;
                 self.query_engine.forget_field_rules(name)?;
                 self.query_engine.set_schema_version(name, version);
+                self.fts_state.commits.snapshots.bump_structural(name);
                 return Ok(());
             }
 
@@ -146,6 +147,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.storage.batch_write(&writes).await?;
             self.query_engine.forget_field_rules(name)?;
             self.query_engine.set_schema_version(name, version);
+            self.fts_state.commits.snapshots.bump_structural(name);
             Ok(())
         }
         .await;

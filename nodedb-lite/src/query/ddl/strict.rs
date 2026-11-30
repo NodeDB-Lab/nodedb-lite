@@ -31,6 +31,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         // Register the new collection in the query engine.
         self.register_strict_collection(name);
+        self.fts_state.commits.snapshots.bump_structural(name);
 
         Ok(QueryResult {
             columns: vec!["result".into()],

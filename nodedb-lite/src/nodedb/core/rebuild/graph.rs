@@ -178,6 +178,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let stored = crate::engine::graph::node_labels::read_all(self.storage.as_ref()).await?;
         let mut csr_map = self.csr.lock_or_recover();
         crate::engine::graph::node_labels::install(&mut csr_map, stored, &memory)?;
+        for name in csr_map.keys() {
+            self.fts_state.commits.snapshots.bump_structural(name);
+        }
         Ok(())
     }
 }
