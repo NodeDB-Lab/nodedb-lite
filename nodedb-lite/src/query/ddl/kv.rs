@@ -23,6 +23,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             });
         }
         let schema = parse_strict_schema(sql, false)?;
+        if let Some(column) = schema.columns.iter().find(|c| c.generated_expr.is_some()) {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "KV collection '{name}' does not support generated column '{}'",
+                    column.name
+                ),
+            });
+        }
 
         // Validate: exactly one PRIMARY KEY column required.
         let pk_columns: Vec<_> = schema.columns.iter().filter(|c| c.primary_key).collect();

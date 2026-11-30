@@ -6,6 +6,11 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
+use super::column_lex::{
+    contains_keyword_pair, find_any_keyword_outside, find_generated_span, find_keyword_outside,
+    parse_default_expr, validate_generated_trailing, walk_outside_quotes,
+};
+
 /// Parse `CREATE COLLECTION <name> (<col_defs>) WITH storage = 'strict'`.
 ///
 /// Column definitions: `name TYPE [NOT NULL] [PRIMARY KEY] [DEFAULT expr], ...`
@@ -39,8 +44,10 @@ fn strict_schema(
         StrictSchema::new_bitemporal(columns)
     } else {
         StrictSchema::new(columns)
-    };
-    schema.map_err(|error| LiteError::Query(error.to_string()))
+    }
+    .map_err(|error| LiteError::Query(error.to_string()))?;
+    crate::query::generated_columns::GeneratedColumns::from_columns(&schema.columns)?;
+    Ok(schema)
 }
 
 fn parse_create_columns(
@@ -73,33 +80,30 @@ fn parse_create_columns(
 pub(super) fn parse_columns(
     sql: &str,
 ) -> Result<Vec<nodedb_types::columnar::ColumnDef>, LiteError> {
-    // Extract column definitions between parentheses.
-    let paren_start = sql.find('(').ok_or(LiteError::Query(
-        "expected column definitions in parentheses".into(),
-    ))?;
-
-    // Find the matching closing paren (handle nested parens for VECTOR(dim)).
-    let sql_bytes = sql.as_bytes();
-    let mut depth = 0;
-    let mut paren_end = None;
-    for (i, &b) in sql_bytes.iter().enumerate().skip(paren_start) {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    paren_end = Some(i);
-                    break;
-                }
-            }
-            _ => {}
+    // Extract column definitions between parentheses outside single-quoted literals.
+    let paren_start = walk_outside_quotes(sql, |i, b, _| {
+        if b == b'(' {
+            std::ops::ControlFlow::Break(i)
+        } else {
+            std::ops::ControlFlow::Continue(())
         }
-    }
-    let paren_end = paren_end.ok_or(LiteError::Query("unmatched parenthesis".into()))?;
+    })
+    .ok_or_else(|| LiteError::Query("expected column definitions in parentheses".into()))?;
+
+    // Find the matching closing paren (handle nested parens and '...' literals with '' escapes).
+    let rel_end = walk_outside_quotes(&sql[paren_start..], |i, b, depth| {
+        if b == b')' && *depth == 1 {
+            std::ops::ControlFlow::Break(i)
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+    .ok_or_else(|| LiteError::Query("unmatched parenthesis".into()))?;
+    let paren_end = paren_start + rel_end;
 
     let col_defs_str = &sql[paren_start + 1..paren_end];
 
-    // Split by comma, but respect parentheses inside type names like VECTOR(768).
+    // Split by comma, respecting parentheses and single-quoted string literals.
     let col_parts = split_top_level_commas(col_defs_str);
 
     let mut columns = Vec::new();
@@ -115,48 +119,49 @@ pub(super) fn parse_columns(
     Ok(columns)
 }
 
-/// Split a string by commas at the top level (not inside parentheses).
+/// Split a string by commas at the top level (outside parentheses and single-quoted literals).
 pub(crate) fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    let mut depth = 0;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
+    let mut start = 0usize;
+    walk_outside_quotes(s, |i, b, depth| {
+        if b == b',' && *depth == 0 {
+            parts.push(&s[start..i]);
+            start = i + 1;
         }
-    }
+        std::ops::ControlFlow::Continue(())
+    });
     if start < s.len() {
         parts.push(&s[start..]);
     }
     parts
 }
 
-/// Parse a single column definition: `name TYPE [NOT NULL] [PRIMARY KEY] [DEFAULT expr]`
+/// Parse a single column definition:
+/// `name TYPE [NOT NULL] [PRIMARY KEY] [DEFAULT expr] [GENERATED [ALWAYS] AS (expr) [STORED | VIRTUAL]]`
 pub(crate) fn parse_column_def(s: &str) -> Result<nodedb_types::columnar::ColumnDef, LiteError> {
     use nodedb_types::columnar::{ColumnDef, ColumnType};
+    use std::borrow::Cow;
 
-    let upper = s.to_uppercase();
-    let tokens: Vec<&str> = s.split_whitespace().collect();
-
-    if tokens.len() < 2 {
+    let trimmed = s.trim();
+    let Some(first_ws) = trimmed.find(char::is_whitespace) else {
+        return Err(LiteError::Query(format!(
+            "column definition requires at least name and type, got: '{s}'"
+        )));
+    };
+    let name = trimmed[..first_ws].to_lowercase();
+    let after_name = trimmed[first_ws..].trim_start();
+    if after_name.is_empty() {
         return Err(LiteError::Query(format!(
             "column definition requires at least name and type, got: '{s}'"
         )));
     }
 
-    let name = tokens[0].to_lowercase();
-
-    // Find the type — may span multiple tokens for VECTOR(dim).
-    // Rejoin everything after the name until we hit a keyword.
-    let after_name = s.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
-    let type_end = find_keyword_start(&after_name);
-    let type_str = after_name[..type_end].trim();
+    // Find the type — may span multiple tokens for VECTOR(dim) or DOUBLE PRECISION.
+    let type_end = find_keyword_start(after_name);
+    let type_str = after_name[..type_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
 
     let column_type: ColumnType =
         type_str
@@ -165,31 +170,63 @@ pub(crate) fn parse_column_def(s: &str) -> Result<nodedb_types::columnar::Column
                 LiteError::Query(e.to_string())
             })?;
 
-    let is_not_null = upper.contains("NOT NULL");
-    let is_pk = upper.contains("PRIMARY KEY");
-    let nullable = !is_not_null && !is_pk;
-
-    // Parse DEFAULT value.
-    let default = if let Some(pos) = upper.find("DEFAULT ") {
-        let after_default = s[pos + 8..].trim();
-        // Take until next keyword or end.
-        let end = find_keyword_start(after_default);
-        let expr = after_default[..end].trim();
-        if expr.is_empty() {
-            None
+    let suffix = after_name[type_end..].trim_start();
+    let (generated_clause, stripped) =
+        if let Some(gen_pos) = find_keyword_outside(suffix, "GENERATED") {
+            let gen_tail = &suffix[gen_pos..];
+            let clause = nodedb_sql::ddl_ast::collection_type::parse_generated_clause(gen_tail)
+                .map_err(|e| LiteError::Query(e.to_string()))?
+                .ok_or_else(|| {
+                    LiteError::Query(format!("malformed GENERATED clause in column '{name}'"))
+                })?;
+            let span_len = find_generated_span(gen_tail)?;
+            let before = &suffix[..gen_pos];
+            if find_any_keyword_outside(before, &["STORED", "VIRTUAL"]).is_some() {
+                return Err(LiteError::Query(format!(
+                    "STORED/VIRTUAL must follow the GENERATED expression in column '{name}'"
+                )));
+            }
+            let trailing = gen_tail[span_len..].trim();
+            validate_generated_trailing(trailing)?;
+            (Some(clause), Cow::Owned(format!("{before} {trailing}")))
         } else {
-            Some(expr.to_string())
-        }
-    } else {
-        None
-    };
+            if find_any_keyword_outside(suffix, &["STORED", "VIRTUAL"]).is_some() {
+                return Err(LiteError::Query(format!(
+                    "STORED/VIRTUAL requires a GENERATED clause in column '{name}'"
+                )));
+            }
+            (None, Cow::Borrowed(suffix))
+        };
 
+    let is_not_null = contains_keyword_pair(&stripped, "NOT", "NULL");
+    let is_pk = contains_keyword_pair(&stripped, "PRIMARY", "KEY");
+    let has_default = find_keyword_outside(&stripped, "DEFAULT").is_some();
+    let default = parse_default_expr(&stripped, find_keyword_start);
+
+    if let Some(clause) = generated_clause {
+        if is_pk {
+            return Err(LiteError::Query(format!(
+                "generated column '{name}' cannot be PRIMARY KEY"
+            )));
+        }
+        if has_default {
+            return Err(LiteError::Query(format!(
+                "generated column '{name}' cannot have a DEFAULT value"
+            )));
+        }
+        let mut col = ColumnDef::nullable(name, column_type).with_declared_width(&type_str);
+        col.generated_expr = Some(clause.expr_json);
+        col.generated_deps = clause.deps;
+        return Ok(col);
+    }
+
+    let nullable = !is_not_null && !is_pk;
     let base = if nullable {
         ColumnDef::nullable(name, column_type)
     } else {
         ColumnDef::required(name, column_type)
     };
-    let mut col = base.with_declared_width(type_str);
+    let mut col = base.with_declared_width(&type_str);
 
     if is_pk {
         col = col.with_primary_key();
@@ -202,25 +239,21 @@ pub(crate) fn parse_column_def(s: &str) -> Result<nodedb_types::columnar::Column
 }
 
 /// Find the start position of the first SQL keyword in a column definition suffix.
-/// Matches at word boundaries (start of string or preceded by whitespace).
+/// Matches at word boundaries outside single-quoted literals and parentheses.
 pub(crate) fn find_keyword_start(s: &str) -> usize {
-    let upper = s.to_uppercase();
-    let keywords = ["NOT", "NULL", "PRIMARY", "DEFAULT"];
-    let mut earliest = s.len();
-    for kw in &keywords {
-        if let Some(pos) = upper.find(kw) {
-            // Ensure word boundary: at start or preceded by whitespace.
-            let at_boundary = pos == 0
-                || upper
-                    .as_bytes()
-                    .get(pos - 1)
-                    .is_some_and(|b| b.is_ascii_whitespace());
-            if at_boundary && pos < earliest {
-                earliest = pos;
-            }
-        }
-    }
-    earliest
+    find_any_keyword_outside(
+        s,
+        &[
+            "NOT",
+            "NULL",
+            "PRIMARY",
+            "DEFAULT",
+            "GENERATED",
+            "STORED",
+            "VIRTUAL",
+        ],
+    )
+    .unwrap_or(s.len())
 }
 
 /// Build a DESCRIBE result for a strict collection.

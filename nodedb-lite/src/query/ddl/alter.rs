@@ -18,10 +18,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let upper = sql.to_uppercase();
 
         // Extract table name: word after ALTER TABLE.
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        let table_name = parts
-            .get(2)
-            .ok_or(LiteError::Query("ALTER TABLE requires a table name".into()))?
+        let table_name = sql
+            .split_whitespace()
+            .nth(2)
+            .ok_or_else(|| LiteError::Query("ALTER TABLE requires a table name".into()))?
             .to_lowercase();
         crate::nodedb::collection::check_user_collection(&table_name)?;
 
@@ -30,7 +30,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .find("ADD COLUMN ")
             .map(|p| p + 11)
             .or_else(|| upper.find("ADD ").map(|p| p + 4))
-            .ok_or(LiteError::Query("expected ADD [COLUMN]".into()))?;
+            .ok_or_else(|| LiteError::Query("expected ADD [COLUMN]".into()))?;
 
         let col_def_str = sql[add_pos..].trim();
         let column = parse_column_def(col_def_str)?;
@@ -49,6 +49,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
 
         if self.columnar.schema(&table_name)?.is_some() {
+            if column.generated_expr.is_some() {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "ALTER TABLE ADD COLUMN with GENERATED ALWAYS AS is not supported on columnar collection '{table_name}'"
+                    ),
+                });
+            }
             self.columnar.alter_add_column(&table_name, column).await?;
             return Ok(QueryResult {
                 columns: vec!["result".into()],

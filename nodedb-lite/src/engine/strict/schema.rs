@@ -207,6 +207,7 @@ impl<S: StorageEngine> StrictEngine<S> {
         let old_col_count = new_schema.columns.len();
         new_schema.columns.push(column);
         new_schema.version = new_schema.version.saturating_add(1);
+        crate::query::generated_columns::GeneratedColumns::from_columns(&new_schema.columns)?;
 
         // Build the new CollectionState with version_column_counts carrying
         // history forward.

@@ -172,3 +172,117 @@ fn parse_column_vector_type() {
     assert_eq!(col.column_type, ColumnType::Vector(768));
     assert!(!col.nullable);
 }
+
+// -- Generated column parser tests --
+
+#[test]
+fn parse_generated_column_variants() {
+    for def in [
+        "twice INT GENERATED ALWAYS AS (n * 2) STORED",
+        "twice INT GENERATED ALWAYS AS (n * 2) VIRTUAL",
+        "twice INT GENERATED ALWAYS AS (n * 2)",
+        "twice INT GENERATED AS (n * 2)",
+        "twice INT GENERATED ALWAYS AS (n * 2) NOT NULL",
+        "twice INT GENERATED ALWAYS AS (n * 2) STORED NOT NULL",
+    ] {
+        let col = parse_column_def(def).expect(def);
+        assert_eq!(col.name, "twice", "{def}");
+        assert_eq!(col.column_type, ColumnType::Int64, "{def}");
+        assert!(col.nullable, "{def}");
+        assert!(col.generated_expr.is_some(), "{def}");
+        assert_eq!(col.generated_deps, vec!["n".to_string()], "{def}");
+        assert!(col.default.is_none(), "{def}");
+        assert!(!col.primary_key, "{def}");
+    }
+}
+
+#[test]
+fn parse_generated_is_not_null_and_quoted_commas_parens() {
+    let col =
+        parse_column_def("has_x BOOL GENERATED ALWAYS AS (x IS NOT NULL)").expect("is not null");
+    assert_eq!(col.column_type, ColumnType::Bool);
+    assert!(col.nullable);
+    assert!(col.generated_expr.is_some());
+    assert_eq!(col.generated_deps, vec!["x".to_string()]);
+
+    let plain_gen = parse_column_def("generated TEXT NOT NULL").expect("column named generated");
+    assert_eq!(plain_gen.name, "generated");
+    assert!(!plain_gen.nullable);
+    assert!(plain_gen.generated_expr.is_none());
+
+    let quoted_gen = parse_column_def("note TEXT DEFAULT 'GENERATED ALWAYS AS (1)'")
+        .expect("quoted generated text in default");
+    assert!(quoted_gen.generated_expr.is_none());
+    assert_eq!(
+        quoted_gen.default.as_deref(),
+        Some("'GENERATED ALWAYS AS (1)'")
+    );
+
+    let sql = "CREATE COLLECTION items (
+        id BIGINT PRIMARY KEY,
+        note TEXT DEFAULT 'a, (b), ''NOT NULL''',
+        full_text TEXT GENERATED ALWAYS AS (concat(note, ',', 'ok'))
+    ) WITH storage = 'strict'";
+    let (_, schema) = parse_strict_create_sql(sql).expect("create with quoted commas/parens");
+    assert_eq!(schema.columns.len(), 3);
+    assert!(schema.columns[1].nullable);
+    assert_eq!(
+        schema.columns[1].default.as_deref(),
+        Some("'a, (b), ''NOT NULL'''")
+    );
+    assert!(schema.columns[2].generated_expr.is_some());
+    assert_eq!(schema.columns[2].generated_deps, vec!["note".to_string()]);
+}
+
+#[test]
+fn parse_generated_malformed_and_conflicting_rejected() {
+    for bad in [
+        "bad INT GENERATED",
+        "bad INT GENERATED ALWAYS",
+        "bad INT GENERATED ALWAYS AS",
+        "bad INT GENERATED ALWAYS AS ()",
+        "bad INT GENERATED ALWAYS AS (n +)",
+        "bad INT GENERATED ALWAYS AS (n * 2) garbage",
+        "bad INT GENERATED ALWAYS AS (n * 2) STORED VIRTUAL",
+        "bad INT GENERATED ALWAYS AS (n * 2) NOT",
+        "bad INT STORED",
+        "bad INT GENERATED ALWAYS AS (n * 2) PRIMARY KEY",
+        "bad INT PRIMARY KEY GENERATED ALWAYS AS (n * 2)",
+        "bad INT DEFAULT 0 GENERATED ALWAYS AS (n * 2)",
+        "bad INT GENERATED ALWAYS AS (n * 2) DEFAULT 0",
+    ] {
+        assert!(parse_column_def(bad).is_err(), "expected error for: {bad}");
+    }
+}
+
+#[test]
+fn strict_create_rejects_unknown_dep_and_cycle_accepts_out_of_order() {
+    let unknown_dep = "CREATE COLLECTION bad_dep (
+        id BIGINT PRIMARY KEY,
+        g INT GENERATED ALWAYS AS (missing + 1)
+    ) WITH storage = 'strict'";
+    assert!(parse_strict_create_sql(unknown_dep).is_err());
+
+    let self_cycle = "CREATE COLLECTION self_cyc (
+        id BIGINT PRIMARY KEY,
+        a INT GENERATED ALWAYS AS (a + 1)
+    ) WITH storage = 'strict'";
+    assert!(parse_strict_create_sql(self_cycle).is_err());
+
+    let cycle = "CREATE COLLECTION cyc (
+        id BIGINT PRIMARY KEY,
+        a INT GENERATED ALWAYS AS (b + 1),
+        b INT GENERATED ALWAYS AS (a + 1)
+    ) WITH storage = 'strict'";
+    assert!(parse_strict_create_sql(cycle).is_err());
+
+    let out_of_order = "CREATE COLLECTION chain (
+        id BIGINT PRIMARY KEY,
+        quad INT GENERATED ALWAYS AS (twice * 2),
+        twice INT GENERATED ALWAYS AS (id * 2)
+    ) WITH storage = 'strict'";
+    let (_, schema) = parse_strict_create_sql(out_of_order).expect("out-of-order valid chain");
+    assert_eq!(schema.columns.len(), 3);
+    assert!(schema.columns[1].generated_expr.is_some());
+    assert!(schema.columns[2].generated_expr.is_some());
+}

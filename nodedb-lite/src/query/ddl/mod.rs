@@ -1,6 +1,7 @@
 //! DDL statement interception and dispatch for the Lite query engine.
 
 pub mod alter;
+mod column_lex;
 pub mod columnar;
 mod composite_key;
 pub mod continuous_agg;
