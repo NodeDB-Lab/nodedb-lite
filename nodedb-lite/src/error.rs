@@ -99,6 +99,16 @@ pub enum LiteError {
     #[error("unsupported: {detail}")]
     Unsupported { detail: String },
 
+    /// A DDL operation attempted to create or add an object that already
+    /// exists. Maps to `ALREADY_EXISTS`, SQLSTATE `42P07`.
+    #[error("{detail}")]
+    AlreadyExists { detail: String },
+
+    /// An invariant violation or missing internal metadata prevented completing
+    /// the request. Maps to `INTERNAL`, SQLSTATE `XX000`.
+    #[error("internal error: {detail}")]
+    Internal { detail: String },
+
     /// The OPFS worker bridge failed to start or encountered an IPC error.
     ///
     /// This variant is produced when `PagedbStorage::open_opfs` cannot spawn

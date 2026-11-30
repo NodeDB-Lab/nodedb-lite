@@ -127,11 +127,42 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
             LiteError::Unsupported { detail } => {
                 NodeDbError::from_wire(ErrorCode::SQL_NOT_ENABLED, detail)
             }
+            LiteError::AlreadyExists { detail } => {
+                NodeDbError::from_wire(ErrorCode::ALREADY_EXISTS, detail)
+            }
+            LiteError::Internal { detail } => NodeDbError::internal(detail),
             e @ (LiteError::TextIndexMissing { .. } | LiteError::FtsQueryInvalid { .. }) => {
                 NodeDbError::bad_request(e)
             }
             e if is_corruption(&e) => NodeDbError::segment_corrupted(e.to_string()),
             e => NodeDbError::storage(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_types::error::{ErrorCode, NodeDbError};
+
+    use crate::error::LiteError;
+
+    #[test]
+    fn already_exists_and_internal_keep_their_wire_codes() {
+        let dup: NodeDbError = LiteError::AlreadyExists {
+            detail: "column 'x' already exists in 't'".into(),
+        }
+        .into();
+        assert_eq!(dup.code(), ErrorCode::ALREADY_EXISTS, "{dup}");
+        assert!(dup.message().contains("already exists"), "{dup}");
+
+        let internal: NodeDbError = LiteError::Internal {
+            detail: "strict schema 's' missing".into(),
+        }
+        .into();
+        assert_eq!(internal.code(), ErrorCode::INTERNAL, "{internal}");
+        assert!(
+            internal.message().contains("strict schema 's' missing"),
+            "{internal}"
+        );
     }
 }
