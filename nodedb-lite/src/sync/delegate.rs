@@ -458,6 +458,10 @@ pub trait SyncDelegate:
         &self,
         name: &str,
     ) -> Option<crate::nodedb::collection::CollectionMeta>;
+    /// Current `descriptor_version` per collection for schema re-announce detection.
+    fn collection_schema_versions(&self) -> std::collections::HashMap<String, u64> {
+        std::collections::HashMap::new()
+    }
 
     // ── Collection incarnation ──────────────────────────────────────────────
 

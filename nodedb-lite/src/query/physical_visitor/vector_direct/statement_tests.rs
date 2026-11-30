@@ -316,6 +316,7 @@ async fn declared_select_and_returning_share_typed_rows_and_column_order() {
         descriptor_json: Some(sonic_rs::to_string(&descriptor).expect("descriptor")),
         bitemporal: false,
         crdt: false,
+        descriptor_version: 1,
     };
     engine
         .storage

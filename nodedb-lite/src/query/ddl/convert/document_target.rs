@@ -201,6 +201,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             ))
             .execute()
             .await?;
+        self.remove_schema_version(name);
         self.forget_field_rules(name)?;
         Ok(stamp)
     }

@@ -128,6 +128,9 @@ async fn declared_columns_persist_across_a_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("schemaless_fields.db");
 
+    let mut expected_after_insert = declared_fields();
+    expected_after_insert.push(("extra".to_string(), "any".to_string()));
+
     {
         let db = open(&path).await;
         exec(
@@ -138,19 +141,23 @@ async fn declared_columns_persist_across_a_reopen() {
             ),
         )
         .await;
+        assert_eq!(stored_fields(&db, NAME).await, Some(declared_fields()));
         exec(
             &db,
             &format!("INSERT INTO {NAME} (id, n, extra) VALUES ('r1', 5, 7)"),
         )
         .await;
-        assert_eq!(stored_fields(&db, NAME).await, Some(declared_fields()));
+        assert_eq!(
+            stored_fields(&db, NAME).await,
+            Some(expected_after_insert.clone())
+        );
         assert_declared_types_hold(&db).await;
         db.flush().await.expect("flush");
         db.shutdown().await;
     }
 
     let db = open(&path).await;
-    assert_eq!(stored_fields(&db, NAME).await, Some(declared_fields()));
+    assert_eq!(stored_fields(&db, NAME).await, Some(expected_after_insert));
     assert_declared_types_hold(&db).await;
     db.shutdown().await;
 }

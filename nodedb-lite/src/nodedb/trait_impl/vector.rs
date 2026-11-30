@@ -383,6 +383,7 @@ mod tests {
             descriptor_json: Some(sonic_rs::to_string(&descriptor).expect("descriptor json")),
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         };
         db.storage
             .put(

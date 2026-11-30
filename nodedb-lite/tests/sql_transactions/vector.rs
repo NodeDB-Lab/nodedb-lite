@@ -199,6 +199,7 @@ async fn open_vector_primary(path: &Path) -> Arc<NodeDbLite<PagedbStorageDefault
         descriptor_json: Some(sonic_rs::to_string(&descriptor).expect("descriptor json")),
         bitemporal: false,
         crdt: false,
+        descriptor_version: 1,
     };
     storage
         .put(

@@ -271,6 +271,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             BlockStrict::Unchanged(row_lock) => commit.retained_guards.push(Box::new(row_lock)),
         }
         commit.execute().await?;
+        self.remove_schema_version(name);
         self.forget_field_rules(name)?;
         Ok(LandedRows { ids, ordinal })
     }

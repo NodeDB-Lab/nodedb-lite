@@ -619,6 +619,7 @@ async fn collection_schema_announced_before_first_delta_and_deduped() {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         },
     );
     // Never acknowledged, so the collection still has pending work on every

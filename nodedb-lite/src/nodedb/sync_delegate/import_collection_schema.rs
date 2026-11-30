@@ -84,6 +84,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let descriptor_json = sonic_rs::to_string(descriptor)
                 .map_err(|e| NodeDbError::serialization("json", e))?;
 
+            let version = descriptor.descriptor_version.max(1);
             let meta = CollectionMeta {
                 name: name.to_string(),
                 collection_type: descriptor.collection_type.as_str().to_string(),
@@ -93,6 +94,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 descriptor_json: Some(descriptor_json),
                 bitemporal: descriptor.bitemporal,
                 crdt: descriptor.crdt,
+                descriptor_version: version,
             };
             let bytes =
                 sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
@@ -110,6 +112,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
             self.storage.batch_write(&writes).await?;
             self.query_engine.forget_field_rules(name)?;
+            self.query_engine.set_schema_version(name, version);
             Ok(())
         }
         .await;

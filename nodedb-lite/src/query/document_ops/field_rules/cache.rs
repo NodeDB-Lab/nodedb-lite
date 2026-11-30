@@ -73,7 +73,7 @@ impl FieldRulesCache {
         generation: u64,
         rules: SchemalessFieldRules,
     ) -> Result<Arc<SchemalessFieldRules>, LiteError> {
-        let rules = if rules.is_empty() && !rules.crdt() {
+        let rules = if rules.is_empty() && !rules.crdt() && !rules.schemaless_inferable() {
             Arc::clone(&self.empty)
         } else {
             Arc::new(rules)
@@ -109,11 +109,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         let generation = self.field_rule_cache.generation()?;
         let meta = read_meta(&*self.storage, collection).await?;
-        self.field_rule_cache.store(
-            collection,
-            generation,
-            SchemalessFieldRules::compile(meta.as_ref())?,
-        )
+        let compiled = self.compile_rules(collection, meta.as_ref())?;
+        self.field_rule_cache
+            .store(collection, generation, compiled)
     }
 
     /// [`Self::field_rules`] for a caller that read `meta` itself, after
@@ -127,8 +125,26 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if let Some(rules) = self.field_rule_cache.get(collection)? {
             return Ok(rules);
         }
+        let compiled = self.compile_rules(collection, meta)?;
         self.field_rule_cache
-            .store(collection, generation, SchemalessFieldRules::compile(meta)?)
+            .store(collection, generation, compiled)
+    }
+
+    fn compile_rules(
+        &self,
+        collection: &str,
+        meta: Option<&CollectionMeta>,
+    ) -> Result<SchemalessFieldRules, LiteError> {
+        match meta {
+            Some(meta) => SchemalessFieldRules::compile(Some(meta)),
+            None if !crate::nodedb::collection::is_reserved_collection(collection)
+                && self.strict.schema(collection).is_none()
+                && self.columnar.schema(collection)?.is_none() =>
+            {
+                Ok(SchemalessFieldRules::implicit(collection))
+            }
+            None => Ok(SchemalessFieldRules::empty()),
+        }
     }
 
     /// The generation a caller reads collection metadata under, before it
@@ -144,7 +160,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 }
 
 /// The stored metadata of `collection`, `None` when it has none.
-async fn read_meta<S: StorageEngine>(
+pub(super) async fn read_meta<S: StorageEngine>(
     storage: &S,
     collection: &str,
 ) -> Result<Option<CollectionMeta>, LiteError> {
@@ -180,6 +196,22 @@ mod tests {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
+        };
+        SchemalessFieldRules::compile(Some(&meta)).expect("compile")
+    }
+
+    fn non_schemaless(kind: &str) -> SchemalessFieldRules {
+        let meta = CollectionMeta {
+            name: "c".into(),
+            collection_type: kind.into(),
+            created_at_ms: 0,
+            fields: vec![("k".into(), "TEXT PRIMARY KEY".into())],
+            config_json: None,
+            descriptor_json: None,
+            bitemporal: false,
+            crdt: false,
+            descriptor_version: 1,
         };
         SchemalessFieldRules::compile(Some(&meta)).expect("compile")
     }
@@ -212,16 +244,29 @@ mod tests {
         assert!(cache.get("c").expect("get").is_none());
     }
 
-    /// Every collection with no declared column shares one empty rule set.
+    /// Non-schemaless collections with no field rules share one empty rule set,
+    /// while inferable schemaless collections keep distinct `known_fields`.
     #[test]
-    fn undeclared_collections_share_the_empty_rules() {
+    fn non_schemaless_collections_share_the_empty_rules() {
         let cache = FieldRulesCache::default();
         let generation = cache.generation().expect("generation");
+        let k1 = cache
+            .store("k1", generation, non_schemaless("kv"))
+            .expect("store");
+        let k2 = cache
+            .store("k2", generation, non_schemaless("kv"))
+            .expect("store");
+        assert!(Arc::ptr_eq(&k1, &k2));
+        assert!(Arc::ptr_eq(&k1, &cache.empty));
+
         let a = cache.store("a", generation, declared(&[])).expect("store");
         let b = cache
             .store("b", generation, declared(&[("t", "TEXT")]))
             .expect("store");
-        assert!(Arc::ptr_eq(&a, &b));
-        assert!(Arc::ptr_eq(&a, &cache.empty));
+        assert!(a.schemaless_inferable());
+        assert!(b.schemaless_inferable());
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(b.known_fields().contains("t"));
+        assert!(!a.known_fields().contains("t"));
     }
 }

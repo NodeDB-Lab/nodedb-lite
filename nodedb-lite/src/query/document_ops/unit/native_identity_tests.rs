@@ -56,6 +56,7 @@ async fn declared_custom_key_row_upsert_keeps_scalar_and_text_hydration_on_one_i
         descriptor_json: Some(sonic_rs::to_string(&descriptor).expect("descriptor")),
         bitemporal: false,
         crdt: true,
+        descriptor_version: 1,
     };
     db.storage
         .put(

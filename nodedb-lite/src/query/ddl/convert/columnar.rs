@@ -150,6 +150,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         )?;
 
         self.register_columnar_collection(source_name);
+        self.set_schema_version(source_name, 1);
 
         let converted = rows.len() as u64;
         Ok(QueryResult {

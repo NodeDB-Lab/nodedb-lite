@@ -132,6 +132,7 @@ mod tests {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         };
         SchemalessFieldRules::compile(Some(&meta)).expect("compile")
     }

@@ -219,3 +219,47 @@ async fn queued_writers_receive_the_receipt_fence_without_waiting_for_shutdown()
         .await
         .expect("fenced shutdown");
 }
+
+#[tokio::test]
+async fn doc_upsert_infers_any_fields_and_bumps_descriptor_version() {
+    let engine = crate::query::engine::test_engine().await;
+    engine
+        .execute_sql("CREATE COLLECTION docs WITH (crdt=true)")
+        .await
+        .expect("create");
+    write(
+        &engine,
+        Route::Direct,
+        "d1",
+        Some((r#"{"tag":"alpha"}"#, false)),
+    )
+    .await
+    .expect("upsert 1");
+    let raw = engine
+        .storage
+        .get(Namespace::Meta, b"collection:docs")
+        .await
+        .expect("meta read")
+        .expect("meta bytes");
+    let meta: crate::nodedb::CollectionMeta = sonic_rs::from_slice(&raw).expect("decode meta");
+    assert_eq!(meta.fields, vec![("tag".to_owned(), "any".to_owned())]);
+    assert_eq!(meta.descriptor_version, 2);
+
+    // Repeat write with existing field does not bump descriptor_version.
+    write(
+        &engine,
+        Route::Physical,
+        "d1",
+        Some((r#"{"tag":"beta"}"#, true)),
+    )
+    .await
+    .expect("upsert 2");
+    let raw2 = engine
+        .storage
+        .get(Namespace::Meta, b"collection:docs")
+        .await
+        .expect("meta read")
+        .expect("meta bytes");
+    let meta2: crate::nodedb::CollectionMeta = sonic_rs::from_slice(&raw2).expect("decode meta");
+    assert_eq!(meta2.descriptor_version, 2);
+}

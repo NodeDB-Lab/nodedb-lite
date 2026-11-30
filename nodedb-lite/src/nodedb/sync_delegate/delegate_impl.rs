@@ -454,6 +454,9 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
     ) -> Option<crate::nodedb::collection::CollectionMeta> {
         super::producer_state::get_collection_meta_impl(self, name).await
     }
+    fn collection_schema_versions(&self) -> std::collections::HashMap<String, u64> {
+        self.query_engine.snapshot_schema_versions()
+    }
 
     async fn load_collection_incarnations(&self) -> std::collections::HashMap<String, Hlc> {
         super::incarnation::load_incarnations_impl(self).await

@@ -1,6 +1,6 @@
 //! COPY FROM: NDJSON and CSV file import into collections.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use nodedb_types::Value;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
@@ -10,7 +10,9 @@ use super::super::convert::loro_fields;
 use super::reserved::check_user_collection;
 use crate::engine::crdt::engine::{CrdtField, CrdtUnitWrite};
 use crate::error::LiteError;
-use crate::query::document_ops::field_rules::{FieldScope, PreparedFields, apply_field_rules};
+use crate::query::document_ops::field_rules::{
+    FieldScope, PreparedFields, apply_field_rules, new_inferred_names,
+};
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
@@ -27,6 +29,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let result = async {
             let rules = self.query_engine.field_rules(collection).await?;
             let mut docs: Vec<(String, PreparedFields<'static>)> = Vec::new();
+            let mut inferred_set = BTreeSet::new();
             for line in ndjson.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -42,16 +45,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .unwrap_or_else(nodedb_types::id_gen::uuid_v7);
 
                 let fields = json_fields(obj);
-                docs.push((
-                    id,
-                    apply_field_rules(
-                        &rules,
-                        None,
-                        fields,
-                        FieldScope::Document,
-                        &self.query_engine.crs_context(),
-                    )?,
-                ));
+                let prepared = apply_field_rules(
+                    &rules,
+                    None,
+                    fields,
+                    FieldScope::Document,
+                    &self.query_engine.crs_context(),
+                )?;
+                inferred_set.extend(new_inferred_names(&rules, &prepared));
+                docs.push((id, prepared));
             }
 
             let count = docs.len() as u64;
@@ -69,11 +71,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // history versions and derived entries. A replaced row keeps its
             // valid interval. The live documents change only after the commit.
             let ids: Vec<&str> = rows.iter().map(|&(id, _)| id).collect();
-            HistoryWrite::commit_keeping_intervals(
+            let inferred: Vec<String> = inferred_set.into_iter().collect();
+            HistoryWrite::commit_keeping_intervals_with_inferred(
                 &self.query_engine,
                 guard.permit(),
                 collection,
                 &ids,
+                inferred,
                 |history, crdt| history.apply(crdt, collection, &rows),
             )
             .await?;

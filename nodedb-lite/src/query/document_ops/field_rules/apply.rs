@@ -112,20 +112,22 @@ pub(crate) fn apply_field_rules_ref<'a>(
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Judge the whole document `fields` of a write to `collection` by the
-    /// collection's rules.
+    /// collection's rules and return newly inferred field names.
     pub(crate) async fn prepare_document(
         &self,
         collection: &str,
         fields: HashMap<String, Value>,
-    ) -> Result<PreparedFields<'static>, LiteError> {
+    ) -> Result<(PreparedFields<'static>, Vec<String>), LiteError> {
         let rules = self.field_rules(collection).await?;
-        apply_field_rules(
+        let prepared = apply_field_rules(
             &rules,
             None,
             fields,
             FieldScope::Document,
             &self.crs_context(),
-        )
+        )?;
+        let inferred = super::infer::new_inferred_names(&rules, &prepared);
+        Ok((prepared, inferred))
     }
 
     /// [`Self::prepare_document`] for a borrowed field set.
@@ -133,15 +135,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         collection: &str,
         fields: &'a HashMap<String, Value>,
-    ) -> Result<PreparedFields<'a>, LiteError> {
+    ) -> Result<(PreparedFields<'a>, Vec<String>), LiteError> {
         let rules = self.field_rules(collection).await?;
-        apply_field_rules_ref(
+        let prepared = apply_field_rules_ref(
             &rules,
             None,
             fields,
             FieldScope::Document,
             &self.crs_context(),
-        )
+        )?;
+        let inferred = super::infer::new_inferred_names(&rules, &prepared);
+        Ok((prepared, inferred))
     }
 }
 
@@ -199,6 +203,7 @@ mod tests {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         };
         SchemalessFieldRules::compile(Some(&meta)).expect("compile")
     }

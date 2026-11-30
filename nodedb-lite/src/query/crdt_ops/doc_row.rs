@@ -26,7 +26,9 @@ use nodedb_types::result::QueryResult;
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_fields;
-use crate::query::document_ops::field_rules::{FieldScope, apply_field_rules_ref};
+use crate::query::document_ops::field_rules::{
+    FieldScope, apply_field_rules_ref, new_inferred_names,
+};
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::policy::native_public_row;
 use crate::query::document_ops::returning::project_rows;
@@ -137,6 +139,7 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         _ => None,
     };
     let prepared = apply_field_rules_ref(&rules, prior, fields, scope, &engine.crs_context())?;
+    let inferred = new_inferred_names(&rules, &prepared);
     let field_refs = loro_fields(&prepared)?;
     let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
     let named = valid_times
@@ -160,7 +163,7 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         &engine.crs_context(),
     )?;
     history
-        .record_rows(engine, collection, valid_times.intervals())
+        .record_rows_with_inferred(engine, collection, valid_times.intervals(), inferred)
         .await?;
     Ok(result)
 }

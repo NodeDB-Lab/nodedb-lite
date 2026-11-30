@@ -356,35 +356,6 @@ impl HistoryWrite {
         self.record_intervals(engine, collection, ALL_TIME).await
     }
 
-    /// Record a write whose every live version is valid over
-    /// `[valid_from_ms, valid_until_ms)`. A row only a vector merge staged
-    /// keeps its stored interval.
-    pub(crate) async fn record_with_valid_time<S: StorageEngine>(
-        &mut self,
-        engine: &LiteQueryEngine<S>,
-        collection: &str,
-        valid_from_ms: i64,
-        valid_until_ms: i64,
-    ) -> Result<(), LiteError> {
-        let intervals = VersionIntervals::Uniform {
-            from_ms: valid_from_ms,
-            until_ms: valid_until_ms,
-        };
-        self.record_intervals(engine, collection, intervals).await
-    }
-
-    /// Record a local write. Each live row's version takes the interval
-    /// `resolved` gives it. A collection without history records no version.
-    pub(crate) async fn record_rows<S: StorageEngine>(
-        &mut self,
-        engine: &LiteQueryEngine<S>,
-        collection: &str,
-        resolved: &RowIntervals,
-    ) -> Result<(), LiteError> {
-        self.record_intervals(engine, collection, VersionIntervals::PerRow(resolved))
-            .await
-    }
-
     /// Record a remote change from Origin, a peer, or a rejected delta, or a
     /// local import. Each live row's version takes the interval `named`
     /// gives it. A row

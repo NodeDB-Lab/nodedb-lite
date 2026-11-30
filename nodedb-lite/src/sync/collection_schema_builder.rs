@@ -70,7 +70,7 @@ pub(crate) fn descriptor_from_meta(
         vector_primary: None,
         partition_strategy,
         declared_primary_key,
-        descriptor_version: 1,
+        descriptor_version: meta.descriptor_version.max(1),
         added_columns: Vec::new(),
     })
 }
@@ -170,6 +170,7 @@ mod tests {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         }
     }
 
@@ -274,5 +275,19 @@ mod tests {
     fn unrecognized_type_is_none() {
         let meta = base_meta("bogus");
         assert!(descriptor_from_meta(&meta, 1).is_none());
+    }
+
+    #[test]
+    fn synthesized_descriptor_carries_descriptor_version() {
+        let mut meta = base_meta("document");
+        meta.descriptor_version = 0;
+        let clamped = descriptor_from_meta(&meta, 1).expect("document should synthesize");
+        assert_eq!(clamped.descriptor_version, 1);
+
+        meta.descriptor_version = 4;
+        meta.fields = vec![("tag".into(), "any".into())];
+        let bumped = descriptor_from_meta(&meta, 1).expect("document should synthesize");
+        assert_eq!(bumped.descriptor_version, 4);
+        assert_eq!(bumped.fields, vec![("tag".into(), "any".into())]);
     }
 }

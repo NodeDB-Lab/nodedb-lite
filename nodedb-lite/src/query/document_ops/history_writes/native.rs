@@ -117,6 +117,30 @@ impl HistoryWrite {
     where
         S: StorageEngine,
     {
+        Self::commit_keeping_intervals_with_inferred(
+            engine,
+            permit,
+            collection,
+            ids,
+            Vec::new(),
+            stage,
+        )
+        .await
+    }
+
+    /// Run `stage` in one durable commit with each row keeping its stored
+    /// valid interval, bundling any newly inferred schemaless fields.
+    pub(crate) async fn commit_keeping_intervals_with_inferred<S, T>(
+        engine: &LiteQueryEngine<S>,
+        permit: &TextMutationPermit,
+        collection: &str,
+        ids: &[&str],
+        inferred: Vec<String>,
+        stage: impl FnOnce(&mut Self, &mut CrdtEngine) -> Result<T, LiteError>,
+    ) -> Result<T, LiteError>
+    where
+        S: StorageEngine,
+    {
         let mut history = Self::begin(engine, permit, collection).await?;
         let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
         for id in ids {
@@ -129,7 +153,7 @@ impl HistoryWrite {
             stage(&mut history, &mut crdt)?
         };
         history
-            .record_rows(engine, collection, valid_times.intervals())
+            .record_rows_with_inferred(engine, collection, valid_times.intervals(), inferred)
             .await?;
         Ok(staged)
     }

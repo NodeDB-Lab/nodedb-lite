@@ -16,7 +16,9 @@ use crate::storage::engine::StorageEngine;
 
 use nodedb_physical::physical_plan::{UpdateValue, ValidTimeChange};
 
-use super::super::field_rules::{FieldScope, SchemalessFieldRules, apply_field_rules};
+use super::super::field_rules::{
+    FieldScope, SchemalessFieldRules, apply_field_rules, new_inferred_names,
+};
 use super::super::history_writes::HistoryWrite;
 use super::super::policy::{DocumentWritePolicy, native_public_row};
 use super::super::returning::prepare_result;
@@ -46,6 +48,7 @@ pub(super) async fn execute<S: StorageEngine>(
         let BlockState {
             history,
             valid_times,
+            inferred_fields,
             ..
         } = &mut *state;
         let history = history.as_mut().ok_or_else(|| LiteError::Corrupted {
@@ -66,6 +69,12 @@ pub(super) async fn execute<S: StorageEngine>(
             policy,
         )
         .await?;
+        if !staged.inferred.is_empty() {
+            inferred_fields
+                .entry(collection.to_owned())
+                .or_default()
+                .extend(staged.inferred);
+        }
         return Ok(staged.result);
     }
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
@@ -82,7 +91,7 @@ pub(super) async fn execute<S: StorageEngine>(
     .await?;
     if staged.changed {
         history
-            .record_rows(engine, collection, valid_times.intervals())
+            .record_rows_with_inferred(engine, collection, valid_times.intervals(), staged.inferred)
             .await?;
     }
     Ok(staged.result)
@@ -139,6 +148,8 @@ struct Staged {
     result: QueryResult,
     /// Whether any row changed.
     changed: bool,
+    /// Newly inferred `'any'` fields seen on staged writes.
+    inferred: Vec<String>,
 }
 
 /// Stage `mutations` into `history`, row by row.
@@ -166,6 +177,7 @@ async fn stage<S: StorageEngine>(
     refuse_generated_assignments(rules, &mutations)?;
     let mut projected = Vec::new();
     let mut changed_ids = Vec::new();
+    let mut inferred = std::collections::BTreeSet::new();
     let crs = engine.crs_context();
     for mutation in mutations {
         let mut row_fields = if matches!(mutation.target(), DocumentTarget::Row) {
@@ -397,6 +409,7 @@ async fn stage<S: StorageEngine>(
                 })?;
         let row = native_public_row(&id, &candidate)?;
         policy.admit(&row, &crs)?;
+        inferred.extend(new_inferred_names(rules, &fields));
         changed_ids.push(id);
         projected.push(row);
     }
@@ -407,6 +420,7 @@ async fn stage<S: StorageEngine>(
     Ok(Staged {
         result,
         changed: !changed_ids.is_empty(),
+        inferred: inferred.into_iter().collect(),
     })
 }
 

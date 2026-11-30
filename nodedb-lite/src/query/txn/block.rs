@@ -10,7 +10,7 @@
 //! write finds the block in task-local scope. A write under any other
 //! admission finds no block.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use loro::LoroValue;
@@ -88,6 +88,8 @@ pub(crate) struct BlockState {
     pub(crate) history: Option<HistoryWrite>,
     /// The resolved valid interval of every row the block wrote, per collection.
     pub(crate) valid_times: HashMap<String, RowValidTimes>,
+    /// Newly inferred `'any'` field names staged per schemaless collection.
+    pub(crate) inferred_fields: BTreeMap<String, BTreeSet<String>>,
     /// The candidate of every strict collection the block wrote.
     pub(crate) strict: BTreeMap<String, StrictCandidate>,
     /// The candidate of every columnar-family collection the block wrote.
@@ -118,6 +120,7 @@ pub(crate) struct BlockState {
 pub(crate) struct BlockCheckpoint {
     history: Option<HistoryCheckpoint>,
     valid_times: HashMap<String, RowValidTimes>,
+    inferred_fields: BTreeMap<String, BTreeSet<String>>,
     strict: BTreeMap<String, StrictCandidate>,
     columnar: BTreeMap<String, StagedColumnar>,
     kv: BTreeMap<String, StagedKv>,
@@ -196,6 +199,7 @@ impl BlockState {
                 .map(HistoryWrite::checkpoint)
                 .transpose()?,
             valid_times: self.valid_times.clone(),
+            inferred_fields: self.inferred_fields.clone(),
             strict: self.strict.clone(),
             columnar: self
                 .columnar
@@ -242,6 +246,7 @@ impl BlockState {
             }
         }
         self.valid_times = checkpoint.valid_times.clone();
+        self.inferred_fields = checkpoint.inferred_fields.clone();
         self.strict = checkpoint.strict.clone();
         self.columnar = columnar;
         self.kv = checkpoint.kv.clone();

@@ -191,6 +191,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             descriptor_json: None,
             bitemporal,
             crdt,
+            descriptor_version: 1,
         };
         let key = format!("collection:{name}");
         let bytes =
@@ -200,6 +201,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
         self.forget_field_rules(name)?;
+        self.set_schema_version(name, 1);
 
         // Also register the collection name in the CRDT engine so the SQL
         // catalog can resolve it immediately for SELECT queries, even before

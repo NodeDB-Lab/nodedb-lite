@@ -54,7 +54,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             } else {
                 doc.id.clone()
             };
-            let prepared = self
+            let (prepared, inferred) = self
                 .query_engine
                 .prepare_document(doc_collection, doc.fields)
                 .await?;
@@ -138,6 +138,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     ),
                 }));
             };
+            crate::query::document_ops::field_rules::attach_inferred_meta(
+                &self.query_engine,
+                &mut source,
+                &[(doc_collection, inferred)],
+            )
+            .await?;
 
             #[cfg(not(target_arch = "wasm32"))]
             if with_vector

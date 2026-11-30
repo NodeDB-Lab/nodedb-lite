@@ -84,6 +84,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await;
         drop(lease);
         dropped?;
+        self.remove_schema_version(name);
         self.forget_field_rules(name)
     }
 }

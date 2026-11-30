@@ -87,7 +87,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             let mut history =
                 HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
-            let prepared = self
+            let (prepared, inferred) = self
                 .query_engine
                 .prepare_document(collection, doc.fields)
                 .await?;
@@ -103,7 +103,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
             // The put replaces the whole document, so the row is valid for all time.
             history
-                .record(&self.query_engine, collection, [doc_id.as_str()])
+                .record_with_inferred(&self.query_engine, collection, inferred)
                 .await?;
 
             Ok(())
@@ -253,7 +253,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             };
             let mut history =
                 HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
-            let prepared = self
+            let (prepared, inferred) = self
                 .query_engine
                 .prepare_document(collection, doc.fields)
                 .await?;
@@ -271,7 +271,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )?;
             }
             history
-                .record_with_valid_time(&self.query_engine, collection, from_ms, until_ms)
+                .record_with_valid_time_and_inferred(
+                    &self.query_engine,
+                    collection,
+                    from_ms,
+                    until_ms,
+                    inferred,
+                )
                 .await?;
 
             Ok(())

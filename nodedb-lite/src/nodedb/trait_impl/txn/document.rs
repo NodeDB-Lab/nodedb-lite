@@ -123,7 +123,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         } else {
             doc.id.clone()
         };
-        let prepared = engine.prepare_document(doc_collection, doc.fields).await?;
+        let (prepared, inferred) = engine.prepare_document(doc_collection, doc.fields).await?;
         let doc_fields = loro_fields(&prepared)?;
         let dim = i64::try_from(embedding.len()).map_err(|_| {
             NodeDbError::bad_request(format!(
@@ -189,6 +189,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .pending
                     .push(outbound_insert(vector_collection, id, embedding, ""));
             }
+        }
+        if !inferred.is_empty() {
+            state
+                .inferred_fields
+                .entry(doc_collection.to_owned())
+                .or_default()
+                .extend(inferred);
         }
         Ok(())
     }

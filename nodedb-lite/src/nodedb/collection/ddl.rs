@@ -7,6 +7,11 @@ use super::identity::declaration_marker_key;
 use super::reserved::{check_user_collection, is_reserved_collection};
 use crate::storage::engine::{StorageEngine, WriteOp};
 
+/// Default `descriptor_version` for persisted metadata written prior to versioning.
+fn default_descriptor_version() -> u64 {
+    1
+}
+
 /// Collection metadata stored in the KV store.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CollectionMeta {
@@ -35,6 +40,10 @@ pub struct CollectionMeta {
     /// NOT make a collection CRDT-declared.
     #[serde(default)]
     pub crdt: bool,
+    /// Monotonic schema descriptor version, incremented when schemaless writes
+    /// infer new `'any'` fields into `fields`.
+    #[serde(default = "default_descriptor_version")]
+    pub descriptor_version: u64,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -70,6 +79,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         };
         let key = format!("collection:{name}");
         let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
@@ -87,6 +97,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             ])
             .await?;
         self.query_engine.forget_field_rules(name)?;
+        self.query_engine.set_schema_version(name, 1);
         Ok(())
     }
 
@@ -132,6 +143,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         };
         let key = format!("collection:{name}");
         let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
@@ -149,6 +161,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             ])
             .await?;
         self.query_engine.forget_field_rules(name)?;
+        self.query_engine.set_schema_version(name, 1);
         Ok(())
     }
 
@@ -181,6 +194,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         })
     }
 
@@ -262,6 +276,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     descriptor_json: None,
                     bitemporal: false,
                     crdt: false,
+                    descriptor_version: 1,
                 });
             }
         }

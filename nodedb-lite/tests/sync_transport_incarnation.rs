@@ -65,6 +65,7 @@ fn mock_with_pending() -> Arc<MockDelegate> {
             descriptor_json: None,
             bitemporal: false,
             crdt: true,
+            descriptor_version: 1,
         },
     );
     mock.set_pending(vec![PendingDelta {

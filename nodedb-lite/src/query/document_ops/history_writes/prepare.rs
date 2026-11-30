@@ -62,6 +62,83 @@ impl HistoryWrite {
         self.merged_only(collection, id) && engine.indexes.is_tombstoned(collection, id)
     }
 
+    /// Prepare and execute a native write for `collection` at `[i64::MIN, i64::MAX)`,
+    /// bundling any newly inferred schemaless fields into the same commit.
+    pub(crate) async fn record_with_inferred<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        inferred: Vec<String>,
+    ) -> Result<(), LiteError> {
+        self.record_intervals_with_inferred(engine, collection, ALL_TIME, inferred)
+            .await
+    }
+
+    /// Prepare and execute a native write over `[valid_from_ms, valid_until_ms)`,
+    /// bundling any newly inferred schemaless fields into the same commit.
+    pub(crate) async fn record_with_valid_time_and_inferred<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        valid_from_ms: i64,
+        valid_until_ms: i64,
+        inferred: Vec<String>,
+    ) -> Result<(), LiteError> {
+        let intervals = VersionIntervals::Uniform {
+            from_ms: valid_from_ms,
+            until_ms: valid_until_ms,
+        };
+        self.record_intervals_with_inferred(engine, collection, intervals, inferred)
+            .await
+    }
+
+    /// Prepare and execute a native write with per-row intervals, bundling any
+    /// newly inferred schemaless fields into the same commit.
+    pub(crate) async fn record_rows_with_inferred<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        resolved: &RowIntervals,
+        inferred: Vec<String>,
+    ) -> Result<(), LiteError> {
+        self.record_intervals_with_inferred(
+            engine,
+            collection,
+            VersionIntervals::PerRow(resolved),
+            inferred,
+        )
+        .await
+    }
+
+    async fn record_intervals_with_inferred<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        intervals: VersionIntervals<'_>,
+        inferred: Vec<String>,
+    ) -> Result<(), LiteError> {
+        match self
+            .prepare_with_intervals(engine, collection, intervals)
+            .await?
+        {
+            Some(mut source) => {
+                crate::query::document_ops::field_rules::attach_inferred_meta(
+                    engine,
+                    &mut source,
+                    &[(collection, inferred)],
+                )
+                .await?;
+                source.execute().await
+            }
+            None if inferred.is_empty() => Ok(()),
+            None => Err(LiteError::Corrupted {
+                detail: format!(
+                    "inferred schema update for '{collection}' lost its native candidate"
+                ),
+            }),
+        }
+    }
+
     pub(super) async fn prepare_with_intervals<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,

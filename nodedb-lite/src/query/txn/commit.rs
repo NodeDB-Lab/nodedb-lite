@@ -54,6 +54,7 @@ pub(super) async fn publish<S: StorageEngine>(
     let BlockState {
         history,
         valid_times,
+        mut inferred_fields,
         strict,
         columnar,
         index_rows,
@@ -114,6 +115,19 @@ pub(super) async fn publish<S: StorageEngine>(
         super::sparse::join(engine, &mut block.merged, ordinal, sparse)?;
         block.changed = true;
     }
+    if !inferred_fields.is_empty() {
+        let batches: Vec<(&str, Vec<String>)> = inferred_fields
+            .iter_mut()
+            .map(|(col, names)| (col.as_str(), std::mem::take(names).into_iter().collect()))
+            .collect();
+        block.changed |= crate::query::document_ops::field_rules::attach_inferred_meta(
+            engine,
+            &mut block.merged,
+            &batches,
+        )
+        .await?;
+    }
+    drop(inferred_fields);
     if !block.changed {
         return Ok(());
     }

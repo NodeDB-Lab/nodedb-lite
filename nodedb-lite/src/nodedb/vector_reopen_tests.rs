@@ -138,6 +138,7 @@ async fn declare_vector_primary(storage: &ControlledStorage) {
         descriptor_json: Some(sonic_rs::to_string(&descriptor).unwrap()),
         bitemporal: false,
         crdt: false,
+        descriptor_version: 1,
     };
     storage
         .batch_write(&[crate::storage::engine::WriteOp::Put {

@@ -51,6 +51,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .batch_write(&ops)
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
+        self.set_schema_version(name, 1);
         self.forget_field_rules(name)
     }
 
@@ -64,6 +65,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .batch_write(&collection_meta_deletes(name))
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
+        self.remove_schema_version(name);
         self.forget_field_rules(name)
     }
 }
@@ -130,6 +132,7 @@ pub(in crate::query) fn engine_collection_meta_ops(
         descriptor_json: Some(descriptor_json),
         bitemporal,
         crdt: false,
+        descriptor_version: 1,
     };
 
     let key = format!("collection:{name}");

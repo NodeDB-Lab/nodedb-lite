@@ -85,6 +85,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         };
         let key = format!("collection:{name}");
         let bytes =
@@ -94,6 +95,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await
             .map_err(|e| LiteError::Query(format!("storage: {e}")))?;
         self.forget_field_rules(name)?;
+        self.set_schema_version(name, 1);
 
         let ttl_info = match &config.ttl {
             Some(nodedb_types::KvTtlPolicy::FixedDuration { duration_ms }) => {

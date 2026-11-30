@@ -13,6 +13,8 @@
 //! the state its replicas converge on. A local refusal there splits the
 //! replicas, so it keeps no declared rule either.
 
+use std::collections::HashSet;
+
 use nodedb_physical::physical_plan::DeclaredColumn;
 use nodedb_sql::types::ColumnInfo;
 use nodedb_types::collection_config::PrimaryEngine;
@@ -31,31 +33,16 @@ pub(super) struct DeclaredField {
     pub(super) info: ColumnInfo,
 }
 
-/// The rules every write to one schemaless collection meets.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SchemalessFieldRules {
-    /// The collection the rules belong to.
-    pub(super) collection: String,
-    /// The declared numeric columns, the primary key left out.
-    pub(super) declared: Vec<DeclaredField>,
-    /// The `GENERATED ALWAYS AS` columns, the primary key left out.
-    pub(super) generated: GeneratedColumns,
-    /// Whether the collection is declared `WITH (crdt=true)`.
-    pub(super) crdt: bool,
+/// Parsed `descriptor_json` and collection classification shared by rule
+/// compilation and schema inference.
+pub(super) struct ParsedDescriptor {
+    pub(super) descriptor: Option<CollectionDescriptor>,
+    pub(super) schemaless: bool,
+    pub(super) vector_primary: bool,
 }
 
-impl SchemalessFieldRules {
-    /// The rules of a collection that declares no column.
-    pub(crate) fn empty() -> Self {
-        Self::default()
-    }
-
-    /// The rules `meta` declares. `None` is a collection with no metadata,
-    /// which declares no column.
-    pub(crate) fn compile(meta: Option<&CollectionMeta>) -> Result<Self, LiteError> {
-        let Some(meta) = meta else {
-            return Ok(Self::empty());
-        };
+impl ParsedDescriptor {
+    pub(super) fn parse(collection: &str, meta: &CollectionMeta) -> Result<Self, LiteError> {
         let descriptor = meta
             .descriptor_json
             .as_deref()
@@ -63,8 +50,7 @@ impl SchemalessFieldRules {
                 sonic_rs::from_str::<CollectionDescriptor>(json).map_err(|error| {
                     LiteError::Corrupted {
                         detail: format!(
-                            "collection descriptor for '{}' is invalid: {error}",
-                            meta.name
+                            "collection descriptor for '{collection}' is invalid: {error}"
                         ),
                     }
                 })
@@ -77,30 +63,100 @@ impl SchemalessFieldRules {
                 "document" | "document_schemaless"
             ),
         };
-        if !schemaless {
-            return Ok(Self::empty());
-        }
-        let crdt = meta.crdt || descriptor.as_ref().is_some_and(|d| d.crdt);
         let vector_primary = descriptor.as_ref().is_some_and(|descriptor| {
             matches!(descriptor.primary, PrimaryEngine::Vector)
                 || descriptor.vector_primary.is_some()
         });
+        Ok(Self {
+            descriptor,
+            schemaless,
+            vector_primary,
+        })
+    }
+
+    /// Declared single-column primary key, or [`DOCUMENT_KEY`] when none.
+    pub(super) fn primary_key(&self) -> &str {
+        match self
+            .descriptor
+            .as_ref()
+            .map(|d| d.declared_primary_key.as_slice())
+        {
+            Some([key]) => key.as_str(),
+            _ => DOCUMENT_KEY,
+        }
+    }
+}
+
+/// The rules every write to one schemaless collection meets.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SchemalessFieldRules {
+    /// The collection the rules belong to.
+    pub(super) collection: String,
+    /// The declared numeric columns, the primary key left out.
+    pub(super) declared: Vec<DeclaredField>,
+    /// The `GENERATED ALWAYS AS` columns, the primary key left out.
+    pub(super) generated: GeneratedColumns,
+    /// Whether the collection is declared `WITH (crdt=true)`.
+    pub(super) crdt: bool,
+    /// The collection's primary key field (`"id"` unless declared otherwise).
+    pub(super) primary_key: String,
+    /// Field names already present in metadata plus `"id"` and declared PK.
+    pub(super) known_fields: HashSet<String>,
+    /// True for schemaless collections that are not vector-primary.
+    pub(super) schemaless_inferable: bool,
+}
+
+impl SchemalessFieldRules {
+    /// The rules of a collection that declares no column and infers nothing.
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Rules for an implicit schemaless collection with no persisted metadata yet.
+    pub(crate) fn implicit(collection: &str) -> Self {
+        let mut known_fields = HashSet::new();
+        known_fields.insert(DOCUMENT_KEY.to_string());
+        Self {
+            collection: collection.to_owned(),
+            declared: Vec::new(),
+            generated: GeneratedColumns::default(),
+            crdt: false,
+            primary_key: DOCUMENT_KEY.to_string(),
+            known_fields,
+            schemaless_inferable: true,
+        }
+    }
+
+    /// The rules `meta` declares. `None` is a collection with no metadata,
+    /// which declares no column.
+    pub(crate) fn compile(meta: Option<&CollectionMeta>) -> Result<Self, LiteError> {
+        let Some(meta) = meta else {
+            return Ok(Self::empty());
+        };
+        let parsed = ParsedDescriptor::parse(&meta.name, meta)?;
+        if !parsed.schemaless {
+            return Ok(Self::empty());
+        }
+        let crdt = meta.crdt || parsed.descriptor.as_ref().is_some_and(|d| d.crdt);
+        let vector_primary = parsed.vector_primary;
+        // A schemaless collection declares at most one key column.
+        let primary_key = parsed.primary_key();
+        let mut known_fields: HashSet<String> =
+            meta.fields.iter().map(|(name, _)| name.clone()).collect();
+        known_fields.insert(DOCUMENT_KEY.to_string());
+        known_fields.insert(primary_key.to_string());
+        let schemaless_inferable = !vector_primary;
         if crdt || vector_primary {
             return Ok(Self {
                 collection: meta.name.clone(),
                 declared: Vec::new(),
                 generated: GeneratedColumns::default(),
                 crdt,
+                primary_key: primary_key.to_string(),
+                known_fields,
+                schemaless_inferable,
             });
         }
-        // A schemaless collection declares at most one key column.
-        let primary_key = match descriptor
-            .as_ref()
-            .map(|d| d.declared_primary_key.as_slice())
-        {
-            Some([key]) => key.as_str(),
-            _ => DOCUMENT_KEY,
-        };
         let columns: Vec<_> = meta
             .fields
             .iter()
@@ -128,6 +184,9 @@ impl SchemalessFieldRules {
             declared,
             generated: GeneratedColumns::order(generated)?,
             crdt,
+            primary_key: primary_key.to_string(),
+            known_fields,
+            schemaless_inferable,
         })
     }
 
@@ -145,6 +204,21 @@ impl SchemalessFieldRules {
     /// Whether the collection is declared `WITH (crdt=true)`.
     pub(crate) fn crdt(&self) -> bool {
         self.crdt
+    }
+
+    /// Whether local writes infer absent fields as `'any'`.
+    pub(crate) fn schemaless_inferable(&self) -> bool {
+        self.schemaless_inferable
+    }
+
+    /// The collection's primary key field name.
+    pub(crate) fn primary_key(&self) -> &str {
+        &self.primary_key
+    }
+
+    /// Field names already declared or inferred on the collection.
+    pub(crate) fn known_fields(&self) -> &HashSet<String> {
+        &self.known_fields
     }
 }
 
@@ -170,6 +244,7 @@ mod tests {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
         }
     }
 
@@ -240,8 +315,8 @@ mod tests {
         assert!(matches!(error, LiteError::BadRequest { .. }), "{error:?}");
     }
 
-    /// A CRDT collection keeps no declared rule. A collection with no
-    /// metadata, or of another engine, keeps none.
+    /// A CRDT collection keeps no declared rule while remaining inferable.
+    /// Vector-primary, missing metadata, and other engines do not infer.
     #[test]
     fn crdt_and_other_collections_carry_no_rule() {
         let mut crdt = meta(&[("n", "INT")]);
@@ -249,20 +324,39 @@ mod tests {
         let rules = SchemalessFieldRules::compile(Some(&crdt)).expect("compile");
         assert!(rules.is_empty());
         assert!(rules.crdt());
+        assert!(rules.schemaless_inferable());
+        assert!(rules.known_fields().contains("n"));
+        assert!(rules.known_fields().contains("id"));
 
-        assert!(
-            SchemalessFieldRules::compile(None)
-                .expect("compile")
-                .is_empty()
-        );
+        let none_rules = SchemalessFieldRules::compile(None).expect("compile");
+        assert!(none_rules.is_empty());
+        assert!(!none_rules.schemaless_inferable());
 
         let mut kv = meta(&[("n", "INT")]);
         kv.collection_type = "kv".into();
-        assert!(
-            SchemalessFieldRules::compile(Some(&kv))
-                .expect("compile")
-                .is_empty()
-        );
+        let kv_rules = SchemalessFieldRules::compile(Some(&kv)).expect("compile");
+        assert!(kv_rules.is_empty());
+        assert!(!kv_rules.schemaless_inferable());
+
+        let vp_desc = CollectionDescriptor {
+            tenant_id: 1,
+            database_id: nodedb_types::id::DatabaseId::DEFAULT,
+            name: "vp".into(),
+            collection_type: nodedb_types::collection::CollectionType::document(),
+            bitemporal: false,
+            crdt: false,
+            fields: vec![("id".into(), "string".into())],
+            primary: PrimaryEngine::Vector,
+            vector_primary: None,
+            partition_strategy: nodedb_types::collection_config::PartitionStrategy::default(),
+            declared_primary_key: vec!["id".into()],
+            descriptor_version: 1,
+            added_columns: Vec::new(),
+        };
+        let mut vp = meta(&[("id", "string")]);
+        vp.descriptor_json = Some(sonic_rs::to_string(&vp_desc).expect("descriptor json"));
+        let vp_rules = SchemalessFieldRules::compile(Some(&vp)).expect("compile");
+        assert!(!vp_rules.schemaless_inferable());
     }
 
     /// A collection with no declared column keeps no rule.

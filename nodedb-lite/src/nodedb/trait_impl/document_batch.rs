@@ -100,12 +100,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
 
             let mut prepared = Vec::with_capacity(items.len());
+            let mut inferred_by_collection: std::collections::BTreeMap<
+                &str,
+                std::collections::BTreeSet<String>,
+            > = std::collections::BTreeMap::new();
             for item in items {
-                prepared.push(
-                    self.query_engine
-                        .prepare_document_ref(item.doc_collection, &item.doc.fields)
-                        .await?,
-                );
+                let (fields, inferred) = self
+                    .query_engine
+                    .prepare_document_ref(item.doc_collection, &item.doc.fields)
+                    .await?;
+                if !inferred.is_empty() {
+                    inferred_by_collection
+                        .entry(item.doc_collection)
+                        .or_default()
+                        .extend(inferred);
+                }
+                prepared.push(fields);
             }
             let mut resolved: Vec<ResolvedBatchItem<'_>> = Vec::with_capacity(items.len());
             for (item, fields) in items.iter().zip(&prepared) {
@@ -206,6 +216,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     detail: "batch ingest lost its native candidate".into(),
                 }));
             };
+            if !inferred_by_collection.is_empty() {
+                let batches: Vec<(&str, Vec<String>)> = inferred_by_collection
+                    .into_iter()
+                    .map(|(col, names)| (col, names.into_iter().collect()))
+                    .collect();
+                crate::query::document_ops::field_rules::attach_inferred_meta(
+                    &self.query_engine,
+                    &mut source,
+                    &batches,
+                )
+                .await?;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if !outbound.is_empty()
                 && let Some(queue) = &self.vector_outbound

@@ -179,6 +179,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         .execute_admitted(permit)
         .await?;
+        self.remove_schema_version(name);
         self.forget_field_rules(name)?;
         match segments {
             Some(segments) => self.columnar.remove_dropped_segments(segments).await,

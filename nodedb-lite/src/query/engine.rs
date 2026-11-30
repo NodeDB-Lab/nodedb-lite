@@ -75,6 +75,8 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     pub(crate) crs: Arc<CrsCatalog>,
     /// The compiled field rules of each schemaless collection a write reached.
     pub(in crate::query) field_rule_cache: Arc<super::document_ops::field_rules::FieldRulesCache>,
+    /// Current `CollectionMeta.descriptor_version` per collection.
+    pub(crate) schema_versions: Arc<Mutex<HashMap<String, u64>>>,
     /// Durable outbound queue for FTS sync — `None` when sync is disabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fts_outbound: Option<Arc<crate::sync::FtsOutbound<S>>>,
@@ -160,6 +162,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             indexes,
             crs,
             field_rule_cache: Arc::default(),
+            schema_versions: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             fts_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]

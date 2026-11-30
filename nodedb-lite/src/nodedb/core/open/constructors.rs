@@ -378,11 +378,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .collect();
             known.extend(db.strict.collection_names());
             known.extend(db.columnar.collection_names()?);
-            known.extend(
+            let persisted_metas =
                 crate::nodedb::collection::ddl::load_persisted_collection_metas(&*db.storage)
-                    .await?
-                    .into_keys(),
-            );
+                    .await?;
+            for (name, meta) in &persisted_metas {
+                db.query_engine
+                    .set_schema_version(name, meta.descriptor_version);
+            }
+            known.extend(persisted_metas.into_keys());
             // Nothing reads the old entries, so a read-only open keeps them.
             if access.persists() {
                 crate::index::legacy::clear_legacy_entries(&*db.storage, &known).await?;
