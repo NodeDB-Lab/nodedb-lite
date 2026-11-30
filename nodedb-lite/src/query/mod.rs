@@ -2,6 +2,7 @@ pub(crate) mod assignments;
 pub mod catalog;
 mod catalog_array;
 pub(crate) mod catalog_columns;
+mod catalog_resolve;
 pub mod coerce;
 mod columnar_defaults;
 pub mod columnar_dml;
@@ -18,6 +19,8 @@ pub mod engine;
 pub(crate) mod engine_dml;
 mod engine_execute;
 pub(crate) mod engine_read;
+#[cfg(test)]
+pub(crate) mod engine_test_support;
 pub(crate) mod expr_convert;
 pub(crate) mod filter_convert;
 pub(crate) mod generated_columns;
