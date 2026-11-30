@@ -6,18 +6,14 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use nodedb_types::sync::wire::{
-    CollectionResyncMsg, HandshakeAckMsg, HandshakeMsg, SYNC_WIRE_VERSION, SyncFrame,
-    SyncMessageType,
+    CollectionResyncMsg, DEFINITION_FAMILIES, HandshakeAckMsg, HandshakeMsg, SYNC_WIRE_VERSION,
+    SyncFrame, SyncMessageType,
 };
 use tokio_tungstenite::tungstenite::Message;
 
 use super::OriginWs;
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The definition families Origin resyncs to a tenant admin at every
-/// connect. The trust-mode test identity is a tenant admin.
-const ADMIN_FAMILIES: [&str; 3] = ["_alert_rules", "_retention_policies", "_schedules"];
 
 pub struct OriginSession {
     pub ack: HandshakeAckMsg,
@@ -68,7 +64,7 @@ impl OriginSession {
 /// own frames next. Origin sends the three before any answer to the
 /// session's first request.
 async fn drain_admin_resyncs(socket: &mut OriginWs) {
-    let mut pending: Vec<&str> = ADMIN_FAMILIES.to_vec();
+    let mut pending: Vec<&str> = DEFINITION_FAMILIES.to_vec();
     while !pending.is_empty() {
         let resync: CollectionResyncMsg = next_of(socket, SyncMessageType::CollectionResync).await;
         pending.retain(|family| *family != resync.collection);

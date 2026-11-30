@@ -20,7 +20,8 @@ use nodedb_query::msgpack_scan::{array_header, read_str, skip_value};
 use nodedb_types::error::{ErrorDetails, NodeDbError};
 use nodedb_types::sync::shape::ShapeType;
 use nodedb_types::sync::wire::{
-    ResyncReason, ResyncRequestMsg, RowPushMsg, RowPushRefusal, RowPushRejectMsg,
+    DEFINITION_FAMILIES, ResyncReason, ResyncRequestMsg, RowPushMsg, RowPushRefusal,
+    RowPushRejectMsg,
 };
 
 use super::state::SyncClient;
@@ -29,11 +30,6 @@ use super::state::SyncClient;
 /// the cap is reached only when refusals arrive faster than one tick sends
 /// them. A refusal past the cap is logged and not sent.
 pub(super) const ROW_PUSH_REJECT_CAP: usize = 1024;
-
-/// The pseudo-collections Origin sends admin notices of. Origin answers a
-/// refusal that names one with the family's full current set.
-pub(crate) const DEFINITION_FAMILIES: [&str; 3] =
-    ["_alert_rules", "_retention_policies", "_schedules"];
 
 impl SyncClient {
     /// Queue the refusal of `msg`, which failed to apply with `error`.
