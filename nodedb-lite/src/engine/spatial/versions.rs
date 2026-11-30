@@ -7,8 +7,10 @@
 //! the replaced entry at the write's ordinal. The checkpoint carries the
 //! history.
 
-use nodedb_spatial::rtree::CutCandidate;
-use nodedb_types::BoundingBox;
+use std::collections::HashMap;
+
+use nodedb_spatial::rtree::{CutCandidate, NnResult, RTreeEntry};
+use nodedb_types::{BboxSpace, BoundingBox};
 
 use super::index::SpatialIndexManager;
 
@@ -43,6 +45,77 @@ impl SpatialIndexManager {
             .collect()
     }
 
+    /// Entries of `collection.field` visible at ordinal `at` whose bbox meets `query`.
+    pub fn search_entries_at(
+        &self,
+        collection: &str,
+        field: &str,
+        query: &BoundingBox,
+        at: i64,
+    ) -> Vec<RTreeEntry> {
+        let key = (collection.to_string(), field.to_string());
+        let Some(tree) = self.indices.get(&key) else {
+            return Vec::new();
+        };
+        let live: HashMap<u64, RTreeEntry> = tree
+            .search(query)
+            .into_iter()
+            .map(|entry| (entry.id, entry.clone()))
+            .collect();
+        tree.search_at(query, at)
+            .into_iter()
+            .filter_map(|candidate| match candidate {
+                CutCandidate::Live(id) => live.get(&id).cloned(),
+                CutCandidate::Ended(ended) => Some(RTreeEntry {
+                    id: ended.entry_id,
+                    bbox: ended.bbox,
+                }),
+            })
+            .collect()
+    }
+
+    /// The `k` nearest entries of `collection.field` visible at ordinal `at`.
+    pub fn nearest_at(
+        &self,
+        collection: &str,
+        field: &str,
+        lng: f64,
+        lat: f64,
+        k: usize,
+        at: i64,
+    ) -> Vec<NnResult> {
+        if k == 0 {
+            return Vec::new();
+        }
+        let key = (collection.to_string(), field.to_string());
+        let Some(tree) = self.indices.get(&key) else {
+            return Vec::new();
+        };
+        let space = tree.space();
+        let everywhere = BoundingBox::new(
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        );
+        let mut results: Vec<NnResult> = self
+            .search_entries_at(collection, field, &everywhere, at)
+            .into_iter()
+            .map(|entry| NnResult {
+                entry_id: entry.id,
+                bbox: entry.bbox,
+                distance: min_dist_point_bbox(lng, lat, &entry.bbox, space),
+            })
+            .collect();
+        results.sort_by(|a, b| {
+            a.distance
+                .partial_cmp(&b.distance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        results.truncate(k);
+        results
+    }
+
     /// Every `(collection, field)` that has an R-tree.
     pub fn tree_keys(&self) -> Vec<(String, String)> {
         self.indices.keys().cloned().collect()
@@ -62,6 +135,34 @@ impl SpatialIndexManager {
             .get(&(collection.to_string(), field.to_string()))
             .map_or(0, |tree| tree.ended_len())
     }
+}
+
+fn min_dist_point_bbox(lng: f64, lat: f64, bbox: &BoundingBox, space: BboxSpace) -> f64 {
+    let dlat = if lat < bbox.min_lat {
+        bbox.min_lat - lat
+    } else if lat > bbox.max_lat {
+        lat - bbox.max_lat
+    } else {
+        0.0
+    };
+    let wraps = match space {
+        BboxSpace::Geographic => bbox.crosses_antimeridian(),
+        BboxSpace::Planar => false,
+    };
+    let dlng = if wraps {
+        if lng >= bbox.min_lng || lng <= bbox.max_lng {
+            0.0
+        } else {
+            (bbox.min_lng - lng).min(lng - bbox.max_lng).max(0.0)
+        }
+    } else if lng < bbox.min_lng {
+        bbox.min_lng - lng
+    } else if lng > bbox.max_lng {
+        lng - bbox.max_lng
+    } else {
+        0.0
+    };
+    (dlat * dlat + dlng * dlng).sqrt()
 }
 
 #[cfg(test)]

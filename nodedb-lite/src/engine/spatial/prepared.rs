@@ -9,8 +9,11 @@
 //! unit never sees an uncommitted geometry. An absent or unknown batch drops
 //! them, and the live R-trees stay as they were.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+
+/// Steps applied per lock hold outside the reader gate.
+const SPATIAL_APPLY_CHUNK: usize = 64;
 
 use nodedb_crs::CrsContext;
 use nodedb_mem::ReservationToken;
@@ -101,9 +104,10 @@ pub(crate) struct PreparedSpatialMutation {
     bound: HashMap<String, HashMap<String, Srid>>,
     /// The number of entries the staged steps add.
     entries: u64,
-    steps: Vec<SpatialStep>,
+    steps: VecDeque<SpatialStep>,
     writes: Vec<WriteOp>,
     reservations: Vec<ReservationToken>,
+    first_error: Option<LiteError>,
 }
 
 impl PreparedSpatialMutation {
@@ -117,15 +121,21 @@ impl PreparedSpatialMutation {
             cleared: HashSet::new(),
             bound: HashMap::new(),
             entries: 0,
-            steps: Vec::new(),
+            steps: VecDeque::new(),
             writes: Vec::new(),
             reservations: Vec::new(),
+            first_error: None,
         }
     }
 
     /// Whether the unit changes nothing.
     pub(crate) fn is_empty(&self) -> bool {
         self.clears.is_empty() && self.steps.is_empty()
+    }
+
+    /// The CRS context used to validate and project geometries.
+    pub(crate) fn crs_mut(&mut self) -> &mut CrsContext<'static> {
+        &mut self.handles.crs
     }
 
     /// Stage `steps` after every step staged before.
@@ -299,6 +309,31 @@ impl PreparedSpatialMutation {
         self.entries = delta.entries;
     }
 
+    fn apply_chunks(&mut self) {
+        if !self.clears.is_empty() || !self.cleared.is_empty() {
+            return;
+        }
+        while self.apply_chunk(SPATIAL_APPLY_CHUNK) {}
+    }
+
+    fn apply_chunk(&mut self, limit: usize) -> bool {
+        if self.steps.is_empty() || limit == 0 {
+            return false;
+        }
+        let mut live = self.handles.spatial.lock_or_recover();
+        let mut applied = 0;
+        while applied < limit {
+            let Some(step) = self.steps.pop_front() else {
+                break;
+            };
+            if let Err(error) = apply_step(&mut live, step, &self.handles.crs, self.ordinal) {
+                self.first_error.get_or_insert(error);
+            }
+            applied += 1;
+        }
+        !self.steps.is_empty()
+    }
+
     /// Apply every staged change to the live R-trees: each clear, then each
     /// step in staging order.
     ///
@@ -307,34 +342,16 @@ impl PreparedSpatialMutation {
     /// takes no write until it reopens, and the reopen rebuilds from the
     /// source rows. Every later change still applies. The cleared trees and
     /// the unit itself drop after the gate.
-    fn expose_into(self, notes: &mut PublishNotes) {
-        let mut first_error: Option<LiteError> = None;
+    fn expose_into(mut self, notes: &mut PublishNotes) {
+        let mut first_error = self.first_error.take();
         {
             let mut live = self.handles.spatial.lock_or_recover();
             for collection in &self.clears {
                 notes.defer_drop(live.clear_collection(collection));
+                self.handles.commits.snapshots.bump_structural(collection);
             }
-            for step in &self.steps {
-                let applied = match &step.geometry {
-                    Some(geometry) => live.index_document(
-                        &step.collection,
-                        &step.field,
-                        &step.doc_id,
-                        geometry,
-                        &self.handles.crs,
-                        self.ordinal,
-                    ),
-                    None => {
-                        live.remove_document(
-                            &step.collection,
-                            &step.field,
-                            &step.doc_id,
-                            self.ordinal,
-                        );
-                        Ok(())
-                    }
-                };
-                if let Err(error) = applied {
+            while let Some(step) = self.steps.pop_front() {
+                if let Err(error) = apply_step(&mut live, step, &self.handles.crs, self.ordinal) {
                     first_error.get_or_insert(error);
                 }
             }
@@ -350,6 +367,28 @@ impl PreparedSpatialMutation {
             });
         }
         notes.defer_drop(self);
+    }
+}
+
+fn apply_step(
+    live: &mut SpatialIndexManager,
+    step: SpatialStep,
+    crs: &CrsContext<'_>,
+    ordinal: i64,
+) -> Result<(), LiteError> {
+    match &step.geometry {
+        Some(geometry) => live.index_document(
+            &step.collection,
+            &step.field,
+            &step.doc_id,
+            geometry,
+            crs,
+            ordinal,
+        ),
+        None => {
+            live.remove_document(&step.collection, &step.field, &step.doc_id, ordinal);
+            Ok(())
+        }
     }
 }
 
@@ -374,6 +413,10 @@ pub(crate) fn removals(deletes: &[WriteOp]) -> Vec<SpatialStep> {
 }
 
 impl PreparedSourcePublication for PreparedSpatialMutation {
+    fn apply(&mut self, _commit: CommitId) {
+        self.apply_chunks();
+    }
+
     fn expose(self, _commit: CommitId) -> PublishNotes {
         let mut notes = PublishNotes::new();
         self.expose_into(&mut notes);
@@ -388,6 +431,10 @@ impl PreparedSourcePublication for PreparedSpatialMutation {
 }
 
 impl SourceCommitFinalizer for PreparedSpatialMutation {
+    fn apply(&mut self, _commit: CommitId) {
+        self.apply_chunks();
+    }
+
     fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
         let mut notes = PublishNotes::new();
         (*self).expose_into(&mut notes);

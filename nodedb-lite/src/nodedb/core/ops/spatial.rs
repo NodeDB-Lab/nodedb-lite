@@ -77,12 +77,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
         field: &str,
         query: &nodedb_types::BoundingBox,
     ) -> Vec<nodedb_spatial::rtree::RTreeEntry> {
+        let scoped = crate::storage::snapshot_scope::scoped_pin();
+        if let Some(pin) = &scoped
+            && pin.check_collection(collection).is_err()
+        {
+            return Vec::new();
+        }
         let spatial = self.spatial.lock_or_recover();
-        spatial
-            .search(collection, field, query)
-            .into_iter()
-            .cloned()
-            .collect()
+        match scoped {
+            Some(pin) => spatial.search_entries_at(collection, field, query, pin.cut().ordinal),
+            None => spatial
+                .search(collection, field, query)
+                .into_iter()
+                .cloned()
+                .collect(),
+        }
     }
 
     /// Nearest-neighbor search: returns the `k` closest spatial entries to
@@ -95,7 +104,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
         lat: f64,
         k: usize,
     ) -> Vec<nodedb_spatial::rtree::NnResult> {
+        let scoped = crate::storage::snapshot_scope::scoped_pin();
+        if let Some(pin) = &scoped
+            && pin.check_collection(collection).is_err()
+        {
+            return Vec::new();
+        }
         let spatial = self.spatial.lock_or_recover();
-        spatial.nearest(collection, field, lng, lat, k)
+        match scoped {
+            Some(pin) => spatial.nearest_at(collection, field, lng, lat, k, pin.cut().ordinal),
+            None => spatial.nearest(collection, field, lng, lat, k),
+        }
     }
 }

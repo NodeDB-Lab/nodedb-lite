@@ -5,6 +5,8 @@ pub mod index;
 mod live;
 pub(crate) mod prepared;
 pub(crate) mod row_steps;
+#[cfg(test)]
+mod snapshot_tests;
 pub(crate) mod source;
 #[cfg(test)]
 pub(crate) mod source_fault;
