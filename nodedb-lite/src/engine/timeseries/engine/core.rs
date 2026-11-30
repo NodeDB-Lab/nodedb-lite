@@ -174,6 +174,7 @@ impl TimeseriesEngine {
         drop(self.swap_published());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn partition_counts(&self) -> HashMap<String, usize> {
         self.collections
             .iter()
