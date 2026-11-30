@@ -1210,3 +1210,155 @@ async fn invalid_crdt_option_and_non_document_engines_are_refused() {
     }
     db.shutdown().await;
 }
+
+/// Zero-row `INSERT ... SELECT` naming a generated column (with explicit or
+/// implicit target list, empty source, `WHERE 1 = 0`, or `LIMIT 0`) fails
+/// with `428C9` before scanning rows.
+#[tokio::test]
+async fn zero_row_insert_select_naming_generated_column_is_428c9() {
+    let (_dir, db) = fresh("gen_ins_sel_zero").await;
+    create_generated(&db, "gen_sel_zero").await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_sel_empty_src (id TEXT PRIMARY KEY, price FLOAT, tax FLOAT) \
+         WITH (engine='document_schemaless')",
+    )
+    .await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_sel_full_src (id TEXT PRIMARY KEY, price FLOAT, tax FLOAT) \
+         WITH (engine='document_schemaless')",
+    )
+    .await;
+    exec(
+        &db,
+        "INSERT INTO gen_sel_full_src (id, price, tax) VALUES ('s1', 10, 99)",
+    )
+    .await;
+
+    for statement in [
+        "INSERT INTO gen_sel_zero (id, price, tax) SELECT id, price, tax FROM gen_sel_empty_src",
+        "INSERT INTO gen_sel_zero (id, price, tax) SELECT id, price, tax FROM gen_sel_full_src WHERE 1 = 0",
+        "INSERT INTO gen_sel_zero (id, price, tax) SELECT id, price, tax FROM gen_sel_full_src LIMIT 0",
+        "INSERT INTO gen_sel_zero SELECT id, price, tax FROM gen_sel_empty_src",
+    ] {
+        assert_refused_generated(&db, statement).await;
+    }
+    assert!(ids(&db, "gen_sel_zero").await.is_empty());
+    db.shutdown().await;
+}
+
+/// Zero-match `UPDATE ... FROM` assigning a generated column (empty source,
+/// empty target, or disjoint join key) fails with `428C9` and leaves target
+/// rows untouched; matching `UPDATE ... FROM` updating a dependency
+/// recomputes the generated column.
+#[tokio::test]
+async fn zero_match_update_from_generated_column_is_428c9_and_dep_recomputes() {
+    let (_dir, db) = fresh("gen_upd_from").await;
+    create_generated(&db, "gen_uf_target").await;
+    create_generated(&db, "gen_uf_empty_target").await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_uf_empty_src (id TEXT PRIMARY KEY, price FLOAT) \
+         WITH (engine='document_schemaless')",
+    )
+    .await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_uf_src (id TEXT PRIMARY KEY, price FLOAT) \
+         WITH (engine='document_schemaless')",
+    )
+    .await;
+
+    exec(
+        &db,
+        "INSERT INTO gen_uf_target (id, price) VALUES ('a', 10)",
+    )
+    .await;
+    exec(&db, "INSERT INTO gen_uf_src (id, price) VALUES ('b', 20)").await;
+
+    for statement in [
+        "UPDATE gen_uf_target SET tax = 5 FROM gen_uf_empty_src AS s WHERE gen_uf_target.id = s.id",
+        "UPDATE gen_uf_empty_target SET tax = 5 FROM gen_uf_src AS s WHERE gen_uf_empty_target.id = s.id",
+        "UPDATE gen_uf_target SET tax = 5 FROM gen_uf_src AS s WHERE gen_uf_target.id = s.id",
+    ] {
+        assert_refused_generated(&db, statement).await;
+    }
+    assert!(read_tax(&db, "gen_uf_target", "a").await.starts_with('1'));
+    assert!(ids(&db, "gen_uf_empty_target").await.is_empty());
+
+    exec(&db, "INSERT INTO gen_uf_src (id, price) VALUES ('a', 30)").await;
+    exec(
+        &db,
+        "UPDATE gen_uf_target SET price = s.price FROM gen_uf_src AS s WHERE gen_uf_target.id = s.id",
+    )
+    .await;
+    assert!(read_tax(&db, "gen_uf_target", "a").await.starts_with('3'));
+    db.shutdown().await;
+}
+
+/// Zero-match `MERGE` clauses assigning or inserting a generated column fail
+/// with `428C9` across empty sources, unmatched-only sources, matched-only
+/// sources, and unsatisfiable clause predicates, leaving target rows untouched.
+#[tokio::test]
+async fn zero_match_merge_generated_column_is_428c9() {
+    let (_dir, db) = fresh("gen_merge_zero").await;
+    create_generated(&db, "gen_mg_target").await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_mg_empty_src (id TEXT PRIMARY KEY, price FLOAT) \
+         WITH (engine='document_schemaless')",
+    )
+    .await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_mg_unmatched_src (id TEXT PRIMARY KEY, price FLOAT) \
+         WITH (engine='document_schemaless')",
+    )
+    .await;
+    exec(
+        &db,
+        "CREATE COLLECTION gen_mg_matched_src (id TEXT PRIMARY KEY, price FLOAT) \
+         WITH (engine='document_schemaless')",
+    )
+    .await;
+
+    exec(
+        &db,
+        "INSERT INTO gen_mg_target (id, price) VALUES ('a', 10)",
+    )
+    .await;
+    exec(
+        &db,
+        "INSERT INTO gen_mg_unmatched_src (id, price) VALUES ('b', 20)",
+    )
+    .await;
+    exec(
+        &db,
+        "INSERT INTO gen_mg_matched_src (id, price) VALUES ('a', 30)",
+    )
+    .await;
+
+    for statement in [
+        "MERGE INTO gen_mg_target AS t \
+         USING (SELECT id, price FROM gen_mg_empty_src) AS s ON t.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id, price, tax) VALUES (s.id, s.price, 1)",
+        "MERGE INTO gen_mg_target AS t \
+         USING (SELECT id, price FROM gen_mg_empty_src) AS s ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET tax = 5",
+        "MERGE INTO gen_mg_target AS t \
+         USING (SELECT id, price FROM gen_mg_unmatched_src) AS s ON t.id = s.id \
+         WHEN MATCHED THEN UPDATE SET tax = 5",
+        "MERGE INTO gen_mg_target AS t \
+         USING (SELECT id, price FROM gen_mg_matched_src) AS s ON t.id = s.id \
+         WHEN NOT MATCHED THEN INSERT (id, price, tax) VALUES (s.id, s.price, 1)",
+        "MERGE INTO gen_mg_target AS t \
+         USING (SELECT id, price FROM gen_mg_matched_src) AS s ON t.id = s.id \
+         WHEN MATCHED AND 1 = 0 THEN UPDATE SET tax = 5",
+    ] {
+        assert_refused_generated(&db, statement).await;
+    }
+    assert_eq!(ids(&db, "gen_mg_target").await, vec!["a"]);
+    assert!(read_tax(&db, "gen_mg_target", "a").await.starts_with('1'));
+    db.shutdown().await;
+}

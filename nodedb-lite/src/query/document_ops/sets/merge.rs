@@ -72,6 +72,10 @@ async fn merge_admitted<S: StorageEngine>(
     clauses: &[MergeClauseOp],
     options: DocumentWriteOptions<'_>,
 ) -> Result<QueryResult, LiteError> {
+    engine
+        .field_rules(join.target_collection)
+        .await?
+        .refuse_merge_generated(clauses)?;
     let sources = read_documents(engine, join.source_collection, join.source_time)
         .await?
         .into_iter()

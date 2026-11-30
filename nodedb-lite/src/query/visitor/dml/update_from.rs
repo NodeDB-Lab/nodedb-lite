@@ -61,6 +61,10 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
     let target_filters = target_filters.to_vec();
 
     Ok(Box::pin(async move {
+        engine
+            .field_rules(&target)
+            .await?
+            .refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
         let source_result = engine.execute_rows(&source, context).await?.relational()?;
         let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
         let plan =

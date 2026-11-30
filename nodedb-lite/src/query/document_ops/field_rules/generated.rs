@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use nodedb_crs::CrsContext;
+use nodedb_physical::physical_plan::document::merge_types::{MergeActionOp, MergeClauseOp};
 use nodedb_types::Value;
 
 use crate::error::LiteError;
@@ -53,6 +54,28 @@ impl SchemalessFieldRules {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// Refuse any MERGE clause that assigns or inserts a generated column.
+    pub(crate) fn refuse_merge_generated(
+        &self,
+        clauses: &[MergeClauseOp],
+    ) -> Result<(), LiteError> {
+        if !self.has_generated() {
+            return Ok(());
+        }
+        for clause in clauses {
+            match &clause.action {
+                MergeActionOp::Update { updates } => {
+                    self.refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
+                }
+                MergeActionOp::Insert { columns, .. } => {
+                    self.refuse_supplied_generated(columns.iter().map(String::as_str))?;
+                }
+                MergeActionOp::Delete | MergeActionOp::DoNothing => {}
+            }
+        }
+        Ok(())
     }
 
     fn first_generated<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Option<&'n str> {
@@ -309,5 +332,80 @@ mod tests {
         )
         .expect_err("division by zero");
         assert!(matches!(error, LiteError::DivisionByZero), "{error:?}");
+    }
+
+    /// MERGE clauses assigning or inserting a generated column are refused,
+    /// while non-generated writes, deletes, do-nothing, and collections
+    /// without generated columns succeed.
+    #[test]
+    fn refuse_merge_generated_checks_update_and_insert_clauses() {
+        use nodedb_physical::physical_plan::UpdateValue;
+        use nodedb_physical::physical_plan::document::merge_types::MergeClauseKind;
+
+        let clause = |kind, action| MergeClauseOp {
+            kind,
+            extra_predicate: Vec::new(),
+            action,
+        };
+        let update_clause = |cols: &[&str]| {
+            clause(
+                MergeClauseKind::Matched,
+                MergeActionOp::Update {
+                    updates: cols
+                        .iter()
+                        .map(|name| ((*name).to_string(), UpdateValue::Literal(Vec::new())))
+                        .collect(),
+                },
+            )
+        };
+        let insert_clause = |cols: &[&str]| {
+            clause(
+                MergeClauseKind::NotMatched,
+                MergeActionOp::Insert {
+                    columns: cols.iter().map(|name| (*name).to_string()).collect(),
+                    values: vec![UpdateValue::Literal(Vec::new()); cols.len()],
+                },
+            )
+        };
+
+        let with_gen = rules(&[("n", "INT"), ("twice", "INT GENERATED ALWAYS AS (n * 2)")]);
+
+        let err = with_gen
+            .refuse_merge_generated(&[
+                clause(MergeClauseKind::NotMatchedBySource, MergeActionOp::Delete),
+                update_clause(&["n", "twice"]),
+            ])
+            .expect_err("update assigning generated column");
+        assert!(is_generated_refusal(&err, "twice"), "{err:?}");
+        assert!(
+            matches!(&err, LiteError::ConstraintViolation { detail, .. } if detail.contains("UPDATE")),
+            "{err:?}"
+        );
+
+        let err = with_gen
+            .refuse_merge_generated(&[
+                clause(MergeClauseKind::Matched, MergeActionOp::DoNothing),
+                insert_clause(&["n", "twice"]),
+            ])
+            .expect_err("insert supplying generated column");
+        assert!(is_generated_refusal(&err, "twice"), "{err:?}");
+        assert!(
+            matches!(&err, LiteError::ConstraintViolation { detail, .. } if detail.contains("insert")),
+            "{err:?}"
+        );
+
+        with_gen
+            .refuse_merge_generated(&[
+                update_clause(&["n"]),
+                insert_clause(&["n"]),
+                clause(MergeClauseKind::NotMatchedBySource, MergeActionOp::Delete),
+                clause(MergeClauseKind::Matched, MergeActionOp::DoNothing),
+            ])
+            .expect("non-generated merge clauses succeed");
+
+        let plain = rules(&[("n", "INT"), ("twice", "INT")]);
+        plain
+            .refuse_merge_generated(&[update_clause(&["twice"]), insert_clause(&["twice"])])
+            .expect("collection without generated columns ignores check");
     }
 }

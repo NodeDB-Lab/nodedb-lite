@@ -89,6 +89,10 @@ async fn update_from_join_admitted<S: StorageEngine>(
     target_filters: &[u8],
     options: DocumentWriteOptions<'_>,
 ) -> Result<QueryResult, LiteError> {
+    engine
+        .field_rules(join.target_collection)
+        .await?
+        .refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
     let sources = read_documents(engine, join.source_collection, join.source_time).await?;
     let targets = read_documents(engine, join.target_collection, join.target_time).await?;
     let mutations = plan_join_rows(

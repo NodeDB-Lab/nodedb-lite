@@ -58,6 +58,10 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
     let source_columns = source_columns.to_vec();
 
     Ok(Box::pin(async move {
+        engine
+            .field_rules(&target)
+            .await?
+            .refuse_supplied_generated(source_columns.iter().map(|(field, _)| field.as_str()))?;
         let mut source_result = engine.execute_rows(&source, context).await?.relational()?;
         // The source rows leave the query here, so a working key never lands
         // in the target.

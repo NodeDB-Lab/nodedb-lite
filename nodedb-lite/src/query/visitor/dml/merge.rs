@@ -51,6 +51,10 @@ pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
     let phys_clauses = convert_merge_clauses(clauses, std::slice::from_ref(&alias))?;
 
     Ok(Box::pin(async move {
+        engine
+            .field_rules(&target)
+            .await?
+            .refuse_merge_generated(&phys_clauses)?;
         let source_result = engine.execute_rows(&source, context).await?.relational()?;
         let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
         // The target rows include the block's own writes.
