@@ -55,14 +55,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         {
             let mut spatial = self.spatial.lock_or_recover();
             for (collection, field) in tree_keys.iter().filter(|(c, _)| purges(c)) {
-                let purged = spatial.purge_versions_below(collection, field, horizon);
-                if purged > 0 {
-                    tree_purged += purged;
-                    self.fts_state.commits.snapshots.bump_structural(collection);
-                }
+                tree_purged += spatial.purge_versions_below(collection, field, horizon);
             }
         }
-        let (text_purged, text_changed) = self
+        let (text_purged, _) = self
             .fts_state
             .manager
             .lock_or_recover()
@@ -71,17 +67,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 horizon,
             )
             .map_err(NodeDbError::from)?;
-        for collection in &text_changed {
-            self.fts_state.commits.snapshots.bump_structural(collection);
-        }
-        let (sparse_purged, sparse_changed) = self
+        let (sparse_purged, _) = self
             .sparse_state
             .manager
             .lock_or_recover()
             .purge_versions_below_collections(&|collection| purges(collection).then_some(horizon));
-        for collection in &sparse_changed {
-            self.fts_state.commits.snapshots.bump_structural(collection);
-        }
         if vector_purged > 0 || tree_purged > 0 || text_purged > 0 || sparse_purged > 0 {
             tracing::debug!(
                 vector_purged,
@@ -152,10 +142,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         for key in changed {
             crate::engine::vector::durable::mark_graph_changed(&self.vector_state, &key);
-            self.fts_state
-                .commits
-                .snapshots
-                .bump_structural(key.collection());
         }
         purged
     }
