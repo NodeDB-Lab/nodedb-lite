@@ -200,3 +200,78 @@ fn capture_freezes_kv_overlay_via_cow() {
     );
     assert!(!captured.kv_overlay.contains_key(b"col\0k2".as_slice()));
 }
+
+#[test]
+fn enforce_retained_bytes_expires_oldest_non_expiring_pin_first() {
+    let core = core(1);
+    core.set_limits(SnapshotLimits {
+        max_retained_bytes: 4096,
+        ..SnapshotLimits::default()
+    });
+
+    let first = core.capture(CommitId::new(1));
+    let second = core.capture(CommitId::new(2));
+
+    assert_eq!(core.enforce_retained_bytes(4096), 0);
+    assert!(first.lease.check_active(first.cut.captured_at_ms).is_ok());
+    assert!(second.lease.check_active(second.cut.captured_at_ms).is_ok());
+
+    assert_eq!(core.enforce_retained_bytes(4097), 1);
+    assert!(matches!(
+        first.lease.check_active(first.cut.captured_at_ms),
+        Err(LiteError::SnapshotExpired { .. })
+    ));
+    assert!(second.lease.check_active(second.cut.captured_at_ms).is_ok());
+
+    assert_eq!(core.enforce_retained_bytes(4097), 1);
+    assert!(matches!(
+        second.lease.check_active(second.cut.captured_at_ms),
+        Err(LiteError::SnapshotExpired { .. })
+    ));
+    assert_eq!(core.enforce_retained_bytes(4097), 0);
+}
+
+#[test]
+fn record_compaction_outcome_expires_open_pins_after_consecutive_starvation() {
+    let core = core(1);
+    core.set_limits(SnapshotLimits {
+        compaction_starvation: 3,
+        ..SnapshotLimits::default()
+    });
+
+    // Declined compactions without any registered SnapshotCore pins reset the streak.
+    assert!(!core.record_compaction_outcome(true));
+
+    let first = core.capture(CommitId::new(1));
+    let second = core.capture(CommitId::new(2));
+
+    // Streak builds, resets on a successful compaction, then trips at threshold 3.
+    assert!(!core.record_compaction_outcome(true));
+    assert!(!core.record_compaction_outcome(true));
+    assert!(!core.record_compaction_outcome(false));
+    assert!(first.lease.check_active(first.cut.captured_at_ms).is_ok());
+
+    assert!(!core.record_compaction_outcome(true));
+    assert!(!core.record_compaction_outcome(true));
+    assert!(core.record_compaction_outcome(true));
+    assert!(matches!(
+        first.lease.check_active(first.cut.captured_at_ms),
+        Err(LiteError::SnapshotExpired { .. })
+    ));
+    assert!(matches!(
+        second.lease.check_active(second.cut.captured_at_ms),
+        Err(LiteError::SnapshotExpired { .. })
+    ));
+
+    // Zero compaction_starvation disables streak-based expiry.
+    drop((first, second));
+    core.set_limits(SnapshotLimits {
+        compaction_starvation: 0,
+        ..SnapshotLimits::default()
+    });
+    let third = core.capture(CommitId::new(3));
+    for _ in 0..5 {
+        assert!(!core.record_compaction_outcome(true));
+    }
+    assert!(third.lease.check_active(third.cut.captured_at_ms).is_ok());
+}

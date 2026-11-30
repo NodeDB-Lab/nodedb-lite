@@ -26,6 +26,8 @@ pub struct StorageGarbage {
     pub free_pages: u64,
     /// Pages below the allocation high-water mark, live and free together.
     pub allocated_pages: u64,
+    /// Estimated bytes pinned or waiting on deferred free-list reclamation.
+    pub retained_bytes: u64,
 }
 
 impl StorageGarbage {
@@ -51,6 +53,7 @@ mod tests {
         StorageGarbage {
             free_pages,
             allocated_pages,
+            retained_bytes: 0,
         }
     }
 

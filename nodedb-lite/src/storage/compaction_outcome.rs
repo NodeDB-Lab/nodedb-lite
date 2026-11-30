@@ -35,4 +35,7 @@ pub struct CompactionOutcome {
     /// report zero: [`NodeDbLite::compact`](crate::NodeDbLite::compact) fills it.
     #[serde(default)]
     pub vector_nodes_removed: u64,
+    /// True when storage compaction skipped because an open reader pinned the page range.
+    #[serde(default)]
+    pub declined_readers_pinned: bool,
 }

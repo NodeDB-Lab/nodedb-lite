@@ -160,6 +160,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             Self::restore_fts_indices(&storage, &governor).await?;
         let fts_state = Arc::new(FtsState::from_restored(fts_manager));
         fts_state.commits.snapshots.set_kv_local(&kv_local);
+        fts_state
+            .commits
+            .snapshots
+            .set_limits(config.snapshot_limits);
         let (hnsw_map, hnsw_id_map, hnsw_spans, hnsw_configs) =
             Self::restore_hnsw_indices(&storage).await?;
         let spatial_memory = nodedb_mem::ScopedMemory::new(

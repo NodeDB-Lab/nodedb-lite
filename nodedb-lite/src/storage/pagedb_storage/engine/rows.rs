@@ -91,6 +91,7 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
             reclaimed_segments: gc.reclaimed_segments,
             segment_bytes_freed: gc.reclaimed_bytes,
             vector_nodes_removed: 0,
+            declined_readers_pinned: stats.declined_readers_pinned,
         })
     }
 
@@ -103,6 +104,7 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         Ok(StorageGarbage {
             free_pages: stats.free_list_pending_entries,
             allocated_pages: stats.main_db_next_page_id,
+            retained_bytes: stats.free_list_pending_entries.saturating_mul(4096),
         })
     }
 }

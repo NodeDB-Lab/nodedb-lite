@@ -38,6 +38,7 @@ pub struct SnapshotCore {
 struct CoreState {
     clock: PublishedClock,
     limits: SnapshotLimits,
+    starvation_streak: u32,
     next_id: u64,
     open: BTreeMap<u64, PinRecord>,
     /// Open pins by the ordinal they read at, with the count at each ordinal.
@@ -144,6 +145,7 @@ impl SnapshotCore {
             state: Mutex::new(CoreState {
                 clock: PublishedClock::starting_at(ordinal),
                 limits,
+                starvation_streak: 0,
                 next_id: 0,
                 open: BTreeMap::new(),
                 pins: BTreeMap::new(),
@@ -249,6 +251,46 @@ impl SnapshotCore {
     #[cfg(test)]
     pub(crate) fn for_tests() -> Arc<Self> {
         Arc::new(Self::starting_at(0))
+    }
+
+    /// Update the retention and concurrency limits enforced on open pins.
+    pub(crate) fn set_limits(&self, limits: SnapshotLimits) {
+        self.state.lock_or_recover().limits = limits;
+    }
+
+    /// Mark the oldest non-expiring open pin expiring when retained bytes exceed `max_retained_bytes`.
+    pub(crate) fn enforce_retained_bytes(&self, retained_bytes: u64) -> usize {
+        let state = self.state.lock_or_recover();
+        if retained_bytes <= state.limits.max_retained_bytes {
+            return 0;
+        }
+        for rec in state.open.values() {
+            if !rec.expiring.load(Ordering::Acquire) {
+                rec.expiring.store(true, Ordering::Release);
+                return 1;
+            }
+        }
+        0
+    }
+
+    /// Record whether storage compaction declined due to pinned readers and expire pins on starvation.
+    pub(crate) fn record_compaction_outcome(&self, declined_readers_pinned: bool) -> bool {
+        let mut state = self.state.lock_or_recover();
+        if !declined_readers_pinned || state.open.is_empty() {
+            state.starvation_streak = 0;
+            return false;
+        }
+        state.starvation_streak = state.starvation_streak.saturating_add(1);
+        if state.limits.compaction_starvation > 0
+            && state.starvation_streak >= state.limits.compaction_starvation
+        {
+            for rec in state.open.values() {
+                rec.expiring.store(true, Ordering::Release);
+            }
+            state.starvation_streak = 0;
+            return true;
+        }
+        false
     }
 
     /// Raise the published high-water to `ordinal`.
@@ -413,6 +455,9 @@ impl Drop for SnapshotLease {
     fn drop(&mut self) {
         let mut state = self.core.state.lock_or_recover();
         let _ = state.open.remove(&self.id);
+        if state.open.is_empty() {
+            state.starvation_streak = 0;
+        }
         if let Entry::Occupied(mut pins) = state.pins.entry(self.ordinal) {
             let left = pins.get().saturating_sub(1);
             if left == 0 {

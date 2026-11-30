@@ -13,6 +13,7 @@ use super::defaults::{
 };
 use super::open_mode::OpenMode;
 use crate::storage::corruption::CorruptionPolicy;
+use crate::storage::snapshot::SnapshotLimits;
 
 /// Runtime configuration for a NodeDB-Lite instance.
 ///
@@ -224,6 +225,11 @@ pub struct LiteConfig {
     /// that engine. There `ReadOnly` requires a read-only engine.
     #[serde(default)]
     pub open_mode: OpenMode,
+
+    /// Limits applied to open snapshot pins (`max_open`, `max_age_ms`,
+    /// `max_retained_bytes`, and `compaction_starvation`).
+    #[serde(default)]
+    pub snapshot_limits: SnapshotLimits,
 }
 
 impl Default for LiteConfig {
@@ -254,6 +260,7 @@ impl Default for LiteConfig {
             corruption_policy: CorruptionPolicy::FailClosed,
             secure_delete: false,
             open_mode: OpenMode::Create,
+            snapshot_limits: SnapshotLimits::default(),
         }
     }
 }
@@ -287,6 +294,7 @@ mod tests {
         assert_eq!(cfg.auto_compact_ms, 0);
         assert!(!cfg.secure_delete);
         assert_eq!(cfg.open_mode, OpenMode::Create);
+        assert_eq!(cfg.snapshot_limits, SnapshotLimits::default());
     }
 
     #[test]
@@ -295,5 +303,18 @@ mod tests {
         let json = sonic_rs::to_string(&cfg).unwrap();
         let parsed: LiteConfig = sonic_rs::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
+
+        let with_custom = LiteConfig {
+            snapshot_limits: SnapshotLimits {
+                max_open: 32,
+                max_age_ms: 5_000,
+                max_retained_bytes: 1_048_576,
+                compaction_starvation: 2,
+            },
+            ..LiteConfig::default()
+        };
+        let custom_json = sonic_rs::to_string(&with_custom).unwrap();
+        let parsed_custom: LiteConfig = sonic_rs::from_str(&custom_json).unwrap();
+        assert_eq!(parsed_custom, with_custom);
     }
 }

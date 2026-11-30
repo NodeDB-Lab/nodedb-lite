@@ -150,7 +150,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// A read-only database refuses with `LiteError::ReadOnly`.
     pub async fn compact(&self) -> NodeDbResult<crate::storage::engine::CompactionOutcome> {
         let removed = self.compact_vector_pass().await?;
+        let garbage = self.storage.garbage_estimate().await?;
+        self.fts_state
+            .commits
+            .snapshots
+            .enforce_retained_bytes(garbage.retained_bytes);
         let mut outcome = self.storage.compact().await?;
+        self.fts_state
+            .commits
+            .snapshots
+            .record_compaction_outcome(outcome.declined_readers_pinned);
         outcome.vector_nodes_removed = u64::try_from(removed).unwrap_or(u64::MAX);
         Ok(outcome)
     }
@@ -173,8 +182,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<Option<crate::storage::engine::CompactionOutcome>> {
         let removed = self.compact_vector_pass().await?;
         let garbage = self.storage.garbage_estimate().await?;
+        self.fts_state
+            .commits
+            .snapshots
+            .enforce_retained_bytes(garbage.retained_bytes);
         let mut outcome = if garbage.warrants_auto_compaction() {
-            self.storage.compact().await?
+            let outcome = self.storage.compact().await?;
+            self.fts_state
+                .commits
+                .snapshots
+                .record_compaction_outcome(outcome.declined_readers_pinned);
+            outcome
         } else if removed > 0 {
             crate::storage::engine::CompactionOutcome::default()
         } else {

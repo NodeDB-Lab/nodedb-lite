@@ -68,7 +68,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // ── Vector and R-tree version purge ──────────────────────────────────
         // Runs before the index checkpoints below, so they persist the purged
-        // history.
+        // history. Enforce retained-byte bounds first so expired oldest pins
+        // are flagged before maintenance proceeds.
+        let garbage = self.storage.garbage_estimate().await?;
+        self.fts_state
+            .commits
+            .snapshots
+            .enforce_retained_bytes(garbage.retained_bytes);
         self.purge_index_versions().await?;
 
         let mut ops = Vec::new();

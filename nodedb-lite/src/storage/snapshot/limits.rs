@@ -3,7 +3,8 @@
 //! Retention and concurrency limits for open snapshot pins.
 
 /// Bounds enforced on active snapshot pins of one store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SnapshotLimits {
     /// Maximum concurrent active (non-expiring) open snapshots.
     pub max_open: usize,
@@ -37,5 +38,26 @@ mod tests {
         assert_eq!(limits.max_age_ms, 60_000);
         assert_eq!(limits.max_retained_bytes, 64 * 1024 * 1024);
         assert_eq!(limits.compaction_starvation, 3);
+    }
+
+    #[test]
+    fn serde_roundtrip_and_partial_defaults() {
+        let limits = SnapshotLimits {
+            max_open: 8,
+            compaction_starvation: 5,
+            ..SnapshotLimits::default()
+        };
+        let json = sonic_rs::to_string(&limits).unwrap();
+        let parsed: SnapshotLimits = sonic_rs::from_str(&json).unwrap();
+        assert_eq!(parsed, limits);
+
+        let partial: SnapshotLimits = sonic_rs::from_str(r#"{"max_open":4}"#).unwrap();
+        assert_eq!(
+            partial,
+            SnapshotLimits {
+                max_open: 4,
+                ..SnapshotLimits::default()
+            }
+        );
     }
 }
