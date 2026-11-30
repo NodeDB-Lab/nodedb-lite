@@ -21,6 +21,7 @@ use nodedb_types::Namespace;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::sparse_vector::clear::PreparedSparseReplacement;
 use crate::engine::spatial::prepared::{PreparedSpatialMutation, removals};
 use crate::engine::vector::prepared_source::{PreparedVectorGroup, VectorSourceMutation};
@@ -29,6 +30,7 @@ use crate::index::PreparedIndexDrop;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::text_index::PreparedTextPublication;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
@@ -101,11 +103,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         } = self
             .stage_source_removal(permit, name, ids, &landing)
             .await?;
-        let sparse_writes = sparse.take_writes();
+        let (text_writes, text_pub) =
+            self.stage_source_text_removal(name, ids, &landing.ids, ordinal)?;
+        let mut sparse_writes = sparse.take_writes();
+        sparse_writes.extend(text_writes);
         let retirement = StrictRetirement {
             vectors,
             spatial,
-            sparse,
+            sparse: (sparse, text_pub),
             sparse_writes,
             metadata: landing.metadata,
         };
@@ -144,6 +149,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         } = self
             .stage_source_removal(permit, name, ids, &landing)
             .await?;
+        let (text_writes, text_pub) =
+            self.stage_source_text_removal(name, ids, &landing.ids, ordinal)?;
         let (mut history, ddl) = HistoryWrite::begin_exclusive(self, permit, name).await?;
         {
             let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
@@ -164,17 +171,51 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         commit.writes.extend(spatial.take_writes()?);
         commit.chain_finalizer(Box::new(spatial));
         commit.writes.extend(sparse.take_writes());
+        commit.writes.extend(text_writes);
         commit.writes.extend(landing.metadata);
         // The DDL guard and the write-order lock hold until the batch resolves.
         commit.retained_guards.push(Box::new(ddl));
         commit.retained_guards.push(Box::new(order));
         commit
-            .with_publication((vector_sources, (sparse, dropped)))
+            .with_publication((vector_sources, (sparse, (text_pub, dropped))))
             .execute()
             .await?;
         self.remove_schema_version(name);
         self.forget_field_rules(name)?;
         Ok(ordinal)
+    }
+
+    fn stage_source_text_removal(
+        &self,
+        name: &str,
+        ids: &[String],
+        landed: &HashSet<&str>,
+        ordinal: i64,
+    ) -> Result<(Vec<WriteOp>, Option<PreparedTextPublication>), LiteError> {
+        if crate::nodedb::collection::is_reserved_collection(name) {
+            return Ok((Vec::new(), None));
+        }
+        let stale: Vec<(&str, Option<Value>)> = ids
+            .iter()
+            .filter(|id| !landed.contains(id.as_str()))
+            .map(|id| (id.as_str(), None))
+            .collect();
+        if stale.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let stamp = TextStamp::transient(ordinal);
+        let (prepared, _) = self
+            .fts_state
+            .manager
+            .lock_or_recover()
+            .prepare_collection_documents(name, &stale, stamp)?;
+        Ok((
+            vec![crate::engine::fts::checkpoint::checkpoint_incomplete_op()?],
+            Some(PreparedTextPublication::new(
+                std::sync::Arc::clone(&self.fts_state),
+                prepared,
+            )),
+        ))
     }
 
     /// Stage under `permit` the removal of every entry the source rows

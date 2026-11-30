@@ -18,7 +18,8 @@ pub(crate) use native_identity::{
 };
 pub(crate) use request::{DocumentMutation, DocumentTarget, DocumentWriteOptions};
 pub(crate) use strict_block::{
-    BlockStrict, prepare_block_strict, staged_row_images, staged_row_vectors,
+    BlockStrict, prepare_block_strict, prepare_block_strict_with_removals, staged_row_images,
+    staged_row_vectors,
 };
 pub(crate) use strict_commit::{
     StrictCommitLocks, StrictVectorWrites, commit_strict_unit, statement_rows,

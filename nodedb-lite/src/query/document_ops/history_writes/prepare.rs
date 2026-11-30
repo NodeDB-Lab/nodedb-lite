@@ -21,7 +21,19 @@ impl HistoryWrite {
         engine: &LiteQueryEngine<S>,
         collection: &str,
     ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
-        self.prepare_with_intervals(engine, collection, ALL_TIME)
+        self.prepare_with_intervals_and_removals(engine, collection, ALL_TIME, &[])
+            .await
+    }
+
+    /// [`Self::prepare`] with additional collection text removals
+    /// (such as retired strict storage identities during conversion).
+    pub(crate) async fn prepare_with_text_removals<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        extra_text_removals: &[(&str, crate::engine::fts::manager::TextStamp)],
+    ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
+        self.prepare_with_intervals_and_removals(engine, collection, ALL_TIME, extra_text_removals)
             .await
     }
 
@@ -145,6 +157,17 @@ impl HistoryWrite {
         collection: &str,
         intervals: VersionIntervals<'_>,
     ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
+        self.prepare_with_intervals_and_removals(engine, collection, intervals, &[])
+            .await
+    }
+
+    async fn prepare_with_intervals_and_removals<S: StorageEngine>(
+        &mut self,
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        intervals: VersionIntervals<'_>,
+        extra_text_removals: &[(&str, crate::engine::fts::manager::TextStamp)],
+    ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
         let Some(position) = self
             .units
             .iter()
@@ -220,7 +243,7 @@ impl HistoryWrite {
             )
             .await?
         } else {
-            crate::query::text_index::prepare_derived_publication(
+            crate::query::text_index::prepare_derived_with_removals(
                 engine,
                 collection,
                 &rows,
@@ -234,6 +257,7 @@ impl HistoryWrite {
                         .map(|row| row_value(&row))
                         .transpose()
                 },
+                extra_text_removals,
             )
             .await?
         };

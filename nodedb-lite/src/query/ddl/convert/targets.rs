@@ -12,7 +12,7 @@
 //! id no row carries, clears the sparse entries the rows do not derive,
 //! and removes the documents' meta.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nodedb_types::columnar::StrictSchema;
@@ -27,7 +27,8 @@ use crate::error::LiteError;
 use crate::index::IndexEngine;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::unit::{
-    BlockStrict, DerivedEntries, derives, prepare_block_strict, statement_rows, strict_derived,
+    BlockStrict, DerivedEntries, derives, prepare_block_strict_with_removals, statement_rows,
+    strict_derived,
 };
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -138,33 +139,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .iter()
             .map(|doc| document_to_row_with_id(Some(&doc.id), &doc.fields, &target_schema.columns))
             .collect();
-        let landed = match self
+        if let Err(e) = self
             .land_strict_rows(permit, source_name, &docs, &rows)
             .await
         {
-            Ok(landed) => landed,
-            Err(e) => {
-                self.strict.drop_collection(source_name).await?;
-                self.restore_indexes(source_name, IndexEngine::Document)
-                    .await?;
-                return Err(e);
-            }
-        };
-
-        // The batch indexed the text of each row under its row id. The text
-        // of a document no row carries ends at the batch's ordinal. The
-        // documents store no version, so their text keeps no history.
-        let stamp = TextStamp::transient(landed.ordinal);
-        let row_ids: HashSet<&str> = landed.ids.iter().map(String::as_str).collect();
-        {
-            let mut manager = self
-                .fts_state
-                .manager
-                .lock()
-                .map_err(|_| LiteError::LockPoisoned)?;
-            for doc in docs.iter().filter(|doc| !row_ids.contains(doc.id.as_str())) {
-                manager.remove_document_fields_at(source_name, &doc.id, stamp)?;
-            }
+            self.strict.drop_collection(source_name).await?;
+            self.restore_indexes(source_name, IndexEngine::Document)
+                .await?;
+            return Err(e);
         }
 
         self.register_strict_collection(source_name);
@@ -195,7 +177,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         name: &str,
         docs: &[Document],
         rows: &[Vec<Value>],
-    ) -> Result<LandedRows, LiteError> {
+    ) -> Result<(), LiteError> {
         let schema = self
             .strict
             .schema(name)
@@ -258,9 +240,26 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         // The R-tree takes each row's geometries after the documents' entries leave.
         spatial.stage(steps)?;
+        let text_removals: Vec<(String, TextStamp)> = docs
+            .iter()
+            .filter(|doc| !landing.ids.contains(doc.id.as_str()))
+            .map(|doc| (doc.id.clone(), TextStamp::transient(ordinal)))
+            .collect();
+        let extra_text = if text_removals.is_empty() {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(name.to_owned(), text_removals)])
+        };
         let candidates = BTreeMap::from([(name.to_owned(), source.into_candidate())]);
-        let strict_rows =
-            prepare_block_strict(self, permit, candidates, row_lock, Some(&mut vectors)).await?;
+        let strict_rows = prepare_block_strict_with_removals(
+            self,
+            permit,
+            candidates,
+            row_lock,
+            Some(&mut vectors),
+            extra_text,
+        )
+        .await?;
 
         let mut commit = history.prepare_without_derived(self, name)?;
         // The sparse clear comes first, so the rows' sparse writes land after it.
@@ -289,16 +288,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         commit.execute().await?;
         self.remove_schema_version(name);
         self.forget_field_rules(name)?;
-        Ok(LandedRows { ids, ordinal })
+        Ok(())
     }
-}
-
-/// The strict rows a conversion landed.
-struct LandedRows {
-    /// The storage id of each row, in document order.
-    ids: Vec<String>,
-    /// The ordinal the documents' removals stamp.
-    ordinal: i64,
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

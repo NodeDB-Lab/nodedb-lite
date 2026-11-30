@@ -19,7 +19,9 @@ use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::graph::label_clear::ClearLabels;
 use crate::nodedb::core::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
+use crate::query::text_index::PreparedTextPublication;
 use crate::storage::engine::StorageEngine;
+use crate::storage::snapshot::StructuralEpochBump;
 use crate::storage::source_commit::OwnedPreparedSource;
 
 /// Key prefix of a persisted incarnation in the `Meta` namespace.
@@ -157,15 +159,49 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let stamp = crate::engine::fts::manager::TextStamp::transient(
                 crate::runtime::next_system_ordinal(guard.ordinal_admission()),
             );
-            self.reindex_documents_local(
-                collection,
-                forgotten.doc_ids.iter().map(String::as_str),
-                stamp,
-            )
-            .map_err(NodeDbError::from)?;
-            self.flush_admitted(guard.permit()).await?;
             let logical = collection.strip_prefix("__edges__").unwrap_or(collection);
-            self.fts_state.commits.snapshots.bump_structural(logical);
+            let rows: Vec<(&str, Option<nodedb_types::Value>)> = forgotten
+                .doc_ids
+                .iter()
+                .map(|id| (id.as_str(), None))
+                .collect();
+            let (writes, text_pub) = if rows.is_empty()
+                || crate::nodedb::collection::is_reserved_collection(collection)
+            {
+                (Vec::new(), None)
+            } else {
+                let (prepared, _) = self
+                    .fts_state
+                    .manager
+                    .lock_or_recover()
+                    .prepare_collection_documents(collection, &rows, stamp)
+                    .map_err(NodeDbError::from)?;
+                (
+                    vec![
+                        crate::engine::fts::checkpoint::checkpoint_incomplete_op()
+                            .map_err(NodeDbError::from)?,
+                    ],
+                    Some(PreparedTextPublication::new(
+                        Arc::clone(&self.fts_state),
+                        prepared,
+                    )),
+                )
+            };
+            OwnedPreparedSource {
+                storage: Arc::clone(&self.storage),
+                registry: Arc::clone(&self.fts_state.commits),
+                writes,
+                publication: (
+                    text_pub,
+                    StructuralEpochBump::new(&self.fts_state.commits.snapshots, logical),
+                ),
+                #[cfg(not(target_arch = "wasm32"))]
+                queues: Vec::new(),
+                guards: Vec::new(),
+            }
+            .execute_admitted(guard.permit())
+            .await?;
+            self.flush_admitted(guard.permit()).await?;
             Ok(forgotten.mutation_ids.len())
         }
         .await;

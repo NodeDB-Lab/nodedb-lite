@@ -14,11 +14,9 @@ use nodedb_types::value::Value;
 
 use crate::engine::columnar::store::key_of_row;
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::query::columnar_ops::writes::{delete_rows, insert_row};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::index_columnar_rows;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 use super::super::composite_key::declared_key_columns;
@@ -123,31 +121,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // and every index on it. The same batch moves the sparse entries to
         // the row ids and writes the columnar metadata. A refused batch
         // rolls the columnar collection back and leaves the source whole.
-        let stamp = match self
+        if let Err(e) = self
             .land_converted_rows(permit, source_name, &source, metadata)
             .await
         {
-            Ok(stamp) => stamp,
-            Err(e) => {
-                self.drop_converted_columnar(permit, source_name, rows)
-                    .await?;
-                return Err(e);
-            }
-        };
-
-        // The rows are columnar rows: their text is indexed under the
-        // columnar row ids. Columnar text keeps no history.
-        self.fts_state
-            .manager
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .drop_collection(source_name)?;
-        index_columnar_rows(
-            self,
-            source_name,
-            rows.iter().map(Vec::as_slice),
-            TextStamp::transient(stamp),
-        )?;
+            self.drop_converted_columnar(permit, source_name, rows)
+                .await?;
+            return Err(e);
+        }
 
         self.register_columnar_collection(source_name);
         self.set_schema_version(source_name, 1);

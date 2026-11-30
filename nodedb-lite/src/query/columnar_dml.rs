@@ -16,7 +16,6 @@ use nodedb_types::value::Value;
 
 use crate::engine::columnar::store::key_of_row;
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::assignments::{
@@ -29,7 +28,6 @@ use super::columnar_ops::writes::{
     Replacement, RowDerived, SourceParts, commit_derived, replace_rows,
 };
 use super::engine::LiteQueryEngine;
-use super::text_index::index_columnar_rows;
 use super::visitor::scan_post::filter_mask;
 
 /// Insert rows into a columnar collection.
@@ -97,7 +95,6 @@ async fn insert_admitted<S: StorageEngine>(
         prepared.effects().get(mark..).unwrap_or_default(),
         &priors,
     )?;
-    let stamp = derived.ordinal;
     commit_derived(
         SourceParts::of(engine),
         permit,
@@ -107,13 +104,6 @@ async fn insert_admitted<S: StorageEngine>(
         derived,
     )
     .await?;
-    // Columnar text keeps no history. The statement's text stamps its last ordinal.
-    index_columnar_rows(
-        engine,
-        collection,
-        written.iter().map(Vec::as_slice),
-        TextStamp::transient(stamp),
-    )?;
     let affected = written.len() as u64;
 
     Ok((
@@ -279,12 +269,6 @@ async fn update_admitted<S: StorageEngine>(
     // R-tree entries and vector nodes move in the rows' batch.
     let stamp = crate::runtime::next_system_ordinal(permit.ordinal_admission());
     let written = replace_rows(engine, permit, collection, planned, stamp).await?;
-    index_columnar_rows(
-        engine,
-        collection,
-        written.iter().map(Vec::as_slice),
-        TextStamp::transient(stamp),
-    )?;
     Ok(QueryResult {
         columns: Vec::new(),
         rows: Vec::new(),

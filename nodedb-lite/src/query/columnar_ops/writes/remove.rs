@@ -9,8 +9,6 @@
 use nodedb_types::value::Value;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::fts::manager::TextStamp;
-use crate::engine::index_integration::deindex_row_text;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -67,11 +65,5 @@ pub(crate) async fn delete_rows<S: StorageEngine>(
         derived,
     )
     .await?;
-
-    // Columnar text keeps no history: its ended text lives until the purge.
-    let text = TextStamp::transient(stamp);
-    for id in &ids {
-        deindex_row_text(collection, id, &engine.fts_state.manager, text)?;
-    }
     Ok(ended.len())
 }

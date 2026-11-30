@@ -8,8 +8,6 @@ use std::sync::Arc;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use crate::engine::fts::manager::TextStamp;
-use crate::engine::index_integration::GeohashRow;
 use crate::engine::strict::crud::duplicate_primary_key;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::error::LiteError;
@@ -143,9 +141,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let stamp = crate::engine::fts::ordinal_admission::SystemStamp::At(ordinal);
         let registration = self.fts_state.commits.register()?;
         let columnar = std::sync::Arc::clone(&self.columnar);
+        let crdt = std::sync::Arc::clone(&self.crdt);
         let storage = std::sync::Arc::clone(&self.storage);
         let spatial = self.query_engine.spatial_handles();
         let fts_state = std::sync::Arc::clone(&self.fts_state);
+        let indexes = std::sync::Arc::clone(&self.query_engine.indexes);
+        let sparse_state = std::sync::Arc::clone(&self.sparse_state);
+        #[cfg(not(target_arch = "wasm32"))]
+        let fts_outbound = self.query_engine.fts_outbound.clone();
         let vector_state = std::sync::Arc::clone(&self.vector_state);
         let crs = self.query_engine.crs_context();
         let collection = collection.to_string();
@@ -170,8 +173,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         Ok(values.clone())
                     })
                     .await?;
-                // The row, its R-tree entries and its vector nodes commit in
-                // one batch. The live R-tree and graphs change once it commits.
+                // The row, its R-tree entries, vector nodes, sparse entries, and text commit in one batch.
                 let change = RowChange {
                     before: before.as_deref().map(|row| RowImage {
                         id: &row_id,
@@ -192,6 +194,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 commit_derived(
                     SourceParts {
                         columnar: &columnar,
+                        crdt: &crdt,
+                        fts: &fts_state,
+                        indexes: &indexes,
+                        sparse: &sparse_state,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        fts_outbound: fts_outbound.as_deref(),
                         spatial,
                         vector_state: &vector_state,
                     },
@@ -202,29 +210,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     derived,
                 )
                 .await?;
-                // Columnar text keeps no history: its ended text lives until the purge.
-                let text = TextStamp::transient(ordinal);
-                crate::engine::index_integration::index_row_text(
-                    &collection,
-                    &row_id,
-                    &schema.columns,
-                    &values,
-                    &fts_state.manager,
-                    text,
-                )?;
-                let profile = columnar.profile(&collection)?;
-                crate::engine::index_integration::index_geohash(
-                    GeohashRow {
-                        collection: &collection,
-                        row_id: &row_id,
-                        schema: &schema,
-                        profile: profile.as_ref(),
-                        values: &values,
-                    },
-                    &fts_state.manager,
-                    &crs,
-                    text,
-                )?;
                 Ok(())
             }
             .await;

@@ -10,19 +10,21 @@ use nodedb_types::value::Value;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::fts::maintain::FtsOutbound;
-use crate::engine::fts::manager::TextStamp;
-use crate::engine::index_integration::{GeohashRow, index_geohash, index_row_text};
+use crate::engine::fts::manager::{PreparedCollectionMutation, TextStamp};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
+use crate::storage::source_commit::PreparedSourcePublication;
 
 #[path = "text_index_columnar.rs"]
 mod columnar;
 #[path = "text_index_hydration.rs"]
 mod hydration;
-pub(crate) use columnar::prepare_columnar_derived_publication;
+pub(crate) use columnar::{
+    ColumnarDerivedContext, prepare_columnar_derived_publication, prepare_columnar_derived_with,
+};
 pub(crate) use hydration::{
     NativeRow, hydrate_native_text_hits, native_index_fields, native_rows, native_text_allowed_ids,
     publish_native_ids,
@@ -32,6 +34,7 @@ pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
     indexes: std::sync::Arc<crate::index::IndexCatalog>,
     text: Option<crate::engine::fts::manager::PreparedCollectionMutation>,
+    text_error: Option<LiteError>,
     document: Option<crate::index::prepared::PreparedDocumentIndexes>,
     sparse_state: std::sync::Arc<crate::engine::sparse_vector::SparseVectorState>,
     sparse: crate::engine::sparse_vector::prepared::PreparedSparseDocuments,
@@ -41,6 +44,8 @@ pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
     storage_type: std::marker::PhantomData<S>,
     writes: Vec<crate::storage::engine::WriteOp>,
 }
+
+const DERIVED_APPLY_CHUNK_SIZE: usize = 64;
 
 impl<S: StorageEngine> PreparedDerivedPublication<S> {
     pub(crate) fn take_writes(&mut self) -> Vec<crate::storage::engine::WriteOp> {
@@ -60,7 +65,21 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
     }
 
     /// Stage work that stays invisible until [`Self::expose`]. The reader gate is free.
-    pub(crate) fn apply(&mut self, _commit: CommitId) {}
+    pub(crate) fn apply(&mut self, _commit: CommitId) {
+        use crate::nodedb::lock_ext::LockExt;
+
+        loop {
+            let more = self
+                .sparse_state
+                .manager
+                .lock_or_recover()
+                .apply_chunk(&mut self.sparse, DERIVED_APPLY_CHUNK_SIZE);
+            if !more {
+                break;
+            }
+        }
+        apply_text_chunks(&self.fts, &mut self.text, &mut self.text_error);
+    }
 
     /// Publish the derived state of a committed batch.
     ///
@@ -77,25 +96,102 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
             .manager
             .lock_or_recover()
             .publish_document_changes(self.sparse);
-        if let Some(text) = self.text {
-            let published = self
-                .fts
-                .manager
-                .lock_or_recover()
-                .publish_collection_documents(text);
-            // The committed rows stay the truth. The collection refuses text reads,
-            // and the checkpoint stays incomplete, so the next open rebuilds it.
-            if let Err(error) = published {
-                self.fts.distrust_checkpoint();
-                notes.after_gate(move || {
-                    tracing::error!(
-                        %error,
-                        "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
-                    );
-                });
+        expose_text_stage(&self.fts, self.text_error, self.text, &mut notes);
+        notes
+    }
+}
+
+/// Staged FTS document mutation without sparse or secondary-index coupling.
+pub(crate) struct PreparedTextPublication {
+    fts: std::sync::Arc<crate::engine::fts::FtsState>,
+    text: Option<PreparedCollectionMutation>,
+    error: Option<LiteError>,
+}
+
+impl PreparedTextPublication {
+    pub(crate) fn new(
+        fts: std::sync::Arc<crate::engine::fts::FtsState>,
+        text: PreparedCollectionMutation,
+    ) -> Self {
+        Self {
+            fts,
+            text: Some(text),
+            error: None,
+        }
+    }
+}
+
+impl PreparedSourcePublication for PreparedTextPublication {
+    fn apply(&mut self, _commit: CommitId) {
+        apply_text_chunks(&self.fts, &mut self.text, &mut self.error);
+    }
+
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
+        expose_text_stage(&self.fts, self.error, self.text, &mut notes);
+        notes
+    }
+
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+
+    fn abandon(self) {}
+}
+
+fn apply_text_chunks(
+    fts: &crate::engine::fts::FtsState,
+    text: &mut Option<PreparedCollectionMutation>,
+    text_error: &mut Option<LiteError>,
+) {
+    use crate::nodedb::lock_ext::LockExt;
+
+    if let Some(prepared) = text
+        && text_error.is_none()
+    {
+        loop {
+            let more = {
+                let mut manager = fts.manager.lock_or_recover();
+                manager.apply_chunk(prepared, DERIVED_APPLY_CHUNK_SIZE)
+            };
+            match more {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    *text_error = Some(error);
+                    break;
+                }
             }
         }
-        notes
+    }
+}
+
+fn expose_text_stage(
+    fts: &crate::engine::fts::FtsState,
+    text_error: Option<LiteError>,
+    text: Option<PreparedCollectionMutation>,
+    notes: &mut PublishNotes,
+) {
+    use crate::nodedb::lock_ext::LockExt;
+
+    let published = match (text_error, text) {
+        (Some(error), _) => Err(error),
+        (None, Some(prepared)) => fts
+            .manager
+            .lock_or_recover()
+            .finish_collection_documents(prepared),
+        (None, None) => Ok(()),
+    };
+    // The committed rows stay the truth. The collection refuses text reads,
+    // and the checkpoint stays incomplete, so the next open rebuilds it.
+    if let Err(error) = published {
+        fts.distrust_checkpoint();
+        notes.after_gate(move || {
+            tracing::error!(
+                %error,
+                "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
+            );
+        });
     }
 }
 
@@ -107,6 +203,29 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
     stamp: TextStamp,
     sync_enabled: bool,
     read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    prepare_derived_with_removals(
+        engine,
+        collection,
+        rows,
+        stamp,
+        sync_enabled,
+        read_current,
+        &[],
+    )
+    .await
+}
+
+/// [`prepare_derived_publication`] with additional collection text removals
+/// (such as retired storage identities during format conversion).
+pub(crate) async fn prepare_derived_with_removals<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    stamp: TextStamp,
+    sync_enabled: bool,
+    read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
+    extra_text_removals: &[(&str, TextStamp)],
 ) -> Result<PreparedDerivedPublication<S>, LiteError> {
     let document = engine.indexes.prepare_document_changes(
         collection,
@@ -121,6 +240,7 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
         stamp,
         sync_enabled,
         Some(document),
+        extra_text_removals,
     )
     .await
 }
@@ -147,6 +267,7 @@ pub(crate) async fn prepare_authoritative_derived_publication<S: StorageEngine>(
         stamp,
         sync_enabled,
         Some(document),
+        &[],
     )
     .await
 }
@@ -159,7 +280,28 @@ pub(crate) async fn prepare_strict_derived_publication<S: StorageEngine>(
     stamp: TextStamp,
     sync_enabled: bool,
 ) -> Result<PreparedDerivedPublication<S>, LiteError> {
-    prepare_collection_publication(engine, collection, rows, stamp, sync_enabled, None).await
+    prepare_strict_derived_with_removals(engine, collection, rows, stamp, sync_enabled, &[]).await
+}
+
+/// [`prepare_strict_derived_publication`] with additional collection text removals.
+pub(crate) async fn prepare_strict_derived_with_removals<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    stamp: TextStamp,
+    sync_enabled: bool,
+    extra_text_removals: &[(&str, TextStamp)],
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    prepare_collection_publication(
+        engine,
+        collection,
+        rows,
+        stamp,
+        sync_enabled,
+        None,
+        extra_text_removals,
+    )
+    .await
 }
 
 async fn prepare_collection_publication<S: StorageEngine>(
@@ -169,6 +311,7 @@ async fn prepare_collection_publication<S: StorageEngine>(
     stamp: TextStamp,
     sync_enabled: bool,
     mut document: Option<crate::index::prepared::PreparedDocumentIndexes>,
+    extra_text_removals: &[(&str, TextStamp)],
 ) -> Result<PreparedDerivedPublication<S>, LiteError> {
     use crate::nodedb::lock_ext::LockExt;
 
@@ -183,11 +326,11 @@ async fn prepare_collection_publication<S: StorageEngine>(
         .sparse_state
         .manager
         .lock_or_recover()
-        .prepare_document_changes(collection, rows)?;
+        .prepare_document_changes_at(collection, rows, stamp.ordinal)?;
     writes.extend(sparse.take_writes());
     let text = if crate::nodedb::collection::is_reserved_collection(collection) {
         None
-    } else {
+    } else if extra_text_removals.is_empty() {
         Some(
             engine
                 .fts_state
@@ -195,6 +338,31 @@ async fn prepare_collection_publication<S: StorageEngine>(
                 .lock_or_recover()
                 .prepare_collection_documents(collection, rows, stamp)?,
         )
+    } else {
+        let mut versions: Vec<_> = rows
+            .iter()
+            .map(|(id, body)| crate::engine::fts::manager::PreparedTextRow {
+                id,
+                body: body.as_ref(),
+                stamp,
+                geohash: None,
+            })
+            .collect();
+        for &(id, removal_stamp) in extra_text_removals {
+            versions.push(crate::engine::fts::manager::PreparedTextRow {
+                id,
+                body: None,
+                stamp: removal_stamp,
+                geohash: None,
+            });
+        }
+        let (candidate, mut entries) = engine
+            .fts_state
+            .manager
+            .lock_or_recover()
+            .prepare_collection_versions(collection, &versions, false)?;
+        entries.truncate(rows.len());
+        Some((candidate, entries))
     };
     #[cfg(not(target_arch = "wasm32"))]
     let outbound =
@@ -208,6 +376,7 @@ async fn prepare_collection_publication<S: StorageEngine>(
         fts: std::sync::Arc::clone(&engine.fts_state),
         indexes: std::sync::Arc::clone(&engine.indexes),
         text: text.map(|(candidate, _)| candidate),
+        text_error: None,
         document,
         sparse_state: std::sync::Arc::clone(&engine.sparse_state),
         sparse,
@@ -224,46 +393,6 @@ async fn prepare_collection_publication<S: StorageEngine>(
 #[cfg(not(target_arch = "wasm32"))]
 fn outbound<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> Option<&FtsOutbound<S>> {
     engine.fts_outbound.as_deref()
-}
-
-/// Index columnar rows a SQL write stored, given their values in schema
-/// order: text columns per field and whole, and a spatial profile's geohash.
-/// The text writes run at `stamp`.
-pub(crate) fn index_columnar_rows<'a, S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    rows: impl IntoIterator<Item = &'a [Value]>,
-    stamp: TextStamp,
-) -> Result<(), LiteError> {
-    let Some(schema) = engine.columnar.schema(collection)? else {
-        return Ok(());
-    };
-    let profile = engine.columnar.profile(collection)?;
-    let crs = engine.crs_context();
-    for values in rows {
-        let id = engine.columnar.storage_id_for_row(collection, values)?;
-        index_row_text(
-            collection,
-            &id,
-            &schema.columns,
-            values,
-            &engine.fts_state.manager,
-            stamp,
-        )?;
-        index_geohash(
-            GeohashRow {
-                collection,
-                row_id: &id,
-                schema: &schema,
-                profile: profile.as_ref(),
-                values,
-            },
-            &engine.fts_state.manager,
-            &crs,
-            stamp,
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

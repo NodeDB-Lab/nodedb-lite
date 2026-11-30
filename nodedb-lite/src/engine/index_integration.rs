@@ -244,22 +244,6 @@ pub(crate) fn geohash_text(
     crate::engine::columnar::spatial_profile::compute_geohash(&geom, crs)
 }
 
-/// Remove a row from every text index of its collection, as a write at `stamp`.
-///
-/// R-tree spatial removal requires the original geometry (uses
-/// `SpatialIndexManager.remove_document` directly). HNSW uses soft-delete
-/// (tombstone) which doesn't need the original vector — call
-/// `HnswIndex.delete(node_id)` directly when the node ID is known.
-pub(crate) fn deindex_row_text(
-    collection: &str,
-    row_id: &str,
-    fts: &Mutex<FtsCollectionManager>,
-    stamp: TextStamp,
-) -> Result<(), LiteError> {
-    fts.lock_or_recover()
-        .remove_document_fields_at(collection, row_id, stamp)
-}
-
 /// A public display label from primary-key values in schema order.
 /// Native index identities use the engine's complete encoded key instead.
 pub(crate) fn row_id(columns: &[nodedb_types::columnar::ColumnDef], values: &[Value]) -> String {

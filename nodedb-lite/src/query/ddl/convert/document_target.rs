@@ -89,31 +89,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     IndexEngine::Document,
                 )
                 .await?;
-            let stamp = match self
+            if let Err(e) = self
                 .land_documents(permit, source_name, &schema, &rows, &strict_ids)
                 .await
             {
-                Ok(stamp) => stamp,
-                Err(e) => {
-                    self.restore_indexes(source_name, IndexEngine::Strict)
-                        .await?;
-                    return Err(e);
-                }
-            };
-            converted = rows.len() as u64;
-
-            // The batch indexed the documents' text under the new document
-            // ids, so the text under each strict row's id ends at the
-            // batch's stamp. The documents store no version, so their text
-            // keeps no history.
-            let mut manager = self
-                .fts_state
-                .manager
-                .lock()
-                .map_err(|_| LiteError::LockPoisoned)?;
-            for id in &strict_ids {
-                manager.remove_document_fields_at(source_name, id, stamp)?;
+                self.restore_indexes(source_name, IndexEngine::Strict)
+                    .await?;
+                return Err(e);
             }
+            converted = rows.len() as u64;
         }
 
         self.register_collection(source_name);
@@ -131,7 +115,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Land `rows`, the rows of strict collection `name` under `schema`
     /// whose storage ids are `strict_ids`, as documents with fresh ids, in
     /// one batch under `permit` that retires the strict collection.
-    /// Returns the stamp of the documents' text.
     ///
     /// The vector lease comes before the native candidate, as every vector
     /// source takes it. The sparse clear prepares before the documents'
@@ -144,7 +127,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         schema: &StrictSchema,
         rows: &[Vec<Value>],
         strict_ids: &[String],
-    ) -> Result<TextStamp, LiteError> {
+    ) -> Result<(), LiteError> {
         // Every document takes a fresh id, so no strict row's entry stays.
         let landing = Landing {
             ids: HashSet::new(),
@@ -160,6 +143,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .stage_source_removal(permit, name, strict_ids, &landing)
             .await?;
         let mut history = HistoryWrite::begin(self, permit, name).await?;
+        let mut written_ids = HashSet::with_capacity(rows.len());
         {
             let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             for values in rows {
@@ -174,10 +158,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 history
                     .apply(&mut crdt, name, &write)
                     .map_err(|e| conversion_refused(name, "document", &doc_id, e))?;
+                written_ids.insert(doc_id);
             }
         }
-        let stamp = history.text_stamp_of(name);
-        let mut commit = match history.prepare(self, name).await? {
+        let removal_stamp = TextStamp::transient(history.text_stamp_of(name).ordinal);
+        let text_removals: Vec<(&str, TextStamp)> = strict_ids
+            .iter()
+            .filter(|id| !written_ids.contains(id.as_str()))
+            .map(|id| (id.as_str(), removal_stamp))
+            .collect();
+        let mut commit = match history
+            .prepare_with_text_removals(self, name, &text_removals)
+            .await?
+        {
             Some(commit) => commit,
             None => history.prepare_without_derived(self, name)?,
         };
@@ -212,7 +205,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await?;
         self.remove_schema_version(name);
         self.forget_field_rules(name)?;
-        Ok(stamp)
+        Ok(())
     }
 }
 

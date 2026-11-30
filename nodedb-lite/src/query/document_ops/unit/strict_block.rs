@@ -15,6 +15,7 @@ use nodedb_types::{DatabaseId, TenantId};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::index_integration::has_vector_column;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictCandidate};
@@ -23,7 +24,7 @@ use crate::error::LiteError;
 use crate::index::IndexEngine;
 use crate::query::columnar_ops::writes::RowDerived;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::prepare_strict_derived_publication;
+use crate::query::text_index::prepare_strict_derived_with_removals;
 use crate::query::txn::block::TxnBlock;
 use crate::query::txn::vector::FieldVectors;
 use crate::storage::engine::StorageEngine;
@@ -150,7 +151,21 @@ pub(crate) async fn prepare_block_strict<S: StorageEngine>(
     permit: &TextMutationPermit,
     candidates: BTreeMap<String, StrictCandidate>,
     rows: OwnedMutexGuard<()>,
+    vectors: Option<&mut PreparedVectorGroup<S>>,
+) -> Result<BlockStrict<S>, LiteError> {
+    prepare_block_strict_with_removals(engine, permit, candidates, rows, vectors, BTreeMap::new())
+        .await
+}
+
+/// [`prepare_block_strict`] with additional collection text removals
+/// (such as retired source document identities during conversion).
+pub(crate) async fn prepare_block_strict_with_removals<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    candidates: BTreeMap<String, StrictCandidate>,
+    rows: OwnedMutexGuard<()>,
     mut vectors: Option<&mut PreparedVectorGroup<S>>,
+    mut extra_text_removals: BTreeMap<String, Vec<(String, TextStamp)>>,
 ) -> Result<BlockStrict<S>, LiteError> {
     let mut writes = Vec::new();
     let mut images = Vec::new();
@@ -176,14 +191,18 @@ pub(crate) async fn prepare_block_strict<S: StorageEngine>(
             .values()
             .map(|row| (row.document_id.as_str(), row.after.clone()))
             .collect();
+        let removals = extra_text_removals.remove(&collection).unwrap_or_default();
+        let removal_refs: Vec<(&str, TextStamp)> =
+            removals.iter().map(|(id, s)| (id.as_str(), *s)).collect();
         // Raw strict writes do not enqueue automatic full-text sync entries.
         derived.push(
-            prepare_strict_derived_publication(
+            prepare_strict_derived_with_removals(
                 engine,
                 &collection,
                 &public_changes,
                 source.text_stamp(),
                 false,
+                &removal_refs,
             )
             .await?,
         );
