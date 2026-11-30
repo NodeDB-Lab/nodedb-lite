@@ -77,13 +77,9 @@ pub async fn kv_get<S: StorageEngine>(
         StagedState::Deleted => return Ok(QueryResult::empty()),
         StagedState::Unstaged => {}
     }
-    let stored = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
+    let stored =
+        super::overlay::read_stored_with_pin(&*engine.storage, pin.as_deref(), &rkey).await?;
 
     match stored {
         None => Ok(QueryResult::empty()),
@@ -120,13 +116,9 @@ pub async fn kv_get_ttl<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
-    let stored = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
+    let stored =
+        super::overlay::read_stored_with_pin(&*engine.storage, pin.as_deref(), &rkey).await?;
 
     let ttl_ms: i64 = match stored {
         None => -2,
@@ -159,16 +151,12 @@ pub async fn kv_batch_get<S: StorageEngine>(
     keys: &[Vec<u8>],
 ) -> Result<QueryResult, LiteError> {
     let _source = super::source::read(engine).await?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
     for key in keys {
         let rkey = kv_key(collection, key);
-        let stored = engine
-            .storage
-            .get(Namespace::Kv, &rkey)
-            .await
-            .map_err(|e| LiteError::Storage {
-                detail: e.to_string(),
-            })?;
+        let stored =
+            super::overlay::read_stored_with_pin(&*engine.storage, pin.as_deref(), &rkey).await?;
         let val = match stored {
             None => Value::Null,
             Some(raw) => match decode_value(&raw) {
@@ -201,13 +189,9 @@ pub async fn kv_field_get<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
-    let stored = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
+    let stored =
+        super::overlay::read_stored_with_pin(&*engine.storage, pin.as_deref(), &rkey).await?;
 
     let raw = match stored {
         None => return Ok(QueryResult::empty()),
@@ -253,6 +237,7 @@ pub async fn kv_scan<S: StorageEngine>(
     _surrogate_ceiling: Option<u32>,
 ) -> Result<QueryResult, LiteError> {
     let _source = super::source::read(engine).await?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
     let start = kv_key(collection, cursor);
     // Every key of `collection` sorts below `{collection}\x01`, so the scan
     // stops at the collection's end instead of reading later collections.
@@ -265,9 +250,24 @@ pub async fn kv_scan<S: StorageEngine>(
         Some(block) => block.kv_staged(collection)?,
         None => None,
     };
-    let limit = staged
-        .as_ref()
-        .map_or(count, |staged| count.saturating_add(staged.len()));
+    let overlay_entries = pin
+        .as_deref()
+        .map(|pin| {
+            super::overlay::overlay_in_range(pin.kv_overlay(), collection, Some(cursor), None)
+        })
+        .unwrap_or_default();
+    let extra = overlay_entries.len().saturating_add(
+        staged
+            .as_ref()
+            .map_or(0, crate::query::txn::kv::StagedKv::len),
+    );
+    let limit = if count == 0 {
+        0
+    } else if pin.is_some() {
+        count.saturating_add(extra).saturating_add(32)
+    } else {
+        count.saturating_add(extra)
+    };
     let entries = engine
         .storage
         .scan_range_bounded(Namespace::Kv, Some(&start), Some(&end), Some(limit))
@@ -276,22 +276,7 @@ pub async fn kv_scan<S: StorageEngine>(
             detail: e.to_string(),
         })?;
 
-    let mut found: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(count.min(entries.len()));
-    for (composite_key, raw_value) in &entries {
-        let Some((coll, user_key_bytes)) = split_kv_key(composite_key) else {
-            continue;
-        };
-        if coll != collection {
-            break;
-        }
-        let Some((deadline, user_bytes)) = decode_value(raw_value) else {
-            continue;
-        };
-        if is_expired(deadline) {
-            continue;
-        }
-        found.push((user_key_bytes.to_vec(), user_bytes.to_vec()));
-    }
+    let mut found = super::overlay::merge_overlay_entries(collection, entries, &overlay_entries);
     if let Some(staged) = &staged {
         found = staged.overlay(found)?;
         found.retain(|(key, _)| key.as_slice() >= cursor);
@@ -450,33 +435,5 @@ fn glob_matches(pattern: &str, input: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::query::engine::test_engine;
-
-    #[tokio::test]
-    async fn a_materialize_scan_with_only_key_reads_that_key_alone() {
-        let engine = test_engine().await;
-        for (key, value) in [("a", "1"), ("b", "2"), ("c", "3")] {
-            let stored = encode_value(0, value.as_bytes());
-            engine
-                .storage
-                .put(Namespace::Kv, &kv_key("kv", key.as_bytes()), &stored)
-                .await
-                .expect("put");
-        }
-        let payload = |result: QueryResult| match result.rows.first().and_then(|r| r.first()) {
-            Some(Value::Bytes(bytes)) => bytes.clone(),
-            other => panic!("no payload: {other:?}"),
-        };
-        let one = kv_materialize_scan(&engine, "kv", b"", 10, Some(&b"b"[..]), None)
-            .await
-            .expect("only key");
-        let expected = encode_materialize_payload(&[], &[(b"b".to_vec(), b"2".to_vec())]);
-        assert_eq!(payload(one), expected);
-        let absent = kv_materialize_scan(&engine, "kv", b"", 10, Some(&b"z"[..]), None)
-            .await
-            .expect("absent key");
-        assert_eq!(payload(absent), encode_materialize_payload(&[], &[]));
-    }
-}
+#[path = "reads_tests.rs"]
+mod tests;

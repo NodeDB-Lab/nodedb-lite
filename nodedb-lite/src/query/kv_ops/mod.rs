@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod body;
 pub mod indexes;
+pub(crate) mod overlay;
 pub mod reads;
 pub mod sorted;
 pub(crate) mod source;
