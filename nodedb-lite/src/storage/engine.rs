@@ -242,6 +242,10 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// The capture registers the pin, so the purge horizon stays at or below its ordinal until the pin drops.
     /// The pagedb engine pins a non-abortable reader. A writer never waits on it.
     ///
+    /// A poisoned pagedb `Db` refuses new `begin_snapshot_read` calls (`ensure_usable()`
+    /// inside `pagedb::Db::admit_current`), while open `PinnedRead` handles continue
+    /// reading their pinned commit (`ReadTxn` skips `ensure_usable`).
+    ///
     /// This default serves engines without a pinned reader, such as test doubles.
     /// It captures at [`UNNUMBERED_COMMIT`]. Its `*_in` reads see the latest state.
     async fn begin_snapshot_read(

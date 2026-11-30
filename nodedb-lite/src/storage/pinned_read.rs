@@ -3,6 +3,8 @@
 //! A read pinned to one published commit, and the cut captured with it.
 
 use std::any::Any;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::LiteError;
 use crate::storage::publish_hook::CommitId;
@@ -59,11 +61,16 @@ struct PinnedTxn {
 /// Reads through the `StorageEngine` `*_in` methods see that commit, whatever commits later.
 /// Dropping it releases the backend reader, then the purge horizon it holds.
 /// A writer never waits on it.
+///
+/// A poisoned database handle refuses new `begin_snapshot_read` captures
+/// (`ensure_usable()` inside `pagedb::Db::admit_current`), while open `PinnedRead`
+/// handles continue reading their pinned commit (`ReadTxn` skips `ensure_usable`).
 pub struct PinnedRead {
     pinned: Option<PinnedTxn>,
     cut: SnapshotCut,
+    structural_seq: Arc<HashMap<String, u64>>,
     /// Holds the purge horizon at or below `cut.ordinal`. It drops after the backend reader.
-    _lease: SnapshotLease,
+    lease: SnapshotLease,
 }
 
 impl PinnedRead {
@@ -75,7 +82,8 @@ impl PinnedRead {
                 txn: Box::new(txn),
             }),
             cut: capture.cut,
-            _lease: capture.lease,
+            structural_seq: capture.structural_seq,
+            lease: capture.lease,
         }
     }
 
@@ -84,7 +92,8 @@ impl PinnedRead {
         Self {
             pinned: None,
             cut: capture.cut,
-            _lease: capture.lease,
+            structural_seq: capture.structural_seq,
+            lease: capture.lease,
         }
     }
 
@@ -98,8 +107,21 @@ impl PinnedRead {
         self.cut.commit
     }
 
+    /// Fail with [`LiteError::SnapshotExpired`] if this pin has expired or was marked expiring.
+    pub(crate) fn check_active(&self) -> Result<(), LiteError> {
+        self.lease.check_active(self.cut.captured_at_ms)
+    }
+
+    /// Fail if this pin expired or if `name`'s structural epoch changed since capture.
+    pub(crate) fn check_collection(&self, name: &str) -> Result<(), LiteError> {
+        self.check_active()?;
+        let captured = self.structural_seq.get(name).copied().unwrap_or(0);
+        self.lease.core().check_collection_epoch(name, captured)
+    }
+
     /// The backend reader of `store` that this read pins.
     pub(crate) fn txn<T: Any>(&self, store: usize) -> Result<&T, LiteError> {
+        self.check_active()?;
         if self.pinned.is_none() {
             return Err(LiteError::BadRequest {
                 detail: format!(
@@ -122,6 +144,7 @@ impl PinnedRead {
 
     /// Refuse a read that pins a backend reader. Engines without a pinned reader call this.
     pub(crate) fn require_unpinned(&self) -> Result<(), LiteError> {
+        self.check_active()?;
         match self.pinned {
             Some(_) => Err(self.foreign()),
             None => Ok(()),
@@ -195,5 +218,37 @@ mod tests {
         assert!(pin.held_txn::<u8>(2).is_none());
         assert!(pin.held_txn::<u16>(1).is_none());
         assert!(PinnedRead::unpinned(cut()).held_txn::<u8>(1).is_none());
+    }
+
+    #[test]
+    fn expired_or_invalidated_pin_fails_checks() {
+        use crate::storage::snapshot::SnapshotLimits;
+
+        let core = std::sync::Arc::new(SnapshotCore::with_limits(
+            5,
+            SnapshotLimits {
+                max_open: 1,
+                ..SnapshotLimits::default()
+            },
+        ));
+        let first = PinnedRead::pinned(1, 7u8, core.capture(CommitId::new(1)));
+        assert!(first.check_collection("orders").is_ok());
+
+        core.bump_structural("orders");
+        assert!(matches!(
+            first.check_collection("orders"),
+            Err(LiteError::SnapshotInvalidated { ref collection }) if collection == "orders"
+        ));
+        assert!(first.check_collection("users").is_ok());
+
+        let _second = PinnedRead::pinned(1, 8u8, core.capture(CommitId::new(2)));
+        assert!(matches!(
+            first.check_active(),
+            Err(LiteError::SnapshotExpired { .. })
+        ));
+        assert!(matches!(
+            first.txn::<u8>(1),
+            Err(LiteError::SnapshotExpired { .. })
+        ));
     }
 }

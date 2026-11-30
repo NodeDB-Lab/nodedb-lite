@@ -24,6 +24,10 @@ impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     ///
     /// The capture runs inside pagedb reader admission, as `Db::begin_read_owned_with` describes.
     /// It receives the commit the reader pins, so the cut names that commit.
+    ///
+    /// If `self.db` is poisoned, `ensure_usable()` inside `pagedb::Db::admit_current`
+    /// refuses new `begin_snapshot_read` calls, while existing open `PinnedRead` handles
+    /// continue reading their pinned commit because `ReadTxn` skips `ensure_usable`.
     pub(super) async fn begin_snapshot_read_rows(
         &self,
         snapshots: &Arc<SnapshotCore>,
@@ -44,6 +48,7 @@ impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
         &self,
         pin: &'p PinnedRead,
     ) -> Result<&'p OwnedReadTxn<V>, LiteError> {
+        pin.check_active()?;
         pin.txn::<OwnedReadTxn<V>>(self.store_id())
     }
 }
@@ -405,5 +410,57 @@ mod tests {
             assert!(reader.await.unwrap() > 0);
         }
         assert_eq!(snapshots.horizon(), COMMITS * 10);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn poisoned_handle_refuses_new_snapshots_while_open_pins_keep_reading() {
+        use crate::storage::pinned_read::SharedPin;
+        use crate::storage::snapshot_scope::with_snapshot_scope;
+
+        struct PanicAfterDurable;
+
+        impl PublishHook for PanicAfterDurable {
+            fn after_durable(&mut self, _commit: CommitId) {
+                panic!("simulated panic after durable header");
+            }
+
+            fn at_publish(&mut self, _commit: CommitId) {}
+
+            fn ran(&self) -> bool {
+                false
+            }
+        }
+
+        let s = make_storage().await;
+        s.batch_write(&[put(b"k", b"pre-poison")]).await.unwrap();
+        let snapshots = SnapshotCore::for_tests();
+        let pin = SharedPin::new(s.begin_snapshot_read(&snapshots).await.unwrap());
+
+        let writer = s.clone();
+        let join = tokio::spawn(async move {
+            let mut hook = PanicAfterDurable;
+            let _ = writer
+                .batch_write_published(&[put(b"k", b"unpublished")], &mut hook)
+                .await;
+        })
+        .await;
+        assert!(join.is_err(), "panicking after_durable aborts the writer");
+
+        assert_eq!(
+            s.get_in(&pin, Namespace::Meta, b"k").await.unwrap(),
+            Some(b"pre-poison".to_vec())
+        );
+        assert_eq!(
+            with_snapshot_scope(SharedPin::clone(&pin), s.get(Namespace::Meta, b"k"))
+                .await
+                .unwrap(),
+            Some(b"pre-poison".to_vec())
+        );
+
+        assert!(matches!(
+            s.begin_snapshot_read(&snapshots).await,
+            Err(LiteError::Storage { .. })
+        ));
     }
 }

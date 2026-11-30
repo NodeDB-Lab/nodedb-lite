@@ -38,6 +38,7 @@ impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     ) -> Result<&'s ReadTxn<'db, V>, LiteError> {
         let ReadSlot { scope, fresh } = slot;
         if let Some(pin) = scoped_pin() {
+            pin.check_active()?;
             let pin: &'s SharedPin = scope.insert(pin);
             if let Some(txn) = pin.held_txn::<OwnedReadTxn<V>>(self.store_id()) {
                 return Ok(txn);

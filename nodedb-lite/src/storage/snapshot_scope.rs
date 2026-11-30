@@ -38,6 +38,14 @@ pub(crate) fn in_snapshot_scope() -> bool {
     SNAPSHOT_SCOPE.try_with(Option::is_some).unwrap_or(false)
 }
 
+/// Fail with [`LiteError::SnapshotExpired`] if this task runs in an expired snapshot scope.
+pub(crate) fn check_scoped_active() -> Result<(), LiteError> {
+    match scoped_pin() {
+        Some(pin) => pin.check_active(),
+        None => Ok(()),
+    }
+}
+
 /// Refuse `operation` inside a snapshot scope.
 pub(crate) fn refuse_write_in_scope(operation: &str) -> Result<(), LiteError> {
     let Some(pin) = scoped_pin() else {
