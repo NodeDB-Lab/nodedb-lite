@@ -146,6 +146,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .commits
             .snapshots
             .set_kv_local(&params.kv_local);
+        params
+            .fts_state
+            .commits
+            .snapshots
+            .set_columnar_collections(&params.columnar.collections_handle());
+        params
+            .fts_state
+            .commits
+            .snapshots
+            .set_timeseries_published(&params.timeseries.lock_or_recover().published_handle());
         {
             let crdt = params.crdt.lock_or_recover();
             crdt.set_snapshots(&params.fts_state.commits.snapshots);

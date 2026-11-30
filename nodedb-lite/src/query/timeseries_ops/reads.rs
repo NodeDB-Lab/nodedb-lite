@@ -13,7 +13,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use crate::engine::timeseries::engine::TimeseriesEngine;
+use crate::engine::timeseries::engine::{BucketAggregate, TimeseriesEngine, TimeseriesPublished};
 
 /// Parameters forwarded from `TimeseriesOp::Scan`.
 ///
@@ -31,6 +31,36 @@ pub struct ScanParams {
     pub output_columns: Vec<(String, String)>,
 }
 
+enum ScanSource<'a> {
+    Pinned(&'a TimeseriesPublished),
+    Engine(&'a TimeseriesEngine),
+}
+
+impl ScanSource<'_> {
+    fn scan(
+        &self,
+        collection: &str,
+        range: &TimeRange,
+    ) -> Result<Vec<(i64, f64, nodedb_types::timeseries::SeriesId)>, LiteError> {
+        match self {
+            Self::Pinned(published) => published.scan(collection, range),
+            Self::Engine(engine) => engine.scan(collection, range),
+        }
+    }
+
+    fn aggregate_by_bucket(
+        &self,
+        collection: &str,
+        range: &TimeRange,
+        bucket_ms: i64,
+    ) -> Result<Vec<BucketAggregate>, LiteError> {
+        match self {
+            Self::Pinned(published) => published.aggregate_by_bucket(collection, range, bucket_ms),
+            Self::Engine(engine) => engine.aggregate_by_bucket(collection, range, bucket_ms),
+        }
+    }
+}
+
 /// Execute a timeseries scan, optionally bucketed and gap-filled.
 pub fn scan<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
@@ -38,6 +68,10 @@ pub fn scan<S: StorageEngine>(
     params: ScanParams,
 ) -> Result<QueryResult, LiteError> {
     engine.fts_state.commits.check_readable()?;
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    if let Some(pin) = &scoped {
+        pin.check_collection(collection)?;
+    }
     let ScanParams {
         time_range,
         projection,
@@ -56,22 +90,23 @@ pub fn scan<S: StorageEngine>(
     // block's scan reads an engine with none.
     let cleared;
     let live;
-    let ts_engine: &crate::engine::timeseries::engine::TimeseriesEngine =
-        if crate::query::txn::truncate::stage::metric_truncated(collection)? {
-            cleared = crate::engine::timeseries::engine::TimeseriesEngine::new();
-            &cleared
-        } else {
-            live = engine
-                .timeseries
-                .lock()
-                .map_err(|_| LiteError::LockPoisoned)?;
-            &live
-        };
+    let source = if crate::query::txn::truncate::stage::metric_truncated(collection)? {
+        cleared = TimeseriesEngine::new();
+        ScanSource::Engine(&cleared)
+    } else if let Some(published) = scoped.as_ref().and_then(|pin| pin.timeseries()) {
+        ScanSource::Pinned(published)
+    } else {
+        live = engine
+            .timeseries
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        ScanSource::Engine(&live)
+    };
 
     if bucket_interval_ms > 0 {
-        bucket_scan(
-            ts_engine,
-            collection,
+        let buckets = source.aggregate_by_bucket(collection, &range, bucket_interval_ms)?;
+        bucket_scan_from(
+            buckets,
             &BucketScanParams {
                 range,
                 bucket_ms: bucket_interval_ms,
@@ -84,7 +119,7 @@ pub fn scan<S: StorageEngine>(
         )
     } else if aggregates.is_empty() {
         // Raw samples: (timestamp_ms, value, series_id).
-        raw_scan(ts_engine.scan(collection, &range)?, &projection, limit)
+        raw_scan(source.scan(collection, &range)?, &projection, limit)
     } else {
         Err(LiteError::Unsupported {
             detail: format!(
@@ -153,6 +188,14 @@ pub fn bucket_scan(
     collection: &str,
     params: &BucketScanParams<'_>,
 ) -> Result<QueryResult, LiteError> {
+    let buckets = ts_engine.aggregate_by_bucket(collection, &params.range, params.bucket_ms)?;
+    bucket_scan_from(buckets, params)
+}
+
+fn bucket_scan_from(
+    buckets: Vec<BucketAggregate>,
+    params: &BucketScanParams<'_>,
+) -> Result<QueryResult, LiteError> {
     let BucketScanParams {
         range,
         bucket_ms,
@@ -163,8 +206,6 @@ pub fn bucket_scan(
         output_columns,
     } = *params;
     let gap_fill = parse_gap_fill(gap_fill)?;
-    // aggregate_by_bucket returns (bucket_start, count, sum, min, max).
-    let buckets = ts_engine.aggregate_by_bucket(collection, &range, bucket_ms)?;
 
     // Build a map for gap-fill lookups.
     let bucket_map: BTreeMap<i64, (u64, f64, f64, f64)> = buckets

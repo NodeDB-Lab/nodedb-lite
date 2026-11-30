@@ -230,6 +230,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .commits
             .snapshots
             .set_crdt_published(&crdt.published_handle());
+        fts_state
+            .commits
+            .snapshots
+            .set_columnar_collections(&columnar.collections_handle());
         let crdt = Arc::new(Mutex::new(crdt));
         let strict = Arc::new(strict);
         let columnar = Arc::new(columnar);
@@ -239,6 +243,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         restored_timeseries
             .account_restored(Arc::clone(&governor))
             .map_err(NodeDbError::from)?;
+        fts_state
+            .commits
+            .snapshots
+            .set_timeseries_published(&restored_timeseries.published_handle());
         let timeseries = Arc::new(Mutex::new(restored_timeseries));
         let vector_memory = nodedb_mem::ScopedMemory::new(
             Arc::clone(&governor),
