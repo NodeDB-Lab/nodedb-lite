@@ -39,6 +39,46 @@
 //!
 //! For at-rest encryption see [`Encryption`].
 //!
+//! ## Snapshot isolation and limits
+//!
+//! Read operations run against snapshot cuts ([`SnapshotCut`]). Single
+//! statements see one committed cut automatically, transaction blocks hold a
+//! repeatable cut across reads before their first write, and [`ReadSnapshot`]
+//! (from [`NodeDbLite::read_snapshot`]) pins one cut across SQL and every
+//! typed engine read API.
+//!
+//! [`SnapshotLimits`] (configured on [`LiteConfig::snapshot_limits`]) bounds
+//! open snapshot retention using `max_open`, `max_age_ms`,
+//! `max_retained_bytes`, and `compaction_starvation`. When an open snapshot is
+//! invalidated by DDL ([`LiteError::SnapshotInvalidated`]), expired by limits
+//! ([`LiteError::SnapshotExpired`]), or aborted in a read-then-write
+//! transaction block after a concurrent commit, operations return
+//! [`nodedb_types::error::ErrorCode::WRITE_CONFLICT`] (SQLSTATE `40001`).
+//!
+//! ```no_run
+//! use nodedb_lite::{LiteConfig, NodeDbLite, PagedbStorageMem, SnapshotLimits};
+//!
+//! # async fn snapshot_example() -> Result<(), nodedb_types::error::NodeDbError> {
+//! let storage = PagedbStorageMem::open_in_memory().await?;
+//! let db = NodeDbLite::open_with_config(
+//!     storage,
+//!     LiteConfig {
+//!         snapshot_limits: SnapshotLimits {
+//!             max_open: 64,
+//!             ..SnapshotLimits::default()
+//!         },
+//!         ..LiteConfig::default()
+//!     },
+//! )
+//! .await?;
+//! let snap = db.read_snapshot().await?;
+//! let cut = snap.cut();
+//! let _commit = cut.commit;
+//! let _rows = snap.execute_sql("SELECT 1", &[]).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! ## Cargo features
 //!
 //! - `sync` (default): the WebSocket sync client and transport. It gates `sync::client`,
@@ -72,8 +112,8 @@ pub mod tasks;
 pub use config::{LiteConfig, OpenMode};
 pub use error::{LiteError, TxnError};
 pub use nodedb::{
-    BatchItem, GraphRagParams, HybridSearchParams, LiteSession, NodeDbLite, SyncGate, Transaction,
-    TxnStatus,
+    BatchItem, GraphRagParams, HybridSearchParams, LiteSession, NodeDbLite, ReadSnapshot, SyncGate,
+    Transaction, TxnStatus,
 };
 pub use nodedb_mem::{EngineId, MemoryGovernor, PressureLevel};
 pub use nodedb_query;
@@ -87,3 +127,5 @@ pub use storage::pagedb_storage::PagedbStorageDefault;
 #[cfg(target_arch = "wasm32")]
 pub use storage::pagedb_storage::PagedbStorageOpfs;
 pub use storage::pagedb_storage::{PagedbStorage, PagedbStorageMem};
+pub use storage::pinned_read::SnapshotCut;
+pub use storage::snapshot::SnapshotLimits;
