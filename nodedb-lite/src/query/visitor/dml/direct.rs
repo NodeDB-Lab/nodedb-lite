@@ -63,6 +63,7 @@ pub(crate) async fn selected_targets<S: StorageEngine>(
         keys,
         own_writes.as_ref(),
     )
+    .await
     .map(|ids| ids.into_iter().map(Into::into).collect())
 }
 

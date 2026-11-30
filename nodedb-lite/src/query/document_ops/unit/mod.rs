@@ -12,6 +12,10 @@ mod strict_derived;
 
 pub(crate) use dispatch::{execute_admitted, execute_coordinated};
 pub(crate) use materialize::DeclaredRowMaterializer;
+pub(crate) use native_identity::{
+    declared_key_identity, declared_primary_key_of, resolve_document_identity,
+    resolve_owned_document_identity,
+};
 pub(crate) use request::{DocumentMutation, DocumentTarget, DocumentWriteOptions};
 pub(crate) use strict_block::{
     BlockStrict, prepare_block_strict, staged_row_images, staged_row_vectors,

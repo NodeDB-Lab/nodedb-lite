@@ -110,10 +110,14 @@ pub(super) async fn published_candidate_rows<S: StorageEngine>(
     keep: impl Fn(&Value) -> bool,
 ) -> Result<(Vec<String>, Vec<(String, Vec<Value>)>), LiteError> {
     match def.engine {
-        IndexEngine::Document => Ok((
-            document_rows::columns(),
-            candidate_rows(engine, &def.collection, ids, keep).await?,
-        )),
+        IndexEngine::Document => {
+            let identity_col =
+                document_rows::identity_column(&*engine.storage, &def.collection).await?;
+            Ok((
+                document_rows::columns_for(&identity_col),
+                candidate_rows(engine, &def.collection, ids, keep).await?,
+            ))
+        }
         IndexEngine::Strict => strict_candidate_rows(engine, &def.collection, ids, keep).await,
         IndexEngine::KeyValue => {
             let keys: Vec<Vec<u8>> = ids.iter().filter_map(|id| key_of_doc_id(id)).collect();

@@ -15,7 +15,7 @@ use crate::storage::engine::StorageEngine;
 
 use crate::query::visitor::adapter::LiteFut;
 
-use super::rows::{declared_primary_key, row_to_msgpack};
+use super::rows::{declared_primary_key, row_to_msgpack, strict_primary_key};
 
 /// `INSERT INTO target [(cols)] SELECT ... FROM source`.
 ///
@@ -44,11 +44,14 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
 
     // A declared PRIMARY KEY implies NOT NULL. A literal `SELECT NULL` into
     // the pk column is knowable before any row is scanned.
-    let declared_pk = declared_primary_key(engine, &target);
-    if let Some(pk) = &declared_pk
-        && column_map.iter().any(|(field, expr)| {
-            field == pk && matches!(expr, SqlExpr::Literal(nodedb_sql::types::SqlValue::Null))
-        })
+    let strict_pk = strict_primary_key(engine, &target);
+    let literal_null_fields: Vec<String> = column_map
+        .iter()
+        .filter(|(_, expr)| matches!(expr, SqlExpr::Literal(nodedb_sql::types::SqlValue::Null)))
+        .map(|(field, _)| field.clone())
+        .collect();
+    if let Some(pk) = &strict_pk
+        && literal_null_fields.iter().any(|field| field == pk)
     {
         return Err(LiteError::NotNullViolation {
             collection: target,
@@ -58,6 +61,21 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
     let source_columns = source_columns.to_vec();
 
     Ok(Box::pin(async move {
+        let declared_pk = match strict_pk {
+            Some(pk) => Some(pk),
+            None => {
+                let pk = declared_primary_key(engine, &target).await?;
+                if let Some(pk_name) = &pk
+                    && literal_null_fields.iter().any(|field| field == pk_name)
+                {
+                    return Err(LiteError::NotNullViolation {
+                        collection: target.clone(),
+                        column: pk_name.clone(),
+                    });
+                }
+                pk
+            }
+        };
         engine
             .refuse_supplied_generated(
                 &target,
@@ -94,7 +112,16 @@ pub(in crate::query::visitor) fn lower_insert_select<'a, S: StorageEngine + 'a>(
         let mut maps: Vec<HashMap<String, Value>> = Vec::with_capacity(source_result.rows.len());
         for row in source_result.rows {
             if positions.is_empty() {
-                maps.push(cols.iter().cloned().zip(row).collect());
+                let map: HashMap<String, Value> = cols.iter().cloned().zip(row).collect();
+                if let Some(pk) = declared_pk.as_deref()
+                    && matches!(map.get(pk), Some(Value::Null))
+                {
+                    return Err(LiteError::NotNullViolation {
+                        collection: target.clone(),
+                        column: pk.to_owned(),
+                    });
+                }
+                maps.push(map);
                 continue;
             }
             let mut shaped = HashMap::with_capacity(positions.len());
@@ -360,5 +387,66 @@ mod tests {
             .expect("get")
             .expect("row present");
         assert_eq!(row[1], Value::Integer(5));
+    }
+
+    #[tokio::test]
+    async fn insert_select_schemaless_declared_pk_rejects_literal_and_star_null() {
+        let engine = test_engine().await;
+        engine
+            .execute_sql("CREATE COLLECTION skus (sku TEXT PRIMARY KEY, n INT)")
+            .await
+            .expect("target");
+        engine
+            .execute_sql("CREATE COLLECTION src_null (id TEXT PRIMARY KEY, sku INT, n INT)")
+            .await
+            .expect("source");
+        engine
+            .execute_sql("INSERT INTO src_null (id, n) VALUES ('r1', 5)")
+            .await
+            .expect("seed");
+        // Put explicit NULL under `sku` in source row so `SELECT *` surfaces Value::Null.
+        engine
+            .execute_sql("UPDATE src_null SET sku = NULL WHERE id = 'r1'")
+            .await
+            .expect("null sku");
+
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
+        let column_map = vec![
+            ("sku".to_string(), SqlExpr::Literal(SqlValue::Null)),
+            ("n".to_string(), col("n")),
+        ];
+        let source_columns = vec![
+            ("sku".to_string(), "__nodedb_insert_select_0".to_string()),
+            ("n".to_string(), "n".to_string()),
+        ];
+        let mut src_scan = scan("src_null");
+        if let SqlPlan::Scan { engine, .. } = &mut src_scan {
+            *engine = EngineType::DocumentSchemaless;
+        }
+        let res = lower_insert_select(
+            &engine,
+            crate::query::statement_rows::ExecutionContext {
+                permit: Some(guard.permit()),
+                ..Default::default()
+            },
+            "skus",
+            &src_scan,
+            &column_map,
+            &source_columns,
+            None,
+        )
+        .expect("async lower")
+        .await;
+        let err = guard.finish(res).expect_err("literal NULL refused");
+        assert!(matches!(err, LiteError::NotNullViolation { .. }), "{err}");
+
+        let star_err = engine
+            .execute_sql("INSERT INTO skus SELECT * FROM src_null")
+            .await
+            .expect_err("SELECT * with NULL declared pk refused");
+        assert!(
+            matches!(star_err, LiteError::NotNullViolation { .. }),
+            "{star_err}"
+        );
     }
 }

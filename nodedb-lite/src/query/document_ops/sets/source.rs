@@ -34,19 +34,38 @@ pub(in crate::query) async fn documents_at_scope<S: StorageEngine>(
     collection: &str,
     scope: SystemTimeScope,
 ) -> Result<Vec<(DocumentTarget, HashMap<String, Value>)>, LiteError> {
+    let identity_column = if is_strict(engine, collection) {
+        None
+    } else {
+        Some(crate::query::document_rows::identity_column(&*engine.storage, collection).await?)
+    };
     match history_cut(engine, collection, scope, None).await? {
         Some(cut) => documents_at(engine, collection, cut)
             .await?
             .into_iter()
-            .map(|(id, fields)| {
+            .map(|(id, mut fields)| {
+                if let Some(col) = identity_column.as_deref() {
+                    fields
+                        .entry(col.to_owned())
+                        .or_insert_with(|| Value::String(id.clone()));
+                }
                 let target = selected_target(engine, collection, id, &fields)?;
                 Ok((target, fields))
             })
             .collect(),
         None => {
-            let current = current_documents(engine, collection).await?;
+            let current = current_documents(engine, collection, identity_column.as_deref()).await?;
             match crate::query::txn::scope::scoped_block() {
-                Some(block) => with_block_writes(engine, &block, collection, current).await,
+                Some(block) => {
+                    with_block_writes(
+                        engine,
+                        &block,
+                        collection,
+                        current,
+                        identity_column.as_deref(),
+                    )
+                    .await
+                }
                 None => Ok(current),
             }
         }
@@ -61,6 +80,7 @@ async fn with_block_writes<S: StorageEngine>(
     block: &crate::query::txn::block::TxnBlock,
     collection: &str,
     current: Vec<(DocumentTarget, HashMap<String, Value>)>,
+    identity_column: Option<&str>,
 ) -> Result<Vec<(DocumentTarget, HashMap<String, Value>)>, LiteError> {
     if let Some(schema) = engine.strict.schema(collection) {
         let Some(rows) = block
@@ -98,6 +118,7 @@ async fn with_block_writes<S: StorageEngine>(
             DocumentTarget::Row | DocumentTarget::StrictKey(_) => true,
         })
         .collect();
+    let id_col = identity_column.unwrap_or(crate::query::document_rows::ID_COLUMN);
     for (id, row) in own {
         let Some(row) = row else {
             continue;
@@ -108,7 +129,7 @@ async fn with_block_writes<S: StorageEngine>(
             });
         };
         fields
-            .entry("id".into())
+            .entry(id_col.to_owned())
             .or_insert_with(|| Value::String(id.clone()));
         rows.push((DocumentTarget::DocumentId(id), fields));
     }
@@ -119,6 +140,7 @@ async fn with_block_writes<S: StorageEngine>(
 async fn current_documents<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
+    identity_column: Option<&str>,
 ) -> Result<Vec<(DocumentTarget, HashMap<String, Value>)>, LiteError> {
     if is_strict(engine, collection) {
         let schema = engine
@@ -144,6 +166,7 @@ async fn current_documents<S: StorageEngine>(
             })
             .collect();
     }
+    let id_col = identity_column.unwrap_or(crate::query::document_rows::ID_COLUMN);
     let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
     crdt.list_ids(collection)
         .into_iter()
@@ -159,7 +182,7 @@ async fn current_documents<S: StorageEngine>(
                 });
             };
             fields
-                .entry("id".into())
+                .entry(id_col.to_owned())
                 .or_insert_with(|| Value::String(id.clone()));
             Ok((id.into(), fields))
         })
@@ -277,11 +300,13 @@ pub(super) async fn fetch_document_value<S: StorageEngine>(
             None => Ok(HashMap::new()),
         }
     } else {
+        let id_col =
+            crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         match crdt.read_document(collection, doc_id) {
             Some(val) => match loro_value_to_value(&val)? {
                 Value::Object(mut map) => {
-                    map.entry("id".into())
+                    map.entry(id_col)
                         .or_insert_with(|| Value::String(doc_id.to_owned()));
                     Ok(map)
                 }

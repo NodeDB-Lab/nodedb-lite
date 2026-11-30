@@ -140,13 +140,17 @@ pub(super) fn emitted_outputs(
     join_type: &str,
     projection: &[Projection],
     left_fields: &std::collections::HashSet<String>,
+    left_identity: Option<&str>,
 ) -> (Vec<JoinProjection>, Option<Vec<JoinOutput>>) {
     let evaluates = outputs
         .iter()
         .any(|output| matches!(output, JoinOutput::Evaluated { .. }));
-    if let Some(envelope) =
-        super::subquery_envelope::envelope_projection(join_type, projection, left_fields)
-    {
+    if let Some(envelope) = super::subquery_envelope::envelope_projection(
+        join_type,
+        projection,
+        left_fields,
+        left_identity,
+    ) {
         (envelope, None)
     } else if evaluates {
         (Vec::new(), Some(outputs))

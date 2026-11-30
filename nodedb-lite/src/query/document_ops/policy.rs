@@ -64,15 +64,20 @@ impl DocumentWritePolicy {
     }
 }
 
-/// The plain-document read projection retains stored IDs and supplies missing IDs.
-pub(crate) fn native_public_row(id: &str, row: &loro::LoroValue) -> Result<Value, LiteError> {
+/// The plain-document read projection retains stored keys and supplies the
+/// document identity under `identity_column` when the body omits it.
+pub(crate) fn native_public_row(
+    id: &str,
+    row: &loro::LoroValue,
+    identity_column: &str,
+) -> Result<Value, LiteError> {
     let Value::Object(mut fields) = crate::nodedb::convert::loro_value_to_value(row)? else {
         return Err(LiteError::Corrupted {
             detail: format!("native document '{id}' is not an object"),
         });
     };
     fields
-        .entry("id".into())
+        .entry(identity_column.to_owned())
         .or_insert_with(|| Value::String(id.to_owned()));
     Ok(Value::Object(fields))
 }
@@ -136,11 +141,24 @@ mod tests {
             ),
         ] {
             let Value::Object(projected) =
-                native_public_row("key", &loro::LoroValue::Map(fields.into())).expect("public row")
+                native_public_row("key", &loro::LoroValue::Map(fields.into()), "id")
+                    .expect("public row")
             else {
                 panic!("public document is an object");
             };
             assert_eq!(projected.get("id"), Some(&expected));
         }
+
+        let custom = native_public_row(
+            "p1",
+            &loro::LoroValue::Map(HashMap::from([("qty".into(), loro::LoroValue::I64(3))]).into()),
+            "sku",
+        )
+        .expect("custom row");
+        let Value::Object(custom) = custom else {
+            panic!("custom document is an object");
+        };
+        assert_eq!(custom.get("sku"), Some(&Value::String("p1".into())));
+        assert!(!custom.contains_key("id"));
     }
 }

@@ -42,10 +42,9 @@ pub(super) async fn open_inputs<'a, S: StorageEngine>(
     // A WHERE subquery's join keeps each schemaless row's stored
     // document, so a star over its rows emits the plain read's envelope.
     let keeps_documents = super::subquery_envelope::keeps_documents(join_type, projection);
-    let left_result = super::subquery_envelope::open_side(
-        engine.execute_rows(left, context.clone()).await?,
-        keeps_documents,
-    )?;
+    let left_raw = engine.execute_rows(left, context.clone()).await?;
+    let left_identity = super::subquery_envelope::envelope_identity(&left_raw);
+    let left_result = super::subquery_envelope::open_side(left_raw, keeps_documents)?;
     let right_result = engine.execute_rows(right, context).await?.relational()?;
     // The catalog decides whether a side is closed and its column order.
     let left_declared =
@@ -54,6 +53,7 @@ pub(super) async fn open_inputs<'a, S: StorageEngine>(
         super::side_catalog::side_declared(engine, &bindings, right, &right_result.columns).await?;
 
     let mut left_input = JoinInput::new(left, left_result, RowShape::Relational)?;
+    left_input.set_envelope_identity(left_identity);
     left_input.declare(left_declared);
     let mut right_input = JoinInput::new(right, right_result, RowShape::Relational)?;
     right_input.declare(right_declared);

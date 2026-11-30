@@ -28,7 +28,7 @@ use crate::storage::engine::StorageEngine;
 ///
 /// Inside a transaction block, `own_writes` holds the rows the block wrote.
 /// The WHERE then reads them merged over the published rows.
-pub(crate) fn document_targets<S: StorageEngine>(
+pub(crate) async fn document_targets<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     filters: &[Filter],
@@ -36,13 +36,15 @@ pub(crate) fn document_targets<S: StorageEngine>(
     own_writes: Option<&CandidateRows>,
 ) -> Result<Vec<String>, LiteError> {
     if !target_keys.is_empty() {
-        // `id = NULL` is unknown for every row, so a NULL key names none.
+        // `<key> = NULL` is unknown for every row, so a NULL key names none.
         return Ok(target_keys
             .iter()
             .filter(|key| !matches!(key, SqlValue::Null))
             .map(sql_value_to_string)
             .collect());
     }
+    let identity_column =
+        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
     let published = engine
         .crdt
         .lock()
@@ -54,7 +56,13 @@ pub(crate) fn document_targets<S: StorageEngine>(
     };
     let docs: Vec<(String, std::collections::HashMap<String, Value>)> = documents
         .into_iter()
-        .map(|(id, value)| loro_value_to_document(&id, &value).map(|doc| (id, doc.fields)))
+        .map(|(id, value)| {
+            let mut doc = loro_value_to_document(&id, &value)?;
+            doc.fields
+                .entry(identity_column.clone())
+                .or_insert_with(|| Value::String(id.clone()));
+            Ok((id, doc.fields))
+        })
         .collect::<Result<_, LiteError>>()?;
     // One result shaped as the documents' SQL read: a column per field any
     // document holds, NULL where a document lacks it.

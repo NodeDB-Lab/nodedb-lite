@@ -124,13 +124,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 command: None,
             });
         }
+        let identity_col = document_rows::identity_column(&*self.storage, collection).await?;
         let rows = history_reads::history_rows(&*self.storage, collection, cut)
             .await?
             .into_iter()
             .map(|(id, fields)| document_rows::value_row(&id, Value::Object(fields)))
             .collect::<Result<Vec<_>, LiteError>>()?;
         Ok(QueryResult {
-            columns: document_rows::columns(),
+            columns: document_rows::columns_for(&identity_col),
             rows,
             rows_affected: 0,
             command: None,
@@ -149,6 +150,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         match engine {
             EngineType::DocumentSchemaless => {
+                let identity_col =
+                    document_rows::identity_column(&*self.storage, collection).await?;
                 // For bitemporal collections the Loro snapshot may lag storage
                 // (it is only saved on explicit flush).  Scan DocumentHistory
                 // as the authoritative source for the current set of live IDs.
@@ -169,7 +172,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                         .map(|(id, body)| document_rows::body_row(id, body))
                         .collect::<Result<Vec<_>, LiteError>>()?;
                     return Ok(QueryResult {
-                        columns: document_rows::columns(),
+                        columns: document_rows::columns_for(&identity_col),
                         rows,
                         rows_affected: 0,
                         command: None,
@@ -186,7 +189,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     })
                     .collect::<Result<Vec<_>, LiteError>>()?;
                 Ok(QueryResult {
-                    columns: document_rows::columns(),
+                    columns: document_rows::columns_for(&identity_col),
                     rows,
                     rows_affected: 0,
                     command: None,
@@ -267,6 +270,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         match engine {
             EngineType::DocumentSchemaless if null_key => Ok(QueryResult::empty()),
             EngineType::DocumentSchemaless => {
+                let identity_col =
+                    document_rows::identity_column(&*self.storage, collection).await?;
                 // A bitemporal collection answers from its history, as its
                 // scan does: a deleted document keeps its CRDT copy.
                 let history = crate::engine::document::history::ops::is_bitemporal(
@@ -282,7 +287,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     )
                     .await?;
                     return Ok(QueryResult {
-                        columns: document_rows::columns(),
+                        columns: document_rows::columns_for(&identity_col),
                         rows: version
                             .map(|v| document_rows::body_row(&key_str, &v.body))
                             .transpose()?
@@ -297,7 +302,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     Some(val) => {
                         let row = document_rows::crdt_row(&key_str, &val)?;
                         Ok(QueryResult {
-                            columns: document_rows::columns(),
+                            columns: document_rows::columns_for(&identity_col),
                             rows: vec![row],
                             rows_affected: 0,
                             command: None,

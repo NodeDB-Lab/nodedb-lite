@@ -38,9 +38,8 @@ pub(in crate::query) fn extract_id(row: &HashMap<String, Value>) -> String {
 
 // ── InsertSelect ─────────────────────────────────────────────────────────────
 
-/// The declared primary-key column of a strict target, or `None` when the
-/// target is schemaless (its `id` key is implicit, not declared).
-pub(super) fn declared_primary_key<S: StorageEngine>(
+/// The declared primary-key column of a strict target, or `None`.
+pub(super) fn strict_primary_key<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Option<String> {
@@ -51,6 +50,18 @@ pub(super) fn declared_primary_key<S: StorageEngine>(
         .iter()
         .find(|c| c.primary_key)
         .map(|c| c.name.clone())
+}
+
+/// The declared primary-key column of a strict or schemaless target, or `None`
+/// when the target is an undeclared schemaless collection.
+pub(super) async fn declared_primary_key<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+) -> Result<Option<String>, LiteError> {
+    if let Some(pk) = strict_primary_key(engine, collection) {
+        return Ok(Some(pk));
+    }
+    crate::query::document_ops::unit::declared_primary_key_of(&*engine.storage, collection).await
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nodedb_types::{Namespace, Value, result::QueryResult};
+use nodedb_types::{Value, result::QueryResult};
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::coordinator::TextMutationPermit;
@@ -101,7 +101,7 @@ pub(super) async fn execute<S: StorageEngine>(
 struct NativeTarget<'c> {
     collection: &'c str,
     declared_crdt: bool,
-    primary_key: String,
+    declared: Option<String>,
     rules: Arc<SchemalessFieldRules>,
 }
 
@@ -111,33 +111,14 @@ impl<'c> NativeTarget<'c> {
         collection: &'c str,
     ) -> Result<Self, LiteError> {
         let generation = engine.field_rules_generation()?;
-        let metadata = engine
-            .storage
-            .get(
-                Namespace::Meta,
-                format!("collection:{collection}").as_bytes(),
-            )
-            .await?;
-        let metadata = metadata
-            .as_deref()
-            .map(|bytes| {
-                sonic_rs::from_slice::<crate::nodedb::CollectionMeta>(bytes).map_err(|error| {
-                    LiteError::Corrupted {
-                        detail: format!(
-                            "collection metadata for '{collection}' is invalid: {error}"
-                        ),
-                    }
-                })
-            })
-            .transpose()?;
+        let metadata = super::super::field_rules::read_meta(&*engine.storage, collection).await?;
         let declared_crdt = metadata.as_ref().is_some_and(|meta| meta.crdt);
-        let primary_key =
-            declared_primary_key(collection, metadata.as_ref())?.unwrap_or_else(|| "id".into());
+        let declared = declared_primary_key(collection, metadata.as_ref())?;
         let rules = engine.field_rules_of(collection, generation, metadata.as_ref())?;
         Ok(Self {
             collection,
             declared_crdt,
-            primary_key,
+            declared,
             rules,
         })
     }
@@ -168,11 +149,11 @@ async fn stage<S: StorageEngine>(
     let NativeTarget {
         collection,
         declared_crdt,
-        primary_key,
+        declared,
         rules,
     } = target;
-    let (collection, declared_crdt, primary_key) =
-        (*collection, *declared_crdt, primary_key.clone());
+    let (collection, declared_crdt, declared) = (*collection, *declared_crdt, declared.as_deref());
+    let primary_key = declared.unwrap_or(crate::query::document_rows::ID_COLUMN);
     let rules = rules.as_ref();
     refuse_generated_assignments(rules, &mutations)?;
     let mut projected = Vec::new();
@@ -202,13 +183,13 @@ async fn stage<S: StorageEngine>(
                 let fields = row_fields.as_ref().ok_or_else(|| LiteError::BadRequest {
                     detail: "row intent requires an INSERT or UPSERT body".into(),
                 })?;
-                if primary_key == "id" {
-                    crate::query::visitor::dml::rows::extract_id(fields)
-                } else {
-                    let value = fields.get(&primary_key).ok_or_else(|| LiteError::BadRequest {
-                        detail: format!("row for '{collection}' omits declared primary-key column '{primary_key}'; supply its materialized value"),
+                if let Some(key) = declared {
+                    let value = fields.get(key).ok_or_else(|| LiteError::BadRequest {
+                        detail: format!("row for '{collection}' omits declared primary-key column '{key}'; supply its materialized value"),
                     })?;
-                    declared_key_identity(collection, &primary_key, value)?
+                    declared_key_identity(collection, key, value)?
+                } else {
+                    crate::query::visitor::dml::rows::extract_id(fields)
                 }
             }
             DocumentTarget::DocumentId(id) => id.clone(),
@@ -282,8 +263,8 @@ async fn stage<S: StorageEngine>(
                     .take()
                     .map(Ok)
                     .unwrap_or_else(|| decode_fields(&body))?;
-                if let Some(value) = incoming.get(&primary_key) {
-                    let proposed = declared_key_identity(collection, &primary_key, value)?;
+                if let Some(value) = incoming.get(primary_key) {
+                    let proposed = declared_key_identity(collection, primary_key, value)?;
                     if proposed != id {
                         return Err(LiteError::BadRequest {
                             detail: format!(
@@ -299,7 +280,7 @@ async fn stage<S: StorageEngine>(
                         // The body merges onto the stored row, so a generated
                         // column reads the stored fields the body omits.
                         let current = if rules.has_generated() && !declared_crdt {
-                            Some(native_public_row(&id, previous)?)
+                            Some(native_public_row(&id, previous, primary_key)?)
                         } else {
                             None
                         };
@@ -315,19 +296,23 @@ async fn stage<S: StorageEngine>(
                         // The conflict branch stores no body field, but a body
                         // that names a generated column is refused.
                         rules.refuse_supplied_generated(incoming.keys().map(String::as_str))?;
-                        if primary_key == "id" {
-                            incoming
-                                .entry("id".into())
-                                .or_insert_with(|| Value::String(id.clone()));
-                        }
-                        let current = native_public_row(&id, previous)?;
+                        incoming
+                            .entry(primary_key.to_owned())
+                            .or_insert_with(|| Value::String(id.clone()));
+                        let current = native_public_row(&id, previous, primary_key)?;
                         let resolved = resolve_updates_with_excluded(
                             &on_conflict_updates,
                             &current,
                             &Value::Object(incoming),
                             &crs,
                         )?;
-                        protect_assigned_key(collection, &primary_key, &resolved, &current)?;
+                        protect_assigned_key(
+                            collection,
+                            primary_key,
+                            declared.is_some(),
+                            &resolved,
+                            &current,
+                        )?;
                         let names = assigned_names(rules, &on_conflict_updates);
                         let prepared = apply_field_rules(
                             rules,
@@ -357,9 +342,15 @@ async fn stage<S: StorageEngine>(
                 let Some(previous) = &previous else {
                     continue;
                 };
-                let current = native_public_row(&id, previous)?;
+                let current = native_public_row(&id, previous, primary_key)?;
                 let resolved = resolve_updates(&updates, &current, &crs)?;
-                protect_assigned_key(collection, &primary_key, &resolved, &current)?;
+                protect_assigned_key(
+                    collection,
+                    primary_key,
+                    declared.is_some(),
+                    &resolved,
+                    &current,
+                )?;
                 let names = assigned_names(rules, &updates);
                 let prepared = apply_field_rules(
                     rules,
@@ -374,7 +365,7 @@ async fn stage<S: StorageEngine>(
                 let Some(previous) = previous else {
                     continue;
                 };
-                let row = native_public_row(&id, &previous)?;
+                let row = native_public_row(&id, &previous, primary_key)?;
                 policy.admit(&row, &crs)?;
                 {
                     let mut native = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
@@ -407,7 +398,7 @@ async fn stage<S: StorageEngine>(
                 .ok_or_else(|| LiteError::Corrupted {
                     detail: format!("prepared document '{collection}/{id}' has no postimage"),
                 })?;
-        let row = native_public_row(&id, &candidate)?;
+        let row = native_public_row(&id, &candidate, primary_key)?;
         policy.admit(&row, &crs)?;
         inferred.extend(new_inferred_names(rules, &fields));
         changed_ids.push(id);

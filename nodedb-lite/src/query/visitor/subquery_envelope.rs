@@ -20,7 +20,7 @@ use nodedb_types::Value;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
-use crate::query::document_rows::{self, DOCUMENT_COLUMN, ID_COLUMN};
+use crate::query::document_rows::{DOCUMENT_COLUMN, ID_COLUMN};
 use crate::query::query_ops::joins::scalar_cross::{self, emits_relation_rows};
 use crate::query::statement_rows::{RowShape, StatementResult};
 
@@ -52,6 +52,18 @@ pub(super) fn keeps_documents(join_type: &str, projection: &[Projection]) -> boo
     emits_relation_rows(join_type) && (projection.is_empty() || is_star_only(projection))
 }
 
+/// The identity column carried by `side` when it holds a native document
+/// envelope (`[identity, "document"]`). `None` otherwise.
+pub(super) fn envelope_identity(side: &StatementResult) -> Option<String> {
+    if side.shape == RowShape::NativeDocumentEnvelope
+        && side.result.columns.get(1).map(String::as_str) == Some(DOCUMENT_COLUMN)
+    {
+        side.result.columns.first().cloned()
+    } else {
+        None
+    }
+}
+
 /// The rows of the join side `side` with each envelope opened. With
 /// `keep`, each envelope row also holds its stored document under the
 /// working key.
@@ -74,13 +86,14 @@ pub(super) fn open_side(side: StatementResult, keep: bool) -> Result<QueryResult
 }
 
 /// The projection that emits each row of a join of the physical name
-/// `join_type` as its relation's envelope: the id, then the kept document.
+/// `join_type` as its relation's envelope: the identity column, then the kept document.
 /// `None` unless the join emits one relation's rows through a star, and
 /// `left_fields` holds a kept document.
 pub(super) fn envelope_projection(
     join_type: &str,
     projection: &[Projection],
     left_fields: &HashSet<String>,
+    identity_column: Option<&str>,
 ) -> Option<Vec<JoinProjection>> {
     if !emits_relation_rows(join_type) || !is_star_only(projection) {
         return None;
@@ -89,14 +102,15 @@ pub(super) fn envelope_projection(
     let kept = left_fields
         .iter()
         .find(|field| is_document_key(field, &key))?;
+    let id_col = identity_column.unwrap_or(ID_COLUMN);
     let id = match kept.rsplit_once('.') {
-        Some((qualifier, _)) => format!("{qualifier}.{ID_COLUMN}"),
-        None => ID_COLUMN.to_string(),
+        Some((qualifier, _)) => format!("{qualifier}.{id_col}"),
+        None => id_col.to_string(),
     };
     Some(vec![
         JoinProjection {
             source: id,
-            output: ID_COLUMN.to_string(),
+            output: id_col.to_string(),
         },
         JoinProjection {
             source: kept.clone(),
@@ -159,7 +173,8 @@ pub(super) fn tail_shape(
 /// relation's kept documents, or of a tail that passed them through.
 pub(in crate::query) fn emits_envelope(plan: &SqlPlan, result: &QueryResult) -> bool {
     carries_envelope(plan)
-        && result.columns == document_rows::columns()
+        && result.columns.len() == 2
+        && result.columns.get(1).map(String::as_str) == Some(DOCUMENT_COLUMN)
         && result
             .rows
             .iter()
@@ -169,6 +184,7 @@ pub(in crate::query) fn emits_envelope(plan: &SqlPlan, result: &QueryResult) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::document_rows;
 
     fn envelope(rows: Vec<Vec<Value>>) -> StatementResult {
         StatementResult {
@@ -211,13 +227,35 @@ mod tests {
             .collect();
         let star = [Projection::Star];
         let projection =
-            envelope_projection(scalar_cross_name(), &star, &fields).expect("an envelope");
+            envelope_projection(scalar_cross_name(), &star, &fields, None).expect("an envelope");
         assert_eq!(projection[0].source, "t.id");
         assert_eq!(projection[1].output, DOCUMENT_COLUMN);
-        assert!(envelope_projection("inner", &star, &fields).is_none());
-        assert!(envelope_projection(scalar_cross_name(), &[], &fields).is_none());
+        let custom = envelope_projection(scalar_cross_name(), &star, &fields, Some("sku"))
+            .expect("custom envelope");
+        assert_eq!(custom[0].source, "t.sku");
+        assert_eq!(custom[0].output, "sku");
+        assert!(envelope_projection("inner", &star, &fields, None).is_none());
+        assert!(envelope_projection(scalar_cross_name(), &[], &fields, None).is_none());
         let open: HashSet<String> = ["t.amount".to_string()].into_iter().collect();
-        assert!(envelope_projection(scalar_cross_name(), &star, &open).is_none());
+        assert!(envelope_projection(scalar_cross_name(), &star, &open, None).is_none());
+
+        let join = SqlPlan::Join {
+            left: Box::new(scan()),
+            right: Box::new(scan()),
+            on: Vec::new(),
+            join_type: nodedb_sql::types::JoinType::ScalarCross,
+            condition: None,
+            limit: None,
+            projection: vec![Projection::Star],
+            filters: Vec::new(),
+        };
+        let custom_result = QueryResult {
+            columns: document_rows::columns_for("sku"),
+            rows: vec![vec![Value::String("p1".into()), Value::Bytes(vec![0x80])]],
+            rows_affected: 0,
+            command: None,
+        };
+        assert!(emits_envelope(&join, &custom_result));
     }
 
     fn scan() -> SqlPlan {

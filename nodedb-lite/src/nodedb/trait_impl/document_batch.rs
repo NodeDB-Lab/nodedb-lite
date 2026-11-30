@@ -22,7 +22,7 @@
 //! keeps one HNSW node: the latest vector. The live graphs, text and sparse
 //! indexes change only after the batch commits.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::vector::VectorIndexKey;
 use nodedb_types::document::Document;
@@ -99,31 +99,57 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 check_insert_widths(&self.vector_state, key, list.iter().copied()).await?;
             }
 
+            let mut declared_pks: HashMap<&str, Option<String>> = HashMap::new();
+            let mut doc_ids = Vec::with_capacity(items.len());
             let mut prepared = Vec::with_capacity(items.len());
             let mut inferred_by_collection: std::collections::BTreeMap<
                 &str,
                 std::collections::BTreeSet<String>,
             > = std::collections::BTreeMap::new();
             for item in items {
-                let (fields, inferred) = self
-                    .query_engine
-                    .prepare_document_ref(item.doc_collection, &item.doc.fields)
-                    .await?;
+                let declared_pk = match declared_pks.get(item.doc_collection) {
+                    Some(pk) => pk.as_deref(),
+                    None => {
+                        let pk = crate::query::document_ops::unit::declared_primary_key_of(
+                            &*self.storage,
+                            item.doc_collection,
+                        )
+                        .await?;
+                        declared_pks
+                            .entry(item.doc_collection)
+                            .or_insert(pk)
+                            .as_deref()
+                    }
+                };
+                let (doc_id, insert_pk) =
+                    crate::query::document_ops::unit::resolve_document_identity(
+                        item.doc_collection,
+                        declared_pk,
+                        &item.doc.id,
+                        &item.doc.fields,
+                    )?;
+                let (fields, inferred) = if let Some(pk) = insert_pk {
+                    let mut owned = item.doc.fields.clone();
+                    owned.insert(pk, nodedb_types::Value::String(doc_id.clone()));
+                    self.query_engine
+                        .prepare_document(item.doc_collection, owned)
+                        .await?
+                } else {
+                    self.query_engine
+                        .prepare_document_ref(item.doc_collection, &item.doc.fields)
+                        .await?
+                };
                 if !inferred.is_empty() {
                     inferred_by_collection
                         .entry(item.doc_collection)
                         .or_default()
                         .extend(inferred);
                 }
+                doc_ids.push(doc_id);
                 prepared.push(fields);
             }
             let mut resolved: Vec<ResolvedBatchItem<'_>> = Vec::with_capacity(items.len());
-            for (item, fields) in items.iter().zip(&prepared) {
-                let doc_id = if item.doc.id.is_empty() {
-                    nodedb_types::id_gen::uuid_v7()
-                } else {
-                    item.doc.id.clone()
-                };
+            for ((item, doc_id), fields) in items.iter().zip(doc_ids).zip(&prepared) {
                 let doc_fields = loro_fields(fields)?;
                 let vector_fields = match nonempty_embedding(item) {
                     Some(emb) => {

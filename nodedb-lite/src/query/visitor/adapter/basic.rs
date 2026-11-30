@@ -99,7 +99,12 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
             }
         };
         let raw = match &own_writes {
-            Some(rows) => rows.overlay_result(raw)?,
+            Some(rows) => {
+                let identity_col =
+                    crate::query::document_rows::identity_column(&*engine.storage, &collection)
+                        .await?;
+                rows.overlay_result(raw, &identity_col)?
+            }
             None => raw,
         };
         let crs = engine.crs_context();
@@ -141,13 +146,18 @@ pub(super) fn lower_point_get<'a, S: StorageEngine + 'a>(
         // key names no row, so the engine read answers it.
         if engine_type == EngineType::DocumentSchemaless
             && !matches!(key_value, SqlValue::Null)
-            && let Some(result) = staged_point(
+            && txn.is_some()
+        {
+            let identity_col =
+                crate::query::document_rows::identity_column(&*engine.storage, &collection).await?;
+            if let Some(result) = staged_point(
                 txn,
                 &collection,
                 &crate::query::coerce::sql_value_to_string(&key_value),
-            )?
-        {
-            return Ok(result);
+                &identity_col,
+            )? {
+                return Ok(result);
+            }
         }
         // A strict or columnar row reads the block's candidate when the block
         // wrote its collection.

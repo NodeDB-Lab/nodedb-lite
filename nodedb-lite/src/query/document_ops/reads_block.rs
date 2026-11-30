@@ -40,6 +40,8 @@ pub(super) async fn scoped_rows<S: StorageEngine>(
     let Some(own_writes) = block.candidate_rows(collection)? else {
         return Ok(None);
     };
+    let identity_col =
+        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
     let published = engine
         .crdt
         .lock()
@@ -56,7 +58,7 @@ pub(super) async fn scoped_rows<S: StorageEngine>(
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
     Ok(Some(QueryResult {
-        columns: vec!["id".into(), "data".into()],
+        columns: crate::query::document_rows::data_columns_for(&identity_col),
         rows,
         rows_affected: 0,
         command: None,

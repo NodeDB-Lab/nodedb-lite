@@ -108,6 +108,8 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
         returning,
     } = request;
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    let identity_column =
+        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
     let rules = engine.field_rules(collection).await?;
     // A partial write assigns only the fields it carries.
     let assigned: Vec<&str> = if partial && !rules.is_empty() {
@@ -129,7 +131,7 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
             .map_err(|_| LiteError::LockPoisoned)?
             .read_document(collection, document_id);
         stored
-            .map(|row| native_public_row(document_id, &row))
+            .map(|row| native_public_row(document_id, &row, &identity_column))
             .transpose()?
     } else {
         None
@@ -157,6 +159,7 @@ pub(crate) async fn handle_doc_upsert_admitted<S: StorageEngine>(
     let result = project_returning(
         history.read_document(collection, document_id),
         document_id,
+        &identity_column,
         returning,
         1,
         verb.command_tag(),
@@ -207,6 +210,8 @@ pub(crate) async fn handle_doc_delete_admitted<S: StorageEngine>(
     returning: Option<&ReturningSpec>,
 ) -> Result<QueryResult, LiteError> {
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    let identity_column =
+        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
     let pre_delete = if returning.is_some() {
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         crdt.read_document(collection, document_id)
@@ -229,6 +234,7 @@ pub(crate) async fn handle_doc_delete_admitted<S: StorageEngine>(
     let result = project_returning(
         pre_delete,
         document_id,
+        &identity_column,
         returning,
         u64::from(existed),
         "DELETE",
@@ -244,6 +250,7 @@ pub(crate) async fn handle_doc_delete_admitted<S: StorageEngine>(
 fn project_returning(
     row: Option<LoroValue>,
     document_id: &str,
+    identity_column: &str,
     returning: Option<&ReturningSpec>,
     affected: u64,
     command: &'static str,
@@ -251,7 +258,7 @@ fn project_returning(
 ) -> Result<QueryResult, LiteError> {
     let rows = row
         .as_ref()
-        .map(|value| native_public_row(document_id, value))
+        .map(|value| native_public_row(document_id, value, identity_column))
         .transpose()?
         .into_iter()
         .collect::<Vec<_>>();

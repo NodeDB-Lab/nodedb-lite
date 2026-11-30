@@ -61,13 +61,15 @@ pub async fn point_get<S: StorageEngine>(
             None => Ok(QueryResult::empty()),
         }
     } else {
+        let identity_col =
+            crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         match crdt.read_document(collection, document_id) {
             Some(val) => {
                 let bytes = crdt_value_to_msgpack(&val)?;
                 drop(crdt);
                 Ok(QueryResult {
-                    columns: vec!["id".into(), "data".into()],
+                    columns: crate::query::document_rows::data_columns_for(&identity_col),
                     rows: vec![vec![
                         Value::String(document_id.to_string()),
                         Value::Bytes(bytes),
@@ -108,6 +110,8 @@ pub async fn scan<S: StorageEngine>(
             command: None,
         })
     } else {
+        let identity_col =
+            crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
         let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         let ids = crdt.list_ids(collection);
         let mut rows = Vec::with_capacity(ids.len().min(limit));
@@ -119,7 +123,7 @@ pub async fn scan<S: StorageEngine>(
         }
         drop(crdt);
         Ok(QueryResult {
-            columns: vec!["id".into(), "data".into()],
+            columns: crate::query::document_rows::data_columns_for(&identity_col),
             rows,
             rows_affected: 0,
             command: None,
@@ -220,13 +224,15 @@ pub async fn range_scan<S: StorageEngine>(
         }
         columns
     } else {
+        let identity_col =
+            crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
         let documents = engine
             .crdt
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
             .scan_documents(collection);
         candidates = document_range(documents, field, lower, upper)?;
-        vec!["id".into(), "data".into()]
+        crate::query::document_rows::data_columns_for(&identity_col)
     };
     Ok(ranged(columns, candidates, limit))
 }
@@ -259,13 +265,19 @@ pub(crate) async fn range_scan_in_block<S: StorageEngine>(
     let Some(own_writes) = block.candidate_rows(collection)? else {
         return range_scan(engine, collection, field, lower, upper, limit).await;
     };
+    let identity_col =
+        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
     let published = engine
         .crdt
         .lock()
         .map_err(|_| LiteError::LockPoisoned)?
         .scan_documents(collection);
     let candidates = document_range(own_writes.overlay_documents(published), field, lower, upper)?;
-    Ok(ranged(vec!["id".into(), "data".into()], candidates, limit))
+    Ok(ranged(
+        crate::query::document_rows::data_columns_for(&identity_col),
+        candidates,
+        limit,
+    ))
 }
 
 /// The documents of `documents` whose `field` lies in `[lower, upper)`, each

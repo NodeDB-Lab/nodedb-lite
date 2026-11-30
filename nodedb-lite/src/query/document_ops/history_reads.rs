@@ -100,7 +100,15 @@ pub(crate) async fn scan_at<S: StorageEngine>(
                 rows_affected: 0,
                 command: None,
             },
-            None => data_result(history_rows(&*engine.storage, collection, cut).await?)?,
+            None => {
+                let identity_col =
+                    crate::query::document_rows::identity_column(&*engine.storage, collection)
+                        .await?;
+                data_result(
+                    history_rows(&*engine.storage, collection, cut).await?,
+                    &identity_col,
+                )?
+            }
         },
     };
     let QueryResult { columns, rows, .. } = result;
@@ -187,6 +195,8 @@ pub(crate) async fn point_get_at<S: StorageEngine>(
             command: None,
         });
     }
+    let identity_col =
+        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
     let version = versioned_get_as_of(
         &*engine.storage,
         collection,
@@ -199,7 +209,7 @@ pub(crate) async fn point_get_at<S: StorageEngine>(
         Some(v) => vec![(document_id.to_owned(), body_object(collection, &v.body)?)],
         None => Vec::new(),
     };
-    data_result(rows)
+    data_result(rows, &identity_col)
 }
 
 /// The documents of `collection` the history cut `cut` selects.
@@ -349,15 +359,15 @@ pub(crate) fn body_object(
     })
 }
 
-/// History rows in the `id` / `data` shape, `data` the zerompk document.
-fn data_result(rows: Vec<DocRow>) -> Result<QueryResult, LiteError> {
+/// History rows in the `<identity>` / `data` shape, `data` the zerompk document.
+fn data_result(rows: Vec<DocRow>, identity_column: &str) -> Result<QueryResult, LiteError> {
     let mut out = Vec::with_capacity(rows.len());
     for (id, fields) in rows {
         let data = crate::nodedb::convert::encode_document_fields(&fields)?;
         out.push(vec![Value::String(id), Value::Bytes(data)]);
     }
     Ok(QueryResult {
-        columns: vec!["id".into(), "data".into()],
+        columns: crate::query::document_rows::data_columns_for(identity_column),
         rows: out,
         rows_affected: 0,
         command: None,
@@ -366,7 +376,7 @@ fn data_result(rows: Vec<DocRow>) -> Result<QueryResult, LiteError> {
 
 /// Whether one scan row passes `filters`.
 ///
-/// A schemaless row matches on its decoded `data` document plus `id`. A
+/// A schemaless row matches on its decoded `data` document plus its identity column. A
 /// strict row matches on its columns.
 fn row_matches<S: StorageEngine>(
     columns: &[String],
@@ -381,7 +391,7 @@ fn row_matches<S: StorageEngine>(
             ("data", Value::Bytes(bytes)) if schemaless => {
                 doc.extend(crate::nodedb::convert::decode_document_fields(bytes)?);
             }
-            ("id", _) if schemaless => {
+            _ if schemaless => {
                 doc.entry(column.clone()).or_insert_with(|| value.clone());
             }
             _ => {

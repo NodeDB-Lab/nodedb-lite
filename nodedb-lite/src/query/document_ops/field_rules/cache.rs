@@ -160,7 +160,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 }
 
 /// The stored metadata of `collection`, `None` when it has none.
-pub(super) async fn read_meta<S: StorageEngine>(
+pub(in crate::query::document_ops) async fn read_meta<S: StorageEngine>(
     storage: &S,
     collection: &str,
 ) -> Result<Option<CollectionMeta>, LiteError> {

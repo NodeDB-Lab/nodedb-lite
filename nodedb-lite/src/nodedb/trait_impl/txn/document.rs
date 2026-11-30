@@ -118,12 +118,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let engine = &self.query_engine;
         let with_vector = !embedding.is_empty();
         let vector_key = VectorIndexKey::new(vector_collection, "");
-        let doc_id = if doc.id.is_empty() {
-            nodedb_types::id_gen::uuid_v7()
-        } else {
-            doc.id.clone()
-        };
-        let (prepared, inferred) = engine.prepare_document(doc_collection, doc.fields).await?;
+        let (doc_id, fields) = crate::query::document_ops::unit::resolve_owned_document_identity(
+            &*self.storage,
+            doc_collection,
+            doc,
+        )
+        .await?;
+        let (prepared, inferred) = engine.prepare_document(doc_collection, fields).await?;
         let doc_fields = loro_fields(&prepared)?;
         let dim = i64::try_from(embedding.len()).map_err(|_| {
             NodeDbError::bad_request(format!(

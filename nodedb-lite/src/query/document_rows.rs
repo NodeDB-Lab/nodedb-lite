@@ -14,8 +14,31 @@ pub(crate) const ID_COLUMN: &str = "id";
 pub(crate) const DOCUMENT_COLUMN: &str = "document";
 
 /// Column header of a schemaless document read.
+#[cfg(test)]
 pub(crate) fn columns() -> Vec<String> {
-    vec![ID_COLUMN.into(), DOCUMENT_COLUMN.into()]
+    columns_for(ID_COLUMN)
+}
+
+/// Column header of a schemaless document read keyed by `identity_column`.
+pub(crate) fn columns_for(identity_column: &str) -> Vec<String> {
+    vec![identity_column.to_owned(), DOCUMENT_COLUMN.into()]
+}
+
+/// Column header of a physical document read keyed by `identity_column`.
+pub(crate) fn data_columns_for(identity_column: &str) -> Vec<String> {
+    vec![identity_column.to_owned(), "data".into()]
+}
+
+/// The column name under which a schemaless read surfaces a row's identity.
+pub(crate) async fn identity_column<S: crate::storage::engine::StorageEngine>(
+    storage: &S,
+    collection: &str,
+) -> Result<String, LiteError> {
+    Ok(
+        crate::query::document_ops::unit::declared_primary_key_of(storage, collection)
+            .await?
+            .unwrap_or_else(|| ID_COLUMN.to_owned()),
+    )
 }
 
 /// One materialized CRDT document in the native envelope.

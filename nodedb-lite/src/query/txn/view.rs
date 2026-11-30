@@ -61,7 +61,11 @@ impl CandidateRows {
     ///
     /// `published` holds native document envelopes with the id in column 0.
     /// The merged rows stay in id order, as a published scan lists them.
-    pub(crate) fn overlay_result(&self, published: QueryResult) -> Result<QueryResult, LiteError> {
+    pub(crate) fn overlay_result(
+        &self,
+        published: QueryResult,
+        identity_column: &str,
+    ) -> Result<QueryResult, LiteError> {
         let mut rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for row in published.rows {
             let Some(Value::String(id)) = row.first() else {
@@ -79,7 +83,7 @@ impl CandidateRows {
             }
         }
         let columns = if published.columns.is_empty() {
-            document_rows::columns()
+            document_rows::columns_for(identity_column)
         } else {
             published.columns
         };
@@ -99,6 +103,7 @@ pub(crate) fn staged_point(
     txn: Option<&TxnBlock>,
     collection: &str,
     id: &str,
+    identity_column: &str,
 ) -> Result<Option<QueryResult>, LiteError> {
     let Some(block) = txn else {
         return Ok(None);
@@ -106,13 +111,17 @@ pub(crate) fn staged_point(
     let Some(row) = block.touched(collection, id)? else {
         return Ok(None);
     };
-    point_result(id, row.as_ref()).map(Some)
+    point_result(id, row.as_ref(), identity_column).map(Some)
 }
 
 /// A schemaless point read result holding `row`, or no row for a deleted one.
-fn point_result(id: &str, row: Option<&LoroValue>) -> Result<QueryResult, LiteError> {
+fn point_result(
+    id: &str,
+    row: Option<&LoroValue>,
+    identity_column: &str,
+) -> Result<QueryResult, LiteError> {
     Ok(QueryResult {
-        columns: document_rows::columns(),
+        columns: document_rows::columns_for(identity_column),
         rows: row
             .map(|row| document_rows::crdt_row(id, row))
             .transpose()?
@@ -165,7 +174,9 @@ mod tests {
             rows_affected: 0,
             command: None,
         };
-        let merged = candidates().overlay_result(published).expect("overlay");
+        let merged = candidates()
+            .overlay_result(published, "id")
+            .expect("overlay");
         let ids: Vec<_> = merged.rows.iter().map(|row| row[0].clone()).collect();
         assert_eq!(
             ids,
@@ -179,10 +190,16 @@ mod tests {
 
     #[test]
     fn a_point_read_holds_the_candidate_row_or_none() {
-        assert!(point_result("c", None).expect("read").rows.is_empty());
-        let row = point_result("b", Some(&doc(20))).expect("read");
+        assert!(point_result("c", None, "id").expect("read").rows.is_empty());
+        let row = point_result("b", Some(&doc(20)), "id").expect("read");
         assert_eq!(row.columns, document_rows::columns());
         assert_eq!(row.rows.len(), 1);
-        assert!(staged_point(None, "docs", "b").expect("read").is_none());
+        let custom = point_result("b", Some(&doc(20)), "sku").expect("custom read");
+        assert_eq!(custom.columns, document_rows::columns_for("sku"));
+        assert!(
+            staged_point(None, "docs", "b", "id")
+                .expect("read")
+                .is_none()
+        );
     }
 }

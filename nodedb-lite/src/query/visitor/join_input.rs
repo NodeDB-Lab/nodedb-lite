@@ -26,6 +26,8 @@ pub(super) struct JoinInput {
     /// Merged-row keys a star leaves out: declared names whose column reads
     /// another key.
     covered: Vec<String>,
+    /// The identity column name when this side came from a native document envelope.
+    envelope_identity: Option<String>,
 }
 
 impl JoinInput {
@@ -83,7 +85,16 @@ impl JoinInput {
             qualifier,
             declared: None,
             covered: Vec::new(),
+            envelope_identity: None,
         })
+    }
+
+    pub(super) fn set_envelope_identity(&mut self, identity: Option<String>) {
+        self.envelope_identity = identity;
+    }
+
+    pub(super) fn envelope_identity(&self) -> Option<&str> {
+        self.envelope_identity.as_deref()
     }
 
     pub(super) fn resolve_key(&self, key: &str, side: &str) -> Result<String, LiteError> {
@@ -405,6 +416,7 @@ mod tests {
             dynamic_qualifiers: HashSet::new(),
             declared: None,
             covered: Vec::new(),
+            envelope_identity: None,
         }
     }
 

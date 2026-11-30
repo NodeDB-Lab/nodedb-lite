@@ -87,7 +87,10 @@ pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
                 }
             };
             if let Some(rows) = &own_writes {
-                historical = rows.overlay_result(historical)?;
+                let identity_col =
+                    crate::query::document_rows::identity_column(&*engine.storage, &collection)
+                        .await?;
+                historical = rows.overlay_result(historical, &identity_col)?;
             }
             let (path, _) = crate::index::canonical_field(&field);
             let mut rows = Vec::with_capacity(historical.rows.len());

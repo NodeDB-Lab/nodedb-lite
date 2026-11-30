@@ -84,8 +84,13 @@ pub(super) fn lower_join<'a, S: StorageEngine + 'a>(
             join_type: &join_type_str,
             projection: &projection,
         })?;
-        let (proj, evaluated) =
-            emitted_outputs(outputs, &join_type_str, &projection, &left_input.fields);
+        let (proj, evaluated) = emitted_outputs(
+            outputs,
+            &join_type_str,
+            &projection,
+            &left_input.fields,
+            left_input.envelope_identity(),
+        );
         let conditions =
             join_conditions(&left_input, &right_input, &on, condition.as_ref(), &filters)?;
         let mut left_columns: Vec<_> = left_input.fields.iter().cloned().collect();

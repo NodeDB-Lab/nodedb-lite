@@ -28,6 +28,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let rules = self.query_engine.field_rules(collection).await?;
+            let declared_pk = crate::query::document_ops::unit::declared_primary_key_of(
+                &*self.storage,
+                collection,
+            )
+            .await?;
             let mut docs: Vec<(String, PreparedFields<'static>)> = Vec::new();
             let mut inferred_set = BTreeSet::new();
             for line in ndjson.lines() {
@@ -38,13 +43,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let obj: serde_json::Value = sonic_rs::from_str(line)
                     .map_err(|e| NodeDbError::bad_request(format!("invalid JSON: {e}")))?;
 
-                let id = obj
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(nodedb_types::id_gen::uuid_v7);
-
-                let fields = json_fields(obj);
+                let (id, fields) = match declared_pk.as_deref() {
+                    Some(pk) => {
+                        let fields = json_fields(obj, false);
+                        let value = fields.get(pk).ok_or_else(|| {
+                            NodeDbError::bad_request(format!(
+                                "row for '{collection}' omits declared primary-key column '{pk}'"
+                            ))
+                        })?;
+                        let id = crate::query::document_ops::unit::declared_key_identity(
+                            collection, pk, value,
+                        )?;
+                        (id, fields)
+                    }
+                    None => {
+                        let id = obj
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(nodedb_types::id_gen::uuid_v7);
+                        (id, json_fields(obj, true))
+                    }
+                };
                 let prepared = apply_field_rules(
                     &rules,
                     None,
@@ -97,6 +117,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// This ensures type consistency within each column.
     pub async fn copy_from_csv(&self, collection: &str, csv_text: &str) -> NodeDbResult<u64> {
         check_user_collection(collection)?;
+        let declared_pk =
+            crate::query::document_ops::unit::declared_primary_key_of(&*self.storage, collection)
+                .await?;
         let mut lines_iter = csv_text.lines();
         let header = lines_iter
             .next()
@@ -162,7 +185,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     obj.insert(col.to_string(), json_val);
                 }
             }
-            if id_col.is_none() {
+            if declared_pk.is_none() && id_col.is_none() {
                 obj.insert(
                     "id".to_string(),
                     serde_json::Value::String(nodedb_types::id_gen::uuid_v7()),
@@ -177,15 +200,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-/// The fields of a COPY FROM JSON object, its `id` left out. Each value
-/// reads as a `nodedb_types::Value`, so an integer past `i64` stays an exact
-/// number. A JSON value that is not an object has no field.
-fn json_fields(object: serde_json::Value) -> HashMap<String, Value> {
+/// The fields of a COPY FROM JSON object. When `strip_id` is true (collections
+/// without a declared key), `id` is omitted because it lives as the document key.
+/// Each value reads as a `nodedb_types::Value`, so an integer past `i64` stays an
+/// exact number. A JSON value that is not an object has no field.
+fn json_fields(object: serde_json::Value, strip_id: bool) -> HashMap<String, Value> {
     let serde_json::Value::Object(map) = object else {
         return HashMap::new();
     };
     map.into_iter()
-        .filter(|(name, _)| name != "id")
+        .filter(|(name, _)| !strip_id || name != "id")
         .map(|(name, value)| (name, Value::from(value)))
         .collect()
 }
@@ -204,10 +228,13 @@ mod tests {
             "score": 99.5,
             "tags": ["a", "b"]
         });
-        let fields = json_fields(json);
+        let fields = json_fields(json.clone(), true);
         assert_eq!(fields.len(), 5);
         assert!(!fields.contains_key("id"));
         assert_eq!(fields.get("age"), Some(&Value::Integer(30)));
+        let kept = json_fields(json, false);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept.get("id"), Some(&Value::String("a".into())));
         let prepared = PreparedFields::derived(fields);
         let loro = loro_fields(&prepared).expect("encode");
         assert_eq!(loro.len(), 5);

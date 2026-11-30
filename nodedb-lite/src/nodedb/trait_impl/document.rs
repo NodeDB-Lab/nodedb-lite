@@ -79,17 +79,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }));
             }
 
-            let doc_id = if doc.id.is_empty() {
-                nodedb_types::id_gen::uuid_v7()
-            } else {
-                doc.id.clone()
-            };
+            let (doc_id, fields) =
+                crate::query::document_ops::unit::resolve_owned_document_identity(
+                    &*self.storage,
+                    collection,
+                    doc,
+                )
+                .await?;
 
             let mut history =
                 HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
             let (prepared, inferred) = self
                 .query_engine
-                .prepare_document(collection, doc.fields)
+                .prepare_document(collection, fields)
                 .await?;
             let fields = loro_fields(&prepared)?;
             {
@@ -246,16 +248,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }));
             }
 
-            let doc_id = if doc.id.is_empty() {
-                nodedb_types::id_gen::uuid_v7()
-            } else {
-                doc.id.clone()
-            };
+            let (doc_id, fields) =
+                crate::query::document_ops::unit::resolve_owned_document_identity(
+                    &*self.storage,
+                    collection,
+                    doc,
+                )
+                .await?;
             let mut history =
                 HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
             let (prepared, inferred) = self
                 .query_engine
-                .prepare_document(collection, doc.fields)
+                .prepare_document(collection, fields)
                 .await?;
             let fields = loro_fields(&prepared)?;
             {
