@@ -51,7 +51,7 @@ pub(crate) fn descriptor_from_meta(
         PrimaryEngine::Document
     };
     let partition_strategy = PartitionStrategy::default_for_collection_type(&collection_type);
-    let declared_primary_key = synthesized_declared_key(&collection_type);
+    let declared_primary_key = synthesized_declared_key(&collection_type, &meta.fields);
 
     Some(CollectionDescriptor {
         // The announced descriptor carries the session's tenant: Origin
@@ -78,10 +78,19 @@ pub(crate) fn descriptor_from_meta(
 /// The declared key columns a synthesized `collection_type` carries, in
 /// schema order.
 ///
-/// A key-value schema names its key columns. A schemaless or columnar-family
-/// tag carries no column schema, so it declares none.
-fn synthesized_declared_key(collection_type: &CollectionType) -> Vec<String> {
+/// A schemaless collection names its declared `PRIMARY KEY` column, or none
+/// when no key is declared. A key-value schema names its key columns. A
+/// columnar-family tag carries no column schema, so it declares none.
+fn synthesized_declared_key(
+    collection_type: &CollectionType,
+    fields: &[(String, String)],
+) -> Vec<String> {
     match collection_type {
+        CollectionType::Document(nodedb_types::columnar::DocumentMode::Schemaless) => {
+            crate::query::catalog_columns::declared_schemaless_key(fields)
+                .map(|key| vec![key.to_string()])
+                .unwrap_or_default()
+        }
         CollectionType::KeyValue(config) => config
             .schema
             .columns
@@ -289,5 +298,26 @@ mod tests {
         let bumped = descriptor_from_meta(&meta, 1).expect("document should synthesize");
         assert_eq!(bumped.descriptor_version, 4);
         assert_eq!(bumped.fields, vec![("tag".into(), "any".into())]);
+    }
+
+    #[test]
+    fn schemaless_synthesized_descriptor_emits_declared_primary_key() {
+        let mut custom = base_meta("document");
+        custom.fields = vec![
+            ("sku".into(), "TEXT PRIMARY KEY".into()),
+            ("qty".into(), "INT".into()),
+        ];
+        let custom_out = descriptor_from_meta(&custom, 1).expect("custom pk");
+        assert_eq!(custom_out.declared_primary_key, vec!["sku"]);
+
+        let mut explicit_id = base_meta("document");
+        explicit_id.fields = vec![("id".into(), "TEXT PRIMARY KEY".into())];
+        let id_out = descriptor_from_meta(&explicit_id, 1).expect("explicit id pk");
+        assert_eq!(id_out.declared_primary_key, vec!["id"]);
+
+        let mut undeclared = base_meta("document");
+        undeclared.fields = vec![("qty".into(), "INT".into())];
+        let undeclared_out = descriptor_from_meta(&undeclared, 1).expect("undeclared");
+        assert!(undeclared_out.declared_primary_key.is_empty());
     }
 }
