@@ -229,7 +229,7 @@ impl Legs {
             Admission::At { ids, at } => {
                 let cut = CutScope {
                     params: &self.params,
-                    allowed: ids,
+                    allowed: Some(ids),
                     at: *at,
                 };
                 let text = run_text_search_at(

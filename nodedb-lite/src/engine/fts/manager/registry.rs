@@ -135,6 +135,8 @@ pub struct FtsCollectionManager {
     pub(in crate::engine::fts) collection_fuzzy_defaults: HashMap<String, bool>,
     /// Memory governor bound into every `FtsIndex` this manager creates.
     pub(in crate::engine::fts) governor: Arc<MemoryGovernor>,
+    /// Collections whose live text is cleared in the open commit (`TRUNCATE`).
+    pub(super) clearing: HashMap<String, usize>,
     /// Collections whose live text lacks a committed write.
     ///
     /// They refuse reads and staged writes until a rebuild replaces their indexes.
@@ -166,6 +168,7 @@ impl FtsCollectionManager {
             collection_analyzers: HashMap::new(),
             collection_fuzzy_defaults: HashMap::new(),
             governor,
+            clearing: HashMap::new(),
             stale: HashSet::new(),
             staged: Vec::new(),
             reserved: HashMap::new(),
@@ -198,6 +201,24 @@ impl FtsCollectionManager {
         self.id_to_surrogate.insert(doc_id.to_owned(), s);
         self.surrogate_to_id.insert(s, doc_id.to_owned());
         Ok(Surrogate(s))
+    }
+
+    pub(crate) fn begin_clear(&mut self, collection: &str) {
+        let count = self.clearing.entry(collection.to_owned()).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    pub(crate) fn end_clear(&mut self, collection: &str) {
+        if let Some(count) = self.clearing.get_mut(collection) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.clearing.remove(collection);
+            }
+        }
+    }
+
+    pub(crate) fn is_clearing(&self, collection: &str) -> bool {
+        self.clearing.contains_key(collection)
     }
 
     /// Look up an existing surrogate without allocating one.

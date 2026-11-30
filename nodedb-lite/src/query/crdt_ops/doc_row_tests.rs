@@ -131,7 +131,7 @@ fn assert_text<S: StorageEngine>(engine: &LiteQueryEngine<S>, at: i64, term: &st
             10,
             CutScope {
                 params: &params,
-                allowed: &allowed,
+                allowed: Some(&allowed),
                 at,
             },
         )

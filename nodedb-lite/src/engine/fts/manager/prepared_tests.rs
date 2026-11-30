@@ -284,7 +284,7 @@ fn hits_at(manager: &FtsCollectionManager, query: &str, at: i64) -> Vec<String> 
             10,
             super::CutScope {
                 params: &params,
-                allowed: &allowed,
+                allowed: Some(&allowed),
                 at,
             },
         )

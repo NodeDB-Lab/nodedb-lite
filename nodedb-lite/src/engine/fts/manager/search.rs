@@ -117,6 +117,20 @@ impl FtsCollectionManager {
         top_k: usize,
         params: &TextSearchParams,
     ) -> Result<Vec<FtsResult>, LiteError> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return self.search_at(
+                collection,
+                field,
+                query,
+                top_k,
+                super::cut::CutScope {
+                    params,
+                    allowed: None,
+                    at: pin.cut().ordinal,
+                },
+            );
+        }
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };
@@ -141,6 +155,20 @@ impl FtsCollectionManager {
         params: &TextSearchParams,
         allowed: &HashSet<String>,
     ) -> Result<Vec<FtsResult>, LiteError> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return self.search_at(
+                collection,
+                field,
+                query,
+                top_k,
+                super::cut::CutScope {
+                    params,
+                    allowed: Some(allowed),
+                    at: pin.cut().ordinal,
+                },
+            );
+        }
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };
@@ -184,6 +212,19 @@ impl FtsCollectionManager {
         params: &TextSearchParams,
         allowed: Option<&HashSet<String>>,
     ) -> Result<Vec<(String, f32)>, LiteError> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return self.scan_all_with_scores_at(
+                collection,
+                field,
+                query,
+                super::cut::CutScope {
+                    params,
+                    allowed,
+                    at: pin.cut().ordinal,
+                },
+            );
+        }
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };

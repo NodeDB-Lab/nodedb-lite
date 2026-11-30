@@ -203,7 +203,7 @@ fn text_found(fixture: &Fixture, at: i64, term: &str) -> bool {
             10,
             CutScope {
                 params: &params,
-                allowed: &allowed,
+                allowed: Some(&allowed),
                 at,
             },
         )

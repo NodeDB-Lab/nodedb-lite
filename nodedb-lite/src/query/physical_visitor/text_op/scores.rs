@@ -75,7 +75,7 @@ impl ScoreColumns {
                 &spec.query,
                 CutScope {
                     params,
-                    allowed: admitted,
+                    allowed: Some(admitted),
                     at,
                 },
             )

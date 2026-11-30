@@ -134,6 +134,14 @@ pub(crate) async fn prepare<S: StorageEngine>(
         merged
             .writes
             .push(crate::engine::spatial::trust::incomplete_op()?);
+        {
+            let mut manager = engine.fts_state.manager.lock_or_recover();
+            for (collection, overlays) in &clears {
+                if *overlays == Overlays::SpatialAndText {
+                    manager.begin_clear(collection);
+                }
+            }
+        }
         merged
             .publication
             .get_or_insert_with(Vec::new)
@@ -184,6 +192,17 @@ struct OverlayClear {
     stamp: TextStamp,
 }
 
+impl Drop for OverlayClear {
+    fn drop(&mut self) {
+        let mut manager = self.fts.manager.lock_or_recover();
+        for (collection, overlays) in &self.clears {
+            if *overlays == Overlays::SpatialAndText {
+                manager.end_clear(collection);
+            }
+        }
+    }
+}
+
 impl PreparedSourcePublication for OverlayClear {
     /// The cleared trees drop after the gate. A text release error fences after the gate.
     fn expose(self, _commit: CommitId) -> PublishNotes {
@@ -192,11 +211,11 @@ impl PreparedSourcePublication for OverlayClear {
             fts,
             clears,
             stamp,
-        } = self;
+        } = &self;
         let mut notes = PublishNotes::new();
         {
             let mut spatial = spatial.lock_or_recover();
-            for (collection, _) in &clears {
+            for (collection, _) in clears {
                 notes.defer_drop(spatial.clear_collection(collection));
             }
         }
@@ -212,13 +231,14 @@ impl PreparedSourcePublication for OverlayClear {
         // Each collection's text ends even when an earlier one fails.
         let mut released: Result<(), LiteError> = Ok(());
         for collection in text {
-            let cleared = manager.end_collection_text(collection, stamp);
+            let cleared = manager.end_collection_text(collection, *stamp);
             released = released.and(cleared);
         }
         // The batch is durable and marked the text checkpoint incomplete, so
         // a reopen rebuilds the index. The live index must not serve meanwhile.
         drop(manager);
         if let Err(error) = released {
+            let fts = Arc::clone(fts);
             notes.after_gate(move || {
                 fts.commits.fence(format!(
                     "a committed TRUNCATE could not clear or restore its text indexes: {error}"

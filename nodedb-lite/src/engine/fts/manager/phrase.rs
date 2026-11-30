@@ -70,6 +70,20 @@ impl FtsCollectionManager {
         top_k: usize,
         params: &TextSearchParams,
     ) -> Result<Vec<FtsResult>, LiteError> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return self.phrase_search_at(
+                collection,
+                field,
+                terms,
+                top_k,
+                super::cut::CutScope {
+                    params,
+                    allowed: None,
+                    at: pin.cut().ordinal,
+                },
+            );
+        }
         if terms.is_empty() {
             return Ok(Vec::new());
         }

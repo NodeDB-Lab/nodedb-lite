@@ -22,6 +22,8 @@ mod release;
 mod replacement;
 mod retained;
 pub mod search;
+#[cfg(test)]
+mod snapshot_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;

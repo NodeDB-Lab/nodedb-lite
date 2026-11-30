@@ -33,7 +33,7 @@ fn hits_at(
             text,
             10,
             CutScope {
-                allowed: &allowed,
+                allowed: Some(&allowed),
                 at,
                 params: &TextSearchParams::default(),
             },

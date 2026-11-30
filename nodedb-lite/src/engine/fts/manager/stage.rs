@@ -7,7 +7,7 @@
 //! step leaves for a document stays in an overlay, so later rows of the same
 //! statement price their history against it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use nodedb_fts::backend::FtsBackend;
@@ -119,7 +119,10 @@ impl<'m> Stage<'m> {
             collection: self.collection,
             created: self.created,
             growth: self.growth,
-            steps: self.steps,
+            steps: VecDeque::from(self.steps),
+            purges: Vec::new(),
+            emptied: HashSet::new(),
+            installed: false,
         }
     }
 

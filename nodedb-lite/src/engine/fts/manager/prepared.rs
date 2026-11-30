@@ -11,7 +11,7 @@
 //! held by no index.
 
 use crate::engine::fts::{FtsIndexKey, LiteFtsIndex};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 use nodedb_types::{Surrogate, Value};
@@ -65,7 +65,10 @@ pub(crate) struct PreparedCollectionMutation {
     pub(super) created: HashMap<FtsIndexKey, LiteFtsIndex>,
     /// Memory each index gains, reserved before the commit.
     pub(super) growth: HashMap<FtsIndexKey, LeaseGrowth>,
-    pub(super) steps: Vec<TextStep>,
+    pub(super) steps: VecDeque<TextStep>,
+    pub(super) purges: Vec<TextStep>,
+    pub(super) emptied: HashSet<u32>,
+    pub(super) installed: bool,
 }
 
 pub(crate) struct PreparedTextRow<'a> {
@@ -177,6 +180,92 @@ impl FtsCollectionManager {
         Ok(pending)
     }
 
+    fn install_mutation(&mut self, prepared: &mut PreparedCollectionMutation) {
+        if prepared.installed {
+            return;
+        }
+        for (id, &surrogate) in &prepared.surrogates.forward {
+            self.id_to_surrogate.insert(id.clone(), surrogate);
+            self.surrogate_to_id.insert(surrogate, id.clone());
+        }
+        self.next_surrogate = self.next_surrogate.max(prepared.surrogates.next_surrogate);
+        for (key, index) in prepared.created.drain() {
+            self.indices.entry(key).or_insert(index);
+        }
+        for (key, growth) in prepared.growth.drain() {
+            match self.retained.get_mut(&key) {
+                Some(lease) => lease.absorb(growth),
+                None => {
+                    self.retained
+                        .insert(key, RetainedIndex::from_growth(growth));
+                }
+            }
+        }
+        prepared.installed = true;
+    }
+
+    /// Apply up to `chunk_size` non-purge steps of `prepared` in place.
+    ///
+    /// Returns whether any step remains in `prepared.steps`. Skips execution
+    /// while an open clear covers the collection. Purge steps move aside until
+    /// [`Self::finish_collection_documents`].
+    pub(crate) fn apply_chunk(
+        &mut self,
+        prepared: &mut PreparedCollectionMutation,
+        chunk_size: usize,
+    ) -> Result<bool, LiteError> {
+        if chunk_size == 0 || self.is_clearing(&prepared.collection) {
+            return Ok(false);
+        }
+        self.install_mutation(prepared);
+        for _ in 0..chunk_size {
+            let Some(step) = prepared.steps.pop_front() else {
+                break;
+            };
+            if step.change.leaves_no_text() {
+                prepared.emptied.insert(step.surrogate.0);
+            }
+            if matches!(step.change, StepChange::Purge) {
+                prepared.purges.push(step);
+                continue;
+            }
+            if let Err(error) = self.apply_step(&prepared.collection, &step) {
+                self.stale.insert(prepared.collection.clone());
+                return Err(error);
+            }
+        }
+        Ok(!prepared.steps.is_empty())
+    }
+
+    /// Finish a committed statement's steps under the reader gate: install if
+    /// needed, apply any remaining write or purge steps, and release unheld ids.
+    pub(crate) fn finish_collection_documents(
+        &mut self,
+        mut prepared: PreparedCollectionMutation,
+    ) -> Result<(), LiteError> {
+        self.install_mutation(&mut prepared);
+        let PreparedCollectionMutation {
+            collection,
+            surrogates,
+            steps,
+            purges,
+            mut emptied,
+            ..
+        } = prepared;
+        // The statement no longer counts as unpublished, so its own steps keep nothing mapped.
+        drop(surrogates);
+        for step in steps.into_iter().chain(purges) {
+            if step.change.leaves_no_text() {
+                emptied.insert(step.surrogate.0);
+            }
+            if let Err(error) = self.apply_step(&collection, &step) {
+                self.stale.insert(collection);
+                return Err(error);
+            }
+        }
+        self.release_unheld(emptied)
+    }
+
     /// Apply a committed statement's steps to the live indexes in place.
     ///
     /// The reserved growth and the surrogates publish first. A step that fails
@@ -186,46 +275,10 @@ impl FtsCollectionManager {
     /// live text is released when no index of any collection holds it.
     pub(crate) fn publish_collection_documents(
         &mut self,
-        prepared: PreparedCollectionMutation,
+        mut prepared: PreparedCollectionMutation,
     ) -> Result<(), LiteError> {
-        let PreparedCollectionMutation {
-            collection,
-            surrogates,
-            created,
-            growth,
-            steps,
-        } = prepared;
-        for (id, &surrogate) in &surrogates.forward {
-            self.id_to_surrogate.insert(id.clone(), surrogate);
-            self.surrogate_to_id.insert(surrogate, id.clone());
-        }
-        self.next_surrogate = self.next_surrogate.max(surrogates.next_surrogate);
-        // The statement no longer counts as unpublished, so its own steps keep nothing mapped.
-        drop(surrogates);
-        for (key, index) in created {
-            self.indices.entry(key).or_insert(index);
-        }
-        for (key, growth) in growth {
-            match self.retained.get_mut(&key) {
-                Some(lease) => lease.absorb(growth),
-                None => {
-                    self.retained
-                        .insert(key, RetainedIndex::from_growth(growth));
-                }
-            }
-        }
-        let emptied: HashSet<u32> = steps
-            .iter()
-            .filter(|step| step.change.leaves_no_text())
-            .map(|step| step.surrogate.0)
-            .collect();
-        for step in steps {
-            if let Err(error) = self.apply_step(&collection, &step) {
-                self.stale.insert(collection);
-                return Err(error);
-            }
-        }
-        self.release_unheld(emptied)
+        while self.apply_chunk(&mut prepared, usize::MAX)? {}
+        self.finish_collection_documents(prepared)
     }
 
     fn apply_step(&mut self, collection: &str, step: &TextStep) -> Result<(), LiteError> {

@@ -42,7 +42,7 @@ impl FtsCollectionManager {
 impl PreparedCollectionMutation {
     /// Whether publication changes any text index.
     pub(crate) fn changes_text(&self) -> bool {
-        !self.steps.is_empty()
+        !self.steps.is_empty() || !self.purges.is_empty() || self.installed
     }
 }
 

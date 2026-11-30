@@ -142,7 +142,7 @@ pub(super) fn text_search<'a, S: StorageEngine + 'a>(
                 let admitted = admitted_at(engine, &collection, &gate, at).await?;
                 let cut = CutScope {
                     params: &params,
-                    allowed: &admitted,
+                    allowed: Some(&admitted),
                     at,
                 };
                 let results =
@@ -232,7 +232,7 @@ pub(super) fn phrase_search<'a, S: StorageEngine + 'a>(
                 let admitted = admitted_at(engine, &collection, &gate, at).await?;
                 let cut = CutScope {
                     params: &params,
-                    allowed: &admitted,
+                    allowed: Some(&admitted),
                     at,
                 };
                 let hits: Vec<(String, f64)> = fts_state

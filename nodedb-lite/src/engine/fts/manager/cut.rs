@@ -27,8 +27,8 @@ pub(crate) struct CutScope<'a> {
     /// Boolean mode and fuzzy matching of the query.
     pub params: &'a TextSearchParams,
     /// The documents visible at the cut that the read admits. They bound
-    /// the live documents and the ended versions alike.
-    pub allowed: &'a HashSet<String>,
+    /// the live documents and the ended versions alike. `None` admits all.
+    pub allowed: Option<&'a HashSet<String>>,
     /// The system-time ordinal of the cut.
     pub at: i64,
 }
@@ -66,6 +66,24 @@ impl FtsCollectionManager {
             .collect()
     }
 
+    fn is_member_at(
+        &self,
+        collection: &str,
+        index: &Resolved<'_>,
+        staged: Option<&StagedView>,
+        surrogate: Surrogate,
+    ) -> Result<bool, LiteError> {
+        let ended = staged.is_some_and(|view| view.doc(surrogate).is_some());
+        let live = !staged.is_some_and(|view| view.hides(surrogate))
+            && index
+                .idx
+                .backend()
+                .read_doc_length(0, 0, index.key.scope(), surrogate)
+                .map_err(|e| read_err(collection, e))?
+                .is_some();
+        Ok(ended || live)
+    }
+
     /// The documents of `index` a read through `staged` sees, among
     /// `allowed`: each live document the cut keeps, and each ended version
     /// it reads.
@@ -74,21 +92,24 @@ impl FtsCollectionManager {
         collection: &str,
         index: &Resolved<'_>,
         staged: Option<&StagedView>,
-        allowed: &SurrogateBitmap,
+        allowed: Option<&SurrogateBitmap>,
     ) -> Result<Vec<Surrogate>, LiteError> {
-        let scope = index.key.scope();
         let mut members = Vec::new();
-        for surrogate in allowed.iter() {
-            let ended = staged.is_some_and(|view| view.doc(surrogate).is_some());
-            let live = !staged.is_some_and(|view| view.hides(surrogate))
-                && index
-                    .idx
-                    .backend()
-                    .read_doc_length(0, 0, scope, surrogate)
-                    .map_err(|e| read_err(collection, e))?
-                    .is_some();
-            if ended || live {
-                members.push(surrogate);
+        match allowed {
+            Some(bitmap) => {
+                for surrogate in bitmap.iter() {
+                    if self.is_member_at(collection, index, staged, surrogate)? {
+                        members.push(surrogate);
+                    }
+                }
+            }
+            None => {
+                for &raw in self.surrogate_to_id.keys() {
+                    let surrogate = Surrogate(raw);
+                    if self.is_member_at(collection, index, staged, surrogate)? {
+                        members.push(surrogate);
+                    }
+                }
             }
         }
         Ok(members)
@@ -102,18 +123,31 @@ impl FtsCollectionManager {
         field: &str,
         query: &str,
         top_k: usize,
-        cut: CutScope<'_>,
+        mut cut: CutScope<'_>,
     ) -> Result<Vec<FtsResult>, LiteError> {
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };
-        if top_k == 0 || cut.allowed.is_empty() {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            cut.at = cut.at.min(pin.cut().ordinal);
+        }
+        if top_k == 0 {
             return Ok(Vec::new());
         }
-        let prefilter = self.surrogates_of(cut.allowed);
-        if prefilter.is_empty() {
-            return Ok(Vec::new());
-        }
+        let prefilter: Option<SurrogateBitmap> = match cut.allowed {
+            Some(allowed) => {
+                if allowed.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let bitmap = self.surrogates_of(allowed);
+                if bitmap.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(bitmap)
+            }
+            None => None,
+        };
         let staged = cut_view_at(collection, index.idx, &index.key, cut.at)?;
         let raw = staged_query(
             collection,
@@ -123,7 +157,7 @@ impl FtsCollectionManager {
                 top_k,
                 fuzzy_enabled: cut.params.fuzzy,
                 mode: fts_mode(cut.params.mode),
-                prefilter: Some(&prefilter),
+                prefilter: prefilter.as_ref(),
             },
             staged.as_ref(),
         )?;
@@ -138,18 +172,23 @@ impl FtsCollectionManager {
         collection: &str,
         field: &str,
         query: &str,
-        cut: CutScope<'_>,
+        mut cut: CutScope<'_>,
     ) -> Result<Vec<(String, f32)>, LiteError> {
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            cut.at = cut.at.min(pin.cut().ordinal);
+        }
         let staged = cut_view_at(collection, index.idx, &index.key, cut.at)?;
-        let allowed = self.surrogates_of(cut.allowed);
-        let members = self.members_at(collection, &index, staged.as_ref(), &allowed)?;
+        let allowed = cut.allowed.map(|ids| self.surrogates_of(ids));
+        let members = self.members_at(collection, &index, staged.as_ref(), allowed.as_ref())?;
         if members.is_empty() {
             return Ok(Vec::new());
         }
-        let prefilter: SurrogateBitmap = members.iter().copied().collect();
+        let prefilter: Option<SurrogateBitmap> =
+            cut.allowed.map(|_| members.iter().copied().collect());
         let hits: HashMap<Surrogate, f32> = staged_query(
             collection,
             &index,
@@ -158,7 +197,7 @@ impl FtsCollectionManager {
                 top_k: members.len(),
                 fuzzy_enabled: cut.params.fuzzy,
                 mode: fts_mode(cut.params.mode),
-                prefilter: Some(&prefilter),
+                prefilter: prefilter.as_ref(),
             },
             staged.as_ref(),
         )?
@@ -183,7 +222,7 @@ impl FtsCollectionManager {
         field: &str,
         terms: &[String],
         top_k: usize,
-        cut: CutScope<'_>,
+        mut cut: CutScope<'_>,
     ) -> Result<Vec<FtsResult>, LiteError> {
         if terms.is_empty() {
             return Ok(Vec::new());
@@ -191,6 +230,10 @@ impl FtsCollectionManager {
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            cut.at = cut.at.min(pin.cut().ordinal);
+        }
         let phrase = terms.join(" ");
         let tokens = index
             .idx
@@ -200,7 +243,7 @@ impl FtsCollectionManager {
             return Ok(Vec::new());
         }
         let staged = cut_view_at(collection, index.idx, &index.key, cut.at)?;
-        let allowed = self.surrogates_of(cut.allowed);
+        let allowed: Option<SurrogateBitmap> = cut.allowed.map(|ids| self.surrogates_of(ids));
 
         let per_term: Vec<TermPositions> =
             tokens.iter().map(|t| term_positions(&index, t)).collect();
@@ -210,7 +253,7 @@ impl FtsCollectionManager {
                 first
                     .keys()
                     .copied()
-                    .filter(|&doc| allowed.contains(doc))
+                    .filter(|&doc| allowed.as_ref().is_none_or(|bm| bm.contains(doc)))
                     .filter(|&doc| !staged.as_ref().is_some_and(|view| view.hides(doc)))
                     .filter_map(|doc| phrase_anchor(doc, &per_term).map(|p| (doc, p)))
                     .collect()
@@ -220,7 +263,7 @@ impl FtsCollectionManager {
             anchored.extend(
                 view.docs()
                     .iter()
-                    .filter(|doc| allowed.contains(doc.doc_id))
+                    .filter(|doc| allowed.as_ref().is_none_or(|bm| bm.contains(doc.doc_id)))
                     .filter_map(|doc| token_anchor(&doc.tokens, &tokens).map(|p| (doc.doc_id, p))),
             );
         }
@@ -314,7 +357,7 @@ mod tests {
     fn at<'a>(allowed: &'a HashSet<String>, at: i64) -> CutScope<'a> {
         CutScope {
             params: &PARAMS,
-            allowed,
+            allowed: Some(allowed),
             at,
         }
     }
