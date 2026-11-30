@@ -1,11 +1,14 @@
 //! `SpatialInsertAck` and `SpatialDeleteAck` dispatch.
 //!
-//! - `Applied` / `Duplicate`: the operation is on Origin. The stream frontier
-//!   advances and the durable entry retires.
-//! - `Rejected`: Origin consumed the operation's seq and refused it for good,
-//!   for example on a missing grant or a missing collection. The frontier
-//!   advances, the entry retires, and the refusal reaches the application
-//!   as a compensation event.
+//! - `Applied` / `Duplicate`: when Origin's frontier consumes the entry's
+//!   `seq` (`applied_seq >= entry.seq`), the durable entry retires and the
+//!   stream frontier advances.
+//! - `Rejected`: when Origin consumed the operation's seq (`applied_seq >=
+//!   entry.seq`), the entry retires, the stream frontier advances, and the
+//!   refusal reaches the application as a compensation event. When Origin did
+//!   not consume the seq (`applied_seq < entry.seq`), or if durable
+//!   retirement errors, the entry stays pending and the producer is fenced
+//!   without advancing the stream frontier or emitting a compensation event.
 //! - `Accepted`: provisional. The entry stays in flight.
 //! - `Fenced`: this producer is fenced, and the push halts.
 //! - `Gap`: Origin expects an earlier seq. Every in-flight entry is re-sent.
@@ -111,6 +114,23 @@ pub(super) async fn handle_spatial_delete_ack(
     .await;
 }
 
+async fn inspect_in_flight(
+    delegate: &Arc<dyn SyncDelegate>,
+    op: SpatialOp,
+    batch_id: u64,
+) -> Result<Option<(String, u64, u64)>, crate::error::LiteError> {
+    match op {
+        SpatialOp::Insert => Ok(delegate
+            .in_flight_spatial_insert(batch_id)
+            .await?
+            .map(|entry| (entry.collection, entry.batch_id, entry.seq))),
+        SpatialOp::Delete => Ok(delegate
+            .in_flight_spatial_delete(batch_id)
+            .await?
+            .map(|entry| (entry.collection, entry.batch_id, entry.seq))),
+    }
+}
+
 async fn apply_spatial_ack(
     client: &Arc<SyncClient>,
     delegate: &Arc<dyn SyncDelegate>,
@@ -119,13 +139,67 @@ async fn apply_spatial_ack(
     let label = ack.op.label();
     match ack.status {
         AckStatus::Applied | AckStatus::Duplicate | AckStatus::Rejected { .. } => {
-            let stream_id = stream_id_for(EngineKind::Spatial, ack.collection);
-            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
-            // Delete-on-ack: remove the in-flight record and the durable entry.
-            match ack.op {
+            let (entry_collection, entry_batch_id, entry_seq) = match inspect_in_flight(
+                delegate,
+                ack.op,
+                ack.batch_id,
+            )
+            .await
+            {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::error!(
+                        collection = %ack.collection,
+                        batch_id = ack.batch_id,
+                        applied_seq = ack.applied_seq,
+                        %error,
+                        "{label}: inspecting in-flight spatial operation failed; retaining entry and halting push"
+                    );
+                    client.set_fenced();
+                    return;
+                }
+            };
+            if entry_collection != ack.collection || entry_batch_id != ack.batch_id {
+                tracing::error!(
+                    collection = %ack.collection,
+                    expected_collection = %entry_collection,
+                    batch_id = ack.batch_id,
+                    expected_batch_id = entry_batch_id,
+                    "{label}: Origin ack contradicts in-flight spatial operation; retaining entry and halting push"
+                );
+                client.set_fenced();
+                return;
+            }
+            if entry_seq == 0 || ack.applied_seq < entry_seq {
+                tracing::error!(
+                    collection = %ack.collection,
+                    batch_id = ack.batch_id,
+                    applied_seq = ack.applied_seq,
+                    entry_seq,
+                    "{label}: Origin frontier does not consume pending spatial operation; retaining entry and halting push"
+                );
+                client.set_fenced();
+                return;
+            }
+            // Delete-on-ack: retire the durable entry before removing the in-flight record.
+            let retired = match ack.op {
                 SpatialOp::Insert => delegate.ack_spatial_insert_in_flight(ack.batch_id).await,
                 SpatialOp::Delete => delegate.ack_spatial_delete_in_flight(ack.batch_id).await,
+            };
+            if let Err(error) = retired {
+                tracing::error!(
+                    collection = %ack.collection,
+                    batch_id = ack.batch_id,
+                    applied_seq = ack.applied_seq,
+                    %error,
+                    "{label}: retiring spatial operation failed; retaining entry and halting push"
+                );
+                client.set_fenced();
+                return;
             }
+            let stream_id = stream_id_for(EngineKind::Spatial, ack.collection);
+            delegate.record_stream_ack(stream_id, ack.applied_seq).await;
             if let AckStatus::Rejected { reason } = ack.status {
                 // The write will never apply. Retiring it drops it, so the
                 // refusal is logged and reported rather than lost.
@@ -169,3 +243,7 @@ async fn apply_spatial_ack(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dispatch_spatial_tests.rs"]
+mod tests;

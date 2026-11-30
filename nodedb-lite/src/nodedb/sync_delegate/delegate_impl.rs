@@ -5,7 +5,15 @@
 use nodedb_types::{error::NodeDbError, hlc::Hlc, sync::wire};
 
 #[cfg(not(target_arch = "wasm32"))]
+use crate::error::LiteError;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::storage::engine::StorageEngine;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::sync::outbound::{
+    columnar::PendingColumnarEntry,
+    spatial::{PendingSpatialDelete, PendingSpatialInsert},
+    timeseries::PendingTimeseriesBatch,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::core::NodeDbLite;
@@ -178,26 +186,20 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
 
     async fn pending_columnar_batches(
         &self,
-    ) -> Result<
-        Vec<(
-            Vec<u8>,
-            crate::sync::outbound::columnar::PendingColumnarEntry,
-        )>,
-        crate::error::LiteError,
-    > {
+    ) -> Result<Vec<(Vec<u8>, PendingColumnarEntry)>, LiteError> {
         super::columnar_handlers::pending_columnar_batches_impl(self).await
     }
     async fn stamp_columnar_batch(
         &self,
         key: &[u8],
-        batch: &mut crate::sync::outbound::columnar::PendingColumnarEntry,
-    ) -> Result<bool, crate::error::LiteError> {
+        batch: &mut PendingColumnarEntry,
+    ) -> Result<bool, LiteError> {
         super::columnar_handlers::stamp_columnar_batch_impl(self, key, batch).await
     }
     async fn mark_columnar_batch_in_flight(
         &self,
-        batch: &crate::sync::outbound::columnar::PendingColumnarEntry,
-    ) -> Result<(), crate::error::LiteError> {
+        batch: &PendingColumnarEntry,
+    ) -> Result<(), LiteError> {
         super::columnar_handlers::mark_columnar_batch_in_flight_impl(self, batch).await
     }
     async fn acknowledge_columnar_batch(
@@ -290,12 +292,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         .await
     }
 
-    async fn pending_spatial_inserts(
-        &self,
-    ) -> Vec<(
-        Vec<u8>,
-        crate::sync::outbound::spatial::PendingSpatialInsert,
-    )> {
+    async fn pending_spatial_inserts(&self) -> Vec<(Vec<u8>, PendingSpatialInsert)> {
         super::spatial_handlers::pending_spatial_inserts_impl(self).await
     }
 
@@ -304,7 +301,14 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
             .await
     }
 
-    async fn ack_spatial_insert_in_flight(&self, batch_id: u64) {
+    async fn in_flight_spatial_insert(
+        &self,
+        batch_id: u64,
+    ) -> Result<Option<PendingSpatialInsert>, LiteError> {
+        super::spatial_handlers::in_flight_spatial_insert_impl(self, batch_id).await
+    }
+
+    async fn ack_spatial_insert_in_flight(&self, batch_id: u64) -> Result<(), LiteError> {
         super::spatial_handlers::ack_spatial_insert_in_flight_impl(self, batch_id).await
     }
 
@@ -312,12 +316,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::spatial_handlers::acknowledge_spatial_insert_impl(self, durable_key).await
     }
 
-    async fn pending_spatial_deletes(
-        &self,
-    ) -> Vec<(
-        Vec<u8>,
-        crate::sync::outbound::spatial::PendingSpatialDelete,
-    )> {
+    async fn pending_spatial_deletes(&self) -> Vec<(Vec<u8>, PendingSpatialDelete)> {
         super::spatial_handlers::pending_spatial_deletes_impl(self).await
     }
 
@@ -326,7 +325,14 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
             .await
     }
 
-    async fn ack_spatial_delete_in_flight(&self, batch_id: u64) {
+    async fn in_flight_spatial_delete(
+        &self,
+        batch_id: u64,
+    ) -> Result<Option<PendingSpatialDelete>, LiteError> {
+        super::spatial_handlers::in_flight_spatial_delete_impl(self, batch_id).await
+    }
+
+    async fn ack_spatial_delete_in_flight(&self, batch_id: u64) -> Result<(), LiteError> {
         super::spatial_handlers::ack_spatial_delete_in_flight_impl(self, batch_id).await
     }
 
@@ -336,26 +342,20 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
 
     async fn pending_timeseries_batches(
         &self,
-    ) -> Result<
-        Vec<(
-            Vec<u8>,
-            crate::sync::outbound::timeseries::PendingTimeseriesBatch,
-        )>,
-        crate::error::LiteError,
-    > {
+    ) -> Result<Vec<(Vec<u8>, PendingTimeseriesBatch)>, LiteError> {
         super::timeseries_handlers::pending_timeseries_batches_impl(self).await
     }
     async fn stamp_timeseries_batch(
         &self,
         key: &[u8],
-        batch: &mut crate::sync::outbound::timeseries::PendingTimeseriesBatch,
-    ) -> Result<bool, crate::error::LiteError> {
+        batch: &mut PendingTimeseriesBatch,
+    ) -> Result<bool, LiteError> {
         super::timeseries_handlers::stamp_timeseries_batch_impl(self, key, batch).await
     }
     async fn mark_timeseries_batch_in_flight(
         &self,
-        batch: &crate::sync::outbound::timeseries::PendingTimeseriesBatch,
-    ) -> Result<(), crate::error::LiteError> {
+        batch: &PendingTimeseriesBatch,
+    ) -> Result<(), LiteError> {
         super::timeseries_handlers::mark_timeseries_batch_in_flight_impl(self, batch).await
     }
     async fn acknowledge_timeseries_batch(

@@ -12,6 +12,7 @@
 use super::delegate_array_catch_up::SyncArrayCatchUpDelegate;
 use super::delegate_catch_up::SyncCatchUpDelegate;
 use crate::engine::crdt::engine::PendingDelta;
+use crate::error::LiteError;
 use crate::sync::array::PendingArrayOp;
 use crate::sync::outbound::columnar::PendingColumnarEntry;
 use crate::sync::outbound::fts::PendingFtsOperation;
@@ -230,10 +231,7 @@ pub trait SyncDelegate:
     ///
     /// On an error the caller does not send, and the op waits for a later
     /// tick.
-    async fn persist_array_op_seq(
-        &self,
-        op: &PendingArrayOp,
-    ) -> Result<(), crate::error::LiteError>;
+    async fn persist_array_op_seq(&self, op: &PendingArrayOp) -> Result<(), LiteError>;
 
     /// Remove the queued array ops named in `hlcs`: ops Origin applied, and
     /// ops the push loop cannot encode. Ops no longer queued are skipped.
@@ -277,9 +275,7 @@ pub trait SyncDelegate:
 
     // ── Vector ───────────────────────────────────────────────────────────────
     /// Read one bounded operation prefix across vector inserts and deletes.
-    async fn pending_vector_operations(
-        &self,
-    ) -> Result<Vec<PendingVectorOperation>, crate::error::LiteError>;
+    async fn pending_vector_operations(&self) -> Result<Vec<PendingVectorOperation>, LiteError>;
 
     /// Atomically stamp the durable operation. False means an ACK already retired it.
     async fn stamp_vector_operation(
@@ -304,9 +300,7 @@ pub trait SyncDelegate:
 
     // ── FTS ──────────────────────────────────────────────────────────────────
     /// Read one bounded operation prefix across fts inserts and deletes.
-    async fn pending_fts_operations(
-        &self,
-    ) -> Result<Vec<PendingFtsOperation>, crate::error::LiteError>;
+    async fn pending_fts_operations(&self) -> Result<Vec<PendingFtsOperation>, LiteError>;
 
     /// Atomically stamp the durable operation. False means an ACK already retired it.
     async fn stamp_fts_operation(
@@ -334,8 +328,13 @@ pub trait SyncDelegate:
     async fn pending_spatial_inserts(&self) -> Vec<(Vec<u8>, PendingSpatialInsert)>;
     /// Record that a spatial insert has been sent and is awaiting Origin ack.
     async fn mark_spatial_insert_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_spatial_insert_in_flight(&self, batch_id: u64);
+    /// Inspect the in-flight spatial insert entry for `batch_id`, if any.
+    async fn in_flight_spatial_insert(
+        &self,
+        batch_id: u64,
+    ) -> Result<Option<PendingSpatialInsert>, LiteError>;
+    /// On Origin ack: delete the durable entry and remove the in-flight record.
+    async fn ack_spatial_insert_in_flight(&self, batch_id: u64) -> Result<(), LiteError>;
     /// Delete the durable insert entry directly (for un-encodable entries).
     async fn acknowledge_spatial_insert(&self, durable_key: Vec<u8>);
 
@@ -343,8 +342,13 @@ pub trait SyncDelegate:
     async fn pending_spatial_deletes(&self) -> Vec<(Vec<u8>, PendingSpatialDelete)>;
     /// Record that a spatial delete has been sent and is awaiting Origin ack.
     async fn mark_spatial_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_spatial_delete_in_flight(&self, batch_id: u64);
+    /// Inspect the in-flight spatial delete entry for `batch_id`, if any.
+    async fn in_flight_spatial_delete(
+        &self,
+        batch_id: u64,
+    ) -> Result<Option<PendingSpatialDelete>, LiteError>;
+    /// On Origin ack: delete the durable entry and remove the in-flight record.
+    async fn ack_spatial_delete_in_flight(&self, batch_id: u64) -> Result<(), LiteError>;
     /// Delete the durable delete entry directly (for un-encodable entries).
     async fn acknowledge_spatial_delete(&self, durable_key: Vec<u8>);
 
@@ -374,20 +378,15 @@ pub trait SyncDelegate:
 
     // ── KV ───────────────────────────────────────────────────────────────────
     /// Read a bounded durable prefix, excluding in-flight entries.
-    async fn pending_kv_writes(
-        &self,
-    ) -> Result<Vec<(Vec<u8>, PendingKvWrite)>, crate::error::LiteError>;
+    async fn pending_kv_writes(&self) -> Result<Vec<(Vec<u8>, PendingKvWrite)>, LiteError>;
     /// Atomically stamp pending bytes. False means the entry already retired.
     async fn stamp_kv_write(
         &self,
         key: &[u8],
         write: &mut PendingKvWrite,
-    ) -> Result<bool, crate::error::LiteError>;
+    ) -> Result<bool, LiteError>;
     /// Register exact durable bytes before sending.
-    async fn mark_kv_write_in_flight(
-        &self,
-        write: &PendingKvWrite,
-    ) -> Result<(), crate::error::LiteError>;
+    async fn mark_kv_write_in_flight(&self, write: &PendingKvWrite) -> Result<(), LiteError>;
     /// Retire exact identity. A consumed ACK atomically records its frontier.
     async fn retire_kv_write(
         &self,

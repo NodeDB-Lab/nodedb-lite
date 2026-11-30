@@ -510,14 +510,30 @@ impl SyncDelegate for MockDelegate {
         Vec::new()
     }
     async fn mark_spatial_insert_in_flight(&self, _batch_id: u64, _durable_key: Vec<u8>) {}
-    async fn ack_spatial_insert_in_flight(&self, _batch_id: u64) {}
+    async fn in_flight_spatial_insert(
+        &self,
+        _batch_id: u64,
+    ) -> Result<Option<PendingSpatialInsert>, LiteError> {
+        Ok(None)
+    }
+    async fn ack_spatial_insert_in_flight(&self, _batch_id: u64) -> Result<(), LiteError> {
+        Ok(())
+    }
     async fn acknowledge_spatial_insert(&self, _durable_key: Vec<u8>) {}
 
     async fn pending_spatial_deletes(&self) -> Vec<(Vec<u8>, PendingSpatialDelete)> {
         Vec::new()
     }
     async fn mark_spatial_delete_in_flight(&self, _batch_id: u64, _durable_key: Vec<u8>) {}
-    async fn ack_spatial_delete_in_flight(&self, _batch_id: u64) {}
+    async fn in_flight_spatial_delete(
+        &self,
+        _batch_id: u64,
+    ) -> Result<Option<PendingSpatialDelete>, LiteError> {
+        Ok(None)
+    }
+    async fn ack_spatial_delete_in_flight(&self, _batch_id: u64) -> Result<(), LiteError> {
+        Ok(())
+    }
     async fn acknowledge_spatial_delete(&self, _durable_key: Vec<u8>) {}
 
     async fn pending_timeseries_batches(

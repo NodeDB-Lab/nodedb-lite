@@ -128,7 +128,13 @@ where
         delegate.acknowledge_spatial_insert(durable_key).await;
         return ControlFlow::Continue(());
     };
+    // Mark in-flight before sending so a fast Origin ack cannot race ahead of
+    // registration; durable entry survives until Origin ack.
+    delegate
+        .mark_spatial_insert_in_flight(entry.batch_id, durable_key)
+        .await;
     if let Err(e) = send_binary(sink, frame).await {
+        delegate.clear_engine_in_flight().await;
         tracing::warn!(
             collection = %entry.collection, field = %entry.field, doc_id = %entry.doc_id,
             batch_id = entry.batch_id, error = %e,
@@ -136,10 +142,6 @@ where
         );
         return ControlFlow::Break(());
     }
-    // Mark in-flight: durable entry survives until Origin ack.
-    delegate
-        .mark_spatial_insert_in_flight(entry.batch_id, durable_key)
-        .await;
     tracing::debug!(
         collection = %entry.collection, field = %entry.field, doc_id = %entry.doc_id, batch_id = entry.batch_id,
         "sent SpatialInsert to Origin; awaiting ack before deleting durable entry"
@@ -206,7 +208,13 @@ where
         delegate.acknowledge_spatial_delete(durable_key).await;
         return ControlFlow::Continue(());
     };
+    // Mark in-flight before sending so a fast Origin ack cannot race ahead of
+    // registration; durable entry survives until Origin ack.
+    delegate
+        .mark_spatial_delete_in_flight(entry.batch_id, durable_key)
+        .await;
     if let Err(e) = send_binary(sink, frame).await {
+        delegate.clear_engine_in_flight().await;
         tracing::warn!(
             collection = %entry.collection, field = %entry.field, doc_id = %entry.doc_id,
             batch_id = entry.batch_id, error = %e,
@@ -214,10 +222,6 @@ where
         );
         return ControlFlow::Break(());
     }
-    // Mark in-flight: durable entry survives until Origin ack.
-    delegate
-        .mark_spatial_delete_in_flight(entry.batch_id, durable_key)
-        .await;
     tracing::debug!(
         collection = %entry.collection, field = %entry.field, doc_id = %entry.doc_id, batch_id = entry.batch_id,
         "sent SpatialDelete to Origin; awaiting ack before deleting durable entry"

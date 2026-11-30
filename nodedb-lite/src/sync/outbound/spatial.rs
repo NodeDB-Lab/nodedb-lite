@@ -336,32 +336,6 @@ impl<S: StorageEngine> SpatialOutbound<S> {
         Ok(out)
     }
 
-    /// Record that an insert has been sent to Origin and is awaiting its ack.
-    pub async fn mark_insert_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        self.in_flight_inserts
-            .lock()
-            .await
-            .insert(batch_id, durable_key);
-    }
-
-    /// Remove the in-flight record for an insert and return its durable key.
-    pub async fn ack_insert_in_flight(&self, batch_id: u64) -> Option<Vec<u8>> {
-        self.in_flight_inserts.lock().await.remove(&batch_id)
-    }
-
-    /// Record that a delete has been sent to Origin and is awaiting its ack.
-    pub async fn mark_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        self.in_flight_deletes_map
-            .lock()
-            .await
-            .insert(batch_id, durable_key);
-    }
-
-    /// Remove the in-flight record for a delete and return its durable key.
-    pub async fn ack_delete_in_flight(&self, batch_id: u64) -> Option<Vec<u8>> {
-        self.in_flight_deletes_map.lock().await.remove(&batch_id)
-    }
-
     /// Drop every staged and queued insert and delete of `collection`, and
     /// their in-flight records: Origin purged it. Returns the number dropped
     /// from the durable queues.
@@ -389,12 +363,6 @@ impl<S: StorageEngine> SpatialOutbound<S> {
             in_flight.remove(batch_id);
         }
         Ok(inserts.len() + deletes.len())
-    }
-
-    /// Clear all in-flight records on reconnect so entries are re-drained.
-    pub async fn clear_in_flight(&self) {
-        self.in_flight_inserts.lock().await.clear();
-        self.in_flight_deletes_map.lock().await.clear();
     }
 
     /// Delete the durable insert entries identified by `keys` (Origin ack path).
@@ -460,6 +428,8 @@ impl<S: StorageEngine> SpatialOutbound<S> {
     }
 }
 
+#[path = "spatial/in_flight.rs"]
+mod in_flight;
 #[path = "spatial/payload.rs"]
 mod payload;
 #[path = "spatial/prepared.rs"]

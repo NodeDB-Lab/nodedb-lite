@@ -12,23 +12,29 @@ use crate::{
 use nodedb_types::Namespace;
 
 impl<S: StorageEngine> DurableOutboundQueue<S> {
+    pub(crate) async fn read_spatial_key<T: PendingPayload>(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<T>, LiteError> {
+        check_namespace(self.namespace)?;
+        let _lease = self.enter().await?;
+        let Some(payload) = self.storage.get(self.namespace, key).await? else {
+            return Ok(None);
+        };
+        match codec::checked::<T>(key.to_vec(), payload) {
+            Ok(entry) => T::decode(&entry.payload).map(Some),
+            Err(error) => {
+                self.fence(error.to_string());
+                Err(error)
+            }
+        }
+    }
     pub(crate) async fn retire_spatial_key<T: PendingPayload>(
         &self,
         key: &[u8],
     ) -> Result<(), LiteError> {
-        check_namespace(self.namespace)?;
-        let entry = {
-            let _lease = self.enter().await?;
-            let Some(payload) = self.storage.get(self.namespace, key).await? else {
-                return Ok(());
-            };
-            match codec::checked::<T>(key.to_vec(), payload) {
-                Ok(entry) => T::decode(&entry.payload)?,
-                Err(error) => {
-                    self.fence(error.to_string());
-                    return Err(error);
-                }
-            }
+        let Some(entry) = self.read_spatial_key::<T>(key).await? else {
+            return Ok(());
         };
         self.retire_terminal(entry).await
     }
