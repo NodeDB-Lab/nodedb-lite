@@ -13,6 +13,9 @@ use nodedb_types::{Namespace, Value};
 use crate::engine::crdt::CrdtEngine;
 use crate::nodedb::{LockExt, SyncGate};
 use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::pinned_read::SharedPin;
+use crate::storage::publish_hook::{CommitId, PublishHook, UNNUMBERED_COMMIT};
+use crate::storage::snapshot_scope::with_snapshot_scope;
 use crate::{Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault};
 
 #[path = "source_queue_storage.rs"]
@@ -185,5 +188,105 @@ async fn global_flush_acknowledges_retirement_receipts_only_after_its_batch_comm
             .unwrap()
             .is_none()
     );
+    db.shutdown().await;
+}
+
+#[derive(Default)]
+struct RecordingHook {
+    published: Option<CommitId>,
+}
+
+impl PublishHook for RecordingHook {
+    fn at_publish(&mut self, commit: CommitId) {
+        self.published = Some(commit);
+    }
+
+    fn ran(&self) -> bool {
+        self.published.is_some()
+    }
+}
+
+#[tokio::test]
+async fn queue_storage_forwards_begin_snapshot_read_and_pinned_reads() {
+    let directory = tempfile::tempdir().unwrap();
+    let io = Arc::new(QueueIo::default());
+    let db = open(directory.path(), Arc::clone(&io)).await;
+    let mut initial = Document::new("a");
+    initial.set("v", Value::String("before".into()));
+    db.document_put("docs", initial).await.unwrap();
+
+    let pin = SharedPin::new(
+        db.storage
+            .begin_snapshot_read(&db.fts_state.commits.snapshots)
+            .await
+            .unwrap(),
+    );
+    assert_ne!(
+        pin.commit(),
+        UNNUMBERED_COMMIT,
+        "QueueStorage must forward begin_snapshot_read to pagedb rather than falling back to unpinned"
+    );
+
+    let mut updated = Document::new("a");
+    updated.set("v", Value::String("after".into()));
+    db.document_put("docs", updated).await.unwrap();
+    db.document_put("docs", document("b")).await.unwrap();
+
+    io.reset();
+    let mut hook = RecordingHook::default();
+    let commit = db
+        .storage
+        .batch_write_published(
+            &[WriteOp::Put {
+                ns: Namespace::Crdt,
+                key: b"delta:pinned_check".to_vec(),
+                value: b"post-pin".to_vec(),
+            }],
+            &mut hook,
+        )
+        .await
+        .unwrap();
+    assert!(commit.is_some());
+    assert_eq!(hook.published, commit);
+    assert_eq!(io.puts.load(Ordering::SeqCst), 1);
+
+    // Pinned reads isolate post-capture writes while still recording QueueIo counters.
+    assert!(
+        db.storage
+            .get_in(&pin, Namespace::Crdt, b"delta:pinned_check")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(io.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        db.storage
+            .get(Namespace::Crdt, b"delta:pinned_check")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(b"post-pin".as_slice())
+    );
+    let pinned_deltas = db
+        .storage
+        .scan_prefix_in(&pin, Namespace::Crdt, b"delta:")
+        .await
+        .unwrap();
+    assert!(
+        !pinned_deltas
+            .iter()
+            .any(|(k, _)| k == b"delta:pinned_check")
+    );
+    assert_eq!(io.scans.load(Ordering::SeqCst), 1);
+    assert!(db.storage.count_in(&pin, Namespace::Crdt).await.is_ok());
+
+    with_snapshot_scope(SharedPin::clone(&pin), async {
+        let got_a = db.document_get("docs", "a").await.unwrap().unwrap();
+        assert_eq!(got_a.get("v"), Some(&Value::String("before".into())));
+        assert!(db.document_get("docs", "b").await.unwrap().is_none());
+    })
+    .await;
+
+    drop(pin);
     db.shutdown().await;
 }
