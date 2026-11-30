@@ -48,6 +48,11 @@ pub enum LiteError {
     #[error("null value in column '{column}' of '{collection}' violates not-null constraint")]
     NotNullViolation { collection: String, column: String },
 
+    /// A write violated a collection's typeguard constraint. Maps to SQLSTATE
+    /// `23608` at the SQL boundary.
+    #[error("type guard violation on '{collection}': {detail}")]
+    TypeGuardViolation { collection: String, detail: String },
+
     #[error("sync error: {detail}")]
     Sync { detail: String },
 
@@ -534,6 +539,30 @@ mod tests {
         };
         let ndb: nodedb_types::error::NodeDbError = e.into();
         assert!(ndb.is_constraint_violation(), "{ndb}");
+    }
+
+    #[test]
+    fn a_type_guard_violation_keeps_its_wire_code() {
+        let e = LiteError::TypeGuardViolation {
+            collection: "users".into(),
+            detail: "field 'email' is required".into(),
+        };
+        let ndb: nodedb_types::error::NodeDbError = e.into();
+        assert!(ndb.is_type_guard_violation(), "{ndb}");
+        assert_eq!(
+            ndb.code(),
+            nodedb_types::error::ErrorCode::TYPE_GUARD_VIOLATION,
+            "{ndb}"
+        );
+        assert!(
+            matches!(
+                ndb.details(),
+                nodedb_types::error::ErrorDetails::TypeGuardViolation { collection } if collection == "users"
+            ),
+            "{ndb:?}"
+        );
+        assert!(ndb.message().contains("users"), "{ndb}");
+        assert!(ndb.message().contains("field 'email' is required"), "{ndb}");
     }
 
     #[test]

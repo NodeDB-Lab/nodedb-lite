@@ -66,6 +66,9 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
                     format!("null value in column '{column}'"),
                 )
             }
+            LiteError::TypeGuardViolation { collection, detail } => {
+                NodeDbError::type_guard_violation(collection, detail)
+            }
             LiteError::ConstraintViolation {
                 collection,
                 constraint,
@@ -164,5 +167,14 @@ mod tests {
             internal.message().contains("strict schema 's' missing"),
             "{internal}"
         );
+
+        let guard: NodeDbError = LiteError::TypeGuardViolation {
+            collection: "docs".into(),
+            detail: "bad status".into(),
+        }
+        .into();
+        assert_eq!(guard.code(), ErrorCode::TYPE_GUARD_VIOLATION, "{guard}");
+        assert!(guard.is_type_guard_violation(), "{guard}");
+        assert!(guard.message().contains("docs"), "{guard}");
     }
 }
