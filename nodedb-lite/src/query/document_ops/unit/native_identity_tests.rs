@@ -45,6 +45,7 @@ async fn declared_custom_key_row_upsert_keeps_scalar_and_text_hydration_on_one_i
         partition_strategy: PartitionStrategy::CollectionHomed,
         declared_primary_key: vec!["slug".into()],
         descriptor_version: 1,
+        added_columns: Vec::new(),
     };
     let metadata = crate::nodedb::CollectionMeta {
         name: "docs".into(),

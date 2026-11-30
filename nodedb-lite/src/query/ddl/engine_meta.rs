@@ -115,6 +115,7 @@ pub(in crate::query) fn engine_collection_meta_ops(
         partition_strategy,
         declared_primary_key,
         descriptor_version: 1,
+        added_columns: Vec::new(),
     };
 
     let descriptor_json = sonic_rs::to_string(&descriptor)

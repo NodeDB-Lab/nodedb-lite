@@ -127,6 +127,7 @@ async fn declare_vector_primary(storage: &ControlledStorage) {
         partition_strategy: PartitionStrategy::CollectionHomed,
         declared_primary_key: vec!["id".into()],
         descriptor_version: 1,
+        added_columns: Vec::new(),
     };
     let metadata = crate::nodedb::CollectionMeta {
         name: "vp".into(),

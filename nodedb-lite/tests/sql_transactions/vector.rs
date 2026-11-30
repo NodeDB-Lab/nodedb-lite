@@ -188,6 +188,7 @@ async fn open_vector_primary(path: &Path) -> Arc<NodeDbLite<PagedbStorageDefault
         partition_strategy: PartitionStrategy::CollectionHomed,
         declared_primary_key: vec!["id".into()],
         descriptor_version: 1,
+        added_columns: Vec::new(),
     };
     let meta = CollectionMeta {
         name: "vp".into(),

@@ -71,6 +71,7 @@ pub(crate) fn descriptor_from_meta(
         partition_strategy,
         declared_primary_key,
         descriptor_version: 1,
+        added_columns: Vec::new(),
     })
 }
 
@@ -187,6 +188,7 @@ mod tests {
             partition_strategy: PartitionStrategy::CollectionHomed,
             declared_primary_key: vec!["id".into()],
             descriptor_version: 3,
+            added_columns: Vec::new(),
         };
         let mut meta = base_meta("document");
         meta.descriptor_json = Some(sonic_rs::to_string(&descriptor).unwrap());

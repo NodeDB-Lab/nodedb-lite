@@ -305,6 +305,7 @@ async fn declared_select_and_returning_share_typed_rows_and_column_order() {
         partition_strategy: PartitionStrategy::CollectionHomed,
         declared_primary_key: vec!["id".into()],
         descriptor_version: 1,
+        added_columns: Vec::new(),
     };
     let metadata = crate::nodedb::CollectionMeta {
         name: "vectors".into(),
