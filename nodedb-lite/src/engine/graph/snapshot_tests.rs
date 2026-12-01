@@ -96,6 +96,7 @@ fn cow_csr_mut_reuses_unique_arc_and_forks_shared_arc_with_labels() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn pinned_csr_snapshot_isolates_concurrent_writes_without_locking_csr_map() {
     let db = open_db().await;
     db.graph_insert_edge("g", &node("a"), &node("b"), "KNOWS", None)

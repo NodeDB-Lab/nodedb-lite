@@ -81,6 +81,7 @@ fn raw_scan_params() -> ScanParams {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn snapshot_isolates_timeseries_ingest_flush_truncate_and_continuous_aggs() {
     let db = open_test_db().await;
     handle_register_continuous_aggregate(&db.query_engine, agg_def("metrics_1m", "metrics"))

@@ -85,6 +85,7 @@ async fn stage_and_mark_op<S: StorageEngine>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_spatial_ack(
     client: &Arc<SyncClient>,
     delegate: &Arc<dyn SyncDelegate>,
@@ -306,14 +307,15 @@ async fn consuming_spatial_rejection_retires_advances_frontier_and_fires_compens
         let stream_id = stream_id_for(EngineKind::Spatial, "places");
         assert_eq!(db.stream_seq.last_acked(stream_id).await, seq);
         assert_retired_and_cleared(&db, &delegate, op, batch_id).await;
-        let recorded = events.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].engine, EngineKind::Spatial);
-        assert_eq!(recorded[0].mutation_id, batch_id);
-        assert_eq!(recorded[0].collection, "places");
-        assert_eq!(recorded[0].document_id, "p1");
-        assert_eq!(recorded[0].hint, violation.to_compensation_hint());
-        drop(recorded);
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].engine, EngineKind::Spatial);
+            assert_eq!(recorded[0].mutation_id, batch_id);
+            assert_eq!(recorded[0].collection, "places");
+            assert_eq!(recorded[0].document_id, "p1");
+            assert_eq!(recorded[0].hint, violation.to_compensation_hint());
+        }
         db.shutdown().await;
     }
 }

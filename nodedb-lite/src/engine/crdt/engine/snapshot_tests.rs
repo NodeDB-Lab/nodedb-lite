@@ -53,6 +53,7 @@ async fn open_test_db() -> Arc<NodeDbLite<PagedbStorageMem>> {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn snapshot_reads_pre_commit_state_and_does_not_lock_crdt_engine() {
     let (crdt, snapshots) = wired_crdt(1);
     {
