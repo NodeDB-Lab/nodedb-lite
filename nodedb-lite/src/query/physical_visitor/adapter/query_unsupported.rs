@@ -57,13 +57,15 @@ pub(super) fn set_op() -> LiteError {
     )
 }
 
-/// `ShuffleJoinConsume` consumes a cross-node shuffle join.
+/// `UnbudgetedScan` is an Origin coordinator join-spill wrapper.
 pub(super) fn unbudgeted_scan() -> LiteError {
     refuse(
         "UnbudgetedScan is an Origin coordinator join-spill wrapper; unsupported on the \
          single-node Lite engine",
     )
 }
+
+/// `ShuffleJoinConsume` consumes a cross-node shuffle join.
 pub(super) fn shuffle_join_consume() -> LiteError {
     refuse(
         "ShuffleJoinConsume is a cross-node shuffle-join consumer; unsupported on the \
