@@ -400,7 +400,9 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         MetaOp::KvDueExpiries { .. } => Err(unsupported::kv_due_expiries()),
         MetaOp::RefreshGraphCount { .. } => Err(unsupported::refresh_graph_count()),
         MetaOp::QueryStorageBytes { .. } => Err(unsupported::query_storage_bytes()),
-        MetaOp::StageWrite { .. } => Err(unsupported::stage_write()),
+        MetaOp::StageWrite { .. }
+        | MetaOp::StageSourcePage { .. }
+        | MetaOp::ClassifyStagedWrite { .. } => Err(unsupported::stage_write()),
         MetaOp::DropTxnOverlay { .. } => Err(unsupported::drop_txn_overlay()),
         MetaOp::MarkSavepoint { .. } => Err(unsupported::mark_savepoint()),
         MetaOp::RollbackToSavepoint { .. } => Err(unsupported::rollback_to_savepoint()),
@@ -409,6 +411,8 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         MetaOp::ApplyTransactionRedo { .. } => Err(unsupported::apply_transaction_redo()),
         MetaOp::CalvinResolve { .. } => Err(unsupported::calvin("CalvinResolve")),
         MetaOp::CalvinDrop { .. } => Err(unsupported::calvin("CalvinDrop")),
+        MetaOp::CalvinStagePart { .. } => Err(unsupported::calvin("CalvinStagePart")),
+        MetaOp::CalvinStageFinish { .. } => Err(unsupported::calvin("CalvinStageFinish")),
         MetaOp::VerifyHashChain { .. } => Err(unsupported::verify_hash_chain()),
         MetaOp::PurgeVersionsBelow { horizon, .. } => {
             Err(unsupported::purge_versions_below(*horizon))

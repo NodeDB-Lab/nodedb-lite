@@ -375,6 +375,49 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             }))
         }
 
+        CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            returning,
+            rls_filters,
+        } => {
+            deny_policy(
+                "CrdtOp::DocDeleteMany",
+                None,
+                &[rls_filters.as_slice()],
+                &RlsWriteCheck::NoPolicyApplies,
+            )?;
+            let col = collection.clone();
+            let doc_ids: Vec<String> = targets.iter().map(|t| t.document_id.clone()).collect();
+            let returning = returning.clone();
+            Ok(Box::pin(async move {
+                let mut total_affected = 0u64;
+                let mut all_rows = Vec::new();
+                let mut columns = Vec::new();
+                for doc_id in &doc_ids {
+                    let res = crdt_ops::doc_row::handle_doc_delete_coordinated(
+                        engine,
+                        permit,
+                        col.as_str(),
+                        doc_id,
+                        returning.as_ref(),
+                    )
+                    .await?;
+                    total_affected += res.rows_affected;
+                    if columns.is_empty() && !res.columns.is_empty() {
+                        columns = res.columns;
+                    }
+                    all_rows.extend(res.rows);
+                }
+                Ok(nodedb_types::QueryResult {
+                    columns,
+                    rows: all_rows,
+                    rows_affected: total_affected,
+                    command: Some("DELETE".to_string()),
+                })
+            }))
+        }
+
         // Speculative preview-apply (apply a delta to a fork for preview,
         // committed or discarded later) is an Origin-plane concept: it needs
         // the fork/pending-check machinery Lite does not run locally. Applying

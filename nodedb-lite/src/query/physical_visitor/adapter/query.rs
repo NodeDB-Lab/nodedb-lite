@@ -473,5 +473,6 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 inner_system_time,
             },
         )),
+        QueryOp::UnbudgetedScan(_) => Err(unsupported::unbudgeted_scan()),
     }
 }
