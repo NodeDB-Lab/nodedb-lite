@@ -279,9 +279,10 @@ async fn delete_truncate_reinsert_and_restore_keep_retained_cuts() {
         .await
         .expect("persist");
     engine.columnar = Arc::new(
-        ColumnarEngine::restore(
+        ColumnarEngine::restore_with_commits(
             Arc::clone(&engine.storage),
             test_scoped_memory(&engine.governor, nodedb_mem::EngineId::Columnar),
+            Arc::clone(&engine.fts_state.commits),
         )
         .await
         .expect("restore"),

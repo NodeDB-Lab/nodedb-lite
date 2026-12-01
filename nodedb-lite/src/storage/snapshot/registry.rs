@@ -29,7 +29,6 @@ pub struct SnapshotCore {
     state: Mutex<CoreState>,
     kv_local: OnceLock<Weak<KvLocalState>>,
     crdt_published: OnceLock<Weak<Mutex<Arc<CrdtPublished>>>>,
-    columnar_collections: OnceLock<Weak<RwLock<CollectionMap>>>,
     timeseries_published: OnceLock<Weak<Mutex<Arc<TimeseriesPublished>>>>,
     csr_published: OnceLock<Weak<Mutex<Arc<CsrPublished>>>>,
     array_published: OnceLock<Weak<Mutex<Arc<ArrayPublished>>>>,
@@ -43,6 +42,7 @@ struct CoreState {
     open: BTreeMap<u64, PinRecord>,
     /// Open pins by the ordinal they read at, with the count at each ordinal.
     pins: BTreeMap<i64, usize>,
+    columnar_collections: Option<Weak<RwLock<CollectionMap>>>,
     structural_seq: Arc<HashMap<String, u64>>,
 }
 
@@ -149,11 +149,11 @@ impl SnapshotCore {
                 next_id: 0,
                 open: BTreeMap::new(),
                 pins: BTreeMap::new(),
+                columnar_collections: None,
                 structural_seq: Arc::new(HashMap::new()),
             }),
             kv_local: OnceLock::new(),
             crdt_published: OnceLock::new(),
-            columnar_collections: OnceLock::new(),
             timeseries_published: OnceLock::new(),
             csr_published: OnceLock::new(),
             array_published: OnceLock::new(),
@@ -172,7 +172,7 @@ impl SnapshotCore {
 
     /// Wire the columnar collection map so snapshot captures freeze each collection's state.
     pub(crate) fn set_columnar_collections(&self, collections: &Arc<RwLock<CollectionMap>>) {
-        let _ = self.columnar_collections.set(Arc::downgrade(collections));
+        self.state.lock_or_recover().columnar_collections = Some(Arc::downgrade(collections));
     }
 
     /// Wire the timeseries published handle so snapshot captures freeze `TimeseriesPublished`.
@@ -213,7 +213,13 @@ impl SnapshotCore {
     }
 
     fn capture_columnar(&self) -> HashMap<String, Arc<CollectionState>> {
-        let Some(collections) = self.columnar_collections.get().and_then(Weak::upgrade) else {
+        let collections = self
+            .state
+            .lock_or_recover()
+            .columnar_collections
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let Some(collections) = collections else {
             return HashMap::new();
         };
         let guard = match collections.read() {
