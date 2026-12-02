@@ -67,13 +67,14 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             let handled = if stage.permit().is_none() {
                 let pin = stage.ensure_pin(self).await?;
                 let out =
-                    with_snapshot_scope(pin, in_scope(stage, self.try_handle_ddl(sql))).await?;
+                    with_snapshot_scope(pin, in_scope(stage, Box::pin(self.try_handle_ddl(sql))))
+                        .await?;
                 if out.as_ref().is_some_and(Result::is_ok) {
                     stage.mark_read();
                 }
                 out
             } else {
-                in_scope(stage, self.try_handle_ddl(sql)).await?
+                in_scope(stage, Box::pin(self.try_handle_ddl(sql))).await?
             };
             if let Some(result) = handled {
                 return result;
@@ -81,22 +82,25 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         if stage.permit().is_none() {
             let pin = stage.ensure_pin(self).await?;
-            let (plans, catalog) =
-                with_snapshot_scope(SharedPin::clone(&pin), self.plan_statement(sql, params))
-                    .await?;
+            let (plans, catalog) = with_snapshot_scope(
+                SharedPin::clone(&pin),
+                Box::pin(self.plan_statement(sql, params)),
+            )
+            .await?;
             let engine_of = |name: &str| catalog.engine_of(name);
             for plan in &plans {
                 routing::admit_plan(plan, &engine_of)?;
             }
             if !plans.iter().any(plan_mutates_source) {
                 stage.mark_read();
-                return with_snapshot_scope(pin, self.execute_block_plans(stage, &plans)).await;
+                return with_snapshot_scope(pin, Box::pin(self.execute_block_plans(stage, &plans)))
+                    .await;
             }
             drop(pin);
             stage.admit(self).await?;
-            return self.execute_block_plans(stage, &plans).await;
+            return Box::pin(self.execute_block_plans(stage, &plans)).await;
         }
-        let (plans, catalog) = self.plan_statement(sql, params).await?;
+        let (plans, catalog) = Box::pin(self.plan_statement(sql, params)).await?;
         let engine_of = |name: &str| catalog.engine_of(name);
         for plan in &plans {
             routing::admit_plan(plan, &engine_of)?;
@@ -104,7 +108,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if plans.iter().any(plan_mutates_source) {
             stage.admit(self).await?;
         }
-        self.execute_block_plans(stage, &plans).await
+        Box::pin(self.execute_block_plans(stage, &plans)).await
     }
 
     async fn execute_block_plans(
@@ -122,7 +126,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                     ..ExecutionContext::default()
                 },
             );
-            result = in_scope(stage, rows).await??.result;
+            result = in_scope(stage, Box::pin(rows)).await??.result;
             // The statement's rows leave here, so no working key goes with them.
             crate::query::visitor::working_keys::hide_working_columns(&mut result);
             crate::query::visitor::output_names::show_relation_names(plan, &mut result);

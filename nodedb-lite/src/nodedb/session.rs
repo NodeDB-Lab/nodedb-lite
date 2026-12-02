@@ -101,10 +101,12 @@ impl<S: StorageEngine> LiteSession<'_, S> {
         }
         let db = self.db;
         match &mut self.state {
-            SessionState::Idle => db.query_engine.execute_sql_with_params(sql, params).await,
+            SessionState::Idle => {
+                Box::pin(db.query_engine.execute_sql_with_params(sql, params)).await
+            }
             SessionState::Failed(_) => Err(TxnError::InFailedBlock.into()),
             SessionState::InBlock(stage) => {
-                let result = db.query_engine.execute_in_block(stage, sql, params).await;
+                let result = Box::pin(db.query_engine.execute_in_block(stage, sql, params)).await;
                 if result.is_err() {
                     self.abort();
                 }
