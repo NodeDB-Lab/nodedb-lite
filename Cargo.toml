@@ -1,5 +1,6 @@
 [workspace]
 members = ["nodedb-lite", "nodedb-lite-ffi", "nodedb-lite-wasm"]
+exclude = [".ci-sources"]
 resolver = "2"
 
 [workspace.package]
