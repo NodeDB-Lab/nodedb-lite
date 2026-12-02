@@ -82,17 +82,42 @@ async fn strict_candidate_rows<S: StorageEngine>(
 
 /// The current rows of `ids`, in order, that `keep` accepts, in the shape a
 /// scan of `def`'s collection answers with.
+///
+/// The index holds published entries only. Inside a block that wrote the
+/// collection, each row the block wrote is judged from its staged image
+/// instead, and follows the published candidates.
 async fn engine_candidate_rows<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     def: &IndexDef,
     ids: Vec<String>,
     keep: impl Fn(&Value) -> bool,
 ) -> Result<(Vec<String>, Vec<(String, Vec<Value>)>), LiteError> {
+    if let Some(block) = crate::query::txn::scope::scoped_block()
+        && let Some(rows) =
+            super::index_reads_block::staged_candidate_rows(engine, &block, def, &ids, &keep)
+                .await?
+    {
+        return Ok(rows);
+    }
+    published_candidate_rows(engine, def, ids, keep).await
+}
+
+/// [`engine_candidate_rows`] over published rows only.
+pub(super) async fn published_candidate_rows<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    def: &IndexDef,
+    ids: Vec<String>,
+    keep: impl Fn(&Value) -> bool,
+) -> Result<(Vec<String>, Vec<(String, Vec<Value>)>), LiteError> {
     match def.engine {
-        IndexEngine::Document => Ok((
-            document_rows::columns(),
-            candidate_rows(engine, &def.collection, ids, keep).await?,
-        )),
+        IndexEngine::Document => {
+            let identity_col =
+                document_rows::identity_column(&*engine.storage, &def.collection).await?;
+            Ok((
+                document_rows::columns_for(&identity_col),
+                candidate_rows(engine, &def.collection, ids, keep).await?,
+            ))
+        }
         IndexEngine::Strict => strict_candidate_rows(engine, &def.collection, ids, keep).await,
         IndexEngine::KeyValue => {
             let keys: Vec<Vec<u8>> = ids.iter().filter_map(|id| key_of_doc_id(id)).collect();
@@ -129,7 +154,7 @@ async fn candidate_rows<S: StorageEngine>(
             let doc = if version.body.is_empty() {
                 Value::Object(Default::default())
             } else {
-                nodedb_types::json_msgpack::value_from_msgpack(&version.body).map_err(|e| {
+                nodedb_types::decode_object(&version.body).map_err(|e| {
                     LiteError::Serialization {
                         detail: format!(
                             "live version of '{collection}'/'{id}' does not decode: {e}"
@@ -138,19 +163,19 @@ async fn candidate_rows<S: StorageEngine>(
                 })?
             };
             if keep(&doc) {
-                let row = document_rows::value_row(&id, doc);
+                let row = document_rows::value_row(&id, doc)?;
                 rows.push((id, row));
             }
         }
         return Ok(rows);
     }
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
     for id in ids {
-        let Some(doc) = crdt.read(collection, &id) else {
+        let Some(doc) = crdt.read_document(collection, &id) else {
             continue;
         };
-        if keep(&row_value(&doc)) {
-            let row = document_rows::crdt_row(&id, &doc);
+        if keep(&row_value(&doc)?) {
+            let row = document_rows::crdt_row(&id, &doc)?;
             rows.push((id, row));
         }
     }

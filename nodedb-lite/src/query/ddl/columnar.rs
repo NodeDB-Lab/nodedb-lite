@@ -7,21 +7,28 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::parser::parse_strict_create_sql;
+use super::composite_key::declared_key_columns;
+use super::identity::with_columnar_identity;
+use super::parser::parse_columns;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Handle: CREATE COLLECTION <name> (<col_defs>) WITH storage = 'columnar'
     pub(in crate::query) async fn handle_create_columnar(
         &self,
         sql: &str,
+        name: &str,
+        bitemporal: bool,
     ) -> Result<QueryResult, LiteError> {
         // Reuse the same parser as strict — column defs are the same syntax.
-        let (name, strict_schema) = parse_strict_create_sql(sql)?;
+        let columns = parse_columns(sql)?;
 
-        // Convert StrictSchema → ColumnarSchema (same column defs, different wrapper).
+        // Every declared key column, in schema order. Two or more form a
+        // composite key, which a columnar or spatial collection keys by.
+        let declared_primary_key = declared_key_columns(&columns);
+
+        // Preserve declarations while resolving the collection identity.
         let mut columnar_schema =
-            nodedb_types::columnar::ColumnarSchema::new(strict_schema.columns)
-                .map_err(|e| LiteError::Query(e.to_string()))?;
+            nodedb_types::columnar::ColumnarSchema::new(with_columnar_identity(columns))?;
 
         // Determine profile from SQL (plain by default).
         let upper = sql.to_uppercase();
@@ -54,13 +61,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             nodedb_types::columnar::ColumnarProfile::Plain
         };
 
-        // Check for WITH (bitemporal=true) in the DDL.
-        let bitemporal = {
-            let u = sql.to_uppercase();
-            u.contains("BITEMPORAL")
-                && (u.contains("TRUE") || u.contains("=TRUE") || u.contains("= TRUE"))
-        };
-
         // Derive the exact engine type for the sync descriptor: the spatial
         // profile registers on Origin as a spatial collection (R-tree), the
         // plain profile as columnar. Capture the column list before the schema
@@ -78,16 +78,23 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .collect();
 
         self.columnar
-            .create_collection(&name, columnar_schema, profile, bitemporal)
+            .create_collection(name, columnar_schema, profile, bitemporal)
             .await?;
 
-        self.register_columnar_collection(&name);
+        self.register_columnar_collection(name);
 
         // Persist a CollectionMeta so the sync layer can announce this
         // lite-only collection to Origin (columnar/spatial creates otherwise
         // leave no metadata for `get_collection_meta` to read).
-        self.persist_engine_collection_meta(&name, collection_type, fields, bitemporal)
-            .await?;
+        self.persist_engine_collection_meta(
+            name,
+            collection_type,
+            fields,
+            bitemporal,
+            declared_primary_key,
+        )
+        .await?;
+        self.fts_state.commits.snapshots.bump_structural(name);
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -100,12 +107,31 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     /// Handle: DROP COLLECTION <name> (for columnar collections).
+    ///
+    /// The drop runs under write admission. The collection's sparse entries
+    /// with their source rows leave in the catalog removal's batch.
     pub(in crate::query) async fn handle_drop_columnar(
         &self,
         name: &str,
     ) -> Result<QueryResult, LiteError> {
-        self.columnar.drop_collection(name).await?;
-        self.remove_engine_collection_meta(name).await?;
+        let guard = self.fts_state.admit_mutation().await?;
+        let result: Result<(), LiteError> = async {
+            let mut sparse = crate::engine::sparse_vector::clear::PreparedSparseClear::prepare(
+                &self.sparse_state,
+                self.storage.as_ref(),
+                &[name],
+            )
+            .await?;
+            let writes = sparse.take_writes();
+            self.columnar
+                .drop_collection_with(name, writes, sparse, Some(guard.permit()))
+                .await?;
+            self.remove_engine_collection_meta(name).await?;
+            self.fts_state.commits.snapshots.bump_structural(name);
+            Ok(())
+        }
+        .await;
+        guard.finish(result)?;
 
         Ok(QueryResult {
             columns: vec!["result".into()],

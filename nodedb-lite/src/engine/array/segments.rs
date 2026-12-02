@@ -19,6 +19,10 @@ use crate::engine::array::manifest::segment_key;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 
+/// The one placement every Lite tile version is stored under. Lite hosts
+/// one shard, so no version carries another.
+const LITE_PLACEMENT: u32 = 0;
+
 /// Flush a batch of `(TileId, SparseTile)` pairs into a new segment and
 /// persist the bytes.
 ///
@@ -38,7 +42,7 @@ pub async fn write_segment<S: StorageEngine>(
     let mut writer = SegmentWriter::new(schema_hash);
     for (tile_id, tile) in tiles {
         writer
-            .append_sparse(*tile_id, tile)
+            .append_sparse(*tile_id, LITE_PLACEMENT, tile)
             .map_err(|e| LiteError::Storage {
                 detail: format!("append_sparse: {e}"),
             })?;

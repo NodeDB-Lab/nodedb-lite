@@ -31,16 +31,29 @@ pub(super) async fn mark_spatial_insert_in_flight_impl<S: StorageEngine>(
     }
 }
 
+pub(super) async fn in_flight_spatial_insert_impl<S: StorageEngine>(
+    db: &NodeDbLite<S>,
+    batch_id: u64,
+) -> Result<Option<crate::sync::outbound::spatial::PendingSpatialInsert>, crate::error::LiteError> {
+    match &db.spatial_outbound {
+        Some(q) => q.in_flight_insert(batch_id).await,
+        None => Ok(None),
+    }
+}
+
 pub(super) async fn ack_spatial_insert_in_flight_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     batch_id: u64,
-) {
-    if let Some(q) = &db.spatial_outbound
-        && let Some(key) = q.ack_insert_in_flight(batch_id).await
-        && let Err(e) = q.ack_insert_keys(&[key]).await
-    {
-        tracing::warn!(batch_id, error = %e, "spatial insert in-flight ack_keys failed");
-    }
+) -> Result<(), crate::error::LiteError> {
+    let Some(q) = &db.spatial_outbound else {
+        return Ok(());
+    };
+    let Some(key) = q.in_flight_insert_key(batch_id).await else {
+        return Ok(());
+    };
+    q.ack_insert_keys(std::slice::from_ref(&key)).await?;
+    q.complete_insert_in_flight(batch_id, &key).await;
+    Ok(())
 }
 
 pub(super) async fn acknowledge_spatial_insert_impl<S: StorageEngine>(
@@ -79,16 +92,29 @@ pub(super) async fn mark_spatial_delete_in_flight_impl<S: StorageEngine>(
     }
 }
 
+pub(super) async fn in_flight_spatial_delete_impl<S: StorageEngine>(
+    db: &NodeDbLite<S>,
+    batch_id: u64,
+) -> Result<Option<crate::sync::outbound::spatial::PendingSpatialDelete>, crate::error::LiteError> {
+    match &db.spatial_outbound {
+        Some(q) => q.in_flight_delete(batch_id).await,
+        None => Ok(None),
+    }
+}
+
 pub(super) async fn ack_spatial_delete_in_flight_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     batch_id: u64,
-) {
-    if let Some(q) = &db.spatial_outbound
-        && let Some(key) = q.ack_delete_in_flight(batch_id).await
-        && let Err(e) = q.ack_delete_keys(&[key]).await
-    {
-        tracing::warn!(batch_id, error = %e, "spatial delete in-flight ack_keys failed");
-    }
+) -> Result<(), crate::error::LiteError> {
+    let Some(q) = &db.spatial_outbound else {
+        return Ok(());
+    };
+    let Some(key) = q.in_flight_delete_key(batch_id).await else {
+        return Ok(());
+    };
+    q.ack_delete_keys(std::slice::from_ref(&key)).await?;
+    q.complete_delete_in_flight(batch_id, &key).await;
+    Ok(())
 }
 
 pub(super) async fn acknowledge_spatial_delete_impl<S: StorageEngine>(

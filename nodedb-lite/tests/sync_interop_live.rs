@@ -13,13 +13,13 @@ use futures::{SinkExt, StreamExt};
 use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_types::sync::shape::{ShapeDefinition, ShapeType};
 use nodedb_types::sync::wire::{
-    DeltaPushMsg, HandshakeMsg, PingPongMsg, ShapeSnapshotMsg, ShapeSubscribeMsg, SyncFrame,
-    SyncMessageType, VectorClockSyncMsg,
+    DeltaPushMsg, HandshakeMsg, PingPongMsg, SYNC_WIRE_VERSION, ShapeSnapshotMsg,
+    ShapeSubscribeMsg, SyncFrame, SyncMessageType, VectorClockSyncMsg,
 };
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
 use tokio_tungstenite::tungstenite::Message;
 
-use common::origin::{OriginServer, connect_and_handshake};
+use common::crdt_unit::upsert_delta;
+use common::origin::{OriginServer, announce_collection, connect_and_handshake};
 
 // ── handshake ─────────────────────────────────────────────────────────────────
 
@@ -40,7 +40,8 @@ async fn live_handshake() {
         client_version: "live-test".into(),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::Handshake, &hs)
@@ -73,23 +74,30 @@ async fn live_delta_push() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "live_test").await;
 
     let payload =
         nodedb_types::json_to_msgpack(&serde_json::json!({"key": "value"})).expect("serialize");
 
+    // Origin checks CRC32C on every non-empty delta.
+    let checksum = crc32c::crc32c(&payload);
     let delta = DeltaPushMsg {
         collection: "live_test".into(),
         document_id: "d1".into(),
         delta: payload,
         peer_id: 42,
         mutation_id: 1,
-        checksum: 0,
-        device_valid_time_ms: None,
+        checksum,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::DeltaPush, &delta)
@@ -260,32 +268,33 @@ async fn live_real_loro_delta_push() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "users").await;
 
     let mut engine = CrdtEngine::new(100).expect("crdt engine");
-    engine
-        .upsert(
-            "users",
-            "alice",
-            &[("name", loro::LoroValue::String("Alice".into()))],
-        )
-        .expect("upsert");
-
-    let deltas = engine.pending_deltas();
-    assert!(!deltas.is_empty(), "no deltas generated");
+    let delta = upsert_delta(
+        &mut engine,
+        "users",
+        "alice",
+        &[("name", loro::LoroValue::String("Alice".into()))],
+    );
 
     let msg = DeltaPushMsg {
         collection: "users".into(),
         document_id: "alice".into(),
-        delta: deltas[0].delta_bytes.clone(),
+        delta: delta.delta_bytes.clone(),
         peer_id: 100,
         mutation_id: 1,
-        checksum: 0,
-        device_valid_time_ms: None,
+        checksum: crc32c::crc32c(&delta.delta_bytes),
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     ws.send(Message::Binary(
         SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
@@ -320,41 +329,42 @@ async fn live_concurrent_delta_push() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "notes").await;
 
     let mut engine1 = CrdtEngine::new(201).expect("engine1");
-    engine1
-        .upsert(
-            "notes",
-            "n1",
-            &[("author", loro::LoroValue::String("peer1".into()))],
-        )
-        .expect("upsert1");
+    let delta1 = upsert_delta(
+        &mut engine1,
+        "notes",
+        "n1",
+        &[("author", loro::LoroValue::String("peer1".into()))],
+    );
 
     let mut engine2 = CrdtEngine::new(202).expect("engine2");
-    engine2
-        .upsert(
-            "notes",
-            "n2",
-            &[("author", loro::LoroValue::String("peer2".into()))],
-        )
-        .expect("upsert2");
+    let delta2 = upsert_delta(
+        &mut engine2,
+        "notes",
+        "n2",
+        &[("author", loro::LoroValue::String("peer2".into()))],
+    );
 
-    for (i, (engine, doc_id)) in [(engine1, "n1"), (engine2, "n2")].iter().enumerate() {
-        let deltas = engine.pending_deltas();
-        assert!(!deltas.is_empty(), "no deltas from engine {i}");
+    for (i, (delta, doc_id)) in [(delta1, "n1"), (delta2, "n2")].iter().enumerate() {
         let msg = DeltaPushMsg {
             collection: "notes".into(),
             document_id: doc_id.to_string(),
-            delta: deltas[0].delta_bytes.clone(),
+            delta: delta.delta_bytes.clone(),
             peer_id: 200 + i as u64 + 1,
             mutation_id: i as u64 + 1,
-            checksum: 0,
-            device_valid_time_ms: None,
+            checksum: crc32c::crc32c(&delta.delta_bytes),
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         ws.send(Message::Binary(
             SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
@@ -398,25 +408,34 @@ async fn live_shape_snapshot_with_wal_lsn() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "lsn_test").await;
 
     let mut engine = CrdtEngine::new(300).expect("engine");
-    engine
-        .upsert("lsn_test", "d1", &[("x", loro::LoroValue::I64(1))])
-        .expect("upsert");
-    if let Some(d) = engine.pending_deltas().first() {
+    let staged = upsert_delta(
+        &mut engine,
+        "lsn_test",
+        "d1",
+        &[("x", loro::LoroValue::I64(1))],
+    );
+    {
+        let d = &staged;
         let msg = DeltaPushMsg {
             collection: "lsn_test".into(),
             document_id: "d1".into(),
             delta: d.delta_bytes.clone(),
             peer_id: 300,
             mutation_id: 1,
-            checksum: 0,
-            device_valid_time_ms: None,
+            checksum: crc32c::crc32c(&d.delta_bytes),
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         ws.send(Message::Binary(
             SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)

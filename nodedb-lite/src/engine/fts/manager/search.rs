@@ -3,12 +3,13 @@
 //! BM25 read side of [`FtsCollectionManager`]: index resolution, ranked
 //! search, allowed-set search, and the all-documents score scan.
 
+use crate::engine::fts::FtsIndexKey;
 use std::collections::{HashMap, HashSet};
 
+use nodedb_fts::FtsSearchParams;
 use nodedb_fts::TextSearchResult;
 use nodedb_fts::backend::FtsBackend;
 use nodedb_fts::posting::QueryMode as FtsQueryMode;
-use nodedb_fts::{FtsSearchParams, IndexScope};
 use nodedb_types::text_search::{QueryMode, TextSearchParams};
 
 use super::registry::{FtsCollectionManager, FtsResult, index_key, read_err, search_err};
@@ -22,7 +23,7 @@ pub(super) fn fts_mode(mode: QueryMode) -> FtsQueryMode {
 
 /// An index resolved for one read: its key and the index itself.
 pub(super) struct Resolved<'a> {
-    pub key: String,
+    pub key: FtsIndexKey,
     pub idx: &'a LiteFtsIndex,
 }
 
@@ -32,12 +33,14 @@ impl FtsCollectionManager {
     /// An empty `field` names the whole-document index. `None` means nothing
     /// of the collection was ever text-indexed, so the read matches nothing.
     /// Fails with [`LiteError::TextIndexMissing`] when the collection has
-    /// text-indexed documents but none under the named field.
+    /// text-indexed documents but none under the named field. A collection
+    /// whose live text lacks a committed write fails with [`LiteError::FtsSearch`].
     pub(super) fn resolve(
         &self,
         collection: &str,
         field: &str,
     ) -> Result<Option<Resolved<'_>>, LiteError> {
+        self.refuse_stale(collection)?;
         let key = index_key(collection, field);
         if let Some(idx) = self.indices.get(&key) {
             return Ok(Some(Resolved { key, idx }));
@@ -80,11 +83,11 @@ impl FtsCollectionManager {
     ) -> Result<Vec<TextSearchResult>, LiteError> {
         index
             .idx
-            .search(0, 0, &index.key, params)
+            .search(0, 0, index.key.scope(), params)
             .map_err(|e| search_err(collection, e))
     }
 
-    fn materialize_results(
+    pub(super) fn materialize_results(
         &self,
         collection: &str,
         results: Vec<TextSearchResult>,
@@ -114,6 +117,20 @@ impl FtsCollectionManager {
         top_k: usize,
         params: &TextSearchParams,
     ) -> Result<Vec<FtsResult>, LiteError> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return self.search_at(
+                collection,
+                field,
+                query,
+                top_k,
+                super::cut::CutScope {
+                    params,
+                    allowed: None,
+                    at: pin.cut().ordinal,
+                },
+            );
+        }
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };
@@ -138,6 +155,20 @@ impl FtsCollectionManager {
         params: &TextSearchParams,
         allowed: &HashSet<String>,
     ) -> Result<Vec<FtsResult>, LiteError> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return self.search_at(
+                collection,
+                field,
+                query,
+                top_k,
+                super::cut::CutScope {
+                    params,
+                    allowed: Some(allowed),
+                    at: pin.cut().ordinal,
+                },
+            );
+        }
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };
@@ -181,6 +212,19 @@ impl FtsCollectionManager {
         params: &TextSearchParams,
         allowed: Option<&HashSet<String>>,
     ) -> Result<Vec<(String, f32)>, LiteError> {
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return self.scan_all_with_scores_at(
+                collection,
+                field,
+                query,
+                super::cut::CutScope {
+                    params,
+                    allowed,
+                    at: pin.cut().ordinal,
+                },
+            );
+        }
         let Some(index) = self.resolve(collection, field)? else {
             return Ok(Vec::new());
         };
@@ -194,12 +238,7 @@ impl FtsCollectionManager {
             let held = index
                 .idx
                 .backend()
-                .read_doc_length(
-                    0,
-                    0,
-                    IndexScope::document(&index.key),
-                    nodedb_types::Surrogate(sur),
-                )
+                .read_doc_length(0, 0, index.key.scope(), nodedb_types::Surrogate(sur))
                 .map_err(|e| read_err(collection, e))?
                 .is_some();
             if held {

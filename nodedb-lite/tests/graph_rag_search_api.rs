@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use nodedb_client::NodeDb;
+use nodedb_client::{NodeDb, NodeDbGraph};
 use nodedb_lite::{GraphRagParams, NodeDbLite, PagedbStorageMem};
 use nodedb_types::{Document, Value, id::NodeId};
 use std::collections::HashSet;

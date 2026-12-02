@@ -1,24 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
-//! DDL handlers for CONVERT COLLECTION between storage modes.
+//! DDL handler for CONVERT COLLECTION <name> TO strict (<col_defs>).
 //!
-//! - CONVERT COLLECTION <name> TO strict (<col_defs>)
-//! - CONVERT COLLECTION <name> TO columnar (<col_defs>)
-//! - CONVERT COLLECTION <name> TO document
+//! The document and columnar targets live in the sibling `document_target`
+//! and `columnar` modules.
+//!
+//! The converted rows land through the strict write path, in one batch
+//! that also retires the documents. Each row commits with its index
+//! entries, its text, its sparse entries, the vector nodes of its VECTOR
+//! columns and the R-tree entries of its GEOMETRY columns. The same batch
+//! deletes the documents with the vector nodes and R-tree entries of every
+//! id no row carries, clears the sparse entries the rows do not derive,
+//! and removes the documents' meta.
 
-use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema, StrictSchema};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nodedb_types::columnar::StrictSchema;
+use nodedb_types::document::Document;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::manager::TextStamp;
+use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::error::LiteError;
 use crate::index::IndexEngine;
+use crate::query::document_ops::history_writes::HistoryWrite;
+use crate::query::document_ops::unit::{
+    BlockStrict, DerivedEntries, derives, prepare_block_strict_with_removals, statement_rows,
+    strict_derived,
+};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+use crate::storage::source_commit::AnyPublication;
 
-use super::schema::{conversion_refused, document_to_row, parse_convert_sql};
-use crate::nodedb::convert::value_to_loro;
+use super::super::composite_key::{declared_key_columns, refuse_unsupported_composite_key};
+use super::super::engine_meta::{collection_meta_deletes, read_collection_meta};
+use super::retire::{Landing, SourceRemoval};
+use super::schema::{
+    conversion_refused, default_convert_schema, document_to_row_with_id, parse_convert_strict_sql,
+    schema_from_type_guards,
+};
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
-    /// Handle: CONVERT COLLECTION <name> TO strict (<col_defs>)
+    /// Handle: CONVERT [COLLECTION] <name> TO strict|document_strict [(<col_defs>)]
     ///
     /// Reads all schemaless documents from the CRDT engine, validates each
     /// against the target schema, and writes as Binary Tuples in the strict engine.
@@ -27,7 +52,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
-        let (source_name, target_schema) = parse_convert_sql(sql, "strict")?;
+        let (source_name, explicit_schema) = parse_convert_strict_sql(sql)?;
+        crate::nodedb::collection::check_user_collection(&source_name)?;
+        let target_schema = match explicit_schema {
+            Some(schema) => schema,
+            None => match read_collection_meta(&*self.storage, &source_name).await? {
+                Some(meta) if !meta.type_guards.is_empty() => {
+                    schema_from_type_guards(&meta.type_guards)?
+                }
+                _ => default_convert_schema(),
+            },
+        };
         self.convert_to_strict(&source_name, target_schema).await
     }
 
@@ -35,14 +70,15 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// `target_schema`. Rows come from the CRDT store, the only schemaless
     /// store Lite keeps, so the source format needs no plan-level hint.
     ///
-    /// All or nothing: a document the strict engine refuses rolls the new
-    /// strict collection back and leaves the schemaless collection as it was.
+    /// All or nothing: a document the strict engine refuses, or a failed
+    /// batch, rolls the new strict collection back and leaves the
+    /// schemaless collection as it was.
     pub(in crate::query) async fn convert_to_strict(
         &self,
         source_name: &str,
         target_schema: StrictSchema,
     ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .convert_to_strict_admitted(guard.permit(), source_name, target_schema)
             .await;
@@ -51,14 +87,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
     pub(in crate::query) async fn convert_to_strict_admitted(
         &self,
-        permit: &crate::engine::fts::coordinator::TextMutationPermit,
+        permit: &TextMutationPermit,
         source_name: &str,
         target_schema: StrictSchema,
     ) -> Result<QueryResult, LiteError> {
-        let _permit = permit;
+        self.refuse_composite_source(source_name).await?;
+        // A strict collection keys a row by one column.
+        refuse_unsupported_composite_key(false, &declared_key_columns(&target_schema.columns))?;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         // Read all documents from the source (CRDT/schemaless).
-        let docs: Vec<nodedb_types::document::Document> = {
+        let docs: Vec<Document> = {
             let crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             crdt.list_ids(source_name)
                 .iter()
@@ -67,7 +105,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                         crate::nodedb::convert::loro_value_to_document(id, &loro_val)
                     })
                 })
-                .collect()
+                .collect::<Result<_, LiteError>>()?
         };
 
         if docs.is_empty() {
@@ -82,53 +120,38 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .await?;
 
         // The collection's indexes cover the strict rows from here on, so
-        // each row inserted below enters them, unique checks included.
-        self.indexes
-            .move_collection(&*self.storage, source_name, IndexEngine::Strict)
-            .await?;
-
-        // Convert each document to a row and insert.
-        let mut inserted: Vec<Vec<Value>> = Vec::with_capacity(docs.len());
-        for doc in &docs {
-            let values = document_to_row(&doc.fields, &target_schema.columns);
-            if let Err(e) = self.strict.insert(source_name, &values).await {
-                self.strict.drop_collection(source_name).await?;
-                self.restore_indexes(source_name, IndexEngine::Document)
-                    .await?;
-                return Err(conversion_refused(source_name, "strict", &doc.id, e));
-            }
-            inserted.push(values);
+        // each converted row enters them, unique checks included.
+        if let Err(e) = self
+            .indexes
+            .move_collection(
+                &*self.storage,
+                &self.fts_state.commits,
+                source_name,
+                IndexEngine::Strict,
+            )
+            .await
+        {
+            self.strict.drop_collection(source_name).await?;
+            return Err(e);
         }
 
-        // Drop the old schemaless collection from CRDT in one step, so the
-        // documents are either all rows now or all still documents.
-        let cleared = self
-            .crdt
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .clear_collection(source_name);
-        if let Err(e) = cleared {
+        let rows: Vec<Vec<Value>> = docs
+            .iter()
+            .map(|doc| document_to_row_with_id(Some(&doc.id), &doc.fields, &target_schema.columns))
+            .collect();
+        if let Err(e) = self
+            .land_strict_rows(permit, source_name, &docs, &rows)
+            .await
+        {
             self.strict.drop_collection(source_name).await?;
             self.restore_indexes(source_name, IndexEngine::Document)
                 .await?;
             return Err(e);
         }
 
-        // The documents are rows now: their text is indexed under row ids.
-        self.fts_state
-            .manager
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .remove_collection_postings(source_name);
-        crate::query::text_index::index_strict_rows(
-            self,
-            source_name,
-            inserted.iter().map(Vec::as_slice),
-        )?;
-
         self.register_strict_collection(source_name);
 
-        let converted = inserted.len() as u64;
+        let converted = rows.len() as u64;
         Ok(QueryResult {
             columns: vec!["result".into()],
             rows: vec![vec![Value::String(format!(
@@ -139,201 +162,247 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         })
     }
 
-    /// Handle: CONVERT COLLECTION <name> TO columnar (<col_defs>)
-    pub(in crate::query) async fn handle_convert_to_columnar(
-        &self,
-        sql: &str,
-    ) -> Result<QueryResult, LiteError> {
-        let (source_name, target_schema) = parse_convert_sql(sql, "columnar")?;
-        self.convert_to_columnar(&source_name, target_schema).await
-    }
-
-    /// Convert `source_name` (CRDT or strict) to a plain columnar collection
-    /// under `target_schema`. The source store is detected by probing the
-    /// CRDT store first, then the strict store.
+    /// Land `rows`, the strict rows of `docs` in strict collection `name`,
+    /// in one batch under `permit` that also retires the documents.
     ///
-    /// All or nothing: a row the columnar engine refuses rolls the new
-    /// columnar collection back.
-    pub(in crate::query) async fn convert_to_columnar(
+    /// The batch takes the locks a strict write takes, in its order: the
+    /// vector lease, the bitemporal build guard, `durable_ddl` for reading
+    /// and the index row lock. The name has a strict schema, so the native
+    /// candidate keeps no history and takes no second build guard.
+    ///
+    /// A refused row or a failed batch changes nothing.
+    async fn land_strict_rows(
         &self,
-        source_name: &str,
-        target_schema: StrictSchema,
-    ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
-        let result = self
-            .convert_to_columnar_admitted(guard.permit(), source_name, target_schema)
+        permit: &TextMutationPermit,
+        name: &str,
+        docs: &[Document],
+        rows: &[Vec<Value>],
+    ) -> Result<(), LiteError> {
+        let schema = self
+            .strict
+            .schema(name)
+            .ok_or_else(|| LiteError::collection_not_found("strict", name))?;
+        let ids = rows
+            .iter()
+            .map(|values| self.strict.storage_id_for_row(name, values))
+            .collect::<Result<Vec<_>, LiteError>>()?;
+        let doc_ids: Vec<String> = docs.iter().map(|doc| doc.id.clone()).collect();
+        // The rows derive their own sparse entries in the batch. The
+        // removal clears every other sparse entry of the collection.
+        let landing = Landing {
+            ids: ids.iter().map(String::as_str).collect(),
+            sparse_rows: &[],
+            metadata: collection_meta_deletes(name),
+        };
+        let SourceRemoval {
+            mut sparse,
+            mut vectors,
+            mut spatial,
+            ordinal,
+        } = self
+            .stage_source_removal(permit, name, &doc_ids, &landing)
+            .await?;
+        let build = Arc::clone(&self.indexes.bitemporal_build)
+            .read_owned()
             .await;
-        guard.finish(result)
-    }
-
-    pub(in crate::query) async fn convert_to_columnar_admitted(
-        &self,
-        permit: &crate::engine::fts::coordinator::TextMutationPermit,
-        source_name: &str,
-        target_schema: StrictSchema,
-    ) -> Result<QueryResult, LiteError> {
-        let _permit = permit;
-        crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
-        if self
-            .fts_state
-            .manager
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .declaration_for(source_name)
-            .is_some()
+        let mut history = HistoryWrite::begin(self, permit, name).await?;
+        let row_lock = Arc::clone(&self.indexes.durable_rows).lock_owned().await;
         {
-            return Err(LiteError::Unsupported {
-                detail: format!(
-                    "CONVERT COLLECTION '{source_name}' TO columnar retains an active SEARCH INDEX: DROP SEARCH INDEX first"
-                ),
-            });
+            let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+            history.stage_clear(&mut crdt, name)?;
         }
 
-        let columnar_schema = ColumnarSchema::new(target_schema.columns)
-            .map_err(|e| LiteError::Query(e.to_string()))?;
-
-        // Read from CRDT or strict.
-        let rows = self
-            .read_source_rows(source_name, &columnar_schema.columns)
-            .await?;
-
-        // Create columnar collection.
-        self.columnar
-            .create_collection(source_name, columnar_schema, ColumnarProfile::Plain, false)
-            .await?;
-
-        // Insert rows.
-        for (n, row) in rows.iter().enumerate() {
-            if let Err(e) = self.columnar.insert(source_name, row) {
-                self.columnar.drop_collection(source_name).await?;
-                return Err(conversion_refused(
-                    source_name,
-                    "columnar",
-                    &format!("#{n}"),
-                    e,
-                ));
+        let mut source =
+            PreparedStrictUnit::begin(Arc::clone(&self.strict), permit.ordinal_admission(), name)?;
+        let crs = self.crs_context();
+        let geometry = derives(&schema.columns, DerivedEntries::Spatial);
+        let mut steps = Vec::new();
+        for (doc, values) in docs.iter().zip(rows) {
+            let landed = source
+                .put(values, StrictPutMode::Insert { if_absent: false })
+                .await
+                .map_err(|e| conversion_refused(name, "strict", &doc.id, e))?;
+            // The row's R-tree entries derive as every strict write derives
+            // them. Its vector nodes derive with the candidate below.
+            if !geometry {
+                continue;
             }
+            let derived = strict_derived(
+                &crs,
+                name,
+                &schema.columns,
+                &statement_rows(landed.as_slice()),
+                DerivedEntries::Spatial,
+                || ordinal,
+            )
+            .map_err(|e| conversion_refused(name, "strict", &doc.id, e))?;
+            steps.extend(derived.spatial);
         }
+        // The R-tree takes each row's geometries after the documents' entries leave.
+        spatial.stage(steps)?;
+        let text_removals: Vec<(String, TextStamp)> = docs
+            .iter()
+            .filter(|doc| !landing.ids.contains(doc.id.as_str()))
+            .map(|doc| (doc.id.clone(), TextStamp::transient(ordinal)))
+            .collect();
+        let extra_text = if text_removals.is_empty() {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(name.to_owned(), text_removals)])
+        };
+        let candidates = BTreeMap::from([(name.to_owned(), source.into_candidate())]);
+        let strict_rows = prepare_block_strict_with_removals(
+            self,
+            permit,
+            candidates,
+            row_lock,
+            Some(&mut vectors),
+            extra_text,
+        )
+        .await?;
 
-        self.register_columnar_collection(source_name);
-
-        let converted = rows.len() as u64;
-        Ok(QueryResult {
-            columns: vec!["result".into()],
-            rows: vec![vec![Value::String(format!(
-                "converted {converted} rows to columnar '{source_name}'"
-            ))]],
-            rows_affected: converted,
-            command: None,
-        })
+        let mut commit = history.prepare_without_derived(self, name)?;
+        // The sparse clear comes first, so the rows' sparse writes land after it.
+        commit.writes.extend(sparse.take_writes());
+        let (vector_writes, vector_sources, lease) = vectors.into_parts();
+        commit.writes.extend(vector_writes);
+        commit.retained_guards.push(Box::new(lease));
+        commit.guards.push(build);
+        commit.writes.extend(spatial.take_writes()?);
+        commit.chain_finalizer(Box::new(spatial));
+        commit.writes.extend(landing.metadata);
+        drop(landing.ids);
+        // The sparse clear exposes before the rows' derived entries do.
+        let mut commit = commit.with_publication(vec![
+            AnyPublication::new(sparse),
+            AnyPublication::new(vector_sources),
+            AnyPublication::new(crate::storage::snapshot::StructuralEpochBump::new(
+                &self.fts_state.commits.snapshots,
+                name,
+            )),
+        ]);
+        match strict_rows {
+            BlockStrict::Changed(changed) => commit.absorb_source(*changed)?,
+            BlockStrict::Unchanged(row_lock) => commit.retained_guards.push(Box::new(row_lock)),
+        }
+        commit.execute().await?;
+        self.remove_schema_version(name);
+        self.forget_field_rules(name)?;
+        Ok(())
     }
+}
 
-    /// Handle: CONVERT COLLECTION <name> TO document
-    ///
-    /// Reads from strict or columnar, writes as schemaless MessagePack documents.
-    pub(in crate::query) async fn handle_convert_to_document(
-        &self,
-        sql: &str,
-    ) -> Result<QueryResult, LiteError> {
-        let parts: Vec<&str> = sql.split_whitespace().collect();
-        let source_name = parts
-            .get(2)
-            .ok_or(LiteError::Query("expected collection name".into()))?
-            .to_lowercase();
-        self.convert_to_document(&source_name).await
-    }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    //! A collection converted to strict answers every search with each row
+    //! once, under its row id, before and after a reopen. A refused
+    //! conversion leaves the documents and their entries whole.
 
-    /// Convert the strict collection `source_name` to schemaless documents.
-    /// The strict store's own schema drives tuple decoding, so the source
-    /// format needs no plan-level hint.
-    ///
-    /// All or nothing: every tuple is decoded before any document is
-    /// written, and a document write that fails removes the documents
-    /// already written and leaves the strict collection in place.
-    pub(in crate::query) async fn convert_to_document(
-        &self,
-        source_name: &str,
-    ) -> Result<QueryResult, LiteError> {
-        let guard = self.fts_state.admit_mutation().await;
-        let result = self
-            .convert_to_document_admitted(guard.permit(), source_name)
-            .await;
-        guard.finish(result)
-    }
+    use nodedb_client::NodeDb;
+    use nodedb_types::document::Document;
+    use nodedb_types::value::Value;
 
-    pub(in crate::query) async fn convert_to_document_admitted(
-        &self,
-        permit: &crate::engine::fts::coordinator::TextMutationPermit,
-        source_name: &str,
-    ) -> Result<QueryResult, LiteError> {
-        let _permit = permit;
-        crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
-        let mut written: Vec<String> = Vec::new();
+    use super::super::test_support::{
+        Db, geometry, meta_type, open, row_count, sorted, spatial_hits, sql, strict_ids, text_hits,
+        vector, vector_ids,
+    };
 
-        if let Some(schema) = self.strict.schema(source_name) {
-            let rows = self.decode_strict_rows(source_name, &schema).await?;
-            // The collection's indexes cover documents from here on, so each
-            // document written below enters them, unique checks included.
-            self.indexes
-                .move_collection(&*self.storage, source_name, IndexEngine::Document)
-                .await?;
-            let upserted = {
-                let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-                let mut result = Ok(());
-                for values in &rows {
-                    let doc_id = nodedb_types::id_gen::uuid_v7();
-                    let fields: Vec<(&str, loro::LoroValue)> = schema
-                        .columns
-                        .iter()
-                        .zip(values.iter())
-                        .map(|(col, val)| (col.name.as_str(), value_to_loro(val)))
-                        .collect();
-                    if let Err(e) = crdt.upsert(source_name, &doc_id, &fields) {
-                        result = Err(conversion_refused(source_name, "document", &doc_id, e));
-                        break;
-                    }
-                    written.push(doc_id);
-                }
-                if result.is_err() {
-                    for doc_id in &written {
-                        crdt.delete(source_name, doc_id)?;
-                    }
-                }
-                result
-            };
-            if let Err(e) = upserted {
-                self.restore_indexes(source_name, IndexEngine::Strict)
-                    .await?;
-                return Err(e);
+    const TO_STRICT: &str = "CONVERT COLLECTION places TO strict \
+        (id BIGINT NOT NULL PRIMARY KEY, title TEXT, loc GEOMETRY, emb VECTOR(2))";
+
+    /// Documents `a` and `b`, each with a geometry, a vector and the
+    /// entries a vector and a spatial insert derive under its id. Only `a`
+    /// has a title.
+    async fn seed_documents(db: &Db) {
+        sql(db, "CREATE COLLECTION places").await;
+        for (doc_id, id, title, at, emb) in [
+            ("a", 1, Some("rust guide"), 10.0, [1.0, 0.0]),
+            ("b", 2, None, 50.0, [0.0, 1.0]),
+        ] {
+            let mut doc = Document::new(doc_id);
+            doc.set("id", Value::Integer(id));
+            if let Some(title) = title {
+                doc.set("title", Value::String(title.into()));
             }
+            doc.set("loc", Value::Geometry(geometry(at)));
+            doc.set("emb", vector(emb));
+            db.document_put("places", doc).await.expect("document");
+            db.vector_insert_field("places", "emb", doc_id, &emb, None)
+                .await
+                .expect("vector");
+            db.spatial_insert("places", "loc", doc_id, &geometry(at))
+                .await
+                .expect("spatial");
+        }
+    }
 
-            // Drop the strict collection.
-            self.strict.drop_collection(source_name).await?;
-
-            // The rows are documents now: their text is indexed under the
-            // new document ids.
-            self.fts_state
-                .manager
+    /// Only the strict collection holds `places`, and every search answers
+    /// each of its two rows once, under its row id.
+    async fn assert_strict_only(db: &Db) {
+        let ids = strict_ids(db, "places");
+        assert!(db.strict.schema("places").is_some(), "strict lost it");
+        assert!(
+            db.crdt
                 .lock()
-                .map_err(|_| LiteError::LockPoisoned)?
-                .remove_collection_postings(source_name);
-            crate::query::text_index::reindex_documents(
-                self,
-                source_name,
-                written.iter().map(String::as_str),
-            )?;
+                .expect("crdt lock")
+                .list_ids("places")
+                .is_empty(),
+            "a document stayed"
+        );
+        assert_eq!(row_count(db, "places").await, 2);
+        assert_eq!(spatial_hits(db, "places", 10.0), vec![ids[0].clone()]);
+        assert_eq!(spatial_hits(db, "places", 50.0), vec![ids[1].clone()]);
+        assert_eq!(vector_ids(db, "places"), sorted(ids));
+        assert_eq!(text_hits(db, "places").await, 1, "one row is about rust");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_converted_collection_is_strict_only_and_found_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("strict.pagedb");
+        {
+            let db = open(&path).await;
+            seed_documents(&db).await;
+            assert_eq!(spatial_hits(&db, "places", 10.0), vec!["a".to_string()]);
+            assert_eq!(vector_ids(&db, "places"), vec!["a", "b"]);
+            assert_eq!(text_hits(&db, "places").await, 1);
+
+            sql(&db, TO_STRICT).await;
+            assert_strict_only(&db).await;
+            db.shutdown().await;
         }
+        let db = open(&path).await;
+        assert_strict_only(&db).await;
+        db.shutdown().await;
+    }
 
-        self.register_collection(source_name);
+    /// Document `b` has no title, so a target with a NOT NULL title refuses
+    /// it. Nothing lands, and the documents keep every entry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_conversion_leaves_the_documents_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("refused.pagedb");
+        let db = open(&path).await;
+        seed_documents(&db).await;
 
-        let converted = written.len() as u64;
-        Ok(QueryResult {
-            columns: vec!["result".into()],
-            rows: vec![vec![Value::String(format!(
-                "converted {converted} rows to document '{source_name}'"
-            ))]],
-            rows_affected: converted,
-            command: None,
-        })
+        db.execute_sql(
+            "CONVERT COLLECTION places TO strict \
+             (id BIGINT NOT NULL PRIMARY KEY, title TEXT NOT NULL, loc GEOMETRY, emb VECTOR(2))",
+            &[],
+        )
+        .await
+        .expect_err("a document with no title refuses the conversion");
+
+        assert!(db.strict.schema("places").is_none());
+        assert_eq!(meta_type(&db, "places").await.as_deref(), Some("document"));
+        assert_eq!(
+            sorted(db.crdt.lock().expect("crdt lock").list_ids("places")),
+            vec!["a", "b"]
+        );
+        assert_eq!(spatial_hits(&db, "places", 10.0), vec!["a".to_string()]);
+        assert_eq!(spatial_hits(&db, "places", 50.0), vec!["b".to_string()]);
+        assert_eq!(vector_ids(&db, "places"), vec!["a", "b"]);
+        assert_eq!(text_hits(&db, "places").await, 1);
+        db.shutdown().await;
     }
 }

@@ -1,164 +1,159 @@
 // SPDX-License-Identifier: Apache-2.0
+//! Durable row mutations on private collection candidates, for tests that
+//! write a candidate directly.
+//!
+//! These writes derive no R-tree entry and no vector node. A user
+//! collection writes through `columnar_ops::writes`, which derives both.
 
-//! Columnar row mutations and outbound replication.
-
+#[cfg(test)]
 use super::segments::columnar_err_to_lite;
 use super::state::ColumnarEngine;
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
+#[cfg(test)]
 use nodedb_types::columnar::ColumnarProfile;
 use nodedb_types::value::Value;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Arc;
 
 impl<S: StorageEngine> ColumnarEngine<S> {
-    /// Insert a row into a columnar collection's memtable.
-    ///
-    /// This is a pure in-memory operation. Call [`enqueue_outbound`] from
-    /// an async context after inserting to durably enqueue the row for
-    /// replication to Origin.
-    pub fn insert(&self, collection: &str, values: &[Value]) -> Result<(), LiteError> {
-        let state_arc = self.lookup(collection)?;
-        let mut s = Self::lock_state(&state_arc)?;
-        s.mutation.insert(values).map_err(columnar_err_to_lite)?;
-        Ok(())
-    }
-
-    /// Durably enqueue a batch of inserted rows for replication to Origin.
-    ///
-    /// Must be called from an async context after one or more successful
-    /// [`insert`] calls. Timeseries-profile collections are routed to the
-    /// `timeseries_outbound` queue; all other columnar collections use the
-    /// plain `outbound` queue.
-    ///
-    /// Returns [`LiteError::Backpressure`] when the queue is at cap so the
-    /// caller can propagate back-pressure. Other enqueue errors are logged as
-    /// warnings (the local insert already succeeded) and `Ok(())` is returned.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub async fn enqueue_outbound(
+    /// Commit one inserted row and its outbound entry together, stamped at
+    /// the caller's `stamp` with no admission. A fixture for tests that write
+    /// a candidate directly.
+    #[cfg(test)]
+    pub(crate) async fn insert(
         &self,
         collection: &str,
-        rows: &[Vec<Value>],
+        values: &[Value],
+        stamp: i64,
     ) -> Result<(), LiteError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-
-        // Read the profile and schema metadata under the lock, then drop it
-        // before any await point to satisfy the no-lock-across-await rule.
-        enum OutboundRoute {
-            Timeseries { column_names: Vec<String> },
-            Columnar { schema_bytes: Vec<u8> },
-            None,
-        }
-
-        let route: OutboundRoute = {
-            let state_arc = self.lookup(collection)?;
-            let s = Self::lock_state(&state_arc)?;
-            if matches!(s.profile, ColumnarProfile::Timeseries { .. }) {
-                if self.timeseries_outbound.is_some() {
-                    let column_names: Vec<String> = s
-                        .mutation
-                        .schema()
-                        .columns
-                        .iter()
-                        .map(|c| c.name.clone())
-                        .collect();
-                    OutboundRoute::Timeseries { column_names }
-                } else {
-                    OutboundRoute::None
-                }
-            } else if self.outbound.is_some() {
-                let schema_bytes = zerompk::to_msgpack_vec(s.mutation.schema()).unwrap_or_default();
-                OutboundRoute::Columnar { schema_bytes }
-            } else {
-                OutboundRoute::None
-            }
-            // lock `s` is dropped here at end of block
-        };
-
-        match route {
-            OutboundRoute::Timeseries { column_names } => {
-                let queue = match &self.timeseries_outbound {
-                    Some(q) => Arc::clone(q),
-                    None => return Ok(()),
-                };
-                for row in rows {
-                    crate::sync::reconcile_outbound_enqueue(
-                        queue
-                            .enqueue_row(collection, column_names.clone(), row.clone())
-                            .await,
-                        "timeseries insert",
-                        collection,
-                        "",
-                    )?;
-                }
-            }
-            OutboundRoute::Columnar { schema_bytes } => {
-                let queue = match &self.outbound {
-                    Some(q) => Arc::clone(q),
-                    None => return Ok(()),
-                };
-                for row in rows {
-                    crate::sync::reconcile_outbound_enqueue(
-                        queue
-                            .enqueue_row(collection, row.clone(), schema_bytes.clone())
-                            .await,
-                        "columnar insert",
-                        collection,
-                        "",
-                    )?;
-                }
-            }
-            OutboundRoute::None => {}
-        }
-
-        Ok(())
+        self.insert_admitted(collection, values, stamp, None).await
     }
 
-    /// Delete a row by PK.
-    pub fn delete(&self, collection: &str, pk: &Value) -> Result<bool, LiteError> {
-        let state_arc = self.lookup(collection)?;
-        let mut s = Self::lock_state(&state_arc)?;
+    /// Commit one inserted row stamped at `stamp`, under `permit` when one is
+    /// given. The caller draws `stamp` under that admission.
+    pub(crate) async fn insert_admitted(
+        &self,
+        collection: &str,
+        values: &[Value],
+        stamp: i64,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<(), LiteError> {
+        self.insert_durable_batch_admitted(
+            collection,
+            vec![values.to_vec()],
+            false,
+            false,
+            SystemStamp::At(stamp),
+            permit,
+        )
+        .await
+        .map(|_| ())
+    }
 
-        if matches!(s.profile, ColumnarProfile::Timeseries { .. }) {
+    /// End the current row while retaining its history, stamped at the
+    /// caller's `stamp` with no admission. A fixture for tests that write a
+    /// candidate directly.
+    #[cfg(test)]
+    pub(crate) async fn delete(
+        &self,
+        collection: &str,
+        pk: &Value,
+        stamp: i64,
+    ) -> Result<bool, LiteError> {
+        Ok(!self
+            .delete_durable_batch(collection, vec![pk.clone()], stamp)
+            .await?
+            .is_empty())
+    }
+
+    /// [`Self::delete_durable_batch_admitted`] with no admission, for tests
+    /// that write a candidate directly.
+    #[cfg(test)]
+    pub(crate) async fn delete_durable_batch(
+        &self,
+        collection: &str,
+        keys: Vec<Value>,
+        stamp: i64,
+    ) -> Result<Vec<Value>, LiteError> {
+        self.delete_durable_batch_admitted(collection, keys, stamp, None)
+            .await
+    }
+
+    /// End the current row of each key in `keys` at `stamp`, under `permit`
+    /// when one is given. The caller draws `stamp` under that admission.
+    /// Derived index entries stay.
+    #[cfg(test)]
+    pub(crate) async fn delete_durable_batch_admitted(
+        &self,
+        collection: &str,
+        keys: Vec<Value>,
+        stamp: i64,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<Vec<Value>, LiteError> {
+        let mut prepared = self.prepare_mutation_admitted(collection, permit).await?;
+        let state = &mut prepared.candidate;
+        if matches!(state.profile, ColumnarProfile::Timeseries { .. }) {
             return Err(LiteError::BadRequest {
                 detail: format!(
                     "DELETE not allowed on timeseries collection '{collection}' (append-only)"
                 ),
             });
         }
-
-        match s.mutation.delete(pk) {
-            Ok(_) => Ok(true),
-            Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => Ok(false),
-            Err(e) => Err(columnar_err_to_lite(e)),
+        let mut deleted = Vec::with_capacity(keys.len());
+        for key in keys {
+            match state.mutation.delete(&key, stamp) {
+                Ok(_) => {
+                    state.mark_dirty();
+                    deleted.push(key);
+                }
+                Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => {}
+                Err(error) => return Err(columnar_err_to_lite(error)),
+            }
         }
+        self.commit_prepared(collection, prepared, &[]).await?;
+        Ok(deleted)
     }
 
-    /// Update a row: DELETE old + INSERT new.
-    pub fn update(
+    /// Replace the current row while retaining its history, stamped at the
+    /// caller's `stamp` with no admission. A fixture for tests that write a
+    /// candidate directly.
+    #[cfg(test)]
+    pub(crate) async fn update(
         &self,
         collection: &str,
         old_pk: &Value,
         new_values: &[Value],
+        stamp: i64,
     ) -> Result<bool, LiteError> {
-        let state_arc = self.lookup(collection)?;
-        let mut s = Self::lock_state(&state_arc)?;
+        Ok(!self
+            .update_durable_batch(
+                collection,
+                vec![(old_pk.clone(), new_values.to_vec())],
+                stamp,
+            )
+            .await?
+            .is_empty())
+    }
 
-        if matches!(s.profile, ColumnarProfile::Timeseries { .. }) {
-            return Err(LiteError::BadRequest {
-                detail: format!(
-                    "UPDATE not allowed on timeseries collection '{collection}' (append-only)"
-                ),
-            });
-        }
-
-        // Lite keeps no per-row surrogate sidecar for flushed segments.
-        match s.mutation.update(old_pk, new_values, None) {
-            Ok(_) => Ok(true),
-            Err(nodedb_columnar::ColumnarError::PrimaryKeyNotFound) => Ok(false),
-            Err(e) => Err(columnar_err_to_lite(e)),
-        }
+    /// Replace the current row of each key in `rows` at `stamp` with no
+    /// admission. Derived index entries stay. A fixture for tests that write
+    /// a candidate directly. A user collection updates through the query
+    /// layer, which moves them.
+    #[cfg(test)]
+    pub(crate) async fn update_durable_batch(
+        &self,
+        collection: &str,
+        rows: Vec<(Value, Vec<Value>)>,
+        stamp: i64,
+    ) -> Result<Vec<Vec<Value>>, LiteError> {
+        let mut prepared = self.prepare_mutation(collection).await?;
+        let written: Vec<Vec<Value>> = prepared
+            .update_rows(collection, rows, stamp)?
+            .into_iter()
+            .flatten()
+            .collect();
+        self.commit_prepared(collection, prepared, &[]).await?;
+        Ok(written)
     }
 }

@@ -2,7 +2,7 @@
 
 //! Serialize graph and vector index persistence jobs.
 
-use super::super::types::{META_CSR_COLLECTIONS, META_HNSW_COLLECTIONS};
+use super::super::types::{META_CSR_COLLECTIONS, META_HNSW_COLLECTIONS, VECTOR_SPANS_KEY};
 use crate::{
     nodedb::{LockExt, NodeDbLite},
     storage::engine::{StorageEngine, WriteOp},
@@ -13,13 +13,47 @@ use nodedb_types::{
 };
 
 pub(super) struct IndexJobs {
+    /// Whether the flush stores any CSR checkpoint. The batch then marks
+    /// the stored checkpoints incomplete until they are all written.
+    pub csr_present: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub csr: Vec<(String, Vec<u8>)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub vectors: Vec<(String, Vec<crate::engine::vector::segment::NodeSource>)>,
+    pub vectors: Vec<(
+        crate::engine::vector::VectorIndexKey,
+        crate::engine::vector::checkpoint::PreparedGraphCheckpoint,
+    )>,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
+    /// The id-map and span rows of every HNSW index, from their resident state.
+    ///
+    /// The id map is one MessagePack blob of `(index identity, doc_id, node)`
+    /// entries. The spans are one blob of every index's node spans.
+    pub(crate) fn vector_metadata_ops(&self) -> NodeDbResult<[WriteOp; 2]> {
+        let entries = self
+            .vector_state
+            .vector_id_map
+            .lock_or_recover()
+            .to_entries();
+        let ids = zerompk::to_msgpack_vec(&entries)
+            .map_err(|e| NodeDbError::serialization("vector-id-map", e))?;
+        let spans = self.vector_state.node_spans.lock_or_recover().to_entries();
+        let spans = zerompk::to_msgpack_vec(&spans)
+            .map_err(|error| NodeDbError::serialization("vector node spans", error))?;
+        Ok([
+            WriteOp::Put {
+                ns: Namespace::Vector,
+                key: b"hnsw_id_map".to_vec(),
+                value: crate::storage::checksum::wrap(&ids),
+            },
+            WriteOp::Put {
+                ns: Namespace::Vector,
+                key: VECTOR_SPANS_KEY.to_vec(),
+                value: crate::storage::checksum::wrap(&spans),
+            },
+        ])
+    }
+
     pub(super) fn stage_indexes(&self, ops: &mut Vec<WriteOp>) -> NodeDbResult<IndexJobs> {
         // ── Persist per-collection CSR indices ──
         // When the pagedb segment extension is available (native PagedbStorage):
@@ -31,8 +65,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let graph_seg_ext = self.storage.as_graph_segment_ext();
         #[cfg(not(target_arch = "wasm32"))]
         let csr_segment_data;
+        let csr_present;
         {
             let csr_map = self.csr.lock_or_recover();
+            // The checkpoints stay untrusted until the flush stores every one
+            // of them. With no CSR, an open rebuilds from the edge rows anyway.
+            csr_present = !csr_map.is_empty();
+            if csr_present {
+                ops.push(crate::engine::graph::checkpoint::incomplete_op()?);
+            }
             let names: Vec<String> = csr_map.keys().cloned().collect();
             let names_bytes = zerompk::to_msgpack_vec(&names)
                 .map_err(|e| NodeDbError::serialization("msgpack", e))?;
@@ -72,108 +113,77 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
-        // ── Persist HNSW vector_id_map ──
-        // The id_map is serialized as one MessagePack blob of
-        // `("{index_key}:{node}", doc_id, node)` entries. It must be written before any restart
-        // so that vector_search can return real doc_ids (not HNSW integer strings)
-        // instead of an empty id_map after restart.
-        // Durable rows persist on insertion. The derived ID map persists during flush.
-        {
-            let entries = self
-                .vector_state
-                .vector_id_map
-                .lock_or_recover()
-                .to_entries();
-            let bytes = zerompk::to_msgpack_vec(&entries)
-                .map_err(|e| NodeDbError::serialization("vector-id-map", e))?;
-            ops.push(WriteOp::Put {
-                ns: Namespace::Vector,
-                key: b"hnsw_id_map".to_vec(),
-                value: crate::storage::checksum::wrap(&bytes),
-            });
-        }
-
-        // ── Persist HNSW indices ──
-        // When the pagedb segment extension is available (native PagedbStorage):
-        //   - graph topology blob → B+ tree (graph_checkpoint_to_bytes; empty vector slots)
-        //   - vector data → pagedb segment (written after batch_write)
-        // Otherwise (WASM or legacy backends):
-        //   - full checkpoint blob → B+ tree (checkpoint_to_bytes)
+        // Capture graph heads and backing inputs from the same resident snapshot.
         #[cfg(not(target_arch = "wasm32"))]
-        let seg_ext = self.storage.as_vector_segment_ext();
-        // Per segment-backed index: where each node's segment vector comes
-        // from, in node-id order, read under the index lock.
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut segment_jobs: Vec<(
-            String,
-            Vec<crate::engine::vector::segment::NodeSource>,
-        )> = Vec::new();
+        let segmented = self.storage.as_vector_segment_ext().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let segmented = false;
+        let mut segment_jobs = Vec::new();
         {
             let indices = self.vector_state.hnsw_indices.lock_or_recover();
-            let names: Vec<String> = indices.keys().cloned().collect();
+            let names: Vec<_> = indices.keys().cloned().collect();
             let names_bytes = zerompk::to_msgpack_vec(&names)
-                .map_err(|e| NodeDbError::serialization("msgpack", e))?;
+                .map_err(|error| NodeDbError::serialization("vector index catalog", error))?;
             ops.push(WriteOp::Put {
                 ns: Namespace::Meta,
                 key: META_HNSW_COLLECTIONS.to_vec(),
                 value: names_bytes,
             });
-
-            for (name, index) in indices.iter() {
-                let key = format!("hnsw:{name}");
-
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    if seg_ext.is_some() {
-                        // Graph-only blob (vector bytes are empty placeholders).
-                        let graph_bytes = index
-                            .graph_checkpoint_to_bytes()
-                            .map_err(|e| NodeDbError::serialization("hnsw-graph-checkpoint", e))?;
-                        ops.push(WriteOp::Put {
-                            ns: Namespace::Vector,
-                            key: key.into_bytes(),
-                            value: crate::storage::checksum::wrap(&graph_bytes),
-                        });
-                        // The segment payload is laid out in node-id order. Bound
-                        // nodes read the DURABLE vectors after this lock is
-                        // released — see `engine::vector::segment::segment_payload`.
-                        let id_map = self.vector_state.vector_id_map.lock_or_recover();
-                        let sources = crate::engine::vector::segment::node_sources(index, id_map.index(name))
-                            .ok_or_else(|| NodeDbError::from(crate::error::LiteError::Corrupted {
-                                detail: format!("vector index '{name}' has an unreadable unbound node: rebuild the index"),
-                            }))?;
-                        segment_jobs.push((name.clone(), sources));
-                    } else {
-                        // Non-pagedb native backend: full checkpoint blob path.
-                        let checkpoint = index
-                            .checkpoint_to_bytes()
-                            .map_err(|e| NodeDbError::serialization("hnsw-checkpoint", e))?;
-                        ops.push(WriteOp::Put {
-                            ns: Namespace::Vector,
-                            key: key.into_bytes(),
-                            value: crate::storage::checksum::wrap(&checkpoint),
-                        });
+            // Durable rows persist on insertion. The derived ID map and spans persist here.
+            ops.extend(self.vector_metadata_ops()?);
+            {
+                let configs = self.vector_state.index_configs.lock_or_recover();
+                for (key, config) in configs.iter() {
+                    if !indices.contains_key(key) {
+                        ops.push(config.put_op(key)?);
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
+            }
+            for (key, index) in indices.iter() {
+                let config = self
+                    .vector_state
+                    .index_configs
+                    .lock_or_recover()
+                    .get(key)
+                    .cloned();
+                let actual = self
+                    .vector_state
+                    .graph_revisions
+                    .lock_or_recover()
+                    .get(key)
+                    .cloned();
+                if let Some(config) = &config
+                    && actual.as_ref() != Some(&config.stamp())
                 {
-                    // WASM: full checkpoint blob path (no segment ops).
-                    let checkpoint = index
-                        .checkpoint_to_bytes()
-                        .map_err(|e| NodeDbError::serialization("hnsw-checkpoint", e))?;
-                    ops.push(WriteOp::Put {
-                        ns: Namespace::Vector,
-                        key: key.into_bytes(),
-                        value: crate::storage::checksum::wrap(&checkpoint),
-                    });
+                    // A failed graph publication cannot bless a stale cache with a newer source revision.
+                    ops.push(config.put_op(key)?);
+                    continue;
                 }
+                let prepared = crate::engine::vector::checkpoint::prepare_checkpoint(
+                    &self.vector_state,
+                    key,
+                    index,
+                    segmented,
+                )?;
+                ops.extend(prepared.ops.iter().cloned());
+                // Source writes never persist the sidecar. The checkpoint carries it at the graph's stamp.
+                if let Some(op) =
+                    crate::engine::vector::sidecar::persist::prepare_current_sidecar_write(
+                        &self.vector_state,
+                        key,
+                        &prepared.stamp,
+                    )?
+                {
+                    ops.push(op);
+                }
+                segment_jobs.push((key.clone(), prepared));
             }
         }
 
         Ok(IndexJobs {
+            csr_present,
             #[cfg(not(target_arch = "wasm32"))]
             csr: csr_segment_data,
-            #[cfg(not(target_arch = "wasm32"))]
             vectors: segment_jobs,
         })
     }
@@ -182,6 +192,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::engine::vector::VectorIndexKey;
     use crate::{PagedbStorageMem, config::LiteConfig, engine::vector::HnswIndex};
     use nodedb_client::NodeDb;
 
@@ -201,17 +212,18 @@ mod tests {
         db.vector_insert("vectors", "bound", &[1.0, 2.0], None)
             .await
             .unwrap();
+        let key = VectorIndexKey::new("vectors", "");
         {
             let mut indices = db.vector_state.hnsw_indices.lock_or_recover();
-            let index = indices.get("vectors").unwrap();
+            let index = indices.get(&key).unwrap();
             let checkpoint = index.graph_checkpoint_to_bytes().unwrap();
             let restored = HnswIndex::from_checkpoint(&checkpoint).unwrap().unwrap();
-            indices.insert("vectors".into(), restored);
+            indices.insert(key.clone(), restored);
         }
         db.vector_state
             .vector_id_map
             .lock_or_recover()
-            .remove_index("vectors");
+            .remove_index(&key);
         let error = db.flush().await.unwrap_err();
         assert!(error.to_string().contains("unreadable unbound node"));
     }

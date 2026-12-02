@@ -136,3 +136,102 @@ async fn timeseries_default_columns() {
         "INSERT into default-column timeseries must acknowledge >= 1 row"
     );
 }
+
+/// Lite-only: six rows with `cpu` 0..=5, half on `web01` and half on `web02`.
+async fn seeded_tail_collection()
+-> std::sync::Arc<nodedb_lite::NodeDbLite<nodedb_lite::PagedbStorageMem>> {
+    let db = open_lite().await;
+    db.execute_sql(
+        "CREATE TIMESERIES COLLECTION ts_tail (
+            time  TIMESTAMP NOT NULL,
+            host  TEXT,
+            cpu   FLOAT64
+        ) PARTITION BY TIME(1h)",
+        &[],
+    )
+    .await
+    .expect("Lite CREATE ts_tail");
+    for i in 0..6 {
+        let host = if i % 2 == 0 { "web01" } else { "web02" };
+        let sql = format!(
+            "INSERT INTO ts_tail (time, host, cpu) VALUES ('2024-06-01 12:0{i}:00', '{host}', {i}.0)"
+        );
+        db.execute_sql(&sql, &[])
+            .await
+            .expect("Lite INSERT ts_tail");
+    }
+    db
+}
+
+fn column_f64(result: &nodedb_types::result::QueryResult, column: &str) -> Vec<f64> {
+    let idx = result
+        .columns
+        .iter()
+        .position(|c| c == column)
+        .unwrap_or_else(|| panic!("column {column} missing from {:?}", result.columns));
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            row[idx]
+                .as_f64()
+                .unwrap_or_else(|| panic!("column {column} is not numeric: {:?}", row[idx]))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn timeseries_order_by_limit_offset_skips_before_cutting() {
+    let db = seeded_tail_collection().await;
+    let r = db
+        .execute_sql("SELECT cpu FROM ts_tail ORDER BY cpu LIMIT 3 OFFSET 2", &[])
+        .await
+        .expect("Lite ORDER BY LIMIT OFFSET");
+    assert_eq!(column_f64(&r, "cpu"), vec![2.0, 3.0, 4.0]);
+}
+
+#[tokio::test]
+async fn timeseries_offset_without_order_returns_the_remaining_rows() {
+    let db = seeded_tail_collection().await;
+    let r = db
+        .execute_sql("SELECT cpu FROM ts_tail LIMIT 10 OFFSET 4", &[])
+        .await
+        .expect("Lite LIMIT OFFSET");
+    assert_eq!(
+        r.rows.len(),
+        2,
+        "6 rows minus OFFSET 4 leaves 2, got {:?}",
+        r.rows
+    );
+}
+
+#[tokio::test]
+async fn timeseries_distinct_removes_duplicate_rows() {
+    let db = seeded_tail_collection().await;
+    let r = db
+        .execute_sql("SELECT DISTINCT host FROM ts_tail ORDER BY host", &[])
+        .await
+        .expect("Lite SELECT DISTINCT");
+    let hosts: Vec<_> = r.rows.iter().map(|row| row[0].clone()).collect();
+    assert_eq!(
+        hosts,
+        vec![
+            nodedb_types::Value::String("web01".into()),
+            nodedb_types::Value::String("web02".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn timeseries_window_function_numbers_rows() {
+    let db = seeded_tail_collection().await;
+    let r = db
+        .execute_sql(
+            "SELECT cpu, ROW_NUMBER() OVER (ORDER BY cpu) AS rn FROM ts_tail ORDER BY cpu LIMIT 3 OFFSET 1",
+            &[],
+        )
+        .await
+        .expect("Lite window function");
+    assert_eq!(column_f64(&r, "cpu"), vec![1.0, 2.0, 3.0]);
+    assert_eq!(column_f64(&r, "rn"), vec![2.0, 3.0, 4.0]);
+}

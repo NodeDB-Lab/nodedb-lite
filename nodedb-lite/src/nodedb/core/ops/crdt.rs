@@ -3,13 +3,23 @@
 //! CRDT sync gate, pending-delta bookkeeping, remote-delta import/apply, and
 //! background sync startup.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::nodedb::RemoteRow;
 use crate::nodedb::core::types::{NodeDbLite, SyncGate};
+use crate::nodedb::graph_edges::EdgeWriteGuard;
 use crate::nodedb::lock_ext::LockExt;
+use crate::query::document_ops::history_writes::HistoryWrite;
+use crate::query::document_ops::remote_intervals;
 use crate::storage::engine::StorageEngine;
+use nodedb_types::sync::wire::RowValidInterval;
+
+use crate::nodedb::graph_edges::{check_remote_edge_key, remote_edge_prior};
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Install a per-document [`SyncGate`]. Documents the gate rejects are kept
@@ -22,20 +32,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
         *slot = Some(gate);
     }
 
-    /// Whether a document write may be synced. Defaults to `true` when no gate is
-    /// installed (sync-everything, the prior behavior).
+    /// Whether a document write may be synced. `true` when no gate is
+    /// installed.
+    ///
+    /// The CRDT engine applies the store's mode on top of this answer. In
+    /// local-only mode (`sync_enabled == false`) no write queues a delta,
+    /// whatever the gate returns.
     pub(crate) fn should_sync_doc(
         &self,
         collection: &str,
         fields: &std::collections::HashMap<String, nodedb_types::Value>,
     ) -> bool {
-        match self.sync_gate.read() {
-            Ok(slot) => slot
-                .as_ref()
-                .map(|g| g.should_sync(collection, fields))
-                .unwrap_or(true),
-            Err(_) => true,
-        }
+        let gate = self
+            .sync_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        gate.as_ref()
+            .map(|gate| gate.should_sync(collection, fields))
+            .unwrap_or(true)
     }
 
     /// Access pending CRDT deltas (for sync client).
@@ -48,6 +63,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Acknowledge synced deltas (called after Origin ACK).
     pub fn acknowledge_deltas(&self, acked_id: u64) -> NodeDbResult<()> {
+        self.require_writable("acknowledge_deltas")?;
         let mut crdt = self.crdt.lock_or_recover();
         crdt.acknowledge(acked_id);
         Ok(())
@@ -58,6 +74,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// No-op if the delta already has a non-zero seq. Called by the sync
     /// transport to ensure the same seq is reused on reconnect re-sends.
     pub fn set_crdt_pending_delta_seq(&self, mutation_id: u64, seq: u64) -> NodeDbResult<()> {
+        self.require_writable("set_crdt_pending_delta_seq")?;
         let mut crdt = self.crdt.lock_or_recover();
         crdt.set_pending_delta_seq(mutation_id, seq);
         Ok(())
@@ -67,26 +84,66 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// The collection must be supplied by the caller: each collection has its
     /// own document, and the update bytes alone do not identify which one.
-    pub fn import_remote_deltas(&self, collection: &str, data: &[u8]) -> NodeDbResult<()> {
-        let guard = self
-            .fts_state
-            .try_admit_mutation("import_remote_deltas")
-            .map_err(NodeDbError::from)?;
-        let result = (|| {
-            let imported = self
-                .crdt
-                .lock_or_recover()
-                .import_remote(collection, data)
-                .map_err(NodeDbError::storage)?;
-            // Re-index the rows the delta changed. They came from a peer, so
-            // nothing is staged back.
-            self.reindex_documents_local(
+    ///
+    /// The update is staged in a private fork of the collection. The fork,
+    /// its history versions and its derived indexes commit in one storage
+    /// batch, and the fork replaces the live document only after that commit.
+    /// A failed commit leaves the live document unchanged.
+    ///
+    /// Each row the import changed gains a history version when the
+    /// collection keeps history. The version takes the stored interval
+    /// `row_intervals` names for its row. A row the import writes live with
+    /// no named interval fails the import. A re-delivered delta changes no
+    /// row and adds no version.
+    pub async fn import_remote_deltas(
+        &self,
+        collection: &str,
+        data: &[u8],
+        row_intervals: &[RowValidInterval],
+    ) -> NodeDbResult<()> {
+        let guard = self.fts_state.admit_mutation().await?;
+        let edge_gate = self.edge_unit_handles().remote_edge_gate(collection).await;
+        let result = self
+            .import_remote_deltas_admitted(
+                guard.permit(),
+                edge_gate,
                 collection,
-                imported.changed_rows.iter().map(String::as_str),
-            )?;
-            Ok(())
-        })();
+                data,
+                row_intervals,
+            )
+            .await;
         guard.finish(result)
+    }
+
+    /// `edge_gate` holds the graph collection's edge gate until the import's
+    /// batch resolves.
+    async fn import_remote_deltas_admitted(
+        &self,
+        permit: &TextMutationPermit,
+        edge_gate: Option<EdgeWriteGuard>,
+        collection: &str,
+        data: &[u8],
+        row_intervals: &[RowValidInterval],
+    ) -> NodeDbResult<()> {
+        let mut history = HistoryWrite::begin(&self.query_engine, permit, collection).await?;
+        let changed = {
+            let mut crdt = self.crdt.lock_or_recover();
+            history.import_remote(&mut crdt, collection, data)?
+        };
+        let changed: BTreeSet<String> = changed.into_iter().collect();
+        // The CSR takes the imported edges as the batch's last publication step.
+        let edges = self.edge_unit_handles();
+        let (refresh, outcome) =
+            edges.remote_edge_publication(edges.remote_edge_delta(collection, &changed), edge_gate);
+        history
+            .record_remote_then(
+                &self.query_engine,
+                collection,
+                &remote_intervals::row_intervals(row_intervals),
+                refresh,
+            )
+            .await?;
+        Ok(outcome.into_result()?)
     }
 
     /// Apply a server-originated row post-image from Origin.
@@ -94,101 +151,137 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Unlike [`Self::import_remote_deltas`], the payload here is a
     /// MessagePack row image rather than Loro update bytes. Origin sends it
     /// for writes that have no client-authored CRDT operation to replicate
-    /// (SQL DML, DDL-managed system rows). An empty payload with `delete` set
-    /// removes the row.
+    /// (SQL DML, DDL-managed system rows). [`RemoteRow::Delete`] removes the
+    /// row.
     ///
     /// A KV collection's row is the `{key, value…}` row every KV read
     /// returns. It lands in the KV store as the body a local write of the
-    /// same row stores. Any other collection's row lands in its Loro
-    /// document.
+    /// same row stores. A KV row keeps no history, so its interval is unread.
+    /// Any other collection's row lands in its Loro document, and its
+    /// history version takes the interval the upsert names.
     ///
     /// Neither write reaches the outbound queue: the write came FROM Origin,
-    /// so pushing it back would echo it into a loop.
+    /// so pushing it back echoes it into a loop.
     pub async fn apply_remote_row(
         &self,
         collection: &str,
         document_id: &str,
-        payload: &[u8],
-        delete: bool,
+        row: RemoteRow<'_>,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
+        let edge_gate = self.edge_unit_handles().remote_edge_gate(collection).await;
         let result = async {
             if self.is_kv_collection(collection).await? {
+                let (payload, delete) = match row {
+                    RemoteRow::Upsert { payload, .. } => (payload, false),
+                    RemoteRow::Delete => (&[][..], true),
+                };
                 return self
                     .kv_apply_remote_row(collection, document_id, payload, delete)
                     .await;
             }
-            self.apply_remote_document_row(collection, document_id, payload, delete)
+            self.apply_remote_document_row(guard.permit(), edge_gate, collection, document_id, row)
+                .await
         }
         .await;
         guard.finish(result)
     }
 
     /// Apply a remote row post-image to `collection`'s Loro document.
-    fn apply_remote_document_row(
+    ///
+    /// The row is staged in a private fork and commits with its history
+    /// version and derived indexes in one storage batch, as a local write
+    /// does. A failed commit leaves the live document unchanged. The row
+    /// gains a version when the post-image differs from the live row, or
+    /// when Origin moved its interval. Origin already judged the row, so no
+    /// local unique index refuses it. `edge_gate` holds the graph
+    /// collection's edge gate until the batch resolves.
+    async fn apply_remote_document_row(
         &self,
+        permit: &TextMutationPermit,
+        edge_gate: Option<EdgeWriteGuard>,
         collection: &str,
         document_id: &str,
-        payload: &[u8],
-        delete: bool,
+        row: RemoteRow<'_>,
     ) -> NodeDbResult<()> {
-        use crate::nodedb::convert::value_to_loro;
+        use crate::nodedb::convert::{decode_document_fields, loro_fields};
+        use crate::query::document_ops::field_rules::PreparedFields;
         use nodedb_types::value::Value;
 
-        let mut crdt = self.crdt.lock_or_recover();
-        let mutation_id = if delete {
-            crdt.delete(collection, document_id)
-                .map_err(NodeDbError::storage)?
-        } else {
-            // Origin writes a row post-image as standard msgpack, not the
-            // tagged zerompk `Value` encoding.
-            let value = nodedb_types::value_from_msgpack(payload).map_err(|e| {
+        // Origin writes a row post-image as a native tagged object, or as a
+        // plain msgpack map. Either keeps every field's type.
+        let mut named = remote_intervals::RowIntervals::new();
+        let fields = if let RemoteRow::Upsert {
+            payload,
+            valid_from_ms,
+            valid_until_ms,
+        } = row
+        {
+            named.insert(document_id.to_owned(), (valid_from_ms, valid_until_ms));
+            let fields = decode_document_fields(payload).map_err(|e| {
                 NodeDbError::serialization(
                     "msgpack",
-                    format!("row push for '{collection}'/'{document_id}' does not decode: {e}"),
+                    format!("row push for '{collection}'/'{document_id}': {e}"),
                 )
             })?;
-            let Value::Object(fields) = value else {
-                return Err(NodeDbError::serialization(
-                    "msgpack",
-                    format!(
-                        "row push for '{collection}'/'{document_id}' is a {}, not a row map",
-                        value.type_name()
-                    ),
-                ));
-            };
-            let loro_fields: Vec<(&str, loro::LoroValue)> = fields
-                .iter()
-                .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-                .collect();
-            crdt.upsert(collection, document_id, &loro_fields)
-                .map_err(NodeDbError::from)?
+            if collection.starts_with("__edges__") {
+                let text = |name: &str| match fields.get(name) {
+                    Some(Value::String(value)) => Some(value.clone()),
+                    _ => None,
+                };
+                if let (Some(src), Some(label), Some(dst)) =
+                    (text("src"), text("label"), text("dst"))
+                {
+                    check_remote_edge_key(collection, document_id, &(src, label, dst))?;
+                }
+            }
+            // Origin already judged the row against its declared fields.
+            Some(PreparedFields::derived(fields))
+        } else {
+            None
         };
-        crdt.drop_pending(mutation_id);
+        let loro_fields = fields.as_ref().map(loro_fields).transpose()?;
+        let write = match &loro_fields {
+            Some(fields) => CrdtUnitWrite::Upsert(fields),
+            None => CrdtUnitWrite::Delete,
+        };
 
-        drop(crdt);
-
-        // Keep the text index on the row as it now stands. The row came from
-        // Origin, so nothing is staged back to it.
-        self.reindex_documents_local(collection, [document_id])?;
-        Ok(())
+        let mut history = HistoryWrite::begin(&self.query_engine, permit, collection).await?;
+        let prior_edge = {
+            let mut crdt = self.crdt.lock_or_recover();
+            let prior_edge = remote_edge_prior(&crdt, collection, document_id);
+            history.apply_remote(&mut crdt, collection, &[(document_id, write)])?;
+            prior_edge
+        };
+        // The row came from Origin, so nothing is staged back to it. The CSR
+        // takes its edge as the batch's last publication step.
+        let edges = self.edge_unit_handles();
+        let (refresh, outcome) = edges.remote_edge_publication(
+            edges.remote_edge_row(collection, document_id, prior_edge),
+            edge_gate,
+        );
+        history
+            .record_remote_then(&self.query_engine, collection, &named, refresh)
+            .await?;
+        Ok(outcome.into_result()?)
     }
 
-    /// Reject a specific delta (rollback optimistic local state).
-    pub fn reject_delta(&self, mutation_id: u64) -> NodeDbResult<()> {
-        let guard = self
-            .fts_state
-            .try_admit_mutation("reject_delta")
-            .map_err(NodeDbError::from)?;
-        let result = (|| {
-            let mut crdt = self.crdt.lock_or_recover();
-            let rejected = crdt.reject_delta(mutation_id);
-            drop(crdt);
-            if let Some(delta) = rejected {
-                self.reindex_documents_local(&delta.collection, [delta.document_id.as_str()])?;
-            }
-            Ok(())
-        })();
+    /// Reject a specific delta, rolling its row back to the state before it.
+    ///
+    /// The rollback, the row's history version and its derived index entries
+    /// commit in one storage batch, and the delta then leaves the pending
+    /// queue. A failed commit leaves the row and the queue unchanged. An id
+    /// no pending delta has changes nothing.
+    pub async fn reject_delta(&self, mutation_id: u64) -> NodeDbResult<()> {
+        let guard = self.fts_state.admit_mutation().await?;
+        let result = crate::query::document_ops::reject_rollback::roll_back_rejected(
+            &self.query_engine,
+            guard.permit(),
+            mutation_id,
+        )
+        .await
+        .map(|_| ())
+        .map_err(NodeDbError::from);
         guard.finish(result)
     }
 
@@ -198,9 +291,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// pending deltas, and receives shape updates, reconnecting on its own.
     ///
     /// Returns immediately — the sync runs in the background. Returns `None`
-    /// when sync is already running on this database: a second loop would
-    /// push the same deltas twice, and the first would no longer be the one
-    /// [`stop_sync`](Self::stop_sync) stops.
+    /// when sync is already running on this database. A second loop pushes
+    /// the same deltas twice, and [`stop_sync`](Self::stop_sync) stops only
+    /// one of the two.
+    ///
+    /// A read-only database refuses with [`LiteError::ReadOnly`]: sync
+    /// applies Origin's writes to the store.
+    ///
+    /// [`LiteError::ReadOnly`]: crate::LiteError::ReadOnly
     ///
     /// The task is registered with the database, so `stop_sync` and
     /// [`shutdown`](Self::shutdown) both stop it.
@@ -210,29 +308,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub fn start_sync(
         self: &Arc<Self>,
         config: crate::sync::SyncConfig,
-    ) -> Option<Arc<crate::sync::SyncClient>> {
-        if self.tasks.has(crate::tasks::TaskKind::Sync) {
-            return None;
-        }
+    ) -> NodeDbResult<Option<Arc<crate::sync::SyncClient>>> {
+        self.require_writable("start_sync")?;
 
         let client = Arc::new(crate::sync::SyncClient::new(config));
         let delegate: Arc<dyn crate::sync::SyncDelegate> = Arc::clone(self) as _;
         let client_clone = Arc::clone(&client);
-        let (stop_tx, mut stop) = crate::tasks::TaskRegistry::signal();
-        let handle = crate::runtime::spawn(async move {
-            // `run_sync_loop` reconnects forever and has no exit of its own,
-            // so the stop signal is what ends it. Racing the two cancels the
-            // loop at its current await point, which is why the transport
-            // aborts its own children on drop rather than relying on the
-            // normal return path.
-            tokio::select! {
-                _ = crate::sync::run_sync_loop(client_clone, delegate) => {}
-                _ = stop.stopped() => {}
-            }
-        });
-        self.tasks
-            .track(crate::tasks::TaskKind::Sync, stop_tx, handle);
-        Some(client)
+        let started = self
+            .tasks
+            .start_unique(crate::tasks::TaskKind::Sync, move |mut stop| {
+                crate::runtime::spawn(async move {
+                    // `run_sync_loop` reconnects forever and has no exit of its
+                    // own, so the stop signal is what ends it. Racing the two
+                    // cancels the loop at its current await point, which is
+                    // why the transport aborts its own children on drop rather
+                    // than relying on the normal return path.
+                    tokio::select! {
+                        _ = crate::sync::run_sync_loop(client_clone, delegate) => {}
+                        _ = stop.stopped() => {}
+                    }
+                })
+            });
+        Ok(started.then_some(client))
     }
 
     /// Stop background sync, leaving the database open and usable.
@@ -245,57 +342,5 @@ impl<S: StorageEngine> NodeDbLite<S> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
     pub async fn stop_sync(&self) -> bool {
         self.tasks.stop(crate::tasks::TaskKind::Sync).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use nodedb_types::value::Value;
-
-    use crate::storage::pagedb_storage::PagedbStorageMem;
-
-    use super::*;
-
-    async fn open_db() -> Arc<NodeDbLite<PagedbStorageMem>> {
-        let storage = PagedbStorageMem::open_in_memory()
-            .await
-            .expect("open in-memory storage");
-        NodeDbLite::open(storage).await.expect("open NodeDbLite")
-    }
-
-    #[tokio::test]
-    async fn a_pushed_document_row_lands_in_its_loro_document() {
-        let db = open_db().await;
-        let mut fields = HashMap::new();
-        fields.insert("name".to_string(), Value::String("ada".into()));
-        let row = nodedb_types::value_to_msgpack(&Value::Object(fields)).expect("encode");
-
-        db.apply_remote_row("people", "p1", &row, false)
-            .await
-            .expect("apply row");
-
-        let stored = db.crdt.lock_or_recover().read("people", "p1");
-        let Some(loro::LoroValue::Map(map)) = stored else {
-            panic!("row p1 is not a map: {stored:?}");
-        };
-        assert_eq!(
-            map.get("name"),
-            Some(&loro::LoroValue::String("ada".to_string().into()))
-        );
-        assert!(db.pending_crdt_deltas().expect("pending").is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_pushed_document_payload_that_is_not_a_row_map_is_refused() {
-        let db = open_db().await;
-        let scalar = nodedb_types::value_to_msgpack(&Value::Integer(1)).expect("encode");
-
-        let err = db
-            .apply_remote_row("people", "p1", &scalar, false)
-            .await
-            .expect_err("a scalar is not a row");
-        assert!(err.message().contains("not a row map"), "{err}");
     }
 }

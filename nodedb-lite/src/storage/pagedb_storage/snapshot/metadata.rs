@@ -5,8 +5,10 @@
 use std::io::Read;
 use std::path::Path;
 
+use zeroize::Zeroizing;
+
 use crate::error::LiteError;
-use crate::storage::encryption::{Encryption, derive_key, load_or_create_salt};
+use crate::storage::encryption::{Encryption, SaltSource, derive_key, load_salt};
 
 pub(super) const METADATA_FILE: &str = "lite-snapshot.msgpack";
 const MAX_METADATA_BYTES: u64 = 1024;
@@ -30,9 +32,13 @@ pub(crate) struct SnapshotDescriptor {
 }
 
 impl SnapshotDescriptor {
-    pub(crate) fn from_native(encryption: &Encryption, path: &Path) -> Result<Self, LiteError> {
+    pub(crate) fn from_native(
+        encryption: &Encryption,
+        path: &Path,
+        source: SaltSource,
+    ) -> Result<Self, LiteError> {
         let salt = match encryption {
-            Encryption::Passphrase { .. } => load_or_create_salt(path)?,
+            Encryption::Passphrase { .. } => load_salt(path, source)?,
             _ => [0; 16],
         };
         Ok(Self::with_salt(encryption, salt))
@@ -100,10 +106,13 @@ impl SnapshotDescriptor {
         Ok(descriptor)
     }
 
-    pub(super) fn source_key(&self, encryption: &Encryption) -> Result<[u8; 32], LiteError> {
+    pub(super) fn source_key(
+        &self,
+        encryption: &Encryption,
+    ) -> Result<Zeroizing<[u8; 32]>, LiteError> {
         match (self.mode, encryption) {
-            (EncryptionMode::Plaintext, Encryption::Plaintext) => Ok([0; 32]),
-            (EncryptionMode::RawKey, Encryption::RawKey(key)) => Ok(*key),
+            (EncryptionMode::Plaintext, Encryption::Plaintext) => Ok(Zeroizing::new([0; 32])),
+            (EncryptionMode::RawKey, Encryption::RawKey(key)) => Ok(Zeroizing::new(*key)),
             (
                 EncryptionMode::Passphrase,
                 Encryption::Passphrase {

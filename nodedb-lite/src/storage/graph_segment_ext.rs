@@ -15,6 +15,7 @@
 //! Only compiled on non-WASM targets.  WASM stays on the KV blob path.
 
 use crate::error::LiteError;
+use crate::storage::pinned_read::PinnedRead;
 
 /// Extension trait: write, open, and delete CSR adjacency segments backed
 /// by pagedb encrypted segment files.
@@ -44,6 +45,16 @@ pub trait GraphSegmentExt: Send + Sync {
     ///
     /// Returns `None` if no segment exists under `graph/csr/{collection}`.
     async fn open_graph_segment(&self, collection: &str) -> Result<Option<Box<[u8]>>, LiteError>;
+
+    /// Open a CSR graph segment through `pin`.
+    async fn open_graph_segment_in(
+        &self,
+        pin: &PinnedRead,
+        collection: &str,
+    ) -> Result<Option<Box<[u8]>>, LiteError> {
+        pin.require_unpinned()?;
+        self.open_graph_segment(collection).await
+    }
 
     /// Delete the CSR segment for `collection`.
     ///

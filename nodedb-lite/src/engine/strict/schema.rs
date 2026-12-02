@@ -80,7 +80,14 @@ impl<S: StorageEngine> StrictEngine<S> {
             });
         }
         guard.insert(name.to_string(), new_state);
+        self.bump_structural(name);
         Ok(())
+    }
+
+    fn bump_structural(&self, name: &str) {
+        if let Some(text) = self.text.get() {
+            text.commits.snapshots.bump_structural(name);
+        }
     }
 
     /// Drop a strict collection and all its rows. Its indexes stay: the
@@ -89,7 +96,9 @@ impl<S: StorageEngine> StrictEngine<S> {
     pub async fn drop_collection(&self, name: &str) -> Result<(), LiteError> {
         let ops = self.drop_ops(name).await?;
         self.storage.batch_write(&ops).await?;
-        self.forget_collection(name)
+        self.forget_collection(name)?;
+        self.bump_structural(name);
+        Ok(())
     }
 
     /// The storage writes that drop `name`: its rows, its schema, and its
@@ -108,11 +117,8 @@ impl<S: StorageEngine> StrictEngine<S> {
         };
 
         // Delete every row (lock dropped).
-        let prefix = format!("{name}:");
-        let rows = self
-            .storage
-            .scan_prefix(Namespace::Strict, prefix.as_bytes())
-            .await?;
+        let prefix = super::key::collection_prefix(name);
+        let rows = self.storage.scan_prefix(Namespace::Strict, &prefix).await?;
         let mut ops: Vec<WriteOp> = rows
             .into_iter()
             .map(|(key, _)| WriteOp::Delete {
@@ -120,6 +126,17 @@ impl<S: StorageEngine> StrictEngine<S> {
                 key,
             })
             .collect();
+
+        for (key, _) in self
+            .storage
+            .scan_prefix(Namespace::StrictHistory, &prefix)
+            .await?
+        {
+            ops.push(WriteOp::Delete {
+                ns: Namespace::StrictHistory,
+                key,
+            });
+        }
 
         // Delete schema meta.
         let meta_key = format!("{META_STRICT_SCHEMA_PREFIX}{name}");
@@ -199,6 +216,7 @@ impl<S: StorageEngine> StrictEngine<S> {
         let old_col_count = new_schema.columns.len();
         new_schema.columns.push(column);
         new_schema.version = new_schema.version.saturating_add(1);
+        crate::query::generated_columns::GeneratedColumns::from_columns(&new_schema.columns)?;
 
         // Build the new CollectionState with version_column_counts carrying
         // history forward.
@@ -230,6 +248,8 @@ impl<S: StorageEngine> StrictEngine<S> {
             .write()
             .map_err(|_| LiteError::LockPoisoned)?;
         guard.insert(name.to_string(), Arc::new(new_state));
+        drop(guard);
+        self.bump_structural(name);
 
         Ok(())
     }
@@ -266,10 +286,10 @@ impl<S: StorageEngine> StrictEngine<S> {
             return Ok(0); // No schema evolution — nothing to compact.
         }
 
-        let prefix = format!("{name}:");
+        let prefix = super::key::collection_prefix(name);
         let entries = self
             .storage
-            .scan_prefix(nodedb_types::Namespace::Strict, prefix.as_bytes())
+            .scan_prefix(nodedb_types::Namespace::Strict, &prefix)
             .await?;
 
         let mut rewritten = 0usize;
@@ -309,6 +329,9 @@ impl<S: StorageEngine> StrictEngine<S> {
             }
         }
 
+        if rewritten > 0 {
+            self.bump_structural(name);
+        }
         Ok(rewritten)
     }
 }

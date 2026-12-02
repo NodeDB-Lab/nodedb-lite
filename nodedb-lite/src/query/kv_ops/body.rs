@@ -68,25 +68,33 @@ pub(crate) fn kv_body_error(e: KvBodyError) -> LiteError {
 }
 
 /// Encode `fields` as a map body.
+#[cfg(test)]
 pub(crate) fn encode_kv_map(fields: HashMap<String, Value>) -> Result<Vec<u8>, LiteError> {
     encode_kv_body(fields, KvBodyShape::Map)
 }
 
-/// The typed columns of the map body `body`, or `None` for a raw body.
+/// The typed columns of a map or native body `body`, or `None` for a raw
+/// body.
 ///
-/// A map-shaped body that does not decode to a map is a `Serialization`
+/// A typed body that does not decode to an object is a `Serialization`
 /// error.
 pub(crate) fn decode_kv_map(body: &[u8]) -> Result<Option<HashMap<String, Value>>, LiteError> {
     if kv_body_shape(body) == KvBodyShape::Raw {
         return Ok(None);
     }
-    match nodedb_types::value_from_msgpack(body) {
-        Ok(Value::Object(columns)) => Ok(Some(columns)),
+    decode_kv_object(body, "KV body").map(Some)
+}
+
+/// The fields of `bytes`, a plain map or a native tagged object. `what`
+/// names the bytes in an error.
+fn decode_kv_object(bytes: &[u8], what: &str) -> Result<HashMap<String, Value>, LiteError> {
+    match nodedb_types::decode_object(bytes) {
+        Ok(Value::Object(columns)) => Ok(columns),
         Ok(other) => Err(LiteError::Serialization {
-            detail: format!("KV body is a {}, not a row map", other.type_name()),
+            detail: format!("{what} is a {}, not a row map", other.type_name()),
         }),
         Err(e) => Err(LiteError::Serialization {
-            detail: format!("KV body does not decode: {e}"),
+            detail: format!("{what} does not decode: {e}"),
         }),
     }
 }
@@ -96,18 +104,17 @@ pub(crate) fn decode_kv_map(body: &[u8]) -> Result<Option<HashMap<String, Value>
 /// This is Origin's read shaping, `kv_row_msgpack`, decoded:
 /// - `key` is the key as text;
 /// - a raw body is a `value` column holding its text;
-/// - a map body contributes its typed columns.
+/// - a map or native body contributes its typed columns.
 pub(crate) fn kv_read_row(key: &[u8], body: &[u8]) -> Result<HashMap<String, Value>, LiteError> {
-    let row = kv_row_msgpack(&String::from_utf8_lossy(key), body);
-    match nodedb_types::value_from_msgpack(&row) {
-        Ok(Value::Object(columns)) => Ok(columns),
-        Ok(other) => Err(LiteError::Serialization {
-            detail: format!("KV read row is a {}, not a row map", other.type_name()),
-        }),
-        Err(e) => Err(LiteError::Serialization {
-            detail: format!("KV read row does not decode: {e}"),
-        }),
-    }
+    let row = kv_row_msgpack(&String::from_utf8_lossy(key), body).map_err(kv_body_error)?;
+    decode_kv_object(&row, "KV read row")
+}
+
+/// The `{key, value…}` row Origin presents for the stored body `body` at
+/// `key`, as MessagePack. A native body stays native.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn kv_row_bytes(key: &[u8], body: &[u8]) -> Result<Vec<u8>, LiteError> {
+    kv_row_msgpack(&String::from_utf8_lossy(key), body).map_err(kv_body_error)
 }
 
 /// The body a local write stores for the `{key, value…}` row Origin sends
@@ -128,7 +135,7 @@ mod tests {
 
     #[test]
     fn a_raw_row_stores_the_raw_value() {
-        let row = kv_row_msgpack("k1", b"v1");
+        let row = kv_row_msgpack("k1", b"v1").expect("row");
         assert_eq!(kv_body_from_row("k1", &row).expect("body"), b"v1".to_vec());
     }
 
@@ -138,11 +145,42 @@ mod tests {
         fields.insert("n".to_string(), Value::Integer(7));
         let origin_body =
             row_to_kv_body(&Value::Object(fields.clone()), KvBodyShape::Map).expect("origin body");
-        let row = kv_row_msgpack("k2", &origin_body);
+        let row = kv_row_msgpack("k2", &origin_body).expect("row");
 
         let stored = kv_body_from_row("k2", &row).expect("body");
         assert_eq!(stored, origin_body, "Lite stores Origin's exact bytes");
         assert_eq!(decode_kv_map(&stored).expect("decode"), Some(fields));
+    }
+
+    #[test]
+    fn a_native_row_keeps_its_types_and_its_shape() {
+        let fields = HashMap::from([
+            (
+                "amount".to_string(),
+                Value::Decimal("5.25".parse().expect("decimal")),
+            ),
+            (
+                "ref".to_string(),
+                Value::Uuid("550e8400-e29b-41d4-a716-446655440000".into()),
+            ),
+        ]);
+        let origin_body = row_to_kv_body(&Value::Object(fields.clone()), KvBodyShape::Native)
+            .expect("origin body");
+        let row = kv_row_msgpack("k3", &origin_body).expect("row");
+
+        let stored = kv_body_from_row("k3", &row).expect("body");
+        assert_eq!(
+            stored, origin_body,
+            "Lite stores Origin's exact native bytes"
+        );
+        assert_eq!(kv_body_shape(&stored), KvBodyShape::Native);
+        assert_eq!(
+            decode_kv_map(&stored).expect("decode"),
+            Some(fields.clone())
+        );
+        let read = kv_read_row(b"k3", &stored).expect("read row");
+        assert_eq!(read.get("amount"), fields.get("amount"));
+        assert_eq!(read.get("key"), Some(&Value::String("k3".into())));
     }
 
     #[test]

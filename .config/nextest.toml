@@ -54,6 +54,9 @@ binary(/concurrency/)
 | binary(/sync_load/)
 | binary(/sql_parity/)
 | binary(/definition_sync_interop/)
+| binary(/auto_compact/)
+| binary(/vector_compaction/)
+| binary(/vector_id_map_persistence/)
 '''
 test-group = 'heavy'
 threads-required = 'num-test-threads'

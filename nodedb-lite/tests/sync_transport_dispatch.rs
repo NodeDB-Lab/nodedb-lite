@@ -23,7 +23,7 @@ use nodedb_types::sync::wire::SyncMessageType;
 pub mod common;
 
 use common::mock_delegate::MockDelegate;
-use common::ws_origin::{MockOrigin, await_until, collect_frames_for, send_frame};
+use common::ws_origin::{MockOrigin, await_until, collect_frames_for, next_data_frame, send_frame};
 
 /// Window for observing outbound traffic. The push loop ticks every 100ms, so
 /// this covers several ticks — enough for a missing per-session dedup to show
@@ -265,6 +265,7 @@ async fn dispatch_shape_delta_imports() {
         document_id: "o1".into(),
         operation: "INSERT".into(),
         delta: vec![1, 2, 3],
+        row_intervals: Vec::new(),
         lsn: 50,
     };
     send_frame(&mut ws, SyncMessageType::ShapeDelta, &delta).await;
@@ -285,6 +286,175 @@ async fn dispatch_shape_delta_imports() {
             .expect("subscription still present")
             .last_lsn,
         50
+    );
+}
+
+/// A `ShapeDelta` the delegate fails to import is not acknowledged: the
+/// shape's LSN stays put. The client asks Origin to resync the collection.
+#[tokio::test]
+async fn failed_shape_delta_import_requests_a_collection_resync() {
+    let origin = MockOrigin::bind().await;
+    let client = make_client(&origin);
+    let mock = Arc::new(MockDelegate::new());
+    mock.refuse_imports();
+    {
+        let mut shapes = client.shapes().lock().await;
+        shapes.subscribe(nodedb_types::sync::shape::ShapeDefinition {
+            shape_id: "s1".into(),
+            tenant_id: 1,
+            shape_type: nodedb_types::sync::shape::ShapeType::Document {
+                collection: "orders".into(),
+                predicate: Vec::new(),
+            },
+            description: "test".into(),
+            field_filter: vec![],
+        });
+    }
+
+    let _guard = spawn_loop(&client, &mock);
+
+    let mut ws = origin.accept_handshaked().await;
+    let delta = nodedb_types::sync::wire::ShapeDeltaMsg {
+        shape_id: "s1".into(),
+        collection: "orders".into(),
+        document_id: "o1".into(),
+        operation: "INSERT".into(),
+        delta: vec![1, 2, 3],
+        row_intervals: Vec::new(),
+        lsn: 50,
+    };
+    send_frame(&mut ws, SyncMessageType::ShapeDelta, &delta).await;
+
+    let mut resync = None;
+    for _ in 0..16 {
+        let frame = next_data_frame(&mut ws).await.expect("a client frame");
+        if frame.msg_type == SyncMessageType::ResyncRequest {
+            resync = Some(frame);
+            break;
+        }
+    }
+    let request: nodedb_types::sync::wire::ResyncRequestMsg = resync
+        .expect("a ResyncRequest after the failed import")
+        .decode_body()
+        .expect("resync body");
+    assert_eq!(request.collection, "orders");
+    assert_eq!(request.shape_id, "s1");
+    assert_eq!(request.from_mutation_id, 0, "the whole collection resyncs");
+    assert!(mock.imported().is_empty());
+
+    let shapes = client.shapes().lock().await;
+    assert_ne!(
+        shapes
+            .get("s1")
+            .expect("subscription still present")
+            .last_lsn,
+        50,
+        "a delta that failed to import must not be acknowledged"
+    );
+}
+
+/// A `ShapeSnapshot` for a held document shape reaches the delegate as the
+/// rows it carries, to replace the shape's rows. A snapshot for a shape with
+/// no row set of a collection (a vector shape) applies no row.
+#[tokio::test]
+async fn dispatch_shape_snapshot_applies_its_rows() {
+    let origin = MockOrigin::bind().await;
+    let client = make_client(&origin);
+    let mock = Arc::new(MockDelegate::new());
+    {
+        let mut shapes = client.shapes().lock().await;
+        shapes.subscribe(nodedb_types::sync::shape::ShapeDefinition {
+            shape_id: "docs".into(),
+            tenant_id: 1,
+            shape_type: nodedb_types::sync::shape::ShapeType::Document {
+                collection: "orders".into(),
+                predicate: Vec::new(),
+            },
+            description: "test".into(),
+            field_filter: vec![],
+        });
+        shapes.subscribe(nodedb_types::sync::shape::ShapeDefinition {
+            shape_id: "vectors".into(),
+            tenant_id: 1,
+            shape_type: nodedb_types::sync::shape::ShapeType::Vector {
+                collection: "orders".into(),
+                field_name: None,
+            },
+            description: "test".into(),
+            field_filter: vec![],
+        });
+    }
+    let _guard = spawn_loop(&client, &mock);
+    let mut ws = origin.accept_handshaked().await;
+
+    let rows = nodedb_types::json_to_msgpack(&serde_json::json!([
+        {"id": "o1", "data": {"status": "open"}, "valid_from_ms": 100, "valid_until_ms": 200},
+        {"id": "o2", "data": {"status": "open"}, "valid_from_ms": 100, "valid_until_ms": 200},
+    ]))
+    .expect("encode snapshot rows");
+    for (shape_id, data) in [("vectors", b"orders".to_vec()), ("docs", rows)] {
+        let snapshot = nodedb_types::sync::wire::ShapeSnapshotMsg {
+            shape_id: shape_id.into(),
+            data,
+            snapshot_lsn: 10,
+            doc_count: 2,
+        };
+        send_frame(&mut ws, SyncMessageType::ShapeSnapshot, &snapshot).await;
+    }
+
+    let recorded = mock.as_ref();
+    await_until(
+        move || async move { !recorded.snapshots().is_empty() },
+        "a ShapeSnapshot to be applied",
+    )
+    .await;
+    assert_eq!(
+        mock.snapshots(),
+        vec![(
+            "orders".to_string(),
+            vec!["o1".to_string(), "o2".to_string()]
+        )],
+        "only the document shape's snapshot applies rows"
+    );
+}
+
+/// A `CollectionResync` replaces the whole collection: its rows reach the
+/// delegate with a scope that speaks for every row of the collection.
+#[tokio::test]
+async fn dispatch_collection_resync_replaces_the_collection() {
+    let origin = MockOrigin::bind().await;
+    let client = make_client(&origin);
+    let mock = Arc::new(MockDelegate::new());
+    let _guard = spawn_loop(&client, &mock);
+    let mut ws = origin.accept_handshaked().await;
+
+    let rows = nodedb_types::json_to_msgpack(&serde_json::json!([
+        {"id": "o1", "data": {"status": "open"}, "valid_from_ms": 100, "valid_until_ms": 200},
+    ]))
+    .expect("encode resync rows");
+    let resync = nodedb_types::sync::wire::CollectionResyncMsg {
+        collection: "orders".into(),
+        shape_ids: vec!["open".into(), "all".into()],
+        data: rows,
+        snapshot_lsn: 42,
+        doc_count: 1,
+    };
+    send_frame(&mut ws, SyncMessageType::CollectionResync, &resync).await;
+
+    let recorded = mock.as_ref();
+    await_until(
+        move || async move { !recorded.snapshots().is_empty() },
+        "a CollectionResync to be applied",
+    )
+    .await;
+    assert_eq!(
+        mock.snapshots(),
+        vec![("orders".to_string(), vec!["o1".to_string()])]
+    );
+    assert_eq!(
+        mock.snapshot_scopes(),
+        vec![nodedb_lite::sync::shape_snapshot::ShapeRowScope::whole_collection()],
+        "a collection resync speaks for every row of the collection"
     );
 }
 
@@ -334,8 +504,9 @@ async fn dispatch_collection_schema() {
             primary: nodedb_types::PrimaryEngine::Document,
             vector_primary: None,
             partition_strategy: nodedb_types::PartitionStrategy::default(),
-            declared_primary_key: None,
+            declared_primary_key: Vec::new(),
             descriptor_version: 1,
+            added_columns: Vec::new(),
         },
         creation_hlc: nodedb_types::hlc::Hlc::new(1, 0),
     };
@@ -367,6 +538,8 @@ async fn dispatch_row_push_applies_the_row() {
         document_id: "o-1".into(),
         payload: vec![0x80], // empty msgpack map
         op: nodedb_types::sync::wire::RowOp::Upsert,
+        valid_from_ms: i64::MIN,
+        valid_until_ms: i64::MAX,
         lsn: 7,
         peer_id: 1,
         sequence: 3,
@@ -406,6 +579,8 @@ async fn dispatch_row_push_carries_delete_explicitly() {
         document_id: "o-2".into(),
         payload: Vec::new(),
         op: nodedb_types::sync::wire::RowOp::Delete,
+        valid_from_ms: i64::MIN,
+        valid_until_ms: i64::MAX,
         lsn: 8,
         peer_id: 1,
         sequence: 4,
@@ -426,7 +601,7 @@ async fn dispatch_row_push_carries_delete_explicitly() {
 
 /// A `CollectionSchema` (0x13) frame for a collection must be sent before the
 /// first `DeltaPush` frame for that collection, and later push ticks must NOT
-/// re-announce it (per-session dedup via `announced_collections`).
+/// re-announce it (per-session dedup via the announce tracker).
 #[tokio::test]
 async fn collection_schema_announced_before_first_delta_and_deduped() {
     let origin = MockOrigin::bind().await;
@@ -444,6 +619,8 @@ async fn collection_schema_announced_before_first_delta_and_deduped() {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
+            type_guards: Vec::new(),
         },
     );
     // Never acknowledged, so the collection still has pending work on every
@@ -454,27 +631,41 @@ async fn collection_schema_announced_before_first_delta_and_deduped() {
         document_id: "d1".to_string(),
         delta_bytes: vec![9, 9, 9],
         seq: 0,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        history_ordinal: None,
     }]);
 
     let _guard = spawn_loop(&client, &mock);
 
     let mut ws = origin.accept_handshaked().await;
-    let frames = collect_frames_for(&mut ws, PUSH_OBSERVATION_WINDOW).await;
+    let announce = next_data_frame(&mut ws).await.expect("the announce");
+    assert_eq!(announce.msg_type, SyncMessageType::CollectionSchema);
+    // Origin answers every announce with the collection's incarnation. The
+    // delta waits for that answer.
+    let mut answer: nodedb_types::sync::wire::CollectionSchemaSyncMsg =
+        announce.decode_body().expect("announce body");
+    answer.creation_hlc = nodedb_types::hlc::Hlc::new(4_000, 0);
+    send_frame(&mut ws, SyncMessageType::CollectionSchema, &answer).await;
+
+    let frames: Vec<_> = collect_frames_for(&mut ws, PUSH_OBSERVATION_WINDOW)
+        .await
+        .into_iter()
+        .filter(|f| f.msg_type != SyncMessageType::PingPong)
+        .collect();
+    let first = frames.first().expect("a delta frame after the answer");
+    assert_eq!(first.msg_type, SyncMessageType::DeltaPush);
+    let push: nodedb_types::sync::wire::DeltaPushMsg = first.decode_body().expect("push body");
+    assert_eq!(
+        push.collection_incarnation,
+        nodedb_types::hlc::Hlc::new(4_000, 0)
+    );
 
     assert!(
-        frames.len() >= 2,
-        "expected at least a schema frame followed by a delta frame, got {}",
-        frames.len()
-    );
-    assert_eq!(frames[0].msg_type, SyncMessageType::CollectionSchema);
-    assert_eq!(frames[1].msg_type, SyncMessageType::DeltaPush);
-
-    let schema_count = frames
-        .iter()
-        .filter(|f| f.msg_type == SyncMessageType::CollectionSchema)
-        .count();
-    assert_eq!(
-        schema_count, 1,
+        frames
+            .iter()
+            .all(|f| f.msg_type != SyncMessageType::CollectionSchema),
         "collection must be announced only once per session"
     );
 }

@@ -6,15 +6,14 @@
 
 use super::helpers::{minimal_hs, raw_connect, recv_ack, send_hs};
 use crate::common::origin::OriginServer;
-use nodedb_types::sync::wire::HandshakeMsg;
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
+use nodedb_types::sync::wire::{HandshakeMsg, SYNC_WIRE_VERSION};
 
-/// §8.2a — WIRE_FORMAT_VERSION == 1 and is accepted by Origin.
+/// §8.2a — SYNC_WIRE_VERSION == 1 and is accepted by Origin.
 ///
-/// The constant is deliberately pinned at 1 until 1.0 with
-/// `MIN_WIRE_FORMAT_VERSION == WIRE_FORMAT_VERSION`, so mixed-version peers
-/// cannot form. If Origin bumps its constant without updating Lite (or vice
-/// versa), this test fails with a message pointing at the constant.
+/// The constant is pinned at 1 until 1.0, and Origin accepts only its own
+/// value, so mixed-version peers cannot form. If Origin bumps its constant
+/// without updating Lite (or vice versa), this test fails with a message
+/// pointing at the constant.
 #[tokio::test]
 async fn exact_wire_version_1_is_accepted() {
     let Some(_server) = OriginServer::try_spawn() else {
@@ -24,12 +23,13 @@ async fn exact_wire_version_1_is_accepted() {
     let mut ws = raw_connect(_server.ws_url).await;
 
     assert_eq!(
-        WIRE_FORMAT_VERSION, 1,
-        "Lite WIRE_FORMAT_VERSION drifted from 1; update this test and the protocol doc"
+        SYNC_WIRE_VERSION, 1,
+        "Lite SYNC_WIRE_VERSION drifted from 1; update this test and the protocol doc"
     );
 
     let hs = HandshakeMsg {
         wire_version: 1,
+        last_server_watermark: 0,
         ..minimal_hs()
     };
     send_hs(&mut ws, &hs).await;
@@ -57,6 +57,7 @@ async fn wire_version_zero_is_rejected() {
 
     let hs = HandshakeMsg {
         wire_version: 0,
+        last_server_watermark: 0,
         ..minimal_hs()
     };
     send_hs(&mut ws, &hs).await;
@@ -77,7 +78,7 @@ async fn wire_version_zero_is_rejected() {
 
 /// §8.2c — Wire version 6 (above the pinned ceiling) must be rejected.
 ///
-/// `MIN_WIRE_FORMAT_VERSION == WIRE_FORMAT_VERSION == 1`, so the accepted set
+/// Origin accepts only `SYNC_WIRE_VERSION == 1`, so the accepted set
 /// is the single value 1 — anything above it is as incompatible as anything
 /// below it. A peer claiming 6 is either a future build or a spoof; either way
 /// the session must not form.
@@ -91,6 +92,7 @@ async fn wire_version_6_is_rejected() {
 
     let hs = HandshakeMsg {
         wire_version: 6,
+        last_server_watermark: 0,
         ..minimal_hs()
     };
     send_hs(&mut ws, &hs).await;
@@ -146,6 +148,7 @@ async fn ack_shape_on_rejection() {
 
     let hs = HandshakeMsg {
         wire_version: 0,
+        last_server_watermark: 0,
         ..minimal_hs()
     };
     send_hs(&mut ws, &hs).await;

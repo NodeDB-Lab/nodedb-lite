@@ -14,8 +14,8 @@
 //! - `reads_combine` — join/aggregate/union/intersect/except/cte/subquery.
 //! - `ddl`           — create_array/drop_array/alter_array.
 //! - `admin`         — truncate/create_index/drop_index.
-//! - `array`         — insert_array/delete_array/array_slice/array_project/
-//!   array_agg/array_elementwise/array_flush/array_compact.
+//! - `array`         — insert_array/delete_array/array_slice/array_agg/
+//!   array_elementwise/array_flush/array_compact.
 //! - `vector`        — vector_primary_insert/vector_primary_delete/
 //!   vector_primary_update/vector_primary_truncate.
 //! - `kv`            — kv_insert.

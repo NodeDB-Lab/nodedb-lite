@@ -139,9 +139,16 @@ async fn a_transfer_rescores_both_rows() {
     put(engine, "players", "a", &scored(10)).await;
     put(engine, "players", "b", &scored(4)).await;
 
-    kv_transfer(engine, "players", b"a", b"b", "score", 8.0)
-        .await
-        .expect("transfer");
+    kv_transfer(
+        engine,
+        "players",
+        b"a",
+        b"b",
+        "score",
+        nodedb_physical::physical_plan::TransferAmount::Float(8.0),
+    )
+    .await
+    .expect("transfer");
 
     assert_eq!(ranked(engine, "lb").await, ["a", "b"]);
     let score = super::super::kv_sorted_index_score(engine, "lb", b"b")
@@ -327,7 +334,7 @@ async fn an_inbound_sync_put_is_ranked() {
     let engine = &db.query_engine;
     register_asc(engine, "players").await;
 
-    let row = kv_row_msgpack("a", &scored(3));
+    let row = kv_row_msgpack("a", &scored(3)).expect("row");
     db.kv_apply_remote_row("players", "a", &row, false)
         .await
         .expect("apply");

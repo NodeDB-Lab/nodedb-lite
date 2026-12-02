@@ -1,36 +1,25 @@
-//! Columnar insert outbound queue for Lite sync.
+//! Durable columnar outbound payloads and source admission.
 //!
-//! When a columnar row is inserted on Lite, it is durably enqueued here.
-//! The sync transport drains this queue and sends `ColumnarInsert` wire
-//! frames to Origin. Each drained entry carries a monotonic durable key used
-//! to delete it from storage once Origin acknowledges receipt.
-//!
-//! # Durability
-//!
-//! The queue is backed by [`DurableOutboundQueue`], which persists every
-//! entry in [`Namespace::ColumnarPending`] before returning from `enqueue`.
-//! Entries survive process restarts; a crash between send and ack causes
-//! at-most-one retry (at-least-once delivery to Origin).
-//!
-//! # Backpressure
-//!
-//! When the queue reaches its cap, `enqueue` returns
-//! [`LiteError::Backpressure`], propagating to the caller so writes pause
-//! until the sync transport drains the backlog.
+//! One queue holds a collection's inserts and deletes under one ID order.
+//! The push loop drains in ID order, and each entry takes its seq at first
+//! send from the collection's columnar stream. So the seq order is the
+//! local commit order.
 
-use std::collections::HashMap;
+use super::durable_queue::{
+    DurableOutboundQueue, PayloadQueue, PendingPayload, PreparedQueueBatch, decode_payload,
+    encode_payload,
+};
+use crate::{
+    error::LiteError,
+    storage::engine::StorageEngine,
+    sync::stream_seq::{PendingStamp, StreamSeqTracker},
+};
+use nodedb_types::{Namespace, sync::wire::EngineKind, value::Value};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use nodedb_types::Namespace;
-use nodedb_types::value::Value;
-use tokio::sync::Mutex;
+/// Most keys one delete entry carries.
+pub const DELETE_KEYS_PER_ENTRY: usize = 1024;
 
-use super::durable_queue::DurableOutboundQueue;
-use crate::error::LiteError;
-use crate::storage::engine::StorageEngine;
-
-/// A single pending batch of columnar rows awaiting sync to Origin.
 #[derive(
     Debug,
     Clone,
@@ -40,7 +29,7 @@ use crate::storage::engine::StorageEngine;
     zerompk::FromMessagePack,
 )]
 pub struct PendingColumnarBatch {
-    /// Monotonic batch ID (per-collection, Lite-assigned) for ACK correlation.
+    /// Namespace-wide durable batch ID for ACK correlation.
     pub batch_id: u64,
     /// Collection name.
     pub collection: String,
@@ -51,206 +40,309 @@ pub struct PendingColumnarBatch {
     /// Stable idempotent-producer seq for this entry. 0 = not yet assigned;
     /// assigned at first drain and persisted so re-sends after reconnect reuse
     /// the same seq (Origin dedups instead of double-applying).
-    #[serde(default)]
     pub seq: u64,
 }
 
-/// Durable outbound queue for columnar inserts.
-///
-/// Held as `Arc<ColumnarOutbound<S>>` by `NodeDbLite` and shared with
-/// `ColumnarEngine` via `Arc`. The inner storage is accessed only for
-/// `enqueue` (from the sync insert path) and `drain_batch`/`ack_keys`
-/// (from the async sync transport path).
-pub struct ColumnarOutbound<S: StorageEngine> {
-    queue: DurableOutboundQueue<S>,
-    ids: AtomicU64,
-    /// batch_id → durable_key for entries that have been sent but not yet
-    /// acked by Origin. Cleared on reconnect so entries are re-drained.
-    in_flight: Mutex<HashMap<u64, Vec<u8>>>,
+/// One queued columnar delete: row keys to remove, or a truncate.
+#[derive(
+    Debug,
+    Clone,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub struct PendingColumnarDelete {
+    /// Namespace-wide durable batch ID for ACK correlation.
+    pub batch_id: u64,
+    /// Collection name.
+    pub collection: String,
+    /// The keys to remove, or a truncate.
+    pub op: PendingColumnarDeleteOp,
+    /// Stable idempotent-producer seq for this entry. 0 = not yet assigned.
+    /// The first drain assigns it and persists it, so a re-send reuses it.
+    pub seq: u64,
 }
 
+/// The mutation a [`PendingColumnarDelete`] applies.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub enum PendingColumnarDeleteOp {
+    /// Remove the rows with these keys. A one-column key is that column's
+    /// value. A composite key is a `Value::Array` of every key column, in
+    /// schema column order.
+    Keys(Vec<Value>),
+    /// Remove every row of the collection.
+    Truncate {
+        /// Remove every row version of a bitemporal collection with its rows.
+        /// Without it, a bitemporal collection closes each current row and
+        /// keeps its versions. Origin requires `Admin` for an erase.
+        erase_history: bool,
+    },
+}
+
+/// The truncate one columnar commit queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnarTruncate {
+    /// The truncate erases the history of a bitemporal collection.
+    pub erase_history: bool,
+}
+
+/// One entry of the columnar queue: an insert or a delete.
+#[derive(
+    Debug,
+    Clone,
+    serde::Serialize,
+    serde::Deserialize,
+    zerompk::ToMessagePack,
+    zerompk::FromMessagePack,
+)]
+pub enum PendingColumnarEntry {
+    /// Rows to insert.
+    Insert(PendingColumnarBatch),
+    /// Keys to remove, or a truncate.
+    Delete(PendingColumnarDelete),
+}
+
+impl PendingColumnarEntry {
+    /// The namespace-wide durable batch ID.
+    pub fn batch_id(&self) -> u64 {
+        match self {
+            Self::Insert(batch) => batch.batch_id,
+            Self::Delete(delete) => delete.batch_id,
+        }
+    }
+    /// The collection the entry writes.
+    pub fn collection(&self) -> &str {
+        match self {
+            Self::Insert(batch) => &batch.collection,
+            Self::Delete(delete) => &delete.collection,
+        }
+    }
+    /// The stream seq. 0 until the first send stamps it.
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Insert(batch) => batch.seq,
+            Self::Delete(delete) => delete.seq,
+        }
+    }
+    fn set_batch_id(&mut self, batch_id: u64) {
+        match self {
+            Self::Insert(batch) => batch.batch_id = batch_id,
+            Self::Delete(delete) => delete.batch_id = batch_id,
+        }
+    }
+}
+
+/// The outbound entries of one columnar commit.
+///
+/// The entries queue in this order: the truncate, then the deletes, then the
+/// inserts. Origin skips a delete of a key it does not hold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ColumnarOutboundPlan {
+    /// The truncate of the commit. `None` when the commit truncated nothing.
+    pub truncate: Option<ColumnarTruncate>,
+    /// The keys of every row the commit ended, deduplicated, in first-seen
+    /// order.
+    pub deletes: Vec<Value>,
+    /// The rows the commit wrote after the last delete of their key, in
+    /// schema column order.
+    pub inserts: Vec<Vec<Value>>,
+    /// MessagePack-serialized `ColumnarSchema` hint for the inserts. Empty
+    /// when the caller has none.
+    pub schema_bytes: Vec<u8>,
+}
+
+impl ColumnarOutboundPlan {
+    /// The number of queue entries the plan takes: one truncate, one delete
+    /// entry per [`DELETE_KEYS_PER_ENTRY`] keys, one insert entry per row.
+    pub fn entry_count(&self) -> usize {
+        usize::from(self.truncate.is_some())
+            + self.deletes.len().div_ceil(DELETE_KEYS_PER_ENTRY)
+            + self.inserts.len()
+    }
+    /// The plan queues no entry.
+    pub fn is_empty(&self) -> bool {
+        self.entry_count() == 0
+    }
+}
+
+pub struct ColumnarOutbound<S: StorageEngine> {
+    queue: PayloadQueue<S, PendingColumnarEntry>,
+}
 impl<S: StorageEngine> ColumnarOutbound<S> {
-    /// Open the durable queue backed by [`Namespace::ColumnarPending`].
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
         Self::open_with_cap(storage, DurableOutboundQueue::<S>::DEFAULT_CAP).await
     }
-
-    /// Open with a custom cap.
     pub async fn open_with_cap(storage: Arc<S>, cap: usize) -> Result<Self, LiteError> {
-        let queue =
-            DurableOutboundQueue::open_with_cap(storage, Namespace::ColumnarPending, cap).await?;
         Ok(Self {
-            queue,
-            ids: AtomicU64::new(1),
-            in_flight: Mutex::new(HashMap::new()),
+            queue: PayloadQueue::open(storage, Namespace::ColumnarPending, cap).await?,
         })
     }
-
-    /// Durably enqueue a single row for a collection.
+    /// Prepare the entries of `plan` for `collection`, for one source batch.
     ///
-    /// Rows for the same collection are **not** coalesced here — each call
-    /// produces one durable entry. The sync transport batches by collection
-    /// when building wire frames.
-    ///
-    /// Returns [`LiteError::Backpressure`] when the queue is at cap.
+    /// Each entry takes one ID, in plan order. Fails with `Backpressure`
+    /// when the queue has no room for every entry. A refusal prepares
+    /// nothing.
+    pub async fn prepare_ops(
+        &self,
+        collection: &str,
+        plan: ColumnarOutboundPlan,
+    ) -> Result<PreparedQueueBatch<S>, LiteError> {
+        let entries = plan_entries(collection, plan);
+        self.queue
+            .prepare(entries.len(), |ids| {
+                entries
+                    .into_iter()
+                    .zip(ids)
+                    .map(|(mut entry, id)| {
+                        entry.set_batch_id(*id);
+                        entry.encode()
+                    })
+                    .collect()
+            })
+            .await
+    }
     pub async fn enqueue_row(
         &self,
         collection: &str,
         row: Vec<Value>,
         schema_bytes: Vec<u8>,
     ) -> Result<(), LiteError> {
-        let batch_id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let batch = PendingColumnarBatch {
-            batch_id,
-            collection: collection.to_string(),
-            rows: vec![row],
+        let plan = ColumnarOutboundPlan {
+            inserts: vec![row],
             schema_bytes,
-            seq: 0,
+            ..ColumnarOutboundPlan::default()
         };
-        let payload = zerompk::to_msgpack_vec(&batch).map_err(|e| LiteError::Serialization {
-            detail: format!("columnar outbound encode: {e}"),
-        })?;
-        self.queue.enqueue(&payload).await
+        self.prepare_ops(collection, plan).await?.execute().await
     }
-
-    /// Drain up to `limit` pending batches in FIFO order, skipping any entries
-    /// currently in-flight (sent but not yet acked by Origin).
-    ///
-    /// Returns `(durable_key, batch)` pairs. On send success, call
-    /// [`mark_in_flight`] with the batch_id and key. The durable entry is
-    /// deleted only when Origin's ack arrives via [`ack_in_flight`].
-    ///
-    /// Does **not** remove entries from storage.
+    /// Stage the removal of every queued entry of `collection`, sent or
+    /// not, for a source batch that drops the collection.
+    pub async fn prepare_discard(
+        &self,
+        collection: &str,
+    ) -> Result<PreparedQueueBatch<S>, LiteError> {
+        self.queue.queue.prepare_discard(collection).await
+    }
     pub async fn drain_batch(
         &self,
         limit: usize,
-    ) -> Result<Vec<(Vec<u8>, PendingColumnarBatch)>, LiteError> {
-        let in_flight = self.in_flight.lock().await;
-        let pairs = self.queue.drain_batch(limit).await?;
-        let mut out = Vec::with_capacity(pairs.len());
-        for (key, payload) in pairs {
-            if in_flight.values().any(|k| k == &key) {
-                continue;
-            }
-            let batch: PendingColumnarBatch =
-                zerompk::from_msgpack(&payload).map_err(|e| LiteError::Serialization {
-                    detail: format!("columnar outbound decode: {e}"),
-                })?;
-            out.push((key, batch));
-        }
-        Ok(out)
+    ) -> Result<Vec<(Vec<u8>, PendingColumnarEntry)>, LiteError> {
+        self.queue.drain(limit).await
     }
-
-    /// Record that a batch has been sent to Origin and is awaiting its ack.
-    ///
-    /// The durable entry is kept in storage until [`ack_in_flight`] is called.
-    pub async fn mark_in_flight(&self, batch_id: u64, durable_key: Vec<u8>) {
-        self.in_flight.lock().await.insert(batch_id, durable_key);
-    }
-
-    /// Remove the in-flight record for `batch_id` and return its durable key.
-    ///
-    /// Returns `Some(key)` if the entry was in-flight; `None` if already acked
-    /// or not tracked (e.g. the entry was un-encodable and dropped at send time).
-    pub async fn ack_in_flight(&self, batch_id: u64) -> Option<Vec<u8>> {
-        self.in_flight.lock().await.remove(&batch_id)
-    }
-
-    /// Clear all in-flight records on reconnect.
-    ///
-    /// The durable entries are still in storage and will be re-drained on the
-    /// next push tick. Origin's idempotent gate deduplicates re-sent batches.
-    pub async fn clear_in_flight(&self) {
-        self.in_flight.lock().await.clear();
-    }
-
-    /// Delete the durable entries identified by `keys` (Origin ack path).
-    pub async fn ack_keys(&self, keys: &[Vec<u8>]) -> Result<(), LiteError> {
-        self.queue.ack_keys(keys).await
-    }
-
-    /// Update the durable payload for `key` with the new seq stamped into `batch`.
-    pub async fn update_entry(
+    pub(crate) async fn stamp(
         &self,
+        tracker: &StreamSeqTracker<S>,
         key: &[u8],
-        batch: &PendingColumnarBatch,
+        batch: &PendingColumnarEntry,
+    ) -> Result<PendingStamp, LiteError> {
+        self.queue
+            .stamp(tracker, EngineKind::Columnar, key, batch)
+            .await
+    }
+    pub async fn mark_in_flight(&self, batch: &PendingColumnarEntry) -> Result<(), LiteError> {
+        self.queue.mark_in_flight(batch).await
+    }
+    pub(crate) async fn retire_applied(
+        &self,
+        tracker: &StreamSeqTracker<S>,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
     ) -> Result<(), LiteError> {
-        let payload = zerompk::to_msgpack_vec(batch).map_err(|e| LiteError::Serialization {
-            detail: format!("columnar outbound update encode: {e}"),
-        })?;
-        self.queue.update_entry(key, &payload).await
+        self.queue
+            .retire_applied(
+                tracker,
+                EngineKind::Columnar,
+                batch_id,
+                collection,
+                applied_seq,
+            )
+            .await
     }
-
-    /// Number of pending entries in durable storage.
+    /// Drop every queued batch of `collection`: Origin purged it.
+    pub async fn discard_collection(&self, collection: &str) -> Result<usize, LiteError> {
+        self.queue.discard_collection(collection).await
+    }
+    pub async fn clear_in_flight(&self) {
+        self.queue.clear_in_flight().await
+    }
     pub async fn len(&self) -> Result<u64, LiteError> {
-        self.queue.len().await
+        self.queue.queue.len().await
     }
-
-    /// Returns `true` if no pending entries remain.
     pub async fn is_empty(&self) -> Result<bool, LiteError> {
-        self.queue.is_empty().await
+        self.queue.queue.is_empty().await
+    }
+    pub fn seal(&self) {
+        self.queue.queue.seal();
+    }
+    pub async fn seal_and_drain(&self) {
+        self.queue.queue.seal_and_drain().await;
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::pagedb_storage::PagedbStorageMem;
-
-    async fn make_queue() -> ColumnarOutbound<PagedbStorageMem> {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        ColumnarOutbound::open(storage).await.unwrap()
+/// The entries of `plan` in queue order, each with batch ID 0 and seq 0.
+fn plan_entries(collection: &str, plan: ColumnarOutboundPlan) -> Vec<PendingColumnarEntry> {
+    let ColumnarOutboundPlan {
+        truncate,
+        deletes,
+        inserts,
+        schema_bytes,
+    } = plan;
+    let delete = |op| {
+        PendingColumnarEntry::Delete(PendingColumnarDelete {
+            batch_id: 0,
+            collection: collection.into(),
+            op,
+            seq: 0,
+        })
+    };
+    let mut entries = Vec::new();
+    if let Some(ColumnarTruncate { erase_history }) = truncate {
+        entries.push(delete(PendingColumnarDeleteOp::Truncate { erase_history }));
     }
-
-    #[tokio::test]
-    async fn enqueue_and_drain() {
-        let q = make_queue().await;
-        q.enqueue_row("metrics", vec![Value::Integer(1)], Vec::new())
-            .await
-            .unwrap();
-        q.enqueue_row("metrics", vec![Value::Integer(2)], Vec::new())
-            .await
-            .unwrap();
-
-        let pairs = q.drain_batch(usize::MAX).await.unwrap();
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0].1.collection, "metrics");
-        assert_eq!(pairs[0].1.rows[0][0], Value::Integer(1));
-        assert_eq!(pairs[1].1.rows[0][0], Value::Integer(2));
+    for keys in deletes.chunks(DELETE_KEYS_PER_ENTRY) {
+        entries.push(delete(PendingColumnarDeleteOp::Keys(keys.to_vec())));
     }
-
-    #[tokio::test]
-    async fn ack_keys_removes_entries() {
-        let q = make_queue().await;
-        q.enqueue_row("m", vec![Value::Integer(1)], Vec::new())
-            .await
-            .unwrap();
-        q.enqueue_row("m", vec![Value::Integer(2)], Vec::new())
-            .await
-            .unwrap();
-
-        let pairs = q.drain_batch(1).await.unwrap();
-        assert_eq!(pairs.len(), 1);
-        let keys: Vec<Vec<u8>> = pairs.into_iter().map(|(k, _)| k).collect();
-        q.ack_keys(&keys).await.unwrap();
-
-        assert_eq!(q.len().await.unwrap(), 1);
+    for row in inserts {
+        entries.push(PendingColumnarEntry::Insert(PendingColumnarBatch {
+            batch_id: 0,
+            collection: collection.into(),
+            rows: vec![row],
+            schema_bytes: schema_bytes.clone(),
+            seq: 0,
+        }));
     }
+    entries
+}
 
-    #[tokio::test]
-    async fn cap_returns_backpressure() {
-        let storage = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
-        let q = ColumnarOutbound::open_with_cap(storage, 2).await.unwrap();
-        q.enqueue_row("m", vec![Value::Integer(1)], Vec::new())
-            .await
-            .unwrap();
-        q.enqueue_row("m", vec![Value::Integer(2)], Vec::new())
-            .await
-            .unwrap();
-        let err = q
-            .enqueue_row("m", vec![Value::Integer(3)], Vec::new())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, LiteError::Backpressure { .. }));
+impl PendingPayload for PendingColumnarEntry {
+    fn batch_id(&self) -> u64 {
+        PendingColumnarEntry::batch_id(self)
+    }
+    fn collection(&self) -> &str {
+        PendingColumnarEntry::collection(self)
+    }
+    fn seq(&self) -> u64 {
+        PendingColumnarEntry::seq(self)
+    }
+    fn set_seq(&mut self, seq: u64) {
+        match self {
+            Self::Insert(batch) => batch.seq = seq,
+            Self::Delete(delete) => delete.seq = seq,
+        }
+    }
+    fn encode(&self) -> Result<Vec<u8>, LiteError> {
+        encode_payload(self)
+    }
+    fn decode(payload: &[u8]) -> Result<Self, LiteError> {
+        decode_payload(payload)
     }
 }

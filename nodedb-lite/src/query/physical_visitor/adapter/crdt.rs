@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CrdtOp dispatch for the Lite physical visitor.
 
+use std::collections::HashMap;
+
 use nodedb_physical::physical_plan::CrdtOp;
-use nodedb_types::RlsWriteCheck;
+use nodedb_types::{RlsWriteCheck, Value};
 
 use crate::error::LiteError;
 use crate::query::crdt_ops;
@@ -31,20 +33,28 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
 
         CrdtOp::Apply {
             collection,
+            document_id,
             delta,
             mutation_id,
+            valid_time,
             ..
         } => {
             let col = collection.clone();
+            let doc_id = document_id.clone();
             let delta_bytes = delta.clone();
             let mid = *mutation_id;
+            let valid_time = *valid_time;
             Ok(Box::pin(async move {
                 crdt_ops::write::handle_apply_coordinated(
                     engine,
                     permit,
-                    col.as_str(),
-                    &delta_bytes,
-                    mid,
+                    crdt_ops::write::PeerDelta {
+                        collection: col.as_str(),
+                        document_id: &doc_id,
+                        delta: &delta_bytes,
+                        mutation_id: mid,
+                        valid_time,
+                    },
                 )
                 .await
             }))
@@ -71,7 +81,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         // against a per-collection constraint set). Lite has no local
         // validator wiring today — it only uses `nodedb_crdt::validator`'s
         // `Violation`/`Constraint` *types* to interpret Origin-issued
-        // rejections in `reject_delta_with_policy`, not to validate writes
+        // rejections in `decide_reject_with_policy`, not to validate writes
         // itself. Building constraint enforcement locally is a real feature,
         // not a compile fix, so these are unsupported until that lands.
         // `ApplyAuthenticated` carries catalog-owned signing enforcement
@@ -195,14 +205,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             document_id,
             list_path,
             index,
-            fields_json,
+            fields,
             ..
         } => {
             let col = collection.clone();
             let doc_id = document_id.clone();
             let path = list_path.clone();
             let idx = *index;
-            let fields = fields_json.clone();
+            let fields = decode_fields(fields, "list insert", collection.as_str(), document_id)?;
             Ok(Box::pin(async move {
                 crdt_ops::list::handle_list_insert_coordinated(
                     engine,
@@ -271,24 +281,25 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         CrdtOp::DocUpsert {
             collection,
             document_id,
-            fields_json,
+            fields,
             partial,
             verb,
+            valid_time,
             returning,
             rls_filters,
             ..
         } => {
-            // DocUpsert has no rls_write_check slot: only returning and
-            // rls_filters carry a policy here.
+            // The row handler projects RETURNING. This guard retains RLS refusal.
             deny_policy(
                 "CrdtOp::DocUpsert",
-                returning.as_ref(),
+                None,
                 &[rls_filters.as_slice()],
                 &RlsWriteCheck::NoPolicyApplies,
             )?;
+            let valid_time = *valid_time;
             let col = collection.clone();
             let doc_id = document_id.clone();
-            let fields = fields_json.clone();
+            let fields = decode_fields(fields, "doc upsert", collection.as_str(), document_id)?;
             let partial = *partial;
             let verb = *verb;
             let returning = returning.clone();
@@ -299,9 +310,10 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     crdt_ops::doc_row::DocUpsertRequest {
                         collection: col.as_str(),
                         document_id: &doc_id,
-                        fields_json: &fields,
+                        fields: &fields,
                         partial,
                         verb,
+                        valid_time,
                         returning: returning.as_ref(),
                     },
                 )
@@ -316,10 +328,10 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             rls_filters,
             ..
         } => {
-            // DocDelete has no rls_write_check slot; see DocUpsert above.
+            // The row handler projects RETURNING. This guard retains RLS refusal.
             deny_policy(
                 "CrdtOp::DocDelete",
-                returning.as_ref(),
+                None,
                 &[rls_filters.as_slice()],
                 &RlsWriteCheck::NoPolicyApplies,
             )?;
@@ -338,6 +350,74 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             }))
         }
 
+        // Every document row of a Lite collection lives in its Loro document.
+        // The document truncate deletes each row through the CRDT delete
+        // path, so a CRDT truncate runs it too.
+        CrdtOp::DocTruncate {
+            collection,
+            restart_identity,
+            ..
+        } => {
+            let col = collection.clone();
+            let restart_identity = *restart_identity;
+            Ok(Box::pin(async move {
+                crate::query::txn::truncate::stage::truncate(
+                    engine,
+                    permit,
+                    crate::query::txn::truncate::stage::TruncateTarget {
+                        collection: col.as_str(),
+                        engine: nodedb_sql::types::query::EngineType::DocumentSchemaless,
+                        mode: crate::engine::columnar::TruncateMode::Now,
+                        restart_identity,
+                    },
+                )
+                .await
+            }))
+        }
+
+        CrdtOp::DocDeleteMany {
+            collection,
+            targets,
+            returning,
+            rls_filters,
+        } => {
+            deny_policy(
+                "CrdtOp::DocDeleteMany",
+                None,
+                &[rls_filters.as_slice()],
+                &RlsWriteCheck::NoPolicyApplies,
+            )?;
+            let col = collection.clone();
+            let doc_ids: Vec<String> = targets.iter().map(|t| t.document_id.clone()).collect();
+            let returning = returning.clone();
+            Ok(Box::pin(async move {
+                let mut total_affected = 0u64;
+                let mut all_rows = Vec::new();
+                let mut columns = Vec::new();
+                for doc_id in &doc_ids {
+                    let res = crdt_ops::doc_row::handle_doc_delete_coordinated(
+                        engine,
+                        permit,
+                        col.as_str(),
+                        doc_id,
+                        returning.as_ref(),
+                    )
+                    .await?;
+                    total_affected += res.rows_affected;
+                    if columns.is_empty() && !res.columns.is_empty() {
+                        columns = res.columns;
+                    }
+                    all_rows.extend(res.rows);
+                }
+                Ok(nodedb_types::QueryResult {
+                    columns,
+                    rows: all_rows,
+                    rows_affected: total_affected,
+                    command: Some("DELETE".to_string()),
+                })
+            }))
+        }
+
         // Speculative preview-apply (apply a delta to a fork for preview,
         // committed or discarded later) is an Origin-plane concept: it needs
         // the fork/pending-check machinery Lite does not run locally. Applying
@@ -349,4 +429,19 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 .into(),
         }),
     }
+}
+
+/// The typed fields of a CRDT write's fields body. A body that is not a
+/// native object is a `DataException` naming the write, as on Origin.
+fn decode_fields(
+    body: &[u8],
+    write: &str,
+    collection: &str,
+    document_id: &str,
+) -> Result<HashMap<String, Value>, LiteError> {
+    nodedb_physical::physical_plan::decode_fields_body(body).map_err(|detail| {
+        LiteError::DataException {
+            detail: format!("crdt {write} into '{collection}'/'{document_id}': {detail}"),
+        }
+    })
 }

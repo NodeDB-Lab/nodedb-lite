@@ -15,6 +15,7 @@ use nodedb_types::Value;
 
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
+use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
 use crate::nodedb::lock_ext::LockExt;
@@ -49,17 +50,20 @@ impl<S> FtsOutbound<S> {
 /// it held before, and stage its per-field text on `outbound`. A document
 /// with no indexable string field stages a removal.
 /// Source and local index changes precede outbound Backpressure. Errors do not roll them back.
+///
+/// The write runs at `stamp`.
 pub(crate) fn index_document<S: StorageEngine>(
     fts: &FtsState,
     outbound: Option<&FtsOutbound<S>>,
     collection: &str,
     doc_id: &str,
     fields: &HashMap<String, Value>,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
     let pairs = fts
         .manager
         .lock_or_recover()
-        .index_document_fields(collection, doc_id, fields)?;
+        .index_document_fields_at(collection, doc_id, fields, stamp)?;
     if let Some(q) = outbound {
         if pairs.is_empty() {
             q.stage_delete(collection, doc_id)?;
@@ -73,15 +77,18 @@ pub(crate) fn index_document<S: StorageEngine>(
 /// Remove a document from every text index of its collection, and stage the
 /// removal on `outbound`.
 /// Source and local index changes precede outbound Backpressure. Errors do not roll them back.
+///
+/// The removal runs at `stamp`, as [`index_document`] runs.
 pub(crate) fn remove_document<S: StorageEngine>(
     fts: &FtsState,
     outbound: Option<&FtsOutbound<S>>,
     collection: &str,
     doc_id: &str,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
     fts.manager
         .lock_or_recover()
-        .remove_document_fields(collection, doc_id)?;
+        .remove_document_fields_at(collection, doc_id, stamp)?;
     if let Some(q) = outbound {
         q.stage_delete(collection, doc_id)?;
     }
@@ -93,25 +100,27 @@ pub(crate) fn remove_document<S: StorageEngine>(
 /// removed.
 ///
 /// System collections (`__` prefix) carry no text index, as in the
-/// cold-start rebuild.
+/// cold-start rebuild. The writes run at `stamp`, as [`index_document`] runs.
 pub(crate) fn reindex_crdt_documents<'a, S: StorageEngine>(
     fts: &FtsState,
     crdt: &Mutex<CrdtEngine>,
     outbound: Option<&FtsOutbound<S>>,
     collection: &str,
     doc_ids: impl IntoIterator<Item = &'a str>,
+    stamp: TextStamp,
 ) -> Result<(), LiteError> {
-    if collection.starts_with("__") {
+    if crate::nodedb::collection::is_reserved_collection(collection) {
         return Ok(());
     }
     for doc_id in doc_ids {
         let current = crdt
             .lock_or_recover()
-            .read(collection, doc_id)
-            .map(|loro_val| loro_value_to_document(doc_id, &loro_val).fields);
+            .read_document(collection, doc_id)
+            .map(|loro_val| loro_value_to_document(doc_id, &loro_val).map(|doc| doc.fields))
+            .transpose()?;
         match current {
-            Some(fields) => index_document(fts, outbound, collection, doc_id, &fields)?,
-            None => remove_document(fts, outbound, collection, doc_id)?,
+            Some(fields) => index_document(fts, outbound, collection, doc_id, &fields, stamp)?,
+            None => remove_document(fts, outbound, collection, doc_id, stamp)?,
         }
     }
     Ok(())
@@ -141,7 +150,15 @@ mod tests {
             ("body".to_owned(), Value::String("alpha beta".into())),
             ("rank".to_owned(), Value::Integer(3)),
         ]);
-        index_document(&fts, Some(&q), "docs", "d1", &fields).unwrap();
+        index_document(
+            &fts,
+            Some(&q),
+            "docs",
+            "d1",
+            &fields,
+            TextStamp::UNVERSIONED,
+        )
+        .unwrap();
         q.flush_staging().await.unwrap();
 
         let indexes = q.drain_indexes(10).await.unwrap();
@@ -161,7 +178,15 @@ mod tests {
         let fts = state();
         let q = outbound().await;
         let fields = HashMap::from([("rank".to_owned(), Value::Integer(3))]);
-        index_document(&fts, Some(&q), "docs", "d1", &fields).unwrap();
+        index_document(
+            &fts,
+            Some(&q),
+            "docs",
+            "d1",
+            &fields,
+            TextStamp::UNVERSIONED,
+        )
+        .unwrap();
         q.flush_staging().await.unwrap();
 
         assert_eq!(q.pending_index_count().await.unwrap(), 0);

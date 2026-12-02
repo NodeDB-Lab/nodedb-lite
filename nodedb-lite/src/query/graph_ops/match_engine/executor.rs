@@ -17,12 +17,11 @@
 //! - Frontier bitmap to restrict anchor node enumeration
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 
 use nodedb_graph::CsrIndex;
 use nodedb_types::SurrogateBitmap;
 
-use crate::engine::crdt::CrdtEngine;
+use crate::engine::crdt::CrdtPublished;
 use crate::error::LiteError;
 
 use super::ast::{MatchClause, MatchQuery, NodeBinding, PatternChain, PatternTriple};
@@ -33,7 +32,7 @@ pub(super) type BindingRow = HashMap<String, String>;
 
 /// Context for CRDT sub-field hydration.
 pub(super) struct HydrationCtx<'a> {
-    pub crdt: &'a Mutex<CrdtEngine>,
+    pub crdt: &'a CrdtPublished,
     pub collection: &'a str,
 }
 
@@ -71,8 +70,10 @@ pub(super) fn execute_query(
     if query.distinct {
         let mut seen: HashSet<String> = HashSet::new();
         rows.retain(|row| {
-            let key = format!("{row:?}");
-            seen.insert(key)
+            // Each map hashes with its own seed, so the pairs sort first.
+            let mut pairs: Vec<(&String, &String)> = row.iter().collect();
+            pairs.sort_unstable();
+            seen.insert(format!("{pairs:?}"))
         });
     }
 

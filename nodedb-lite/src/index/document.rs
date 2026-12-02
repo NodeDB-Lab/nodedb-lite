@@ -2,12 +2,15 @@
 
 //! Document glue: what an index holds for one document row.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use loro::LoroValue;
+use nodedb_crs::CrsContext;
 use nodedb_types::value::Value;
 
 use crate::engine::crdt::CrdtRowWrite;
+use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_value;
 
 use super::catalog::IndexDef;
@@ -32,8 +35,12 @@ pub(crate) fn field_at<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
 
 /// Lowercase a string value for a case-insensitive index.
 pub(crate) fn fold_case(def: &IndexDef, value: Value) -> Value {
+    fold_case_value(def.case_insensitive, value)
+}
+
+fn fold_case_value(case_insensitive: bool, value: Value) -> Value {
     match value {
-        Value::String(s) if def.case_insensitive => Value::String(s.to_lowercase()),
+        Value::String(value) if case_insensitive => Value::String(value.to_lowercase()),
         other => other,
     }
 }
@@ -45,9 +52,9 @@ fn indexable(value: &Value) -> bool {
 /// The values `def` holds for `row`: none when the row fails the partial
 /// predicate or lacks the field, one per scalar element of an array under an
 /// array index, otherwise the field's scalar value. NULL is never indexed.
-pub(crate) fn index_values(def: &IndexDef, row: &Value) -> Vec<Value> {
+pub(crate) fn index_values(def: &IndexDef, row: &Value, crs: &CrsContext<'_>) -> Vec<Value> {
     if let Some(predicate) = &def.predicate
-        && !predicate.matches(row)
+        && !predicate.matches(row, crs)
     {
         return Vec::new();
     }
@@ -66,9 +73,14 @@ pub(crate) fn index_values(def: &IndexDef, row: &Value) -> Vec<Value> {
 }
 
 /// Every entry key `def` holds for document `doc_id` with contents `row`.
-pub(crate) fn entry_keys(def: &IndexDef, doc_id: &str, row: &Value) -> BTreeSet<Vec<u8>> {
+pub(crate) fn entry_keys(
+    def: &IndexDef,
+    doc_id: &str,
+    row: &Value,
+    crs: &CrsContext<'_>,
+) -> BTreeSet<Vec<u8>> {
     let prefix = def.entry_prefix();
-    index_values(def, row)
+    index_values(def, row, crs)
         .iter()
         .flat_map(key::encode_coercible)
         .map(|encoded| key::entry_key(&prefix, &encoded, doc_id))
@@ -79,16 +91,42 @@ pub(crate) fn entry_keys(def: &IndexDef, doc_id: &str, row: &Value) -> BTreeSet<
 /// coerced SQL equality on the field's own value, case-folded for a
 /// case-insensitive index.
 pub(crate) fn matches_probe(def: &IndexDef, row: &Value, probe: &Value) -> bool {
-    let Some(field) = field_at(row, &def.path) else {
-        return false;
-    };
-    let field = fold_case(def, field.clone());
-    let probe = fold_case(def, probe.clone());
-    field.eq_coerced(&probe)
+    matches_field_probe(&def.path, def.case_insensitive, row, probe)
 }
 
-/// A CRDT row as a document value.
-pub(crate) fn row_value(row: &LoroValue) -> Value {
+/// Apply indexed equality without requiring a current index declaration.
+pub(crate) fn matches_field_probe(
+    path: &str,
+    case_insensitive: bool,
+    row: &Value,
+    probe: &Value,
+) -> bool {
+    let Some(field) = field_at(row, path) else {
+        return false;
+    };
+    // SQL `=` with a NULL operand is unknown, so it matches no row.
+    if field.is_null() || probe.is_null() {
+        return false;
+    }
+    if case_insensitive {
+        let field = folded_probe_value(field);
+        let probe = folded_probe_value(probe);
+        field.eq_coerced(&probe)
+    } else {
+        field.eq_coerced(probe)
+    }
+}
+
+fn folded_probe_value(value: &Value) -> Cow<'_, Value> {
+    match value {
+        Value::String(value) => Cow::Owned(Value::String(value.to_lowercase())),
+        _ => Cow::Borrowed(value),
+    }
+}
+
+/// A CRDT row as a document value. A Loro binary that is not a tagged value
+/// is a `DataException`.
+pub(crate) fn row_value(row: &LoroValue) -> Result<Value, LiteError> {
     loro_value_to_value(row)
 }
 
@@ -98,15 +136,15 @@ pub(crate) fn predicted_row(
     base: Option<Value>,
     mode: CrdtRowWrite,
     fields: &[(&str, LoroValue)],
-) -> Value {
+) -> Result<Value, LiteError> {
     let mut map = match (mode, base) {
         (CrdtRowWrite::SetFields, Some(Value::Object(map))) => map,
         _ => std::collections::HashMap::with_capacity(fields.len()),
     };
     for (name, value) in fields {
-        map.insert((*name).to_string(), loro_value_to_value(value));
+        map.insert((*name).to_string(), loro_value_to_value(value)?);
     }
-    Value::Object(map)
+    Ok(Value::Object(map))
 }
 
 #[cfg(test)]
@@ -157,12 +195,13 @@ mod tests {
                 Value::String("y".into()),
             ]),
         )]);
-        let values = index_values(&def("tags[]", false, None), &r);
+        let crs = CrsContext::builtin_only();
+        let values = index_values(&def("tags[]", false, None), &r, &crs);
         assert_eq!(
             values,
             vec![Value::String("x".into()), Value::String("y".into())]
         );
-        assert!(index_values(&def("tags", false, None), &r).is_empty());
+        assert!(index_values(&def("tags", false, None), &r, &crs).is_empty());
     }
 
     #[test]
@@ -176,7 +215,11 @@ mod tests {
             ("email", Value::String("A@X".into())),
             ("active", Value::Bool(false)),
         ]);
-        assert_eq!(index_values(&d, &active), vec![Value::String("a@x".into())]);
-        assert!(index_values(&d, &inactive).is_empty());
+        let crs = CrsContext::builtin_only();
+        assert_eq!(
+            index_values(&d, &active, &crs),
+            vec![Value::String("a@x".into())]
+        );
+        assert!(index_values(&d, &inactive, &crs).is_empty());
     }
 }

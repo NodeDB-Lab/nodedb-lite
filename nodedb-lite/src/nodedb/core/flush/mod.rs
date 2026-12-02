@@ -2,7 +2,7 @@
 
 //! Persistence phases for `NodeDbLite::flush`.
 
-mod execute;
+pub(crate) mod execute;
 mod indexes;
-#[cfg(not(target_arch = "wasm32"))]
 mod segments;
+mod versions;

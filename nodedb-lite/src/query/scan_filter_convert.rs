@@ -146,8 +146,9 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         let hit = doc(&[("id", Value::String("b".into()))]);
         let miss = doc(&[("id", Value::String("z".into()))]);
-        assert!(ScanFilter::all_match_value(&decoded, &hit).expect("eval"));
-        assert!(!ScanFilter::all_match_value(&decoded, &miss).expect("eval"));
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        assert!(ScanFilter::all_match_value(&decoded, &hit, &crs).expect("eval"));
+        assert!(!ScanFilter::all_match_value(&decoded, &miss, &crs).expect("eval"));
     }
 
     #[test]
@@ -161,12 +162,11 @@ mod tests {
         }];
         let scan = filters_to_scan_filters(&filters).expect("convert");
         assert_eq!(scan.len(), 2);
-        assert!(
-            ScanFilter::all_match_value(&scan, &doc(&[("n", Value::Integer(2))])).expect("eval")
-        );
-        assert!(
-            !ScanFilter::all_match_value(&scan, &doc(&[("n", Value::Integer(4))])).expect("eval")
-        );
+        let crs = nodedb_crs::CrsContext::builtin_only();
+        let inside = doc(&[("n", Value::Integer(2))]);
+        let outside = doc(&[("n", Value::Integer(4))]);
+        assert!(ScanFilter::all_match_value(&scan, &inside, &crs).expect("eval"));
+        assert!(!ScanFilter::all_match_value(&scan, &outside, &crs).expect("eval"));
     }
 
     #[test]

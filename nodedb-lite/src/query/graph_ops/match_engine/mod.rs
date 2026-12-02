@@ -12,3 +12,4 @@ pub(super) mod executor;
 pub(super) mod predicates;
 
 pub use dispatch::graph_match;
+pub(crate) use dispatch::graph_match_in_map;

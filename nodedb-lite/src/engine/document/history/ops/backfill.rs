@@ -1,22 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Rebuild the `LatestVersion` index from existing `DocumentHistory` rows for
-//! databases written before the index was introduced.
+//! Rebuild current pointers from authoritative document history.
 
 use nodedb_types::Namespace;
 
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
-use super::super::key::{coll_prefix, format_sys_from, latest_version_key, parse_sys_from};
+use super::super::key::{coll_prefix, decode_versioned_key, format_sys_from, latest_version_key};
 use super::super::value::{VersionTag, decode_value};
 
 /// Populate the `LatestVersion` index for `collection` from existing history rows.
 ///
-/// Call this once per collection at open time.  If the index already has
-/// entries for the collection (i.e. this database was written with the current
-/// code), the function scans history, computes the correct pointers, and
-/// overwrites any that are missing or stale — safe to call repeatedly.
+/// Recompute missing or stale pointers during collection open.
 ///
 /// Pages retain one document across boundaries. Pointer writes use bounded batches.
 pub async fn backfill_latest_version<S: StorageEngine>(
@@ -26,11 +22,57 @@ pub async fn backfill_latest_version<S: StorageEngine>(
     backfill_pages(storage, collection, 128, 8 * 1024 * 1024).await
 }
 
+/// Check every `LatestVersion` pointer of `collection` against its history,
+/// and write nothing.
+///
+/// A read-only open runs this instead of the backfill. A missing or stale
+/// pointer fails with [`LiteError::WritableOpenRequired`]: bitemporal reads
+/// follow the stored pointers, and only a writable open repairs them.
+pub async fn verify_latest_version<S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+) -> Result<(), LiteError> {
+    walk_pages(
+        storage,
+        collection,
+        128,
+        8 * 1024 * 1024,
+        PointerAction::Verify,
+    )
+    .await
+}
+
+/// What a history walk does with each recomputed pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointerAction {
+    /// Write the pointer in bounded batches.
+    Write,
+    /// Compare the pointer with the stored one.
+    Verify,
+}
+
 async fn backfill_pages<S: StorageEngine>(
     storage: &S,
     collection: &str,
     max_records: usize,
     max_bytes: usize,
+) -> Result<(), LiteError> {
+    walk_pages(
+        storage,
+        collection,
+        max_records,
+        max_bytes,
+        PointerAction::Write,
+    )
+    .await
+}
+
+async fn walk_pages<S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+    max_records: usize,
+    max_bytes: usize,
+    action: PointerAction,
 ) -> Result<(), LiteError> {
     let prefix = coll_prefix(collection);
     let mut cursor: Option<Vec<u8>> = None;
@@ -52,24 +94,42 @@ async fn backfill_pages<S: StorageEngine>(
         }
         for (key, value) in page.entries {
             cursor = Some(key.clone());
-            let suffix = &key[prefix.len()..];
-            let Some(separator) = suffix.iter().position(|&byte| byte == 0) else {
-                continue;
-            };
-            let Ok(id) = std::str::from_utf8(&suffix[..separator]) else {
-                continue;
-            };
-            let Ok(decoded) = decode_value(&value) else {
-                continue;
-            };
-            let Some(timestamp) = parse_sys_from(&key) else {
-                continue;
-            };
+            let (_, id, timestamp) = decode_versioned_key(&key)?;
+            let decoded = decode_value(&value)?;
             if latest
                 .as_ref()
-                .is_some_and(|(previous, _, _)| previous != id)
+                .is_some_and(|(previous, _, _)| previous != &id)
                 && let Some(previous) = latest.take()
             {
+                match action {
+                    PointerAction::Write => {
+                        queue_pointer(
+                            storage,
+                            collection,
+                            previous,
+                            &mut operations,
+                            &mut operation_bytes,
+                            max_records,
+                            max_bytes,
+                        )
+                        .await?
+                    }
+                    PointerAction::Verify => verify_pointer(storage, collection, previous).await?,
+                }
+            }
+            match &mut latest {
+                Some((_, previous, tag)) if timestamp >= *previous => {
+                    *previous = timestamp;
+                    *tag = decoded.tag;
+                }
+                None => latest = Some((id, timestamp, decoded.tag)),
+                _ => {}
+            }
+        }
+    }
+    if let Some(previous) = latest {
+        match action {
+            PointerAction::Write => {
                 queue_pointer(
                     storage,
                     collection,
@@ -79,34 +139,34 @@ async fn backfill_pages<S: StorageEngine>(
                     max_records,
                     max_bytes,
                 )
-                .await?;
+                .await?
             }
-            match &mut latest {
-                Some((_, previous, tag)) if timestamp >= *previous => {
-                    *previous = timestamp;
-                    *tag = decoded.tag;
-                }
-                None => latest = Some((id.to_owned(), timestamp, decoded.tag)),
-                _ => {}
-            }
+            PointerAction::Verify => verify_pointer(storage, collection, previous).await?,
         }
-    }
-    if let Some(previous) = latest {
-        queue_pointer(
-            storage,
-            collection,
-            previous,
-            &mut operations,
-            &mut operation_bytes,
-            max_records,
-            max_bytes,
-        )
-        .await?;
     }
     if !operations.is_empty() {
         storage.batch_write(&operations).await?;
     }
     Ok(())
+}
+
+/// Fail unless the stored pointer of one document is the one its history names.
+async fn verify_pointer<S: StorageEngine>(
+    storage: &S,
+    collection: &str,
+    (id, timestamp, tag): (String, i64, VersionTag),
+) -> Result<(), LiteError> {
+    let key = latest_version_key(collection, &id);
+    let expected = (tag == VersionTag::Live).then(|| format_sys_from(timestamp).into_bytes());
+    let stored = storage.get(Namespace::LatestVersion, &key).await?;
+    if stored == expected {
+        return Ok(());
+    }
+    Err(LiteError::WritableOpenRequired {
+        detail: format!(
+            "the current-version pointer of '{collection}'/'{id}' does not match its history"
+        ),
+    })
 }
 
 async fn queue_pointer<S: StorageEngine>(
@@ -199,6 +259,118 @@ mod tests {
                 .unwrap()
                 .body,
             b"neighbor"
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_accepts_current_pointers_and_refuses_a_missing_one() {
+        let storage = mem_storage().await;
+        versioned_put(&storage, "c", "a", b"first", 10, None, None)
+            .await
+            .unwrap();
+        versioned_put(&storage, "c", "b", b"second", 20, None, None)
+            .await
+            .unwrap();
+        super::super::write::versioned_tombstone(&storage, "c", "b", 30, None)
+            .await
+            .unwrap();
+        verify_latest_version(&storage, "c").await.unwrap();
+
+        storage
+            .delete(Namespace::LatestVersion, &latest_version_key("c", "a"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            verify_latest_version(&storage, "c").await,
+            Err(LiteError::WritableOpenRequired { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn canonical_identities_keep_collection_ownership_across_pages() {
+        let storage = mem_storage().await;
+        let mut ids = vec!["", "\0", "a", "a\0b", "a:b", "ab", "文😀"];
+        ids.sort();
+        for id in &ids {
+            versioned_put(&storage, "a", id, &[], -10, None, None)
+                .await
+                .unwrap();
+            versioned_put(&storage, "a", id, &[], 10, None, None)
+                .await
+                .unwrap();
+            storage
+                .delete(Namespace::LatestVersion, &latest_version_key("a", id))
+                .await
+                .unwrap();
+        }
+        versioned_put(&storage, "a:b", "c", b"neighbor", 20, None, None)
+            .await
+            .unwrap();
+        versioned_put(&storage, "a", "b:c", &[], 30, None, None)
+            .await
+            .unwrap();
+        backfill_pages(&storage, "a", 1, 4096).await.unwrap();
+        ids.push("b:c");
+        ids.sort();
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = super::super::current_page::current_document_page(
+                &storage,
+                "a",
+                cursor.as_deref(),
+                1,
+                4096,
+            )
+            .await
+            .unwrap();
+            let Some(last) = page.last_key else { break };
+            seen.extend(page.entries.into_iter().map(|(_, id, _)| id));
+            cursor = Some(last);
+        }
+        assert_eq!(seen, ids);
+        let mut versions = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = super::super::version_page::document_version_page(
+                &storage,
+                "a",
+                cursor.as_deref(),
+                1,
+                4096,
+            )
+            .await
+            .unwrap();
+            let Some(last) = page.last_key else { break };
+            versions.extend(
+                page.versions
+                    .into_iter()
+                    .map(|version| (version.id, version.system_from)),
+            );
+            cursor = Some(last);
+        }
+        let mut expected = Vec::new();
+        for id in ids {
+            if id == "b:c" {
+                expected.push((id.to_owned(), 30));
+            } else {
+                expected.extend([(id.to_owned(), -10), (id.to_owned(), 10)]);
+            }
+        }
+        assert_eq!(versions, expected);
+        assert_eq!(
+            versioned_get_current(&storage, "a:b", "c")
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+            b"neighbor"
+        );
+        assert!(
+            super::super::read::versioned_get_as_of(&storage, "a", "a\0b", -5, None)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 

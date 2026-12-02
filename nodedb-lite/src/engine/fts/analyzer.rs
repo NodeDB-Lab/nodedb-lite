@@ -10,18 +10,12 @@
 //! `FtsIndex::search` falls back to fuzzy matching for the collection even when
 //! the query did not ask for it.
 //!
-//! Lite shards one collection across several `FtsIndex` instances — a
-//! whole-document index keyed `"{collection}"` plus one per indexed field
-//! keyed `"{collection}:{field}"` — and passes that composite key as the
-//! `collection` argument to nodedb-fts. Each setting therefore has to be bound
-//! on every one of a collection's indexes under its own key, including indexes
-//! that do not exist yet: DDL normally runs before any document is written, so
-//! the values are also retained in `collection_analyzers` /
-//! `collection_fuzzy_defaults` and applied to each index at creation time.
+//! Each resident index uses its exact collection and field scope. Analyzer and
+//! fuzzy metadata stays collection-scoped, including field indexes.
 
 use super::manager::registry::fts_err;
 use super::manager::{FtsCollectionManager, resident_index};
-use crate::engine::fts::LiteFtsIndex;
+use crate::engine::fts::{FtsIndexKey, LiteFtsIndex};
 use crate::error::LiteError;
 
 impl FtsCollectionManager {
@@ -40,7 +34,7 @@ impl FtsCollectionManager {
             .insert(collection.to_string(), analyzer_name.to_string());
         for key in self.collection_keys(collection) {
             if let Some(idx) = self.indices.get(&key) {
-                idx.set_collection_analyzer(0, 0, &key, analyzer_name)
+                idx.set_collection_analyzer(0, 0, collection, analyzer_name)
                     .map_err(|e| fts_err(collection, e))?;
             }
         }
@@ -55,7 +49,7 @@ impl FtsCollectionManager {
             .insert(collection.to_string(), fuzzy);
         for key in self.collection_keys(collection) {
             if let Some(idx) = self.indices.get(&key) {
-                idx.set_collection_fuzzy(0, 0, &key, fuzzy)
+                idx.set_collection_fuzzy(0, 0, collection, fuzzy)
                     .map_err(|e| fts_err(collection, e))?;
             }
         }
@@ -80,18 +74,15 @@ impl FtsCollectionManager {
     /// Used at every index-creation site so an analyzer or fuzzy default bound
     /// before the first write is not silently lost for indexes materialized
     /// afterwards. Fails when the new index cannot record the binding.
-    pub(crate) fn new_index_for(
-        &self,
-        collection: &str,
-        key: &str,
-    ) -> Result<LiteFtsIndex, LiteError> {
+    pub(crate) fn new_index_for(&self, key: &FtsIndexKey) -> Result<LiteFtsIndex, LiteError> {
+        let collection = key.collection();
         let idx = resident_index(std::sync::Arc::clone(&self.governor));
         if let Some(name) = self.analyzer_for(collection) {
-            idx.set_collection_analyzer(0, 0, key, name)
+            idx.set_collection_analyzer(0, 0, collection, name)
                 .map_err(|e| fts_err(collection, e))?;
         }
         if let Some(fuzzy) = self.fuzzy_for(collection) {
-            idx.set_collection_fuzzy(0, 0, key, fuzzy)
+            idx.set_collection_fuzzy(0, 0, collection, fuzzy)
                 .map_err(|e| fts_err(collection, e))?;
         }
         Ok(idx)
@@ -101,6 +92,7 @@ impl FtsCollectionManager {
 #[cfg(test)]
 mod tests {
     use super::FtsCollectionManager;
+    use crate::engine::fts::manager::index_key;
     use crate::engine::fts::manager::test_governor;
 
     const DOC_KEY: &str = "col";
@@ -110,7 +102,7 @@ mod tests {
     fn doc_index_config(mgr: &FtsCollectionManager) -> (Option<String>, bool) {
         let idx = mgr
             .indices
-            .get(DOC_KEY)
+            .get(&index_key(DOC_KEY, ""))
             .expect("whole-document index must exist");
         (
             idx.get_collection_analyzer(0, 0, DOC_KEY)
@@ -190,16 +182,16 @@ mod tests {
         mgr.index_field("col", "title", "doc1", "der schnelle braune fuchs")
             .expect("index update must succeed");
 
-        let key = "col:title";
-        let idx = mgr.indices.get(key).expect("field index must exist");
+        let key = index_key("col", "title");
+        let idx = mgr.indices.get(&key).expect("field index must exist");
         assert_eq!(
-            idx.get_collection_analyzer(0, 0, key)
+            idx.get_collection_analyzer(0, 0, key.collection())
                 .expect("meta read must succeed")
                 .as_deref(),
             Some("german")
         );
         assert!(
-            idx.get_collection_fuzzy(0, 0, key)
+            idx.get_collection_fuzzy(0, 0, key.collection())
                 .expect("meta read must succeed")
         );
     }

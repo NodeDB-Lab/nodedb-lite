@@ -33,7 +33,21 @@ impl ReplicaState {
     /// and persists it before returning. On subsequent opens the same id is
     /// returned.
     pub async fn load_or_init<S: StorageEngine>(storage: &S) -> Result<Self, LiteError> {
+        Self::load_with(storage, crate::storage::access::StoreAccess::ReadWrite).await
+    }
+
+    /// [`Self::load_or_init`] under `access`. A read-only open mints no id:
+    /// a store without one fails with [`LiteError::WritableOpenRequired`].
+    pub async fn load_with<S: StorageEngine>(
+        storage: &S,
+        access: crate::storage::access::StoreAccess,
+    ) -> Result<Self, LiteError> {
         let existing = storage.get(Namespace::Meta, REPLICA_ID_KEY).await?;
+        if existing.is_none() && !access.persists() {
+            return Err(LiteError::WritableOpenRequired {
+                detail: "the store holds no array replica id".into(),
+            });
+        }
 
         let replica_id = if let Some(bytes) = existing {
             if bytes.len() != 8 {

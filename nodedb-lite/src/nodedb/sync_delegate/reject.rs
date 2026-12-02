@@ -2,8 +2,11 @@
 
 use nodedb_types::sync::compensation::CompensationHint;
 
+use crate::engine::crdt::RejectRowChange;
+use crate::error::LiteError;
 use crate::nodedb::core::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
+use crate::query::document_ops::reject_rollback::apply_reject_decision;
 use crate::storage::engine::StorageEngine;
 
 /// The constraint Origin names when a delta's Loro peer id belongs to another
@@ -17,7 +20,7 @@ pub(super) fn is_peer_id_collision(hint: &CompensationHint) -> bool {
     matches!(hint, CompensationHint::Custom { constraint, .. } if constraint == PEER_ID_COLLISION)
 }
 
-pub(super) fn handle_reject_with_policy_impl<S: StorageEngine>(
+pub(super) async fn handle_reject_with_policy_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     mutation_id: u64,
     hint: &CompensationHint,
@@ -38,30 +41,34 @@ pub(super) fn handle_reject_with_policy_impl<S: StorageEngine>(
         return Ok(());
     }
 
-    let guard = db
-        .fts_state
-        .try_admit_mutation("reject delta with policy")
-        .map_err(nodedb_types::error::NodeDbError::from)?;
-    let result = (|| {
-        let mut crdt = db.crdt.lock_or_recover();
-        let affected = crdt
-            .pending_deltas()
-            .iter()
-            .find(|delta| delta.mutation_id == mutation_id)
-            .map(|delta| (delta.collection.clone(), delta.document_id.clone()));
-        match crdt.reject_delta_with_policy(mutation_id, hint) {
-            Some(nodedb_crdt::PolicyResolution::AutoResolved(action)) => {
+    let guard = db.fts_state.admit_mutation().await?;
+    let result = async {
+        // The policy decides first. Its row change then commits with the
+        // row's history and derived index entries, as a local write does.
+        let decision = db
+            .crdt
+            .lock_or_recover()
+            .decide_reject_with_policy(mutation_id, hint)?;
+        let Some(mut decision) = decision else {
+            tracing::debug!(
+                mutation_id,
+                "SyncDelegate: reject_with_policy — delta not found"
+            );
+            return Ok(());
+        };
+        match &decision.resolution {
+            nodedb_crdt::PolicyResolution::AutoResolved(action) => {
                 tracing::info!(
                     mutation_id,
                     action = ?action,
                     "SyncDelegate: delta auto-resolved by policy"
                 );
             }
-            Some(nodedb_crdt::PolicyResolution::Deferred {
+            nodedb_crdt::PolicyResolution::Deferred {
                 retry_after_ms,
                 attempt,
                 ..
-            }) => {
+            } => {
                 tracing::info!(
                     mutation_id,
                     retry_after_ms,
@@ -69,29 +76,23 @@ pub(super) fn handle_reject_with_policy_impl<S: StorageEngine>(
                     "SyncDelegate: delta deferred for retry"
                 );
             }
-            Some(nodedb_crdt::PolicyResolution::Escalate { .. }) => {
+            nodedb_crdt::PolicyResolution::Escalate { .. } => {
                 tracing::warn!(mutation_id, "SyncDelegate: delta escalated to DLQ (policy)");
             }
-            Some(nodedb_crdt::PolicyResolution::WebhookRequired { webhook_url, .. }) => {
+            nodedb_crdt::PolicyResolution::WebhookRequired { webhook_url, .. } => {
                 tracing::warn!(
                     mutation_id,
                     webhook_url,
                     "SyncDelegate: delta requires webhook (not supported on Lite)"
                 );
-                let _ = crdt.reject_delta(mutation_id);
-            }
-            None => {
-                tracing::debug!(
-                    mutation_id,
-                    "SyncDelegate: reject_with_policy — delta not found"
-                );
+                decision.change = RejectRowChange::Rollback;
+                decision.retire = true;
             }
         }
-        drop(crdt);
-        if let Some((collection, id)) = affected {
-            db.reindex_documents_local(&collection, [id.as_str()])?;
-        }
-        Ok(())
-    })();
+        apply_reject_decision(&db.query_engine, guard.permit(), mutation_id, &decision).await?;
+        Ok::<(), LiteError>(())
+    }
+    .await
+    .map_err(nodedb_types::error::NodeDbError::from);
     guard.finish(result)
 }

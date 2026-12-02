@@ -164,6 +164,18 @@ impl<S: StorageEngine> SchemaRegistry<S> {
         Ok(schema_hlc)
     }
 
+    /// Return the schema registered for `name`, or `None` if unknown.
+    pub fn schema(&self, name: &str) -> Result<Option<ArraySchema>, LiteError> {
+        let docs = self.docs.lock().map_err(|_| LiteError::LockPoisoned)?;
+        docs.get(name)
+            .map(|doc| {
+                doc.to_schema().map_err(|e| LiteError::Corrupted {
+                    detail: format!("schema_registry schema '{name}': {e}"),
+                })
+            })
+            .transpose()
+    }
+
     /// Return the current `schema_hlc` for `name`, or `None` if unknown.
     pub fn schema_hlc(&self, name: &str) -> Option<Hlc> {
         let docs = self.docs.lock().ok()?;
@@ -289,6 +301,7 @@ mod tests {
             tile_extents: vec![10],
             cell_order: CellOrder::RowMajor,
             tile_order: TileOrder::RowMajor,
+            georef: None,
         }
     }
 
@@ -400,6 +413,56 @@ mod tests {
 
         let hlc_after = reg.schema_hlc("y").unwrap();
         assert!(hlc_after > hlc_before, "HLC must advance on import");
+    }
+
+    /// A schema with a georef, narrow attrs and attr metadata reaches a
+    /// remote replica whole, and keeps its content hash.
+    #[tokio::test]
+    async fn a_georef_schema_round_trips_through_a_snapshot() {
+        use nodedb_array::schema::{ArrayGeoref, AttrMeta, GeoTransform};
+
+        let mut schema = simple_schema("scene");
+        schema.dims.push(DimSpec::new(
+            "y",
+            DimType::Int64,
+            Domain::new(DomainBound::Int64(0), DomainBound::Int64(99)),
+        ));
+        schema.attrs.push(
+            AttrSpec::new("red", AttrType::UInt16, true).with_meta(AttrMeta {
+                nodata: Some(0.0),
+                scale: Some(0.0000275),
+                offset: Some(-0.2),
+                units: Some("reflectance".into()),
+            }),
+        );
+        schema.tile_extents.push(10);
+        let schema = schema
+            .with_georef(Some(ArrayGeoref {
+                srid: nodedb_types::geometry::Srid::WGS84,
+                x_dim: 0,
+                y_dim: 1,
+                transform: Some(GeoTransform([100.0, 0.01, 0.0, 8.0, 0.0, -0.01])),
+            }))
+            .unwrap();
+
+        let storage_a = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
+        let reg_a = make_registry(storage_a).await;
+        reg_a.put_schema("scene", &schema).await.unwrap();
+        let (hlc, snapshot) = reg_a.export_versioned("scene").unwrap().unwrap();
+
+        let storage_b = Arc::new(PagedbStorageMem::open_in_memory().await.unwrap());
+        let reg_b = make_registry(storage_b).await;
+        reg_b
+            .import_snapshot("scene", &snapshot, hlc)
+            .await
+            .unwrap();
+        let back = reg_b.schema("scene").unwrap().expect("imported");
+        assert_eq!(back, schema);
+        assert_eq!(
+            crate::engine::array::catalog::hash_schema(&back).unwrap(),
+            crate::engine::array::catalog::hash_schema(&schema).unwrap()
+        );
+        assert!(reg_b.schema("absent").unwrap().is_none());
     }
 
     #[tokio::test]

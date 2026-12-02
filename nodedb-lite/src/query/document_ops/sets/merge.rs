@@ -1,26 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::DocumentJoin;
-use super::actions::{MergeWrite, apply_merge_write, plan_merge_write};
-use super::source::{build_join_map, collect_ids, extract_field_str, fetch_document_value};
+use super::{DocumentJoin, MergeRows, plan_merge_rows, read_documents};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
+use crate::query::document_ops::unit::{self, DocumentWriteOptions};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::value_utils::value_to_string;
 use crate::storage::engine::StorageEngine;
-use nodedb_physical::physical_plan::document::merge_types::{
-    MergeActionOp, MergeClauseKind, MergeClauseOp,
-};
-use nodedb_types::result::QueryResult;
-use nodedb_types::value::Value;
-use std::collections::HashMap;
-/// Merge: SQL MERGE INTO target USING source ON cond WHEN ... .
-///
-/// Execution:
-/// 1. Scan source; build join map keyed by `source_join_col`.
-/// 2. For each target row: if matched → apply first matching WHEN MATCHED arm.
-/// 3. For each source row with no target match: apply first WHEN NOT MATCHED arm.
-/// 4. For each target row with no source match: apply WHEN NOT MATCHED BY SOURCE arm.
-///
-/// All writes are within the same logical operation (per-row calls to point_*).
+use nodedb_physical::physical_plan::document::merge_types::MergeClauseOp;
+use nodedb_types::{SystemTimeScope, result::QueryResult};
+
 pub async fn merge<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     target_collection: &str,
@@ -39,6 +26,8 @@ pub async fn merge<S: StorageEngine>(
             source_alias,
             target_join_col,
             source_join_col,
+            source_time: SystemTimeScope::Current,
+            target_time: SystemTimeScope::Current,
         },
         clauses,
     )
@@ -47,109 +36,64 @@ pub async fn merge<S: StorageEngine>(
 
 pub(crate) async fn merge_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
+    permit: Option<&TextMutationPermit>,
     join: DocumentJoin<'_>,
     clauses: &[MergeClauseOp],
 ) -> Result<QueryResult, LiteError> {
+    merge_with_options(
+        engine,
+        permit,
+        join,
+        clauses,
+        DocumentWriteOptions::local("MERGE"),
+    )
+    .await
+}
+
+pub(crate) async fn merge_with_options<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    join: DocumentJoin<'_>,
+    clauses: &[MergeClauseOp],
+    options: DocumentWriteOptions<'_>,
+) -> Result<QueryResult, LiteError> {
     if let Some(permit) = permit {
-        return merge_admitted(engine, permit, join, clauses).await;
+        return merge_admitted(engine, permit, join, clauses, options).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
-    let result = merge_admitted(engine, guard.permit(), join, clauses).await;
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = merge_admitted(engine, guard.permit(), join, clauses, options).await;
     guard.finish(result)
 }
 
-pub(crate) async fn merge_admitted<S: StorageEngine>(
+async fn merge_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: &crate::engine::fts::coordinator::TextMutationPermit,
+    permit: &TextMutationPermit,
     join: DocumentJoin<'_>,
     clauses: &[MergeClauseOp],
+    options: DocumentWriteOptions<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let DocumentJoin {
-        target_collection,
-        source_collection,
-        source_alias,
-        target_join_col,
-        source_join_col,
-    } = join;
-    // Build source join map: source_join_col_value → document value map.
-    let source_map = build_join_map(engine, source_collection, source_join_col).await?;
-
-    // Scan target rows and track which source keys were matched. Every
-    // arm's write is resolved before the first one applies, so an
-    // assignment that fails leaves every row unchanged.
-    let target_ids = collect_ids(engine, target_collection).await?;
-    let mut matched_source_keys: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    let mut planned: Vec<(String, MergeWrite)> = Vec::new();
-    let no_row: HashMap<String, Value> = HashMap::new();
-
-    for doc_id in &target_ids {
-        let target_val = fetch_document_value(engine, target_collection, doc_id).await?;
-        let join_key = extract_field_str(&target_val, target_join_col);
-
-        match join_key {
-            Some(ref key) if source_map.contains_key(key.as_str()) => {
-                let source_val = &source_map[key.as_str()];
-                matched_source_keys.insert(key.clone());
-
-                // Find the first WHEN MATCHED arm whose extra_predicate passes.
-                let arm = clauses
-                    .iter()
-                    .find(|c| c.kind == MergeClauseKind::Matched && c.extra_predicate.is_empty());
-                if let Some(arm) = arm {
-                    let write =
-                        plan_merge_write(&arm.action, &target_val, source_val, source_alias)?;
-                    planned.push((doc_id.clone(), write));
-                }
-            }
-            _ => {
-                // Target row has no matching source row — WHEN NOT MATCHED BY SOURCE.
-                let arm = clauses.iter().find(|c| {
-                    c.kind == MergeClauseKind::NotMatchedBySource && c.extra_predicate.is_empty()
-                });
-                if let Some(arm) = arm {
-                    let write = plan_merge_write(&arm.action, &target_val, &no_row, source_alias)?;
-                    planned.push((doc_id.clone(), write));
-                }
-            }
-        }
-    }
-
-    // Source rows with no target match — WHEN NOT MATCHED (INSERT).
-    let not_matched = clauses
-        .iter()
-        .find(|c| c.kind == MergeClauseKind::NotMatched && c.extra_predicate.is_empty());
-    if let Some(arm) = not_matched
-        && matches!(arm.action, MergeActionOp::Insert { .. })
-    {
-        for (key, source_val) in &source_map {
-            if matched_source_keys.contains(key) {
-                continue;
-            }
-            let doc_id = source_val
-                .get(source_join_col)
-                .map(value_to_string)
-                .unwrap_or_else(|| key.clone());
-            let write = plan_merge_write(&arm.action, &no_row, source_val, source_alias)?;
-            planned.push((doc_id, write));
-        }
-    }
-
-    let affected_n = planned.len() as u64;
-    for (doc_id, write) in planned {
-        apply_merge_write(engine, permit, target_collection, &doc_id, write).await?;
-    }
-
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: affected_n,
-        command: Some("MERGE".into()),
-    })
+    engine
+        .refuse_merge_generated(join.target_collection, clauses)
+        .await?;
+    let sources = read_documents(engine, join.source_collection, join.source_time)
+        .await?
+        .into_iter()
+        .map(|(_, fields)| fields)
+        .collect::<Vec<_>>();
+    let targets = read_documents(engine, join.target_collection, join.target_time).await?;
+    let mutations = plan_merge_rows(
+        engine,
+        MergeRows {
+            targets: &targets,
+            sources: &sources,
+            source_alias: join.source_alias,
+            target_join_col: join.target_join_col,
+            source_join_col: join.source_join_col,
+            clauses,
+        },
+    )?;
+    unit::execute_admitted(engine, permit, join.target_collection, mutations, options).await
 }
-
-// ─── Internal helpers ────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -255,9 +199,7 @@ mod tests {
         let Some(value) = updated else {
             return Err("matched document is absent".into());
         };
-        let Value::Object(fields) =
-            crate::query::document_ops::reads::loro_value_to_ndb_value(&value)
-        else {
+        let Ok(Value::Object(fields)) = crate::nodedb::convert::loro_value_to_value(&value) else {
             return Err("matched document excludes its field map".into());
         };
         assert_eq!(fields.get("body"), Some(&Value::String("updated".into())));

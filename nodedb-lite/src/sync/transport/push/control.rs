@@ -26,6 +26,7 @@ use crate::sync::delegate::SyncDelegate;
 /// (auth pause) or the connection is lost.
 pub(super) async fn push_control_messages<S>(
     client: &Arc<SyncClient>,
+    delegate: &Arc<dyn SyncDelegate>,
     sink: &Arc<Mutex<S>>,
 ) -> ControlFlow<()>
 where
@@ -49,19 +50,62 @@ where
         return ControlFlow::Break(());
     }
 
-    if let Some(resync) = client.take_pending_resync().await {
+    // Origin's `TokenRefreshRequired` hint: refresh before the token expires.
+    if let Some(refresh_msg) = client.take_requested_token_refresh().await {
         encode_and_send(
             sink,
-            SyncMessageType::ResyncRequest,
-            &resync,
-            "ResyncRequest",
+            SyncMessageType::TokenRefresh,
+            &refresh_msg,
+            "TokenRefresh (hinted)",
         )
         .await?;
+    }
+
+    // Every resync the session owes Origin and that is due. A resync whose
+    // send fails stays owed.
+    let resyncs = client.due_resyncs(crate::runtime::now_millis()).await;
+    for (sent, resync) in resyncs.iter().enumerate() {
+        let outcome = encode_and_send(
+            sink,
+            SyncMessageType::ResyncRequest,
+            resync,
+            "ResyncRequest",
+        )
+        .await;
+        if outcome.is_break() {
+            client.reowe_resyncs(&resyncs[sent..]).await;
+            return ControlFlow::Break(());
+        }
         tracing::info!(
+            shape_id = %resync.shape_id,
             reason = ?resync.reason,
             from_mutation_id = resync.from_mutation_id,
             "sent ResyncRequest to Origin"
         );
+    }
+
+    // Subscribe every shape the session still owes Origin: each one at
+    // connect, and a rate-limited one again once its backoff passed. A shape
+    // whose send fails stays owed.
+    let due = client
+        .due_shape_subscribes(crate::runtime::now_millis())
+        .await;
+    for (sent, shape) in due.iter().enumerate() {
+        let msg = nodedb_types::sync::wire::ShapeSubscribeMsg {
+            shape: shape.clone(),
+        };
+        let outcome = encode_and_send(
+            sink,
+            SyncMessageType::ShapeSubscribe,
+            &msg,
+            "ShapeSubscribe",
+        )
+        .await;
+        if outcome.is_break() {
+            client.reowe_shape_subscribes(&due[sent..]).await;
+            return ControlFlow::Break(());
+        }
+        tracing::debug!(shape_id = %shape.shape_id, "subscribed shape");
     }
 
     let mut rejects = client.drain_row_push_rejects().await.into_iter();
@@ -106,21 +150,33 @@ where
     }
 
     // A send error drops the unsent requests: the reconnect rebuilds the full
-    // round from the durable catch-up tracker, flags included.
+    // round from the durable catch-up tracker, flags included. Each catch-up
+    // begins before its send, so Origin's end marker never arrives first.
     for request in client.drain_array_catchups().await {
         let Some(frame) = SyncFrame::try_encode(SyncMessageType::ArrayCatchupRequest, &request)
         else {
             tracing::error!(
                 array = %request.array,
+                request_id = request.request_id,
                 "failed to encode ArrayCatchupRequest frame; array not caught up this session"
             );
             continue;
         };
+        delegate.array_catchup_sent(&request.array, request.request_id);
         if let Err(e) = send_binary(sink, frame).await {
-            tracing::warn!(array = %request.array, error = %e, "ArrayCatchupRequest send failed");
+            tracing::warn!(
+                array = %request.array,
+                request_id = request.request_id,
+                error = %e,
+                "ArrayCatchupRequest send failed"
+            );
             return ControlFlow::Break(());
         }
-        tracing::debug!(array = %request.array, "sent ArrayCatchupRequest to Origin");
+        tracing::debug!(
+            array = %request.array,
+            request_id = request.request_id,
+            "sent ArrayCatchupRequest to Origin"
+        );
     }
 
     ControlFlow::Continue(())
@@ -132,9 +188,11 @@ where
 /// Origin's announce-before-shape-snapshot ordering in
 /// `session_handler/announce.rs`.
 ///
-/// Idempotent per session via the client's `announced_collections` set: the
-/// first call for a name sends the frame and records it; subsequent calls
-/// short-circuit. Called by every outbound engine push (CRDT, columnar,
+/// Idempotent per session via the client's announce tracker: the first call
+/// for a name sends the frame and records it; subsequent calls
+/// short-circuit. Origin answers with the collection's incarnation, or with a
+/// refusal. A retryable refusal makes the collection due again after its
+/// backoff. Called by every outbound engine push (CRDT, columnar,
 /// vector, fts, spatial, timeseries) immediately before it emits data for a
 /// collection, so the announce ordering holds regardless of which engine
 /// carries the collection's first write. A missing/unreconstructable
@@ -151,17 +209,19 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    if !client
+        .announces()
+        .lock()
+        .await
+        .is_due(name, crate::runtime::now_millis())
     {
-        let announced = client.announced_collections().lock().await;
-        if announced.contains(name) {
-            return ControlFlow::Continue(());
-        }
+        return ControlFlow::Continue(());
     }
 
     let Some(meta) = delegate.get_collection_meta(name).await else {
         tracing::debug!(
             collection = %name,
-            "no persisted metadata; skipping schema announce (implicit collection)"
+            "no collection metadata; skipping schema announce, its CRDT deltas wait"
         );
         return ControlFlow::Continue(());
     };
@@ -170,6 +230,9 @@ where
         return ControlFlow::Continue(());
     };
 
+    let version = descriptor.descriptor_version;
+    // A client announce states no incarnation: Origin assigns it and answers
+    // with it.
     let msg = CollectionSchemaSyncMsg {
         descriptor,
         creation_hlc: Hlc::ZERO,
@@ -178,16 +241,14 @@ where
         tracing::error!(collection = %name, "failed to encode CollectionSchema frame; skipping");
         return ControlFlow::Continue(());
     };
+    // Marked before the send: the answer can arrive before the send returns,
+    // and a refusal recorded first must not be overwritten. A failed send
+    // ends the session, and the next session announces again.
+    client.announces().lock().await.mark_sent(name, version);
     if let Err(e) = send_binary(sink, frame).await {
         tracing::warn!(collection = %name, error = %e, "CollectionSchema send failed");
         return ControlFlow::Break(());
     }
-
-    client
-        .announced_collections()
-        .lock()
-        .await
-        .insert(name.to_string());
     tracing::debug!(collection = %name, "announced CollectionSchema to Origin");
 
     ControlFlow::Continue(())
@@ -196,6 +257,10 @@ where
 /// Announce collection schemas for every collection with pending CRDT deltas
 /// that hasn't already been announced in this session, so Origin materializes
 /// the collection before its deltas arrive.
+///
+/// A collection whose incarnation Lite forgot is announced too, with or
+/// without pending deltas. Dropping its local state also drops its deltas,
+/// and the answer still has to set the current incarnation.
 pub(in crate::sync::transport) async fn push_collection_schemas<S>(
     client: &Arc<SyncClient>,
     delegate: &Arc<dyn SyncDelegate>,
@@ -205,12 +270,21 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let pending = delegate.pending_deltas();
-    if pending.is_empty() {
+    let versions = delegate.collection_schema_versions();
+    let mut names = {
+        let mut announces = client.announces().lock().await;
+        let mut names = announces.relearn_names();
+        for (collection, version) in versions {
+            if announces.mark_bumped(&collection, version) {
+                names.push(collection);
+            }
+        }
+        names
+    };
+    names.extend(delegate.pending_deltas().into_iter().map(|d| d.collection));
+    if names.is_empty() {
         return ControlFlow::Continue(());
     }
-
-    let mut names: Vec<String> = pending.into_iter().map(|d| d.collection).collect();
     names.sort_unstable();
     names.dedup();
 
@@ -231,6 +305,10 @@ where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    // Read before the pending queue. A recreated collection's local state is
+    // dropped before its new incarnation is held, so a delta read after this
+    // map never predates the drop and carries the incarnation it was built on.
+    let incarnations = client.sendable_incarnations().await;
     let pending = delegate.pending_deltas();
     if pending.is_empty() {
         return ControlFlow::Continue(());
@@ -245,7 +323,7 @@ where
     // session rotates it, and the rows queued by that rotation must go out
     // under the new identity or be refused again.
     let mut msgs = client
-        .build_delta_pushes(&pending, delegate.sync_identity().peer_id)
+        .build_delta_pushes(&pending, delegate.sync_identity().peer_id, &incarnations)
         .await;
     if msgs.is_empty() {
         return ControlFlow::Continue(()); // flow control window full — wait for ACKs
@@ -264,7 +342,13 @@ where
         let seq = match seq_by_mid.get(&msg.mutation_id).copied() {
             Some(s) if s != 0 => s, // reuse stable seq (reconnect re-send)
             _ => {
-                let s = delegate.next_stream_seq(stream_id).await;
+                let s = match delegate.next_stream_seq(stream_id).await {
+                    Ok(seq) => seq,
+                    Err(error) => {
+                        tracing::error!(%error, "CRDT sequence assignment failed; delivery stopped");
+                        return ControlFlow::Break(());
+                    }
+                };
                 delegate.set_pending_delta_seq(msg.mutation_id, s).await; // persist back to engine
                 s
             }

@@ -21,6 +21,15 @@ pub(crate) async fn persist_declaration<S: StorageEngine>(
     collection: &str,
     record: &SearchDeclarationRecord,
 ) -> Result<(), LiteError> {
+    let (key, bytes) = encoded(collection, record)?;
+    storage.put(Namespace::Meta, &key, &bytes).await
+}
+
+/// The storage key and bytes of `record`, the declaration of `collection`.
+fn encoded(
+    collection: &str,
+    record: &SearchDeclarationRecord,
+) -> Result<(Vec<u8>, Vec<u8>), LiteError> {
     record.check(collection)?;
     let bytes = zerompk::to_msgpack_vec(record).map_err(|error| LiteError::Serialization {
         detail: error.to_string(),
@@ -33,7 +42,32 @@ pub(crate) async fn persist_declaration<S: StorageEngine>(
             ),
         });
     }
-    storage.put(Namespace::Meta, &key, &bytes).await
+    Ok((key, bytes))
+}
+
+/// The write of the declaration tombstone of `collection` at `revision`,
+/// for a batch the caller commits. A sync purge writes it, and wasm32
+/// builds have no sync client.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn declaration_tombstone_op(
+    collection: &str,
+    revision: u64,
+) -> Result<crate::storage::engine::WriteOp, LiteError> {
+    let (key, value) = encoded(collection, &tombstone(revision))?;
+    Ok(crate::storage::engine::WriteOp::Put {
+        ns: Namespace::Meta,
+        key,
+        value,
+    })
+}
+
+/// The tombstone record of a dropped declaration at `revision`.
+fn tombstone(revision: u64) -> SearchDeclarationRecord {
+    SearchDeclarationRecord {
+        format_version: DECLARATION_FORMAT,
+        revision,
+        declaration: None,
+    }
 }
 
 pub(crate) async fn persist_declaration_tombstone<S: StorageEngine>(
@@ -41,16 +75,7 @@ pub(crate) async fn persist_declaration_tombstone<S: StorageEngine>(
     collection: &str,
     revision: u64,
 ) -> Result<(), LiteError> {
-    persist_declaration(
-        storage,
-        collection,
-        &SearchDeclarationRecord {
-            format_version: DECLARATION_FORMAT,
-            revision,
-            declaration: None,
-        },
-    )
-    .await
+    persist_declaration(storage, collection, &tombstone(revision)).await
 }
 
 pub(crate) async fn load_declarations<S: StorageEngine>(

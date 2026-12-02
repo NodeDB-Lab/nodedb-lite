@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nodedb_client::NodeDb;
+use nodedb_client::{NodeDb, NodeDbGraph};
 use nodedb_lite::{CorruptionPolicy, Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault};
 use nodedb_types::graph::Direction;
 use nodedb_types::text_search::TextSearchParams;

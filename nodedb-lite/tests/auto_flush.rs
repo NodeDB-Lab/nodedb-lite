@@ -43,7 +43,10 @@ async fn auto_flush_persists_without_explicit_flush() {
                 .await
                 .expect("open db"),
         );
-        db.start_auto_flush(200);
+        assert!(
+            !db.start_auto_flush(200),
+            "the open already started a flush task, so a second start is refused"
+        );
 
         db.kv_put("col", "key", b"auto_flushed")
             .await
@@ -88,8 +91,11 @@ async fn disabled_auto_flush_does_not_persist() {
         let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
             .await
             .expect("open storage");
+        // A sync-enabled KV write commits with its outbound entry before it
+        // returns, so only a sync-disabled write is buffered for a flush.
         let config = LiteConfig {
             auto_flush_ms: 0,
+            sync_enabled: false,
             ..LiteConfig::default()
         };
         let db = Arc::new(
@@ -98,7 +104,7 @@ async fn disabled_auto_flush_does_not_persist() {
                 .expect("open db"),
         );
         // auto_flush_ms=0 → start_auto_flush is a no-op.
-        db.start_auto_flush(0);
+        assert!(!db.start_auto_flush(0), "a zero interval starts no task");
 
         db.kv_put("col", "key", b"unflushed").await.expect("kv_put");
 
@@ -117,6 +123,38 @@ async fn disabled_auto_flush_does_not_persist() {
              got: {got:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// start_auto_flush_runs_one_task
+// ---------------------------------------------------------------------------
+
+/// A database opened with auto-flush disabled starts one flush task on the
+/// first call. Every later call is refused while that task runs.
+#[tokio::test]
+async fn start_auto_flush_runs_one_task() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("auto_flush_unique.pagedb");
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("open storage");
+    let config = LiteConfig {
+        auto_flush_ms: 0,
+        ..LiteConfig::default()
+    };
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .expect("open db");
+    assert!(db.start_auto_flush(200), "the first start spawns the task");
+    assert!(
+        !db.start_auto_flush(200),
+        "a second start while the task runs is refused"
+    );
+    assert!(
+        !db.start_auto_flush(50),
+        "another interval is refused too: the running task keeps its own"
+    );
+    db.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -384,8 +422,11 @@ async fn open_with_config_auto_flush_ms_zero_leaves_writes_unflushed() {
         let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
             .await
             .expect("open storage");
+        // A sync-enabled KV write commits with its outbound entry before it
+        // returns, so only a sync-disabled write is buffered for a flush.
         let config = LiteConfig {
             auto_flush_ms: 0,
+            sync_enabled: false,
             ..LiteConfig::default()
         };
         let db = NodeDbLite::open_with_config(storage, config)

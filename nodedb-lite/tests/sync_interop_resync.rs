@@ -17,7 +17,8 @@ use nodedb_types::sync::wire::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
-use common::origin::{OriginServer, connect_and_handshake};
+use common::crdt_unit::upsert_delta;
+use common::origin::{OriginServer, announce_collection, connect_and_handshake};
 
 // ── helper ────────────────────────────────────────────────────────────────────
 
@@ -94,12 +95,18 @@ async fn snapshot_lsn_reflects_wal_state() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "lsn_verify").await;
 
     let mut engine = CrdtEngine::new(4001).expect("create engine");
-    engine
-        .upsert("lsn_verify", "doc-lsn", &[("x", loro::LoroValue::I64(1))])
-        .expect("upsert");
-    let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+    let delta_bytes = upsert_delta(
+        &mut engine,
+        "lsn_verify",
+        "doc-lsn",
+        &[("x", loro::LoroValue::I64(1))],
+    )
+    .delta_bytes;
+    // Origin checks CRC32C on every non-empty delta.
+    let checksum = crc32c::crc32c(&delta_bytes);
 
     let push_msg = DeltaPushMsg {
         collection: "lsn_verify".into(),
@@ -107,13 +114,17 @@ async fn snapshot_lsn_reflects_wal_state() {
         delta: delta_bytes,
         peer_id: 4001,
         mutation_id: 1,
-        checksum: 0,
-        device_valid_time_ms: None,
+        checksum,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation: incarnation,
     };
     let bytes = SyncFrame::try_encode(SyncMessageType::DeltaPush, &push_msg)
         .expect("encode DeltaPush")
@@ -140,43 +151,47 @@ async fn concurrent_deltas_from_two_peers() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    let incarnation = announce_collection(&mut ws, "concurrent").await;
 
     let mut engine1 = CrdtEngine::new(4002).expect("create engine1");
-    engine1
-        .upsert(
-            "concurrent",
-            "doc-p1",
-            &[("author", loro::LoroValue::String("peer1".into()))],
-        )
-        .expect("upsert engine1");
+    let delta1 = upsert_delta(
+        &mut engine1,
+        "concurrent",
+        "doc-p1",
+        &[("author", loro::LoroValue::String("peer1".into()))],
+    );
 
     let mut engine2 = CrdtEngine::new(4003).expect("create engine2");
-    engine2
-        .upsert(
-            "concurrent",
-            "doc-p2",
-            &[("author", loro::LoroValue::String("peer2".into()))],
-        )
-        .expect("upsert engine2");
+    let delta2 = upsert_delta(
+        &mut engine2,
+        "concurrent",
+        "doc-p2",
+        &[("author", loro::LoroValue::String("peer2".into()))],
+    );
 
-    for (peer_id, mutation_id, engine, doc_id) in [
-        (4002u64, 1u64, &engine1, "doc-p1"),
-        (4003u64, 2u64, &engine2, "doc-p2"),
+    for (peer_id, mutation_id, delta, doc_id) in [
+        (4002u64, 1u64, delta1, "doc-p1"),
+        (4003u64, 2u64, delta2, "doc-p2"),
     ] {
-        let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+        let delta_bytes = delta.delta_bytes;
+        let checksum = crc32c::crc32c(&delta_bytes);
         let msg = DeltaPushMsg {
             collection: "concurrent".into(),
             document_id: doc_id.into(),
             delta: delta_bytes,
             peer_id,
             mutation_id,
-            checksum: 0,
-            device_valid_time_ms: None,
+            checksum,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         let bytes = SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
             .expect("encode DeltaPush")

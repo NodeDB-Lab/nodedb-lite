@@ -68,7 +68,9 @@ fn ts_scan_bucketed_with_gap_fill() {
     // Data at t=1000, t=2000, t=4000 (bucket 3000 is empty — gap).
     let eng = ingest_samples("metrics", &[(1000, 10.0), (2000, 20.0), (4000, 40.0)]);
 
-    let buckets = eng.aggregate_by_bucket("metrics", &TimeRange::new(0, 5000), 1000);
+    let buckets = eng
+        .aggregate_by_bucket("metrics", &TimeRange::new(0, 5000), 1000)
+        .expect("native buckets");
 
     let starts: Vec<i64> = buckets.iter().map(|(b, _, _, _, _)| *b).collect();
     assert!(starts.contains(&1000), "missing bucket at 1000");
@@ -93,7 +95,9 @@ fn ts_scan_system_as_of_cutoff() {
     // Samples at t=1000 (before cutoff) and t=9000 (after cutoff).
     let eng = ingest_samples("metrics", &[(1000, 1.0), (9000, 9.0)]);
 
-    let all = eng.scan("metrics", &TimeRange::new(0, i64::MAX));
+    let all = eng
+        .scan("metrics", &TimeRange::new(0, i64::MAX))
+        .expect("native rows");
     assert_eq!(all.len(), 2);
 
     // The scan handler applies system_as_of_ms as a proxy filter on ts.
@@ -106,21 +110,34 @@ fn ts_scan_system_as_of_cutoff() {
 
 // ── Gap-fill strategies ───────────────────────────────────────────────────────
 
-/// Bucketed scan over data at 1000, 2000, 4000 with a 1000 ms bucket.
+/// Bucketed scan over data at 1000, 2000, 4000 with a 1000 ms bucket. Each
+/// row is the bucket, then `count(*)`, then `sum(value)`.
 fn gap_fill_scan(gap_fill: &str) -> Result<QueryResult, LiteError> {
     let eng = ingest_samples("metrics", &[(1000, 10.0), (2000, 20.0), (4000, 40.0)]);
+    let aggregates = [
+        ("count".to_string(), "*".to_string()),
+        ("sum".to_string(), "value".to_string()),
+    ];
     bucket_scan(
         &eng,
         "metrics",
         &BucketScanParams {
             range: TimeRange::new(0, 5000),
             bucket_ms: 1000,
-            aggregates: &[],
+            aggregates: &aggregates,
             gap_fill,
             projection: &[],
             limit: 0,
+            output_columns: &[],
         },
     )
+}
+
+fn has_bucket(result: &QueryResult, bucket: i64) -> bool {
+    result
+        .rows
+        .iter()
+        .any(|row| row[0] == Value::Integer(bucket))
 }
 
 fn bucket_row(result: &QueryResult, bucket: i64) -> Vec<Value> {
@@ -176,16 +193,28 @@ fn gap_fill_prev_carries_the_last_bucket_forward() {
 }
 
 #[test]
-fn gap_fill_null_and_none_emit_null_for_missing_buckets() {
-    for strategy in ["null", "none", ""] {
+fn gap_fill_null_emits_null_for_missing_buckets() {
+    let result = gap_fill_scan("null").expect("scan");
+    let filled = bucket_row(&result, 3000);
+    assert!(
+        filled[1..].iter().all(|v| *v == Value::Null),
+        "null filled with {filled:?}"
+    );
+    let present = bucket_row(&result, 2000);
+    assert_eq!(present[1], Value::Integer(1));
+}
+
+/// `none` and an empty strategy fill nothing, as Origin's bucketed scan does.
+#[test]
+fn gap_fill_none_emits_only_buckets_with_samples() {
+    for strategy in ["none", ""] {
         let result = gap_fill_scan(strategy).expect("scan");
-        let filled = bucket_row(&result, 3000);
         assert!(
-            filled[1..].iter().all(|v| *v == Value::Null),
-            "strategy {strategy:?} filled with {filled:?}"
+            !has_bucket(&result, 3000),
+            "strategy {strategy:?} filled bucket 3000: {:?}",
+            result.rows
         );
-        let present = bucket_row(&result, 2000);
-        assert_eq!(present[1], Value::Integer(1));
+        assert_eq!(bucket_row(&result, 2000)[1], Value::Integer(1));
     }
 }
 

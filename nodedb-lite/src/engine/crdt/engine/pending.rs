@@ -23,8 +23,9 @@ impl CrdtEngine {
     /// Clear all pending deltas (used for partial flush recovery).
     /// The CRDT state is authoritative — pending deltas are regenerated on next mutation.
     pub fn clear_pending_deltas(&mut self) {
-        self.pending_deltas.clear();
-        self.unpersisted_deltas.clear();
+        let removed = std::mem::take(&mut self.pending_deltas);
+        self.mark_deltas_retired(removed.iter().map(|delta| delta.mutation_id));
+        self.pending_max_mutation_id = 0;
     }
 
     /// Mark a queue entry as not matching its stored form, stamping it with a
@@ -34,6 +35,7 @@ impl CrdtEngine {
     /// so an edit that lands while a flush is committing is distinguishable
     /// from the state that flush actually wrote.
     pub(in crate::engine::crdt) fn mark_delta_unpersisted(&mut self, mutation_id: u64) {
+        self.pending_max_mutation_id = self.pending_max_mutation_id.max(mutation_id);
         self.delta_revision += 1;
         self.unpersisted_deltas
             .insert(mutation_id, self.delta_revision);
@@ -48,7 +50,12 @@ impl CrdtEngine {
     /// committed, passing the revision handed out here — not the entry's
     /// current one, which may have moved on since.
     pub fn pending_deltas_needing_write(&self) -> impl Iterator<Item = (&PendingDelta, u64)> {
-        self.pending_deltas.iter().filter_map(|d| {
+        let count = if self.unpersisted_deltas.is_empty() {
+            0
+        } else {
+            self.pending_deltas.len()
+        };
+        self.pending_deltas.iter().take(count).filter_map(|d| {
             self.unpersisted_deltas
                 .get(&d.mutation_id)
                 .map(|&revision| (d, revision))
@@ -86,13 +93,18 @@ impl CrdtEngine {
 
     /// Drop a single pending delta by `mutation_id` without touching CRDT state.
     ///
-    /// Unlike [`reject_delta`](Self::reject_delta), this does **not** delete the
-    /// document — the row stays in local CRDT state (so local reads/search work);
-    /// it is simply never pushed to Origin. Used to keep a document local-only
+    /// Unlike a rejection rollback ([`Self::prepare_reject_rollback`]), this
+    /// does **not** change the row. The row stays in local CRDT state, so local
+    /// reads and search work. It is never pushed to Origin. Used to keep a document local-only
     /// when the host's `SyncGate` rejects it for sync.
     pub fn drop_pending(&mut self, mutation_id: u64) {
-        self.pending_deltas.retain(|d| d.mutation_id != mutation_id);
-        self.unpersisted_deltas.remove(&mutation_id);
+        if let Some(position) = self
+            .pending_deltas
+            .iter()
+            .position(|delta| delta.mutation_id == mutation_id)
+        {
+            drop(self.remove_pending_at(position));
+        }
     }
 
     /// Assign a stable stream seq to a pending delta the first time it is sent.
@@ -128,37 +140,9 @@ impl CrdtEngine {
     /// acknowledged mutation is removed; the rest stay queued until their own
     /// acks arrive.
     pub fn acknowledge(&mut self, acked_id: u64) {
-        self.pending_deltas.retain(|d| d.mutation_id != acked_id);
-        self.unpersisted_deltas.remove(&acked_id);
+        self.drop_pending(acked_id);
     }
 
-    /// Roll back a specific pending delta (after DeltaReject with CompensationHint).
-    ///
-    /// This is a best-effort operation — Loro CRDTs don't support true undo.
-    /// For document mutations, we delete the affected row and let the
-    /// application re-create it with corrected values.
-    ///
-    /// Returns the rejected delta if found.
-    pub fn reject_delta(&mut self, mutation_id: u64) -> Option<PendingDelta> {
-        if let Some(pos) = self
-            .pending_deltas
-            .iter()
-            .position(|d| d.mutation_id == mutation_id)
-        {
-            let delta = self.pending_deltas.remove(pos);
-            self.unpersisted_deltas.remove(&mutation_id);
-            // Best-effort rollback: delete the affected document from its own
-            // collection's document. The application should handle the
-            // CompensationHint and re-create with corrected values.
-            if let Some(state) = self.states.get(&delta.collection) {
-                let _ = state.delete(&delta.collection, &delta.document_id);
-            }
-            self.sync_indexes(&delta.collection, [delta.document_id.as_str()]);
-            Some(delta)
-        } else {
-            None
-        }
-    }
     // ─── Vector Clock ────────────────────────────────────────────────
 
     /// Export the current vector clock as a serializable map.
@@ -171,16 +155,7 @@ impl CrdtEngine {
     /// merge takes the maximum counter so an id shared with a remote peer is
     /// never regressed.
     pub fn export_vector_clock(&self) -> HashMap<String, u64> {
-        let mut clock: HashMap<String, u64> = HashMap::new();
-        // Loro's VersionVector maps PeerID → Counter.
-        // We encode PeerID as hex string for wire compatibility.
-        for state in self.states.values() {
-            for (peer, counter) in state.oplog_version_vector().iter() {
-                let entry = clock.entry(format!("{peer:016x}")).or_insert(0);
-                *entry = (*entry).max(*counter as u64);
-            }
-        }
-        clock
+        super::cell::export_vector_clock_from_states(&self.states)
     }
 
     /// Set the acked version for a collection (after sync handshake).
@@ -229,7 +204,9 @@ mod tests {
     }
 
     #[test]
-    fn reject_delta_rolls_back() {
+    fn a_published_reject_rollback_removes_a_row_the_delta_created() {
+        use crate::engine::crdt::engine::test_support::{crdt_memory, publish};
+
         let mut engine = CrdtEngine::new(1).unwrap();
         let mid = engine
             .upsert(
@@ -240,8 +217,14 @@ mod tests {
             .unwrap();
 
         assert!(engine.exists("users", "u1"));
-        let rejected = engine.reject_delta(mid).unwrap();
-        assert_eq!(rejected.collection, "users");
+        let unit = engine
+            .prepare_reject_rollback(mid, crdt_memory())
+            .unwrap()
+            .unwrap();
+        assert_eq!(unit.collection(), "users");
+        assert!(engine.exists("users", "u1"), "the fork leaves the row live");
+        publish(&mut engine, unit);
+        engine.drop_pending(mid);
         assert!(!engine.exists("users", "u1"));
         assert_eq!(engine.pending_count(), 0);
     }

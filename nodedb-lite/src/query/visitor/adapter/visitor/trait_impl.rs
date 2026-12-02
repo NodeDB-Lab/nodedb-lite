@@ -17,9 +17,9 @@ use nodedb_sql::{
     HybridSearchTripleVisitArgs, HybridSearchVisitArgs, InsertVisitArgs, JoinVisitArgs,
     LateralLoopVisitArgs, LateralTopKVisitArgs, MergeVisitArgs, RecursiveScanVisitArgs,
     RecursiveValueVisitArgs, ScanVisitArgs, SpatialScanVisitArgs, SubqueryVisitArgs,
-    TextSearchVisitArgs, TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpsertVisitArgs,
-    VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
-    VectorSearchVisitArgs,
+    TextSearchVisitArgs, TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpdateVisitArgs,
+    UpsertVisitArgs, VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs,
+    VectorPrimaryUpdateVisitArgs, VectorSearchVisitArgs,
 };
 
 use crate::error::LiteError;
@@ -42,7 +42,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     }
 
     fn scan(&mut self, args: ScanVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::scan(self.engine, args)
+        reads_scan::scan(self.engine, self.context.txn, args)
     }
 
     fn point_get(
@@ -55,6 +55,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     ) -> Result<LiteFut<'a>, LiteError> {
         reads_scan::point_get(
             self.engine,
+            self.context.txn,
             collection,
             alias,
             engine_type,
@@ -71,22 +72,45 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         dml::upsert(self.engine, self.mutation_permit()?, args)
     }
 
-    fn update(
-        &mut self,
-        collection: &str,
-        engine_type: EngineType,
-        assignments: &[(String, SqlExpr)],
-        filters: &[Filter],
-        target_keys: &[SqlValue],
-        returning: bool,
-    ) -> Result<LiteFut<'a>, LiteError> {
+    fn update(&mut self, args: UpdateVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
+        let UpdateVisitArgs {
+            collection,
+            engine: engine_type,
+            assignments,
+            valid_time,
+            filters,
+            target_keys,
+            returning,
+        } = args;
+        // A columnar update reads valid time from its assignments. A
+        // document update carries the change beside its assignments, since
+        // a document row body never holds valid time.
+        let (assignments, valid_time) = match engine_type {
+            EngineType::DocumentSchemaless | EngineType::DocumentStrict => (
+                std::borrow::Cow::Borrowed(assignments),
+                nodedb_physical::physical_plan::ValidTimeChange {
+                    from_ms: valid_time.from_ms,
+                    until_ms: valid_time.until_ms,
+                },
+            ),
+            EngineType::KeyValue
+            | EngineType::Columnar
+            | EngineType::Timeseries
+            | EngineType::Spatial
+            | EngineType::Array
+            | EngineType::ContinuousAggregate => (
+                nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time),
+                nodedb_physical::physical_plan::ValidTimeChange::default(),
+            ),
+        };
         dml::update(
             self.engine,
             self.mutation_permit()?,
             dml::UpdateRequest {
                 collection,
                 engine_type,
-                assignments,
+                assignments: &assignments,
+                valid_time,
                 filters,
                 target_keys,
                 returning,
@@ -100,6 +124,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         engine_type: EngineType,
         filters: &[Filter],
         target_keys: &[SqlValue],
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
         dml::delete(
             self.engine,
@@ -108,6 +133,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
             engine_type,
             filters,
             target_keys,
+            returning,
         )
     }
 
@@ -127,7 +153,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     }
 
     fn vector_search(&mut self, args: VectorSearchVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_search::vector_search(self.engine, args)
+        reads_search::vector_search(self.engine, self.context.txn, args)
     }
 
     fn text_search(&mut self, args: TextSearchVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
@@ -138,7 +164,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         &mut self,
         args: DocumentIndexLookupVisitArgs<'_>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::document_index_lookup(self.engine, args)
+        reads_scan::document_index_lookup(self.engine, self.context.txn, args)
     }
 
     fn range_scan(
@@ -149,7 +175,15 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         upper: Option<&SqlValue>,
         limit: usize,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::range_scan(self.engine, collection, field, lower, upper, limit)
+        reads_scan::range_scan(
+            self.engine,
+            self.context.txn,
+            collection,
+            field,
+            lower,
+            upper,
+            limit,
+        )
     }
 
     fn insert_select(
@@ -158,27 +192,29 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         source: &nodedb_sql::types::SqlPlan,
         column_map: &[(String, SqlExpr)],
         source_columns: &[(String, String)],
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
         dml::insert_select(
             self.engine,
-            self.mutation_permit()?,
+            self.context.clone(),
             target,
             source,
             column_map,
             source_columns,
+            returning,
         )
     }
 
     fn update_from(&mut self, args: UpdateFromVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        dml::update_from(self.engine, self.mutation_permit()?, args)
+        dml::update_from(self.engine, self.context.clone(), args)
     }
 
     fn join(&mut self, args: JoinVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::join(self.engine, self.permit, args)
+        reads_combine::join(self.engine, self.context.clone(), args)
     }
 
     fn aggregate(&mut self, args: AggregateVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::aggregate(self.engine, self.permit, args)
+        reads_combine::aggregate(self.engine, self.context.clone(), args)
     }
 
     fn union(
@@ -186,7 +222,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         inputs: &[nodedb_sql::types::SqlPlan],
         distinct: bool,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::union(self.engine, self.permit, inputs, distinct)
+        reads_combine::union(self.engine, self.context.clone(), inputs, distinct)
     }
 
     fn intersect(
@@ -195,7 +231,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         right: &nodedb_sql::types::SqlPlan,
         all: bool,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::intersect(self.engine, self.permit, left, right, all)
+        reads_combine::intersect(self.engine, self.context.clone(), left, right, all)
     }
 
     fn except(
@@ -204,7 +240,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         right: &nodedb_sql::types::SqlPlan,
         all: bool,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::except(self.engine, self.permit, left, right, all)
+        reads_combine::except(self.engine, self.context.clone(), left, right, all)
     }
 
     fn cte(
@@ -212,15 +248,15 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         definitions: &[(String, nodedb_sql::types::SqlPlan)],
         outer: &nodedb_sql::types::SqlPlan,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::cte(self.engine, self.permit, definitions, outer)
+        reads_combine::cte(self.engine, self.context.clone(), definitions, outer)
     }
 
     fn subquery(&mut self, args: SubqueryVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_combine::subquery(self.engine, self.permit, args)
+        reads_combine::subquery(self.engine, self.context.clone(), args)
     }
 
     fn merge(&mut self, args: MergeVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        dml::merge(self.engine, self.mutation_permit()?, args)
+        dml::merge(self.engine, self.context.clone(), args)
     }
 
     fn multi_vector_search(
@@ -229,8 +265,16 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         query_vector: &[f32],
         top_k: usize,
         ef_search: usize,
+        temporal: &TemporalScope,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_search::multi_vector_search(self.engine, collection, query_vector, top_k, ef_search)
+        reads_search::multi_vector_search(
+            self.engine,
+            collection,
+            query_vector,
+            top_k,
+            ef_search,
+            temporal,
+        )
     }
 
     fn sparse_search(
@@ -239,8 +283,20 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         field: &str,
         query_entries: &[(u32, f32)],
         top_k: usize,
+        filters: &[Filter],
+        temporal: &TemporalScope,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_search::sparse_search(self.engine, collection, field, query_entries, top_k)
+        reads_search::sparse_search(
+            self.engine,
+            reads_search::SparseSearch {
+                collection,
+                field,
+                query_entries,
+                top_k,
+                filters,
+                temporal,
+            },
+        )
     }
 
     fn hybrid_search(&mut self, args: HybridSearchVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
@@ -269,8 +325,18 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         &mut self,
         collection: &str,
         rows: &[Vec<(String, SqlValue)>],
+        valid_time: &[Option<nodedb_sql::types::ValidInterval>],
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        dml::timeseries_ingest(self.engine, self.mutation_permit()?, collection, rows)
+        // The timeseries ingest reads valid time from the row's own cells.
+        let rows = nodedb_sql::valid_time::rows_with_valid_time(collection, rows, valid_time)?;
+        dml::timeseries_ingest(
+            self.engine,
+            self.mutation_permit()?,
+            collection,
+            &rows,
+            returning,
+        )
     }
 
     fn vector_primary_insert(
@@ -324,11 +390,11 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     }
 
     fn lateral_top_k(&mut self, args: LateralTopKVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::lateral_top_k(self.engine, self.permit, args)
+        reads_scan::lateral_top_k(self.engine, self.context.clone(), args)
     }
 
     fn lateral_loop(&mut self, args: LateralLoopVisitArgs<'_>) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::lateral_loop(self.engine, self.permit, args)
+        reads_scan::lateral_loop(self.engine, self.context.clone(), args)
     }
 
     fn kv_insert(
@@ -338,6 +404,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         ttl_secs: u64,
         intent: nodedb_sql::types::plan::KvInsertIntent,
         on_conflict_updates: &[(String, SqlExpr)],
+        returning: Option<&nodedb_sql::types::ResolvedReturning>,
     ) -> Result<LiteFut<'a>, LiteError> {
         kv::kv_insert(
             self.engine,
@@ -346,6 +413,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
             ttl_secs,
             intent,
             on_conflict_updates,
+            returning,
         )
     }
 
@@ -359,19 +427,18 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
 
     fn alter_array(
         &mut self,
-        name: &str,
-        audit_retain_ms: Option<Option<i64>>,
-        minimum_audit_retain_ms: Option<u64>,
+        args: nodedb_sql::AlterArrayVisitArgs<'_>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        ddl::alter_array(self.engine, name, audit_retain_ms, minimum_audit_retain_ms)
+        ddl::alter_array(self.engine, args)
     }
 
     fn insert_array(
         &mut self,
         name: &str,
         rows: &[nodedb_sql::types_array::ArrayInsertRow],
+        valid_time: Option<nodedb_sql::types::ValidInterval>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        array::insert_array(self.engine, name, rows)
+        array::insert_array(self.engine, name, rows, valid_time)
     }
 
     fn delete_array(
@@ -384,32 +451,16 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
 
     fn array_slice(
         &mut self,
-        name: &str,
-        slice: &nodedb_sql::types_array::ArraySliceAst,
-        attr_projection: &[String],
-        limit: u32,
-        temporal: &TemporalScope,
+        args: nodedb_sql::ArraySliceVisitArgs<'_>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        array::array_slice(self.engine, name, slice, attr_projection, limit, temporal)
-    }
-
-    fn array_project(
-        &mut self,
-        name: &str,
-        attr_projection: &[String],
-    ) -> Result<LiteFut<'a>, LiteError> {
-        array::array_project(self.engine, name, attr_projection)
+        array::array_slice(self.engine, args)
     }
 
     fn array_agg(
         &mut self,
-        name: &str,
-        attr: &str,
-        reducer: &nodedb_sql::types_array::ArrayReducerAst,
-        group_by_dim: Option<&str>,
-        temporal: &TemporalScope,
+        args: nodedb_sql::ArrayAggVisitArgs<'_>,
     ) -> Result<LiteFut<'a>, LiteError> {
-        array::array_agg(self.engine, name, attr, reducer, group_by_dim, temporal)
+        array::array_agg(self.engine, args)
     }
 
     fn array_elementwise(
@@ -418,8 +469,9 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         right: &str,
         op: nodedb_sql::types_array::ArrayBinaryOpAst,
         attr: &str,
+        temporal: &TemporalScope,
     ) -> Result<LiteFut<'a>, LiteError> {
-        array::array_elementwise(self.engine, left, right, op, attr)
+        array::array_elementwise(self.engine, left, right, op, attr, temporal)
     }
 
     fn array_flush(&mut self, name: &str) -> Result<LiteFut<'a>, LiteError> {

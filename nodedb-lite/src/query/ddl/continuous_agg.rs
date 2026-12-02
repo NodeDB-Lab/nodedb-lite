@@ -29,12 +29,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         sql: &str,
     ) -> Result<QueryResult, LiteError> {
         let def = parse_create_sql(sql)?;
+        crate::nodedb::collection::check_user_collection(&def.name)?;
+        crate::nodedb::collection::check_user_collection(&def.source)?;
 
-        let mut ts = match self.timeseries.lock() {
-            Ok(t) => t,
-            Err(p) => p.into_inner(),
-        };
-        ts.continuous_agg_mgr.register(def.clone())?;
+        crate::query::meta_ops::handle_register_continuous_aggregate(self, def.clone()).await?;
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -59,11 +57,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .trim()
             .to_lowercase();
 
-        let mut ts = match self.timeseries.lock() {
-            Ok(t) => t,
-            Err(p) => p.into_inner(),
-        };
-        ts.continuous_agg_mgr.unregister(&name);
+        crate::query::meta_ops::handle_unregister_continuous_aggregate(self, &name).await?;
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -85,12 +79,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .strip_prefix("SHOW CONTINUOUS AGGREGATES FOR ")
             .map(|s| s.trim().to_lowercase());
 
-        let ts = match self.timeseries.lock() {
-            Ok(t) => t,
-            Err(p) => p.into_inner(),
-        };
+        let ts = crate::query::meta_ops::continuous_agg::agg_view(self, source_filter.as_deref())?;
+        let mgr = ts.mgr();
 
-        let names = ts.continuous_agg_mgr.list();
+        let names = mgr.list();
         let columns = vec![
             "name".into(),
             "source".into(),
@@ -104,7 +96,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         let mut rows: Vec<Vec<Value>> = Vec::new();
         for name in names {
-            let Some(def) = ts.continuous_agg_mgr.get(name) else {
+            let Some(def) = mgr.get(name) else {
                 continue;
             };
             if source_filter.as_deref().is_some_and(|f| def.source != f) {
@@ -126,7 +118,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 Value::String(gb_str),
                 Value::String(format!("{:?}", def.refresh_policy)),
                 Value::Integer(def.retention_period_ms as i64),
-                Value::Integer(ts.continuous_agg_mgr.watermark(name)),
+                Value::Integer(mgr.watermark(name)),
             ]);
         }
 

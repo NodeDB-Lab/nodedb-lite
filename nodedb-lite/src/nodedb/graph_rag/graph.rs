@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{GraphRagParams, fusion::search_results_to_ranked};
-use crate::engine::graph::{index::Direction, traversal::DEFAULT_MAX_VISITED};
-use crate::{
-    nodedb::{LockExt, NodeDbLite},
-    storage::engine::StorageEngine,
+use crate::engine::graph::{
+    index::Direction, published::csr_view_for_collection, traversal::DEFAULT_MAX_VISITED,
 };
+use crate::{nodedb::NodeDbLite, storage::engine::StorageEngine};
 use nodedb_client::NodeDb;
 use nodedb_types::{
     error::{NodeDbError, NodeDbResult},
@@ -26,7 +25,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         params: &GraphRagParams<'_>,
     ) -> NodeDbResult<Vec<SearchResult>> {
+        let witness = self.fts_state.commits.scoped_read_witness()?;
+
         if params.top_k == 0 || params.allowed_ids.is_some_and(HashSet::is_empty) {
+            self.fts_state.commits.check_scoped_witness(witness)?;
             return Ok(Vec::new());
         }
         if !params.rrf_k.is_finite() || params.rrf_k < 0.0 {
@@ -96,8 +98,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         );
         let vector_map: HashMap<&str, &SearchResult> =
             vector_results.iter().map(|r| (r.id.as_str(), r)).collect();
-        let crdt = self.crdt.lock_or_recover();
-        Ok(fused
+        let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, params.collection)?;
+        let results = fused
             .into_iter()
             .map(|f| {
                 let (distance, metadata) = match vector_map.get(f.document_id.as_str()) {
@@ -105,22 +107,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     None => {
                         let metadata = crdt
                             .read(params.collection, &f.document_id)
-                            .map(|val| {
-                                crate::nodedb::convert::loro_value_to_document(&f.document_id, &val)
-                                    .fields
-                            })
+                            .map(|val| crate::nodedb::convert::loro_row_fields(&val))
+                            .transpose()?
                             .unwrap_or_default();
                         (f.rrf_score as f32, metadata)
                     }
                 };
-                SearchResult {
+                Ok(SearchResult {
                     node_id: Some(NodeId::from_validated(f.document_id.clone())),
                     id: f.document_id,
                     distance,
                     metadata,
-                }
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>, crate::error::LiteError>>()?;
+        self.fts_state.commits.check_scoped_witness(witness)?;
+        Ok(results)
     }
 
     fn expand_rag_nodes(
@@ -131,11 +133,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut seen: HashSet<String> = seeds.iter().cloned().collect();
         let mut queue: VecDeque<(String, u8)> = seeds.into_iter().map(|id| (id, 0)).collect();
         let mut nodes = Vec::new();
-        let csr_map = self.csr.lock_or_recover();
-        let csr = csr_map.get(params.collection);
+        let csr = csr_view_for_collection(&self.csr, params.collection)?;
         while let Some((id, depth)) = queue.pop_front() {
             if depth < params.graph_depth
-                && let Some(csr) = csr
+                && let Some(csr) = csr.as_deref()
             {
                 let mut neighbors = csr.neighbors(&id, &[], Direction::Out);
                 neighbors.sort_unstable_by(|a, b| a.1.cmp(&b.1));

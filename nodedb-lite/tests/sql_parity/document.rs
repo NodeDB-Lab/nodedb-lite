@@ -272,8 +272,12 @@ async fn document_select_constant_parity() {
         nodedb_types::value::Value::Integer(i) => *i,
         other => panic!("expected Integer, got {other:?}"),
     };
-    // Origin types an integer constant as int8 in the row description, so
-    // the extended-protocol read decodes it as i64.
-    let origin_val: i64 = origin_rows[0].get::<_, i64>(0);
-    assert_eq!(lite_val, origin_val, "SELECT 42 value must match");
+    // Origin types an integer literal by PostgreSQL width: 42 fits int4, so
+    // the row description says int4 and the read decodes an i32.
+    let origin_val: i32 = origin_rows[0].get::<_, i32>(0);
+    assert_eq!(
+        lite_val,
+        i64::from(origin_val),
+        "SELECT 42 value must match"
+    );
 }

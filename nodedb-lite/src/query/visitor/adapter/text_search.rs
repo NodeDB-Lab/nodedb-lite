@@ -21,6 +21,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::query::scan_filter_convert::encode_scan_filters;
+use crate::query::search_cut::search_system_time;
 use crate::storage::engine::StorageEngine;
 
 use super::visitor::LiteFut;
@@ -46,7 +47,10 @@ pub(super) fn lower_text_search<'a, S: StorageEngine + 'a>(
         shape,
         filters,
         scores,
+        temporal,
     } = args;
+    // One scope reads the index and the document bodies.
+    let system_time = search_system_time(temporal, collection, "text search")?;
     // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
     let collection =
         nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, collection);
@@ -71,6 +75,7 @@ pub(super) fn lower_text_search<'a, S: StorageEngine + 'a>(
             rls_filters: Vec::new(),
             scores,
             bound: None,
+            system_time,
         },
         TextSearchShape::Match {
             field,
@@ -91,6 +96,7 @@ pub(super) fn lower_text_search<'a, S: StorageEngine + 'a>(
                 filters,
                 rls_filters: Vec::new(),
                 scores,
+                system_time,
             }
         }
         TextSearchShape::Match {
@@ -123,6 +129,7 @@ pub(super) fn lower_text_search<'a, S: StorageEngine + 'a>(
                 filters,
                 rls_filters: Vec::new(),
                 scores,
+                system_time,
             }
         }
     };

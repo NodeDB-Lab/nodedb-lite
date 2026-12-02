@@ -11,6 +11,7 @@ use crate::error::LiteError;
 // Charge a conservative tree node per entry, including links and unused slots.
 pub(super) const TREE_ENTRY_BYTES: usize = 128;
 
+#[cfg(test)]
 pub(super) enum AffectedRows<'a> {
     One(&'a str),
     Collection,
@@ -109,23 +110,36 @@ impl CrdtEngine {
 
     /// Cold restore and exceptional partial imports enumerate once.
     /// Startup retains O(collection size) transient row-ID allocation.
-    pub(super) fn reconcile_live_collection(&mut self, collection: &str) {
+    /// A row that does not read as a document leaves the index entries as
+    /// they were, and the live-ID set still matches the rows. The error
+    /// returns once both are done.
+    pub(super) fn reconcile_live_collection(&mut self, collection: &str) -> Result<(), LiteError> {
         let ids = self
             .states
             .get(collection)
             .map(|state| state.row_ids(collection))
             .unwrap_or_default();
         let previous = self.remove_live_collection(collection).unwrap_or_default();
-        if let Some(catalog) = &self.indexes {
-            catalog.resync(
+        if self.local_only {
+            let touched: Vec<&str> = previous
+                .iter()
+                .chain(ids.iter())
+                .map(String::as_str)
+                .collect();
+            self.mark_rows_dirty(collection, touched);
+        }
+        let indexed = match &self.indexes {
+            Some(catalog) => catalog.resync(
                 collection,
                 previous.iter().chain(ids.iter()).map(String::as_str),
                 |id| {
-                    self.read(collection, id)
+                    self.read_document(collection, id)
                         .map(|row| crate::index::document::row_value(&row))
+                        .transpose()
                 },
-            );
-        }
+            ),
+            None => Ok(()),
+        };
         for id in ids {
             // Consume the existing enumeration instead of cloning it again.
             if self
@@ -150,9 +164,15 @@ impl CrdtEngine {
                 }
             }
         }
+        indexed
     }
 
-    pub(super) fn reconcile_affected(&mut self, collection: &str, affected: AffectedRows<'_>) {
+    #[cfg(test)]
+    pub(super) fn reconcile_affected(
+        &mut self,
+        collection: &str,
+        affected: AffectedRows<'_>,
+    ) -> Result<(), LiteError> {
         match affected {
             AffectedRows::One(id) => self.sync_indexes(collection, [id]),
             AffectedRows::Collection => self.reconcile_live_collection(collection),
@@ -163,7 +183,10 @@ impl CrdtEngine {
 #[cfg(test)]
 mod tests {
     use super::CrdtEngine;
+    use crate::engine::crdt::RejectRowChange;
     use crate::engine::crdt::engine::rollback::Rollback;
+    use crate::engine::crdt::engine::row_write::CrdtUnitWrite;
+    use crate::engine::crdt::engine::test_support::{crdt_memory, publish};
     use crate::engine::crdt::engine::types::CrdtRowWrite;
     use crate::error::LiteError;
     use loro::LoroValue;
@@ -177,13 +200,23 @@ mod tests {
     }
 
     #[test]
-    fn live_ids_follow_scalar_deferred_and_mixed_writes() {
+    fn live_ids_follow_scalar_prepared_and_mixed_writes() {
         let mut engine = CrdtEngine::new(1).unwrap();
         let fields = fields();
         engine.upsert("docs", "*", &fields).unwrap();
         engine.set_fields("docs", "*", &fields).unwrap();
-        engine.upsert_deferred("docs", "b", &fields).unwrap();
-        engine.set_fields_deferred("docs", "c", &fields).unwrap();
+        let unit = engine
+            .prepare_unit(
+                "docs",
+                &[
+                    ("b", CrdtUnitWrite::Upsert(&fields)),
+                    ("c", CrdtUnitWrite::SetFields(&fields)),
+                ],
+                true,
+                crdt_memory(),
+            )
+            .unwrap();
+        publish(&mut engine, unit);
         engine
             .batch_write(&[
                 (CrdtRowWrite::Upsert, "docs", "d", &fields),
@@ -191,9 +224,11 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(ids(&engine), ["*", "b", "c", "d", "e"]);
-        engine.delete_deferred("docs", "b").unwrap();
+        let unit = engine
+            .prepare_unit("docs", &[("b", CrdtUnitWrite::Delete)], true, crdt_memory())
+            .unwrap();
+        publish(&mut engine, unit);
         engine.delete("docs", "*").unwrap();
-        engine.flush_deltas().unwrap();
         assert_eq!(ids(&engine), ["c", "d", "e"]);
         engine.clear_collection("docs").unwrap();
         assert!(ids(&engine).is_empty());
@@ -279,12 +314,25 @@ mod tests {
         assert_eq!(ids(&restored), ["a", "b"]);
         source.delete("docs", "a").unwrap();
         let delta = &source.pending_deltas().last().unwrap().delta_bytes;
-        restored.import_remote("docs", delta).unwrap();
+        let unit = restored
+            .prepare_remote_import("docs", delta, crdt_memory())
+            .unwrap();
+        assert_eq!(
+            ids(&restored),
+            ["a", "b"],
+            "the fork leaves live ids unchanged"
+        );
+        publish(&mut restored, unit);
         assert_eq!(ids(&restored), ["b"]);
         restored.rotate_peer_id(3).unwrap();
         assert_eq!(ids(&restored), ["b"]);
         let mutation = restored.pending_deltas()[0].mutation_id;
-        restored.reject_delta(mutation);
+        let unit = restored
+            .prepare_reject_rollback(mutation, crdt_memory())
+            .unwrap()
+            .unwrap();
+        publish(&mut restored, unit);
+        restored.drop_pending(mutation);
         assert!(ids(&restored).is_empty());
         assert_eq!(restored.live_id_bytes, 0);
     }
@@ -307,20 +355,39 @@ mod tests {
     fn live_ids_follow_list_edits_and_policy_rejection() {
         let mut engine = CrdtEngine::new(1).unwrap();
         engine.upsert("docs", "*", &fields()).unwrap();
+        let block = |text: &str| {
+            std::collections::HashMap::from([(
+                "text".to_string(),
+                nodedb_types::Value::String(text.into()),
+            )])
+        };
         engine
-            .list_insert("docs", "*", "blocks", 0, &sonic_rs::json!({"text": "a"}))
+            .list_insert("docs", "*", "blocks", 0, &block("a"))
             .unwrap();
         engine
-            .list_insert("docs", "*", "blocks", 1, &sonic_rs::json!({"text": "b"}))
+            .list_insert("docs", "*", "blocks", 1, &block("b"))
             .unwrap();
         engine.list_move("docs", "*", "blocks", 0, 1).unwrap();
         engine.list_delete("docs", "*", "blocks", 0).unwrap();
         assert_eq!(ids(&engine), ["*"]);
-        let mutation = engine.pending_deltas().last().unwrap().mutation_id;
-        engine.reject_delta_with_policy(
-            mutation,
-            &nodedb_types::sync::compensation::CompensationHint::IntegrityViolation,
-        );
+        // Rejecting the write that created the row rolls back every later
+        // write of the row with it.
+        let mutation = engine.pending_deltas()[0].mutation_id;
+        let decision = engine
+            .decide_reject_with_policy(
+                mutation,
+                &nodedb_types::sync::compensation::CompensationHint::IntegrityViolation,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.change, RejectRowChange::Rollback);
+        assert!(decision.retire);
+        let unit = engine
+            .prepare_reject_rollback(mutation, crdt_memory())
+            .unwrap()
+            .unwrap();
+        publish(&mut engine, unit);
+        engine.drop_pending(mutation);
         assert!(ids(&engine).is_empty());
         assert_eq!(engine.live_id_bytes, 0);
     }

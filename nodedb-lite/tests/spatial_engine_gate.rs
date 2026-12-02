@@ -6,12 +6,18 @@
 //!   `nodedb_spatial::predicates` API applied to known geometries.
 //! - Persistence round-trip: insert, flush, drop, reopen with the same
 //!   on-disk path, query returns identical results (no rebuild from CRDT).
+//! - SRID-tagged geometries: a projected index, a mixed-SRID refusal, and
+//!   `ST_3DDWithin` over Z, each through SQL.
 
+use nodedb_client::NodeDb;
 use nodedb_lite::storage::engine::StorageEngine;
 use nodedb_lite::{Encryption, NodeDbLite, PagedbStorageDefault, PagedbStorageMem};
 use nodedb_spatial::predicates::{contains::st_contains, intersects::st_intersects};
 use nodedb_types::BoundingBox;
-use nodedb_types::geometry::Geometry;
+use nodedb_types::document::Document;
+use nodedb_types::error::ErrorCode;
+use nodedb_types::geometry::{Geometry, Ordinates, Srid, SridGeometry};
+use nodedb_types::value::Value;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -25,14 +31,18 @@ const FIELD: &str = "location";
 /// - "tokyo"      ( 139.7,  35.7)  — Asia
 /// - "sydney"     ( 151.2, -33.9)  — Australia
 /// - "nairobi"    (  36.8,  -1.3)  — Africa
-fn sample_points() -> Vec<(&'static str, Geometry)> {
+fn sample_points() -> Vec<(&'static str, SridGeometry)> {
     vec![
-        ("london", Geometry::point(-0.1278, 51.5074)),
-        ("new_york", Geometry::point(-74.0060, 40.7128)),
-        ("tokyo", Geometry::point(139.6917, 35.6895)),
-        ("sydney", Geometry::point(151.2093, -33.8688)),
-        ("nairobi", Geometry::point(36.8219, -1.2921)),
+        ("london", wgs84(-0.1278, 51.5074)),
+        ("new_york", wgs84(-74.0060, 40.7128)),
+        ("tokyo", wgs84(139.6917, 35.6895)),
+        ("sydney", wgs84(151.2093, -33.8688)),
+        ("nairobi", wgs84(36.8219, -1.2921)),
     ]
+}
+
+fn wgs84(lng: f64, lat: f64) -> SridGeometry {
+    SridGeometry::wgs84(Geometry::point(lng, lat))
 }
 
 /// Bounding box covering only the European region (roughly).
@@ -70,7 +80,9 @@ async fn bbox_query_returns_expected_subset() {
     let db = open_in_memory().await;
 
     for (id, geom) in sample_points() {
-        db.spatial_insert(COLLECTION, FIELD, id, &geom);
+        db.spatial_insert(COLLECTION, FIELD, id, &geom)
+            .await
+            .expect("spatial_insert");
     }
 
     // Europe bbox should include only "london".
@@ -212,7 +224,9 @@ async fn spatial_index_persists_across_restart() {
         let db = NodeDbLite::open(storage).await.expect("open NodeDbLite");
 
         for (id, geom) in sample_points() {
-            db.spatial_insert(COLLECTION, FIELD, id, &geom);
+            db.spatial_insert(COLLECTION, FIELD, id, &geom)
+                .await
+                .expect("spatial_insert");
         }
 
         // Confirm query works before flush.
@@ -300,12 +314,9 @@ async fn upsert_and_delete_after_restart() {
             .await
             .expect("open storage");
         let db = NodeDbLite::open(storage).await.expect("open db");
-        db.spatial_insert(
-            COLLECTION,
-            FIELD,
-            "london",
-            &Geometry::point(-0.1278, 51.5074),
-        );
+        db.spatial_insert(COLLECTION, FIELD, "london", &wgs84(-0.1278, 51.5074))
+            .await
+            .expect("spatial_insert");
         db.flush().await.expect("flush");
         db.shutdown().await;
     }
@@ -317,7 +328,9 @@ async fn upsert_and_delete_after_restart() {
         let db = NodeDbLite::open(storage).await.expect("reopen db");
 
         // Upsert london to a totally different location (south Atlantic).
-        db.spatial_insert(COLLECTION, FIELD, "london", &Geometry::point(-25.0, -40.0));
+        db.spatial_insert(COLLECTION, FIELD, "london", &wgs84(-25.0, -40.0))
+            .await
+            .expect("spatial_insert");
 
         // Old European position should no longer be found.
         let europe = db.spatial_search_bbox(COLLECTION, FIELD, &europe_bbox());
@@ -335,4 +348,158 @@ async fn upsert_and_delete_after_restart() {
             "upserted position should appear in south-atlantic bbox"
         );
     }
+}
+
+// ── Test 4b: Writes after the last flush survive a restart ──────────────────
+
+#[tokio::test]
+async fn spatial_writes_without_a_flush_survive_a_restart() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let path = dir.path().join("spatial_unflushed.db");
+    let config = nodedb_lite::LiteConfig {
+        auto_flush_ms: 0,
+        ..nodedb_lite::LiteConfig::default()
+    };
+
+    // One flushed entry, then an upsert, an insert and a delete that no
+    // flush covers.
+    {
+        let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+            .await
+            .expect("open storage");
+        let db = NodeDbLite::open_with_config(storage, config.clone())
+            .await
+            .expect("open db");
+        db.spatial_insert(COLLECTION, FIELD, "london", &wgs84(-0.1278, 51.5074))
+            .await
+            .expect("spatial_insert");
+        db.spatial_insert(COLLECTION, FIELD, "tokyo", &wgs84(139.6917, 35.6895))
+            .await
+            .expect("spatial_insert");
+        db.flush().await.expect("flush");
+        db.spatial_insert(COLLECTION, FIELD, "london", &wgs84(-25.0, -40.0))
+            .await
+            .expect("upsert");
+        db.spatial_insert(COLLECTION, FIELD, "nairobi", &wgs84(36.8219, -1.2921))
+            .await
+            .expect("insert");
+        db.spatial_delete(COLLECTION, FIELD, "tokyo")
+            .await
+            .expect("delete");
+        db.shutdown().await;
+    }
+
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("reopen storage");
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .expect("reopen db");
+    let everywhere = BoundingBox::new(-180.0, -90.0, 180.0, 90.0);
+    assert_eq!(
+        db.spatial_search_bbox(COLLECTION, FIELD, &everywhere).len(),
+        2,
+        "london and nairobi remain, tokyo is deleted"
+    );
+    assert!(
+        db.spatial_search_bbox(COLLECTION, FIELD, &europe_bbox())
+            .is_empty(),
+        "the upsert moved london out of Europe"
+    );
+    let south_atlantic = BoundingBox::new(-30.0, -50.0, -20.0, -30.0);
+    assert_eq!(
+        db.spatial_search_bbox(COLLECTION, FIELD, &south_atlantic)
+            .len(),
+        1
+    );
+}
+
+// ── Test 5: SRID-tagged geometries through SQL ───────────────────────────────
+
+const SITES: &str = "sites";
+
+/// EPSG:32648, WGS 84 / UTM zone 48N, in metres.
+const UTM_48N: u32 = 32648;
+
+fn utm(x: f64, y: f64, z: f64) -> SridGeometry {
+    SridGeometry::with_ordinates(
+        Srid::new(UTM_48N).expect("valid code"),
+        Geometry::point(x, y),
+        Ordinates::new(Some(vec![z]), None),
+    )
+    .expect("one Z per coordinate")
+}
+
+/// Store `geom` in a document and index it, the way an app writes a site.
+async fn put_site(db: &NodeDbLite<PagedbStorageMem>, id: &str, geom: SridGeometry) {
+    let mut doc = Document::new(id);
+    doc.set(FIELD, Value::Geometry(geom.clone()));
+    db.document_put(SITES, doc).await.expect("document_put");
+    db.spatial_insert(SITES, FIELD, id, &geom)
+        .await
+        .expect("spatial_insert");
+}
+
+async fn ids(db: &NodeDbLite<PagedbStorageMem>, sql: &str) -> Vec<String> {
+    let result = db
+        .execute_sql(sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("SQL {sql:?}: {e}"));
+    let mut ids: Vec<String> = result
+        .rows
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::String(s) => s.clone(),
+            other => panic!("id column holds {other:?}"),
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// `ST_3DDWithin` counts the Z gap: a point 30 m away in plan and 40 m up
+/// lies 50 m away. `ST_DWithin` measures the plan distance only. The same
+/// rows Origin returns for the same writes.
+#[tokio::test]
+async fn st_3ddwithin_counts_z_in_a_projected_srid() {
+    let db = open_in_memory().await;
+    put_site(&db, "level", utm(500_030.0, 0.0, 40.0)).await;
+    put_site(&db, "high", utm(500_030.0, 0.0, 400.0)).await;
+    put_site(&db, "far", utm(510_000.0, 0.0, 0.0)).await;
+    let q = "ST_GeomFromText('POINT Z (500000 0 0)', 32648)";
+
+    let three_d = format!("SELECT id FROM {SITES} WHERE ST_3DDWithin({FIELD}, {q}, 50.5)");
+    assert_eq!(ids(&db, &three_d).await, ["level"]);
+    let plan = format!("SELECT id FROM {SITES} WHERE ST_DWithin({FIELD}, {q}, 50.5)");
+    assert_eq!(ids(&db, &plan).await, ["high", "level"]);
+}
+
+/// The first entry fixes the index SRID. A write or a query in another SRID
+/// is refused with a data exception, and the index keeps its entries.
+#[tokio::test]
+async fn a_second_srid_in_one_index_is_refused() {
+    let db = open_in_memory().await;
+    put_site(&db, "a", utm(500_000.0, 0.0, 0.0)).await;
+
+    let err = db
+        .spatial_insert(SITES, FIELD, "b", &wgs84(105.0, 0.0))
+        .await
+        .expect_err("a WGS 84 point in a UTM index is refused");
+    assert_eq!(err.code(), ErrorCode::DATA_EXCEPTION, "{err}");
+
+    let wgs84_query = format!(
+        "SELECT id FROM {SITES} WHERE ST_DWithin({FIELD}, \
+         '{{\"type\":\"Point\",\"coordinates\":[105.0,0.0]}}', 10)"
+    );
+    let err = db
+        .execute_sql(&wgs84_query, &[])
+        .await
+        .expect_err("a WGS 84 query on a UTM index is refused");
+    assert_eq!(err.code(), ErrorCode::DATA_EXCEPTION, "{err}");
+
+    let utm_query = format!(
+        "SELECT id FROM {SITES} WHERE \
+         ST_DWithin({FIELD}, ST_GeomFromText('POINT (500000 0)', 32648), 1)"
+    );
+    assert_eq!(ids(&db, &utm_query).await, ["a"]);
 }

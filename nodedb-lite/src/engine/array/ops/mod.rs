@@ -1,5 +1,5 @@
 pub mod aggregate;
 pub mod compact;
 pub mod elementwise;
-pub mod project;
+pub mod slice;
 pub mod util;

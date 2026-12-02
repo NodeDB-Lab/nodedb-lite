@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Sorted-index entries a KV write batch implies.
 //!
-//! Every KV write reaches storage through `kv_ops::indexes::kv_commit`,
+//! Every KV write reaches storage through `kv_ops::source`,
 //! which adds the ops planned here to the same storage batch as the rows.
 //! A row and its sorted entries therefore commit together or not at all.
 

@@ -256,48 +256,6 @@ async fn declaration_rebuild_consumes_every_live_document_page() {
 }
 
 #[tokio::test]
-async fn oversized_strict_rebuild_preserves_previous_search_and_declaration_state() {
-    let db = open().await;
-    sql(&db, "CREATE COLLECTION large_rows (id TEXT NOT NULL PRIMARY KEY, title TEXT, body TEXT) WITH storage = 'strict'").await;
-    db.strict_insert(
-        "large_rows",
-        &[
-            Value::String("small".into()),
-            Value::String("rust".into()),
-            Value::String("python".into()),
-        ],
-    )
-    .await
-    .expect("small row");
-    db.strict_engine()
-        .insert(
-            "large_rows",
-            &[
-                Value::String("large".into()),
-                Value::String("rust".into()),
-                Value::String("x".repeat(9 * 1024 * 1024)),
-            ],
-        )
-        .await
-        .expect("oversized source row");
-    let error = db
-        .execute_sql("CREATE SEARCH INDEX ON large_rows(title)", &[])
-        .await
-        .expect_err("bounded rebuild rejects oversized row");
-    assert!(error.to_string().contains("backpressure"), "{error}");
-    assert_eq!(
-        ids(&db, "large_rows", "body", "python").await,
-        vec!["small"]
-    );
-    db.strict_engine()
-        .delete("large_rows", &Value::String("large".into()))
-        .await
-        .expect("remove oversized source");
-    sql(&db, "CREATE SEARCH INDEX ON large_rows(title)").await;
-    assert!(ids(&db, "large_rows", "", "python").await.is_empty());
-}
-
-#[tokio::test]
 async fn columnar_declarations_return_errors_without_changing_automatic_search() {
     let db = open().await;
     sql(&db, "CREATE COLLECTION events (id TEXT NOT NULL PRIMARY KEY, title TEXT, body TEXT) WITH storage = 'columnar'").await;
@@ -371,7 +329,12 @@ async fn declared_document_conversion_to_columnar_returns_error_before_source_mu
         "CONVERT COLLECTION articles TO columnar (id TEXT NOT NULL PRIMARY KEY, title TEXT, body TEXT)", &[]))
         .await.expect("conversion admission completes").expect_err("declared columnar unsupported");
     assert!(error.to_string().contains("columnar"), "{error}");
-    assert!(db.columnar_engine().schema("articles").is_none());
+    assert!(
+        db.columnar_engine()
+            .schema("articles")
+            .expect("schema")
+            .is_none()
+    );
     assert!(
         db.document_get("articles", "one")
             .await

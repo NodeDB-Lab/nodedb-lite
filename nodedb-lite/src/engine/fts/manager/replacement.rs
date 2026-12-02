@@ -2,9 +2,11 @@
 
 //! Private collection candidates reserve IDs from the live manager.
 
+use crate::engine::fts::FtsIndexKey;
+use nodedb_fts::UNVERSIONED;
 use nodedb_mem::MemoryGovernor;
 use nodedb_types::{Surrogate, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::registry::{
@@ -14,11 +16,12 @@ use crate::engine::fts::{LiteFtsIndex, catalog::SearchDeclarationRecord};
 use crate::error::LiteError;
 
 pub(crate) struct CollectionReplacement {
-    collection: String,
-    record: SearchDeclarationRecord,
-    indices: HashMap<String, LiteFtsIndex>,
-    governor: Arc<MemoryGovernor>,
-    retained: HashMap<String, super::retained::RetainedIndex>,
+    pub(super) collection: String,
+    pub(super) record: SearchDeclarationRecord,
+    pub(super) indices: HashMap<FtsIndexKey, LiteFtsIndex>,
+    pub(super) governor: Arc<MemoryGovernor>,
+    pub(super) retained: HashMap<FtsIndexKey, super::retained::RetainedIndex>,
+    pub(super) defaults: (String, bool),
 }
 
 impl FtsCollectionManager {
@@ -32,6 +35,10 @@ impl FtsCollectionManager {
         }
         let mut replacement = CollectionReplacement {
             collection: collection.into(),
+            defaults: record.declaration.as_ref().map_or_else(
+                || ("standard".to_owned(), false),
+                |declaration| (declaration.analyzer.clone(), declaration.fuzzy),
+            ),
             record,
             indices: HashMap::new(),
             governor: Arc::clone(&self.governor),
@@ -51,26 +58,51 @@ impl FtsCollectionManager {
         Ok(replacement)
     }
 
+    /// The surrogate a rebuild of `collection` indexes `id` under.
+    ///
+    /// It stays mapped until the replacement of `collection` publishes.
     pub(crate) fn reserve_surrogate(
         &mut self,
         collection: &str,
         id: &str,
     ) -> Result<Surrogate, LiteError> {
-        self.surrogate_for(collection, id)
+        let surrogate = self.surrogate_for(collection, id)?;
+        self.reserved
+            .entry(collection.to_owned())
+            .or_default()
+            .insert(surrogate.0);
+        Ok(surrogate)
     }
 
     /// Drop `collection`'s resident postings and leases before an open-time
     /// rebuild replaces them. Nothing serves the collection until the
     /// replacement publishes, so the old leases must not stack on the new ones.
-    pub(crate) fn release_for_rebuild(&mut self, collection: &str) {
+    ///
+    /// The ids the dropped indexes held stay mapped. The replacement releases
+    /// each one it does not hold again.
+    pub(crate) fn release_for_rebuild(&mut self, collection: &str) -> Result<(), LiteError> {
         let system = index_key(collection, "_geohash");
+        let dropped =
+            self.surrogates_of_indexes(|key| key_of_collection(key, collection) && key != &system)?;
+        self.orphaned
+            .entry(collection.to_owned())
+            .or_default()
+            .extend(dropped);
         self.indices
             .retain(|key, _| !key_of_collection(key, collection) || key == &system);
         self.retained
             .retain(|key, _| !key_of_collection(key, collection) || key == &system);
+        Ok(())
     }
 
-    pub(crate) fn publish_replacement(&mut self, replacement: CollectionReplacement) {
+    /// Swap `replacement` in for the live indexes of its collection.
+    ///
+    /// Each id the replaced indexes held or the rebuild reserved is then
+    /// released when no index holds it.
+    pub(crate) fn publish_replacement(
+        &mut self,
+        replacement: CollectionReplacement,
+    ) -> Result<(), LiteError> {
         let CollectionReplacement {
             collection,
             record,
@@ -79,12 +111,17 @@ impl FtsCollectionManager {
             ..
         } = replacement;
         let system = index_key(&collection, "_geohash");
+        let replaced =
+            self.surrogates_of_indexes(|key| key_of_collection(key, &collection) && key != &system);
         self.indices
             .retain(|key, _| !key_of_collection(key, &collection) || key == &system);
         self.retained
             .retain(|key, _| !key_of_collection(key, &collection) || key == &system);
+        let mut candidates = self.reserved.remove(&collection).unwrap_or_default();
+        candidates.extend(self.orphaned.remove(&collection).unwrap_or_default());
         self.indices.extend(indices);
         self.retained.extend(retained);
+        self.stale.remove(&collection);
         self.remove_declaration_policy(&collection);
         if let Some(declaration) = &record.declaration {
             self.collection_analyzers
@@ -95,6 +132,8 @@ impl FtsCollectionManager {
         if record.revision != 0 {
             self.declarations.insert(collection, record);
         }
+        candidates.extend(replaced?);
+        self.release_unheld(candidates)
     }
 }
 
@@ -105,28 +144,83 @@ impl CollectionReplacement {
         surrogate: Surrogate,
         fields: &HashMap<String, Value>,
     ) -> Result<(), LiteError> {
+        self.index_version(surrogate, fields, UNVERSIONED)
+    }
+
+    /// Replay a live version of document `surrogate` stored at system-time
+    /// ordinal `ordinal`: its text replaces the document's text in every
+    /// index, and the replaced text ends at `ordinal`.
+    pub(crate) fn index_version(
+        &mut self,
+        surrogate: Surrogate,
+        fields: &HashMap<String, Value>,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
         let texts = super::fields::selected_texts(fields, self.record.declaration.as_ref());
         let whole = super::fields::joined_text(&texts);
-        self.index_text("", surrogate, &whole)?;
+        self.index_text("", surrogate, &whole, ordinal)?;
+        let mut written: HashSet<FtsIndexKey> = HashSet::from([index_key(&self.collection, "")]);
         for (field, text) in texts {
             if !field.is_empty() {
-                self.index_text(field, surrogate, text)?;
+                self.index_text(field, surrogate, text, ordinal)?;
+                written.insert(index_key(&self.collection, field));
+            }
+        }
+        self.retract_except(surrogate, &written, ordinal)
+    }
+
+    /// Replay a tombstone of document `surrogate` stored at system-time
+    /// ordinal `ordinal`: the document's text ends there in every index.
+    pub(crate) fn remove_version(
+        &mut self,
+        surrogate: Surrogate,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
+        self.retract_except(surrogate, &HashSet::new(), ordinal)
+    }
+
+    /// End the text of `surrogate` at `ordinal` in every index outside `kept`.
+    fn retract_except(
+        &mut self,
+        surrogate: Surrogate,
+        kept: &HashSet<FtsIndexKey>,
+        ordinal: i64,
+    ) -> Result<(), LiteError> {
+        for (key, index) in self.indices.iter_mut() {
+            if !kept.contains(key) {
+                if ordinal != UNVERSIONED
+                    && let Some(retained) = self.retained.get_mut(key)
+                {
+                    retained.reserve_history(Arc::clone(&self.governor), key, index, surrogate)?;
+                }
+                super::versioned::retract_at(&self.collection, index, key, surrogate, ordinal)?;
             }
         }
         Ok(())
     }
 
-    fn index_text(
+    /// Replace the text of `surrogate` in the `field` index with `text`, at
+    /// system-time ordinal `ordinal`. Empty text removes the document.
+    pub(super) fn index_text(
         &mut self,
         field: &str,
         surrogate: Surrogate,
         text: &str,
+        ordinal: i64,
     ) -> Result<(), LiteError> {
+        let key = index_key(&self.collection, field);
         if text.is_empty() {
+            if let Some(index) = self.indices.get_mut(&key) {
+                if ordinal != UNVERSIONED
+                    && let Some(retained) = self.retained.get_mut(&key)
+                {
+                    retained.reserve_history(Arc::clone(&self.governor), &key, index, surrogate)?;
+                }
+                super::versioned::retract_at(&self.collection, index, &key, surrogate, ordinal)?;
+            }
             return Ok(());
         }
         self.ensure_index(field)?;
-        let key = index_key(&self.collection, field);
         let tokens = self
             .indices
             .get(&key)
@@ -136,7 +230,7 @@ impl CollectionReplacement {
                     format!("candidate index '{key}' is absent"),
                 )
             })?
-            .analyze_for_collection(0, 0, &key, text)
+            .analyze_for_collection(0, 0, key.collection(), text)
             .map_err(|error| fts_err(&self.collection, error))?;
         self.retained
             .get_mut(&key)
@@ -147,16 +241,19 @@ impl CollectionReplacement {
                 )
             })?
             .reserve_write(Arc::clone(&self.governor), &key, surrogate, &tokens)?;
-        self.indices
-            .get(&key)
-            .ok_or_else(|| {
-                fts_err(
-                    &self.collection,
-                    format!("candidate index '{key}' is absent"),
-                )
-            })?
-            .index_analyzed_document(0, 0, &key, surrogate, &tokens)
-            .map_err(|error| fts_err(&self.collection, error))
+        let index = self.indices.get_mut(&key).ok_or_else(|| {
+            fts_err(
+                &self.collection,
+                format!("candidate index '{key}' is absent"),
+            )
+        })?;
+        if ordinal != UNVERSIONED
+            && let Some(retained) = self.retained.get_mut(&key)
+        {
+            retained.reserve_history(Arc::clone(&self.governor), &key, index, surrogate)?;
+        }
+        super::versioned::retract_at(&self.collection, index, &key, surrogate, ordinal)?;
+        super::versioned::index_at(&self.collection, index, &key, surrogate, &tokens, ordinal)
     }
 
     fn ensure_index(&mut self, field: &str) -> Result<(), LiteError> {
@@ -165,18 +262,12 @@ impl CollectionReplacement {
             let mut retained = super::retained::RetainedIndex::default();
             retained.reserve_base(Arc::clone(&self.governor), &key)?;
             let index = resident_index(Arc::clone(&self.governor));
-            let (analyzer, fuzzy) = self
-                .record
-                .declaration
-                .as_ref()
-                .map_or(("standard", false), |declaration| {
-                    (declaration.analyzer.as_str(), declaration.fuzzy)
-                });
+            let (analyzer, fuzzy) = (&self.defaults.0, self.defaults.1);
             index
-                .set_collection_analyzer(0, 0, &key, analyzer)
+                .set_collection_analyzer(0, 0, key.collection(), analyzer)
                 .map_err(|error| fts_err(&self.collection, error))?;
             index
-                .set_collection_fuzzy(0, 0, &key, fuzzy)
+                .set_collection_fuzzy(0, 0, key.collection(), fuzzy)
                 .map_err(|error| fts_err(&self.collection, error))?;
             self.indices.insert(key.clone(), index);
             self.retained.insert(key, retained);
@@ -214,7 +305,7 @@ mod tests {
                 .len(),
             1
         );
-        manager.publish_replacement(candidate);
+        manager.publish_replacement(candidate).unwrap();
         assert!(
             manager
                 .search("docs", "", "alpha", 10, &TextSearchParams::default())
@@ -268,7 +359,7 @@ mod tests {
         candidate
             .index_document_fields("id", surrogate, &fields)
             .unwrap();
-        manager.publish_replacement(candidate);
+        manager.publish_replacement(candidate).unwrap();
         let resident = allocated(&governor);
         for _ in 0..100 {
             manager
@@ -276,7 +367,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(allocated(&governor), resident);
-        manager.drop_collection("docs");
+        manager.drop_collection("docs").unwrap();
         assert_eq!(allocated(&governor), 0);
     }
 
@@ -316,7 +407,7 @@ mod tests {
             candidate
                 .index_document_fields("id", surrogate, &fields)
                 .unwrap();
-            manager.publish_replacement(candidate);
+            manager.publish_replacement(candidate).unwrap();
             assert_eq!(
                 manager
                     .phrase_search("docs", "", &phrase, 10, &params)

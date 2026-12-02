@@ -69,12 +69,17 @@ async fn empty_delta_reject_no_hint() {
         peer_id: 2001,
         mutation_id: 1,
         checksum: 0,
-        device_valid_time_ms: None,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        // The empty-payload check comes before the incarnation check.
+        collection_incarnation: nodedb_types::hlc::Hlc::ZERO,
     };
 
     let reject = push_and_recv_reject(&mut ws, &msg).await;
@@ -105,12 +110,17 @@ async fn crc_mismatch_yields_integrity_violation_hint() {
         peer_id: 2002,
         mutation_id: 2,
         checksum: wrong_checksum,
-        device_valid_time_ms: None,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        // The checksum check comes before the incarnation check.
+        collection_incarnation: nodedb_types::hlc::Hlc::ZERO,
     };
 
     let reject = push_and_recv_reject(&mut ws, &msg).await;
@@ -143,12 +153,17 @@ async fn unauthenticated_push_yields_permission_denied() {
         peer_id: 2003,
         mutation_id: 3,
         checksum: 0,
-        device_valid_time_ms: None,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        // The auth check comes first, so no incarnation is needed.
+        collection_incarnation: nodedb_types::hlc::Hlc::ZERO,
     };
 
     let bytes = SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)

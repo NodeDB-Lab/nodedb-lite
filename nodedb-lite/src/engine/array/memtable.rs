@@ -125,7 +125,7 @@ pub struct PutCellArgs {
 }
 
 /// In-memory write buffer for a single array.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ArrayMemtable {
     tiles: BTreeMap<TileId, TileBuffer>,
 }

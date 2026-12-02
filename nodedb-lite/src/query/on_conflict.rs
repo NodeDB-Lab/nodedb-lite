@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::UpdateValue;
 use nodedb_types::value::Value;
 
@@ -19,6 +20,7 @@ pub(crate) fn apply_patch(
     row: &mut HashMap<String, Value>,
     patch: &[(String, UpdateValue)],
     excluded: &HashMap<String, Value>,
+    crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
     if patch.is_empty() {
         return Ok(());
@@ -27,6 +29,7 @@ pub(crate) fn apply_patch(
         patch,
         &Value::Object(row.clone()),
         &Value::Object(excluded.clone()),
+        crs,
     )?;
     row.extend(resolved);
     Ok(())
@@ -44,7 +47,8 @@ mod tests {
         let excluded = HashMap::from([("n".to_string(), Value::Integer(9))]);
         let bytes = zerompk::to_msgpack_vec(&Value::Integer(5)).expect("encode literal");
         let patch = vec![("n".to_string(), UpdateValue::Literal(bytes))];
-        apply_patch(&mut row, &patch, &excluded).expect("apply literal");
+        apply_patch(&mut row, &patch, &excluded, &CrsContext::builtin_only())
+            .expect("apply literal");
         assert_eq!(row.get("n"), Some(&Value::Integer(5)));
     }
 
@@ -58,7 +62,7 @@ mod tests {
             right: Box::new(QExpr::Literal(Value::Integer(1))),
         };
         let patch = vec![("n".to_string(), UpdateValue::Expr(expr))];
-        apply_patch(&mut row, &patch, &excluded).expect("apply expr");
+        apply_patch(&mut row, &patch, &excluded, &CrsContext::builtin_only()).expect("apply expr");
         assert_eq!(row.get("n"), Some(&Value::Integer(2)));
     }
 
@@ -68,7 +72,8 @@ mod tests {
         let excluded = HashMap::from([("n".to_string(), Value::Integer(9))]);
         let expr = QExpr::ExcludedColumn("n".to_string());
         let patch = vec![("n".to_string(), UpdateValue::Expr(expr))];
-        apply_patch(&mut row, &patch, &excluded).expect("apply excluded ref");
+        apply_patch(&mut row, &patch, &excluded, &CrsContext::builtin_only())
+            .expect("apply excluded ref");
         assert_eq!(row.get("n"), Some(&Value::Integer(9)));
     }
 }

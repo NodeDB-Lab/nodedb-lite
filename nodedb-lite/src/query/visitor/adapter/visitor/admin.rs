@@ -12,7 +12,8 @@ use crate::storage::engine::StorageEngine;
 use super::LiteFut;
 
 /// `SqlPlan::Truncate`: clear the collection through the engine the planner
-/// resolved, then apply `RESTART IDENTITY`.
+/// resolved, then apply `RESTART IDENTITY`. Inside a transaction block the
+/// block stages both until its COMMIT.
 pub(super) fn truncate<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
@@ -22,15 +23,17 @@ pub(super) fn truncate<'a, S: StorageEngine + 'a>(
 ) -> Result<LiteFut<'a>, LiteError> {
     let collection = collection.to_string();
     Ok(Box::pin(async move {
-        let result = crate::query::truncate::truncate_engine_coordinated(
+        crate::query::txn::truncate::stage::truncate(
             engine,
             Some(permit),
-            &collection,
-            engine_type,
+            crate::query::txn::truncate::stage::TruncateTarget {
+                collection: &collection,
+                engine: engine_type,
+                mode: crate::engine::columnar::TruncateMode::Now,
+                restart_identity,
+            },
         )
-        .await?;
-        crate::query::truncate::restart_identity(engine, &collection, restart_identity);
-        Ok(result)
+        .await
     }))
 }
 

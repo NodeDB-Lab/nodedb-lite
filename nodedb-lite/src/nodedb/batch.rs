@@ -1,240 +1,182 @@
 //! Batch operations and memory eviction for NodeDbLite.
 
-use nodedb_types::Namespace;
+use crate::engine::vector::VectorIndexKey;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::id::{EdgeId, NodeId};
 
-use crate::engine::crdt::engine::CrdtBatchOp;
-use crate::engine::graph::edge::{
-    edge_crdt_collection, edge_crdt_fields, edge_history_value, edge_id_for,
-};
-use crate::engine::graph::history;
-use crate::engine::graph::index::CsrIndex;
-use crate::engine::vector::nodes::{bind_node, encode_sidecar};
-use crate::engine::vector::resident::{check_insert_widths, lock_resident_or_create};
+use crate::engine::crdt::CrdtField;
+use crate::engine::crdt::engine::CrdtUnitWrite;
+use crate::engine::vector::resident::check_insert_widths;
 use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
-use crate::runtime::now_millis_i64;
 
+use super::graph_edges::EdgeInsert;
 use super::{LockExt, NodeDbLite};
+use crate::query::vector_source::{VectorChange, VectorSourceCommit};
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Batch insert vectors — O(1) CRDT delta export instead of O(N).
+    /// Batch insert vectors in one durable commit.
     ///
     /// Use this for bulk loading (cold-start hydration, benchmark setup, imports).
     /// Each vector is inserted into HNSW and tracked in the ID map. An id
     /// repeated in the batch, or already indexed, keeps one node: the latest
     /// vector. Each id's embedding dimension merges into its CRDT row, whose
-    /// other fields are kept.
+    /// other fields are kept. The rows, the vector source rows and the index
+    /// config commit in one storage batch. The batch queues no outbound entry.
     pub async fn batch_vector_insert(
         &self,
         collection: &str,
         vectors: &[(&str, &[f32])],
     ) -> NodeDbResult<()> {
+        crate::nodedb::collection::check_user_collection(collection)?;
         if vectors.is_empty() {
             return Ok(());
         }
 
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::storage(
-                crate::error::LiteError::Backpressure {
+        let guard = self.fts_state.admit_mutation().await?;
+        let result = async {
+            if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
+                return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
                     detail:
                         "batch vector insert rejected: memory governor is at Emergency pressure"
                             .into(),
-                },
-            ));
-        }
-
-        let dim = vectors[0].1.len();
-
-        // Every vector must fit the collection's index, loaded back if it was
-        // evicted, or the batch's first vector when there is none; a refusal
-        // writes nothing.
-        check_insert_widths(
-            &self.vector_state,
-            collection,
-            vectors.iter().map(|(_, e)| e.len()),
-        )
-        .await
-        .map_err(NodeDbError::from)?;
-
-        // Durable rows first, in ONE batch write. They are the source of truth
-        // the in-memory index and the pagedb segment are both derived from: a
-        // flush that finds no durable row for a collection writes no segment for
-        // it, so skipping this would make a bulk load non-durable.
-        {
-            let ops: Vec<_> = vectors
-                .iter()
-                .filter(|(_, embedding)| !embedding.is_empty())
-                .map(|(id, embedding)| {
-                    crate::engine::vector::durable::put_op(collection, id, embedding)
-                })
-                .collect();
-            if !ops.is_empty() {
-                self.storage
-                    .batch_write(&ops)
-                    .await
-                    .map_err(NodeDbError::storage)?;
+                }));
             }
-        }
 
-        // Each id's final node, for the codec sidecar: a node an id held
-        // earlier in the batch is already tombstoned.
-        let mut bound: std::collections::HashMap<&str, (u32, &[f32])> =
-            std::collections::HashMap::with_capacity(vectors.len());
-        {
-            let mut resident = lock_resident_or_create(&self.vector_state, collection, dim)
-                .await
-                .map_err(NodeDbError::from)?;
-            let index = resident.index();
-            for &(id, embedding) in vectors {
-                let node = bind_node(
-                    &self.vector_state,
-                    index,
-                    collection,
-                    id,
-                    embedding.to_vec(),
-                )
-                .map_err(NodeDbError::from)?;
-                bound.insert(id, (node, embedding));
-            }
-        }
-        // Encoded after the index lock is released: installing a sidecar
-        // trains on the index.
-        for (node, embedding) in bound.into_values() {
-            encode_sidecar(&self.vector_state, collection, node, embedding)
-                .map_err(|e| NodeDbError::bad_request(e.to_string()))?;
-        }
+            let index_key = VectorIndexKey::new(collection, "");
+            // Every vector must fit the collection's index, loaded back if it was
+            // evicted, or the batch's first vector when there is none; a refusal
+            // writes nothing.
+            check_insert_widths(
+                &self.vector_state,
+                &index_key,
+                vectors.iter().map(|(_, e)| e.len()),
+            )
+            .await?;
 
-        {
-            let mut crdt = self.crdt.lock_or_recover();
-
-            use crate::engine::crdt::{CrdtField, CrdtRowOp, CrdtRowWrite};
-
-            let fields: Vec<Vec<CrdtField<'_>>> = vectors
+            let field_lists = vectors
                 .iter()
-                .map(|&(_, emb)| {
-                    vec![(EMBEDDING_DIM_FIELD, loro::LoroValue::I64(emb.len() as i64))]
+                .map(|(_, embedding)| {
+                    let dim = i64::try_from(embedding.len()).map_err(|_| {
+                        NodeDbError::bad_request(format!(
+                            "embedding width {} exceeds i64; reduce the vector dimension",
+                            embedding.len()
+                        ))
+                    })?;
+                    Ok([(EMBEDDING_DIM_FIELD, loro::LoroValue::I64(dim))])
                 })
-                .collect();
-
+                .collect::<NodeDbResult<Vec<[CrdtField<'_>; 1]>>>()?;
             // A merge: each vector attaches to its row and keeps its fields.
-            let ops: Vec<CrdtRowOp<'_>> = vectors
+            let rows: Vec<(&str, CrdtUnitWrite<'_>)> = vectors
                 .iter()
-                .zip(fields.iter())
-                .map(|(&(id, _), f)| (CrdtRowWrite::SetFields, collection, id, f.as_slice()))
+                .zip(&field_lists)
+                .map(|(&(id, _), fields)| (id, CrdtUnitWrite::SetFields(fields)))
                 .collect();
+            let mut commit = VectorSourceCommit::begin(
+                &self.query_engine,
+                guard.permit(),
+                collection,
+                index_key,
+            )
+            .await?;
+            {
+                let mut crdt = self.crdt.lock_or_recover();
+                commit
+                    .history()
+                    .attach(&mut crdt, collection, &rows, true)?;
+            }
+            let changes = vectors
+                .iter()
+                .map(|&(id, vector)| VectorChange::Upsert { id, vector })
+                .collect();
+            commit
+                .commit(
+                    &self.query_engine,
+                    changes,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Vec::new(),
+                )
+                .await?;
 
-            crdt.batch_write(&ops).map_err(NodeDbError::from)?;
+            self.update_memory_stats();
+            Ok(())
         }
-
-        self.update_memory_stats();
-        Ok(())
+        .await;
+        guard.finish(result)
     }
 
-    /// Batch insert graph edges into a named collection — O(1) CRDT delta
-    /// export instead of O(N). Edges are isolated to `collection`.
+    /// Insert graph edges into `collection` for a bulk load, as one unit:
+    /// every edge lands, or none does.
     ///
-    /// Mirrors `graph_insert_edge`'s argument order (`from, to, edge_type,
-    /// properties`) and shares its edge-preparation logic (`EdgeId`
-    /// allocation, CRDT field list): a batch of one edge stores the same
-    /// `EdgeId` key and the same fields a single `graph_insert_edge` call
-    /// would, so `graph_delete_edge` can remove either durably and rebuild
-    /// never resurrects a deleted batch-inserted edge.
+    /// Takes `graph_insert_edge`'s argument order (`from, to, edge_type,
+    /// properties`) and writes through the same unit. A batch of one edge
+    /// stores the same `EdgeId` key and fields a single `graph_insert_edge`
+    /// call does, so `graph_delete_edge` removes either.
     ///
-    /// Bitemporal history is recorded per edge when `collection` is
-    /// bitemporal, and memory stats are updated once at the end. Returns
-    /// the allocated `EdgeId` for each input edge, in order.
+    /// The per-statement edge cap does not apply to a bulk load. Each edge
+    /// is valid for all time. Returns each edge's `EdgeId`, in input order.
     pub async fn batch_graph_insert_edges(
         &self,
         collection: &str,
         edges: &[(NodeId, NodeId, &str, Option<Document>)],
     ) -> NodeDbResult<Vec<EdgeId>> {
-        if edges.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::storage(
-                crate::error::LiteError::Backpressure {
-                    detail:
-                        "batch graph edge insert rejected: memory governor is at Emergency pressure"
-                            .into(),
-                },
-            ));
-        }
-
-        // Allocate every EdgeId (and validate every label) before mutating
-        // anything: a bad label refuses the whole batch, not just its tail.
-        let edge_ids: Vec<EdgeId> = edges
+        let inserts: Vec<EdgeInsert<'_>> = edges
             .iter()
-            .map(|(from, to, edge_type, _)| edge_id_for(from, to, edge_type))
-            .collect::<NodeDbResult<Vec<_>>>()?;
-
-        {
-            let memory = self.memory_for(nodedb_mem::EngineId::Graph);
-            let mut csr_map = self.csr.lock_or_recover();
-            let csr = csr_map
-                .entry(collection.to_string())
-                .or_insert_with(|| CsrIndex::new(memory));
-            for (from, to, edge_type, _) in edges {
-                let _ = csr.add_edge(from.as_str(), edge_type, to.as_str());
-            }
-        }
-
-        let edge_coll = edge_crdt_collection(collection);
-        let edge_keys: Vec<String> = edge_ids.iter().map(|id| format!("{id}")).collect();
-        let field_lists: Vec<Vec<(&str, loro::LoroValue)>> = edges
-            .iter()
-            .map(|(from, to, edge_type, properties)| {
-                edge_crdt_fields(from, to, edge_type, properties)
+            .map(|(from, to, label, properties)| EdgeInsert {
+                from,
+                to,
+                label,
+                properties: properties.clone(),
+                valid_from_ms: None,
+                valid_until_ms: None,
             })
             .collect();
-
-        {
-            let mut crdt = self.crdt.lock_or_recover();
-            let ops: Vec<CrdtBatchOp<'_>> = edge_keys
-                .iter()
-                .zip(field_lists.iter())
-                .map(|(key, fields)| (edge_coll.as_str(), key.as_str(), fields.as_slice()))
-                .collect();
-            crdt.batch_upsert(&ops).map_err(NodeDbError::storage)?;
-        }
-
-        // Record each edge's birth in the bitemporal history table if the
-        // collection has bitemporal tracking enabled.
-        let bitemporal = history::is_bitemporal(self.storage.as_ref(), collection)
+        self.insert_edge_unit("batch_graph_insert_edges", collection, &inserts)
             .await
-            .unwrap_or(false);
-        if bitemporal {
-            let system_from_ms = now_millis_i64();
-            for (i, (from, to, edge_type, properties)) in edges.iter().enumerate() {
-                let props_value = edge_history_value(from, to, edge_type, properties);
-                let _ = history::record_edge_insert(
-                    self.storage.as_ref(),
-                    collection,
-                    &edge_keys[i],
-                    &props_value,
-                    system_from_ms,
-                )
-                .await;
-            }
-        }
-
-        self.update_memory_stats();
-        Ok(edge_ids)
     }
 
     /// Compact all per-collection CSR graph indices (merge buffer into dense arrays).
     pub fn compact_graph(&self) -> NodeDbResult<()> {
-        let mut csr_map = self.csr.lock_or_recover();
-        for (name, csr) in csr_map.iter_mut() {
-            csr.compact().map_err(|e| {
-                NodeDbError::storage(format!("graph csr compact failed for '{name}': {e}"))
-            })?;
+        let memory = self.memory_for(nodedb_mem::EngineId::Graph);
+        let mut notes = crate::storage::publish_notes::PublishNotes::new();
+        let (compacted, err) = crate::engine::graph::published::with_csr_write(
+            &self.csr,
+            &self.csr_published,
+            &mut notes,
+            None,
+            |csr_map, deferred| {
+                let mut compacted = Vec::with_capacity(csr_map.len());
+                for (name, slot) in csr_map.iter_mut() {
+                    let (csr, replaced) =
+                        match crate::engine::graph::published::cow_csr_mut_replaced(slot, &memory) {
+                            Ok(pair) => pair,
+                            Err(e) => return (compacted, Some(NodeDbError::from(e))),
+                        };
+                    if let Some(old) = replaced {
+                        deferred.push(old);
+                    }
+                    if let Err(e) = csr.compact() {
+                        return (
+                            compacted,
+                            Some(NodeDbError::storage(format!(
+                                "graph csr compact failed for '{name}': {e}"
+                            ))),
+                        );
+                    }
+                    compacted.push(name.clone());
+                }
+                (compacted, None)
+            },
+        );
+        notes.handle();
+        for name in compacted {
+            self.fts_state.commits.snapshots.bump_structural(&name);
         }
-        Ok(())
+        match err {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Evict HNSW collections to reduce memory usage.
@@ -242,160 +184,119 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Persists each evicted collection to storage first, then drops
     /// it from memory. Collections are evicted smallest-first.
     pub async fn evict_collections(&self, max_to_evict: usize) -> NodeDbResult<usize> {
-        let mut evicted = 0;
+        let guard = self.fts_state.admit_mutation().await?;
+        let result = self.evict_collections_admitted(max_to_evict).await;
+        guard.finish(result)
+    }
 
-        let candidates: Vec<(String, usize)> = {
+    async fn evict_collections_admitted(&self, max_to_evict: usize) -> NodeDbResult<usize> {
+        let mut evicted = 0;
+        let candidates = {
             let indices = self.vector_state.hnsw_indices.lock_or_recover();
-            let mut sorted: Vec<(String, usize)> = indices
+            let mut sorted: Vec<_> = indices
                 .iter()
-                .map(|(name, idx)| (name.clone(), idx.len()))
+                .map(|(key, index)| (key.clone(), index.len()))
                 .collect();
             sorted.sort_by_key(|(_, size)| *size);
             sorted
         };
-
-        // Check once whether the pagedb segment path is available.
         #[cfg(not(target_arch = "wasm32"))]
-        let seg_ext = self.storage.as_vector_segment_ext();
+        let segment_store = self.storage.as_vector_segment_ext();
+        #[cfg(not(target_arch = "wasm32"))]
+        let segmented = segment_store.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let segmented = false;
 
-        for (name, _) in candidates.into_iter().take(max_to_evict) {
-            // Snapshot checkpoint while holding the lock.
-            // On native with segment support: graph-only bytes, and the segment
-            // payload is read from the DURABLE vectors after the lock is
-            // released — never from the in-memory index, which carries empty
-            // vector slots whenever it was itself restored from a graph-only
-            // checkpoint.
-            // Otherwise: full checkpoint blob (WASM and non-pagedb native backends).
-            //
-            // `snapshot` is the index's (node count, tombstone count) at the
-            // checkpoint. A write between the checkpoint and the removal
-            // changes it, and the index then stays resident: dropping it would
-            // lose that write from the stored copy.
-            #[cfg(not(target_arch = "wasm32"))]
-            let (blob, segment_sources, snapshot) = {
+        for (key, _) in candidates.into_iter().take(max_to_evict) {
+            let (prepared, snapshot) = {
                 let indices = self.vector_state.hnsw_indices.lock_or_recover();
-                match indices.get(&name) {
-                    Some(idx) => {
-                        let snapshot = (idx.len(), idx.tombstone_count());
-                        if seg_ext.is_some() {
-                            let graph_bytes = idx.graph_checkpoint_to_bytes().map_err(|e| {
-                                NodeDbError::serialization("hnsw-graph-checkpoint", e)
-                            })?;
-                            // Segment slots follow node-id order; see
-                            // `engine::vector::segment`.
-                            let id_map = self.vector_state.vector_id_map.lock_or_recover();
-                            let sources = crate::engine::vector::segment::node_sources(
-                                idx,
-                                id_map.index(&name),
-                            );
-                            (graph_bytes, sources, snapshot)
-                        } else {
-                            let blob = idx
-                                .checkpoint_to_bytes()
-                                .map_err(|e| NodeDbError::serialization("hnsw-checkpoint", e))?;
-                            (blob, None, snapshot)
-                        }
-                    }
-                    None => continue,
-                }
+                let Some(index) = indices.get(&key) else {
+                    continue;
+                };
+                let prepared = crate::engine::vector::checkpoint::prepare_checkpoint(
+                    &self.vector_state,
+                    &key,
+                    index,
+                    segmented,
+                )?;
+                (prepared, (index.len(), index.tombstone_count()))
             };
-            #[cfg(target_arch = "wasm32")]
-            let (blob, snapshot) = {
-                let indices = self.vector_state.hnsw_indices.lock_or_recover();
-                match indices.get(&name) {
-                    Some(idx) => (
-                        idx.checkpoint_to_bytes()
-                            .map_err(|e| NodeDbError::serialization("hnsw-checkpoint", e))?,
-                        (idx.len(), idx.tombstone_count()),
-                    ),
-                    None => continue,
-                }
-            };
-
-            let key = format!("hnsw:{name}");
-            self.storage
-                .put(
-                    Namespace::Vector,
-                    key.as_bytes(),
-                    &crate::storage::checksum::wrap(&blob),
-                )
-                .await
-                .map_err(NodeDbError::storage)?;
-
-            // Write vector segment on native targets when segment ext is available.
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(sources) = segment_sources
-                && let Some(ext) = seg_ext
+            let mut prepared = prepared;
+            // The segment write stages the ledger op that retires the superseded head's segment.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Some(backing_name), Some(segments)) =
+                (prepared.backing_name.clone(), segment_store)
             {
-                match crate::engine::vector::segment::segment_payload(
+                let payload = crate::engine::vector::segment::segment_payload(
                     &*self.storage,
-                    &name,
-                    sources,
+                    &key,
+                    std::mem::take(&mut prepared.sources),
                 )
-                .await
+                .await?;
+                if let Some(op) = crate::engine::vector::segment_retire::write(
+                    &*self.storage,
+                    segments,
+                    &key,
+                    &backing_name,
+                    payload,
+                )
+                .await?
                 {
-                    Ok(Some((dim, vectors, surrogates))) => {
-                        if let Err(e) = ext
-                            .write_vector_segment(&name, dim, &vectors, &surrogates)
-                            .await
-                        {
-                            tracing::error!(
-                                collection = %name,
-                                error = %e,
-                                "HNSW vector segment write failed during eviction; \
-                                 graph blob is persisted but vectors may be lost on cold restart"
-                            );
-                        }
-                    }
-                    // No durable vectors: leave any existing segment untouched.
-                    // Replacing it with an empty one is the corruption this avoids.
-                    Ok(None) => {}
-                    Err(e) => tracing::error!(
-                        collection = %name,
-                        error = %e,
-                        "reading durable vectors for the eviction segment write failed; \
-                         leaving the existing segment in place"
-                    ),
+                    prepared.ops.push(op);
                 }
             }
-
-            // Mark and drop under one lock, so a loader never sees the index
-            // gone without the mark. The stored checkpoint is valid, so an
-            // earlier unloadable verdict no longer holds.
+            self.storage.batch_write(&prepared.ops).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(segments) = segment_store {
+                crate::engine::vector::segment_retire::drain(&*self.storage, segments, &key)
+                    .await?;
+            }
             {
                 let mut indices = self.vector_state.hnsw_indices.lock_or_recover();
                 let unchanged = indices
-                    .get(&name)
-                    .is_some_and(|idx| (idx.len(), idx.tombstone_count()) == snapshot);
+                    .get(&key)
+                    .is_some_and(|index| (index.len(), index.tombstone_count()) == snapshot);
                 if !unchanged {
-                    tracing::debug!(
-                        collection = %name,
-                        "HNSW collection changed during eviction; kept in memory"
+                    return Err(NodeDbError::storage(format!(
+                        "vector graph {key} changed during eviction; retry eviction"
+                    )));
+                }
+                prepared.publish(&self.vector_state, &key);
+                if let Some(index) = indices.get(&key) {
+                    crate::engine::vector::compact::record_eviction(
+                        &self.vector_state,
+                        &key,
+                        index,
                     );
-                    continue;
                 }
                 self.vector_state
                     .evicted
                     .lock_or_recover()
-                    .insert(name.clone());
-                self.vector_state.unloadable.lock_or_recover().remove(&name);
-                indices.remove(&name);
+                    .insert(key.clone());
+                self.vector_state.unloadable.lock_or_recover().remove(&key);
+                indices.remove(&key);
+                if let Some(memory) = self
+                    .vector_state
+                    .prepared_memory
+                    .lock_or_recover()
+                    .get_mut(&key)
+                {
+                    memory.graph.take();
+                }
             }
-
-            tracing::info!(collection = %name, "HNSW collection evicted from memory");
+            tracing::info!(collection = %key, "HNSW index evicted from memory");
             evicted += 1;
         }
-
         self.update_memory_stats();
         Ok(evicted)
     }
 
-    /// Check memory pressure and evict if needed.
+    /// Check memory pressure and evict collections by the worst engine level.
     ///
-    /// Matches the old thresholds: nodedb_mem's Critical (85-95%) is where
-    /// Lite's own Warning used to start, and Emergency (>95%) is where
-    /// Lite's own Critical used to start. The new Warning tier (70-85%) is
-    /// below both old thresholds, so it evicts nothing, same as Normal.
+    /// - Emergency (above 95%): evicts 2 collections.
+    /// - Critical (85-95%): evicts 1 collection.
+    /// - Warning (70-85%) and Normal: evict nothing.
     pub async fn check_and_evict(&self) -> NodeDbResult<usize> {
         use nodedb_mem::PressureLevel;
 
@@ -408,3 +309,27 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "vector_checkpoint_storage.rs"]
+mod vector_checkpoint_storage;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "vector_checkpoint_tests.rs"]
+mod vector_checkpoint_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "vector_truncate_tests.rs"]
+mod vector_truncate_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "vector_reopen_tests.rs"]
+mod vector_reopen_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "plain_delete_tests.rs"]
+mod plain_delete_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "strict_vector_reopen_tests.rs"]
+mod strict_vector_reopen_tests;

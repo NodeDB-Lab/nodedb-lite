@@ -4,7 +4,7 @@
 
 use std::os::raw::c_char;
 
-use nodedb_lite::{CorruptionPolicy, LiteConfig, NodeDbLite};
+use nodedb_lite::{CorruptionPolicy, LiteConfig, NodeDbLite, OpenMode};
 
 use crate::error::record_error;
 use crate::handle::{NodeDbHandle, OwnedTempDir};
@@ -60,6 +60,13 @@ fn open_handle(
     };
 
     let config = build_config();
+    if is_memory && !config.open_mode.creates() {
+        record_error(
+            "a :memory: database never exists before its open: open it with nodedb_open, \
+             not as an existing or read-only store",
+        );
+        return std::ptr::null_mut();
+    }
 
     let (db, tmpdir) = if is_memory {
         let tmp = match OwnedTempDir::new() {
@@ -202,6 +209,61 @@ pub unsafe extern "C" fn nodedb_open_discarding_corrupt_store(
     ffi_guard(std::ptr::null_mut(), || {
         open_handle(path, passphrase, || LiteConfig {
             corruption_policy: CorruptionPolicy::DiscardStoreAndRecreate,
+            ..config_with_memory(memory_mb)
+        })
+    })
+}
+
+/// Open an existing NodeDB-Lite database for reads and writes.
+///
+/// A missing store returns NULL, and `nodedb_last_error` names the path.
+/// That open creates nothing: no directory, no file, no salt sidecar.
+/// `":memory:"` is refused, because an in-memory store never exists before
+/// its open.
+///
+/// # Safety
+/// - `path` must be a valid null-terminated UTF-8 string.
+/// - `passphrase` must be NULL or a valid null-terminated UTF-8 string.
+///
+/// See `nodedb_open` for the passphrase/encryption convention.
+/// `memory_mb` of 0 uses the default memory budget.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nodedb_open_existing(
+    path: *const c_char,
+    memory_mb: u64,
+    passphrase: *const c_char,
+) -> *mut NodeDbHandle {
+    ffi_guard(std::ptr::null_mut(), || {
+        open_handle(path, passphrase, || LiteConfig {
+            open_mode: OpenMode::OpenExisting,
+            ..config_with_memory(memory_mb)
+        })
+    })
+}
+
+/// Open an existing NodeDB-Lite database for reads only.
+///
+/// The open writes nothing to the store, and a writer in this process or
+/// another can keep the store open. The view is fixed at open. No background
+/// flush, compaction or sync starts. Every write call on the handle fails,
+/// and `nodedb_last_error` reports the database as read-only. A missing store
+/// returns NULL and creates nothing. `":memory:"` is refused.
+///
+/// # Safety
+/// - `path` must be a valid null-terminated UTF-8 string.
+/// - `passphrase` must be NULL or a valid null-terminated UTF-8 string.
+///
+/// See `nodedb_open` for the passphrase/encryption convention.
+/// `memory_mb` of 0 uses the default memory budget.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nodedb_open_read_only(
+    path: *const c_char,
+    memory_mb: u64,
+    passphrase: *const c_char,
+) -> *mut NodeDbHandle {
+    ffi_guard(std::ptr::null_mut(), || {
+        open_handle(path, passphrase, || LiteConfig {
+            open_mode: OpenMode::ReadOnly,
             ..config_with_memory(memory_mb)
         })
     })

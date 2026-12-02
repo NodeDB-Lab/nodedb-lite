@@ -13,11 +13,11 @@ homepage.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
+default = ["opfs", "epsg"]
 # Enable the pagedb OPFS VFS and the persistent-storage JS API.
-# This is the default for browser builds — disable only when testing in Node.js
-# environments that do not provide the Web Worker API.
-default = ["opfs"]
+# Disable OPFS when testing in Node.js environments without the Web Worker API.
 opfs = ["pagedb/opfs"]
+epsg = ["nodedb-lite/epsg"]
 
 [dependencies]
 nodedb-lite = { workspace = true }

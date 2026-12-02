@@ -30,9 +30,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Update memory governor with current engine usage.
     pub fn update_memory_stats(&self) {
         if let Ok(indices) = self.vector_state.hnsw_indices.lock() {
+            let prepared = self.vector_state.prepared_memory.lock_or_recover();
             let hnsw_bytes: usize = indices
-                .values()
-                .map(|idx| idx.len() * (idx.dim() * 4 + 128))
+                .iter()
+                .filter(|(key, _)| {
+                    !prepared
+                        .get(*key)
+                        .is_some_and(|memory| memory.graph.is_some())
+                })
+                .map(|(_, idx)| idx.len() * (idx.dim() * 4 + 128))
                 .sum();
             self.charge_engine_usage(&self.vector_mem_token, EngineId::Vector, hnsw_bytes);
         }
@@ -79,12 +85,24 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// List currently loaded HNSW collections.
     pub fn loaded_collections(&self) -> NodeDbResult<Vec<String>> {
         let indices = self.vector_state.hnsw_indices.lock_or_recover();
-        Ok(indices.keys().cloned().collect())
+        Ok(indices
+            .keys()
+            .map(|key| key.collection())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
     }
 
     /// Access the memory governor.
     pub fn governor(&self) -> &Arc<MemoryGovernor> {
         &self.governor
+    }
+
+    /// Access the user-defined CRS catalog every expression and filter
+    /// evaluation resolves against. Open loads the stored set into it.
+    pub fn crs_catalog(&self) -> &Arc<crate::crs::CrsCatalog> {
+        self.query_engine.crs()
     }
 
     /// Access the sequence registry that `nextval` / `currval` / `setval`
@@ -109,10 +127,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self.htap
     }
 
-    /// Access the timeseries engine (continuous aggregates, ingest, flush).
-    pub fn timeseries_engine(
+    /// Read a detached native Timeseries snapshot. Changes affect this copy only.
+    pub fn timeseries_snapshot(
         &self,
-    ) -> &Arc<Mutex<crate::engine::timeseries::engine::TimeseriesEngine>> {
-        &self.timeseries
+    ) -> Result<crate::engine::timeseries::engine::TimeseriesEngine, crate::error::LiteError> {
+        self.fts_state.commits.check_readable()?;
+        let mut snapshot = self.timeseries.lock_or_recover().detached_snapshot()?;
+        snapshot.account_restored(Arc::clone(&self.governor))?;
+        Ok(snapshot)
     }
 }

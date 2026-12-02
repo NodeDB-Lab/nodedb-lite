@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod algorithms;
+mod algorithms_extra;
 pub mod edges;
 pub mod fusion;
 pub mod labels;

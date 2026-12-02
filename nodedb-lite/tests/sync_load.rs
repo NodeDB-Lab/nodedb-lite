@@ -20,12 +20,12 @@ use std::time::Instant;
 use futures::{SinkExt, StreamExt};
 use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_types::sync::wire::{
-    DeltaPushMsg, HandshakeAckMsg, HandshakeMsg, SyncFrame, SyncMessageType,
+    DeltaPushMsg, HandshakeAckMsg, HandshakeMsg, SYNC_WIRE_VERSION, SyncFrame, SyncMessageType,
 };
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
 use tokio_tungstenite::tungstenite::Message;
 
-use common::origin::{ORIGIN_WS, find_origin_binary};
+use common::crdt_unit::upsert_delta;
+use common::origin::{ORIGIN_WS, announce_collection, find_origin_binary};
 
 const NUM_CLIENTS: u32 = 100;
 
@@ -146,7 +146,8 @@ async fn run_client(
         client_version: format!("load-test-{id}"),
         lite_id: String::new(),
         epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     };
     if ws
         .send(Message::Binary(
@@ -181,6 +182,8 @@ async fn run_client(
         }
     }
 
+    let incarnation = announce_collection(&mut ws, "load_test").await;
+
     let mut engine = match CrdtEngine::new(1000 + id as u64) {
         Ok(e) => e,
         Err(_) => {
@@ -188,27 +191,32 @@ async fn run_client(
             return;
         }
     };
-    let _ = engine.upsert(
+    let staged = upsert_delta(
+        &mut engine,
         "load_test",
         &format!("doc-{id}"),
         &[("client_id", loro::LoroValue::I64(id as i64))],
     );
 
-    let deltas = engine.pending_deltas();
-    if let Some(delta) = deltas.first() {
+    {
+        let delta = &staged;
         let msg = DeltaPushMsg {
             collection: "load_test".into(),
             document_id: format!("doc-{id}"),
             delta: delta.delta_bytes.clone(),
             peer_id: 1000 + id as u64,
             mutation_id: 1,
-            checksum: 0,
-            device_valid_time_ms: None,
+            checksum: crc32c::crc32c(&delta.delta_bytes),
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            device_sent_ms: 0,
             producer_id: 0,
             epoch: 0,
             seq: 0,
             device_id: 0,
             delta_signature: [0u8; 32],
+            collection_incarnation: incarnation,
         };
         if ws
             .send(Message::Binary(

@@ -7,27 +7,28 @@ use std::collections::HashSet;
 use bytes::Bytes;
 use nodedb_types::Namespace;
 use pagedb::vfs::Vfs;
+use pagedb::{CommitPublication, ReadTxn};
 
+use super::reader::ReadSlot;
 use crate::error::LiteError;
-use crate::storage::engine::{CompactionOutcome, WriteOp};
+use crate::storage::engine::{CompactionOutcome, StorageGarbage, WriteOp};
 use crate::storage::pagedb_storage::keys::{KeyBuf, prefix_key};
 use crate::storage::pagedb_storage::types::PagedbStorage;
+use crate::storage::publish_hook::{CommitId, PublishHook};
 
-impl<V: Vfs + Clone> PagedbStorage<V> {
+impl<V: Vfs + Clone + 'static> PagedbStorage<V> {
     pub(super) async fn get_rows(
         &self,
         ns: Namespace,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, LiteError> {
-        let composite = KeyBuf::new(ns, key);
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        // pagedb hands back a `Bytes` sharing the cached page; `StorageEngine` is defined in owned `Vec<u8>`, so the borrow ends at this boundary.
-        txn.get(composite.as_slice())
-            .await
-            .map(|opt| opt.map(|v| v.to_vec()))
-            .map_err(LiteError::from)
+        let mut slot = ReadSlot::default();
+        let txn = self.row_reader(&mut slot).await?;
+        get_in_txn(txn, ns, key).await
     }
+}
 
+impl<V: Vfs + Clone> PagedbStorage<V> {
     pub(super) async fn put_rows(
         &self,
         ns: Namespace,
@@ -54,64 +55,29 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
 
         let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
 
-        // Detect duplicate keys (a key that appears in both a Put and a Delete, or appears multiple times). When duplicates exist we fall through to sequential per-op application to preserve original-order semantics. Uniqueness check: if all keys are distinct we can use the fast batch path.
-        let all_keys: Vec<Vec<u8>> = ops
-            .iter()
-            .map(|op| match op {
-                WriteOp::Put { ns, key, .. } => prefix_key(*ns, key),
-                WriteOp::Delete { ns, key } => prefix_key(*ns, key),
-            })
-            .collect();
-        let unique_count = all_keys.iter().collect::<HashSet<_>>().len();
-
-        if unique_count < all_keys.len() {
-            // Duplicate keys present — apply in order to preserve last-write semantics.
-            for (op, composite) in ops.iter().zip(all_keys) {
-                match op {
-                    WriteOp::Put { value, .. } => {
-                        txn.put(&composite, value).await.map_err(LiteError::from)?;
-                    }
-                    WriteOp::Delete { .. } => {
-                        txn.delete(&composite).await.map_err(LiteError::from)?;
-                    }
-                }
-            }
-        } else {
-            // All keys distinct — partition into sorted puts + sorted deletes, then call the batch APIs within the same WriteTxn (both commit atomically). `put_batch` takes `Bytes` so the tree can store the buffer without re-copying it; `delete_batch` still takes owned key vectors.
-            let mut puts: Vec<(Bytes, Bytes)> = Vec::new();
-            let mut deletes: Vec<Vec<u8>> = Vec::new();
-
-            for (op, composite) in ops.iter().zip(all_keys) {
-                match op {
-                    WriteOp::Put { value, .. } => {
-                        puts.push((Bytes::from(composite), Bytes::from(value.clone())));
-                    }
-                    WriteOp::Delete { .. } => {
-                        deletes.push(composite);
-                    }
-                }
-            }
-
-            puts.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-            deletes.sort_unstable();
-
-            if !puts.is_empty() {
-                txn.put_batch(puts).await.map_err(LiteError::from)?;
-            }
-            if !deletes.is_empty() {
-                txn.delete_batch(deletes).await.map_err(LiteError::from)?;
-            }
-        }
+        apply_write_ops(&mut txn, ops).await?;
 
         txn.commit().await.map(|_| ()).map_err(LiteError::from)
     }
 
-    pub(super) async fn count_rows(&self, ns: Namespace) -> Result<u64, LiteError> {
-        // No count primitive in pagedb B+ tree — scan the prefix and count.
-        let ns_prefix = vec![ns as u8];
-        let txn = self.db.begin_read().await.map_err(LiteError::from)?;
-        let raw = txn.scan_prefix(&ns_prefix).await.map_err(LiteError::from)?;
-        Ok(raw.len() as u64)
+    /// Commit `ops` with `hook` running at pagedb's publication points.
+    ///
+    /// An empty `ops` still commits a new commit id, so `hook` runs under the reader gate.
+    pub(super) async fn batch_write_published_rows(
+        &self,
+        ops: &[WriteOp],
+        hook: &mut dyn PublishHook,
+    ) -> Result<Option<CommitId>, LiteError> {
+        let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
+
+        apply_write_ops(&mut txn, ops).await?;
+
+        let mut bridge = Bridge(hook);
+        let commit = txn
+            .commit_with(&mut bridge)
+            .await
+            .map_err(LiteError::from)?;
+        Ok(Some(commit))
     }
 
     pub(super) async fn compact_rows(&self) -> Result<CompactionOutcome, LiteError> {
@@ -124,8 +90,106 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
             file_bytes_freed: stats.bytes_truncated,
             reclaimed_segments: gc.reclaimed_segments,
             segment_bytes_freed: gc.reclaimed_bytes,
+            vector_nodes_removed: 0,
+            declined_readers_pinned: stats.declined_readers_pinned,
         })
     }
+
+    /// Free-list entries against the allocation high-water mark.
+    ///
+    /// Each free-list entry names one page. `stats` registers no reader, so
+    /// the read never makes a concurrent compaction decline.
+    pub(super) async fn garbage_rows(&self) -> Result<StorageGarbage, LiteError> {
+        let stats = self.db.stats().await.map_err(LiteError::from)?;
+        Ok(StorageGarbage {
+            free_pages: stats.free_list_pending_entries,
+            allocated_pages: stats.main_db_next_page_id,
+            retained_bytes: stats.free_list_pending_entries.saturating_mul(4096),
+        })
+    }
+}
+
+/// Read one namespaced row through `txn`.
+pub(super) async fn get_in_txn<V: Vfs + Clone>(
+    txn: &ReadTxn<'_, V>,
+    ns: Namespace,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, LiteError> {
+    let composite = KeyBuf::new(ns, key);
+    // pagedb hands back a `Bytes` sharing the cached page; `StorageEngine` is defined in owned `Vec<u8>`, so the borrow ends at this boundary.
+    txn.get(composite.as_slice())
+        .await
+        .map(|opt| opt.map(|v| v.to_vec()))
+        .map_err(LiteError::from)
+}
+
+/// Forwards pagedb's publication points to a Lite [`PublishHook`].
+struct Bridge<'a>(&'a mut dyn PublishHook);
+
+impl CommitPublication for Bridge<'_> {
+    fn after_durable(&mut self, commit: CommitId) {
+        self.0.after_durable(commit);
+    }
+
+    fn at_publish(&mut self, commit: CommitId) {
+        crate::storage::publish_hook::publish_at(&mut *self.0, commit);
+    }
+}
+
+/// Apply ordered logical writes inside an existing pagedb transaction.
+pub(crate) async fn apply_write_ops<V: Vfs + Clone>(
+    txn: &mut pagedb::WriteTxn<'_, V>,
+    ops: &[WriteOp],
+) -> Result<(), LiteError> {
+    // Duplicate keys require ordered writes to preserve last-write semantics.
+    let all_keys: Vec<Vec<u8>> = ops
+        .iter()
+        .map(|op| match op {
+            WriteOp::Put { ns, key, .. } => prefix_key(*ns, key),
+            WriteOp::Delete { ns, key } => prefix_key(*ns, key),
+        })
+        .collect();
+    let unique_count = all_keys.iter().collect::<HashSet<_>>().len();
+
+    if unique_count < all_keys.len() {
+        for (op, composite) in ops.iter().zip(all_keys) {
+            match op {
+                WriteOp::Put { value, .. } => {
+                    txn.put(&composite, value).await.map_err(LiteError::from)?;
+                }
+                WriteOp::Delete { .. } => {
+                    txn.delete(&composite).await.map_err(LiteError::from)?;
+                }
+            }
+        }
+    } else {
+        // Unique keys use sorted batch APIs within this transaction. Bytes avoids extra B-tree buffer copies.
+        let mut puts: Vec<(Bytes, Bytes)> = Vec::new();
+        let mut deletes: Vec<Vec<u8>> = Vec::new();
+
+        for (op, composite) in ops.iter().zip(all_keys) {
+            match op {
+                WriteOp::Put { value, .. } => {
+                    puts.push((Bytes::from(composite), Bytes::from(value.clone())));
+                }
+                WriteOp::Delete { .. } => {
+                    deletes.push(composite);
+                }
+            }
+        }
+
+        puts.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        deletes.sort_unstable();
+
+        if !puts.is_empty() {
+            txn.put_batch(puts).await.map_err(LiteError::from)?;
+        }
+        if !deletes.is_empty() {
+            txn.delete_batch(deletes).await.map_err(LiteError::from)?;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -136,6 +200,7 @@ mod tests {
 
     use crate::storage::engine::{StorageEngine, WriteOp};
     use crate::storage::pagedb_storage::types::PagedbStorage;
+    use crate::storage::publish_hook::{CommitId, RecordedHook};
 
     async fn make_storage() -> PagedbStorage<MemVfs> {
         PagedbStorage::open_in_memory().await.unwrap()
@@ -227,6 +292,37 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn completed_batches_precede_fresh_receipt_and_payload_reads() {
+        let storage = make_storage().await;
+        for ordinal in 0u64..4 {
+            let expected = ordinal.to_be_bytes().to_vec();
+            storage
+                .batch_write(&[
+                    WriteOp::Put {
+                        ns: Namespace::Meta,
+                        key: b"receipt".to_vec(),
+                        value: expected.clone(),
+                    },
+                    WriteOp::Put {
+                        ns: Namespace::LoroState,
+                        key: b"payload".to_vec(),
+                        value: expected.clone(),
+                    },
+                ])
+                .await
+                .unwrap();
+            assert_eq!(
+                storage.get(Namespace::Meta, b"receipt").await.unwrap(),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                storage.get(Namespace::LoroState, b"payload").await.unwrap(),
+                Some(expected)
+            );
+        }
     }
 
     /// Same-key put-then-delete in a batch: the delete must win.
@@ -361,5 +457,202 @@ mod tests {
             outcome.segments_repacked,
             outcome.file_bytes_freed,
         );
+    }
+
+    /// Deleting most rows leaves their pages on the free list. The estimate
+    /// counts them against the high-water mark, and a compaction empties it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn garbage_estimate_counts_freed_pages() {
+        use pagedb::vfs::DefaultVfs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garbage-estimate.db");
+        let s = PagedbStorage::<DefaultVfs>::open(
+            &path,
+            crate::storage::encryption::Encryption::Plaintext,
+        )
+        .await
+        .unwrap();
+
+        let fill: Vec<WriteOp> = (0u32..2_000)
+            .map(|i| WriteOp::Put {
+                ns: Namespace::Meta,
+                key: i.to_be_bytes().to_vec(),
+                value: vec![0xCDu8; 1_024],
+            })
+            .collect();
+        s.batch_write(&fill).await.unwrap();
+        let filled = s.garbage_estimate().await.unwrap();
+        assert!(filled.allocated_pages > 0, "{filled:?}");
+
+        let deletes: Vec<WriteOp> = (0u32..1_900)
+            .map(|i| WriteOp::Delete {
+                ns: Namespace::Meta,
+                key: i.to_be_bytes().to_vec(),
+            })
+            .collect();
+        s.batch_write(&deletes).await.unwrap();
+        let churned = s.garbage_estimate().await.unwrap();
+        assert!(churned.warrants_auto_compaction(), "{churned:?}");
+
+        s.compact().await.unwrap();
+        let compacted = s.garbage_estimate().await.unwrap();
+        assert!(!compacted.warrants_auto_compaction(), "{compacted:?}");
+        assert!(
+            s.get(Namespace::Meta, &1_950u32.to_be_bytes())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn row(value: u64) -> WriteOp {
+        WriteOp::Put {
+            ns: Namespace::Meta,
+            key: b"round".to_vec(),
+            value: value.to_le_bytes().to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn published_batch_runs_each_hook_once_with_the_commit_id() {
+        let s = make_storage().await;
+        let next = CommitId::new(s.db.latest_commit().value() + 1);
+        let mut hook = RecordedHook::default();
+        let commit = s.batch_write_published(&[row(1)], &mut hook).await.unwrap();
+        assert_eq!(commit, Some(next));
+        assert_eq!(hook.durable, vec![next]);
+        assert_eq!(hook.published, vec![next]);
+        assert_eq!(s.db.latest_commit(), next);
+        assert_eq!(
+            s.get(Namespace::Meta, b"round").await.unwrap(),
+            Some(1u64.to_le_bytes().to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_published_batch_commits_and_runs_the_hook() {
+        let s = make_storage().await;
+        let next = CommitId::new(s.db.latest_commit().value() + 1);
+        let mut hook = RecordedHook::default();
+        let commit = s.batch_write_published(&[], &mut hook).await.unwrap();
+        assert_eq!(commit, Some(next));
+        assert_eq!(hook.published, vec![next]);
+        assert_eq!(s.db.latest_commit(), next);
+    }
+
+    /// A read-only observer refuses the write transaction, so no header is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn write_refused_before_the_header_runs_no_hook() {
+        use crate::error::LiteError;
+        use crate::storage::encryption::Encryption;
+        use pagedb::vfs::DefaultVfs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refused.db");
+        let writer = PagedbStorage::<DefaultVfs>::open(&path, Encryption::Plaintext)
+            .await
+            .unwrap();
+        writer.batch_write(&[row(1)]).await.unwrap();
+        let observer = PagedbStorage::<DefaultVfs>::open_read_only(&path, Encryption::Plaintext)
+            .await
+            .unwrap();
+        let before = observer.db.latest_commit();
+        let mut hook = RecordedHook::default();
+        let result = observer.batch_write_published(&[row(2)], &mut hook).await;
+        assert!(matches!(result, Err(LiteError::ReadOnly { .. })));
+        assert!(hook.durable.is_empty());
+        assert!(hook.published.is_empty());
+        assert_eq!(observer.db.latest_commit(), before);
+    }
+
+    /// Every capture pins a commit whose `at_publish` has already run.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_captures_never_see_a_commit_before_its_hook() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::storage::publish_hook::PublishHook;
+
+        /// Stores each published commit id in a shared clock.
+        struct Clock {
+            published: Arc<AtomicU64>,
+            ran: bool,
+        }
+
+        impl PublishHook for Clock {
+            fn at_publish(&mut self, commit: CommitId) {
+                self.published.store(commit.value(), Ordering::SeqCst);
+                self.ran = true;
+            }
+
+            fn ran(&self) -> bool {
+                self.ran
+            }
+        }
+
+        const COMMITS: u64 = 200;
+        const READERS: usize = 2;
+        let s = make_storage().await;
+        let base = s.db.latest_commit();
+        let published = Arc::new(AtomicU64::new(base.value()));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let writer_storage = s.clone();
+        let writer_published = Arc::clone(&published);
+        let writer_done = Arc::clone(&done);
+        let writer = tokio::spawn(async move {
+            for round in 1..=COMMITS {
+                let mut hook = Clock {
+                    published: Arc::clone(&writer_published),
+                    ran: false,
+                };
+                let commit = writer_storage
+                    .batch_write_published(&[row(round)], &mut hook)
+                    .await
+                    .unwrap();
+                assert!(hook.ran());
+                assert_eq!(commit, Some(CommitId::new(base.value() + round)));
+            }
+            writer_done.store(true, Ordering::SeqCst);
+        });
+
+        let readers: Vec<_> = (0..READERS)
+            .map(|_| {
+                let db = Arc::clone(&s.db);
+                let published = Arc::clone(&published);
+                let done = Arc::clone(&done);
+                tokio::spawn(async move {
+                    let mut captures = 0u64;
+                    while !done.load(Ordering::SeqCst) {
+                        let clock = Arc::clone(&published);
+                        let (read, (pinned, counter)) = db
+                            .begin_read_owned_with(false, move |commit| {
+                                (commit, clock.load(Ordering::SeqCst))
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(read.commit_id(), pinned);
+                        assert_eq!(
+                            counter,
+                            pinned.value(),
+                            "a capture saw storage before its publication hook"
+                        );
+                        captures += 1;
+                        tokio::task::yield_now().await;
+                    }
+                    captures
+                })
+            })
+            .collect();
+
+        writer.await.unwrap();
+        for reader in readers {
+            assert!(reader.await.unwrap() > 0);
+        }
+        assert_eq!(published.load(Ordering::SeqCst), base.value() + COMMITS);
     }
 }

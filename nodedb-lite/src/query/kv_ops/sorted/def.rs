@@ -142,6 +142,11 @@ pub(super) fn entry_for(
     let score = match columns.get(&def.score_column) {
         Some(Value::Integer(n)) => *n as f64,
         Some(Value::Float(f)) => *f,
+        // A decimal score ranks by its nearest `f64`.
+        Some(Value::Decimal(d)) => match rust_decimal::prelude::ToPrimitive::to_f64(d) {
+            Some(f) => f,
+            None => return Ok(None),
+        },
         _ => return Ok(None),
     };
     let ts = if def.window.is_windowed() {

@@ -6,84 +6,20 @@
 //! opaque blobs and store them here. The storage layer never interprets the
 //! data.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::error::LiteError;
+use crate::storage::pinned_read::PinnedRead;
+use crate::storage::publish_hook::{CommitId, PublishHook, UNNUMBERED_COMMIT, publish_unnumbered};
+use crate::storage::snapshot::SnapshotCore;
 use nodedb_types::Namespace;
 
-/// Key-value pair returned by scan operations (`scan_prefix`, `scan_range`).
-///
-/// First element is the key (without namespace prefix), second is the value.
-/// Defined here (not in `nodedb-types`) because it's specific to the
-/// `StorageEngine` trait's scan interface.
-pub type KvPair = (Vec<u8>, Vec<u8>);
-
-/// The budget that excludes the next matching record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrefixScanLimit {
-    Records,
-    Bytes,
-}
-
-/// Prefix records and the budget that excludes the next record.
-#[derive(Debug, Default)]
-pub struct PrefixScan {
-    pub entries: Vec<KvPair>,
-    pub limit: Option<PrefixScanLimit>,
-}
-
-pub(crate) fn check_prefix_cursor(
-    prefix: &[u8],
-    after_key: Option<&[u8]>,
-) -> Result<(), LiteError> {
-    if after_key.is_some_and(|key| !key.starts_with(prefix)) {
-        return Err(LiteError::BadRequest {
-            detail: format!(
-                "scan cursor {after_key:?} excludes prefix {prefix:?}: use a matching cursor"
-            ),
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn prefix_scan_budget_error(
-    prefix: &[u8],
-    after_key: Option<&[u8]>,
-    max_bytes: usize,
-) -> LiteError {
-    LiteError::Backpressure {
-        detail: format!(
-            "scan row after {after_key:?} under prefix {prefix:?} exceeds {max_bytes} key-plus-value bytes: increase the byte budget"
-        ),
-    }
-}
-
-/// Summary of what a [`StorageEngine::compact`] call reclaimed.
-///
-/// Lite-owned (not a pagedb type) so the trait doesn't force pagedb types on
-/// non-pagedb impls. The pagedb-backed engine maps `pagedb::CompactStats` into
-/// this; other engines return the `Default` (all-zero) value from the trait's
-/// default no-op `compact`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompactionOutcome {
-    /// Number of underlying pages reclaimed (moved to free-list or freed by
-    /// repacking). Zero for engines with nothing to compact.
-    pub reclaimed_pages: u64,
-    /// Number of segment files repacked.
-    pub segments_repacked: u32,
-    /// Bytes truncated from the backing file by lowering the high-water mark.
-    pub file_bytes_freed: u64,
-    /// Retired segment files reclaimed.
-    ///
-    /// A segment replacement normally reclaims its predecessor as part of the
-    /// commit, so this counts the remainder: segments whose retirement was
-    /// deferred because a reader still pinned them, and files left behind by a
-    /// process that died mid-retirement.
-    pub reclaimed_segments: u64,
-    /// Bytes freed by deleting tombstoned segment files.
-    pub segment_bytes_freed: u64,
-}
+pub use crate::storage::compaction_outcome::CompactionOutcome;
+pub use crate::storage::garbage::StorageGarbage;
+pub use crate::storage::scan_budget::{KvPair, PrefixScan, PrefixScanLimit};
+pub(crate) use crate::storage::scan_budget::{check_prefix_cursor, prefix_scan_budget_error};
 
 /// A write operation for batch writes.
 #[derive(Debug, Clone)]
@@ -126,6 +62,18 @@ pub trait StorageEngine: Send + Sync + 'static {
     ///
     /// If `prefix` is empty, returns all entries in the namespace.
     async fn scan_prefix(&self, ns: Namespace, prefix: &[u8]) -> Result<Vec<KvPair>, LiteError>;
+
+    /// Read at most `limit` keys where `start <= key < end`, without reading values.
+    ///
+    /// Open bounds span the namespace. Results use ascending byte order and omit the namespace prefix.
+    /// Zero returns no keys while preserving storage availability checks.
+    async fn scan_keys_range(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError>;
 
     /// Read at most `limit` prefix records, ordered by key.
     ///
@@ -171,29 +119,47 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// Empty byte-limited batches return an error when `max_records` is positive.
     /// Zero records returns an empty batch and ignores the cursor.
     /// Budgets count serialized keys plus values.
+    /// Every backend must stop within storage before materializing records beyond these budgets.
     async fn scan_prefix_from_budgeted(
         &self,
-        _ns: Namespace,
+        ns: Namespace,
         prefix: &[u8],
         after_key: Option<&[u8]>,
         max_records: usize,
-        _max_bytes: usize,
-    ) -> Result<PrefixScan, LiteError> {
-        if max_records == 0 {
-            return Ok(PrefixScan::default());
-        }
-        check_prefix_cursor(prefix, after_key)?;
-        Err(LiteError::Unsupported {
-            detail: "budgeted prefix continuation requires backend support".into(),
-        })
-    }
+        max_bytes: usize,
+    ) -> Result<PrefixScan, LiteError>;
 
     /// Atomically apply a batch of writes.
     ///
-    /// All operations in the batch succeed or fail together (transaction).
-    /// This is the primary write path for engines that need to persist
-    /// multiple related blobs atomically (e.g., HNSW node + metadata).
+    /// All operations commit together or remain absent. An error does not prove absence.
+    /// After this call completes, a subsequent successful read observes its final outcome.
+    /// No part of this batch can commit later, after that read completes.
+    /// An uncertain backend must return read errors until recovery, never a stale successful read.
+    /// Callers resolve ambiguous errors with an exact receipt included in this atomic batch.
+    /// Dropping this future provides no outcome guarantee. Durable callers retain owned work through completion.
     async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError>;
+
+    /// Atomically apply a batch of writes and run `hook` at its publication point.
+    ///
+    /// Outcome rules match [`Self::batch_write`].
+    /// The pagedb engine runs `hook` inside the commit, as [`PublishHook`] describes.
+    /// It returns the commit id. An empty batch still commits, so the hook runs under the gate.
+    ///
+    /// This default serves engines without a publication point, such as test doubles.
+    /// It runs [`Self::batch_write`], then both hooks with [`UNNUMBERED_COMMIT`], then returns `None`.
+    /// A failed batch write runs no hook.
+    ///
+    /// [`PublishHook`]: crate::storage::publish_hook::PublishHook
+    /// [`UNNUMBERED_COMMIT`]: crate::storage::publish_hook::UNNUMBERED_COMMIT
+    async fn batch_write_published(
+        &self,
+        ops: &[WriteOp],
+        hook: &mut dyn PublishHook,
+    ) -> Result<Option<CommitId>, LiteError> {
+        self.batch_write(ops).await?;
+        publish_unnumbered(hook);
+        Ok(None)
+    }
 
     /// Count the number of entries in a namespace.
     ///
@@ -215,6 +181,32 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// predecessor and nothing else ever deletes it.
     async fn compact(&self) -> Result<CompactionOutcome, LiteError> {
         Ok(CompactionOutcome::default())
+    }
+
+    /// Count the free and allocated pages of the backing store.
+    ///
+    /// The automatic compaction task reads it and skips a pass whose free
+    /// pages fall below the ratio in [`StorageGarbage`]. The default reports
+    /// no free page, so an engine with nothing to compact is never compacted
+    /// automatically. The pagedb-backed engine reads its free list and its
+    /// allocation high-water mark.
+    async fn garbage_estimate(&self) -> Result<StorageGarbage, LiteError> {
+        Ok(StorageGarbage::default())
+    }
+
+    /// Whether this store accepts writes.
+    ///
+    /// A database opened over a [`StoreAccess::ReadOnly`] store writes
+    /// nothing at open and refuses every write after it. An engine that
+    /// reports `ReadOnly` must itself refuse every write with
+    /// [`LiteError::ReadOnly`]: it is the last barrier for a write path
+    /// outside the database's admission. The default is
+    /// [`StoreAccess::ReadWrite`].
+    ///
+    /// [`StoreAccess::ReadOnly`]: crate::storage::access::StoreAccess::ReadOnly
+    /// [`StoreAccess::ReadWrite`]: crate::storage::access::StoreAccess::ReadWrite
+    fn access(&self) -> crate::storage::access::StoreAccess {
+        crate::storage::access::StoreAccess::ReadWrite
     }
 
     /// Range scan: return up to `limit` entries where key >= `start`.
@@ -241,6 +233,134 @@ pub trait StorageEngine: Send + Sync + 'static {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> Result<Vec<KvPair>, LiteError>;
+
+    /// Pin a reader at the latest published commit and capture its cut from `snapshots`.
+    ///
+    /// The capture runs inside reader admission and receives the pinned commit.
+    /// No commit publishes while it runs.
+    /// State a [`PublishHook::at_publish`] writes is therefore at that commit.
+    /// The capture registers the pin, so the purge horizon stays at or below its ordinal until the pin drops.
+    /// The pagedb engine pins a non-abortable reader. A writer never waits on it.
+    ///
+    /// A poisoned pagedb `Db` refuses new `begin_snapshot_read` calls (`ensure_usable()`
+    /// inside `pagedb::Db::admit_current`), while open `PinnedRead` handles continue
+    /// reading their pinned commit (`ReadTxn` skips `ensure_usable`).
+    ///
+    /// This default serves engines without a pinned reader, such as test doubles.
+    /// It captures at [`UNNUMBERED_COMMIT`]. Its `*_in` reads see the latest state.
+    async fn begin_snapshot_read(
+        &self,
+        snapshots: &Arc<SnapshotCore>,
+    ) -> Result<PinnedRead, LiteError> {
+        Ok(PinnedRead::unpinned(snapshots.capture(UNNUMBERED_COMMIT)))
+    }
+
+    /// [`Self::get`] at the commit `pin` holds.
+    async fn get_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, LiteError> {
+        pin.require_unpinned()?;
+        self.get(ns, key).await
+    }
+
+    /// [`Self::scan_prefix`] at the commit `pin` holds.
+    async fn scan_prefix_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+    ) -> Result<Vec<KvPair>, LiteError> {
+        pin.require_unpinned()?;
+        self.scan_prefix(ns, prefix).await
+    }
+
+    /// [`Self::scan_keys_range`] at the commit `pin` holds.
+    async fn scan_keys_range_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        pin.require_unpinned()?;
+        self.scan_keys_range(ns, start, end, limit).await
+    }
+
+    /// [`Self::scan_prefix_bounded`] at the commit `pin` holds.
+    async fn scan_prefix_bounded_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        pin.require_unpinned()?;
+        self.scan_prefix_bounded(ns, prefix, limit).await
+    }
+
+    /// [`Self::scan_prefix_budgeted`] at the commit `pin` holds.
+    async fn scan_prefix_budgeted_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<PrefixScan, LiteError> {
+        pin.require_unpinned()?;
+        self.scan_prefix_budgeted(ns, prefix, max_records, max_bytes)
+            .await
+    }
+
+    /// [`Self::scan_prefix_from_budgeted`] at the commit `pin` holds.
+    async fn scan_prefix_from_budgeted_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<PrefixScan, LiteError> {
+        pin.require_unpinned()?;
+        self.scan_prefix_from_budgeted(ns, prefix, after_key, max_records, max_bytes)
+            .await
+    }
+
+    /// [`Self::count`] at the commit `pin` holds.
+    async fn count_in(&self, pin: &PinnedRead, ns: Namespace) -> Result<u64, LiteError> {
+        pin.require_unpinned()?;
+        self.count(ns).await
+    }
+
+    /// [`Self::scan_range`] at the commit `pin` holds.
+    async fn scan_range_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        pin.require_unpinned()?;
+        self.scan_range(ns, start, limit).await
+    }
+
+    /// [`Self::scan_range_bounded`] at the commit `pin` holds.
+    async fn scan_range_bounded_in(
+        &self,
+        pin: &PinnedRead,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<Vec<KvPair>, LiteError> {
+        pin.require_unpinned()?;
+        self.scan_range_bounded(ns, start, end, limit).await
+    }
 
     /// Return this engine's vector segment operations interface if supported.
     ///

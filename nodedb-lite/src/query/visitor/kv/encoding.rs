@@ -6,29 +6,41 @@ use nodedb_sql::types_expr::SqlValue;
 
 // ── Value encoding ────────────────────────────────────────────────────────────
 
-/// Raw bytes for a lone `value` column, by Origin's rule: a scalar encodes
-/// as `nodedb_types::scalar_to_raw_bytes` writes it, and an array is
-/// PostgreSQL array text.
-fn sql_value_raw_bytes(v: &SqlValue) -> Vec<u8> {
+/// Raw bytes for a KV key or a lone `value` column, by Origin's rule: a scalar encodes
+/// as `nodedb_types::scalar_to_raw_bytes` writes it, an array is
+/// PostgreSQL array text, and an object is its JSON text. A geometry or a
+/// duration is not a scalar and is refused with [`LiteError::BadRequest`].
+pub(in crate::query) fn sql_value_raw_bytes(v: &SqlValue) -> Result<Vec<u8>, LiteError> {
     match v {
-        SqlValue::Bytes(b) => b.clone(),
-        SqlValue::Array(values) => pg_array_text(values).into_bytes(),
+        SqlValue::Array(_) | SqlValue::Object(_) => Ok(pg_text(v)?.into_bytes()),
         SqlValue::Int(_)
         | SqlValue::Float(_)
         | SqlValue::Decimal(_)
         | SqlValue::String(_)
         | SqlValue::Bool(_)
         | SqlValue::Null
+        | SqlValue::Bytes(_)
+        | SqlValue::Uuid(_)
         | SqlValue::Timestamp(_)
-        | SqlValue::Timestamptz(_) => pg_text(v).into_bytes(),
+        | SqlValue::Timestamptz(_)
+        | SqlValue::Geometry(_)
+        | SqlValue::Duration(_) => Ok(nodedb_types::scalar_to_raw_bytes(&sql_value_to_value(v)?)?),
     }
+}
+
+/// The JSON text of a SQL object literal, as a client reads it.
+fn object_json_text(v: &SqlValue) -> Result<String, LiteError> {
+    let json = serde_json::Value::from(sql_value_to_value(v)?);
+    sonic_rs::to_string(&json).map_err(|e| LiteError::Serialization {
+        detail: format!("object literal JSON text: {e}"),
+    })
 }
 
 /// The text form of one SQL value, as Origin's `sql_value_to_string` writes
 /// it.
-fn pg_text(v: &SqlValue) -> String {
-    match v {
-        SqlValue::String(s) => s.clone(),
+fn pg_text(v: &SqlValue) -> Result<String, LiteError> {
+    Ok(match v {
+        SqlValue::String(s) | SqlValue::Uuid(s) => s.clone(),
         SqlValue::Int(i) => i.to_string(),
         SqlValue::Float(f) => f.to_string(),
         SqlValue::Decimal(d) => d.to_string(),
@@ -38,24 +50,29 @@ fn pg_text(v: &SqlValue) -> String {
             let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
             format!("\\x{hex}")
         }
-        SqlValue::Array(values) => pg_array_text(values),
+        SqlValue::Array(values) => pg_array_text(values)?,
+        SqlValue::Object(_) => object_json_text(v)?,
         SqlValue::Null => String::new(),
-    }
+        // GeoJSON text, with a `crs` member for a non-WGS 84 SRID.
+        SqlValue::Geometry(g) => nodedb_types::geometry::geojson_tree(g).to_string(),
+        SqlValue::Duration(d) => d.to_string(),
+    })
 }
 
 /// PostgreSQL array text: `{a,"two words",NULL}`.
-fn pg_array_text(values: &[SqlValue]) -> String {
-    let elements: Vec<String> = values
+fn pg_array_text(values: &[SqlValue]) -> Result<String, LiteError> {
+    let elements = values
         .iter()
         .map(|value| match value {
-            SqlValue::Null => "NULL".to_string(),
-            SqlValue::String(s) if pg_array_string_needs_quotes(s) => {
-                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-            }
+            SqlValue::Null => Ok("NULL".to_string()),
+            SqlValue::String(s) if pg_array_string_needs_quotes(s) => Ok(format!(
+                "\"{}\"",
+                s.replace('\\', "\\\\").replace('"', "\\\"")
+            )),
             other => pg_text(other),
         })
-        .collect();
-    format!("{{{}}}", elements.join(","))
+        .collect::<Result<Vec<String>, LiteError>>()?;
+    Ok(format!("{{{}}}", elements.join(",")))
 }
 
 fn pg_array_string_needs_quotes(value: &str) -> bool {
@@ -73,7 +90,7 @@ fn pg_array_string_needs_quotes(value: &str) -> bool {
 /// Origin row apply stores.
 pub(super) fn encode_kv_value(value_cols: &[(String, SqlValue)]) -> Result<Vec<u8>, LiteError> {
     if value_cols.len() == 1 && value_cols[0].0 == "value" {
-        return Ok(sql_value_raw_bytes(&value_cols[0].1));
+        return sql_value_raw_bytes(&value_cols[0].1);
     }
     let mut map = std::collections::HashMap::with_capacity(value_cols.len());
     for (col, sv) in value_cols {
@@ -85,6 +102,7 @@ pub(super) fn encode_kv_value(value_cols: &[(String, SqlValue)]) -> Result<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn a_lone_value_column_stores_origin_raw_bytes() {
         let cases = [
@@ -92,6 +110,10 @@ mod tests {
             (SqlValue::Int(7), b"7".to_vec()),
             (SqlValue::Float(1.5), b"1.5".to_vec()),
             (SqlValue::Bool(false), b"false".to_vec()),
+            (
+                SqlValue::Decimal(rust_decimal::Decimal::new(150, 2)),
+                b"1.50".to_vec(),
+            ),
             (SqlValue::Bytes(vec![0xff]), vec![0xff]),
             (SqlValue::Null, Vec::new()),
             (
@@ -104,7 +126,23 @@ mod tests {
             ),
         ];
         for (sql, expected) in cases {
-            assert_eq!(super::sql_value_raw_bytes(&sql), expected, "{sql:?}");
+            assert_eq!(
+                super::sql_value_raw_bytes(&sql).expect("raw bytes"),
+                expected,
+                "{sql:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_geometry_is_no_raw_value() {
+        use nodedb_types::geometry::{Geometry, SridGeometry};
+
+        let point = SridGeometry::wgs84(Geometry::Point {
+            coordinates: [1.0, 2.0],
+        });
+        let err =
+            sql_value_raw_bytes(&SqlValue::Geometry(point)).expect_err("a geometry is no key");
+        assert!(matches!(err, LiteError::BadRequest { .. }), "{err:?}");
     }
 }

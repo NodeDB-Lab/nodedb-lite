@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
+//! SQL vector-primary update and delete statement lowering.
+
+use super::identity::{key_column, rows_affected};
+use crate::error::LiteError;
+use crate::query::document_ops::unit::DocumentWriteOptions;
+use crate::query::engine::LiteQueryEngine;
+use crate::query::physical_visitor::LiteDataPlaneVisitor;
+use crate::query::physical_visitor::vector_direct::statement::VectorStatement;
+use crate::query::physical_visitor::vector_direct::vector_direct_mutation;
+use crate::query::scan_filter_convert::encode_scan_filters;
+use crate::query::visitor::adapter::LiteFut;
+use crate::query::visitor::dml::convert_assignments;
+use crate::storage::engine::StorageEngine;
 use nodedb_physical::PhysicalTaskVisitor;
 use nodedb_physical::physical_plan::{VectorOp, VectorWriteTargets};
 use nodedb_sql::types::filter::{Filter, FilterExpr};
 use nodedb_sql::types_expr::SqlValue;
 use nodedb_sql::{VectorPrimaryDeleteVisitArgs, VectorPrimaryUpdateVisitArgs};
-use nodedb_types::RlsWriteCheck;
 
-use super::identity::{key_column, rows_affected};
-use crate::error::LiteError;
-use crate::query::engine::LiteQueryEngine;
-use crate::query::physical_visitor::LiteDataPlaneVisitor;
-use crate::query::scan_filter_convert::encode_scan_filters;
-use crate::query::visitor::adapter::LiteFut;
-use crate::query::visitor::dml::convert_assignments;
-use crate::storage::engine::StorageEngine;
-// ── VectorPrimaryDelete / VectorPrimaryUpdate ─────────────────────────────────
-
-/// The rows a `DELETE` / `UPDATE` targets. Point keys become a predicate on
-/// the key column, the only key binding Lite keeps; a statement with no
-/// keys carries its WHERE clause.
 fn write_targets(
     filters: &[Filter],
     target_keys: &[SqlValue],
@@ -36,44 +35,33 @@ fn write_targets(
     Ok(VectorWriteTargets::Predicate(encode_scan_filters(&[keys])?))
 }
 
-/// Lower `SqlPlan::VectorPrimaryDelete` to `VectorOp::DirectDelete`.
 pub(in crate::query::visitor) fn lower_vector_primary_delete<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     args: VectorPrimaryDeleteVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    let VectorPrimaryDeleteVisitArgs {
-        collection,
-        field,
-        filters,
-        target_keys,
-        primary_key,
-    } = args;
-    let targets = write_targets(filters, target_keys, key_column(primary_key))?;
-    let op = VectorOp::DirectDelete {
-        collection: nodedb_types::QualifiedCollection::new(
-            nodedb_types::DatabaseId::DEFAULT,
-            collection,
-        ),
-        field: field.to_string(),
-        targets,
-        returning: None,
-        rls_filters: Vec::new(),
-        rls_write_check: RlsWriteCheck::NoPolicyApplies,
-    };
+    let targets = write_targets(args.filters, args.target_keys, key_column(args.primary_key))?;
+    let returning = args.returning.cloned();
+    let collection = args.collection.to_owned();
+    let field = args.field.to_owned();
     Ok(Box::pin(async move {
-        let mut phys = LiteDataPlaneVisitor {
+        let result = vector_direct_mutation(
             engine,
-            permit: Some(permit),
-        };
-        let result = phys.vector(&op)?.await?;
-        Ok(rows_affected(result.rows_affected, "DELETE"))
+            Some(permit),
+            collection,
+            field,
+            VectorStatement::Delete(targets),
+            DocumentWriteOptions::sql("DELETE", returning.as_ref()),
+        )
+        .await?;
+        if returning.is_some() {
+            Ok(result)
+        } else {
+            Ok(rows_affected(result.rows_affected, "DELETE"))
+        }
     }))
 }
 
-/// Lower `SqlPlan::VectorPrimaryTruncate` to `VectorOp::DirectTruncate`.
-/// The physical op answers with the bare `TRUNCATE` tag and applies
-/// `RESTART IDENTITY` itself.
 pub(in crate::query::visitor) fn lower_vector_primary_truncate<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
@@ -86,7 +74,7 @@ pub(in crate::query::visitor) fn lower_vector_primary_truncate<'a, S: StorageEng
             nodedb_types::DatabaseId::DEFAULT,
             collection,
         ),
-        field: field.to_string(),
+        field: field.into(),
         restart_identity,
     };
     Ok(Box::pin(async move {
@@ -98,54 +86,35 @@ pub(in crate::query::visitor) fn lower_vector_primary_truncate<'a, S: StorageEng
     }))
 }
 
-/// Lower `SqlPlan::VectorPrimaryUpdate` to `VectorOp::DirectUpdate`.
 pub(in crate::query::visitor) fn lower_vector_primary_update<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     args: VectorPrimaryUpdateVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    let VectorPrimaryUpdateVisitArgs {
-        collection,
-        field,
-        quantization,
-        storage_dtype,
-        payload_indexes,
-        new_vector,
-        assignments,
-        filters,
-        target_keys,
-        returning,
-        primary_key,
-    } = args;
-    if returning {
-        return Err(LiteError::Unsupported {
-            detail: "VectorPrimaryUpdate: RETURNING is unsupported on the Lite engine".into(),
-        });
-    }
-    let targets = write_targets(filters, target_keys, key_column(primary_key))?;
-    let op = VectorOp::DirectUpdate {
-        collection: nodedb_types::QualifiedCollection::new(
-            nodedb_types::DatabaseId::DEFAULT,
-            collection,
-        ),
-        field: field.to_string(),
+    let targets = write_targets(args.filters, args.target_keys, key_column(args.primary_key))?;
+    let returning = args.returning.cloned();
+    let collection = args.collection.to_owned();
+    let field = args.field.to_owned();
+    let statement = VectorStatement::Update {
         targets,
-        new_vector: new_vector.map(<[f32]>::to_vec),
-        payload_patch: convert_assignments(assignments)?,
-        quantization,
-        storage_dtype,
-        payload_indexes: payload_indexes.to_vec(),
-        returning: None,
-        rls_filters: Vec::new(),
-        rls_write_check: RlsWriteCheck::NoPolicyApplies,
+        vector: args.new_vector.map(<[f32]>::to_vec),
+        patch: convert_assignments(args.assignments)?,
     };
     Ok(Box::pin(async move {
-        let mut phys = LiteDataPlaneVisitor {
+        let result = vector_direct_mutation(
             engine,
-            permit: Some(permit),
-        };
-        let result = phys.vector(&op)?.await?;
-        Ok(rows_affected(result.rows_affected, "UPDATE"))
+            Some(permit),
+            collection,
+            field,
+            statement,
+            DocumentWriteOptions::sql("UPDATE", returning.as_ref()),
+        )
+        .await?;
+        if returning.is_some() {
+            Ok(result)
+        } else {
+            Ok(rows_affected(result.rows_affected, "UPDATE"))
+        }
     }))
 }
 
@@ -230,7 +199,7 @@ mod tests {
             .await
             .expect("insert");
 
-        let guard = engine.fts_state.admit_mutation().await;
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
         let result =
             lower_vector_primary_truncate(&engine, guard.permit(), COLLECTION, FIELD, true)
                 .expect("lower")

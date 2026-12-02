@@ -3,6 +3,7 @@
 //! `NodeDb` trait implementation for `NodeDbLite`, split by concern.
 //!
 //! - `dispatch`: the single `impl NodeDb for NodeDbLite<S>` block.
+//! - `graph_dispatch`: the single `impl NodeDbGraph for NodeDbLite<S>` block.
 //! - `vector` / `graph` / `document` / `sql_lifecycle` / `crdt_list`:
 //!   inherent helpers the dispatch block delegates to, one file per domain.
 
@@ -12,9 +13,12 @@ mod document;
 mod document_batch;
 mod document_vector;
 mod graph;
+mod graph_dispatch;
 mod graph_traversal;
 mod graph_walk;
 mod sql_lifecycle;
+mod txn;
 mod vector;
+mod vector_ids;
 
 pub use document_batch::BatchItem;

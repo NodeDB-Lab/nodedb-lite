@@ -7,6 +7,7 @@ use nodedb_array::types::cell_value::value::CellValue;
 use nodedb_array::types::coord::value::CoordValue;
 use nodedb_physical::PhysicalTaskVisitor;
 use nodedb_physical::physical_plan::ArrayOp;
+use nodedb_sql::types::ValidInterval;
 use nodedb_sql::types_array::{ArrayCoordLiteral, ArrayInsertRow};
 
 use crate::error::LiteError;
@@ -36,9 +37,13 @@ pub(crate) fn lower_insert_array<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     name: &str,
     rows: &[ArrayInsertRow],
+    valid_time: Option<ValidInterval>,
 ) -> Result<LiteFut<'a>, LiteError> {
     let schema = load_schema(engine, name)?;
     let now = now_millis_i64();
+    // Every cell takes the statement's `VALID_TIME` interval, else all
+    // valid time.
+    let (valid_from_ms, valid_until_ms) = ValidInterval::stored_bounds(valid_time);
 
     // `PutCellWire` in adapter/array.rs decodes a positional tuple of
     // (coord, attrs, surrogate, system_from_ms, valid_from_ms, valid_until_ms).
@@ -53,8 +58,8 @@ pub(crate) fn lower_insert_array<'a, S: StorageEngine + 'a>(
             // Unbound placeholder: `ArrayEngineState::put_cell` binds the surrogate.
             nodedb_types::Surrogate::ZERO,
             now,
-            now,
-            i64::MAX,
+            valid_from_ms,
+            valid_until_ms,
         ));
     }
 
@@ -129,6 +134,7 @@ mod tests {
                 tile_extents: &[4],
                 cell_order: Cell::Hilbert,
                 tile_order: Tile::Hilbert,
+                georef: None,
                 prefix_bits: 0,
                 audit_retain_ms: None,
                 minimum_audit_retain_ms: None,
@@ -142,7 +148,7 @@ mod tests {
             coords: vec![ArrayCoordLiteral::Int64(5)],
             attrs: vec![ArrayAttrLiteral::Int64(7)],
         }];
-        lower_insert_array(&engine, "arr_del", &rows)
+        lower_insert_array(&engine, "arr_del", &rows, None)
             .unwrap()
             .await
             .unwrap();

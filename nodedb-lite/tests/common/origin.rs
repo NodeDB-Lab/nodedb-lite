@@ -24,6 +24,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "origin/session.rs"]
+mod session;
+
+pub use session::OriginSession;
+
 /// Locate the nodedb Origin binary, if available.
 ///
 /// Returns `None` when no binary can be found — interop tests treat that as a
@@ -216,13 +221,16 @@ pub type OriginWs =
 /// rejects a descriptor whose tenant differs from the session's, so these are
 /// not free parameters.
 ///
-/// The announce is create-only and Origin replies with no frame; frames are
-/// processed in order per session, so a delta sent afterwards on the same
-/// socket always observes the collection.
-pub async fn announce_collection(ws: &mut OriginWs, name: &str) {
-    use futures::SinkExt;
+/// The announce is create-only. Origin answers it with a `CollectionSchema`
+/// frame that carries the collection's incarnation, which this returns.
+/// Every `DeltaPushMsg` for the collection must state it as
+/// `collection_incarnation`: Origin refuses any other value. Panics when
+/// Origin refuses the announce.
+pub async fn announce_collection(ws: &mut OriginWs, name: &str) -> nodedb_types::hlc::Hlc {
+    use futures::{SinkExt, StreamExt};
     use nodedb_types::sync::wire::{
-        CollectionDescriptor, CollectionSchemaSyncMsg, SyncFrame, SyncMessageType,
+        CollectionDescriptor, CollectionSchemaRejectMsg, CollectionSchemaSyncMsg, SyncFrame,
+        SyncMessageType,
     };
     use tokio_tungstenite::tungstenite::Message;
 
@@ -240,8 +248,9 @@ pub async fn announce_collection(ws: &mut OriginWs, name: &str) {
             primary: nodedb_types::PrimaryEngine::Document,
             vector_primary: None,
             partition_strategy: nodedb_types::PartitionStrategy::default(),
-            declared_primary_key: None,
+            declared_primary_key: Vec::new(),
             descriptor_version: 1,
+            added_columns: Vec::new(),
         },
         creation_hlc: nodedb_types::hlc::Hlc::ZERO,
     };
@@ -252,60 +261,38 @@ pub async fn announce_collection(ws: &mut OriginWs, name: &str) {
     ws.send(Message::Binary(bytes.into()))
         .await
         .expect("send CollectionSchema announce");
+
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the answer to announce '{name}'"))
+            .expect("stream ended before the announce answer")
+            .expect("WebSocket error waiting for the announce answer");
+        let Message::Binary(bytes) = msg else {
+            continue;
+        };
+        let frame = SyncFrame::from_bytes(&bytes).expect("decode announce answer frame");
+        match frame.msg_type {
+            SyncMessageType::CollectionSchema => {
+                let answer: CollectionSchemaSyncMsg =
+                    frame.decode_body().expect("decode CollectionSchema answer");
+                if answer.descriptor.name == name {
+                    return answer.creation_hlc;
+                }
+            }
+            SyncMessageType::CollectionSchemaReject => {
+                let reject: CollectionSchemaRejectMsg =
+                    frame.decode_body().expect("decode CollectionSchemaReject");
+                panic!("Origin refused the announce of '{name}': {reject:?}");
+            }
+            _ => continue,
+        }
+    }
 }
 
 /// Connect to Origin and complete the sync handshake in trust mode (empty JWT).
 ///
 /// Panics if the connection or handshake fails.
 pub async fn connect_and_handshake(ws_url: &str) -> OriginWs {
-    use std::time::Duration;
-
-    use futures::SinkExt;
-    use futures::StreamExt;
-    use nodedb_types::sync::wire::{HandshakeAckMsg, HandshakeMsg, SyncFrame, SyncMessageType};
-    use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
-    use tokio_tungstenite::tungstenite::Message;
-
-    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
-        .await
-        .unwrap_or_else(|e| panic!("connect to Origin at {ws_url}: {e}"));
-
-    let hs = HandshakeMsg {
-        jwt_token: String::new(),
-        vector_clock: std::collections::HashMap::new(),
-        subscribed_shapes: Vec::new(),
-        client_version: "interop-test".into(),
-        lite_id: String::new(),
-        epoch: 0,
-        wire_version: WIRE_FORMAT_VERSION,
-    };
-
-    let frame_bytes = SyncFrame::try_encode(SyncMessageType::Handshake, &hs)
-        .expect("encode handshake frame")
-        .to_bytes();
-
-    ws.send(Message::Binary(frame_bytes.into()))
-        .await
-        .expect("send handshake");
-
-    let resp = tokio::time::timeout(Duration::from_secs(10), ws.next())
-        .await
-        .expect("handshake ack timeout")
-        .expect("stream ended before ack")
-        .expect("WebSocket error waiting for handshake ack");
-
-    let frame =
-        SyncFrame::from_bytes(resp.into_data().as_ref()).expect("decode handshake ack frame");
-
-    assert_eq!(
-        frame.msg_type,
-        SyncMessageType::HandshakeAck,
-        "expected HandshakeAck, got {:?}",
-        frame.msg_type
-    );
-
-    let ack: HandshakeAckMsg = frame.decode_body().expect("decode HandshakeAckMsg");
-    assert!(ack.success, "handshake rejected by Origin: {:?}", ack.error);
-
-    ws
+    OriginSession::connect(ws_url, "", 0).await.into_socket()
 }

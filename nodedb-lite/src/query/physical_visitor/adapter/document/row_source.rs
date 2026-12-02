@@ -1,117 +1,171 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The source relation of a document copy or join write, as Lite reads it.
-//!
-//! Lite reads a source collection directly: every current row, unchanged.
-//! A source that needs a filter, an offset, a time cut, a column map, a
-//! query plan, or rows a coordinator already read is refused, never read in
-//! part.
+//! Source relation evaluation under the target statement's mutation admission.
 
-use nodedb_physical::physical_plan::{DocumentPageSource, RowSource};
-
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
+use crate::query::document_ops::sets::read_documents;
+use crate::query::engine::LiteQueryEngine;
+use crate::query::physical_visitor::adapter::LiteDataPlaneVisitor;
+use crate::query::scan_filter_convert::decode_scan_filters;
+use crate::query::statement_rows::RowShape;
+use crate::storage::engine::StorageEngine;
+use nodedb_physical::physical_plan::{DocumentOp, PhysicalPlan, RowSource};
+use nodedb_query::expr::ComputedColumn;
+use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::Value;
+use std::collections::HashMap;
 
-/// The collection an `INSERT ... SELECT` copy reads, and the most rows it
-/// copies. `None` copies every row.
-pub(super) fn copy_source<'s>(
-    op: &str,
-    source: &'s RowSource,
-) -> Result<(&'s str, Option<usize>), LiteError> {
-    let page = plain_page(op, source)?;
-    Ok((page.collection.as_str(), page.limit))
-}
-
-/// The collection a join write (`UPDATE ... FROM`, `MERGE`) reads every row
-/// of. `source_rows` are rows a coordinator read for the Data Plane.
-pub(super) fn join_source<'s>(
-    op: &str,
-    source: &'s RowSource,
-    source_rows: Option<&[Vec<u8>]>,
-) -> Result<&'s str, LiteError> {
-    if source_rows.is_some() {
-        return Err(refuse(op, "coordinator-read source rows"));
+pub(super) async fn read_source<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    source: &RowSource,
+    supplied: Option<&[Vec<u8>]>,
+) -> Result<Vec<HashMap<String, Value>>, LiteError> {
+    if let Some(rows) = supplied {
+        return rows
+            .iter()
+            .map(|row| crate::nodedb::convert::decode_document_fields(row))
+            .collect();
     }
-    let page = plain_page(op, source)?;
-    if page.limit.is_some() {
-        return Err(refuse(op, "a source LIMIT"));
-    }
-    Ok(page.collection.as_str())
-}
-
-/// The page source of `source`, when it reads current rows unchanged.
-fn plain_page<'s>(op: &str, source: &'s RowSource) -> Result<&'s DocumentPageSource, LiteError> {
-    let page = match source {
-        RowSource::DocumentPages(page) => page,
-        RowSource::Query(_) => return Err(refuse(op, "a query source")),
+    let (rows, column_map) = match source {
+        RowSource::DocumentPages(page) => {
+            let rows = read_documents(engine, page.collection.as_str(), page.system_time).await?;
+            let filters = decode_scan_filters(&page.filters)?;
+            let crs = engine.crs_context();
+            let mut selected = Vec::new();
+            let mut skipped = 0;
+            for (_, fields) in rows {
+                if !ScanFilter::all_match_value(&filters, &Value::Object(fields.clone()), &crs)? {
+                    continue;
+                }
+                if skipped < page.offset {
+                    skipped += 1;
+                    continue;
+                }
+                if page.limit.is_some_and(|limit| selected.len() >= limit) {
+                    break;
+                }
+                selected.push(fields);
+            }
+            (selected, &page.column_map)
+        }
+        RowSource::Query(query) => {
+            let mut visitor = LiteDataPlaneVisitor {
+                engine,
+                permit: Some(permit),
+            };
+            let result = nodedb_physical::dispatch(&mut visitor, &query.plan)?.await?;
+            let shape = match query.plan.as_ref() {
+                PhysicalPlan::Document(
+                    DocumentOp::PointGet { collection, .. }
+                    | DocumentOp::Scan { collection, .. }
+                    | DocumentOp::RangeScan { collection, .. }
+                    | DocumentOp::IndexedFetch { collection, .. }
+                    | DocumentOp::IndexLookup { collection, .. },
+                ) if !crate::query::document_ops::is_strict(engine, collection.as_str()) => {
+                    RowShape::NativeDocumentEnvelope
+                }
+                _ => RowShape::Relational,
+            };
+            let rows = result
+                .rows
+                .iter()
+                .map(|row| match shape.row_value(&result.columns, row)? {
+                    Value::Object(fields) => Ok(fields),
+                    _ => Err(LiteError::Serialization {
+                        detail: "source relation row must be an object".into(),
+                    }),
+                })
+                .collect::<Result<Vec<_>, LiteError>>()?;
+            (rows, &query.column_map)
+        }
     };
-    let DocumentPageSource {
-        collection: _,
-        filters,
-        system_as_of_ms,
-        offset,
-        limit: _,
-        column_map,
-    } = page;
-    if !filters.is_empty() {
-        return Err(refuse(op, "a source filter"));
+    if column_map.is_empty() {
+        return Ok(rows);
     }
-    if system_as_of_ms.is_some() {
-        return Err(refuse(op, "an AS OF SYSTEM TIME source"));
-    }
-    if *offset != 0 {
-        return Err(refuse(op, "a source OFFSET"));
-    }
-    if !column_map.is_empty() {
-        return Err(refuse(op, "a source column map"));
-    }
-    Ok(page)
-}
-
-fn refuse(op: &str, what: &str) -> LiteError {
-    LiteError::Unsupported {
-        detail: format!("{op} with {what} is not supported in Lite"),
-    }
+    let columns: Vec<ComputedColumn> =
+        zerompk::from_msgpack(column_map).map_err(|error| LiteError::Serialization {
+            detail: format!("decode source column map: {error}"),
+        })?;
+    let crs = engine.crs_context();
+    rows.into_iter()
+        .map(|fields| {
+            let row = Value::Object(fields);
+            columns
+                .iter()
+                .map(|column| Ok((column.alias.clone(), column.expr.eval(&row, &crs)?)))
+                .collect::<Result<HashMap<_, _>, LiteError>>()
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use nodedb_physical::physical_plan::{DocumentPageSource, RowSource};
-    use nodedb_types::QualifiedCollection;
+    use super::*;
+    use nodedb_physical::physical_plan::DocumentPageSource;
+    use nodedb_query::expr::SqlExpr;
+    use nodedb_query::scan_filter::FilterOp;
+    use nodedb_types::{DatabaseId, QualifiedCollection, SystemTimeScope};
 
-    use super::{copy_source, join_source};
-    use crate::error::LiteError;
-
-    fn page(limit: Option<usize>, filters: Vec<u8>) -> RowSource {
-        RowSource::DocumentPages(DocumentPageSource {
-            collection: QualifiedCollection::from_stored("src".to_string()),
+    #[tokio::test]
+    async fn page_filter_offset_limit_and_map_preserve_source_semantics() {
+        let engine = crate::query::engine::test_engine().await;
+        for (id, number) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+            let body = zerompk::to_msgpack_vec(&Value::Object(HashMap::from([(
+                "n".into(),
+                Value::Integer(number),
+            )])))
+            .expect("body");
+            crate::query::document_ops::writes::point_put(&engine, "source", id, &body)
+                .await
+                .expect("seed");
+        }
+        let filters = zerompk::to_msgpack_vec(&vec![ScanFilter {
+            field: "n".into(),
+            op: FilterOp::Gt,
+            value: Value::Integer(1),
+            clauses: Vec::new(),
+            expr: None,
+        }])
+        .expect("filters");
+        let column_map = zerompk::to_msgpack_vec(&vec![ComputedColumn {
+            alias: "copied".into(),
+            expr: SqlExpr::Column("n".into()),
+        }])
+        .expect("column map");
+        let source = RowSource::DocumentPages(DocumentPageSource {
+            collection: QualifiedCollection::from_stored(DatabaseId::DEFAULT, "source".into())
+                .expect("collection"),
             filters,
-            system_as_of_ms: None,
-            offset: 0,
-            limit,
-            column_map: Vec::new(),
-        })
+            system_time: SystemTimeScope::Current,
+            offset: 1,
+            limit: Some(1),
+            column_map,
+        });
+        let guard = engine.fts_state.admit_mutation().await.expect("admit");
+        let result = read_source(&engine, guard.permit(), &source, None).await;
+        let rows = guard.finish(result).expect("source relation");
+        assert_eq!(
+            rows,
+            vec![HashMap::from([("copied".into(), Value::Integer(3))])]
+        );
     }
 
-    #[test]
-    fn a_whole_collection_copy_reads_its_collection_and_limit() {
-        let source = page(Some(3), Vec::new());
-        let (collection, limit) = copy_source("InsertSelect", &source).expect("plain page");
-        assert_eq!(collection, "src");
-        assert_eq!(limit, Some(3));
-    }
-
-    #[test]
-    fn a_filtered_source_is_refused() {
-        let source = page(None, vec![0x90]);
-        let err = copy_source("InsertSelect", &source).expect_err("filter refused");
-        assert!(matches!(err, LiteError::Unsupported { .. }), "{err}");
-    }
-
-    #[test]
-    fn a_join_source_refuses_a_limit_and_coordinator_rows() {
-        let limited = page(Some(1), Vec::new());
-        assert!(join_source("Merge", &limited, None).is_err());
-        let whole = page(None, Vec::new());
-        assert!(join_source("Merge", &whole, Some(&[])).is_err());
-        assert_eq!(join_source("Merge", &whole, None).expect("whole"), "src");
+    #[tokio::test]
+    async fn coordinator_rows_use_native_map_encoding_without_reapplying_source_map() {
+        let engine = crate::query::engine::test_engine().await;
+        let source = RowSource::whole_collection(
+            QualifiedCollection::from_stored(DatabaseId::DEFAULT, "absent".into())
+                .expect("collection"),
+        );
+        let fields = HashMap::from([
+            ("id".into(), Value::String("source".into())),
+            ("n".into(), Value::Integer(7)),
+        ]);
+        let bytes = nodedb_types::json_msgpack::value_to_msgpack(&Value::Object(fields.clone()))
+            .expect("native map");
+        let guard = engine.fts_state.admit_mutation().await.expect("admit");
+        let result = read_source(&engine, guard.permit(), &source, Some(&[bytes])).await;
+        assert_eq!(guard.finish(result).expect("supplied source"), vec![fields]);
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use nodedb_client::NodeDb;
+use nodedb_client::{NodeDb, NodeDbGraph};
 use nodedb_lite::{Encryption, NodeDbLite, PagedbStorageDefault};
 use nodedb_types::document::Document;
 use nodedb_types::id::NodeId;

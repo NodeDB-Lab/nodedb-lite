@@ -13,7 +13,7 @@ use nodedb_lite::sequence::LiteSequenceDef;
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::BoundingBox;
 use nodedb_types::document::Document;
-use nodedb_types::geometry::Geometry;
+use nodedb_types::geometry::{Geometry, SridGeometry};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -91,10 +91,20 @@ async fn truncate_strict_collection() {
         .await;
     }
     assert_eq!(rows(&db, "SELECT id, n FROM strict_t").await.len(), 3);
+    db.sparse_insert("strict_t", "terms", "s1", &[(1, 1.0)])
+        .await
+        .expect("sparse_insert");
 
     let result = run(&db, "TRUNCATE strict_t").await;
     assert_bare_truncate_tag(&result);
     assert!(rows(&db, "SELECT id, n FROM strict_t").await.is_empty());
+    assert!(
+        db.sparse_search("strict_t", "terms", &[(1, 1.0)], 10)
+            .await
+            .expect("sparse_search")
+            .is_empty(),
+        "the truncate removes the explicit sparse entries"
+    );
     assert!(
         rows(&db, "SELECT id FROM strict_t WHERE id = 's1'")
             .await
@@ -132,9 +142,30 @@ async fn truncate_kv_collection_clears_rows_buffer_and_cache() {
     // An unflushed put sits in the write buffer.
     db.kv_put("kv_t", "k4", b"v4").await.expect("kv_put");
     db.kv_put("other_kv", "x", b"keep").await.expect("kv_put");
+    db.sparse_insert("kv_t", "terms", "k1", &[(1, 1.0)])
+        .await
+        .expect("sparse_insert");
+    db.sparse_insert("other_kv", "terms", "x", &[(1, 1.0)])
+        .await
+        .expect("sparse_insert");
 
     let result = run(&db, "TRUNCATE kv_t").await;
     assert_bare_truncate_tag(&result);
+    assert!(
+        db.sparse_search("kv_t", "terms", &[(1, 1.0)], 10)
+            .await
+            .expect("sparse_search")
+            .is_empty(),
+        "the truncate removes the explicit sparse entries"
+    );
+    assert_eq!(
+        db.sparse_search("other_kv", "terms", &[(1, 1.0)], 10)
+            .await
+            .expect("sparse_search")
+            .len(),
+        1,
+        "another collection keeps its sparse entries"
+    );
     for k in ["k1", "k2", "k3", "k4"] {
         assert!(
             db.kv_get("kv_t", k).await.expect("kv_get").is_none(),
@@ -181,10 +212,20 @@ async fn truncate_columnar_collection() {
         .await;
     }
     assert_eq!(rows(&db, "SELECT id, v FROM col_t").await.len(), 3);
+    db.sparse_insert("col_t", "terms", "1", &[(1, 1.0)])
+        .await
+        .expect("sparse_insert");
 
     let result = run(&db, "TRUNCATE col_t").await;
     assert_bare_truncate_tag(&result);
     assert!(rows(&db, "SELECT id, v FROM col_t").await.is_empty());
+    assert!(
+        db.sparse_search("col_t", "terms", &[(1, 1.0)], 10)
+            .await
+            .expect("sparse_search")
+            .is_empty(),
+        "the truncate removes the explicit sparse entries"
+    );
 
     run(&db, "INSERT INTO col_t (id, v) VALUES (9, 9.5)").await;
     let after = rows(&db, "SELECT id, v FROM col_t").await;
@@ -235,11 +276,13 @@ const LOCATION: &str = "location";
 const NEAR_LONDON: &str = "{\"type\":\"Point\",\"coordinates\":[-0.1,51.5]}";
 
 async fn put_place(db: &NodeDbLite<PagedbStorageMem>, id: &str, lng: f64, lat: f64) {
-    let geom = Geometry::point(lng, lat);
+    let geom = SridGeometry::wgs84(Geometry::point(lng, lat));
     let mut doc = Document::new(id);
     doc.set(LOCATION, Value::Geometry(geom.clone()));
     db.document_put(PLACES, doc).await.expect("document_put");
-    db.spatial_insert(PLACES, LOCATION, id, &geom);
+    db.spatial_insert(PLACES, LOCATION, id, &geom)
+        .await
+        .expect("spatial_insert");
 }
 
 fn dwithin_sql() -> String {
@@ -265,6 +308,40 @@ async fn truncate_spatial_collection_empties_the_rtree() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0][0], Value::String("p9".into()));
     assert_eq!(db.spatial_search_bbox(PLACES, LOCATION, &world).len(), 1);
+}
+
+/// A flushed R-tree checkpoint holds the entries a later TRUNCATE clears.
+/// The truncate removes their durable source rows in its own batch, so a
+/// reopen with no flush after it keeps the collection empty.
+#[tokio::test]
+async fn truncate_spatial_collection_holds_after_a_reopen_without_a_flush() {
+    let storage = PagedbStorageMem::open_in_memory()
+        .await
+        .expect("open_in_memory");
+    let config = nodedb_lite::LiteConfig {
+        auto_flush_ms: 0,
+        ..nodedb_lite::LiteConfig::default()
+    };
+    let world = BoundingBox::new(-180.0, -90.0, 180.0, 90.0);
+    {
+        let db = NodeDbLite::open_with_config(storage.clone(), config.clone())
+            .await
+            .expect("open");
+        put_place(&db, "p1", -0.1278, 51.5074).await;
+        put_place(&db, "p2", -0.09, 51.51).await;
+        db.flush().await.expect("flush");
+        run(&db, &format!("TRUNCATE {PLACES}")).await;
+        put_place(&db, "p9", -0.12, 51.5).await;
+        db.shutdown().await;
+    }
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .expect("reopen");
+    assert_eq!(
+        db.spatial_search_bbox(PLACES, LOCATION, &world).len(),
+        1,
+        "only the entry written after the truncate remains"
+    );
 }
 
 // ── Vector ───────────────────────────────────────────────────────────────────

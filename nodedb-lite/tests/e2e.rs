@@ -2,7 +2,7 @@
 //!
 //! CRDT convergence works across instances, and the compensation flow is correct.
 
-use nodedb_client::NodeDb;
+use nodedb_client::{NodeDb, NodeDbGraph};
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::document::Document;
 use nodedb_types::id::NodeId;
@@ -83,12 +83,22 @@ async fn e2e_two_lite_instances_crdt_convergence() {
     assert!(!deltas2.is_empty());
 
     // Cross-import: db1 gets db2's deltas and vice versa.
+    // Each delta names its row's interval as its push to Origin does.
+    let named = |d: &nodedb_lite::engine::crdt::engine::PendingDelta| {
+        vec![nodedb_types::sync::wire::RowValidInterval {
+            document_id: d.document_id.clone(),
+            valid_from_ms: d.valid_from_ms.unwrap_or(i64::MIN),
+            valid_until_ms: d.valid_until_ms.unwrap_or(i64::MAX),
+        }]
+    };
     for d in &deltas2 {
-        db1.import_remote_deltas(&d.collection, &d.delta_bytes)
+        db1.import_remote_deltas(&d.collection, &d.delta_bytes, &named(d))
+            .await
             .unwrap();
     }
     for d in &deltas1 {
-        db2.import_remote_deltas(&d.collection, &d.delta_bytes)
+        db2.import_remote_deltas(&d.collection, &d.delta_bytes, &named(d))
+            .await
             .unwrap();
     }
 
@@ -127,7 +137,7 @@ async fn e2e_compensation_reject_rollback() {
     let mutation_id = deltas[0].mutation_id;
 
     // Simulate Origin rejection (UNIQUE violation).
-    db.reject_delta(mutation_id).unwrap();
+    db.reject_delta(mutation_id).await.unwrap();
 
     // After rejection, the document should be rolled back.
     let doc = db.document_get("users", "user-1").await.unwrap();

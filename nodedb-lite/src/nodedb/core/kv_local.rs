@@ -12,11 +12,13 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
-use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::engine::WriteOp;
+
+/// Read overlay mapping composite KV keys to encoded values (`None` = tombstone).
+pub(crate) type KvOverlay = HashMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// Buffered KV writes for batch commit.
 ///
@@ -27,9 +29,10 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 pub(crate) struct KvWriteBuffer {
     /// Pending write operations for batch commit.
     pub ops: Vec<WriteOp>,
-    /// Read overlay: maps composite KV key → value (None = deleted).
-    /// Lets `kv_get` see uncommitted writes without hitting storage.
-    pub overlay: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// CoW read overlay: maps composite KV key → value (None = deleted).
+    /// Lets `kv_get` see uncommitted writes without hitting storage and lets
+    /// snapshot capture clone the overlay in O(1).
+    pub overlay: Arc<KvOverlay>,
 }
 
 /// The write buffer and read cache of the public KV API.
@@ -46,14 +49,12 @@ pub struct KvLocalState {
     ///
     /// Capacity is controlled by [`crate::config::LiteConfig::kv_cache_capacity`].
     pub(crate) cache: Mutex<lru::LruCache<Vec<u8>, Vec<u8>>>,
-    /// Serializes every KV write that syncs to Origin, public API and SQL.
-    ///
-    /// A write holds it from its local apply through its outbound enqueue,
-    /// so the outbound queue holds writes in the order they were applied.
-    /// Without it, two writes to one key could apply in one order and
-    /// enqueue in the other, and Origin would keep the value Lite overwrote.
-    /// It also makes a read-modify-write such as `kv_increment` atomic.
-    pub(crate) write_order: tokio::sync::Mutex<()>,
+    /// Serializes public, SQL, and inbound KV writes through durable publication.
+    pub(crate) write_order: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) source_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
+    /// The driver of the open transaction block that holds `write_order`.
+    /// An ordered KV operation from that driver outside the block is refused.
+    pub(crate) block_driver: crate::engine::fts::writer_owner::BlockOwner,
     /// Secondary indexes every commit of the buffer maintains. Set once by
     /// the query engine.
     indexes: std::sync::OnceLock<std::sync::Arc<crate::index::IndexCatalog>>,
@@ -64,10 +65,12 @@ impl KvLocalState {
         Self {
             write_buf: Mutex::new(KvWriteBuffer {
                 ops: Vec::with_capacity(1024),
-                overlay: HashMap::new(),
+                overlay: Arc::new(HashMap::new()),
             }),
             cache: Mutex::new(lru::LruCache::new(cache_capacity)),
-            write_order: tokio::sync::Mutex::new(()),
+            write_order: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            source_gate: std::sync::Arc::new(tokio::sync::RwLock::new(())),
+            block_driver: crate::engine::fts::writer_owner::BlockOwner::default(),
             indexes: std::sync::OnceLock::new(),
         }
     }
@@ -88,52 +91,6 @@ impl KvLocalState {
             .is_some_and(|c| c.has_defs(collection, crate::index::IndexEngine::KeyValue))
     }
 
-    /// Refuse KV writes `ops` a unique index forbids, writing nothing.
-    pub(crate) async fn check<S: StorageEngine>(
-        &self,
-        storage: &S,
-        ops: &[WriteOp],
-    ) -> Result<(), LiteError> {
-        match self.indexes.get() {
-            Some(catalog) => crate::query::kv_ops::indexes::kv_check(storage, catalog, ops).await,
-            None => Ok(()),
-        }
-    }
-
-    /// Commit KV writes `ops` with the index entries they imply. Every KV
-    /// write reaches storage through here.
-    pub(crate) async fn commit<S: StorageEngine>(
-        &self,
-        storage: &S,
-        ops: Vec<WriteOp>,
-    ) -> Result<(), LiteError> {
-        match self.indexes.get() {
-            Some(catalog) => crate::query::kv_ops::indexes::kv_commit(storage, catalog, ops).await,
-            None if ops.is_empty() => Ok(()),
-            None => storage.batch_write(&ops).await,
-        }
-    }
-
-    /// Commit every buffered write to `storage` as one batch. Returns the
-    /// number of writes committed.
-    ///
-    /// A SQL KV write calls this before it runs, so a buffered public-API
-    /// write to the same key cannot land after it and overwrite it.
-    pub(crate) async fn flush_to<S: StorageEngine>(&self, storage: &S) -> Result<usize, LiteError> {
-        let ops: Vec<WriteOp> = {
-            let mut buf = self.write_buf.lock_or_recover();
-            if buf.ops.is_empty() {
-                return Ok(0);
-            }
-            let ops = std::mem::take(&mut buf.ops);
-            buf.overlay.clear();
-            ops
-        };
-        let count = ops.len();
-        self.commit(storage, ops).await?;
-        Ok(count)
-    }
-
     /// Drop every buffered write and cached value whose key belongs to
     /// `collection`. Returns the number of buffered writes dropped.
     pub(crate) fn forget_collection(&self, collection: &str) -> usize {
@@ -148,7 +105,7 @@ impl KvLocalState {
                 };
                 !key.starts_with(&prefix)
             });
-            buf.overlay.retain(|key, _| !key.starts_with(&prefix));
+            Arc::make_mut(&mut buf.overlay).retain(|key, _| !key.starts_with(&prefix));
             before - buf.ops.len()
         };
         let mut cache = self.cache.lock_or_recover();
@@ -188,7 +145,7 @@ mod tests {
                     key: key(c, k),
                     value: vec![1],
                 });
-                buf.overlay.insert(key(c, k), Some(vec![1]));
+                Arc::make_mut(&mut buf.overlay).insert(key(c, k), Some(vec![1]));
             }
             buf.ops.push(WriteOp::Delete {
                 ns: Namespace::Kv,

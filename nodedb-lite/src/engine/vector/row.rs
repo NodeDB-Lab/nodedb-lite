@@ -11,7 +11,6 @@ use loro::LoroValue;
 use nodedb_types::collection_config::PrimaryEngine;
 use nodedb_types::sync::wire::CollectionDescriptor;
 
-use crate::engine::crdt::CrdtEngine;
 use crate::engine::vector::AttachedVectors;
 use crate::error::LiteError;
 use crate::nodedb::collection::CollectionMeta;
@@ -65,8 +64,21 @@ pub(crate) enum VectorSlot<'a> {
     Named(&'a str),
 }
 
-/// Detach one vector from `doc_id`'s row in `collection`, after its index
-/// binding is gone. `remaining` lists the vectors still attached to the row.
+/// The row change one vector detach makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DetachWrite {
+    /// The row keeps every field.
+    Unchanged,
+    /// The whole row goes.
+    DeleteRow,
+    /// These vector-owned fields go, and document fields stay.
+    RemoveFields(&'static [&'static str]),
+    /// `__field` names this remaining named vector.
+    Retag(String),
+}
+
+/// The change detaching one vector makes to `row`, after its index binding is gone.
+/// `remaining` lists the vectors still attached to the row.
 ///
 /// Only fields the detached vector owns alone go; document fields stay:
 /// - No vector remains: `embedding_dim` and `__field` go. The whole row goes
@@ -75,41 +87,25 @@ pub(crate) enum VectorSlot<'a> {
 ///   named vector removes `__field`; detaching the named vector `__field`
 ///   names retags it to a remaining named vector. Detaching the base vector
 ///   changes nothing.
-///
-/// Emits at most one CRDT delta. Returns its mutation ID, or 0 when nothing
-/// changed.
-pub(crate) fn detach_vector_row(
-    crdt: &mut CrdtEngine,
-    collection: &str,
-    doc_id: &str,
+pub(crate) fn detach_write(
+    row: &LoroValue,
     detached: VectorSlot<'_>,
     remaining: &AttachedVectors,
     vector_primary: bool,
-) -> Result<u64, LiteError> {
-    let Some(row) = crdt.read(collection, doc_id) else {
-        return Ok(0);
-    };
+) -> DetachWrite {
     if !remaining.any() {
-        if vector_primary || !has_document_fields(&row) {
-            return crdt.delete(collection, doc_id);
+        if vector_primary || !has_document_fields(row) {
+            return DetachWrite::DeleteRow;
         }
-        let (_, mutation_id) = crdt.remove_fields(collection, doc_id, VECTOR_ROW_FIELDS)?;
-        return Ok(mutation_id);
+        return DetachWrite::RemoveFields(VECTOR_ROW_FIELDS);
     }
     let VectorSlot::Named(field) = detached else {
-        return Ok(0);
+        return DetachWrite::Unchanged;
     };
     match remaining.named.first() {
-        None => {
-            let (_, mutation_id) = crdt.remove_fields(collection, doc_id, &[VECTOR_FIELD_TAG])?;
-            Ok(mutation_id)
-        }
-        Some(other) if field_tag(&row) == Some(field) => crdt.set_fields(
-            collection,
-            doc_id,
-            &[(VECTOR_FIELD_TAG, LoroValue::String(other.as_str().into()))],
-        ),
-        Some(_) => Ok(0),
+        None => DetachWrite::RemoveFields(&[VECTOR_FIELD_TAG]),
+        Some(other) if field_tag(row) == Some(field) => DetachWrite::Retag(other.clone()),
+        Some(_) => DetachWrite::Unchanged,
     }
 }
 

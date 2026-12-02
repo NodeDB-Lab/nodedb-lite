@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -26,38 +27,23 @@ pub async fn execute_facet_counts<S: StorageEngine>(
     filters: &[u8],
     fields: &[String],
     limit_per_facet: usize,
+    scope: SystemTimeScope,
 ) -> Result<QueryResult, LiteError> {
     let parsed_filters = decode_filters(filters)?;
-    let all_rows = scan_collection(engine, collection).await?;
-    let rows = apply_filters(all_rows, &parsed_filters)?;
+    let all_rows = scan_collection(engine, collection, scope).await?;
+    let rows = apply_filters(all_rows, &parsed_filters, &engine.crs_context())?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 
     for field in fields {
-        let mut counts: HashMap<String, (Value, u64)> = HashMap::new();
-
-        for row in &rows {
-            let val = row.get(field).cloned().unwrap_or(Value::Null);
-            let key = facet_key(&val);
-            counts
-                .entry(key)
-                .and_modify(|(_, c)| *c += 1)
-                .or_insert((val, 1));
-        }
-
-        let mut pairs: Vec<(Value, u64)> = counts.into_values().collect();
-        // Sort by count descending, then by string key ascending for determinism.
-        pairs.sort_by(|(va, ca), (vb, cb)| {
-            cb.cmp(ca).then_with(|| facet_key(va).cmp(&facet_key(vb)))
-        });
-
+        let buckets = field_buckets(&rows, field)?;
         let take = if limit_per_facet == 0 {
-            pairs.len()
+            buckets.len()
         } else {
-            limit_per_facet.min(pairs.len())
+            limit_per_facet.min(buckets.len())
         };
 
-        for (val, count) in pairs.into_iter().take(take) {
+        for (val, count) in buckets.into_iter().take(take) {
             let mut row: HashMap<String, Value> = HashMap::new();
             row.insert("field".to_string(), Value::String(field.clone()));
             row.insert("value".to_string(), val);
@@ -69,20 +55,40 @@ pub async fn execute_facet_counts<S: StorageEngine>(
     Ok(maps_to_result(output))
 }
 
-/// Stable string key for a `Value` used as a facet bucket identifier.
-fn facet_key(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => format!("bool:{b}"),
-        Value::Integer(n) => format!("int:{n}"),
-        Value::Float(f) => format!("float:{f}"),
-        Value::String(s) => format!("str:{s}"),
-        Value::Uuid(s) | Value::Ulid(s) => format!("id:{s}"),
-        Value::Bytes(b) => format!("bytes:{}", b.len()),
-        Value::Array(a) | Value::Set(a) => format!("array:{}", a.len()),
-        Value::Object(m) => format!("object:{}", m.len()),
-        _ => "other".to_string(),
+/// The `(value, count)` buckets of `field` over `rows`, by count descending,
+/// then by bucket identity ascending.
+///
+/// Rows bucket by value identity, so a decimal `1.5` and `1.50` are one
+/// bucket. A bucket renders as its first row's value, so a decimal keeps the
+/// scale that row stores.
+fn field_buckets(
+    rows: &[HashMap<String, Value>],
+    field: &str,
+) -> Result<Vec<(Value, u64)>, LiteError> {
+    let mut counts: HashMap<String, (Value, u64)> = HashMap::new();
+    for row in rows {
+        let val = row.get(field).cloned().unwrap_or(Value::Null);
+        let key = facet_key(&val)?;
+        counts
+            .entry(key)
+            .and_modify(|(_, c)| *c += 1)
+            .or_insert((val, 1));
     }
+    let mut buckets: Vec<(String, Value, u64)> = counts
+        .into_iter()
+        .map(|(key, (val, count))| (key, val, count))
+        .collect();
+    buckets.sort_by(|(ka, _, ca), (kb, _, cb)| cb.cmp(ca).then_with(|| ka.cmp(kb)));
+    Ok(buckets
+        .into_iter()
+        .map(|(_, val, count)| (val, count))
+        .collect())
+}
+
+/// The bucket identity of one facet value: the canonical group identity,
+/// the one a GROUP BY key takes.
+fn facet_key(v: &Value) -> Result<String, LiteError> {
+    crate::query::value_identity::values_identity(std::slice::from_ref(v))
 }
 
 #[cfg(test)]
@@ -96,7 +102,7 @@ mod tests {
             .collect()
     }
 
-    /// Directly test bucket counting and ordering logic without a storage backend.
+    /// Buckets count each value and order by count descending.
     #[test]
     fn test_facet_counts_bucket_ordering() {
         let rows = vec![
@@ -122,53 +128,13 @@ mod tests {
             ]),
         ];
 
-        // Test per-field bucket building directly.
-        let fields = ["category".to_string(), "brand".to_string()];
-        let mut output: Vec<HashMap<String, Value>> = Vec::new();
+        let categories = field_buckets(&rows, "category").expect("buckets");
+        assert_eq!(categories.len(), 2);
+        assert_eq!(categories[0], (Value::String("electronics".into()), 3));
 
-        for field in &fields {
-            let mut counts: HashMap<String, (Value, u64)> = HashMap::new();
-            for row in &rows {
-                let val = row.get(field).cloned().unwrap_or(Value::Null);
-                let key = facet_key(&val);
-                counts
-                    .entry(key)
-                    .and_modify(|(_, c)| *c += 1)
-                    .or_insert((val, 1));
-            }
-            let mut pairs: Vec<(Value, u64)> = counts.into_values().collect();
-            pairs.sort_by(|(va, ca), (vb, cb)| {
-                cb.cmp(ca).then_with(|| facet_key(va).cmp(&facet_key(vb)))
-            });
-            for (val, count) in pairs.into_iter().take(10) {
-                let mut row: HashMap<String, Value> = HashMap::new();
-                row.insert("field".to_string(), Value::String(field.clone()));
-                row.insert("value".to_string(), val);
-                row.insert("count".to_string(), Value::Integer(count as i64));
-                output.push(row);
-            }
-        }
-
-        // category: electronics(3) then clothing(2) → 2 rows
-        // brand: acme(3), bravo(1), charlie(1) → 3 rows; total = 5
-        assert_eq!(output.len(), 5);
-
-        // First facet bucket for "category" must be electronics with count 3.
-        let cat_rows: Vec<_> = output
-            .iter()
-            .filter(|r| r.get("field") == Some(&Value::String("category".into())))
-            .collect();
-        assert_eq!(cat_rows.len(), 2);
-        assert_eq!(cat_rows[0]["count"], Value::Integer(3));
-        assert_eq!(cat_rows[0]["value"], Value::String("electronics".into()));
-
-        // Top brand bucket: acme with count 3.
-        let brand_rows: Vec<_> = output
-            .iter()
-            .filter(|r| r.get("field") == Some(&Value::String("brand".into())))
-            .collect();
-        assert_eq!(brand_rows[0]["count"], Value::Integer(3));
-        assert_eq!(brand_rows[0]["value"], Value::String("acme".into()));
+        let brands = field_buckets(&rows, "brand").expect("buckets");
+        assert_eq!(brands.len(), 3);
+        assert_eq!(brands[0], (Value::String("acme".into()), 3));
     }
 
     /// limit_per_facet=1 truncates to the top bucket per field.
@@ -179,24 +145,29 @@ mod tests {
             make_row(&[("color", Value::String("red".into()))]),
             make_row(&[("color", Value::String("blue".into()))]),
         ];
-        let field = "color".to_string();
-        let limit_per_facet = 1usize;
-
-        let mut counts: HashMap<String, (Value, u64)> = HashMap::new();
-        for row in &rows {
-            let val = row.get(&field).cloned().unwrap_or(Value::Null);
-            let key = facet_key(&val);
-            counts
-                .entry(key)
-                .and_modify(|(_, c)| *c += 1)
-                .or_insert((val, 1));
-        }
-        let mut pairs: Vec<(Value, u64)> = counts.into_values().collect();
-        pairs.sort_by(|(va, ca), (vb, cb)| {
-            cb.cmp(ca).then_with(|| facet_key(va).cmp(&facet_key(vb)))
-        });
-        let truncated: Vec<_> = pairs.into_iter().take(limit_per_facet).collect();
+        let truncated: Vec<_> = field_buckets(&rows, "color")
+            .expect("buckets")
+            .into_iter()
+            .take(1)
+            .collect();
         assert_eq!(truncated.len(), 1);
         assert_eq!(truncated[0].1, 2); // red appears twice
+    }
+
+    /// `1.5` and `1.50` are one bucket, rendered at its first row's scale.
+    #[test]
+    fn decimals_of_one_value_are_one_bucket() {
+        let decimal = |text: &str| Value::Decimal(text.parse().expect("decimal"));
+        let rows = vec![
+            make_row(&[("d", decimal("1.50"))]),
+            make_row(&[("d", decimal("1.5"))]),
+            make_row(&[("d", decimal("2"))]),
+        ];
+        let buckets = field_buckets(&rows, "d").expect("buckets");
+        assert_eq!(buckets.len(), 2);
+        assert!(
+            matches!(&buckets[0], (Value::Decimal(d), 2) if d.to_string() == "1.50"),
+            "{buckets:?}"
+        );
     }
 }

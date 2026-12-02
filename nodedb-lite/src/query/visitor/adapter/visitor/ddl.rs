@@ -2,7 +2,7 @@
 
 //! Array DDL family: create_array/drop_array/alter_array.
 
-use nodedb_sql::CreateArrayVisitArgs;
+use nodedb_sql::{AlterArrayVisitArgs, CreateArrayVisitArgs};
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -28,9 +28,7 @@ pub(super) fn drop_array<'a, S: StorageEngine + 'a>(
 
 pub(super) fn alter_array<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    name: &str,
-    audit_retain_ms: Option<Option<i64>>,
-    minimum_audit_retain_ms: Option<u64>,
+    args: AlterArrayVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_alter_array(engine, name, audit_retain_ms, minimum_audit_retain_ms)
+    lower_alter_array(engine, args)
 }

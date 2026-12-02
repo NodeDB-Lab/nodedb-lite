@@ -14,6 +14,9 @@ use nodedb_strict::{TupleDecoder, TupleEncoder};
 use nodedb_types::columnar::{SchemaOps, StrictSchema};
 use nodedb_types::value::Value;
 
+use super::engine::strict_err_to_lite;
+use crate::error::LiteError;
+
 /// Apply a CRDT field-level set operation to a Binary Tuple.
 ///
 /// Reads the existing tuple, patches the specified field, and returns
@@ -24,27 +27,28 @@ pub fn apply_crdt_set(
     existing_tuple: &[u8],
     schema: &StrictSchema,
     field_updates: &HashMap<String, Value>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, LiteError> {
     let decoder = TupleDecoder::new(schema);
     let encoder = TupleEncoder::new(schema);
 
     // Extract all current values.
     let mut values = decoder
         .extract_all(existing_tuple)
-        .map_err(|e| format!("decode failed: {e}"))?;
+        .map_err(strict_err_to_lite)?;
 
     // Apply field updates.
     for (field_name, new_value) in field_updates {
-        let col_idx = schema
+        let slot = schema
             .column_index(field_name)
-            .ok_or_else(|| format!("unknown field: '{field_name}'"))?;
-        values[col_idx] = new_value.clone();
+            .and_then(|idx| values.get_mut(idx))
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("CRDT patch names unknown strict field '{field_name}'"),
+            })?;
+        *slot = new_value.clone();
     }
 
     // Re-encode with patched values.
-    encoder
-        .encode(&values)
-        .map_err(|e| format!("encode failed: {e}"))
+    encoder.encode(&values).map_err(strict_err_to_lite)
 }
 
 /// Merge two conflicting tuples using Last-Writer-Wins (LWW) resolution.
@@ -59,16 +63,12 @@ pub fn merge_tuples_lww(
     tuple_b: &[u8],
     schema: &StrictSchema,
     prefer_b: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, LiteError> {
     let decoder = TupleDecoder::new(schema);
     let encoder = TupleEncoder::new(schema);
 
-    let values_a = decoder
-        .extract_all(tuple_a)
-        .map_err(|e| format!("decode A: {e}"))?;
-    let values_b = decoder
-        .extract_all(tuple_b)
-        .map_err(|e| format!("decode B: {e}"))?;
+    let values_a = decoder.extract_all(tuple_a).map_err(strict_err_to_lite)?;
+    let values_b = decoder.extract_all(tuple_b).map_err(strict_err_to_lite)?;
 
     // LWW: pick the preferred tuple's value for each field.
     let merged: Vec<Value> = values_a
@@ -83,21 +83,14 @@ pub fn merge_tuples_lww(
         })
         .collect();
 
-    encoder
-        .encode(&merged)
-        .map_err(|e| format!("encode merged: {e}"))
+    encoder.encode(&merged).map_err(strict_err_to_lite)
 }
 
-/// Convert a loro LoroValue to a nodedb Value for tuple patching.
-pub fn loro_to_value(loro_val: &loro::LoroValue) -> Value {
-    match loro_val {
-        loro::LoroValue::Null => Value::Null,
-        loro::LoroValue::Bool(b) => Value::Bool(*b),
-        loro::LoroValue::I64(n) => Value::Integer(*n),
-        loro::LoroValue::Double(f) => Value::Float(*f),
-        loro::LoroValue::String(s) => Value::String(s.to_string()),
-        _ => Value::String(format!("{loro_val:?}")),
-    }
+/// Convert a loro LoroValue to a nodedb Value for tuple patching, by the
+/// one Loro encoding every NodeDB peer shares. A Loro binary that is not a
+/// tagged value is a `DataException`.
+pub fn loro_to_value(loro_val: &loro::LoroValue) -> Result<Value, LiteError> {
+    crate::nodedb::convert::loro_value_to_value(loro_val)
 }
 
 #[cfg(test)]

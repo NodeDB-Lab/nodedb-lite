@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
+
+use super::predicate::{PredicateMutation, PredicateWrite, execute_predicate_coordinated};
 use crate::error::LiteError;
+use crate::query::document_ops::unit::DocumentWriteOptions;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
-use nodedb_types::result::QueryResult;
+use nodedb_types::{SystemTimeScope, result::QueryResult};
 
-/// BulkDelete dispatch target.
-///
-/// `DocumentOp::BulkDelete` carries a msgpack-encoded filter predicate produced
-/// by Origin's Calvin/OLLP planner. Lite's SQL visitor resolves DELETE to
-/// point-key `PointDelete` ops via `target_keys`, and CRDT sync plans carry no
-/// bulk-predicate deletes, so Lite has no evaluator for this op and refuses it.
+/// Delete the collection through one source transaction.
 pub async fn bulk_delete<S: StorageEngine>(
-    _engine: &LiteQueryEngine<S>,
+    engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    Err(LiteError::Unsupported {
-        detail: format!(
-            "predicate bulk delete on '{collection}': Lite deletes by key; \
-             issue DELETE ... WHERE id = ... instead"
-        ),
-    })
+    execute_predicate_coordinated(
+        engine,
+        None,
+        PredicateWrite {
+            collection,
+            filters: &[],
+            scope: SystemTimeScope::Current,
+            mutation: PredicateMutation::Delete,
+            options: DocumentWriteOptions::local("DELETE"),
+        },
+    )
+    .await
 }

@@ -1,81 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The row shape a SQL read of a schemaless collection answers with: the
-//! document id and the document as one JSON-string `document` column. Scans,
-//! point gets and index reads all build their rows here, so a query answers
-//! in the same shape whichever path the planner picked.
+//! Native fields-only document envelopes for SQL reads.
 
 use nodedb_types::value::Value;
 
+use crate::error::LiteError;
+use crate::nodedb::convert::{decode_document_fields, encode_document_fields, loro_value_to_value};
+
+/// The envelope column that holds a document's id.
+pub(crate) const ID_COLUMN: &str = "id";
+
+/// The envelope column that holds a document's fields as MessagePack.
+pub(crate) const DOCUMENT_COLUMN: &str = "document";
+
 /// Column header of a schemaless document read.
+#[cfg(test)]
 pub(crate) fn columns() -> Vec<String> {
-    vec!["id".into(), "document".into()]
+    columns_for(ID_COLUMN)
 }
 
-/// One row from a document held in the CRDT store.
-pub(crate) fn crdt_row(id: &str, doc: &loro::LoroValue) -> Vec<Value> {
-    let json = sonic_rs::to_string(&loro_value_to_json(doc)).unwrap_or_default();
-    vec![Value::String(id.to_string()), Value::String(json)]
+/// Column header of a schemaless document read keyed by `identity_column`.
+pub(crate) fn columns_for(identity_column: &str) -> Vec<String> {
+    vec![identity_column.to_owned(), DOCUMENT_COLUMN.into()]
 }
 
-/// One row from a document value.
-pub(crate) fn value_row(id: &str, doc: Value) -> Vec<Value> {
-    let json = match doc {
-        Value::Object(_) => {
-            sonic_rs::to_string(&value_to_json(doc)).unwrap_or_else(|_| "{}".to_owned())
-        }
-        _ => "{}".to_owned(),
+/// Column header of a physical document read keyed by `identity_column`.
+pub(crate) fn data_columns_for(identity_column: &str) -> Vec<String> {
+    vec![identity_column.to_owned(), "data".into()]
+}
+
+/// The column name under which a schemaless read surfaces a row's identity.
+pub(crate) async fn identity_column<S: crate::storage::engine::StorageEngine>(
+    storage: &S,
+    collection: &str,
+) -> Result<String, LiteError> {
+    Ok(
+        crate::query::document_ops::unit::declared_primary_key_of(storage, collection)
+            .await?
+            .unwrap_or_else(|| ID_COLUMN.to_owned()),
+    )
+}
+
+/// One materialized CRDT document in the native envelope.
+pub(crate) fn crdt_row(id: &str, doc: &loro::LoroValue) -> Result<Vec<Value>, LiteError> {
+    value_row(id, loro_value_to_value(doc)?)
+}
+
+/// One document value in the native envelope.
+pub(crate) fn value_row(id: &str, doc: Value) -> Result<Vec<Value>, LiteError> {
+    let Value::Object(fields) = doc else {
+        return Err(LiteError::Serialization {
+            detail: format!("document '{id}' is {}, expected an object", doc.type_name()),
+        });
     };
-    vec![Value::String(id.to_string()), Value::String(json)]
+    Ok(vec![
+        Value::String(id.to_string()),
+        Value::Bytes(encode_document_fields(&fields)?),
+    ])
 }
 
-/// One row from the MessagePack body of a bitemporal version. A body that is
-/// empty or not a map reads as the empty document.
-pub(crate) fn body_row(id: &str, body: &[u8]) -> Vec<Value> {
-    let doc = if body.is_empty() {
-        Value::Null
-    } else {
-        nodedb_types::json_msgpack::value_from_msgpack(body).unwrap_or(Value::Null)
+/// One stored document body in the envelope. A plain map body passes as
+/// stored. A native tagged body, as Origin syncs a typed row, enters the
+/// envelope as the plain map every envelope reader scans.
+pub(crate) fn body_row(id: &str, body: &[u8]) -> Result<Vec<Value>, LiteError> {
+    let fields = decode_document_fields(body)?;
+    let body = match nodedb_types::ObjectView::new(body).map(nodedb_types::ObjectView::format) {
+        Ok(nodedb_types::ObjectFormat::Native) => encode_document_fields(&fields)?,
+        _ => body.to_vec(),
     };
-    value_row(id, doc)
-}
-
-fn value_to_json(v: Value) -> serde_json::Value {
-    match v {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(b),
-        Value::Integer(n) => serde_json::json!(n),
-        Value::Float(f) => serde_json::json!(f),
-        Value::String(s) => serde_json::Value::String(s),
-        Value::Array(arr) => serde_json::Value::Array(arr.into_iter().map(value_to_json).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, val) in map {
-                out.insert(k, value_to_json(val));
-            }
-            serde_json::Value::Object(out)
-        }
-        _ => serde_json::Value::Null,
-    }
-}
-
-fn loro_value_to_json(v: &loro::LoroValue) -> serde_json::Value {
-    match v {
-        loro::LoroValue::Null => serde_json::Value::Null,
-        loro::LoroValue::Bool(b) => serde_json::Value::Bool(*b),
-        loro::LoroValue::I64(n) => serde_json::json!(*n),
-        loro::LoroValue::Double(f) => serde_json::json!(*f),
-        loro::LoroValue::String(s) => serde_json::Value::String(s.to_string()),
-        loro::LoroValue::Map(m) => {
-            let mut obj = serde_json::Map::new();
-            for (k, val) in m.iter() {
-                obj.insert(k.to_string(), loro_value_to_json(val));
-            }
-            serde_json::Value::Object(obj)
-        }
-        loro::LoroValue::List(arr) => {
-            serde_json::Value::Array(arr.iter().map(loro_value_to_json).collect())
-        }
-        _ => serde_json::Value::Null,
-    }
+    Ok(vec![Value::String(id.to_string()), Value::Bytes(body)])
 }

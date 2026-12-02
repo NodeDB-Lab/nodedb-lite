@@ -1,71 +1,132 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CRDT write, policy-set, and delta-apply handlers.
 
+use std::collections::BTreeSet;
+
+use nodedb_physical::physical_plan::{ValidTimeBounds, ValidTimeChange};
 use nodedb_types::result::QueryResult;
 
+use crate::engine::document::history::ops::versioned_get_current;
 use crate::error::LiteError;
+use crate::query::document_ops::history_writes::HistoryWrite;
+use crate::query::document_ops::remote_intervals::RowIntervals;
+use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-/// Apply a remote CRDT delta from another peer into `collection`'s document.
+/// The interval the peer's write gives the new version of `document_id`.
 ///
-/// Imports the raw Loro delta bytes, re-indexes the text of the rows it
-/// changed, then acknowledges the mutation on success or rejects it on
-/// import failure.
-pub async fn handle_apply<S: StorageEngine>(
+/// Each bound the change leaves unnamed keeps the row's current version's
+/// bound. A row with no current version is valid for all time there. An
+/// empty interval is refused.
+async fn peer_interval<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
-    delta: &[u8],
-    mutation_id: u64,
+    document_id: &str,
+    valid_time: ValidTimeChange,
+) -> Result<RowIntervals, LiteError> {
+    let prior = versioned_get_current(&*engine.storage, collection, document_id)
+        .await?
+        .map_or(ValidTimeBounds::ALL_TIME, |version| {
+            ValidTimeBounds::from((version.valid_from_ms, version.valid_until_ms))
+        });
+    let bounds = valid_time
+        .apply_to(prior)
+        .map_err(|error| LiteError::DataException {
+            detail: format!("CRDT apply of '{collection}'/'{document_id}': {error}"),
+        })?;
+    Ok(RowIntervals::from([(
+        document_id.to_owned(),
+        (bounds.from_ms, bounds.until_ms),
+    )]))
+}
+
+/// One peer delta a CRDT apply stages.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerDelta<'a> {
+    pub collection: &'a str,
+    /// The row the delta writes.
+    pub document_id: &'a str,
+    /// The Loro delta bytes.
+    pub delta: &'a [u8],
+    pub mutation_id: u64,
+    /// The valid-time change the peer's write names. A bound it leaves
+    /// unnamed keeps the row's stored bound. A new row takes all time there.
+    pub valid_time: ValidTimeChange,
+}
+
+/// Apply a remote CRDT delta from another peer into `collection`'s document.
+///
+/// Stages the raw Loro delta bytes, commits them with the history versions
+/// and text entries of the rows they changed, then acknowledges the mutation.
+/// The row's history version takes the interval the peer's write names. An
+/// import failure rejects the mutation. A failed commit leaves the live
+/// document unchanged and returns its error.
+pub async fn handle_apply<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    delta: PeerDelta<'_>,
 ) -> Result<QueryResult, LiteError> {
-    handle_apply_coordinated(engine, None, collection, delta, mutation_id).await
+    handle_apply_coordinated(engine, None, delta).await
 }
 
 pub(crate) async fn handle_apply_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
-    collection: &str,
-    delta: &[u8],
-    mutation_id: u64,
+    delta: PeerDelta<'_>,
 ) -> Result<QueryResult, LiteError> {
     if let Some(permit) = permit {
-        return handle_apply_admitted(engine, permit, collection, delta, mutation_id).await;
+        return handle_apply_admitted(engine, permit, delta).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
-    let result =
-        handle_apply_admitted(engine, guard.permit(), collection, delta, mutation_id).await;
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = handle_apply_admitted(engine, guard.permit(), delta).await;
     guard.finish(result)
 }
 
 pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &crate::engine::fts::coordinator::TextMutationPermit,
-    collection: &str,
-    delta: &[u8],
-    mutation_id: u64,
+    peer: PeerDelta<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
+    let PeerDelta {
+        collection,
+        document_id,
+        delta,
+        mutation_id,
+        valid_time,
+    } = peer;
+    // The delta is staged in a private fork. The fork, its history versions
+    // and its text entries commit in one storage batch, as a local write does.
+    // Nothing is staged back to the peer. The edge gate of an `__edges__`
+    // collection holds until the batch resolves.
+    let edges = engine.edge_unit_handles();
+    let edge_gate = edges.remote_edge_gate(collection).await;
+    let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    let named = if history.keeps_history() {
+        peer_interval(engine, collection, document_id, valid_time).await?
+    } else {
+        RowIntervals::new()
+    };
     let result = {
         let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        crdt.import_remote(collection, delta)
+        history.import_remote(&mut crdt, collection, delta)
     };
 
     match result {
         // The admission is already logged when it contributed nothing; the
         // delta is still acknowledged, since a fully-trimmed import is a
         // successful (idempotent) apply, not a failure to replicate.
-        Ok(imported) => {
-            // Re-index the rows the delta changed. It came from a peer, so
-            // nothing is staged back.
-            crate::engine::fts::maintain::reindex_crdt_documents(
-                &engine.fts_state,
-                &engine.crdt,
-                None::<&crate::engine::fts::maintain::FtsOutbound<S>>,
-                collection,
-                imported.changed_rows.iter().map(String::as_str),
-            )?;
+        Ok(changed) => {
+            // The CSR takes the imported edges as the batch's last publication step.
+            let changed: BTreeSet<String> = changed.into_iter().collect();
+            let (refresh, outcome) = edges
+                .remote_edge_publication(edges.remote_edge_delta(collection, &changed), edge_gate);
+            history
+                .record_remote_then(engine, collection, &named, refresh)
+                .await?;
             let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             crdt.acknowledge(mutation_id);
+            drop(crdt);
+            outcome.into_result()?;
             Ok(QueryResult {
                 columns: vec![],
                 rows: vec![],
@@ -74,8 +135,16 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
             })
         }
         Err(import_err) => {
-            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            crdt.reject_delta(mutation_id);
+            // The import staged nothing. Its guards are released before the
+            // rollback takes its own.
+            drop(history);
+            drop(edge_gate);
+            crate::query::document_ops::reject_rollback::roll_back_rejected(
+                engine,
+                permit,
+                mutation_id,
+            )
+            .await?;
             Err(import_err)
         }
     }
@@ -86,6 +155,11 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
 /// The snapshot is merged into the target collection's own document. Loro's
 /// import is monotonic, idempotent and commutative, so a re-issued snapshot
 /// converges with whatever that document already holds.
+///
+/// The import stages in a private candidate. It commits with the history
+/// versions and derived entries of the rows it changed, and the live
+/// document changes only after that commit. A failed commit leaves the
+/// document unchanged.
 pub async fn handle_import_snapshot<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -103,7 +177,7 @@ pub(crate) async fn handle_import_snapshot_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return handle_import_snapshot_admitted(engine, permit, collection, bytes).await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_import_snapshot_admitted(engine, guard.permit(), collection, bytes).await;
     guard.finish(result)
 }
@@ -114,21 +188,32 @@ pub(crate) async fn handle_import_snapshot_admitted<S: StorageEngine>(
     collection: &str,
     bytes: &[u8],
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
-    let imported = engine
-        .crdt
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?
-        .import_local_tracked(collection, bytes)?;
-    // Re-index the rows the snapshot changed. It is this device's own state,
-    // so nothing is staged for Origin.
-    crate::engine::fts::maintain::reindex_crdt_documents(
-        &engine.fts_state,
-        &engine.crdt,
-        None::<&crate::engine::fts::maintain::FtsOutbound<S>>,
-        collection,
-        imported.changed_rows.iter().map(String::as_str),
-    )?;
+    // The edge gate of an `__edges__` collection holds until the CSR takes the
+    // imported edges, so no edge unit runs between its check and its apply.
+    let edges = engine.edge_unit_handles();
+    let edge_gate = edges.remote_edge_gate(collection).await;
+    let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    // The snapshot is this device's own state, so nothing is staged for Origin.
+    let changed: BTreeSet<String> = {
+        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        history.import_local(&mut crdt, collection, bytes)?
+    }
+    .into_iter()
+    .collect();
+    // Each changed row keeps its stored valid interval.
+    let mut valid_times = RowValidTimes::new(collection, history.keeps_history());
+    for id in &changed {
+        valid_times
+            .resolve(&*engine.storage, id, ValidTimeChange::default())
+            .await?;
+    }
+    // The CSR takes the imported edges as the batch's last publication step.
+    let (refresh, outcome) =
+        edges.remote_edge_publication(edges.remote_edge_delta(collection, &changed), edge_gate);
+    history
+        .record_remote_then(engine, collection, valid_times.intervals(), refresh)
+        .await?;
+    outcome.into_result()?;
     Ok(QueryResult {
         columns: vec![],
         rows: vec![],

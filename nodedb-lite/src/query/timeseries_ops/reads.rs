@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use nodedb_query::agg_key::canonical_agg_key;
+use nodedb_sql::types::TIMESERIES_BUCKET_KEY;
 use nodedb_types::result::QueryResult;
 use nodedb_types::timeseries::TimeRange;
 use nodedb_types::value::Value;
@@ -11,22 +13,52 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use crate::engine::timeseries::engine::TimeseriesEngine;
+use crate::engine::timeseries::engine::{BucketAggregate, TimeseriesEngine, TimeseriesPublished};
 
 /// Parameters forwarded from `TimeseriesOp::Scan`.
+///
+/// The Lite engine stores `(ts, value, series_id)` per sample. The adapter
+/// refuses every plan field it cannot apply before it builds these.
 pub struct ScanParams {
     pub time_range: (i64, i64),
     pub projection: Vec<String>,
     pub limit: usize,
-    pub filters: Vec<u8>,
     pub bucket_interval_ms: i64,
-    pub group_by: Vec<String>,
     pub aggregates: Vec<(String, String)>,
     pub gap_fill: String,
-    pub computed_columns: Vec<u8>,
-    pub rls_filters: Vec<u8>,
-    pub system_as_of_ms: Option<i64>,
-    pub valid_at_ms: Option<i64>,
+    /// `(encoded key, output name)` of each output column of a bucketed
+    /// scan, in SELECT-list order. Empty keeps every encoded key.
+    pub output_columns: Vec<(String, String)>,
+}
+
+enum ScanSource<'a> {
+    Pinned(&'a TimeseriesPublished),
+    Engine(&'a TimeseriesEngine),
+}
+
+impl ScanSource<'_> {
+    fn scan(
+        &self,
+        collection: &str,
+        range: &TimeRange,
+    ) -> Result<Vec<(i64, f64, nodedb_types::timeseries::SeriesId)>, LiteError> {
+        match self {
+            Self::Pinned(published) => published.scan(collection, range),
+            Self::Engine(engine) => engine.scan(collection, range),
+        }
+    }
+
+    fn aggregate_by_bucket(
+        &self,
+        collection: &str,
+        range: &TimeRange,
+        bucket_ms: i64,
+    ) -> Result<Vec<BucketAggregate>, LiteError> {
+        match self {
+            Self::Pinned(published) => published.aggregate_by_bucket(collection, range, bucket_ms),
+            Self::Engine(engine) => engine.aggregate_by_bucket(collection, range, bucket_ms),
+        }
+    }
 }
 
 /// Execute a timeseries scan, optionally bucketed and gap-filled.
@@ -35,66 +67,46 @@ pub fn scan<S: StorageEngine>(
     collection: &str,
     params: ScanParams,
 ) -> Result<QueryResult, LiteError> {
+    engine.fts_state.commits.check_readable()?;
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    if let Some(pin) = &scoped {
+        pin.check_collection(collection)?;
+    }
     let ScanParams {
         time_range,
         projection,
         limit,
-        filters: _,
         bucket_interval_ms,
-        group_by: _,
         aggregates,
         gap_fill,
-        computed_columns: _,
-        rls_filters: _,
-        system_as_of_ms,
-        valid_at_ms,
+        output_columns,
     } = params;
 
     reject_unsupported_gap_fill(&gap_fill)?;
 
     let range = TimeRange::new(time_range.0, time_range.1);
 
-    let ts_engine = engine
-        .timeseries
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?;
-
-    // Retrieve raw samples — (timestamp_ms, value, series_id).
-    let raw = ts_engine.scan(collection, &range);
-
-    // Apply system_as_of_ms: the Lite memtable doesn't store per-sample
-    // system_time (ingest time), so for non-bitemporal collections we
-    // cannot exclude samples written *after* the cutoff. However, the
-    // engine's `wal_seq` is monotonically increasing with wall-clock time.
-    // We surface this via an ingest-time surrogate: if system_as_of_ms is
-    // Some, filter samples whose WAL entry seq maps to an ingest time
-    // before the cutoff. Because the Lite memtable does not persist
-    // system_time per-row, we treat it as best-effort: samples are filtered
-    // by their timestamp_ms as a proxy (appropriate for append-only
-    // timeseries where event-time ≈ ingest-time; documents with future
-    // timestamps are inherently rare in telemetry workloads).
-    //
-    // For a collection with bitemporal=true the correct behaviour is:
-    //   exclude rows with system_ingest_ms > system_as_of_ms.
-    // Since Lite does not carry a separate system_time column in its
-    // in-memory store, we use timestamp_ms as a conservative proxy.
-    let raw: Vec<(i64, f64, _)> = if let Some(cutoff) = system_as_of_ms {
-        raw.into_iter().filter(|(ts, _, _)| *ts <= cutoff).collect()
+    // A truncate of the block on this task cleared the samples, so the
+    // block's scan reads an engine with none.
+    let cleared;
+    let live;
+    let source = if crate::query::txn::truncate::stage::metric_truncated(collection)? {
+        cleared = TimeseriesEngine::new();
+        ScanSource::Engine(&cleared)
+    } else if let Some(published) = scoped.as_ref().and_then(|pin| pin.timeseries()) {
+        ScanSource::Pinned(published)
     } else {
-        raw
+        live = engine
+            .timeseries
+            .lock()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        ScanSource::Engine(&live)
     };
 
-    // Apply valid_at_ms if columns _ts_valid_from / _ts_valid_until are
-    // present. Lite timeseries stores only (ts, value) — no bi-temporal
-    // validity columns — so this filter is a no-op for standard collections.
-    // The engine logs no error; the absence of those columns implies the
-    // current state is the only valid state (i.e., valid-time is eternal).
-    let _ = valid_at_ms; // No-op: validity columns not in Lite TS memtable.
-
     if bucket_interval_ms > 0 {
-        bucket_scan(
-            &ts_engine,
-            collection,
+        let buckets = source.aggregate_by_bucket(collection, &range, bucket_interval_ms)?;
+        bucket_scan_from(
+            buckets,
             &BucketScanParams {
                 range,
                 bucket_ms: bucket_interval_ms,
@@ -102,10 +114,19 @@ pub fn scan<S: StorageEngine>(
                 gap_fill: &gap_fill,
                 projection: &projection,
                 limit,
+                output_columns: &output_columns,
             },
         )
+    } else if aggregates.is_empty() {
+        // Raw samples: (timestamp_ms, value, series_id).
+        raw_scan(source.scan(collection, &range)?, &projection, limit)
     } else {
-        raw_scan(raw, &projection, limit)
+        Err(LiteError::Unsupported {
+            detail: format!(
+                "an aggregate over '{collection}' with no time bucket is not supported on the \
+                 timeseries engine in Lite; group by time_bucket(...)"
+            ),
+        })
     }
 }
 
@@ -119,10 +140,13 @@ pub struct BucketScanParams<'a> {
     pub gap_fill: &'a str,
     pub projection: &'a [String],
     pub limit: usize,
+    pub output_columns: &'a [(String, String)],
 }
 
 /// A gap-fill strategy Lite implements.
 enum GapFill {
+    /// No gap fill: only buckets that hold samples are emitted.
+    Off,
     Null,
     Prev,
     Literal(f64),
@@ -130,7 +154,8 @@ enum GapFill {
 
 fn parse_gap_fill(gap_fill: &str) -> Result<GapFill, LiteError> {
     match gap_fill {
-        "" | "null" | "none" => Ok(GapFill::Null),
+        "" | "none" => Ok(GapFill::Off),
+        "null" => Ok(GapFill::Null),
         "prev" => Ok(GapFill::Prev),
         "linear" | "next" => Err(LiteError::Unsupported {
             detail: format!(
@@ -163,6 +188,14 @@ pub fn bucket_scan(
     collection: &str,
     params: &BucketScanParams<'_>,
 ) -> Result<QueryResult, LiteError> {
+    let buckets = ts_engine.aggregate_by_bucket(collection, &params.range, params.bucket_ms)?;
+    bucket_scan_from(buckets, params)
+}
+
+fn bucket_scan_from(
+    buckets: Vec<BucketAggregate>,
+    params: &BucketScanParams<'_>,
+) -> Result<QueryResult, LiteError> {
     let BucketScanParams {
         range,
         bucket_ms,
@@ -170,10 +203,9 @@ pub fn bucket_scan(
         gap_fill,
         projection,
         limit,
+        output_columns,
     } = *params;
     let gap_fill = parse_gap_fill(gap_fill)?;
-    // aggregate_by_bucket returns (bucket_start, count, sum, min, max).
-    let buckets = ts_engine.aggregate_by_bucket(collection, &range, bucket_ms);
 
     // Build a map for gap-fill lookups.
     let bucket_map: BTreeMap<i64, (u64, f64, f64, f64)> = buckets
@@ -181,35 +213,15 @@ pub fn bucket_scan(
         .map(|(ts, cnt, sum, min, max)| (*ts, (*cnt, *sum, *min, *max)))
         .collect();
 
-    // Determine the full span of expected buckets.
-    let first_bucket = if range.start_ms >= 0 {
-        (range.start_ms / bucket_ms) * bucket_ms
-    } else {
-        range.start_ms
-    };
-    let last_bucket = if range.end_ms >= 0 {
-        (range.end_ms / bucket_ms) * bucket_ms
-    } else {
-        range.end_ms
-    };
+    let expected = expected_buckets(&bucket_map, range, bucket_ms, &gap_fill)?;
 
-    // Generate all expected bucket starts for gap-fill.
-    let mut expected: Vec<i64> = Vec::new();
-    let mut b = first_bucket;
-    while b <= last_bucket {
-        expected.push(b);
-        b = b.saturating_add(bucket_ms);
-    }
-
-    // Determine which aggregate columns to emit.
-    let agg_ops: Vec<&str> = if aggregates.is_empty() {
-        vec!["count", "sum", "min", "max"]
-    } else {
-        aggregates.iter().map(|(op, _)| op.as_str()).collect()
-    };
-
-    let mut columns: Vec<String> = vec!["bucket".into()];
-    columns.extend(agg_ops.iter().map(|op| op.to_string()));
+    // Each aggregate is encoded under its canonical key, as Origin encodes it.
+    let mut columns: Vec<String> = vec![TIMESERIES_BUCKET_KEY.into()];
+    columns.extend(
+        aggregates
+            .iter()
+            .map(|(op, field)| canonical_agg_key(op, field)),
+    );
 
     // Carry-forward state for "prev" gap-fill.
     let mut prev_row: Option<Vec<Value>> = None;
@@ -218,38 +230,23 @@ pub fn bucket_scan(
 
     for bucket_start in &expected {
         let row_vals = if let Some(&(cnt, sum, min, max)) = bucket_map.get(bucket_start) {
-            let agg_vals: Vec<Value> = agg_ops
-                .iter()
-                .map(|op| match *op {
-                    "count" => Value::Integer(cnt as i64),
-                    "sum" => Value::Float(sum),
-                    "min" => Value::Float(min),
-                    "max" => Value::Float(max),
-                    "avg" | "mean" => {
-                        if cnt > 0 {
-                            Value::Float(sum / cnt as f64)
-                        } else {
-                            Value::Null
-                        }
-                    }
-                    _ => Value::Null,
-                })
-                .collect();
             let mut r = vec![Value::Integer(*bucket_start)];
-            r.extend(agg_vals);
+            for (op, _) in aggregates {
+                r.push(aggregate_value(op, cnt, sum, min, max)?);
+            }
             r
         } else {
             // Gap bucket — apply gap-fill strategy.
             let gap_vals: Vec<Value> = match &gap_fill {
-                GapFill::Null => agg_ops.iter().map(|_| Value::Null).collect(),
+                GapFill::Off | GapFill::Null => aggregates.iter().map(|_| Value::Null).collect(),
                 GapFill::Prev => {
                     if let Some(prev) = &prev_row {
                         prev[1..].to_vec()
                     } else {
-                        agg_ops.iter().map(|_| Value::Null).collect()
+                        aggregates.iter().map(|_| Value::Null).collect()
                     }
                 }
-                GapFill::Literal(v) => agg_ops.iter().map(|_| Value::Float(*v)).collect(),
+                GapFill::Literal(v) => aggregates.iter().map(|_| Value::Float(*v)).collect(),
             };
             let mut r = vec![Value::Integer(*bucket_start)];
             r.extend(gap_vals);
@@ -264,8 +261,11 @@ pub fn bucket_scan(
         }
     }
 
-    // Apply projection if specified.
-    let (final_columns, final_rows) = if projection.is_empty() {
+    // The SELECT-list output names apply last, as Origin applies them. A
+    // scan with no output columns keeps the projection of encoded keys.
+    let (final_columns, final_rows) = if !output_columns.is_empty() {
+        select_output_columns(&columns, rows, output_columns)
+    } else if projection.is_empty() {
         (columns, rows)
     } else {
         project_rows(columns, rows, projection)
@@ -277,6 +277,107 @@ pub fn bucket_scan(
         rows_affected: 0,
         command: None,
     })
+}
+
+/// The bucket starts a bucketed scan emits, ascending.
+///
+/// With gap fill off, these are the buckets that hold samples. With gap
+/// fill on, every bucket of `range` is emitted, so the range must be bounded.
+fn expected_buckets(
+    bucket_map: &BTreeMap<i64, (u64, f64, f64, f64)>,
+    range: TimeRange,
+    bucket_ms: i64,
+    gap_fill: &GapFill,
+) -> Result<Vec<i64>, LiteError> {
+    if matches!(gap_fill, GapFill::Off) {
+        return Ok(bucket_map.keys().copied().collect());
+    }
+    if range.start_ms == i64::MIN || range.end_ms == i64::MAX {
+        return Err(LiteError::Unsupported {
+            detail: "gap fill over an unbounded time range is not supported on the \
+                     timeseries engine in Lite; bound the time key on both sides"
+                .into(),
+        });
+    }
+    let first_bucket = range.start_ms - range.start_ms.rem_euclid(bucket_ms);
+    let last_bucket = range.end_ms - range.end_ms.rem_euclid(bucket_ms);
+    let mut expected: Vec<i64> = Vec::new();
+    let mut b = first_bucket;
+    while b <= last_bucket {
+        expected.push(b);
+        b = match b.checked_add(bucket_ms) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    Ok(expected)
+}
+
+/// The value aggregate `op` takes over one bucket's samples.
+fn aggregate_value(op: &str, cnt: u64, sum: f64, min: f64, max: f64) -> Result<Value, LiteError> {
+    Ok(match op {
+        "count" => Value::Integer(cnt as i64),
+        "sum" => Value::Float(sum),
+        "min" => Value::Float(min),
+        "max" => Value::Float(max),
+        "avg" | "mean" if cnt > 0 => Value::Float(sum / cnt as f64),
+        "avg" | "mean" => Value::Null,
+        other => {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "aggregate '{other}' is not supported on the timeseries engine in Lite; \
+                     use count, sum, min, max, or avg"
+                ),
+            });
+        }
+    })
+}
+
+/// `result` as exactly the columns `output_columns` names, in that order. An
+/// empty `output_columns` returns `result` unchanged.
+pub fn select_output(result: QueryResult, output_columns: &[(String, String)]) -> QueryResult {
+    if output_columns.is_empty() {
+        return result;
+    }
+    let (columns, rows) = select_output_columns(&result.columns, result.rows, output_columns);
+    QueryResult {
+        columns,
+        rows,
+        ..result
+    }
+}
+
+/// `rows` as exactly the columns `output_columns` names, in that order.
+///
+/// Each output column takes the value under its encoded key, or NULL when
+/// `columns` holds no such key. Two output columns can read one key.
+fn select_output_columns(
+    columns: &[String],
+    rows: Vec<Vec<Value>>,
+    output_columns: &[(String, String)],
+) -> (Vec<String>, Vec<Vec<Value>>) {
+    let sources: Vec<Option<usize>> = output_columns
+        .iter()
+        .map(|(key, _)| columns.iter().position(|c| c == key))
+        .collect();
+    let names = output_columns
+        .iter()
+        .map(|(_, name)| name.clone())
+        .collect();
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            sources
+                .iter()
+                .map(|source| {
+                    source
+                        .and_then(|i| row.get(i).cloned())
+                        .unwrap_or(Value::Null)
+                })
+                .collect()
+        })
+        .collect();
+    (names, rows)
 }
 
 // ── Raw scan ──────────────────────────────────────────────────────────────────
@@ -350,32 +451,5 @@ fn project_rows(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_project_rows_identity() {
-        let cols = vec!["a".to_string(), "b".to_string()];
-        let rows = vec![vec![Value::Integer(1), Value::Integer(2)]];
-        let (c, r) = project_rows(cols.clone(), rows.clone(), &[]);
-        assert_eq!(c, cols);
-        assert_eq!(r, rows);
-    }
-
-    #[test]
-    fn test_project_rows_subset() {
-        let cols = vec![
-            "ts".to_string(),
-            "value".to_string(),
-            "series_id".to_string(),
-        ];
-        let rows = vec![vec![
-            Value::Integer(100),
-            Value::Float(1.5),
-            Value::Integer(0),
-        ]];
-        let (c, r) = project_rows(cols, rows, &["ts".to_string(), "value".to_string()]);
-        assert_eq!(c, vec!["ts", "value"]);
-        assert_eq!(r[0], vec![Value::Integer(100), Value::Float(1.5)]);
-    }
-}
+#[path = "scan_tests.rs"]
+mod tests;

@@ -2,17 +2,58 @@
 
 //! Source-write admission and sticky text-checkpoint trust.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use tokio::sync::OwnedMutexGuard;
 
 use super::state::FtsState;
-use crate::error::LiteError;
+use crate::error::{LiteError, TxnError};
+use crate::storage::snapshot::OrdinalDraws;
 
 /// Exclusive admission shared by admitted helpers and checkpoint writers.
+#[derive(Clone)]
 pub(crate) struct TextMutationPermit {
-    _permit: OwnedMutexGuard<()>,
+    hold: Arc<AdmissionHold>,
+}
+
+/// One held admission and the ordinals drawn under it.
+struct AdmissionHold {
+    draws: Arc<OrdinalDraws>,
+    _gate: OwnedMutexGuard<()>,
+}
+
+impl Drop for AdmissionHold {
+    /// Publish the draws no hooked commit published. The gate releases after this body.
+    fn drop(&mut self) {
+        self.draws.publish();
+    }
+}
+
+/// The identity of one admission, held without holding the admission.
+///
+/// Every clone of a permit shares one admission. A reference never keeps the
+/// mutation gate locked.
+#[derive(Clone)]
+pub(crate) struct AdmissionRef(Weak<AdmissionHold>);
+
+impl TextMutationPermit {
+    /// The identity of this permit's admission.
+    pub(crate) fn admission(&self) -> AdmissionRef {
+        AdmissionRef(Arc::downgrade(&self.hold))
+    }
+
+    /// The ordinals drawn under this admission.
+    pub(crate) fn draws(&self) -> &Arc<OrdinalDraws> {
+        &self.hold.draws
+    }
+}
+
+impl AdmissionRef {
+    /// Whether `permit` is a clone of the admission this reference names.
+    pub(crate) fn admits(&self, permit: &TextMutationPermit) -> bool {
+        Weak::ptr_eq(&self.0, &Arc::downgrade(&permit.hold))
+    }
 }
 
 /// A source mutation marks checkpoint trust false unless it finishes successfully.
@@ -23,8 +64,8 @@ pub(crate) struct TextMutationGuard {
 }
 
 impl FtsState {
-    pub(crate) async fn admit_mutation(self: &Arc<Self>) -> TextMutationGuard {
-        self.mutation_guard(self.admit_exclusive().await)
+    pub(crate) async fn admit_mutation(self: &Arc<Self>) -> Result<TextMutationGuard, LiteError> {
+        Ok(self.mutation_guard(self.admit_exclusive().await?))
     }
 
     /// Transfer owned admission into a source-write guard inside durable work.
@@ -43,19 +84,50 @@ impl FtsState {
         self: &Arc<Self>,
         operation: &str,
     ) -> Result<TextMutationGuard, LiteError> {
+        self.refuse_own_block()?;
+        self.commits.check_writable(operation)?;
         let permit = self.mutation_gate.clone().try_lock_owned().map_err(|_| LiteError::Backpressure {
             detail: format!("text mutation admission busy for '{operation}': retry after the current mutation"),
         })?;
+        self.commits.check_available()?;
         Ok(TextMutationGuard {
             state: self.clone(),
-            permit: TextMutationPermit { _permit: permit },
+            permit: self.hold_admission(permit),
             armed: true,
         })
     }
 
-    pub(crate) async fn admit_exclusive(self: &Arc<Self>) -> TextMutationPermit {
+    /// Admit one write. A read-only database refuses here, before any
+    /// memory or storage changes.
+    pub(crate) async fn admit_exclusive(self: &Arc<Self>) -> Result<TextMutationPermit, LiteError> {
+        self.refuse_own_block()?;
+        self.commits.check_writable("write")?;
+        let permit = tokio::select! {
+            error = self.commits.unavailable() => return Err(error),
+            permit = self.mutation_gate.clone().lock_owned() => permit,
+        };
+        self.commits.check_available()?;
+        Ok(self.hold_admission(permit))
+    }
+
+    pub(crate) async fn admit_shutdown_exclusive(
+        self: &Arc<Self>,
+    ) -> Result<TextMutationPermit, LiteError> {
+        self.refuse_own_block()?;
+        self.commits.check_shutdown_available()?;
+        let permit = tokio::select! {
+            error = self.commits.fenced() => return Err(error),
+            permit = self.mutation_gate.clone().lock_owned() => permit,
+        };
+        self.commits.check_shutdown_available()?;
+        Ok(self.hold_admission(permit))
+    }
+
+    /// The permit of an admission that holds `gate`. Its draws publish to this store's clock.
+    fn hold_admission(&self, gate: OwnedMutexGuard<()>) -> TextMutationPermit {
+        let draws = Arc::new(OrdinalDraws::new(Arc::clone(&self.commits.snapshots)));
         TextMutationPermit {
-            _permit: self.mutation_gate.clone().lock_owned().await,
+            hold: Arc::new(AdmissionHold { draws, _gate: gate }),
         }
     }
 
@@ -77,12 +149,28 @@ impl FtsState {
         self.manager
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
-            .publish_replacement(replacement);
+            .publish_replacement(replacement)
+    }
+
+    /// Refuse an admission that the calling code's own open block blocks.
+    ///
+    /// The block holds the gate until it ends, and only its driver can end
+    /// it. A wait on the driver's own task never ends, so it fails here.
+    /// An admission from any other task waits for the block.
+    fn refuse_own_block(&self) -> Result<(), LiteError> {
+        if self.block_owner.is_caller() {
+            return Err(TxnError::WriteOutsideBlock.into());
+        }
         Ok(())
     }
 
     pub(crate) fn checkpoint_trusted(&self) -> bool {
         self.checkpoint_trusted.load(Ordering::Acquire)
+    }
+
+    /// Keep the stored text checkpoint incomplete, so the next open rebuilds text from stored rows.
+    pub(crate) fn distrust_checkpoint(&self) {
+        self.checkpoint_trusted.store(false, Ordering::Release);
     }
 
     /// Only successful full startup recovery restores trust.
@@ -129,24 +217,25 @@ mod tests {
     #[tokio::test]
     async fn mutation_error_and_cancelled_guard_keep_distrust_sticky() {
         let state = state();
-        let guard = state.admit_mutation().await;
+        let guard = state.admit_mutation().await.unwrap();
         assert!(guard.finish::<(), _>(Err("operation error")).is_err());
         assert!(!state.checkpoint_trusted());
         state
             .admit_mutation()
             .await
+            .unwrap()
             .finish::<(), ()>(Ok(()))
             .unwrap();
         assert!(!state.checkpoint_trusted());
         state.mark_checkpoint_trusted();
-        drop(state.admit_mutation().await);
+        drop(state.admit_mutation().await.unwrap());
         assert!(!state.checkpoint_trusted());
     }
 
     #[tokio::test]
     async fn synchronous_busy_admission_preserves_trust() {
         let state = state();
-        let permit = state.admit_exclusive().await;
+        let permit = state.admit_exclusive().await.unwrap();
         assert!(matches!(
             state.try_admit_mutation("bulk update"),
             Err(LiteError::Backpressure { .. })
@@ -164,7 +253,7 @@ mod tests {
     #[tokio::test]
     async fn asynchronous_mutation_waits_for_exclusive_admission() {
         let state = state();
-        let permit = state.admit_exclusive().await;
+        let permit = state.admit_exclusive().await.unwrap();
         let mut admission = Box::pin(state.admit_mutation());
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(10), &mut admission)
@@ -173,7 +262,7 @@ mod tests {
         );
         assert!(state.checkpoint_trusted());
         drop(permit);
-        let guard = admission.await;
+        let guard = admission.await.unwrap();
         let _borrowed = guard.permit();
         guard.finish::<(), ()>(Ok(())).unwrap();
         assert!(state.checkpoint_trusted());
@@ -185,7 +274,7 @@ mod tests {
         let owned = state.clone();
         let (entered, ready) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let guard = owned.admit_mutation().await;
+            let guard = owned.admit_mutation().await.unwrap();
             entered.send(()).unwrap();
             std::future::pending::<()>().await;
             guard.finish::<(), ()>(Ok(())).unwrap();
@@ -199,5 +288,126 @@ mod tests {
             .unwrap()
             .finish::<(), ()>(Ok(()))
             .unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn the_driver_of_an_open_block_is_refused_and_another_task_waits() {
+        use crate::error::TxnError;
+        let state = state();
+        let guard = state.admit_mutation().await.unwrap();
+        state.block_owner.claim();
+        assert!(matches!(
+            state.admit_exclusive().await,
+            Err(LiteError::Transaction(TxnError::WriteOutsideBlock))
+        ));
+        assert!(matches!(
+            state.try_admit_mutation("put"),
+            Err(LiteError::Transaction(TxnError::WriteOutsideBlock))
+        ));
+        let other = state.clone();
+        let waiter = tokio::spawn(async move { other.admit_exclusive().await.map(drop) });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        state.block_owner.release();
+        guard.finish::<(), ()>(Ok(())).unwrap();
+        waiter.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_fence_rejects_new_admission_and_wakes_queued_writes() {
+        use std::time::Duration;
+        let state = state();
+        let permit = state.admit_exclusive().await.unwrap();
+        let mut first = Box::pin(state.admit_mutation());
+        let mut second = Box::pin(state.admit_exclusive());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut first)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut second)
+                .await
+                .is_err()
+        );
+        state
+            .commits
+            .fence("receipt unreadable. Reopen the database".into());
+        let first = tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .unwrap();
+        assert!(
+            matches!(first, Err(LiteError::Storage { ref detail }) if detail.contains("receipt unreadable"))
+        );
+        assert!(
+            matches!(second, Err(LiteError::Storage { ref detail }) if detail.contains("receipt unreadable"))
+        );
+        assert!(matches!(
+            state.try_admit_mutation("write"),
+            Err(LiteError::Storage { .. })
+        ));
+        assert!(matches!(
+            state.admit_mutation().await,
+            Err(LiteError::Storage { .. })
+        ));
+        drop(permit);
+        assert!(matches!(
+            state.admit_exclusive().await,
+            Err(LiteError::Storage { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn healthy_shutdown_admission_requires_drain_and_preserves_source_fence() {
+        let state = state();
+        assert!(state.admit_shutdown_exclusive().await.is_err());
+        state.commits.drain().await;
+        assert!(state.admit_exclusive().await.is_err());
+        let permit = state.admit_shutdown_exclusive().await.unwrap();
+        assert!(state.commits.check_readable().is_ok());
+        drop(permit);
+        state
+            .commits
+            .fence("receipt unreadable. Reopen the database".into());
+        assert!(matches!(
+            state.admit_shutdown_exclusive().await,
+            Err(LiteError::Storage { .. })
+        ));
+    }
+
+    /// A draw stays off the published clock while its admission is held.
+    #[tokio::test]
+    async fn a_released_admission_publishes_its_draws() {
+        let state = state();
+        let start = state.commits.snapshots.horizon();
+        let permit = state.admit_exclusive().await.unwrap();
+        let drawn = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+        assert!(drawn > start);
+        assert_eq!(state.commits.snapshots.horizon(), start);
+        let clone = permit.clone();
+        drop(permit);
+        assert_eq!(
+            state.commits.snapshots.horizon(),
+            start,
+            "a live clone keeps the admission"
+        );
+        drop(clone);
+        assert_eq!(state.commits.snapshots.horizon(), drawn);
+    }
+
+    #[tokio::test]
+    async fn draws_of_one_store_never_reach_another() {
+        let one = state();
+        let other = state();
+        let other_start = other.commits.snapshots.horizon();
+        let permit = one.admit_exclusive().await.unwrap();
+        let drawn = crate::runtime::next_system_ordinal(permit.ordinal_admission());
+        drop(permit);
+        assert_eq!(one.commits.snapshots.horizon(), drawn);
+        assert_eq!(other.commits.snapshots.horizon(), other_start);
     }
 }

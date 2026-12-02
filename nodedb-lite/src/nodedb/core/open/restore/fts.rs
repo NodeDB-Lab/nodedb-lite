@@ -12,8 +12,7 @@ use crate::storage::engine::StorageEngine;
 use crate::nodedb::core::types::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Load declarations before reading compatible posting artifacts.
-    /// Incomplete or outdated checkpoints rebuild from authoritative sources.
+    /// Check every saved artifact before selecting compatible posting state.
     pub(in crate::nodedb::core::open) async fn restore_fts_indices(
         storage: &Arc<S>,
         governor: &Arc<MemoryGovernor>,
@@ -21,45 +20,33 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut mgr = crate::engine::fts::FtsCollectionManager::new(Arc::clone(governor));
         let declarations = crate::engine::fts::catalog::load_declarations(storage.as_ref()).await?;
         mgr.load_declarations(declarations);
-        if !crate::engine::fts::checkpoint::checkpoint_compatible(
+        let compatible = crate::engine::fts::checkpoint::checkpoint_compatible(
             storage.as_ref(),
             &mgr.declaration_revisions(),
         )
-        .await?
-        {
-            mgr.ensure_declaration_indices()?;
-            return Ok((mgr, false));
+        .await?;
+        let restored = if compatible {
+            crate::engine::fts::checkpoint::restore_fts(storage.as_ref(), Arc::clone(governor))
+                .await?
+        } else {
+            crate::engine::fts::checkpoint::restore_fts_with_mode(
+                storage.as_ref(),
+                Arc::clone(governor),
+                false,
+            )
+            .await?
+        };
+        let complete = compatible && !restored.indices.is_empty() && restored.per_field_layout;
+        if complete {
+            mgr.load_checkpoint(
+                restored.indices,
+                restored.id_to_surrogate,
+                restored.surrogate_to_id,
+                restored.next_surrogate,
+            )?;
         }
-
-        match crate::engine::fts::checkpoint::restore_fts(storage.as_ref(), Arc::clone(governor))
-            .await
-        {
-            Ok(restored) if !restored.indices.is_empty() => {
-                let complete = restored.per_field_layout;
-                mgr.load_checkpoint(
-                    restored.indices,
-                    restored.id_to_surrogate,
-                    restored.surrogate_to_id,
-                    restored.next_surrogate,
-                );
-                mgr.ensure_declaration_indices()?;
-                Ok((mgr, complete))
-            }
-            // No checkpoint found — caller will rebuild from CRDT state.
-            Ok(_) => {
-                mgr.ensure_declaration_indices()?;
-                Ok((mgr, false))
-            }
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "FTS checkpoint restore failed — starting with empty index; \
-                     will rebuild from CRDT state on cold open"
-                );
-                mgr.ensure_declaration_indices()?;
-                Ok((mgr, false))
-            }
-        }
+        mgr.ensure_declaration_indices()?;
+        Ok((mgr, complete))
     }
 }
 
@@ -70,6 +57,7 @@ mod tests {
     use nodedb_types::text_search::TextSearchParams;
     use nodedb_types::{Namespace, Value};
 
+    use crate::nodedb::LockExt;
     use crate::storage::engine::StorageEngine;
     use crate::{Encryption, LiteConfig, NodeDbLite, PagedbStorageDefault};
 
@@ -118,11 +106,35 @@ mod tests {
         .await
         .unwrap();
         db.flush().await.unwrap();
-        assert_eq!(hits(&db, "articles", "retiredtoken").await.len(), 1);
+        assert_eq!(hits(&db, "articles", "retiredtoken").await, vec!["1"]);
+        let live = db
+            .text_search(
+                "articles",
+                "",
+                "retiredtoken",
+                10,
+                TextSearchParams::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(live[0].metadata.get("id"), Some(&Value::Integer(1)));
+        assert_eq!(
+            live[0].metadata.get("body"),
+            Some(&Value::String("retiredtoken".into()))
+        );
         let strict = db.strict_engine();
-        strict.delete("articles", &Value::Integer(1)).await.unwrap();
+        strict
+            .delete(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                "articles",
+                &Value::Integer(1),
+            )
+            .await
+            .unwrap();
         strict
             .insert(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
                 "articles",
                 &[Value::Integer(2), Value::String("durabletoken".into())],
             )
@@ -133,7 +145,89 @@ mod tests {
 
         let reopened = open(&path).await;
         assert!(hits(&reopened, "articles", "retiredtoken").await.is_empty());
-        assert_eq!(hits(&reopened, "articles", "durabletoken").await.len(), 1);
+        assert_eq!(hits(&reopened, "articles", "durabletoken").await, vec!["2"]);
+        let durable = reopened
+            .text_search(
+                "articles",
+                "",
+                "durabletoken",
+                10,
+                TextSearchParams::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(durable[0].metadata.get("id"), Some(&Value::Integer(2)));
+        assert_eq!(
+            durable[0].metadata.get("body"),
+            Some(&Value::String("durabletoken".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_api_mutations_keep_complete_text_bindings_across_reopen() {
+        use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+        use std::collections::HashMap;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("strict_mutations.db");
+        let db = open(&path).await;
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("a", ColumnType::String).with_primary_key(),
+            ColumnDef::required("b", ColumnType::String).with_primary_key(),
+            ColumnDef::required("body", ColumnType::String),
+        ])
+        .unwrap();
+        db.strict_engine()
+            .create_collection("rows", schema)
+            .await
+            .unwrap();
+        let text = |value: &str| Value::String(value.into());
+        let first_key = Value::Array(vec![text("ab"), text("c")]);
+        let second_key = Value::Array(vec![text("a"), text("bc")]);
+        db.strict_insert("rows", &[text("ab"), text("c"), text("originaltoken")])
+            .await
+            .unwrap();
+        db.strict_insert("rows", &[text("a"), text("bc"), text("retainedtoken")])
+            .await
+            .unwrap();
+        db.strict_crdt_patch(
+            "rows",
+            &first_key,
+            &HashMap::from([("body".into(), text("patchedtoken"))]),
+        )
+        .await
+        .unwrap();
+        assert!(hits(&db, "rows", "originaltoken").await.is_empty());
+        assert_eq!(hits(&db, "rows", "patchedtoken").await, vec!["ab:c"]);
+        assert!(db.strict_delete("rows", &first_key).await.unwrap());
+        assert!(hits(&db, "rows", "patchedtoken").await.is_empty());
+        let expected = db
+            .strict_engine()
+            .get("rows", &second_key)
+            .await
+            .unwrap()
+            .unwrap();
+        db.shutdown().await;
+        drop(db);
+
+        let reopened = open(&path).await;
+        let rows = reopened
+            .text_search(
+                "rows",
+                "",
+                "retainedtoken",
+                10,
+                TextSearchParams::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "a:bc");
+        assert_eq!(rows[0].metadata.get("a"), expected.first());
+        assert_eq!(rows[0].metadata.get("b"), expected.get(1));
+        assert!(hits(&reopened, "rows", "patchedtoken").await.is_empty());
     }
 
     #[tokio::test]
@@ -200,7 +294,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incomplete_checkpoint_skips_obsolete_posting_artifacts() {
+    async fn incomplete_checkpoint_refuses_invalid_artifacts_without_rewriting_them() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("incomplete_text.db");
         let db = open(&path).await;
@@ -222,10 +316,18 @@ mod tests {
         db.shutdown().await;
         drop(db);
 
-        let reopened = open(&path).await;
+        let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+            .await
+            .unwrap();
+        let saved = storage.scan_prefix(Namespace::Fts, b"").await.unwrap();
+        let error = NodeDbLite::open_with_config(storage.clone(), config())
+            .await
+            .err()
+            .expect("untrusted artifacts still require unambiguous identities");
+        assert!(error.to_string().contains("export and rebuild"), "{error}");
         assert_eq!(
-            hits(&reopened, "articles", "recoverabletoken").await,
-            ["one"]
+            storage.scan_prefix(Namespace::Fts, b"").await.unwrap(),
+            saved
         );
     }
 
@@ -294,6 +396,11 @@ mod tests {
         }
         let (live, _) = fts_usage(&db);
         assert!(live < limit);
+        let live_surrogates = {
+            let manager = db.fts_state.manager.lock_or_recover();
+            let (_, ids, next) = manager.checkpoint_data();
+            (ids.clone(), next)
+        };
         db.flush().await.unwrap();
         db.shutdown().await;
         drop(db);
@@ -302,6 +409,11 @@ mod tests {
             .await
             .expect("a store that accepted every write must reopen");
         let (restored, _) = fts_usage(&reopened);
+        {
+            let manager = reopened.fts_state.manager.lock_or_recover();
+            let (_, ids, next) = manager.checkpoint_data();
+            assert_eq!((ids, next), (&live_surrogates.0, live_surrogates.1));
+        }
         assert!(
             restored <= live,
             "open charged {restored} bytes, live admitted {live}"

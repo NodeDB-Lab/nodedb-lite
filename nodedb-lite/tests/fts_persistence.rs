@@ -145,3 +145,78 @@ async fn fts_index_persists_across_restart() {
         }
     }
 }
+
+/// The checkpoint record that maps text document ids to surrogates.
+const SURROGATES_KEY: &[u8] = b"\xFFfts\x01";
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+#[tokio::test]
+async fn a_deleted_document_leaves_the_fts_checkpoint() {
+    use nodedb_types::Namespace;
+
+    const ERASED: &str = "erase-target-7f3c";
+    const KEPT: &str = "keep-target-91ad";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fts_release.db");
+    {
+        let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+            .await
+            .expect("open storage");
+        let db = NodeDbLite::open(storage).await.expect("open NodeDbLite");
+        for id in [ERASED, KEPT] {
+            let mut doc = Document::new(id);
+            doc.set("body", Value::String(format!("releasetoken {id}")));
+            db.document_put(COLLECTION, doc)
+                .await
+                .expect("document_put");
+        }
+        db.flush().await.expect("first flush");
+        db.document_delete(COLLECTION, ERASED)
+            .await
+            .expect("document_delete");
+        db.flush().await.expect("second flush");
+        db.shutdown().await;
+    }
+
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("reopen storage");
+    let surrogates = storage
+        .get(Namespace::Fts, SURROGATES_KEY)
+        .await
+        .expect("read surrogate record")
+        .expect("the checkpoint holds a surrogate record");
+    assert!(
+        contains(&surrogates, KEPT.as_bytes()),
+        "a live document stays mapped"
+    );
+    assert!(
+        !contains(&surrogates, ERASED.as_bytes()),
+        "a deleted document must leave the checkpoint"
+    );
+    drop(storage);
+
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("reopen storage");
+    let db = NodeDbLite::open(storage).await.expect("reopen NodeDbLite");
+    let hits = db
+        .text_search(
+            COLLECTION,
+            "body",
+            "releasetoken",
+            10,
+            TextSearchParams::default(),
+            None,
+        )
+        .await
+        .expect("text_search after reopen");
+    let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+    assert_eq!(ids, [KEPT]);
+    db.shutdown().await;
+}

@@ -1,24 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0
 //! DocumentOp dispatch for the Lite physical visitor.
 
-use nodedb_physical::physical_plan::DocumentOp;
-use nodedb_types::RlsWriteCheck;
+use nodedb_physical::physical_plan::{DocumentOp, UpsertValidTime};
 
 use crate::error::LiteError;
-use crate::query::document_ops;
+use crate::query::document_ops::row_valid_time::{insert_change, row_entry};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
+use crate::query::document_ops::writes::{
+    PredicateMutation, PredicateWrite, execute_predicate_coordinated,
+};
 use crate::query::physical_visitor::adapter::LitePhysicalFut;
-use crate::query::physical_visitor::adapter::policy::deny_policy;
 
-use super::row_source::{copy_source, join_source};
+use super::row_source::read_source;
 
 pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     op: &DocumentOp,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
+    let op = op.clone();
+    Ok(Box::pin(async move {
+        if let Some(permit) = permit {
+            return execute(engine, permit, op).await;
+        }
+        let guard = engine.fts_state.admit_mutation().await?;
+        let result = execute(engine, guard.permit(), op).await;
+        guard.finish(result)
+    }))
+}
+
+async fn execute<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    admission: &crate::engine::fts::coordinator::TextMutationPermit,
+    op: DocumentOp,
+) -> Result<nodedb_types::result::QueryResult, LiteError> {
+    let permit = Some(admission);
     match op {
         DocumentOp::PointPut {
             collection,
@@ -26,31 +45,29 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             value,
             returning,
             rls_filters,
+            rls_write_check,
+            valid_time,
             ..
         } => {
-            // PointPut has no rls_write_check slot: unconditional-overwrite
-            // upsert semantics carry no write gate.
-            deny_policy(
-                "DocumentOp::PointPut",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                &RlsWriteCheck::NoPolicyApplies,
-            )?;
-            let col = collection.clone();
-            let doc_id = document_id.clone();
-            let val = value.clone();
-            Ok(Box::pin(async move {
-                document_ops::writes::point_put_coordinated(
-                    engine,
-                    permit,
-                    col.as_str(),
-                    &doc_id,
-                    &val,
-                )
-                .await
-            }))
+            unit::execute_coordinated(
+                engine,
+                permit,
+                collection.as_str(),
+                vec![DocumentMutation::Put {
+                    id: document_id.into(),
+                    body: value,
+                    valid_time,
+                }],
+                DocumentWriteOptions {
+                    sql_returning: None,
+                    returning: returning.as_ref(),
+                    read_filters: &rls_filters,
+                    write_check: &rls_write_check,
+                    command: "INSERT",
+                },
+            )
+            .await
         }
-
         DocumentOp::PointInsert {
             collection,
             document_id,
@@ -58,33 +75,30 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             if_absent,
             returning,
             rls_filters,
+            rls_write_check,
+            valid_time,
             ..
         } => {
-            // PointInsert has no rls_write_check slot: an unconditional
-            // first write carries no write gate.
-            deny_policy(
-                "DocumentOp::PointInsert",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                &RlsWriteCheck::NoPolicyApplies,
-            )?;
-            let col = collection.clone();
-            let doc_id = document_id.clone();
-            let val = value.clone();
-            let if_absent = *if_absent;
-            Ok(Box::pin(async move {
-                document_ops::writes::point_insert_coordinated(
-                    engine,
-                    permit,
-                    col.as_str(),
-                    &doc_id,
-                    &val,
+            unit::execute_coordinated(
+                engine,
+                permit,
+                collection.as_str(),
+                vec![DocumentMutation::Insert {
+                    id: document_id.into(),
+                    body: value,
                     if_absent,
-                )
-                .await
-            }))
+                    valid_time: insert_change(valid_time),
+                }],
+                DocumentWriteOptions {
+                    sql_returning: None,
+                    returning: returning.as_ref(),
+                    read_filters: &rls_filters,
+                    write_check: &rls_write_check,
+                    command: "INSERT",
+                },
+            )
+            .await
         }
-
         DocumentOp::PointUpdate {
             collection,
             document_id,
@@ -92,29 +106,28 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             returning,
             rls_filters,
             rls_write_check,
+            valid_time,
             ..
         } => {
-            deny_policy(
-                "DocumentOp::PointUpdate",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                rls_write_check,
-            )?;
-            let col = collection.clone();
-            let doc_id = document_id.clone();
-            let updates = updates.clone();
-            Ok(Box::pin(async move {
-                document_ops::writes::point_update_coordinated(
-                    engine,
-                    permit,
-                    col.as_str(),
-                    &doc_id,
-                    &updates,
-                )
-                .await
-            }))
+            unit::execute_coordinated(
+                engine,
+                permit,
+                collection.as_str(),
+                vec![DocumentMutation::Update {
+                    id: document_id.into(),
+                    updates,
+                    valid_time,
+                }],
+                DocumentWriteOptions {
+                    sql_returning: None,
+                    returning: returning.as_ref(),
+                    read_filters: &rls_filters,
+                    write_check: &rls_write_check,
+                    command: "UPDATE",
+                },
+            )
+            .await
         }
-
         DocumentOp::PointDelete {
             collection,
             document_id,
@@ -123,291 +136,347 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             rls_write_check,
             ..
         } => {
-            deny_policy(
-                "DocumentOp::PointDelete",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                rls_write_check,
-            )?;
-            let col = collection.clone();
-            let doc_id = document_id.clone();
-            Ok(Box::pin(async move {
-                document_ops::writes::point_delete_coordinated(
-                    engine,
-                    permit,
-                    col.as_str(),
-                    &doc_id,
-                )
-                .await
-            }))
+            unit::execute_coordinated(
+                engine,
+                permit,
+                collection.as_str(),
+                vec![DocumentMutation::Delete {
+                    id: document_id.into(),
+                }],
+                DocumentWriteOptions {
+                    sql_returning: None,
+                    returning: returning.as_ref(),
+                    read_filters: &rls_filters,
+                    write_check: &rls_write_check,
+                    command: "DELETE",
+                },
+            )
+            .await
         }
-
+        DocumentOp::Upsert {
+            collection,
+            document_id,
+            value,
+            on_conflict_updates,
+            returning,
+            rls_filters,
+            rls_write_check,
+            valid_time,
+            on_conflict_valid_time,
+            ..
+        } => {
+            unit::execute_coordinated(
+                engine,
+                permit,
+                collection.as_str(),
+                vec![DocumentMutation::Upsert {
+                    id: document_id.into(),
+                    body: value,
+                    on_conflict_updates,
+                    valid_time: UpsertValidTime {
+                        row: valid_time,
+                        on_conflict: on_conflict_valid_time,
+                    },
+                }],
+                DocumentWriteOptions {
+                    sql_returning: None,
+                    returning: returning.as_ref(),
+                    read_filters: &rls_filters,
+                    write_check: &rls_write_check,
+                    command: "UPSERT",
+                },
+            )
+            .await
+        }
         DocumentOp::BatchInsert {
             collection,
             documents,
             if_absent,
             returning,
             rls_filters,
+            rls_write_check,
+            valid_times,
             ..
         } => {
-            // BatchInsert has no rls_write_check slot: an unconditional
-            // batch of first writes carries no write gate.
-            deny_policy(
-                "DocumentOp::BatchInsert",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                &RlsWriteCheck::NoPolicyApplies,
-            )?;
-            let col = collection.clone();
-            let docs = documents.clone();
-            let if_absent = *if_absent;
-            Ok(Box::pin(async move {
-                document_ops::writes::batch_insert_coordinated(
-                    engine,
-                    permit,
-                    col.as_str(),
-                    &docs,
-                    if_absent,
-                )
-                .await
-            }))
+            let rows = documents.len();
+            let mutations = documents
+                .into_iter()
+                .enumerate()
+                .map(|(index, (id, body))| {
+                    let bounds = row_entry(collection.as_str(), &valid_times, rows, index)?;
+                    Ok(DocumentMutation::Insert {
+                        id: id.into(),
+                        body,
+                        if_absent,
+                        valid_time: insert_change(bounds),
+                    })
+                })
+                .collect::<Result<Vec<_>, LiteError>>()?;
+            unit::execute_coordinated(
+                engine,
+                permit,
+                collection.as_str(),
+                mutations,
+                DocumentWriteOptions {
+                    sql_returning: None,
+                    returning: returning.as_ref(),
+                    read_filters: &rls_filters,
+                    write_check: &rls_write_check,
+                    command: "INSERT",
+                },
+            )
+            .await
         }
-
-        // Every row of the page must land, or none. Lite's upsert writes one
-        // row at a time, so a later row's refusal would leave earlier rows
-        // written.
-        DocumentOp::BatchUpsert { collection, .. } => Err(LiteError::Unsupported {
-            detail: format!(
-                "DocumentOp::BatchUpsert on '{collection}': an all-or-nothing multi-row \
-                 upsert page is not supported in Lite"
-            ),
-        }),
-
-        DocumentOp::Upsert {
+        DocumentOp::BatchUpsert {
             collection,
-            document_id,
-            value,
+            documents,
             on_conflict_updates,
-            rls_write_check,
             returning,
             rls_filters,
+            rls_write_check,
+            valid_times,
+            on_conflict_valid_time,
             ..
         } => {
-            deny_policy(
-                "DocumentOp::Upsert",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                rls_write_check,
-            )?;
-            let col = collection.clone();
-            let doc_id = document_id.clone();
-            let val = value.clone();
-            let conflict_updates = on_conflict_updates.clone();
-            Ok(Box::pin(async move {
-                document_ops::writes::upsert_coordinated(
-                    engine,
-                    permit,
-                    col.as_str(),
-                    &doc_id,
-                    &val,
-                    &conflict_updates,
-                )
-                .await
-            }))
+            let rows = documents.len();
+            let mutations = documents
+                .into_iter()
+                .enumerate()
+                .map(|(index, (id, body))| {
+                    let row = row_entry(collection.as_str(), &valid_times, rows, index)?;
+                    Ok(DocumentMutation::Upsert {
+                        id: id.into(),
+                        body,
+                        on_conflict_updates: on_conflict_updates.clone(),
+                        valid_time: UpsertValidTime {
+                            row,
+                            on_conflict: on_conflict_valid_time,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>, LiteError>>()?;
+            unit::execute_coordinated(
+                engine,
+                permit,
+                collection.as_str(),
+                mutations,
+                DocumentWriteOptions {
+                    sql_returning: None,
+                    returning: returning.as_ref(),
+                    read_filters: &rls_filters,
+                    write_check: &rls_write_check,
+                    command: "UPSERT",
+                },
+            )
+            .await
         }
-
+        DocumentOp::BulkUpdate {
+            collection,
+            filters,
+            updates,
+            system_time,
+            returning,
+            rls_filters,
+            rls_write_check,
+            valid_time,
+            ..
+        } => {
+            execute_predicate_coordinated(
+                engine,
+                permit,
+                PredicateWrite {
+                    collection: collection.as_str(),
+                    filters: &filters,
+                    scope: system_time,
+                    mutation: PredicateMutation::Update(&updates, valid_time),
+                    options: DocumentWriteOptions {
+                        sql_returning: None,
+                        returning: returning.as_ref(),
+                        read_filters: &rls_filters,
+                        write_check: &rls_write_check,
+                        command: "UPDATE",
+                    },
+                },
+            )
+            .await
+        }
+        DocumentOp::BulkDelete {
+            collection,
+            filters,
+            system_time,
+            returning,
+            rls_filters,
+            rls_write_check,
+            ..
+        } => {
+            execute_predicate_coordinated(
+                engine,
+                permit,
+                PredicateWrite {
+                    collection: collection.as_str(),
+                    filters: &filters,
+                    scope: system_time,
+                    mutation: PredicateMutation::Delete,
+                    options: DocumentWriteOptions {
+                        sql_returning: None,
+                        returning: returning.as_ref(),
+                        read_filters: &rls_filters,
+                        write_check: &rls_write_check,
+                        command: "DELETE",
+                    },
+                },
+            )
+            .await
+        }
         DocumentOp::Truncate {
             collection,
             restart_identity,
             ..
         } => {
-            let col = collection.clone();
-            let restart = *restart_identity;
-            Ok(Box::pin(async move {
-                let result =
-                    document_ops::writes::truncate_coordinated(engine, permit, col.as_str())
-                        .await?;
-                crate::query::truncate::restart_identity(engine, col.as_str(), restart);
-                Ok(result)
-            }))
+            crate::query::txn::truncate::stage::truncate(
+                engine,
+                permit,
+                crate::query::txn::truncate::stage::TruncateTarget {
+                    collection: collection.as_str(),
+                    engine: nodedb_sql::types::query::EngineType::DocumentSchemaless,
+                    mode: crate::engine::columnar::TruncateMode::Now,
+                    restart_identity,
+                },
+            )
+            .await
         }
-
-        DocumentOp::BulkUpdate {
-            collection,
-            updates,
-            returning,
-            rls_filters,
-            rls_write_check,
-            ..
-        } => {
-            deny_policy(
-                "DocumentOp::BulkUpdate",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                rls_write_check,
-            )?;
-            let col = collection.clone();
-            let updates = updates.clone();
-            Ok(Box::pin(async move {
-                document_ops::writes::bulk_update_coordinated(
-                    engine,
-                    permit,
-                    col.as_str(),
-                    &updates,
-                )
-                .await
-            }))
-        }
-
-        DocumentOp::BulkDelete {
-            collection,
-            returning,
-            rls_filters,
-            rls_write_check,
-            ..
-        } => {
-            deny_policy(
-                "DocumentOp::BulkDelete",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                rls_write_check,
-            )?;
-            let col = collection.clone();
-            Ok(Box::pin(async move {
-                document_ops::writes::bulk_delete(engine, col.as_str()).await
-            }))
-        }
-
         DocumentOp::InsertSelect {
             target_collection,
             source,
-        } => {
-            let (source, limit) = copy_source("DocumentOp::InsertSelect", source)?;
-            let target = target_collection.clone();
-            let source = source.to_string();
-            let limit = limit.unwrap_or(usize::MAX);
-            Ok(Box::pin(async move {
-                document_ops::sets::insert_select_coordinated(
-                    engine,
-                    permit,
-                    target.as_str(),
-                    &source,
-                    limit,
-                )
-                .await
-            }))
-        }
-
-        DocumentOp::UpdateFromJoin {
-            target_collection,
-            source,
-            source_alias,
-            target_join_col,
-            source_join_col,
-            updates,
-            target_filters,
             returning,
-            source_rows,
             rls_filters,
-            rls_write_check,
-            ..
         } => {
-            deny_policy(
-                "DocumentOp::UpdateFromJoin",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                rls_write_check,
-            )?;
-            // The join reads every target row. A target-only WHERE would
-            // narrow the rows it updates, which this path cannot apply.
-            if !target_filters.is_empty() {
-                return Err(LiteError::Unsupported {
-                    detail: "DocumentOp::UpdateFromJoin with target filters is not supported \
-                             in Lite"
-                        .into(),
-                });
-            }
-            let source = join_source("DocumentOp::UpdateFromJoin", source, source_rows.as_deref())?
-                .to_string();
-            let target = target_collection.clone();
-            let alias = source_alias.clone();
-            let target_join = target_join_col.clone();
-            let source_join = source_join_col.clone();
-            let updates = updates.clone();
-            Ok(Box::pin(async move {
-                document_ops::sets::update_from_join_coordinated(
-                    engine,
-                    permit,
-                    document_ops::sets::DocumentJoin {
-                        target_collection: target.as_str(),
-                        source_collection: source.as_str(),
-                        source_alias: &alias,
-                        target_join_col: &target_join,
-                        source_join_col: &source_join,
-                    },
-                    &updates,
-                )
-                .await
-            }))
+            let rows = read_source(engine, admission, &source, None).await?;
+            let mutations =
+                rows.into_iter()
+                    .map(|row| {
+                        let id = crate::query::document_ops::unit::DocumentTarget::Row;
+                        let body = zerompk::to_msgpack_vec(&nodedb_types::Value::Object(row))
+                            .map_err(|error| LiteError::Serialization {
+                                detail: format!("encode copied document: {error}"),
+                            })?;
+                        Ok(DocumentMutation::Insert {
+                            id,
+                            body,
+                            if_absent: false,
+                            valid_time: Default::default(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, LiteError>>()?;
+            unit::execute_admitted(
+                engine,
+                admission,
+                target_collection.as_str(),
+                mutations,
+                DocumentWriteOptions {
+                    sql_returning: None,
+                    returning: returning.as_ref(),
+                    read_filters: &rls_filters,
+                    write_check: &nodedb_types::RlsWriteCheck::NoPolicyApplies,
+                    command: "INSERT",
+                },
+            )
+            .await
         }
-
-        DocumentOp::Merge {
-            target_collection,
-            source,
-            source_alias,
-            target_join_col,
-            source_join_col,
-            clauses,
-            returning,
-            source_rows,
-            rls_filters,
-            rls_write_check,
-            ..
-        } => {
-            deny_policy(
-                "DocumentOp::Merge",
-                returning.as_ref(),
-                &[rls_filters.as_slice()],
-                rls_write_check,
-            )?;
-            let source =
-                join_source("DocumentOp::Merge", source, source_rows.as_deref())?.to_string();
-            let target = target_collection.clone();
-            let alias = source_alias.clone();
-            let target_join = target_join_col.clone();
-            let source_join = source_join_col.clone();
-            let clauses = clauses.clone();
-            Ok(Box::pin(async move {
-                document_ops::sets::merge_coordinated(
-                    engine,
-                    permit,
-                    document_ops::sets::DocumentJoin {
-                        target_collection: target.as_str(),
-                        source_collection: source.as_str(),
-                        source_alias: &alias,
-                        target_join_col: &target_join,
-                        source_join_col: &source_join,
-                    },
-                    &clauses,
-                )
-                .await
-            }))
+        DocumentOp::UpdateFromJoin { .. } => {
+            super::join_writes::update_from_join(engine, admission, op).await
         }
-
+        DocumentOp::Merge { .. } => super::join_writes::merge(engine, admission, op).await,
+        // The document dispatcher routes reads, index maintenance and the
+        // governed-write wire shapes elsewhere. Each one is named, so a new
+        // variant needs a routing decision here.
         DocumentOp::PointGet { .. }
         | DocumentOp::Scan { .. }
         | DocumentOp::RangeScan { .. }
-        | DocumentOp::IndexedFetch { .. }
-        | DocumentOp::IndexLookup { .. }
-        | DocumentOp::EstimateCount { .. }
         | DocumentOp::Register { .. }
+        | DocumentOp::IndexLookup { .. }
+        | DocumentOp::IndexedFetch { .. }
         | DocumentOp::DropIndex { .. }
         | DocumentOp::BackfillIndex { .. }
+        | DocumentOp::EstimateCount { .. }
         | DocumentOp::MaterializeScan { .. }
         | DocumentOp::ApplyBalanceDelta { .. }
         | DocumentOp::ResolveWrite(_)
         | DocumentOp::ResolvedWrite { .. } => Err(LiteError::BadRequest {
             detail: "document write dispatch received a non-write operation".into(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_query::scan_filter::{FilterOp, ScanFilter};
+    use nodedb_types::{DatabaseId, QualifiedCollection, RlsWriteCheck, Surrogate, Value};
+    use std::collections::HashMap;
+
+    fn batch(check: RlsWriteCheck) -> DocumentOp {
+        let documents = [("a", "alice"), ("b", "bob")]
+            .into_iter()
+            .map(|(id, owner)| {
+                (
+                    id.into(),
+                    zerompk::to_msgpack_vec(&Value::Object(HashMap::from([(
+                        "owner".into(),
+                        Value::String(owner.into()),
+                    )])))
+                    .expect("body"),
+                )
+            })
+            .collect();
+        DocumentOp::BatchInsert {
+            collection: QualifiedCollection::from_stored(DatabaseId::DEFAULT, "docs".into())
+                .expect("collection"),
+            documents,
+            if_absent: false,
+            surrogates: vec![Surrogate::new(1), Surrogate::new(2)],
+            returning: None,
+            rls_filters: Vec::new(),
+            rls_write_check: check,
+            resolved_sum_targets: Vec::new(),
+            deferred_sum_targets: Vec::new(),
+            valid_times: vec![nodedb_physical::physical_plan::ValidTimeBounds::ALL_TIME; 2],
+        }
+    }
+
+    #[tokio::test]
+    async fn physical_batch_policy_denies_before_any_row_or_delta_lands() {
+        let engine = crate::query::engine::test_engine().await;
+        let predicate = zerompk::to_msgpack_vec(&vec![ScanFilter {
+            field: "owner".into(),
+            op: FilterOp::Eq,
+            value: Value::String("alice".into()),
+            clauses: Vec::new(),
+            expr: None,
+        }])
+        .expect("predicate");
+        let op = batch(RlsWriteCheck::Predicate(predicate));
+        let result = dispatch(&engine, None, &op).expect("dispatch").await;
+        assert!(matches!(result, Err(LiteError::AuthorizationDenied { .. })));
+        let crdt = engine.crdt.lock().expect("crdt");
+        assert!(!crdt.exists("docs", "a"));
+        assert!(!crdt.exists("docs", "b"));
+        assert!(crdt.pending_deltas().is_empty());
+    }
+
+    #[tokio::test]
+    async fn untrusted_pending_batch_policy_stays_closed() {
+        let engine = crate::query::engine::test_engine().await;
+        let op = batch(RlsWriteCheck::PendingInjection);
+        let result = dispatch(&engine, None, &op).expect("dispatch").await;
+        assert!(matches!(result, Err(LiteError::AuthorizationDenied { .. })));
+        assert!(
+            engine
+                .crdt
+                .lock()
+                .expect("crdt")
+                .list_ids("docs")
+                .is_empty()
+        );
     }
 }

@@ -44,23 +44,71 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Vec<f32>> {
 ///
 /// Returned as a [`WriteOp`] so callers can place it in the SAME batch as the
 /// document itself — the whole point is that the two become durable together.
-pub(crate) fn put_op(collection: &str, doc_id: &str, vector: &[f32]) -> WriteOp {
-    WriteOp::Put {
+pub(crate) fn put_op(
+    collection: &crate::engine::vector::VectorIndexKey,
+    doc_id: &str,
+    vector: &[f32],
+) -> Result<WriteOp, LiteError> {
+    Ok(WriteOp::Put {
         ns: Namespace::Vector,
-        key: key(collection, doc_id),
+        key: key(collection, doc_id)?,
         value: encode(vector),
-    }
+    })
 }
 
 /// Remove a document's durable vector.
+#[cfg(test)]
 pub(crate) async fn remove<S: StorageEngine>(
     storage: &S,
-    collection: &str,
+    collection: &crate::engine::vector::VectorIndexKey,
     doc_id: &str,
 ) -> Result<(), LiteError> {
     storage
-        .delete(Namespace::Vector, &key(collection, doc_id))
+        .delete(Namespace::Vector, &key(collection, doc_id)?)
         .await
+}
+
+pub(crate) fn remove_op(
+    index: &crate::engine::vector::VectorIndexKey,
+    doc_id: &str,
+) -> Result<WriteOp, LiteError> {
+    Ok(WriteOp::Delete {
+        ns: Namespace::Vector,
+        key: key(index, doc_id)?,
+    })
+}
+
+/// Prepare exact row retirement without reading vector values or modifying storage.
+pub(crate) async fn delete_collection_ops<S: StorageEngine>(
+    storage: &S,
+    index: &crate::engine::vector::VectorIndexKey,
+) -> Result<Vec<WriteOp>, LiteError> {
+    let prefix = index_prefix(index)?;
+    let mut end = prefix.clone();
+    if let Some(last) = end.last_mut() {
+        *last = last
+            .checked_add(1)
+            .ok_or_else(|| invalid_row(&prefix, "vector prefix has no upper bound"))?;
+    }
+    let mut start = prefix;
+    let mut ops = Vec::new();
+    loop {
+        let keys = storage
+            .scan_keys_range(Namespace::Vector, Some(&start), Some(&end), 128)
+            .await?;
+        if keys.is_empty() {
+            break;
+        }
+        if let Some(last) = keys.last() {
+            start = last.clone();
+            start.push(0);
+        }
+        ops.extend(keys.into_iter().map(|key| WriteOp::Delete {
+            ns: Namespace::Vector,
+            key,
+        }));
+    }
+    Ok(ops)
 }
 
 /// Every index key that has at least one durable vector: base keys
@@ -73,20 +121,28 @@ pub(crate) async fn remove<S: StorageEngine>(
 /// rebuilds its indexes on open.
 pub(crate) async fn list_collections<S: StorageEngine>(
     storage: &S,
-) -> Result<Vec<String>, LiteError> {
-    let rows = storage
-        .scan_prefix(Namespace::Vector, ROW_PREFIX.as_bytes())
-        .await?;
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut names: Vec<String> = Vec::new();
-    for (row_key, _) in &rows {
-        let Some((index_key, _)) = parse_key(row_key) else {
-            continue;
-        };
-        if seen.insert(index_key) {
-            names.push(index_key.to_owned());
+) -> Result<Vec<crate::engine::vector::VectorIndexKey>, LiteError> {
+    let mut names = std::collections::BTreeSet::new();
+    let end = b"vr;";
+    let mut start = ROW_PREFIX.as_bytes().to_vec();
+    loop {
+        let keys = storage
+            .scan_keys_range(Namespace::Vector, Some(&start), Some(end), 128)
+            .await?;
+        if keys.is_empty() {
+            break;
+        }
+        for raw in &keys {
+            let (identity, _) =
+                parse_key(raw).ok_or_else(|| invalid_row(raw, "invalid durable row identity"))?;
+            names.insert(identity);
+        }
+        if let Some(mut last) = keys.into_iter().last() {
+            last.push(0);
+            start = last;
         }
     }
+    let names = names.into_iter().collect();
     Ok(names)
 }
 
@@ -98,32 +154,24 @@ pub(crate) async fn list_collections<S: StorageEngine>(
 /// derived — the row stays on disk for a later repair.
 pub(crate) async fn load_collection<S: StorageEngine>(
     storage: &S,
-    collection: &str,
+    collection: &crate::engine::vector::VectorIndexKey,
 ) -> Result<Vec<(String, Vec<f32>)>, LiteError> {
-    let prefix = index_prefix(collection);
+    let prefix = index_prefix(collection)?;
     let rows = storage.scan_prefix(Namespace::Vector, &prefix).await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for (row_key, value) in rows {
-        let Some(doc_id) = row_key
-            .get(prefix.len()..)
-            .and_then(|b| std::str::from_utf8(b).ok())
-        else {
-            tracing::warn!(
-                collection,
-                "durable vector row has a non-UTF-8 key; skipping"
-            );
-            continue;
-        };
-        let Some(vector) = decode(&value) else {
-            tracing::warn!(
-                collection,
-                doc_id,
-                bytes = value.len(),
-                "durable vector row is not a whole number of f32s; skipping"
-            );
-            continue;
-        };
+        let (identity, doc_id) = parse_key(&row_key)
+            .ok_or_else(|| invalid_row(&row_key, "invalid durable row identity"))?;
+        if &identity != collection {
+            return Err(invalid_row(
+                &row_key,
+                "durable row belongs to another index",
+            ));
+        }
+        let vector = decode(&value).ok_or_else(|| {
+            invalid_row(&row_key, "durable vector is not a nonempty f32 sequence")
+        })?;
         out.push((doc_id.to_owned(), vector));
     }
     Ok(out)
@@ -141,13 +189,11 @@ pub(crate) async fn load_collection<S: StorageEngine>(
 /// rebuild cannot silently change how distances are computed. It is taken BY
 /// VALUE rather than as an `&HnswIndex` because the index holds a `RefCell`
 /// arena — borrowing it across this `await` would make every calling future
-/// non-`Send`. When it is `None` (nothing to replace) the params default
-/// exactly as `resident::lock_resident_or_create` sets them on a first
-/// insert. Returns `None` when the collection has no durable vectors.
-#[cfg(not(target_arch = "wasm32"))]
+/// non-`Send`. When it is `None` (nothing to replace) the params take their
+/// defaults. Returns `None` when the collection has no durable vectors.
 pub(crate) async fn rebuild_index<S: StorageEngine>(
     storage: &S,
-    collection: &str,
+    collection: &crate::engine::vector::VectorIndexKey,
     template: Option<(usize, crate::engine::vector::HnswParams)>,
 ) -> Result<
     Option<(
@@ -171,26 +217,23 @@ pub(crate) async fn rebuild_index<S: StorageEngine>(
     let mut id_map = crate::engine::vector::IndexIdMap::default();
 
     for (doc_id, vector) in rows {
-        if vector.len() != dim {
-            tracing::warn!(
-                collection,
-                doc_id,
-                expected = dim,
-                found = vector.len(),
-                "durable vector has the wrong dimension for its collection; skipping"
-            );
-            continue;
-        }
-        let internal_id = index.len() as u32;
-        if let Err(e) = index.insert(vector) {
-            tracing::warn!(collection, doc_id, error = %e, "durable vector insert failed; skipping");
-            continue;
-        }
+        nodedb_vector::error::check_dim(dim, vector.len())?;
+        let internal_id = u32::try_from(index.len())
+            .map_err(|_| invalid_row(&[], "vector node ID space is exhausted"))?;
+        index.insert(vector)?;
         // Durable rows are one per id, so no binding is displaced here.
         id_map.bind(&doc_id, internal_id);
     }
 
     Ok(Some((index, id_map)))
+}
+
+fn invalid_row(key: &[u8], detail: &str) -> LiteError {
+    LiteError::Corrupted {
+        detail: format!(
+            "invalid durable vector key {key:02X?}: {detail}. Restore a valid backup or export and rebuild with the matching earlier build"
+        ),
+    }
 }
 
 #[cfg(test)]

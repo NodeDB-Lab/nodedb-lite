@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Integration tests for the bitemporal Document public API (Stage B).
+//! Integration tests for the bitemporal Document public API.
 //!
 //! These tests exercise the full public `NodeDb` trait path for bitemporal
 //! document collections: DDL flag persistence, `document_put`, `document_get`,
 //! `document_get_as_of`, `document_put_with_valid_time`, and `document_delete`.
 //!
-//! Stage A storage-layer tests remain in `document_bitemporal_storage.rs`.
+//! Tests that lay out history at chosen system-time ordinals run inside the
+//! crate, in `engine::document::history`: only a test fixture writes a
+//! version at a caller's ordinal.
 
 use nodedb_client::NodeDb;
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::document::Document;
 use nodedb_types::value::Value;
 
+use nodedb_lite::engine::document::history::key::doc_prefix;
 use nodedb_lite::engine::document::history::ops::is_bitemporal;
 
 async fn open_db() -> std::sync::Arc<NodeDbLite<PagedbStorageMem>> {
@@ -77,99 +80,7 @@ async fn put_then_get_returns_doc() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3 — put_v1_then_v2_then_get_as_of_returns_correct_version
-// ---------------------------------------------------------------------------
-
-/// Two versions written at controlled timestamps via the storage layer.
-/// AS-OF queries return the correct version at each point in system time.
-#[tokio::test]
-async fn put_v1_then_v2_then_get_as_of_returns_correct_version() {
-    use nodedb_lite::engine::document::history::ops::versioned_put;
-
-    let (db, storage) = open_db_with_storage().await;
-
-    db.execute_sql("CREATE COLLECTION bt_asof WITH (bitemporal=true)", &[])
-        .await
-        .unwrap();
-
-    // Write v1 at system_from = 100 directly via the storage layer.
-    let body_v1 =
-        nodedb_types::json_msgpack::json_to_msgpack_or_empty(&serde_json::json!({"version": "v1"}));
-    versioned_put(&storage, "bt_asof", "doc1", &body_v1, 100, None, None)
-        .await
-        .unwrap();
-
-    // Write v2 at system_from = 200 directly via the storage layer.
-    let body_v2 =
-        nodedb_types::json_msgpack::json_to_msgpack_or_empty(&serde_json::json!({"version": "v2"}));
-    versioned_put(&storage, "bt_asof", "doc1", &body_v2, 200, None, None)
-        .await
-        .unwrap();
-
-    // AS-OF t=150: should see v1 (100 <= 150 < 200).
-    let v1 = db
-        .document_get_as_of("bt_asof", "doc1", Some(150), None)
-        .await
-        .unwrap()
-        .expect("v1 must be visible at t=150");
-    assert_eq!(v1.get_str("version"), Some("v1"));
-
-    // AS-OF t=250: should see v2 (most recent, 200 <= 250).
-    let v2 = db
-        .document_get_as_of("bt_asof", "doc1", Some(250), None)
-        .await
-        .unwrap()
-        .expect("v2 must be visible at t=250");
-    assert_eq!(v2.get_str("version"), Some("v2"));
-}
-
-// ---------------------------------------------------------------------------
-// Test 4 — delete_on_bitemporal_appends_tombstone_not_hard_delete
-// ---------------------------------------------------------------------------
-
-/// After delete on a bitemporal collection:
-/// - `document_get` returns `None` (tombstone wins for current reads).
-/// - `document_get_as_of(t_before_delete)` still returns the document.
-#[tokio::test]
-async fn delete_on_bitemporal_appends_tombstone_not_hard_delete() {
-    use nodedb_lite::engine::document::history::ops::{versioned_put, versioned_tombstone};
-
-    let (db, storage) = open_db_with_storage().await;
-
-    db.execute_sql("CREATE COLLECTION bt_delete WITH (bitemporal=true)", &[])
-        .await
-        .unwrap();
-
-    // Write a live version at t=100 directly via storage.
-    let body =
-        nodedb_types::json_msgpack::json_to_msgpack_or_empty(&serde_json::json!({"name": "alive"}));
-    versioned_put(&storage, "bt_delete", "doc1", &body, 100, None, None)
-        .await
-        .unwrap();
-
-    // Append a tombstone at t=200 via storage to simulate a timed delete.
-    versioned_tombstone(&storage, "bt_delete", "doc1", 200, None)
-        .await
-        .unwrap();
-
-    // Current get via trait returns None (tombstone wins).
-    let current = db.document_get("bt_delete", "doc1").await.unwrap();
-    assert!(
-        current.is_none(),
-        "document must not be returned after tombstone"
-    );
-
-    // AS-OF t=150 (before the tombstone at t=200) still returns the doc.
-    let historical = db
-        .document_get_as_of("bt_delete", "doc1", Some(150), None)
-        .await
-        .unwrap()
-        .expect("document must be visible before tombstone timestamp");
-    assert_eq!(historical.get_str("name"), Some("alive"));
-}
-
-// ---------------------------------------------------------------------------
-// Test 5 — put_with_valid_time_then_query_with_valid_filter
+// Test 3 — put_with_valid_time_then_query_with_valid_filter
 // ---------------------------------------------------------------------------
 
 /// `document_put_with_valid_time(valid_from=300, valid_until=500)`:
@@ -228,7 +139,7 @@ async fn put_with_valid_time_then_query_with_valid_filter() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 6 — get_as_of_on_non_bitemporal_collection_errors
+// Test 4 — get_as_of_on_non_bitemporal_collection_errors
 // ---------------------------------------------------------------------------
 
 /// Calling `document_get_as_of` on a plain (non-bitemporal) collection must
@@ -253,11 +164,11 @@ async fn get_as_of_on_non_bitemporal_collection_errors() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 7 — non_bitemporal_collection_still_works_unchanged
+// Test 5 — non_bitemporal_collection_still_works_unchanged
 // ---------------------------------------------------------------------------
 
-/// Regression guard: creating a plain collection and doing put + get + delete
-/// must behave exactly as before Stage B.
+/// A plain collection keeps its put, get and delete behavior beside
+/// bitemporal ones.
 #[tokio::test]
 async fn non_bitemporal_collection_still_works_unchanged() {
     let db = open_db().await;
@@ -387,7 +298,7 @@ async fn same_millisecond_writes_keep_distinct_versions() {
         .unwrap();
 
     // Both versions must survive in the history table.
-    let prefix = b"bt_samems:doc1\x00".to_vec();
+    let prefix = doc_prefix("bt_samems", "doc1");
     let rows = storage
         .scan_prefix(Namespace::DocumentHistory, &prefix)
         .await

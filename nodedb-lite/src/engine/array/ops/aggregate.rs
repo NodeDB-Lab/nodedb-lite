@@ -2,252 +2,244 @@
 
 //! `ArrayOp::Aggregate` handler for NodeDB-Lite.
 //!
-//! Scans all segments and the memtable, applies `aggregate_attr` (or
-//! `group_by_dim`) per tile, then merges partials across tiles via
-//! `AggregateResult::merge`. Bitemporal system-time ceiling is honoured:
-//! tiles whose `system_from_ms` exceeds the cutoff are skipped, mirroring
-//! the same filter applied in `engine.rs::slice`.
+//! Resolves every live cell inside the region at the read point, folds the
+//! cells as one tile, and finalizes once. Each coordinate contributes its
+//! one visible version, so an overwritten cell counts once.
+//!
+//! Rows, as Origin names them:
+//! - A scalar reducer: `result`, after `group` when grouped.
+//! - A histogram: one row per bin with `bin_lo`, `bin_hi` and `count`,
+//!   zero-count bins included, after `group` when grouped.
+//! - A temporal read: one trailing `truncated_before_horizon` summary row.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use nodedb_array::query::agg_number::AggScalar;
 use nodedb_array::query::aggregate::{
-    AggregateResult, GroupAggregate, Reducer, aggregate_attr, group_by_dim,
+    AggOutput, AggRead, AggregateResult, Reducer, aggregate_attr, group_by_dim,
 };
-use nodedb_array::tile::sparse_tile::SparseTile;
-use nodedb_array::{SegmentReader, TilePayload};
+use nodedb_array::query::region::ArrayRegion;
 use nodedb_physical::physical_plan::ArrayReducer;
+use nodedb_types::SurrogateBitmap;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::engine::array::engine::ArrayEngineState;
+use crate::engine::array::errors::array_error;
+use crate::engine::array::ops::util::cell::coord_value_to_value;
+use crate::engine::array::ops::util::horizon::push_horizon_summary;
+use crate::engine::array::ops::util::resolved::{filter_cells, resolved_tile};
+use crate::engine::array::published::array_state_for_read;
+use crate::engine::array::read::{ReadAt, ResolvedRead};
 use crate::error::LiteError;
-use crate::runtime::now_millis_i64;
 use crate::storage::engine::StorageEngine;
 
-fn map_reducer(r: ArrayReducer) -> Reducer {
-    match r {
-        ArrayReducer::Sum => Reducer::Sum,
-        ArrayReducer::Count => Reducer::Count,
-        ArrayReducer::Min => Reducer::Min,
-        ArrayReducer::Max => Reducer::Max,
-        ArrayReducer::Mean => Reducer::Mean,
-    }
-}
-
-fn result_to_value(r: AggregateResult) -> Value {
-    match r.finalize() {
-        Some(v) => Value::Float(v),
-        None => Value::Null,
-    }
-}
-
-fn coord_value_to_value(cv: nodedb_array::types::coord::value::CoordValue) -> Value {
-    use nodedb_array::types::coord::value::CoordValue;
-    match cv {
-        CoordValue::Int64(i) => Value::Integer(i),
-        CoordValue::TimestampMs(i) => Value::Integer(i),
-        CoordValue::Float64(f) => Value::Float(f),
-        CoordValue::String(s) => Value::String(s),
-    }
-}
-
-/// Emit one row per group.  Key column name comes from the dim at `dim_idx`.
-fn emit_groups(groups: Vec<GroupAggregate>, rows: &mut Vec<Vec<Value>>) {
-    for g in groups {
-        rows.push(vec![coord_value_to_value(g.key), result_to_value(g.result)]);
-    }
-}
-
-/// Merge a group map `dst` with groups from `src`.
-fn merge_groups(
-    dst: &mut HashMap<Vec<u8>, AggregateResult>,
-    src: Vec<GroupAggregate>,
-) -> Result<(), LiteError> {
-    for g in src {
-        let key_bytes = zerompk::to_msgpack_vec(&g.key).map_err(|e| LiteError::Serialization {
-            detail: format!("encode group key: {e}"),
-        })?;
-        let entry = dst
-            .entry(key_bytes)
-            .or_insert(AggregateResult::Empty(match g.result {
-                AggregateResult::Sum { .. } => Reducer::Sum,
-                AggregateResult::Count { .. } => Reducer::Count,
-                AggregateResult::Min { .. } => Reducer::Min,
-                AggregateResult::Max { .. } => Reducer::Max,
-                AggregateResult::Mean { .. } => Reducer::Mean,
-                AggregateResult::Empty(r) => r,
-            }));
-        *entry = entry.merge(g.result);
-    }
-    Ok(())
-}
-
-/// Accumulate a single tile into the running scalar partial or group map.
-fn accumulate_tile(
-    tile: &SparseTile,
-    attr_idx: usize,
-    reducer: Reducer,
-    group_dim: Option<usize>,
-    scalar: &mut AggregateResult,
-    groups: &mut HashMap<Vec<u8>, AggregateResult>,
-) -> Result<(), LiteError> {
-    match group_dim {
-        None => {
-            let partial = aggregate_attr(tile, attr_idx, reducer);
-            *scalar = scalar.merge(partial);
-        }
-        Some(dim_idx) => {
-            let tile_groups = group_by_dim(tile, dim_idx, attr_idx, reducer);
-            merge_groups(groups, tile_groups)?;
-        }
-    }
-    Ok(())
+/// One `ArrayOp::Aggregate` read.
+pub struct AggregateRequest {
+    pub name: String,
+    pub attr_idx: u32,
+    pub reducer: ArrayReducer,
+    /// The dim index to group by. Negative reduces every cell to one value.
+    pub group_by_dim: i32,
+    /// The coordinate box and polygon zone to reduce. `None` reads the whole array.
+    pub region: Option<ArrayRegion>,
+    pub cell_filter: Option<SurrogateBitmap>,
+    pub at: ReadAt,
+    /// Reduce physical values: nodata skipped, `raw * scale + offset`.
+    pub physical: bool,
 }
 
 /// Execute `ArrayOp::Aggregate` for the Lite engine.
 pub async fn aggregate<S: StorageEngine>(
     array_state: &Arc<tokio::sync::Mutex<ArrayEngineState>>,
     storage: &Arc<S>,
-    name: &str,
-    attr_idx: u32,
-    reducer: ArrayReducer,
-    group_by_dim_idx: i32,
+    req: AggregateRequest,
 ) -> Result<QueryResult, LiteError> {
-    let system_as_of = now_millis_i64();
-    let reducer_inner = map_reducer(reducer);
-    let group_dim: Option<usize> = if group_by_dim_idx >= 0 {
-        Some(group_by_dim_idx as usize)
-    } else {
-        None
-    };
+    let AggregateRequest {
+        name,
+        attr_idx,
+        reducer,
+        group_by_dim: group_by_dim_idx,
+        region,
+        cell_filter,
+        at,
+        physical,
+    } = req;
+    let reducer = reducer.engine().map_err(|e| LiteError::BadRequest {
+        detail: format!("ARRAY_AGG: {e}"),
+    })?;
+    let region = region.unwrap_or_default();
 
-    let (seg_ids, schema, attr_count, dim_count) = {
-        let state = array_state.lock().await;
-        let arr = state
-            .arrays
-            .get(name)
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!("array '{name}' not found"),
-            })?;
-        let seg_ids: Vec<u64> = arr.manifest.segments.iter().map(|s| s.id).collect();
-        let attr_count = arr.schema.attrs.len();
-        let dim_count = arr.schema.dims.len();
-        (seg_ids, arr.schema.clone(), attr_count, dim_count)
-    };
-
-    let attr_idx_usize = attr_idx as usize;
-    if attr_idx_usize >= attr_count {
-        return Err(LiteError::BadRequest {
-            detail: format!(
-                "aggregate attr index {attr_idx} out of range (array '{name}' has {attr_count} attrs)"
-            ),
-        });
-    }
-    if let Some(d) = group_dim
-        && d >= dim_count
-    {
-        return Err(LiteError::BadRequest {
-            detail: format!(
-                "group_by dim index {d} out of range (array '{name}' has {dim_count} dims)"
-            ),
-        });
-    }
-
-    let mut scalar = AggregateResult::Empty(reducer_inner);
-    // Key: msgpack-encoded CoordValue, Value: running partial.
-    let mut groups: HashMap<Vec<u8>, AggregateResult> = HashMap::new();
-
-    // Segments.
-    for seg_id in &seg_ids {
-        let bytes = crate::engine::array::segments::load_segment(storage, name, *seg_id).await?;
-        let reader = SegmentReader::open(&bytes).map_err(|e| LiteError::Storage {
-            detail: format!("open segment {seg_id}: {e}"),
+    let state = array_state_for_read(array_state, &name)
+        .await?
+        .ok_or_else(|| LiteError::BadRequest {
+            detail: format!("array '{name}' not found"),
         })?;
-        for idx in 0..reader.tile_count() {
-            let entry_tile_id = reader.tiles()[idx].tile_id;
-            if entry_tile_id.system_from_ms > system_as_of {
-                continue;
-            }
-            let payload = reader.read_tile(idx).map_err(|e| LiteError::Storage {
-                detail: format!("read_tile seg {seg_id} idx {idx}: {e}"),
-            })?;
-            let TilePayload::Sparse(tile) = payload else {
-                continue;
-            };
-            accumulate_tile(
-                &tile,
-                attr_idx_usize,
-                reducer_inner,
-                group_dim,
-                &mut scalar,
-                &mut groups,
-            )?;
-        }
-    }
+    let schema = state.schema.clone();
+    let read = state.resolve_cells(storage, &name, &region, at).await?;
+    let ResolvedRead {
+        cells,
+        truncated_before_horizon,
+    } = read;
 
-    // Memtable.
+    let attr = attr_idx as usize;
+    let spec = schema
+        .attrs
+        .get(attr)
+        .ok_or_else(|| LiteError::BadRequest {
+            detail: format!(
+                "ARRAY_AGG: attr index {attr_idx} is out of range for the {} attrs of '{name}'",
+                schema.attrs.len()
+            ),
+        })?;
+    let group_dim = usize::try_from(group_by_dim_idx).ok();
+    if let Some(d) = group_dim
+        && d >= schema.dims.len()
     {
-        let mut state = array_state.lock().await;
-        let arr = state
-            .arrays
-            .get_mut(name)
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!("array '{name}' not found"),
-            })?;
-        let mem_tiles = arr
-            .memtable
-            .drain_all_tiles_read_only(system_as_of, &schema)
-            .map_err(|e| LiteError::Storage {
-                detail: format!("memtable drain: {e}"),
-            })?;
-        for (_tile_id, tile) in &mem_tiles {
-            accumulate_tile(
-                tile,
-                attr_idx_usize,
-                reducer_inner,
-                group_dim,
-                &mut scalar,
-                &mut groups,
-            )?;
+        return Err(LiteError::BadRequest {
+            detail: format!(
+                "ARRAY_AGG: group dim index {d} is out of range for the {} dims of '{name}'",
+                schema.dims.len()
+            ),
+        });
+    }
+    let read = AggRead {
+        reducer,
+        meta: &spec.meta,
+        physical,
+    };
+    let tile = resolved_tile(&schema, &filter_cells(cells, cell_filter.as_ref()))?;
+    let histogram = matches!(reducer, Reducer::Histogram(_));
+
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut columns = match group_dim {
+        None => {
+            push_result_rows(&name, None, aggregate_attr(&tile, attr, &read), &mut rows)?;
+            result_columns(false, histogram)
+        }
+        Some(dim) => {
+            for group in group_by_dim(&tile, dim, attr, &read) {
+                let key = coord_value_to_value(&name, &group.key)?;
+                push_result_rows(&name, Some(key), group.result, &mut rows)?;
+            }
+            result_columns(true, histogram)
+        }
+    };
+    if at.temporal {
+        push_horizon_summary(&mut columns, &mut rows, truncated_before_horizon);
+    }
+    Ok(QueryResult {
+        columns,
+        rows,
+        rows_affected: 0,
+        command: None,
+    })
+}
+
+fn result_columns(grouped: bool, histogram: bool) -> Vec<String> {
+    let mut columns = Vec::new();
+    if grouped {
+        columns.push("group".to_string());
+    }
+    if histogram {
+        columns.extend(["bin_lo", "bin_hi", "count"].map(String::from));
+    } else {
+        columns.push("result".to_string());
+    }
+    columns
+}
+
+/// The rows of one finalized partial, `group` first when grouped.
+fn push_result_rows(
+    name: &str,
+    group: Option<Value>,
+    result: AggregateResult,
+    rows: &mut Vec<Vec<Value>>,
+) -> Result<(), LiteError> {
+    let with_group = |cells: Vec<Value>| -> Vec<Value> {
+        match &group {
+            Some(g) => std::iter::once(g.clone()).chain(cells).collect(),
+            None => cells,
+        }
+    };
+    let context = format!("ARRAY_AGG on '{name}'");
+    match result.finalize().map_err(|e| array_error(&context, e))? {
+        AggOutput::Scalar(v) => {
+            let cell = match v {
+                Some(AggScalar::Int(i)) => Value::Integer(i),
+                Some(AggScalar::Float(f)) => Value::Float(f),
+                None => Value::Null,
+            };
+            rows.push(with_group(vec![cell]));
+        }
+        AggOutput::Bins(bins) => {
+            for bin in bins {
+                let count =
+                    i64::try_from(bin.count).map_err(|_| LiteError::NumericValueOutOfRange {
+                        detail: format!(
+                            "{context}: bin count {} is out of range for bigint",
+                            bin.count
+                        ),
+                    })?;
+                rows.push(with_group(vec![
+                    Value::Float(bin.lo),
+                    Value::Float(bin.hi),
+                    Value::Integer(count),
+                ]));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::array::ops::util::fixture::{at, open, put};
+    use crate::engine::array::ops::util::horizon::HORIZON_COLUMN;
+
+    fn count(at: ReadAt) -> AggregateRequest {
+        AggregateRequest {
+            name: "a".into(),
+            attr_idx: 0,
+            reducer: ArrayReducer::Count,
+            group_by_dim: -1,
+            region: None,
+            cell_filter: None,
+            at,
+            physical: false,
         }
     }
 
-    // Build result.
-    match group_dim {
-        None => {
-            let columns = vec!["value".to_string()];
-            let row = vec![result_to_value(scalar)];
-            Ok(QueryResult {
-                columns,
-                rows: vec![row],
-                rows_affected: 0,
-                command: None,
-            })
-        }
-        Some(_) => {
-            let columns = vec!["key".to_string(), "value".to_string()];
-            let mut rows: Vec<Vec<Value>> = Vec::new();
-            // Decode group keys back to CoordValue for display.
-            for (key_bytes, result) in groups {
-                let coord_val: nodedb_array::types::coord::value::CoordValue =
-                    zerompk::from_msgpack(&key_bytes).map_err(|e| LiteError::Serialization {
-                        detail: format!("decode group key: {e}"),
-                    })?;
-                emit_groups(
-                    vec![GroupAggregate {
-                        key: coord_val,
-                        result,
-                    }],
-                    &mut rows,
-                );
-            }
-            Ok(QueryResult {
-                columns,
-                rows,
-                rows_affected: 0,
-                command: None,
-            })
-        }
+    /// A temporal read ends with the horizon row, set only below the
+    /// oldest version. A live read carries no horizon column.
+    #[tokio::test]
+    async fn a_temporal_aggregate_reports_the_horizon() {
+        let (state, storage) = open(&["a"]).await;
+        put(&state, &storage, "a", 1, 10, 1_000).await;
+
+        let below = aggregate(&state, &storage, count(at(Some(500))))
+            .await
+            .unwrap();
+        assert_eq!(below.columns, vec!["result", HORIZON_COLUMN]);
+        assert_eq!(
+            below.rows.last(),
+            Some(&vec![Value::Null, Value::Bool(true)])
+        );
+        assert_eq!(below.rows.len(), 2, "one result row, then the summary row");
+        assert_eq!(below.rows[0][1], Value::Null);
+
+        let above = aggregate(&state, &storage, count(at(Some(2_000))))
+            .await
+            .unwrap();
+        assert_eq!(
+            above.rows.last(),
+            Some(&vec![Value::Null, Value::Bool(false)])
+        );
+        assert_eq!(above.rows[0], vec![Value::Integer(1), Value::Null]);
+
+        let live = aggregate(&state, &storage, count(at(None))).await.unwrap();
+        assert_eq!(live.columns, vec!["result"]);
+        assert_eq!(live.rows, vec![vec![Value::Integer(1)]]);
     }
 }

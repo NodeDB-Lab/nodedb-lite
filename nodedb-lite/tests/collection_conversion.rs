@@ -84,3 +84,71 @@ async fn a_converted_collection_stays_text_searchable() {
     let ids: Vec<String> = hits.into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec!["n1"]);
 }
+
+/// The hits for query `{1: 1.0}` in `notes.terms`.
+async fn sparse_hits(db: &NodeDbLite<PagedbStorageMem>) -> Vec<(String, f32)> {
+    db.sparse_search("notes", "terms", &[(1, 1.0)], 10)
+        .await
+        .expect("sparse_search")
+}
+
+#[tokio::test]
+async fn sparse_entries_follow_the_rows_through_each_conversion() {
+    let db = open_test_db().await;
+    sql(&db, "CREATE COLLECTION notes").await;
+    sql(
+        &db,
+        "INSERT INTO notes (id, terms) VALUES ('n1', '{1: 2.0}')",
+    )
+    .await;
+    db.sparse_insert("notes", "terms", "ghost", &[(1, 9.0)])
+        .await
+        .expect("explicit entry of an id with no row");
+
+    sql(
+        &db,
+        "CONVERT COLLECTION notes TO strict (id TEXT NOT NULL PRIMARY KEY, terms TEXT)",
+    )
+    .await;
+    // The index keys a strict row by its storage identity. A sparse search
+    // answers the row's primary-key id, as a text search does.
+    assert_eq!(
+        sparse_hits(&db).await,
+        vec![("n1".to_string(), 2.0)],
+        "the strict row answers its primary-key id, and the explicit entry left"
+    );
+    // A strict write of the row replaces the converted entry only when both
+    // use the same stored key. With a different key, two entries remain.
+    sql(&db, "UPDATE notes SET terms = '{1: 5.0}' WHERE id = 'n1'").await;
+    assert_eq!(
+        sparse_hits(&db).await,
+        vec![("n1".to_string(), 5.0)],
+        "the strict write replaced the converted entry"
+    );
+
+    sql(&db, "CONVERT COLLECTION notes TO document").await;
+    let hits = sparse_hits(&db).await;
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_ne!(hits[0].0, "n1", "the document has a new id");
+    assert_eq!(hits[0].1, 5.0);
+    assert!(
+        db.document_get("notes", &hits[0].0)
+            .await
+            .expect("document_get")
+            .is_some(),
+        "the entry names the converted document"
+    );
+
+    sql(
+        &db,
+        "CONVERT COLLECTION notes TO columnar (id TEXT NOT NULL PRIMARY KEY, terms TEXT)",
+    )
+    .await;
+    let columnar = sparse_hits(&db).await;
+    assert_eq!(columnar.len(), 1, "{columnar:?}");
+    assert_eq!(
+        columnar,
+        vec![("n1".to_string(), 5.0)],
+        "the columnar row answers its primary-key id"
+    );
+}

@@ -59,11 +59,12 @@ pub fn coerce_sql_value(v: &SqlValue, col_type: &ColumnType) -> Result<Value, Li
             other => sql_value_to_value(other),
         },
         ColumnType::String => match v {
-            SqlValue::String(s) => Ok(Value::String(s.clone())),
+            // A typed UUID lands in a text column as its canonical text.
+            SqlValue::String(s) | SqlValue::Uuid(s) => Ok(Value::String(s.clone())),
             other => sql_value_to_value(other),
         },
         ColumnType::Uuid => match v {
-            SqlValue::String(s) => Ok(Value::Uuid(s.clone())),
+            SqlValue::String(s) | SqlValue::Uuid(s) => Ok(Value::Uuid(s.clone())),
             other => sql_value_to_value(other),
         },
         ColumnType::Bool => match v {
@@ -73,7 +74,12 @@ pub fn coerce_sql_value(v: &SqlValue, col_type: &ColumnType) -> Result<Value, Li
         ColumnType::Decimal(_) => match v {
             SqlValue::Decimal(d) => Ok(Value::Decimal(*d)),
             SqlValue::Int(i) => Ok(Value::Decimal(rust_decimal::Decimal::from(*i))),
-            SqlValue::String(s) => Ok(Value::String(s.clone())),
+            // Decimal text lands as the typed decimal it spells, scale kept.
+            // Text that spells no decimal passes on, and the engine refuses
+            // it naming the column.
+            SqlValue::String(s) => Ok(parse_decimal_text(s)
+                .map(Value::Decimal)
+                .unwrap_or_else(|| Value::String(s.clone()))),
             other => sql_value_to_value(other),
         },
         ColumnType::Bytes
@@ -91,26 +97,45 @@ pub fn coerce_sql_value(v: &SqlValue, col_type: &ColumnType) -> Result<Value, Li
     }
 }
 
+/// The decimal `text` spells, in plain or scientific notation. `None` for
+/// text that spells no decimal.
+fn parse_decimal_text(text: &str) -> Option<rust_decimal::Decimal> {
+    let text = text.trim();
+    text.parse::<rust_decimal::Decimal>()
+        .or_else(|_| rust_decimal::Decimal::from_scientific(text))
+        .ok()
+}
+
 /// Coerce an evaluated `Value` to the target column type by the rules
 /// [`coerce_sql_value`] applies to a literal of the same value.
 ///
-/// A value no SQL literal spells (an array, object, vector, geometry, or
-/// identifier type) passes through. The strict engine checks it against the
-/// column type.
+/// A value no scalar SQL literal spells (an array, object, vector, geometry,
+/// or ULID) passes through. The strict engine checks it against the column
+/// type.
 pub fn coerce_value(v: Value, col_type: &ColumnType) -> Result<Value, LiteError> {
-    let literal = match &v {
-        Value::Null => return Ok(Value::Null),
+    match value_literal(&v) {
+        Some(literal) => coerce_sql_value(&literal, col_type),
+        None => Ok(v),
+    }
+}
+
+/// The SQL literal that spells `value`. `None` for a value no scalar SQL
+/// literal spells: an array, object, vector, geometry, or ULID.
+pub(super) fn value_literal(value: &Value) -> Option<SqlValue> {
+    Some(match value {
+        Value::Null => SqlValue::Null,
         Value::Integer(i) => SqlValue::Int(*i),
         Value::Float(f) => SqlValue::Float(*f),
         Value::Decimal(d) => SqlValue::Decimal(*d),
         Value::String(s) => SqlValue::String(s.clone()),
         Value::Bool(b) => SqlValue::Bool(*b),
         Value::Bytes(b) => SqlValue::Bytes(b.clone()),
+        Value::Uuid(u) => SqlValue::Uuid(u.clone()),
+        Value::Duration(d) => SqlValue::Duration(*d),
         Value::NaiveDateTime(at) => SqlValue::Timestamp(*at),
         Value::DateTime(at) => SqlValue::Timestamptz(*at),
-        _ => return Ok(v),
-    };
-    coerce_sql_value(&literal, col_type)
+        _ => return None,
+    })
 }
 
 /// The instant a literal denotes under a timestamp column, mirroring the
@@ -144,20 +169,29 @@ fn coerce_instant(v: &SqlValue, col_type: &ColumnType) -> Result<NdbDateTime, Li
         SqlValue::Null => Err(refused("NULL".to_string())),
         SqlValue::Bool(b) => Err(refused(b.to_string())),
         SqlValue::Bytes(_) => Err(refused("a byte string".to_string())),
+        SqlValue::Uuid(u) => Err(refused(format!("UUID '{u}'"))),
         SqlValue::Array(_) => Err(refused("an array".to_string())),
+        SqlValue::Object(_) => Err(refused("an object".to_string())),
+        SqlValue::Geometry(_) => Err(refused("a geometry".to_string())),
+        SqlValue::Duration(d) => Err(refused(format!("the duration {d}"))),
     }
 }
 
 /// Render a `SqlValue` as the textual primary-key form used by `parse_pk_value`.
 pub fn sql_value_to_string(v: &SqlValue) -> String {
     match v {
-        SqlValue::String(s) => s.clone(),
+        SqlValue::String(s) | SqlValue::Uuid(s) => s.clone(),
         SqlValue::Int(i) => i.to_string(),
         SqlValue::Float(f) => f.to_string(),
         SqlValue::Bool(b) => b.to_string(),
         SqlValue::Decimal(d) => d.to_string(),
         SqlValue::Timestamp(at) | SqlValue::Timestamptz(at) => at.to_iso8601(),
-        SqlValue::Null | SqlValue::Bytes(_) | SqlValue::Array(_) => String::new(),
+        SqlValue::Null | SqlValue::Bytes(_) | SqlValue::Array(_) | SqlValue::Object(_) => {
+            String::new()
+        }
+        // GeoJSON text, with a `crs` member for a non-WGS 84 SRID.
+        SqlValue::Geometry(g) => nodedb_types::geometry::geojson_tree(g).to_string(),
+        SqlValue::Duration(d) => d.to_string(),
     }
 }
 
@@ -253,6 +287,17 @@ mod tests {
         assert_eq!(
             coerce_sql_value(&SqlValue::Int(7), &ColumnType::Decimal(None)).expect("coerce"),
             Value::Decimal(rust_decimal::Decimal::from(7))
+        );
+        let text = coerce_sql_value(&SqlValue::String("1.50".into()), &ColumnType::Decimal(None))
+            .expect("coerce");
+        assert!(
+            matches!(&text, Value::Decimal(d) if d.to_string() == "1.50"),
+            "{text:?}"
+        );
+        assert_eq!(
+            coerce_sql_value(&SqlValue::String("abc".into()), &ColumnType::Decimal(None))
+                .expect("coerce"),
+            Value::String("abc".into())
         );
     }
 

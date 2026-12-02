@@ -145,7 +145,7 @@ async fn columnar_insert_and_flush() {
 
     // Verify row count after flush.
     let columnar = db.columnar_engine();
-    assert_eq!(columnar.row_count("metrics"), 10);
+    assert_eq!(columnar.row_count("metrics").expect("row count"), 10);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -182,16 +182,21 @@ async fn columnar_delete_bitmap_persists() {
         .unwrap();
 
     // Delete a row — marks in delete bitmap.
-    {
-        let columnar = db.columnar_engine();
-        let deleted = columnar.delete("items", &Value::Integer(2)).unwrap();
-        assert!(deleted);
-    }
+    let deleted = db
+        .columnar_delete("items", &Value::Integer(2))
+        .await
+        .unwrap();
+    assert!(deleted);
+    let again = db
+        .columnar_delete("items", &Value::Integer(2))
+        .await
+        .unwrap();
+    assert!(!again, "a deleted row has no current row to end");
 
     // Verify the delete was tracked.
     let columnar = db.columnar_engine();
     // Row count includes the deleted row in the segment but the bitmap marks it.
-    assert_eq!(columnar.row_count("items"), 5); // Segment still has 5 rows.
+    assert_eq!(columnar.row_count("items").expect("row count"), 5); // Segment still has 5 rows.
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -228,11 +233,12 @@ async fn compaction_produces_valid_segment() {
         .unwrap();
 
     // Delete 50% of rows to trigger compaction threshold.
-    {
-        let columnar = db.columnar_engine();
-        for i in 0..10 {
-            columnar.delete("orders", &Value::Integer(i)).unwrap();
-        }
+    for i in 0..10 {
+        assert!(
+            db.columnar_delete("orders", &Value::Integer(i))
+                .await
+                .unwrap()
+        );
     }
 
     // Run compaction.
@@ -246,7 +252,7 @@ async fn compaction_produces_valid_segment() {
     // Verify the compacted segment has the right number of live rows.
     let columnar = db.columnar_engine();
     // After compaction, the segment should have 10 live rows.
-    assert_eq!(columnar.row_count("orders"), 10);
+    assert_eq!(columnar.row_count("orders").expect("row count"), 10);
 }
 
 // ═══════════════════════════════════════════════════════════════════════

@@ -51,6 +51,19 @@ async fn record_applied<S: StorageEngine>(db: &NodeDbLite<S>, array: &str, hlc: 
     }
 }
 
+/// Hold the catch-up high-water mark of `array`: an op from Origin for it
+/// did not apply. No later op moves the mark past it, so a catch-up that
+/// begins later asks Origin for it again. An error is logged.
+fn hold_skipped<S: StorageEngine>(db: &NodeDbLite<S>, array: &str) {
+    if let Err(e) = db.array_inbound.catchup_tracker().hold_mark(array) {
+        tracing::warn!(
+            array = %array,
+            error = %e,
+            "SyncDelegate: failed to hold the array catch-up high-water mark"
+        );
+    }
+}
+
 /// Persist the catch-up flag for `array`, so the next session asks for a
 /// snapshot. A storage error is logged.
 async fn flag_for_snapshot<S: StorageEngine>(db: &NodeDbLite<S>, array: &str) {
@@ -68,10 +81,25 @@ async fn flag_for_snapshot<S: StorageEngine>(db: &NodeDbLite<S>, array: &str) {
     }
 }
 
+/// Whether a read-only database refuses an inbound array message. The
+/// handlers report no error channel, so the refusal is logged.
+pub(super) fn refuses_inbound<S: StorageEngine>(db: &NodeDbLite<S>, operation: &str) -> bool {
+    match db.require_writable(operation) {
+        Ok(()) => false,
+        Err(error) => {
+            tracing::warn!(%error, "SyncDelegate: inbound array message refused");
+            true
+        }
+    }
+}
+
 pub(super) async fn handle_array_delta_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArrayDeltaMsg,
 ) -> Option<ArrayAckMsg> {
+    if refuses_inbound(db, "handle_array_delta") {
+        return None;
+    }
     let op = match op_codec::decode_op(&msg.op_payload) {
         Ok(op) => op,
         Err(e) => {
@@ -80,6 +108,7 @@ pub(super) async fn handle_array_delta_impl<S: StorageEngine>(
                 error = %e,
                 "SyncDelegate::handle_array_delta: decode failed"
             );
+            hold_skipped(db, &msg.array);
             return None;
         }
     };
@@ -94,13 +123,17 @@ pub(super) async fn handle_array_delta_impl<S: StorageEngine>(
             record_applied(db, &msg.array, op_hlc).await;
             None
         }
-        Ok(_) => None,
+        Ok(_) => {
+            hold_skipped(db, &msg.array);
+            None
+        }
         Err(e) => {
             tracing::warn!(
                 array = %msg.array,
                 error = %e,
                 "SyncDelegate::handle_array_delta: apply failed"
             );
+            hold_skipped(db, &msg.array);
             None
         }
     }
@@ -110,6 +143,9 @@ pub(super) async fn handle_array_delta_batch_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArrayDeltaBatchMsg,
 ) -> Option<ArrayAckMsg> {
+    if refuses_inbound(db, "handle_array_delta_batch") {
+        return None;
+    }
     let mut hlcs = Vec::with_capacity(msg.op_payloads.len());
     for payload in &msg.op_payloads {
         match op_codec::decode_op(payload) {
@@ -122,6 +158,7 @@ pub(super) async fn handle_array_delta_batch_impl<S: StorageEngine>(
                     error = %e,
                     "SyncDelegate::handle_array_delta_batch: decode failed; batch not applied"
                 );
+                hold_skipped(db, &msg.array);
                 return None;
             }
         }
@@ -135,6 +172,7 @@ pub(super) async fn handle_array_delta_batch_impl<S: StorageEngine>(
                 error = %e,
                 "SyncDelegate::handle_array_delta_batch: apply failed"
             );
+            hold_skipped(db, &msg.array);
             return None;
         }
     };
@@ -162,6 +200,10 @@ pub(super) async fn handle_array_delta_batch_impl<S: StorageEngine>(
     if let Some(hlc) = contiguous_seen {
         record_applied(db, &msg.array, hlc).await;
     }
+    // The mark stops before the first op that did not apply.
+    if gap {
+        hold_skipped(db, &msg.array);
+    }
     latest_applied.map(|hlc| applied_ack(db, &msg.array, hlc))
 }
 
@@ -169,6 +211,9 @@ pub(super) async fn handle_array_reject_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArrayRejectMsg,
 ) -> Option<ArrayCatchupRequestMsg> {
+    if refuses_inbound(db, "handle_array_reject") {
+        return None;
+    }
     if let Err(e) = db.array_inbound.handle_reject(msg).await {
         tracing::warn!(
             array = %msg.array,
@@ -184,6 +229,9 @@ pub(super) async fn handle_array_snapshot_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArraySnapshotMsg,
 ) {
+    if refuses_inbound(db, "handle_array_snapshot") {
+        return;
+    }
     if let Err(e) = db.array_inbound.handle_snapshot_header(msg) {
         tracing::warn!(
             array = %msg.array,
@@ -198,6 +246,9 @@ pub(super) async fn handle_array_snapshot_chunk_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
     msg: &ArraySnapshotChunkMsg,
 ) -> Option<ArrayAckMsg> {
+    if refuses_inbound(db, "handle_array_snapshot_chunk") {
+        return None;
+    }
     match db.array_inbound.handle_snapshot_chunk(msg) {
         Ok(InboundOutcome::SnapshotApplied { ops_applied }) => {
             let snapshot_hlc = Hlc::from_bytes(&msg.snapshot_hlc_bytes);
@@ -237,6 +288,18 @@ pub(super) fn begin_array_catchup_impl<S: StorageEngine>(
         tracing::warn!(
             error = %e,
             "SyncDelegate::begin_array_catchup: failed; no catch-up this session"
+        );
+        Vec::new()
+    })
+}
+
+pub(super) fn hold_array_catchup_impl<S: StorageEngine>(
+    db: &NodeDbLite<S>,
+) -> Vec<ArrayCatchupRequestMsg> {
+    db.array_inbound.hold_catchup().unwrap_or_else(|e| {
+        tracing::warn!(
+            error = %e,
+            "SyncDelegate::hold_array_catchup: failed; no catch-up for the skipped frame"
         );
         Vec::new()
     })

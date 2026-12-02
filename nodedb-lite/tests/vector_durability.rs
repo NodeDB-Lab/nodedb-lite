@@ -278,11 +278,9 @@ async fn deleted_vector_does_not_resurrect_on_rebuild() {
     );
 }
 
-/// A database whose durable vector rows use the earlier `v:<index>:<id>`
-/// key layout opens with those rows rewritten to the current layout, and
-/// its vectors stay searchable across further reopens.
+/// Ambiguous saved identities cannot identify their collection and field.
 #[tokio::test]
-async fn earlier_row_layout_is_rewritten_on_open() {
+async fn ambiguous_vector_keys_preserve_records_on_open() {
     use nodedb_lite::{Encryption, PagedbStorageDefault, StorageEngine};
     use nodedb_types::Namespace;
 
@@ -290,39 +288,43 @@ async fn earlier_row_layout_is_rewritten_on_open() {
     let path = dir.path();
     let vector: [f32; 2] = [0.6, 0.8];
     let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
-
-    {
-        let storage = PagedbStorageDefault::open(path, Encryption::Plaintext)
-            .await
-            .unwrap();
-        storage
-            .put(Namespace::Vector, b"v:legacy:a", &bytes)
-            .await
-            .unwrap();
-        let db = NodeDbLite::open(storage).await.unwrap();
-        let hits = db
-            .vector_search("legacy", &vector, 5, None, None)
-            .await
-            .unwrap();
-        assert_eq!(hits.first().map(|h| h.id.as_str()), Some("a"));
-        db.shutdown().await;
-    }
-
     let storage = PagedbStorageDefault::open(path, Encryption::Plaintext)
         .await
         .unwrap();
-    assert!(
-        storage
-            .scan_prefix(Namespace::Vector, b"v:")
-            .await
-            .unwrap()
-            .is_empty(),
-        "no row keeps the earlier layout"
-    );
-    let db = NodeDbLite::open(storage).await.unwrap();
-    let hits = db
-        .vector_search("legacy", &vector, 5, None, None)
+    storage
+        .put(Namespace::Vector, b"v:legacy:a", &bytes)
         .await
         .unwrap();
-    assert_eq!(hits.first().map(|h| h.id.as_str()), Some("a"));
+    storage
+        .put(Namespace::Meta, b"retained", b"metadata evidence")
+        .await
+        .unwrap();
+    let before_vectors = storage.scan_prefix(Namespace::Vector, b"").await.unwrap();
+    let before_meta = storage.scan_prefix(Namespace::Meta, b"").await.unwrap();
+    let error = match NodeDbLite::open(storage.clone()).await {
+        Ok(_) => panic!("ambiguous vector identity must fail open"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("export"), "{error}");
+    assert_eq!(
+        storage.scan_prefix(Namespace::Vector, b"").await.unwrap(),
+        before_vectors
+    );
+    assert_eq!(
+        storage.scan_prefix(Namespace::Meta, b"").await.unwrap(),
+        before_meta
+    );
+    drop(storage);
+
+    let reopened = PagedbStorageDefault::open(path, Encryption::Plaintext)
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.scan_prefix(Namespace::Vector, b"").await.unwrap(),
+        before_vectors
+    );
+    assert_eq!(
+        reopened.scan_prefix(Namespace::Meta, b"").await.unwrap(),
+        before_meta
+    );
 }

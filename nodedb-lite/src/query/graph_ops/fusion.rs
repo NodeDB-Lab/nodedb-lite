@@ -8,7 +8,7 @@
 //! - Two-source (vector + graph expansion): `bm25_query` is `None`.
 //! - Degenerate (pure vector top-k): `expansion_depth == 0` and no BM25.
 
-use std::collections::HashMap;
+use crate::engine::vector::VectorIndexKey;
 use std::sync::{Arc, Mutex};
 
 use nodedb_graph::traversal::DEFAULT_MAX_VISITED;
@@ -21,6 +21,7 @@ use nodedb_types::value::Value;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::search::{TextSearchRequest, run_text_search};
 use crate::engine::fts::state::FtsState;
+use crate::engine::graph::published::{CsrMap, csr_view_for_collection};
 use crate::engine::vector::VectorState;
 use crate::engine::vector::search::{
     AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search,
@@ -43,19 +44,57 @@ pub struct RagFusionSpec<'a> {
     pub bm25_field: Option<&'a str>,
 }
 
+enum FusionCsrSource<'a> {
+    Live(&'a CsrMap),
+    Overlay(Option<Arc<CsrIndex>>),
+}
+
 /// Execute a `GraphOp::RagFusion` against the Lite engine state.
-///
-/// Steps:
-/// 1. ANN vector search for `vector_top_k` candidates.
-/// 2. Optional BM25 text search if `bm25_query` is set.
-/// 3. BFS graph expansion from vector-result nodes up to `expansion_depth` hops.
-/// 4. RRF merge of all active rankings.
-/// 5. Truncate to `final_top_k`.
 pub async fn rag_fusion<S: StorageEngine>(
     vector_state: &Arc<VectorState<S>>,
     crdt: &Arc<Mutex<CrdtEngine>>,
     fts_state: &Arc<FtsState>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+    csr_map: &CsrMap,
+    collection: &str,
+    spec: RagFusionSpec<'_>,
+) -> Result<QueryResult, LiteError> {
+    rag_fusion_with(
+        vector_state,
+        crdt,
+        fts_state,
+        FusionCsrSource::Live(csr_map),
+        collection,
+        spec,
+    )
+    .await
+}
+
+/// Execute `GraphOp::RagFusion` using a resolved overlay CSR index (for
+/// transaction block reads).
+pub(crate) async fn rag_fusion_overlay<S: StorageEngine>(
+    vector_state: &Arc<VectorState<S>>,
+    crdt: &Arc<Mutex<CrdtEngine>>,
+    fts_state: &Arc<FtsState>,
+    csr: Option<Arc<CsrIndex>>,
+    collection: &str,
+    spec: RagFusionSpec<'_>,
+) -> Result<QueryResult, LiteError> {
+    rag_fusion_with(
+        vector_state,
+        crdt,
+        fts_state,
+        FusionCsrSource::Overlay(csr),
+        collection,
+        spec,
+    )
+    .await
+}
+
+async fn rag_fusion_with<S: StorageEngine>(
+    vector_state: &Arc<VectorState<S>>,
+    crdt: &Arc<Mutex<CrdtEngine>>,
+    fts_state: &Arc<FtsState>,
+    csr_source: FusionCsrSource<'_>,
     collection: &str,
     spec: RagFusionSpec<'_>,
 ) -> Result<QueryResult, LiteError> {
@@ -85,11 +124,7 @@ pub async fn rag_fusion<S: StorageEngine>(
         .await;
     }
 
-    let index_key = if vector_field.is_empty() {
-        collection.to_string()
-    } else {
-        format!("{collection}:{vector_field}")
-    };
+    let index_key = VectorIndexKey::new(collection, vector_field);
 
     // Step 1: ANN vector search.
     let vector_results = run_vector_search(
@@ -151,10 +186,12 @@ pub async fn rag_fusion<S: StorageEngine>(
 
     // Step 3: BFS graph expansion from vector-result node IDs.
     let expansion_ranked: Vec<RankedResult> = if expansion_depth > 0 {
-        let map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let csr_opt = map.get(collection);
+        let csr_opt = match csr_source {
+            FusionCsrSource::Live(csr_map) => csr_view_for_collection(csr_map, collection)?,
+            FusionCsrSource::Overlay(csr) => csr,
+        };
 
-        if let Some(csr) = csr_opt {
+        if let Some(csr) = csr_opt.as_deref() {
             let starts: Vec<&str> = vector_results.iter().map(|r| r.id.as_str()).collect();
             let max_vis = expansion_depth
                 .saturating_mul(vector_top_k)
@@ -240,11 +277,7 @@ async fn pure_vector_path<S: StorageEngine>(
     query_vector: &[f32],
     final_top_k: usize,
 ) -> Result<QueryResult, LiteError> {
-    let index_key = if vector_field.is_empty() {
-        collection.to_string()
-    } else {
-        format!("{collection}:{vector_field}")
-    };
+    let index_key = VectorIndexKey::new(collection, vector_field);
 
     let results = run_vector_search(
         vector_state,
@@ -276,217 +309,5 @@ async fn pure_vector_path<S: StorageEngine>(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use nodedb_graph::Direction;
-
-    use super::RagFusionSpec;
-
-    use crate::PagedbStorageMem;
-    use crate::engine::array::ArrayEngineState;
-    use crate::engine::columnar::ColumnarEngine;
-    use crate::engine::crdt::CrdtEngine;
-    use crate::engine::fts::FtsState;
-    use crate::engine::htap::HtapBridge;
-    use crate::engine::strict::StrictEngine;
-    use crate::engine::vector::VectorState;
-    use crate::error::LiteError;
-    use crate::query::engine::{LiteQueryEngine, LiteQueryEngineParams};
-
-    async fn make_engine() -> LiteQueryEngine<PagedbStorageMem> {
-        let storage = Arc::new(
-            PagedbStorageMem::open_in_memory()
-                .await
-                .expect("in-memory pagedb"),
-        );
-        let governor = crate::query::engine::test_governor();
-        let crdt = Arc::new(Mutex::new(CrdtEngine::new(1).expect("CrdtEngine init")));
-        let strict = Arc::new(StrictEngine::new(Arc::clone(&storage)));
-        let columnar = Arc::new(ColumnarEngine::new(
-            Arc::clone(&storage),
-            crate::query::engine::test_scoped_memory(&governor, nodedb_mem::EngineId::Columnar),
-        ));
-        let htap = Arc::new(HtapBridge::new());
-        let timeseries = Arc::new(Mutex::new(
-            crate::engine::timeseries::engine::TimeseriesEngine::new(),
-        ));
-        let vector_state = Arc::new(VectorState::new(
-            Arc::clone(&storage),
-            100,
-            crate::query::engine::test_scoped_memory(&governor, nodedb_mem::EngineId::Vector),
-        ));
-        let array_state = Arc::new(tokio::sync::Mutex::new(
-            ArrayEngineState::open(&storage)
-                .await
-                .expect("ArrayEngineState::open"),
-        ));
-        let fts_state = Arc::new(FtsState::new(Arc::clone(&governor)));
-        let spatial = Arc::new(Mutex::new(
-            crate::engine::spatial::SpatialIndexManager::new(
-                crate::query::engine::test_scoped_memory(&governor, nodedb_mem::EngineId::Spatial),
-            ),
-        ));
-        LiteQueryEngine::new(LiteQueryEngineParams {
-            crdt,
-            strict,
-            columnar,
-            htap,
-            storage,
-            timeseries,
-            vector_state,
-            array_state,
-            fts_state,
-            sparse_state: Arc::new(crate::engine::sparse_vector::SparseVectorState::new()),
-            spatial,
-            csr: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            governor,
-            kv_local: crate::query::engine::test_kv_local(),
-        })
-    }
-
-    /// Pure vector degenerate path: expansion_depth=0, no BM25.
-    /// With an empty HNSW index the result set is empty — no panic.
-    #[tokio::test]
-    async fn rag_fusion_pure_vector_empty_index() {
-        let engine = make_engine().await;
-        let result = super::rag_fusion(
-            &engine.vector_state,
-            &engine.crdt,
-            &engine.fts_state,
-            &engine.csr,
-            "col",
-            RagFusionSpec {
-                query_vector: &[1.0_f32, 0.0, 0.0, 0.0],
-                vector_field: "",
-                vector_top_k: 5,
-                edge_label: None,
-                direction: Direction::Out,
-                expansion_depth: 0,
-                final_top_k: 5,
-                rrf_k: (60.0, 60.0),
-                rrf_k_triple: None,
-                bm25_query: None,
-                bm25_field: None,
-            },
-        )
-        .await
-        .expect("pure vector path must not error on empty index");
-        assert!(result.rows.is_empty());
-        assert_eq!(result.columns[0], "surrogate");
-    }
-
-    /// Two-source fusion (vector + graph): empty graph gives vector-only result.
-    #[tokio::test]
-    async fn rag_fusion_two_source_empty_graph() {
-        let engine = make_engine().await;
-        let result = super::rag_fusion(
-            &engine.vector_state,
-            &engine.crdt,
-            &engine.fts_state,
-            &engine.csr,
-            "col",
-            RagFusionSpec {
-                query_vector: &[1.0_f32, 0.0, 0.0, 0.0],
-                vector_field: "",
-                vector_top_k: 5,
-                edge_label: Some("KNOWS"),
-                direction: Direction::Out,
-                expansion_depth: 2,
-                final_top_k: 5,
-                rrf_k: (60.0, 60.0),
-                rrf_k_triple: None,
-                bm25_query: None,
-                bm25_field: None,
-            },
-        )
-        .await
-        .expect("two-source path must not error");
-        // No vectors inserted — empty result.
-        assert!(result.rows.is_empty());
-    }
-
-    /// Three-source fusion: bm25_query set, returns columns correctly.
-    #[tokio::test]
-    async fn rag_fusion_three_source_returns_correct_columns() {
-        let engine = make_engine().await;
-        engine
-            .fts_state
-            .manager
-            .lock()
-            .expect("fts lock")
-            .index_field("col", "content", "d1", "retrieval augmented generation")
-            .expect("index update must succeed");
-        let result = super::rag_fusion(
-            &engine.vector_state,
-            &engine.crdt,
-            &engine.fts_state,
-            &engine.csr,
-            "col",
-            RagFusionSpec {
-                query_vector: &[1.0_f32, 0.0, 0.0, 0.0],
-                vector_field: "",
-                vector_top_k: 5,
-                edge_label: Some("KNOWS"),
-                direction: Direction::Out,
-                expansion_depth: 2,
-                final_top_k: 5,
-                rrf_k: (60.0, 60.0),
-                rrf_k_triple: Some((60.0, 60.0, 60.0)),
-                bm25_query: Some("what is retrieval"),
-                bm25_field: Some("content"),
-            },
-        )
-        .await
-        .expect("three-source path must not error");
-        assert_eq!(result.columns[0], "surrogate");
-        assert_eq!(result.columns[1], "score");
-    }
-
-    /// Three-source fusion names a text field no document holds while
-    /// another field is indexed: the search fails instead of fusing an empty
-    /// text leg.
-    #[tokio::test]
-    async fn rag_fusion_on_an_unindexed_text_field_is_an_error() {
-        let engine = make_engine().await;
-        engine
-            .fts_state
-            .manager
-            .lock()
-            .expect("fts lock")
-            .index_field("col", "title", "d1", "retrieval augmented generation")
-            .expect("index update must succeed");
-        let err = super::rag_fusion(
-            &engine.vector_state,
-            &engine.crdt,
-            &engine.fts_state,
-            &engine.csr,
-            "col",
-            RagFusionSpec {
-                query_vector: &[1.0_f32, 0.0, 0.0, 0.0],
-                vector_field: "",
-                vector_top_k: 5,
-                edge_label: Some("KNOWS"),
-                direction: Direction::Out,
-                expansion_depth: 2,
-                final_top_k: 5,
-                rrf_k: (60.0, 60.0),
-                rrf_k_triple: Some((60.0, 60.0, 60.0)),
-                bm25_query: Some("what is retrieval"),
-                bm25_field: Some("content"),
-            },
-        )
-        .await
-        .expect_err("an unindexed text field must fail the fusion");
-        assert!(matches!(err, LiteError::TextIndexMissing { .. }), "{err:?}");
-    }
-
-    /// RRF scoring logic: rank-0 score > rank-1 score for default k=60.
-    #[test]
-    fn rrf_k60_rank0_beats_rank1() {
-        let k = 60.0_f64;
-        let rank0 = 1.0 / (k + 0.0 + 1.0);
-        let rank1 = 1.0 / (k + 1.0 + 1.0);
-        assert!(rank0 > rank1, "rank-0 must beat rank-1 in RRF");
-    }
-}
+#[path = "fusion_tests.rs"]
+mod tests;

@@ -15,6 +15,7 @@
 //! Only compiled on non-WASM targets.  WASM stays on the KV blob path.
 
 use crate::error::LiteError;
+use crate::storage::pinned_read::PinnedRead;
 
 /// Extension trait: write, open, delete, and list FTS posting segments backed
 /// by pagedb encrypted segment files.
@@ -43,6 +44,16 @@ pub trait FtsSegmentExt: Send + Sync {
     ///
     /// Returns `None` if no segment exists under `fts/seg/{index_key}`.
     async fn open_fts_segment(&self, index_key: &str) -> Result<Option<Box<[u8]>>, LiteError>;
+
+    /// Open an FTS posting segment through `pin`.
+    async fn open_fts_segment_in(
+        &self,
+        pin: &PinnedRead,
+        index_key: &str,
+    ) -> Result<Option<Box<[u8]>>, LiteError> {
+        pin.require_unpinned()?;
+        self.open_fts_segment(index_key).await
+    }
 
     /// Delete the FTS posting segment for `index_key`.
     ///

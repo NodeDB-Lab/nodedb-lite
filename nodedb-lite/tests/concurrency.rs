@@ -57,8 +57,10 @@ async fn concurrent_columnar_scan_and_delete() {
     let db_del = Arc::clone(&db);
     let delete_task = tokio::spawn(async move {
         for i in 0..10 {
-            let columnar = db_del.columnar_engine();
-            let _ = columnar.delete("products", &Value::Integer(i));
+            db_del
+                .columnar_delete("products", &Value::Integer(i))
+                .await
+                .expect("delete product");
             tokio::task::yield_now().await;
         }
     });
@@ -67,7 +69,7 @@ async fn concurrent_columnar_scan_and_delete() {
     let scan_task = tokio::spawn(async move {
         // Scan should see a consistent snapshot — either pre-delete or post-delete.
         let columnar = db_scan.columnar_engine();
-        let count = columnar.row_count("products");
+        let count = columnar.row_count("products").expect("row count");
         // Count should be between 40 (all deletes done) and 50 (no deletes yet).
         assert!((40..=50).contains(&count), "unexpected count: {count}");
     });
@@ -106,11 +108,10 @@ async fn concurrent_scan_and_compaction() {
     db.columnar_engine().flush_collection("logs").await.unwrap();
 
     // Delete enough rows to trigger compaction (>20%).
-    {
-        let columnar = db.columnar_engine();
-        for i in 0..10 {
-            columnar.delete("logs", &Value::Integer(i)).unwrap();
-        }
+    for i in 0..10 {
+        db.columnar_delete("logs", &Value::Integer(i))
+            .await
+            .expect("delete log");
     }
 
     // Compact and scan concurrently.
@@ -125,7 +126,7 @@ async fn concurrent_scan_and_compaction() {
         // Yield to let compaction start.
         tokio::task::yield_now().await;
         let columnar = db_scan.columnar_engine();
-        let count = columnar.row_count("logs");
+        let count = columnar.row_count("logs").expect("row count");
         // After compaction: 20 rows. Before: 30 (with 10 deleted).
         assert!((20..=30).contains(&count), "unexpected count: {count}");
     });
@@ -192,7 +193,7 @@ async fn concurrent_insert_and_flush() {
 
     // Total should be 20 (flushed) + up to 10 (post-flush inserts).
     let columnar = db.columnar_engine();
-    let count = columnar.row_count("events");
+    let count = columnar.row_count("events").expect("row count");
     assert!(count >= 20, "at least flushed rows: {count}");
 }
 

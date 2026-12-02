@@ -115,10 +115,13 @@ pub(super) fn materialize_scan<'a, S: StorageEngine + 'a>(
     collection: &QualifiedCollection,
     cursor: &[u8],
     count: usize,
+    only_key: Option<&[u8]>,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     let col = collection.clone();
     let cur = cursor.to_vec();
+    let only = only_key.map(<[u8]>::to_vec);
     Ok(Box::pin(async move {
-        kv_ops::reads::kv_materialize_scan(engine, col.as_str(), &cur, count, None).await
+        kv_ops::reads::kv_materialize_scan(engine, col.as_str(), &cur, count, only.as_deref(), None)
+            .await
     }))
 }

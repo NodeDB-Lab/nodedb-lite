@@ -1,23 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::super::writes::point_update_admitted;
-use super::DocumentJoin;
-use super::UpdateValue;
-use super::source::{build_join_map, collect_ids, extract_field_str, fetch_document_value};
+use super::{DocumentJoin, JoinSource, UpdateValue, read_documents};
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::assignments::{joined_row, literal_updates, resolve_updates};
+use crate::query::document_ops::unit::{
+    self, DocumentMutation, DocumentTarget, DocumentWriteOptions,
+};
 use crate::query::engine::LiteQueryEngine;
+use crate::query::scan_filter_convert::decode_scan_filters;
 use crate::storage::engine::StorageEngine;
-use nodedb_types::result::QueryResult;
-use nodedb_types::value::Value;
-/// UpdateFromJoin: update target rows matched by an equi-join with a source collection.
-///
-/// Execution within one Lite (single-node) transaction:
-/// 1. Scan source collection and build a hash map keyed by `source_join_col`.
-/// 2. Scan target collection.
-/// 3. For each target row whose `target_join_col` value exists in the hash map,
-///    apply the `updates` assignments (merged document: target fields + source
-///    fields qualified as `<source_alias>.<field>`).
-/// 4. All writes go through `point_update` so CRDT vs strict routing is preserved.
+use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::{SystemTimeScope, Value, result::QueryResult};
+use std::collections::HashMap;
+
 pub async fn update_from_join<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     target_collection: &str,
@@ -36,6 +31,8 @@ pub async fn update_from_join<S: StorageEngine>(
             source_alias,
             target_join_col,
             source_join_col,
+            source_time: SystemTimeScope::Current,
+            target_time: SystemTimeScope::Current,
         },
         updates,
     )
@@ -44,62 +41,126 @@ pub async fn update_from_join<S: StorageEngine>(
 
 pub(crate) async fn update_from_join_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
+    permit: Option<&TextMutationPermit>,
     join: DocumentJoin<'_>,
     updates: &[(String, UpdateValue)],
 ) -> Result<QueryResult, LiteError> {
+    update_from_join_with_options(
+        engine,
+        permit,
+        join,
+        updates,
+        &[],
+        DocumentWriteOptions::local("UPDATE"),
+    )
+    .await
+}
+
+pub(crate) async fn update_from_join_with_options<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    join: DocumentJoin<'_>,
+    updates: &[(String, UpdateValue)],
+    target_filters: &[u8],
+    options: DocumentWriteOptions<'_>,
+) -> Result<QueryResult, LiteError> {
     if let Some(permit) = permit {
-        return update_from_join_admitted(engine, permit, join, updates).await;
+        return update_from_join_admitted(engine, permit, join, updates, target_filters, options)
+            .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
-    let result = update_from_join_admitted(engine, guard.permit(), join, updates).await;
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = update_from_join_admitted(
+        engine,
+        guard.permit(),
+        join,
+        updates,
+        target_filters,
+        options,
+    )
+    .await;
     guard.finish(result)
 }
 
-pub(crate) async fn update_from_join_admitted<S: StorageEngine>(
+async fn update_from_join_admitted<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: &crate::engine::fts::coordinator::TextMutationPermit,
+    permit: &TextMutationPermit,
     join: DocumentJoin<'_>,
     updates: &[(String, UpdateValue)],
+    target_filters: &[u8],
+    options: DocumentWriteOptions<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let DocumentJoin {
-        target_collection,
-        source_collection,
-        source_alias,
-        target_join_col,
-        source_join_col,
-    } = join;
-    // Step 1: build join map from source collection.
-    let source_map = build_join_map(engine, source_collection, source_join_col).await?;
+    engine
+        .refuse_assigned_generated(
+            join.target_collection,
+            updates.iter().map(|(name, _)| name.as_str()),
+        )
+        .await?;
+    let sources = read_documents(engine, join.source_collection, join.source_time).await?;
+    let targets = read_documents(engine, join.target_collection, join.target_time).await?;
+    let mutations = plan_join_rows(
+        engine,
+        JoinRows {
+            join,
+            targets: &targets,
+            sources: &sources
+                .into_iter()
+                .map(|(_, fields)| fields)
+                .collect::<Vec<_>>(),
+            updates,
+            target_filters,
+        },
+    )?;
+    unit::execute_admitted(engine, permit, join.target_collection, mutations, options).await
+}
 
-    // Step 2: scan target collection to find matching rows. Every post-image
-    // is resolved before the first write, so an assignment that fails leaves
-    // every row unchanged.
-    let target_ids = collect_ids(engine, target_collection).await?;
+pub(crate) struct JoinRows<'a> {
+    pub join: DocumentJoin<'a>,
+    pub targets: &'a [(DocumentTarget, HashMap<String, Value>)],
+    pub sources: &'a [HashMap<String, Value>],
+    pub updates: &'a [(String, UpdateValue)],
+    pub target_filters: &'a [u8],
+}
 
-    let mut planned: Vec<(&str, Vec<(String, UpdateValue)>)> = Vec::new();
-    for doc_id in &target_ids {
-        let target_val = fetch_document_value(engine, target_collection, doc_id).await?;
-        let Some(join_key) = extract_field_str(&target_val, target_join_col) else {
+pub(crate) fn plan_join_rows<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    request: JoinRows<'_>,
+) -> Result<Vec<DocumentMutation>, LiteError> {
+    let JoinRows {
+        join,
+        targets,
+        sources,
+        updates,
+        target_filters,
+    } = request;
+
+    let source_index = JoinSource::build(
+        "UPDATE ... FROM",
+        join.source_collection,
+        join.source_join_col,
+        sources,
+    )?;
+    let filters = decode_scan_filters(target_filters)?;
+    let crs = engine.crs_context();
+    let mut mutations = Vec::new();
+    for (id, target) in targets {
+        if !ScanFilter::all_match_value(&filters, &Value::Object(target.clone()), &crs)? {
+            continue;
+        }
+        let Some(source) = source_index
+            .probe(target.get(join.target_join_col))?
+            .and_then(|index| sources.get(index))
+        else {
             continue;
         };
-        let Some(source_val) = source_map.get(&join_key) else {
-            continue;
-        };
-        let row = Value::Object(joined_row(&target_val, source_val, source_alias));
-        planned.push((doc_id, literal_updates(resolve_updates(updates, &row)?)?));
+        let row = Value::Object(joined_row(target, source, join.source_alias));
+        let updates = literal_updates(resolve_updates(updates, &row, &crs)?)?;
+        mutations.push(DocumentMutation::Update {
+            id: id.clone(),
+            updates,
+            valid_time: Default::default(),
+        });
     }
-
-    for (doc_id, resolved) in &planned {
-        point_update_admitted(engine, permit, target_collection, doc_id, resolved).await?;
-    }
-
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: planned.len() as u64,
-        command: Some("UPDATE".into()),
-    })
+    Ok(mutations)
 }
 
 #[cfg(test)]
@@ -155,7 +216,7 @@ mod tests {
                 "joined".into(),
             ))?),
         )];
-        let guard = db.query_engine.fts_state.admit_mutation().await;
+        let guard = db.query_engine.fts_state.admit_mutation().await.unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             super::update_from_join_coordinated(
@@ -167,6 +228,8 @@ mod tests {
                     source_alias: "s",
                     target_join_col: "id",
                     source_join_col: "id",
+                    source_time: nodedb_types::SystemTimeScope::Current,
+                    target_time: nodedb_types::SystemTimeScope::Current,
                 },
                 &updates,
             ),

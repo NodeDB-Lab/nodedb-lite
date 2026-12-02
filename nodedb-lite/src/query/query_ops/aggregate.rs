@@ -6,47 +6,63 @@
 //! ORDER BY, and GROUPING SETS (ROLLUP/CUBE) expansion. Any other function
 //! is refused.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::AggregateSpec;
 use nodedb_physical::physical_plan::{PARAMETERIZED_AGGREGATE_FUNCTIONS, SortKeySpec};
 use nodedb_query::EvalError;
 use nodedb_query::expr::GroupKeySpec;
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_sql::planner::agg_naming::group_key_final_names;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
+use super::aggregate_group::{GroupMap, group_rows, read_field_ref};
 use super::aggregate_numeric::Numeric;
 
-// ─── Type aliases ─────────────────────────────────────────────────────────────
-
-type GroupMap = HashMap<String, (Vec<Value>, Vec<HashMap<String, Value>>)>;
-
 // ─── Public entry points ─────────────────────────────────────────────────────
+
+/// The plan parts of a full Aggregate. `filters` and `having` are encoded
+/// `ScanFilter` lists. An empty `grouping_sets` means one plain GROUP BY.
+#[derive(Clone, Copy)]
+pub struct AggregatePlan<'p> {
+    pub group_by: &'p [GroupKeySpec],
+    pub aggregates: &'p [AggregateSpec],
+    pub filters: &'p [u8],
+    pub having: &'p [u8],
+    pub sort_keys: &'p [SortKeySpec],
+    pub grouping_sets: &'p [Vec<u32>],
+}
 
 /// Execute a full Aggregate: apply filters, group, aggregate, HAVING, sort.
 pub fn execute_aggregate(
     rows: Vec<HashMap<String, Value>>,
-    group_by: &[GroupKeySpec],
-    aggregates: &[AggregateSpec],
-    filters: &[u8],
-    having: &[u8],
-    sort_keys: &[SortKeySpec],
-    grouping_sets: &[Vec<u32>],
+    plan: AggregatePlan<'_>,
+    crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
+    let AggregatePlan {
+        group_by,
+        aggregates,
+        filters,
+        having,
+        sort_keys,
+        grouping_sets,
+    } = plan;
     let scan_filters = decode_filters(filters)?;
     let having_filters = decode_filters(having)?;
 
-    let filtered = retain_matching(rows, &scan_filters)?;
+    let filtered = retain_matching(rows, &scan_filters, crs)?;
 
     if grouping_sets.is_empty() {
         // Plain GROUP BY — single grouping set containing all group_by columns.
-        let grouped = group_rows(&filtered, group_by)?;
-        let mut result_rows = compute_aggregate_groups(grouped, group_by, aggregates)?;
-        apply_having(&mut result_rows, &having_filters, group_by, aggregates)?;
-        apply_sort(&mut result_rows, sort_keys, group_by, aggregates);
+        let grouped = group_rows(&filtered, group_by, crs)?;
+        let mut result_rows = compute_aggregate_groups(grouped, aggregates, crs)?;
+        apply_having(&mut result_rows, &having_filters, group_by, aggregates, crs)?;
+        apply_sort(&mut result_rows, sort_keys, group_by, aggregates, crs)?;
         let columns = make_columns(group_by, aggregates);
         Ok(QueryResult {
             columns,
@@ -62,8 +78,8 @@ pub fn execute_aggregate(
                 .iter()
                 .filter_map(|&i| group_by.get(i as usize).cloned())
                 .collect();
-            let grouped = group_rows(&filtered, &subset)?;
-            let mut set_rows = compute_aggregate_groups(grouped, &subset, aggregates)?;
+            let grouped = group_rows(&filtered, &subset, crs)?;
+            let mut set_rows = compute_aggregate_groups(grouped, aggregates, crs)?;
             // Null-fill absent group columns.
             let full_col_count = group_by.len();
             for row in &mut set_rows {
@@ -71,10 +87,10 @@ pub fn execute_aggregate(
                     row.insert(set_indices.len(), Value::Null);
                 }
             }
-            apply_having(&mut set_rows, &having_filters, &subset, aggregates)?;
+            apply_having(&mut set_rows, &having_filters, &subset, aggregates, crs)?;
             all_rows.extend(set_rows);
         }
-        apply_sort(&mut all_rows, sort_keys, group_by, aggregates);
+        apply_sort(&mut all_rows, sort_keys, group_by, aggregates, crs)?;
         let columns = make_columns(group_by, aggregates);
         Ok(QueryResult {
             columns,
@@ -99,16 +115,17 @@ pub fn execute_partial_aggregate(
     group_by: &[String],
     aggregates: &[AggregateSpec],
     filters: &[u8],
+    crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
     // `QueryOp::PartialAggregate` groups by bare column names only, so the
     // column → spec lift is lossless here.
     let group_by: Vec<GroupKeySpec> = group_by.iter().map(GroupKeySpec::column).collect();
     let group_by = group_by.as_slice();
     let scan_filters = decode_filters(filters)?;
-    let filtered = retain_matching(rows, &scan_filters)?;
+    let filtered = retain_matching(rows, &scan_filters, crs)?;
 
-    let grouped = group_rows(&filtered, group_by)?;
-    let result_rows = compute_aggregate_groups(grouped, group_by, aggregates)?;
+    let grouped = group_rows(&filtered, group_by, crs)?;
+    let result_rows = compute_aggregate_groups(grouped, aggregates, crs)?;
 
     let mut columns = vec!["__partial".to_string()];
     columns.extend(make_columns(group_by, aggregates));
@@ -140,97 +157,39 @@ fn decode_filters(bytes: &[u8]) -> Result<Vec<ScanFilter>, LiteError> {
     })
 }
 
-/// Group rows by the specified key columns.
-///
-/// `Value` does not implement `Hash`/`Eq`, so we use a string serialisation of
-/// the key for the `HashMap` discriminant and carry the original `Vec<Value>`
-/// alongside for output.
-pub(crate) fn group_rows(
-    rows: &[HashMap<String, Value>],
-    group_by: &[GroupKeySpec],
-) -> Result<GroupMap, LiteError> {
-    let mut groups: GroupMap = HashMap::new();
-    for row in rows {
-        let key: Vec<Value> = group_by
-            .iter()
-            .map(|spec| group_key_value(row, spec))
-            .collect::<Result<Vec<_>, LiteError>>()?;
-        let key_str = value_key_str(&key);
-        groups
-            .entry(key_str)
-            .or_insert_with(|| (key, Vec::new()))
-            .1
-            .push(row.clone());
-    }
-    Ok(groups)
-}
-
 /// Keep only the rows matching every filter. Evaluation is fallible (a
 /// divide-by-zero predicate fails the statement rather than dropping the row),
 /// so this replaces the `filter(..).collect()` form it grew out of.
 fn retain_matching(
     rows: Vec<HashMap<String, Value>>,
     filters: &[ScanFilter],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<HashMap<String, Value>>, LiteError> {
     if filters.is_empty() {
         return Ok(rows);
     }
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
-        let doc = Value::Object(row.clone());
-        if ScanFilter::all_match_value(filters, &doc)? {
+        let doc = Value::Object(row);
+        if ScanFilter::all_match_value(filters, &doc, crs)?
+            && let Value::Object(row) = doc
+        {
             kept.push(row);
         }
     }
     Ok(kept)
 }
 
-/// Resolve one group key for a row.
-///
-/// A spec carrying an expression (e.g. `GROUP BY date_trunc('day', ts)`) is
-/// evaluated against the row; otherwise the named field is extracted directly.
-/// A spec with neither groups everything under `Null`.
-fn group_key_value(row: &HashMap<String, Value>, spec: &GroupKeySpec) -> Result<Value, LiteError> {
-    match (&spec.expr, &spec.field) {
-        (Some(expr), _) => Ok(expr.eval(&Value::Object(row.clone()))?),
-        (None, Some(field)) => Ok(row.get(field).cloned().unwrap_or(Value::Null)),
-        (None, None) => Ok(Value::Null),
-    }
-}
-
-/// Stable string discriminant for a `Vec<Value>` group key.
-fn value_key_str(key: &[Value]) -> String {
-    key.iter()
-        .map(value_discriminant)
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-pub(crate) fn value_discriminant(v: &Value) -> String {
-    match v {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => format!("b:{b}"),
-        Value::Integer(n) => format!("i:{n}"),
-        Value::Float(f) => format!("f:{f}"),
-        Value::String(s) => format!("s:{s}"),
-        Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => format!("str:{s}"),
-        Value::Bytes(b) => format!("by:{}", b.len()),
-        Value::Array(a) | Value::Set(a) => format!("a:{}", a.len()),
-        Value::Object(m) => format!("o:{}", m.len()),
-        _ => "other".to_string(),
-    }
-}
-
 fn compute_aggregate_groups(
-    groups: GroupMap,
-    _group_by: &[GroupKeySpec],
+    groups: GroupMap<'_>,
     aggregates: &[AggregateSpec],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<Vec<Value>>, LiteError> {
     let mut result = Vec::with_capacity(groups.len());
     for (_key_str, (key_vals, group_rows)) in groups {
         let mut row: Vec<Value> = key_vals;
         for spec in aggregates {
-            let agg_val = compute_one_aggregate(&group_rows, spec)?;
+            let agg_val = compute_one_aggregate(&group_rows, spec, crs)?;
             row.push(agg_val);
         }
         result.push(row);
@@ -239,8 +198,9 @@ fn compute_aggregate_groups(
 }
 
 fn compute_one_aggregate(
-    group: &[HashMap<String, Value>],
+    group: &[&HashMap<String, Value>],
     spec: &AggregateSpec,
+    crs: &CrsContext<'_>,
 ) -> Result<Value, LiteError> {
     let func = spec.function.to_uppercase();
     // Lite has no accumulator for a parameterized aggregate (`approx_topk`,
@@ -254,16 +214,21 @@ fn compute_one_aggregate(
     if func == "COUNT" && spec.field == "*" && spec.expr.is_none() {
         return Ok(Value::Integer(group.len() as i64));
     }
-    // One input per row: the evaluated argument expression, or the field.
+    // One input per row: the evaluated argument expression, or a borrow of the field.
     // A NULL input is skipped by every function below.
-    let inputs: Vec<Value> = group
+    let inputs: Vec<Cow<'_, Value>> = group
         .iter()
         .map(|row| match &spec.expr {
-            Some(expr) => Ok(expr.eval(&Value::Object(row.clone()))?),
-            None => Ok(row.get(&spec.field).cloned().unwrap_or(Value::Null)),
+            Some(expr) => Ok(Cow::Owned(expr.eval_borrowed(*row, crs)?)),
+            None => Ok(Cow::Borrowed(read_field_ref(row, &spec.field))),
         })
         .collect::<Result<_, LiteError>>()?;
-    let non_null = || inputs.iter().filter(|v| !matches!(v, Value::Null));
+    let non_null = || {
+        inputs
+            .iter()
+            .map(Cow::as_ref)
+            .filter(|v| !matches!(v, Value::Null))
+    };
     let distinct = || {
         let mut seen: Vec<&Value> = Vec::new();
         for v in non_null() {
@@ -304,10 +269,8 @@ fn compute_one_aggregate(
                 Ok(numeric.min())
             } else {
                 // String MIN
-                let s = non_null()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .min();
-                Ok(s.map(Value::String).unwrap_or(Value::Null))
+                let s = non_null().filter_map(|v| v.as_str()).min();
+                Ok(s.map_or(Value::Null, |s| Value::String(s.to_owned())))
             }
         }
         "MAX" => {
@@ -315,10 +278,8 @@ fn compute_one_aggregate(
             if !numeric.is_empty() {
                 Ok(numeric.max())
             } else {
-                let s = non_null()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .max();
-                Ok(s.map(Value::String).unwrap_or(Value::Null))
+                let s = non_null().filter_map(|v| v.as_str()).max();
+                Ok(s.map_or(Value::Null, |s| Value::String(s.to_owned())))
             }
         }
         _ => Err(unsupported_function(&spec.function)),
@@ -341,7 +302,18 @@ fn total_error(spec: &AggregateSpec, e: EvalError) -> LiteError {
         | EvalError::UnknownFunction { .. }
         | EvalError::VectorDimensionMismatch { .. }
         | EvalError::ArgumentType { .. }
-        | EvalError::InvalidJsonPath { .. }) => LiteError::from(other),
+        | EvalError::InvalidJsonPath { .. }
+        | EvalError::Crs { .. }
+        | EvalError::MixedSrid { .. }
+        | EvalError::Transform { .. }
+        | EvalError::Geometry { .. }
+        | EvalError::ArgumentValue { .. }
+        | EvalError::InvalidTextRepresentation { .. }
+        | EvalError::InvalidDatetimeFormat { .. }
+        | EvalError::NumericFieldOverflow { .. }
+        | EvalError::OutOfRange(_)
+        | EvalError::NumericSpecialValue { .. }
+        | EvalError::MathDomain(_)) => LiteError::from(other),
     }
 }
 
@@ -356,6 +328,7 @@ fn apply_having(
     having: &[ScanFilter],
     group_by: &[GroupKeySpec],
     aggregates: &[AggregateSpec],
+    crs: &CrsContext<'_>,
 ) -> Result<(), LiteError> {
     if having.is_empty() {
         return Ok(());
@@ -365,75 +338,106 @@ fn apply_having(
     // the retain rather than inside a closure that cannot propagate.
     let mut keep = Vec::with_capacity(rows.len());
     for row in rows.iter() {
-        let mut map = HashMap::new();
+        let mut map = HashMap::with_capacity(columns.len());
         for (col, val) in columns.iter().zip(row.iter()) {
             map.insert(col.clone(), val.clone());
         }
         let doc = Value::Object(map);
-        keep.push(ScanFilter::all_match_value(having, &doc)?);
+        keep.push(ScanFilter::all_match_value(having, &doc, crs)?);
     }
     let mut iter = keep.into_iter();
     rows.retain(|_| iter.next().unwrap_or(true));
     Ok(())
 }
 
+enum SortKeySource<'a> {
+    Column(Option<usize>),
+    Expr(&'a nodedb_query::expr::types::SqlExpr),
+}
+
+/// Sort the aggregated `rows` by `sort_keys`.
+///
+/// A column key reads the output column of that name. Any other key
+/// evaluates its expression over the output row, keyed by column name.
 fn apply_sort(
-    rows: &mut [Vec<Value>],
+    rows: &mut Vec<Vec<Value>>,
     sort_keys: &[SortKeySpec],
     group_by: &[GroupKeySpec],
     aggregates: &[AggregateSpec],
-) {
+    crs: &CrsContext<'_>,
+) -> Result<(), LiteError> {
     if sort_keys.is_empty() {
-        return;
+        return Ok(());
     }
     let columns = make_columns(group_by, aggregates);
-    rows.sort_by(|a, b| {
-        for key in sort_keys {
-            // Aggregate output rows are addressed by output column name, so a
-            // computed key has nothing to match here — skip it, matching the
-            // Origin executor's `sort_aggregated_rows`.
-            let Some(col) = key.as_column() else {
-                continue;
-            };
-            let idx = columns.iter().position(|c| c == col);
-            if let Some(i) = idx {
-                let av = a.get(i).unwrap_or(&Value::Null);
-                let bv = b.get(i).unwrap_or(&Value::Null);
-                // NULL placement is absolute; the direction never flips it.
-                let ord = match key.order_nulls(av == &Value::Null, bv == &Value::Null) {
-                    Some(ord) => ord,
-                    None => key.direct(value_cmp(av, bv)),
-                };
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
+    let key_sources: Vec<SortKeySource<'_>> = sort_keys
+        .iter()
+        .map(|key| match key.as_column() {
+            Some(col) => SortKeySource::Column(columns.iter().position(|c| c == col)),
+            None => SortKeySource::Expr(&key.expr),
+        })
+        .collect();
+    // An expression key is fallible and a comparator cannot propagate, so
+    // every key is evaluated once before the sort.
+    let mut decorated = Vec::with_capacity(rows.len());
+    for row in std::mem::take(rows) {
+        let mut keys = Vec::with_capacity(sort_keys.len());
+        for source in &key_sources {
+            let value = match source {
+                SortKeySource::Column(idx) => {
+                    idx.and_then(|i| row.get(i)).cloned().unwrap_or(Value::Null)
                 }
+                SortKeySource::Expr(expr) => {
+                    expr.eval_borrowed(&(columns.as_slice(), row.as_slice()), crs)?
+                }
+            };
+            keys.push(value);
+        }
+        decorated.push((keys, row));
+    }
+    decorated.sort_by(|(a, _), (b, _)| {
+        for (key, (av, bv)) in sort_keys.iter().zip(a.iter().zip(b)) {
+            // NULL placement is absolute; the direction never flips it.
+            let ord = match key.order_nulls(av == &Value::Null, bv == &Value::Null) {
+                Some(ord) => ord,
+                None => key.direct(crate::query::value_utils::compare_nulls_first(av, bv)),
+            };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
             }
         }
         std::cmp::Ordering::Equal
     });
+    rows.extend(decorated.into_iter().map(|(_, row)| row));
+    Ok(())
 }
 
-pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a, b) {
-        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Integer(x), Value::Float(y)) => (*x as f64)
-            .partial_cmp(y)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Value::Float(x), Value::Integer(y)) => x
-            .partial_cmp(&(*y as f64))
-            .unwrap_or(std::cmp::Ordering::Equal),
-        (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        (Value::Null, _) => std::cmp::Ordering::Less,
-        (_, Value::Null) => std::cmp::Ordering::Greater,
-        _ => std::cmp::Ordering::Equal,
+/// Rename each group key column to its SELECT-list alias.
+///
+/// The first `key_count` result columns are the group keys, and the rest
+/// are the aggregates. `aliases` runs parallel to the group keys. The
+/// planner's `group_key_final_names` picks each key's final name. A `None`
+/// entry, a missing one, or an alias another column of the row holds keeps
+/// the key's row name.
+pub(crate) fn apply_group_key_aliases(
+    result: &mut QueryResult,
+    key_count: usize,
+    aliases: &[Option<String>],
+) {
+    if aliases.iter().all(Option::is_none) {
+        return;
+    }
+    let (keys, aggregates) = result.columns.split_at(key_count.min(result.columns.len()));
+    let aggregate_names: Vec<&str> = aggregates.iter().map(String::as_str).collect();
+    let final_names = group_key_final_names(keys, aliases, &aggregate_names);
+    for (column, name) in result.columns.iter_mut().zip(final_names) {
+        *column = name;
     }
 }
 
 pub(crate) fn make_columns(group_by: &[GroupKeySpec], aggregates: &[AggregateSpec]) -> Vec<String> {
-    let mut cols: Vec<String> = group_by.iter().map(|s| s.output_name.clone()).collect();
+    let mut cols = Vec::with_capacity(group_by.len() + aggregates.len());
+    cols.extend(group_by.iter().map(|s| s.output_name.clone()));
     for spec in aggregates {
         if let Some(alias) = &spec.user_alias {
             cols.push(alias.clone());
@@ -444,153 +448,6 @@ pub(crate) fn make_columns(group_by: &[GroupKeySpec], aggregates: &[AggregateSpe
     cols
 }
 
-// ─── Tests ────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use nodedb_physical::physical_plan::query::AggregateSpec;
-    use nodedb_query::expr::{BinaryOp, SqlExpr};
-
-    fn make_spec(function: &str, field: &str, alias: &str) -> AggregateSpec {
-        AggregateSpec {
-            function: function.to_string(),
-            alias: alias.to_string(),
-            user_alias: None,
-            field: field.to_string(),
-            expr: None,
-            param: None,
-        }
-    }
-
-    fn make_rows(data: &[(&str, i64, f64)]) -> Vec<HashMap<String, Value>> {
-        data.iter()
-            .map(|(cat, n, price)| {
-                let mut m = HashMap::new();
-                m.insert("category".into(), Value::String(cat.to_string()));
-                m.insert("count".into(), Value::Integer(*n));
-                m.insert("price".into(), Value::Float(*price));
-                m
-            })
-            .collect()
-    }
-
-    #[test]
-    fn group_by_with_having() {
-        let rows = make_rows(&[("a", 1, 10.0), ("a", 2, 20.0), ("b", 3, 5.0)]);
-        let aggregates = vec![
-            make_spec("COUNT", "*", "cnt"),
-            make_spec("SUM", "price", "total"),
-        ];
-        // HAVING total > 10
-        let having_filter = ScanFilter {
-            field: "total".into(),
-            op: nodedb_query::scan_filter::FilterOp::Gt,
-            value: Value::Float(10.0),
-            clauses: Vec::new(),
-            expr: None,
-        };
-        let having_bytes = zerompk::to_msgpack_vec(&vec![having_filter]).unwrap();
-
-        let result = execute_aggregate(
-            rows,
-            &[GroupKeySpec::column("category")],
-            &aggregates,
-            &[],
-            &having_bytes,
-            &[],
-            &[],
-        )
-        .unwrap();
-        // Only group "a" has total=30 > 10; group "b" has total=5.0
-        assert_eq!(result.rows.len(), 1);
-        let cat = &result.rows[0][0];
-        assert_eq!(cat, &Value::String("a".into()));
-    }
-
-    #[test]
-    fn integer_sum_past_i64_does_not_clamp() {
-        let rows = make_rows(&[("a", i64::MAX, 1.0), ("a", 1, 1.0)]);
-        let aggregates = vec![make_spec("SUM", "count", "total")];
-        let result = execute_aggregate(rows, &[], &aggregates, &[], &[], &[], &[]).unwrap();
-        assert_eq!(
-            result.rows[0][0],
-            Value::Decimal(rust_decimal::Decimal::from_i128_with_scale(
-                i128::from(i64::MAX) + 1,
-                0
-            ))
-        );
-    }
-
-    #[test]
-    fn integer_sum_overflow_names_aggregate_and_column() {
-        let row = |amount| {
-            let mut m = HashMap::new();
-            m.insert("amount".to_string(), Value::Decimal(amount));
-            m
-        };
-        let max = rust_decimal::Decimal::MAX;
-        let aggregates = vec![make_spec("SUM", "amount", "total")];
-        let err = execute_aggregate(
-            vec![row(max), row(max)],
-            &[],
-            &aggregates,
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap_err();
-        match err {
-            LiteError::NumericValueOutOfRange { detail } => {
-                assert!(detail.contains("sum(amount)"), "{detail}");
-            }
-            other => panic!("expected NumericValueOutOfRange, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn partial_aggregate_prefix_column() {
-        let rows = make_rows(&[("x", 1, 1.0)]);
-        let aggregates = vec![make_spec("COUNT", "*", "cnt")];
-        let result =
-            execute_partial_aggregate(rows, &["category".to_string()], &aggregates, &[]).unwrap();
-        assert_eq!(result.columns[0], "__partial");
-        assert_eq!(result.rows[0][0], Value::Bool(true));
-    }
-
-    #[test]
-    fn group_by_computed_expression_key() {
-        // GROUP BY on a computed key (count + count) rather than a bare column:
-        // rows with counts 1 and 3 collapse into distinct groups 2 and 6, while
-        // the two rows with count 1 share a group.
-        let rows = make_rows(&[("a", 1, 10.0), ("b", 1, 20.0), ("c", 3, 5.0)]);
-        let aggregates = vec![make_spec("COUNT", "*", "cnt")];
-
-        let doubled = GroupKeySpec {
-            output_name: "doubled".to_string(),
-            field: None,
-            expr: Some(SqlExpr::BinaryOp {
-                left: Box::new(SqlExpr::Column("count".to_string())),
-                op: BinaryOp::Add,
-                right: Box::new(SqlExpr::Column("count".to_string())),
-            }),
-        };
-
-        let result = execute_aggregate(rows, &[doubled], &aggregates, &[], &[], &[], &[]).unwrap();
-
-        assert_eq!(result.columns[0], "doubled");
-        assert_eq!(result.rows.len(), 2);
-
-        let mut got: Vec<(i64, i64)> = result
-            .rows
-            .iter()
-            .filter_map(|r| match (&r[0], &r[1]) {
-                (Value::Integer(k), Value::Integer(n)) => Some((*k, *n)),
-                _ => None,
-            })
-            .collect();
-        got.sort_unstable();
-        assert_eq!(got, vec![(2, 2), (6, 1)]);
-    }
-}
+#[path = "aggregate_tests.rs"]
+mod tests;

@@ -5,6 +5,7 @@
 //! (slice/agg/elementwise).
 
 use nodedb_array::schema::{ArraySchema, AttrType as EngineAttrType, DimType as EngineDimType};
+use nodedb_array::types::cell_value::NarrowError;
 use nodedb_array::types::cell_value::value::CellValue;
 use nodedb_array::types::coord::value::CoordValue;
 use nodedb_array::types::domain::DomainBound;
@@ -55,26 +56,41 @@ pub(super) fn coerce_coords(
         .collect()
 }
 
+/// The cell `lit` stores in `spec`. A number narrows to the declared width:
+/// a value past it is SQLSTATE `22003`. A literal of a kind the attr never
+/// holds is a bad request.
 fn coerce_attr(
     lit: &ArrayAttrLiteral,
     spec: &nodedb_array::schema::attr_spec::AttrSpec,
 ) -> Result<CellValue, LiteError> {
+    let narrow = |r: Result<CellValue, NarrowError>| {
+        r.map_err(|e| {
+            let detail = format!("attr '{}': {e}", spec.name);
+            if e.is_out_of_range() {
+                LiteError::NumericValueOutOfRange { detail }
+            } else {
+                LiteError::BadRequest { detail }
+            }
+        })
+    };
     match (lit, spec.dtype) {
         (ArrayAttrLiteral::Null, _) if spec.nullable => Ok(CellValue::Null),
         (ArrayAttrLiteral::Null, _) => Err(LiteError::BadRequest {
             detail: format!("attr '{}' is NOT NULL", spec.name),
         }),
-        (ArrayAttrLiteral::Int64(n), EngineAttrType::Int64) => Ok(CellValue::Int64(*n)),
-        (ArrayAttrLiteral::Int64(n), EngineAttrType::Float64) => Ok(CellValue::Float64(*n as f64)),
-        (ArrayAttrLiteral::Float64(f), EngineAttrType::Float64) => Ok(CellValue::Float64(*f)),
+        (ArrayAttrLiteral::Int64(n), dtype) => narrow(CellValue::from_int_literal(*n, dtype)),
+        (ArrayAttrLiteral::Float64(f), dtype) => narrow(CellValue::from_float_literal(*f, dtype)),
         (ArrayAttrLiteral::String(s), EngineAttrType::String) => Ok(CellValue::String(s.clone())),
         (ArrayAttrLiteral::Bytes(b), EngineAttrType::Bytes) => Ok(CellValue::Bytes(b.clone())),
-        (got, want) => Err(LiteError::BadRequest {
-            detail: format!(
-                "attr literal for '{}': got {got:?}, expected attr type {want:?}",
-                spec.name
-            ),
-        }),
+        (got @ (ArrayAttrLiteral::String(_) | ArrayAttrLiteral::Bytes(_)), want) => {
+            Err(LiteError::BadRequest {
+                detail: format!(
+                    "attr literal for '{}': got {got:?}, expected attr type {}",
+                    spec.name,
+                    want.sql_name()
+                ),
+            })
+        }
     }
 }
 
@@ -106,14 +122,35 @@ pub(super) fn coord_to_domain_bound(cv: CoordValue) -> DomainBound {
     }
 }
 
-pub(super) fn map_reducer(r: ArrayReducerAst) -> ArrayReducer {
-    match r {
+/// The plan reducer of `r`. A malformed histogram spec or an out-of-range
+/// percentile is refused here, at plan time.
+pub(super) fn map_reducer(r: ArrayReducerAst) -> Result<ArrayReducer, LiteError> {
+    let mapped = match r {
         ArrayReducerAst::Sum => ArrayReducer::Sum,
         ArrayReducerAst::Count => ArrayReducer::Count,
         ArrayReducerAst::Min => ArrayReducer::Min,
         ArrayReducerAst::Max => ArrayReducer::Max,
         ArrayReducerAst::Mean => ArrayReducer::Mean,
-    }
+        ArrayReducerAst::Median => ArrayReducer::Median,
+        ArrayReducerAst::Percentile(p) => {
+            if !(0.0..=1.0).contains(&p) {
+                return Err(LiteError::BadRequest {
+                    detail: format!("ARRAY_AGG: percentile {p} is outside [0, 1]"),
+                });
+            }
+            ArrayReducer::Percentile { p }
+        }
+        ArrayReducerAst::StdDevPop => ArrayReducer::StdDevPop,
+        ArrayReducerAst::StdDevSamp => ArrayReducer::StdDevSamp,
+        ArrayReducerAst::VarPop => ArrayReducer::VarPop,
+        ArrayReducerAst::VarSamp => ArrayReducer::VarSamp,
+        ArrayReducerAst::Mode => ArrayReducer::Mode,
+        ArrayReducerAst::Histogram { bins, lo, hi } => ArrayReducer::Histogram { bins, lo, hi },
+    };
+    mapped.engine().map_err(|e| LiteError::BadRequest {
+        detail: format!("ARRAY_AGG: {e}"),
+    })?;
+    Ok(mapped)
 }
 
 pub(super) fn map_binary_op(o: ArrayBinaryOpAst) -> ArrayBinaryOp {

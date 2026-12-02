@@ -11,7 +11,34 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+use super::composite_key::{declared_key_columns, refuse_unsupported_composite_key};
+
 impl<S: StorageEngine> LiteQueryEngine<S> {
+    pub(in crate::query) async fn handle_create_timeseries_shortcut(
+        &self,
+        sql: &str,
+    ) -> Result<QueryResult, LiteError> {
+        use nodedb_sql::ddl_ast::statement::{CollectionStmt, NodedbStatement};
+
+        let normalized = normalized_timeseries_sql(sql);
+        let statement = nodedb_sql::ddl_ast::parse(&normalized)
+            .ok_or_else(|| LiteError::Query("expected CREATE TIMESERIES statement".into()))?
+            .map_err(|error| LiteError::Query(error.to_string()))?;
+        let NodedbStatement::Collection(CollectionStmt::CreateCollection {
+            options, flags, ..
+        }) = statement
+        else {
+            return Err(LiteError::Query(
+                "expected CREATE TIMESERIES statement".into(),
+            ));
+        };
+        self.handle_create_timeseries(
+            &normalized,
+            super::dispatch::wants_bitemporal(&options, &flags),
+        )
+        .await
+    }
+
     /// Handle: CREATE TIMESERIES COLLECTION <name> (<col_defs>) [PARTITION BY TIME(<interval>)]
     ///
     /// Creates a columnar collection with the Timeseries profile.
@@ -19,8 +46,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     pub(in crate::query) async fn handle_create_timeseries(
         &self,
         sql: &str,
+        bitemporal: bool,
     ) -> Result<QueryResult, LiteError> {
-        let (name, schema, interval) = parse_timeseries_create(sql)?;
+        let (name, schema, interval, declared_primary_key) = parse_timeseries_create(sql)?;
+        crate::nodedb::collection::check_user_collection(&name)?;
 
         // Find the time key column (first TIMESTAMP column).
         let time_key = schema
@@ -48,21 +77,31 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .map(|c| (c.name.clone(), c.column_type.to_string()))
             .collect();
 
+        let schema =
+            ColumnarSchema::new(super::identity::with_timeseries_identity(schema.columns))?;
+
         let profile = ColumnarProfile::Timeseries {
             time_key,
             interval: interval.clone(),
         };
 
         self.columnar
-            .create_collection(&name, schema, profile, false)
+            .create_collection(&name, schema, profile, bitemporal)
             .await?;
 
         self.register_columnar_collection(&name);
 
         // Persist a CollectionMeta so the sync layer can announce this
         // lite-only timeseries collection to Origin.
-        self.persist_engine_collection_meta(&name, collection_type, fields, false)
-            .await?;
+        self.persist_engine_collection_meta(
+            &name,
+            collection_type,
+            fields,
+            bitemporal,
+            declared_primary_key,
+        )
+        .await?;
+        self.fts_state.commits.snapshots.bump_structural(&name);
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -79,21 +118,21 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 ///
 /// If no column definitions are provided, defaults to:
 ///   `time TIMESTAMP NOT NULL, value FLOAT64`
-fn parse_timeseries_create(sql: &str) -> Result<(String, ColumnarSchema, String), LiteError> {
+pub(super) fn parse_timeseries_create(
+    sql: &str,
+) -> Result<(String, ColumnarSchema, String, Vec<String>), LiteError> {
+    let normalized = normalized_timeseries_sql(sql);
+    let sql = normalized.as_str();
     let upper = sql.to_uppercase();
-
-    // Extract collection name: word after "TIMESERIES COLLECTION" (or just "TIMESERIES").
-    let ts_pos = upper
-        .find("TIMESERIES")
-        .ok_or(LiteError::Query("expected TIMESERIES keyword".into()))?;
-
-    let after_ts = sql[ts_pos + 10..].trim();
-    // Skip optional "COLLECTION" keyword.
-    let after_keyword = if after_ts.to_uppercase().starts_with("COLLECTION") {
-        after_ts[10..].trim()
+    let keyword = if upper.starts_with("CREATE TABLE ") {
+        "CREATE TABLE"
     } else {
-        after_ts
+        "CREATE COLLECTION"
     };
+    let after_keyword = sql
+        .get(keyword.len()..)
+        .ok_or_else(|| LiteError::Query("expected CREATE TIMESERIES statement".into()))?
+        .trim();
 
     let name_end = after_keyword
         .find(|c: char| c == '(' || c.is_whitespace())
@@ -105,15 +144,8 @@ fn parse_timeseries_create(sql: &str) -> Result<(String, ColumnarSchema, String)
     }
 
     // Parse column definitions if present.
-    let columns = if let Some(paren_start) = sql.find('(') {
-        // Check if this paren is for column defs or PARTITION BY TIME(...).
-        let before_paren = sql[..paren_start].to_uppercase();
-        if before_paren.contains("TIME") && before_paren.ends_with("TIME") {
-            // This is PARTITION BY TIME(...), not column defs.
-            default_timeseries_columns()
-        } else {
-            parse_ts_columns(sql)?
-        }
+    let columns = if after_keyword[name_end..].trim_start().starts_with('(') {
+        parse_ts_columns(sql)?
     } else {
         default_timeseries_columns()
     };
@@ -121,9 +153,27 @@ fn parse_timeseries_create(sql: &str) -> Result<(String, ColumnarSchema, String)
     // Parse interval from PARTITION BY TIME(<interval>).
     let interval = parse_partition_interval(&upper, sql);
 
+    // A timeseries collection keys a row by one column.
+    let declared_primary_key = declared_key_columns(&columns);
+    refuse_unsupported_composite_key(false, &declared_primary_key)?;
     let schema = ColumnarSchema::new(columns)?;
 
-    Ok((name, schema, interval))
+    Ok((name, schema, interval, declared_primary_key))
+}
+
+/// Normalize the leading timeseries shorthand for the shared collection parser.
+fn normalized_timeseries_sql(sql: &str) -> String {
+    let sql = sql.trim();
+    if sql.to_uppercase().starts_with("CREATE TIMESERIES ") {
+        let rest = sql["CREATE TIMESERIES".len()..].trim_start();
+        if rest.to_uppercase().starts_with("COLLECTION ") {
+            format!("CREATE {rest}")
+        } else {
+            format!("CREATE COLLECTION {rest}")
+        }
+    } else {
+        sql.to_string()
+    }
 }
 
 /// Default timeseries columns: (time TIMESTAMP NOT NULL, value FLOAT64).
@@ -136,31 +186,10 @@ fn default_timeseries_columns() -> Vec<ColumnDef> {
 
 /// Parse column definitions from the CREATE TIMESERIES statement.
 fn parse_ts_columns(sql: &str) -> Result<Vec<ColumnDef>, LiteError> {
+    use super::column_lex::extract_paren_body;
     use super::parser::{parse_column_def, split_top_level_commas};
 
-    let paren_start = sql
-        .find('(')
-        .ok_or(LiteError::Query("expected column definitions".into()))?;
-
-    // Find matching close paren.
-    let mut depth = 0;
-    let mut paren_end = None;
-    for (i, b) in sql.bytes().enumerate().skip(paren_start) {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    paren_end = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let paren_end = paren_end.ok_or(LiteError::Query("unmatched parenthesis".into()))?;
-
-    let col_defs_str = &sql[paren_start + 1..paren_end];
+    let col_defs_str = extract_paren_body(sql, "expected column definitions")?;
     let parts = split_top_level_commas(col_defs_str);
 
     let mut columns = Vec::new();
@@ -216,7 +245,7 @@ mod tests {
             mem FLOAT64
         ) PARTITION BY TIME(1h)";
 
-        let (name, schema, interval) = parse_timeseries_create(sql).expect("parse");
+        let (name, schema, interval, _) = parse_timeseries_create(sql).expect("parse");
         assert_eq!(name, "metrics");
         assert_eq!(schema.columns.len(), 4);
         assert_eq!(schema.columns[0].name, "time");
@@ -231,7 +260,7 @@ mod tests {
     fn parse_timeseries_no_columns() {
         let sql = "CREATE TIMESERIES COLLECTION metrics";
 
-        let (name, schema, interval) = parse_timeseries_create(sql).expect("parse");
+        let (name, schema, interval, _) = parse_timeseries_create(sql).expect("parse");
         assert_eq!(name, "metrics");
         assert_eq!(schema.columns.len(), 2); // Default: time + value.
         assert!(matches!(
@@ -245,7 +274,7 @@ mod tests {
     fn parse_timeseries_custom_interval() {
         let sql = "CREATE TIMESERIES COLLECTION logs PARTITION BY TIME(1d)";
 
-        let (_, _, interval) = parse_timeseries_create(sql).expect("parse");
+        let (_, _, interval, _) = parse_timeseries_create(sql).expect("parse");
         assert_eq!(interval, "1d");
     }
 
@@ -256,7 +285,7 @@ mod tests {
             temperature FLOAT64
         )";
 
-        let (name, schema, _) = parse_timeseries_create(sql).expect("parse");
+        let (name, schema, _, _) = parse_timeseries_create(sql).expect("parse");
         assert_eq!(name, "sensors");
         assert_eq!(schema.columns.len(), 2);
     }
@@ -271,3 +300,7 @@ mod tests {
         assert!(parse_timeseries_create(sql).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "timeseries_temporal_tests.rs"]
+mod timeseries_temporal_tests;

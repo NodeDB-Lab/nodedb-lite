@@ -8,16 +8,20 @@
 //! - [`flags`]    — the collection-level bitemporal flag in `Namespace::Meta`.
 //! - [`write`]    — appending live versions and tombstones.
 //! - [`read`]     — resolving the current version and point-in-time lookups.
-//! - [`backfill`] — rebuilding the `LatestVersion` index for legacy databases.
+//! - [`backfill`] — rebuilding current pointers from document history.
 
 pub mod backfill;
 mod current_page;
 pub mod flags;
 pub mod read;
+mod version_page;
 pub mod write;
 
-pub use backfill::backfill_latest_version;
+pub use backfill::{backfill_latest_version, verify_latest_version};
 pub(crate) use current_page::current_document_page;
 pub use flags::{is_bitemporal, set_bitemporal};
 pub use read::{scan_live_documents, versioned_get_as_of, versioned_get_current};
-pub use write::{versioned_put, versioned_tombstone};
+pub(crate) use version_page::document_version_page;
+pub use write::VersionWrite;
+#[cfg(test)]
+pub(crate) use write::{versioned_put, versioned_tombstone};

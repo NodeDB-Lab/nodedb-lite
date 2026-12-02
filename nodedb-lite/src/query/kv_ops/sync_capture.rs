@@ -1,211 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Records SQL KV writes for the sync push to Origin.
-//!
-//! A SQL KV write runs through [`record_kv_write`]:
-//! 1. It takes the write-order lock the public KV API shares, so writes
-//!    enqueue in the order they applied. It commits the public API's
-//!    buffered writes, so none of them lands after the SQL write.
-//! 2. It checks the outbound queue has room for one record per touched key.
-//!    A full queue refuses the write before it changes local state.
-//! 3. It runs the write.
-//! 4. When the write changed a row, it reads each touched key back from
-//!    storage and enqueues that post-image. A live entry is a put, and an
-//!    absent or expired entry is a delete.
-//!
-//! One post-image rule covers every write shape. Counters, CAS, field
-//! writes and on-conflict merges all enqueue the row they left behind.
-//! `TRUNCATE` runs through [`truncate_recorded`], which enqueues a delete
-//! for every key the collection held.
-//!
-//! With sync off there is no outbound queue, and only the lock is taken.
-
-use std::collections::BTreeSet;
-use std::future::Future;
-
-use nodedb_types::Namespace;
-use nodedb_types::result::QueryResult;
-
+//! Ordered SQL KV preparation. Source commits prepare their own outbound records.
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
-
-#[cfg(not(target_arch = "wasm32"))]
-use super::reads::{decode_value, is_expired};
-use super::reads::{kv_key, split_kv_key};
-use super::writes::kv_truncate;
-
-/// One key a SQL KV write touches: `(collection, key)`.
+use nodedb_types::result::QueryResult;
+use std::future::Future;
 pub(crate) type KvTouched = (String, Vec<u8>);
 
-/// Run the SQL KV `write` that touches `touched`, and record the post-image
-/// of each touched key for sync when the write changed a row.
 pub(crate) async fn record_kv_write<S, F>(
     engine: &LiteQueryEngine<S>,
-    touched: Vec<KvTouched>,
+    _touched: Vec<KvTouched>,
     write: F,
 ) -> Result<QueryResult, LiteError>
 where
     S: StorageEngine,
     F: Future<Output = Result<QueryResult, LiteError>>,
 {
-    let _order = engine.kv_local.write_order.lock().await;
-    engine.kv_local.flush_to(&*engine.storage).await?;
-    ensure_room(engine, touched.len()).await?;
-    let result = write.await?;
-    if result.rows_affected > 0 {
-        for (collection, key) in &touched {
-            enqueue_post_image(engine, collection, key).await?;
-        }
-    }
-    Ok(result)
+    super::source::ordered(engine, write).await
 }
 
-/// `TRUNCATE` a KV collection and record a delete for every key it held.
-///
-/// The public API's buffered writes are committed first, so every key the
-/// collection held is in storage when the keys are collected.
+/// Truncate `collection` under `permit`. With no permit the truncate
+/// waits for write admission.
 pub(crate) async fn truncate_recorded<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    let _order = engine.kv_local.write_order.lock().await;
-    engine.kv_local.flush_to(&*engine.storage).await?;
-    let keys = if has_outbound(engine) {
-        held_keys(engine, collection).await?
-    } else {
-        BTreeSet::new()
-    };
-    ensure_room(engine, keys.len()).await?;
-    let result = kv_truncate(engine, collection).await?;
-    for key in &keys {
-        enqueue_delete(engine, collection, key).await?;
-    }
-    Ok(result)
-}
-
-/// Every key `collection` holds in storage.
-async fn held_keys<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-) -> Result<BTreeSet<Vec<u8>>, LiteError> {
-    let prefix = kv_key(collection, b"");
-    let mut keys = BTreeSet::new();
-    let entries = engine
-        .storage
-        .scan_range_bounded(Namespace::Kv, Some(&prefix), None, None)
-        .await?;
-    for (composite, _) in &entries {
-        let Some((coll, key)) = split_kv_key(composite) else {
-            continue;
-        };
-        if coll != collection {
-            break;
-        }
-        keys.insert(key.to_vec());
-    }
-    Ok(keys)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn has_outbound<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> bool {
-    engine.kv_outbound.is_some()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn has_outbound<S: StorageEngine>(_engine: &LiteQueryEngine<S>) -> bool {
-    false
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn ensure_room<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    writes: usize,
-) -> Result<(), LiteError> {
-    match &engine.kv_outbound {
-        Some(queue) => queue.ensure_room(writes).await,
-        None => Ok(()),
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn ensure_room<S: StorageEngine>(
-    _engine: &LiteQueryEngine<S>,
-    _writes: usize,
-) -> Result<(), LiteError> {
-    Ok(())
-}
-
-/// Enqueue the entry `key` holds in storage now.
-#[cfg(not(target_arch = "wasm32"))]
-async fn enqueue_post_image<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    key: &[u8],
-) -> Result<(), LiteError> {
-    use crate::sync::{PendingKvOp, PendingKvWrite};
-
-    let Some(queue) = &engine.kv_outbound else {
-        return Ok(());
-    };
-    let stored = engine
-        .storage
-        .get(Namespace::Kv, &kv_key(collection, key))
-        .await?;
-    let op = match stored {
-        None => PendingKvOp::Delete,
-        Some(raw) => {
-            let (deadline, body) = decode_value(&raw).ok_or_else(|| LiteError::Storage {
-                detail: format!(
-                    "corrupt KV entry for key '{}' in collection '{collection}'",
-                    String::from_utf8_lossy(key)
-                ),
-            })?;
-            if is_expired(deadline) {
-                PendingKvOp::Delete
-            } else {
-                PendingKvOp::put_stored(key, body, deadline)?
-            }
-        }
-    };
-    queue
-        .enqueue(&PendingKvWrite::new(collection, key, op))
-        .await
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn enqueue_post_image<S: StorageEngine>(
-    _engine: &LiteQueryEngine<S>,
-    _collection: &str,
-    _key: &[u8],
-) -> Result<(), LiteError> {
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn enqueue_delete<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    key: &[u8],
-) -> Result<(), LiteError> {
-    use crate::sync::{PendingKvOp, PendingKvWrite};
-
-    match &engine.kv_outbound {
-        Some(queue) => {
-            queue
-                .enqueue(&PendingKvWrite::new(collection, key, PendingKvOp::Delete))
-                .await
-        }
-        None => Ok(()),
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn enqueue_delete<S: StorageEngine>(
-    _engine: &LiteQueryEngine<S>,
-    _collection: &str,
-    _key: &[u8],
-) -> Result<(), LiteError> {
-    Ok(())
+    super::writes::kv_truncate_under(engine, permit, collection).await
 }
 
 #[cfg(test)]
@@ -219,9 +41,11 @@ mod tests {
     use crate::PagedbStorageMem;
     use crate::nodedb::LockExt;
     use crate::query::engine::test_engine;
+    use crate::query::kv_ops::reads::kv_key;
     use crate::query::kv_ops::writes::{kv_delete, kv_incr, kv_insert_if_absent, kv_put};
     use crate::storage::engine::WriteOp;
     use crate::sync::{KvOutbound, PendingKvOp, PendingKvWrite};
+    use nodedb_types::Namespace;
 
     async fn synced_engine(cap: usize) -> LiteQueryEngine<PagedbStorageMem> {
         let mut engine = test_engine().await;
@@ -245,7 +69,7 @@ mod tests {
 
     fn column(write: &PendingKvWrite, name: &str) -> Option<Value> {
         match &write.op {
-            PendingKvOp::Put { row, .. } => match nodedb_types::value_from_msgpack(row) {
+            PendingKvOp::Put { row, .. } => match nodedb_types::decode_object(row) {
                 Ok(Value::Object(map)) => map.get(name).cloned(),
                 other => panic!("queued row is not a map: {other:?}"),
             },
@@ -281,6 +105,7 @@ mod tests {
     async fn a_write_that_changes_nothing_queues_nothing() {
         let engine = synced_engine(16).await;
         kv_put(&engine, "kv", b"k1", b"v1", 0).await.expect("seed");
+        let before = queued(&engine).await;
         let result = record_kv_write(
             &engine,
             touched(b"k1"),
@@ -289,7 +114,7 @@ mod tests {
         .await
         .expect("insert if absent");
         assert_eq!(result.rows_affected, 0);
-        assert!(queued(&engine).await.is_empty());
+        assert_eq!(queued(&engine).await, before);
     }
 
     #[tokio::test]
@@ -313,13 +138,14 @@ mod tests {
     async fn a_sql_delete_queues_a_delete() {
         let engine = synced_engine(16).await;
         kv_put(&engine, "kv", b"k1", b"v1", 0).await.expect("seed");
+        let before = queued(&engine).await.len();
         let keys = vec![b"k1".to_vec()];
         record_kv_write(&engine, touched(b"k1"), kv_delete(&engine, "kv", &keys))
             .await
             .expect("delete");
         let writes = queued(&engine).await;
-        assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].op, PendingKvOp::Delete);
+        assert_eq!(writes.len(), before + 1);
+        assert_eq!(writes[before].op, PendingKvOp::Delete);
     }
 
     #[tokio::test]
@@ -348,7 +174,7 @@ mod tests {
         {
             let mut buf = engine.kv_local.write_buf.lock_or_recover();
             let rkey = kv_key("kv", b"b");
-            buf.overlay.insert(rkey.clone(), Some(vec![0; 8]));
+            Arc::make_mut(&mut buf.overlay).insert(rkey.clone(), Some(vec![0; 8]));
             buf.ops.push(WriteOp::Put {
                 ns: Namespace::Kv,
                 key: rkey,
@@ -356,10 +182,13 @@ mod tests {
             });
         }
 
-        truncate_recorded(&engine, "kv").await.expect("truncate");
+        let before = queued(&engine).await.len();
+        truncate_recorded(&engine, None, "kv")
+            .await
+            .expect("truncate");
 
         let writes = queued(&engine).await;
-        let deleted: Vec<Vec<u8>> = writes
+        let deleted: Vec<Vec<u8>> = writes[before..]
             .iter()
             .map(|w| {
                 assert_eq!(w.collection, "kv");

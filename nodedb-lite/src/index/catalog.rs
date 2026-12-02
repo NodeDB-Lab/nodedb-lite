@@ -3,6 +3,7 @@
 //! Secondary-index definitions: what `CREATE INDEX` declared, persisted in
 //! `Namespace::Meta` and loaded at open.
 
+use nodedb_crs::CrsContext;
 use nodedb_query::SqlExpr;
 use nodedb_types::value::Value;
 
@@ -55,8 +56,8 @@ impl IndexPredicate {
     }
 
     /// Whether `row` belongs in the index.
-    pub fn matches(&self, row: &Value) -> bool {
-        matches!(self.expr.eval(row), Ok(Value::Bool(true)))
+    pub fn matches(&self, row: &Value, crs: &CrsContext<'_>) -> bool {
+        matches!(self.expr.eval(row, crs), Ok(Value::Bool(true)))
     }
 }
 
@@ -184,6 +185,6 @@ mod tests {
         assert_eq!(predicate.sql, "active = true");
         let mut row = std::collections::HashMap::new();
         row.insert("active".to_string(), Value::Bool(true));
-        assert!(predicate.matches(&Value::Object(row)));
+        assert!(predicate.matches(&Value::Object(row), &CrsContext::builtin_only()));
     }
 }

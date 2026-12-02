@@ -5,9 +5,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use loro::LoroValue;
-use nodedb_crdt::CrdtState;
+
+use super::cell::{CrdtCell, CrdtPublished};
+use crate::storage::snapshot::SnapshotCore;
 
 /// A single field in a CRDT operation: `(field_name, value)`.
 pub type CrdtField<'a> = (&'a str, LoroValue);
@@ -58,11 +61,33 @@ pub(super) const DELTA_CHECKPOINT_RATIO: usize = 4;
 /// incremental writes cost least.
 pub(super) const DELTA_CHECKPOINT_MIN_BYTES: usize = 64 * 1024;
 
+/// Key prefix for the marker of a collection stored as rows in the
+/// `LoroState` namespace: `local_collection:<collection>`.
+///
+/// The marker keeps a collection with no rows present across reopen.
+pub(super) const LOCAL_COLLECTION_KEY: &[u8] = b"local_collection:";
+/// Key prefix for one document stored as a row in the `LoroState`
+/// namespace: `local_row:<collection length u32 BE><collection><doc id>`.
+pub(super) const LOCAL_ROW_KEY: &[u8] = b"local_row:";
+/// Key prefix for the Lamport floor of a collection stored as rows in the
+/// `LoroState` namespace: `local_lamport:<collection>`, a u32 little-endian.
+///
+/// The floor is one past the highest Lamport timestamp the collection held
+/// when it left sync mode. Documents rebuilt for sync author above it.
+pub(super) const LOCAL_LAMPORT_KEY: &[u8] = b"local_lamport:";
+/// Collection-map key of the scratch text that raises a rebuilt document's
+/// Lamport timestamp. It is deleted in the same rebuild, so it is never a row.
+pub(super) const LAMPORT_PAD_KEY: &str = "\u{0}lamport_floor";
+/// Rebuild a local-only document once its operations since the last rebuild
+/// reach the count the rebuild left, and never below this count.
+pub(super) const LOCAL_REBUILD_MIN_OPS: i32 = 4096;
+
 /// CRDT engine for edge devices.
 ///
-/// Not `Send` — owned by a single task. The `NodeDbLite` wrapper handles
-/// the async bridging via `spawn_blocking` or `Mutex` as needed.
+/// `NodeDbLite` serializes access through its shared engine mutex.
 pub struct CrdtEngine {
+    pub(super) preparation_leases: HashMap<String, std::sync::Weak<()>>,
+    pub(super) persistence_revisions: HashMap<String, u64>,
     /// This device's base peer ID. Each collection's document derives its own
     /// Loro peer ID from it (see `CrdtEngine::collection_peer_id`).
     pub(super) peer_id: u64,
@@ -77,8 +102,16 @@ pub struct CrdtEngine {
     /// collection makes every exported slice causally complete on its own.
     ///
     /// `BTreeMap` so `collection_names()` and snapshot export are
-    /// deterministic across runs.
-    pub(in crate::engine::crdt) states: std::collections::BTreeMap<String, CrdtState>,
+    /// deterministic across runs. Each collection wraps its `CrdtState` in an
+    /// `Arc<CrdtCell>` so snapshots capture immutable collection states via CoW.
+    pub(in crate::engine::crdt) states: std::collections::BTreeMap<String, Arc<CrdtCell>>,
+    /// Atomic publication slot updated after every committed/rebuilt state or
+    /// catalog registration change so snapshot captures read without contending
+    /// on the engine mutex.
+    pub(super) published: Arc<Mutex<Arc<CrdtPublished>>>,
+    /// Snapshot registry for bumping per-collection structural epochs when
+    /// history compaction, forget, or peer-id rotation rewrites history.
+    pub(super) snapshots: OnceLock<Weak<SnapshotCore>>,
     /// Ordered applied rows for bounded enumeration.
     pub(super) live_ids: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Retained ID capacities and conservative tree-node overhead.
@@ -98,9 +131,6 @@ pub struct CrdtEngine {
     /// yet (i.e. no row has been inserted).  Merged into
     /// `collection_names()` so that SQL SELECT works before the first insert.
     pub(super) registered_collections: std::collections::HashSet<String>,
-    /// Deferred writes awaiting `flush_deltas()`, in the order they were
-    /// applied.
-    pub(super) deferred: Vec<DeferredOp>,
     /// Oplog frontier each collection had when its snapshot was last written to
     /// storage.
     ///
@@ -151,7 +181,11 @@ pub struct CrdtEngine {
     /// changes, so the entry would stay in memory until the process ended and
     /// the write it carries would never reach Origin.
     pub(in crate::engine::crdt) unpersisted_deltas: HashMap<u64, u64>,
-    /// Revision stamped on the next queue entry to be added or edited.
+    /// Removed outbox entries awaiting durable deletion, each with its retirement revision.
+    pub(super) retired_deltas: HashMap<u64, u64>,
+    /// Exact maximum currently queued ID, independent of reserved private candidate IDs.
+    pub(super) pending_max_mutation_id: u64,
+    /// Revision stamped on the next queue addition, edit, or retirement.
     pub(in crate::engine::crdt) delta_revision: u64,
     /// Number of queue entries written and acknowledged durable.
     ///
@@ -167,15 +201,21 @@ pub struct CrdtEngine {
     /// them in. Each write updates them under the same engine borrow, so the
     /// entries a flush stages always match the rows it stages.
     pub(in crate::engine::crdt) indexes: Option<std::sync::Arc<crate::index::IndexCatalog>>,
-}
-
-/// One deferred write awaiting `flush_deltas`, with the exact counter range
-/// its operations occupy in its collection's document.
-pub(super) struct DeferredOp {
-    pub(super) collection: String,
-    pub(super) document_id: String,
-    pub(super) from_counter: i32,
-    pub(super) to_counter: i32,
+    /// Local-only mode: sync is disabled for this store.
+    ///
+    /// No write queues a delta. Documents persist as one row per document,
+    /// and the in-memory documents are rebuilt without history.
+    pub(in crate::engine::crdt) local_only: bool,
+    /// Rows changed since their stored form, per collection, each with the
+    /// revision of the change that made it dirty. Local-only mode only.
+    pub(in crate::engine::crdt) local_dirty:
+        HashMap<String, std::collections::BTreeMap<String, u64>>,
+    /// Revision stamped on the next dirty-row mark.
+    pub(in crate::engine::crdt) local_revision: u64,
+    /// Collections whose stored marker is durable. Local-only mode only.
+    pub(in crate::engine::crdt) local_marked: std::collections::HashSet<String>,
+    /// Local operation count of each collection right after its last rebuild.
+    pub(in crate::engine::crdt) local_rebuilt_ops: HashMap<String, i32>,
 }
 
 /// A pending (unsent) delta waiting to be synced to Origin.
@@ -201,4 +241,20 @@ pub struct PendingDelta {
     /// dedups instead of double-applying.
     #[serde(default)]
     pub seq: u64,
+    /// First valid instant the write named for the row, in ms since the
+    /// Unix epoch. `None` with `valid_until_ms: None` names no interval.
+    /// The delta push carries both bounds in its envelope.
+    pub valid_from_ms: Option<i64>,
+    /// End of validity the write named, exclusive. `None` with a
+    /// `valid_from_ms` is open-ended.
+    pub valid_until_ms: Option<i64>,
+    /// The write changed the row's valid interval only. Loro skips a value
+    /// that is already set, so such a write stages no operation.
+    /// `delta_bytes` is then empty and the bounds name the new interval.
+    /// Origin writes a new version of the row with its current body.
+    pub interval_only: bool,
+    /// System ordinal of the history version the write recorded. `None`
+    /// when the write recorded no history version. A rollback of this delta
+    /// restores the interval of the row's version just before it.
+    pub history_ordinal: Option<i64>,
 }

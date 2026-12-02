@@ -4,12 +4,15 @@
 use nodedb_types::Namespace;
 use nodedb_types::result::QueryResult;
 
+use crate::engine::fts::coordinator::TextMutationPermit;
+use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::kv_ops::source::KvTruncate;
 use crate::query::truncate::truncated;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
-use super::super::indexes::kv_truncate_commit;
+use super::super::indexes::kv_row_deletes;
 use super::super::reads::{encode_value, kv_key};
 
 /// Delete: remove keys by primary key list.
@@ -18,21 +21,24 @@ pub async fn kv_delete<S: StorageEngine>(
     collection: &str,
     keys: &[Vec<u8>],
 ) -> Result<QueryResult, LiteError> {
-    let ops: Vec<WriteOp> = keys
-        .iter()
-        .map(|k| WriteOp::Delete {
-            ns: Namespace::Kv,
-            key: kv_key(collection, k),
+    crate::query::kv_ops::source::ordered(engine, async {
+        let ops: Vec<WriteOp> = keys
+            .iter()
+            .map(|k| WriteOp::Delete {
+                ns: Namespace::Kv,
+                key: kv_key(collection, k),
+            })
+            .collect();
+        let count = ops.len() as u64;
+        crate::query::kv_ops::source::commit_engine(engine, ops, None).await?;
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: count,
+            command: Some("DELETE".into()),
         })
-        .collect();
-    let count = ops.len() as u64;
-    engine.kv_local.commit(&*engine.storage, ops).await?;
-    Ok(QueryResult {
-        columns: vec![],
-        rows: vec![],
-        rows_affected: count,
-        command: Some("DELETE".into()),
     })
+    .await
 }
 
 /// BatchPut: atomically insert/update multiple key-value pairs.
@@ -42,27 +48,30 @@ pub async fn kv_batch_put<S: StorageEngine>(
     entries: &[(Vec<u8>, Vec<u8>)],
     ttl_ms: u64,
 ) -> Result<QueryResult, LiteError> {
-    let deadline = if ttl_ms > 0 {
-        crate::runtime::now_millis().saturating_add(ttl_ms)
-    } else {
-        0
-    };
-    let ops: Vec<WriteOp> = entries
-        .iter()
-        .map(|(k, v)| WriteOp::Put {
-            ns: Namespace::Kv,
-            key: kv_key(collection, k),
-            value: encode_value(deadline, v),
+    crate::query::kv_ops::source::ordered(engine, async {
+        let deadline = if ttl_ms > 0 {
+            crate::runtime::now_millis().saturating_add(ttl_ms)
+        } else {
+            0
+        };
+        let ops: Vec<WriteOp> = entries
+            .iter()
+            .map(|(k, v)| WriteOp::Put {
+                ns: Namespace::Kv,
+                key: kv_key(collection, k),
+                value: encode_value(deadline, v),
+            })
+            .collect();
+        let count = ops.len() as u64;
+        crate::query::kv_ops::source::commit_engine(engine, ops, None).await?;
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: count,
+            command: Some("UPSERT".into()),
         })
-        .collect();
-    let count = ops.len() as u64;
-    engine.kv_local.commit(&*engine.storage, ops).await?;
-    Ok(QueryResult {
-        columns: vec![],
-        rows: vec![],
-        rows_affected: count,
-        command: Some("UPSERT".into()),
     })
+    .await
 }
 
 /// Truncate: delete ALL entries in a KV collection and every secondary
@@ -70,12 +79,49 @@ pub async fn kv_batch_put<S: StorageEngine>(
 /// collection and its secondary index definitions stay registered. Buffered
 /// writes and cached values of the public KV API are forgotten first, so a
 /// pending put cannot resurrect a row and a cached value is not served past
-/// the clear.
+/// the clear. Every sparse entry stored under the collection's name, with
+/// its source rows, leaves in the same batch.
+///
+/// The truncate waits for write admission.
 pub async fn kv_truncate<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
-    engine.kv_local.forget_collection(collection);
-    kv_truncate_commit(&*engine.storage, &engine.indexes, collection).await?;
-    Ok(truncated())
+    kv_truncate_under(engine, None, collection).await
+}
+
+/// [`kv_truncate`] under `permit`. With no permit the truncate waits for
+/// write admission and holds it until its commit resolves.
+pub(crate) async fn kv_truncate_under<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: Option<&TextMutationPermit>,
+    collection: &str,
+) -> Result<QueryResult, LiteError> {
+    if permit.is_some() {
+        return truncate_admitted(engine, collection).await;
+    }
+    let guard = engine.fts_state.admit_mutation().await?;
+    let result = truncate_admitted(engine, collection).await;
+    guard.finish(result)
+}
+
+/// The truncate of `collection`. The caller holds write admission, which
+/// comes before the KV write-order lock.
+async fn truncate_admitted<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+) -> Result<QueryResult, LiteError> {
+    crate::query::kv_ops::source::ordered(engine, async {
+        let ops = kv_row_deletes(&*engine.storage, collection).await?;
+        let sparse = PreparedSparseClear::prepare(
+            &engine.sparse_state,
+            engine.storage.as_ref(),
+            &[collection],
+        )
+        .await?;
+        let truncate = KvTruncate { collection, sparse };
+        crate::query::kv_ops::source::commit_engine(engine, ops, Some(truncate)).await?;
+        Ok(truncated())
+    })
+    .await
 }

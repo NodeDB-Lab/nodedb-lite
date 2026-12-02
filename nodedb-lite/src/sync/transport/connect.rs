@@ -10,7 +10,14 @@ use tokio_tungstenite::tungstenite::Message;
 
 use nodedb_types::sync::wire::{SyncFrame, SyncMessageType};
 
-use super::dispatch::receive_loop;
+use super::inbound_body::decode_body;
+use super::receive::{decode_frame, receive_loop};
+
+/// How long the handshake waits for each frame Origin sends before its ack.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What Lite does with a handshake frame whose body does not decode.
+const HANDSHAKE_ENDS: &str = "handshake ends; the next connect replays every frame";
 use super::push::{delta_push_loop, ping_loop};
 use crate::error::LiteError;
 use crate::sync::client::{SyncClient, SyncState};
@@ -33,6 +40,35 @@ pub(super) async fn connect_and_run(
     client
         .load_producer_state(persisted_producer_id, persisted_accepted_epoch)
         .await;
+
+    // The handshake names the last watermark whose purges this replica
+    // applied, so Origin replays every purge past it.
+    client
+        .set_server_watermark(delegate.load_server_watermark().await)
+        .await;
+
+    // The persisted shape set joins the shape manager once per process, and
+    // the set as it stands is persisted again: every connect re-subscribes
+    // it, so a restart loses no subscription.
+    client
+        .adopt_persisted_shapes(delegate.load_shapes().await)
+        .await;
+    if let Err(error) = delegate
+        .persist_shapes(&client.shape_definitions().await)
+        .await
+    {
+        tracing::error!(%error, "shape set not persisted; a restart re-subscribes the earlier set");
+    }
+
+    // The stored incarnations let this session tell a collection Origin
+    // dropped and created again from one it still holds.
+    client
+        .load_incarnations(delegate.load_collection_incarnations().await)
+        .await;
+
+    for collection in delegate.pending_collection_reannouncements().await {
+        client.forget_incarnation(&collection).await;
+    }
 
     // Reset per-connection inbound state (shape LSN gaps, flow control).
     // The per-stream seq frontier (StreamSeqTracker) is NOT reset here —
@@ -76,45 +112,47 @@ pub(super) async fn connect_and_run(
             detail: format!("handshake send failed: {e}"),
         })?;
 
-    let ack_msg = tokio::time::timeout(Duration::from_secs(10), stream.next())
-        .await
-        .map_err(|_| LiteError::Sync {
-            detail: "handshake timeout".to_string(),
-        })?
-        .ok_or_else(|| LiteError::Sync {
-            detail: "connection closed before handshake ack".to_string(),
-        })?
-        .map_err(|e| LiteError::Sync {
-            detail: format!("handshake read error: {e}"),
-        })?;
-
-    let ack_bytes = match &ack_msg {
-        Message::Binary(b) => b.as_ref(),
-        Message::Text(_)
-        | Message::Ping(_)
-        | Message::Pong(_)
-        | Message::Close(_)
-        | Message::Frame(_) => {
-            return Err(LiteError::Sync {
-                detail: "expected binary handshake ack".to_string(),
-            });
+    // Origin sends the purge catch-up ahead of the ack. Each frame is
+    // applied durably as it arrives. The ack's watermark is persisted only
+    // after all of them, so a crash in between replays them.
+    // An undecodable frame in the handshake ends the attempt with its error:
+    // no purge is skipped, and the next handshake replays them all.
+    let ack_frame = loop {
+        let frame = read_handshake_frame(client, &mut stream).await?;
+        match frame.msg_type {
+            SyncMessageType::HandshakeAck => break frame,
+            SyncMessageType::CollectionPurged => {
+                let purge = decode_body::<nodedb_types::sync::wire::CollectionPurgedMsg>(
+                    client,
+                    &frame,
+                    HANDSHAKE_ENDS,
+                )
+                .await?;
+                super::dispatch_purge::apply_collection_purged(client, delegate, &purge).await?;
+            }
+            SyncMessageType::DatabaseResync => {
+                let resync = decode_body::<nodedb_types::sync::wire::DatabaseResyncMsg>(
+                    client,
+                    &frame,
+                    HANDSHAKE_ENDS,
+                )
+                .await?;
+                super::dispatch_purge::apply_database_resync(client, delegate, &resync).await?;
+            }
+            other => {
+                return Err(LiteError::Sync {
+                    detail: format!("expected HandshakeAck, got {other:?}"),
+                });
+            }
         }
     };
 
-    let ack_frame = SyncFrame::from_bytes(ack_bytes).ok_or_else(|| LiteError::Sync {
-        detail: "invalid handshake ack frame".to_string(),
-    })?;
-
-    if ack_frame.msg_type != SyncMessageType::HandshakeAck {
-        return Err(LiteError::Sync {
-            detail: format!("expected HandshakeAck, got {:?}", ack_frame.msg_type),
-        });
-    }
-
-    let ack: nodedb_types::sync::wire::HandshakeAckMsg =
-        ack_frame.decode_body().ok_or_else(|| LiteError::Sync {
-            detail: "failed to decode HandshakeAck".to_string(),
-        })?;
+    let ack = decode_body::<nodedb_types::sync::wire::HandshakeAckMsg>(
+        client,
+        &ack_frame,
+        HANDSHAKE_ENDS,
+    )
+    .await?;
 
     if !client.handle_handshake_ack(&ack).await {
         return Err(LiteError::Sync {
@@ -149,6 +187,25 @@ pub(super) async fn connect_and_run(
         .persist_producer_state(ack.producer_id, ack.accepted_epoch)
         .await;
 
+    // Every purge frame ahead of the ack is applied, so the ack's watermark
+    // is the position the next handshake names. A failed write leaves the
+    // earlier one, and the next handshake replays the same purges.
+    match delegate
+        .persist_server_watermark(ack.server_watermark)
+        .await
+    {
+        Ok(()) => client.set_server_watermark(ack.server_watermark).await,
+        Err(error) => tracing::error!(
+            %error,
+            watermark = ack.server_watermark,
+            "sync watermark not persisted; the next handshake replays its purges"
+        ),
+    }
+
+    // A new session holds no shape at Origin: the push loop subscribes every
+    // shape, after the purge frames dropped what they named.
+    client.owe_every_shape_subscribe().await;
+
     // Origin keeps no per-replica array cursor across sessions: each session
     // asks for every array it holds from its catch-up high-water mark, and
     // Origin answers with the missed ops (or a snapshot first when the mark
@@ -176,18 +233,80 @@ pub(super) async fn connect_and_run(
 
     // Own the child handles in a drop guard: cancellation of this future
     // (abort from the FFI stop/close path) drops it and aborts both children.
-    let children = AbortChildrenOnDrop {
-        handles: vec![push_handle, ping_handle],
+    let mut children = AbortChildrenOnDrop {
+        push: push_handle,
+        ping: ping_handle,
     };
 
-    let recv_result = receive_loop(client, delegate, &mut stream).await;
-
-    // Normal path: abort children before returning. The guard would do it
-    // anyway on drop; this makes shutdown explicit and ordered.
-    drop(children);
+    // A stopped writer ends the session even when Origin keeps its socket open.
+    let ended = tokio::select! {
+        result = receive_loop(client, delegate, &mut stream) => SessionEnd::Received(result),
+        result = &mut children.push => SessionEnd::Push(result),
+        result = &mut children.ping => SessionEnd::Ping(result),
+    };
+    children.push.abort();
+    children.ping.abort();
+    // A completed JoinHandle cannot be polled twice. Join only the other children.
+    let result = match ended {
+        SessionEnd::Received(result) => {
+            let _ = (&mut children.push).await;
+            let _ = (&mut children.ping).await;
+            result
+        }
+        SessionEnd::Push(result) => {
+            let _ = (&mut children.ping).await;
+            Err(child_stopped("push", result))
+        }
+        SessionEnd::Ping(result) => {
+            let _ = (&mut children.push).await;
+            Err(child_stopped("ping", result))
+        }
+    };
 
     client.set_state(SyncState::Disconnected).await;
-    recv_result
+    result
+}
+
+/// Read the next binary sync frame of the handshake. Each read waits at most
+/// the handshake timeout.
+///
+/// A frame of an unknown message type is skipped, as in the receive loop.
+/// Every other frame header error ends the handshake with it.
+async fn read_handshake_frame<S>(
+    client: &SyncClient,
+    stream: &mut S,
+) -> Result<SyncFrame, LiteError>
+where
+    S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        let msg = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| LiteError::Sync {
+                detail: "handshake timeout".to_string(),
+            })?
+            .ok_or_else(|| LiteError::Sync {
+                detail: "connection closed before handshake ack".to_string(),
+            })?
+            .map_err(|e| LiteError::Sync {
+                detail: format!("handshake read error: {e}"),
+            })?;
+        let bytes = match &msg {
+            Message::Binary(b) => b.as_ref(),
+            Message::Text(_)
+            | Message::Ping(_)
+            | Message::Pong(_)
+            | Message::Close(_)
+            | Message::Frame(_) => {
+                return Err(LiteError::Sync {
+                    detail: "expected binary handshake ack".to_string(),
+                });
+            }
+        };
+        if let Some(frame) = decode_frame(client, bytes).await? {
+            return Ok(frame);
+        }
+    }
 }
 
 /// Aborts every child task when dropped — including when the parent future is
@@ -197,13 +316,32 @@ pub(super) async fn connect_and_run(
 /// `ping_loop` (their `JoinHandle`s drop), and the children keep polling the
 /// sink and database after the caller considers the sync task quiescent.
 struct AbortChildrenOnDrop {
-    handles: Vec<tokio::task::JoinHandle<()>>,
+    push: tokio::task::JoinHandle<()>,
+    ping: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for AbortChildrenOnDrop {
     fn drop(&mut self) {
-        for handle in &self.handles {
-            handle.abort();
-        }
+        self.push.abort();
+        self.ping.abort();
     }
 }
+
+enum SessionEnd {
+    Received(Result<(), LiteError>),
+    Push(Result<(), tokio::task::JoinError>),
+    Ping(Result<(), tokio::task::JoinError>),
+}
+
+fn child_stopped(child: &str, result: Result<(), tokio::task::JoinError>) -> LiteError {
+    LiteError::Sync {
+        detail: match result {
+            Ok(()) => format!("sync {child} task stopped; reconnecting"),
+            Err(error) => format!("sync {child} task stopped: {error}; reconnecting"),
+        },
+    }
+}
+
+#[cfg(test)]
+#[path = "connect_tests.rs"]
+mod tests;

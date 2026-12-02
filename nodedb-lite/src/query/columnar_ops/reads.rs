@@ -4,16 +4,20 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use nodedb_columnar::VersionCut;
 use nodedb_physical::physical_plan::SortKeySpec;
 use nodedb_query::ComputedColumn;
 use nodedb_query::scan_filter::ScanFilter;
-use nodedb_types::SurrogateBitmap;
+use nodedb_types::columnar::ColumnType;
+use nodedb_types::columnar::schema::TS_SYSTEM;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
+use nodedb_types::{SurrogateBitmap, SystemTimeScope};
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::msgpack_helpers::{write_array_header, write_bin};
+use crate::query::system_cut::read_cut;
 use crate::storage::engine::StorageEngine;
 
 /// Parameters for a columnar scan operation.
@@ -28,14 +32,41 @@ pub struct ScanParams {
     /// column names, so a computed key (`SortKeySpec::as_column() == None`) has
     /// no name to match and is skipped, exactly as the Origin executor does.
     pub sort_keys: Vec<SortKeySpec>,
-    pub system_as_of_ms: Option<i64>,
+    /// The row versions the scan reads. [`scan_cut`] builds it.
+    pub cut: VersionCut,
     pub valid_at_ms: Option<i64>,
     pub prefilter: Option<SurrogateBitmap>,
     pub computed_columns: Vec<u8>,
 }
 
+/// The version cut a read of `collection` at `scope` selects, per
+/// [`read_cut`]. A history read of an unknown collection answers
+/// `CollectionNotFound`.
+pub fn scan_cut<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    scope: SystemTimeScope,
+) -> Result<VersionCut, LiteError> {
+    let history_read = matches!(
+        scope,
+        SystemTimeScope::AsOf(_) | SystemTimeScope::AllVersions
+    );
+    if history_read && engine.columnar.schema(collection)?.is_none() {
+        return Err(LiteError::collection_not_found("columnar", collection));
+    }
+    read_cut(
+        "columnar",
+        collection,
+        scope,
+        engine.columnar.is_bitemporal(collection)?,
+    )
+}
+
 /// Columnar Scan: filters, projection, sort, limit — with bitemporal and
 /// prefilter support.
+///
+/// An all-versions read appends the `_ts_system` column, each version's
+/// system-time ordinal, and orders the rows ascending by it.
 pub async fn scan<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -46,17 +77,53 @@ pub async fn scan<S: StorageEngine>(
         limit,
         filters_bytes,
         sort_keys,
-        system_as_of_ms: _system_as_of_ms,
+        cut,
         valid_at_ms,
         prefilter,
         computed_columns,
     } = params;
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
-    let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+    if valid_at_ms.is_some() {
+        if !engine.columnar.is_bitemporal(collection)? {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "valid-time reads require bitemporal columnar collection '{collection}'"
+                ),
+            });
+        }
+        if !["_ts_valid_from", "_ts_valid_until"]
+            .iter()
+            .all(|name| schema.columns.iter().any(|column| column.name == *name))
+        {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "valid-time reads on columnar collection '{collection}' require _ts_valid_from and _ts_valid_until columns"
+                ),
+            });
+        }
+        for column in &schema.columns {
+            if matches!(column.name.as_str(), "_ts_valid_from" | "_ts_valid_until")
+                && column.column_type != ColumnType::Int64
+            {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "valid-time reads on columnar collection '{collection}' require INT64 millisecond bounds; column '{}' has type {}",
+                        column.name, column.column_type
+                    ),
+                });
+            }
+        }
+    }
+
+    let all_versions = matches!(cut, VersionCut::All);
+    let mut col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+    if all_versions && !col_names.iter().any(|n| n == TS_SYSTEM) {
+        col_names.push(TS_SYSTEM.to_string());
+    }
 
     let filters: Vec<ScanFilter> = if filters_bytes.is_empty() {
         Vec::new()
@@ -74,18 +141,51 @@ pub async fn scan<S: StorageEngine>(
         })?
     };
 
-    let _is_bitemporal = engine.columnar.is_bitemporal(collection);
-
-    // For bitemporal-aware scan we need segment metadata. We obtain rows with
-    // system_as_of filtering via list_rows_with_temporal when available. Since
-    // `list_rows` returns current-state rows (memtable + non-deleted segments),
-    // the bitemporal as-of filter is applied at segment level inside the engine.
-    // For Lite, list_rows already skips fully-deleted segments. We apply the
-    // system_as_of cutoff post-hoc on the segment system_time_from_ms metadata:
-    // rows from segments with system_time_from_ms > system_as_of_ms are excluded
-    // (segments flushed after the as-of point didn't exist yet). This is an
-    // approximation valid for Lite's granularity (segment-level system time).
-    let raw_rows = engine.columnar.list_rows(collection).await?;
+    // The engine selects each version through the shared visibility rules.
+    let mut versions = engine.columnar.scan_versions(collection, cut).await?;
+    if all_versions {
+        versions.sort_by_key(|row| row.sys_from);
+    }
+    let stamp_column = all_versions && schema.columns.len() < col_names.len();
+    // The prefilter names rows by their integer primary key.
+    let pk_index = schema
+        .columns
+        .iter()
+        .position(|column| column.primary_key)
+        .unwrap_or(0);
+    let raw_rows: Vec<Vec<Value>> = versions
+        .into_iter()
+        .filter(|row| {
+            if let Some(bitmap) = &prefilter
+                && let Some(Value::Integer(pk)) = row.values.get(pk_index)
+            {
+                return bitmap.0.contains(*pk as u32);
+            }
+            true
+        })
+        .map(|row| {
+            let mut values = row.values;
+            if stamp_column {
+                values.push(Value::Integer(row.sys_from));
+            }
+            values
+        })
+        .collect();
+    let public = super::super::columnar_projection::public_storage_rows(
+        engine.storage.as_ref(),
+        collection,
+        &schema,
+        QueryResult {
+            columns: col_names,
+            rows: raw_rows,
+            rows_affected: 0,
+            command: None,
+        },
+    )
+    .await?;
+    let col_names = public.columns;
+    let raw_rows = public.rows;
+    let crs = engine.crs_context();
 
     // valid_at_ms filtering: look for _ts_valid_from / _ts_valid_until columns.
     let valid_from_idx = col_names.iter().position(|n| n == "_ts_valid_from");
@@ -93,33 +193,14 @@ pub async fn scan<S: StorageEngine>(
 
     let mut rows: Vec<Vec<Value>> = Vec::new();
     'row: for row in raw_rows {
-        // Surrogate prefilter: col 0 is the PK; surrogates are not stored
-        // inside columnar rows directly (they're a separate cross-engine
-        // concept). Prefilter on Lite is best-effort — when the bitmap is
-        // present and non-empty we check if the first Int column matches.
-        // When surrogate tracking isn't available we let the row through.
-        if let Some(ref bitmap) = prefilter
-            && let Some(Value::Integer(pk_i64)) = row.first()
-        {
-            let surrogate = *pk_i64 as u32;
-            if !bitmap.0.contains(surrogate) {
-                continue 'row;
-            }
-        }
-
         // valid_at_ms filtering.
         if let Some(vat) = valid_at_ms
             && let (Some(vf_idx), Some(vu_idx)) = (valid_from_idx, valid_until_idx)
         {
-            let from_ok = match row.get(vf_idx) {
-                Some(Value::Integer(t)) => vat >= *t,
-                _ => true,
-            };
-            let until_ok = match row.get(vu_idx) {
-                Some(Value::Integer(t)) => vat < *t,
-                Some(Value::Null) => true,
-                _ => true,
-            };
+            let from = validity_bound_ms(collection, "_ts_valid_from", row.get(vf_idx))?;
+            let until = validity_bound_ms(collection, "_ts_valid_until", row.get(vu_idx))?;
+            let from_ok = from.is_none_or(|bound| vat >= bound);
+            let until_ok = until.is_none_or(|bound| vat < bound);
             if !from_ok || !until_ok {
                 continue 'row;
             }
@@ -129,7 +210,7 @@ pub async fn scan<S: StorageEngine>(
         let doc = row_to_object(&col_names, &row);
 
         for f in &filters {
-            if !f.matches_value(&doc)? {
+            if !f.matches_value(&doc, &crs)? {
                 continue 'row;
             }
         }
@@ -143,7 +224,7 @@ pub async fn scan<S: StorageEngine>(
         let mut out = row;
         let doc = row_to_object(&col_names, &out);
         for cc in &computed_cols {
-            out.push(cc.expr.eval(&doc)?);
+            out.push(cc.expr.eval(&doc, &crs)?);
         }
         result_rows.push(out);
     }
@@ -172,7 +253,7 @@ pub async fn scan<S: StorageEngine>(
                 // which the sort direction never flips.
                 let ord = match key.order_nulls(va == &Value::Null, vb == &Value::Null) {
                     Some(ord) => ord,
-                    None => key.direct(compare_values(va, vb)),
+                    None => key.direct(crate::query::value_utils::compare_nulls_first(va, vb)),
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -226,17 +307,37 @@ pub async fn materialize_scan<S: StorageEngine>(
     collection: &str,
     cursor: &[u8],
     count: usize,
-    _system_as_of_ms: Option<i64>,
+    cut: VersionCut,
 ) -> Result<QueryResult, LiteError> {
     let schema = engine
         .columnar
-        .schema(collection)
+        .schema(collection)?
         .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
 
     let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-    let _is_bitemporal = engine.columnar.is_bitemporal(collection);
 
-    let all_rows = engine.columnar.list_rows(collection).await?;
+    let all_rows: Vec<Vec<Value>> = engine
+        .columnar
+        .scan_versions(collection, cut)
+        .await?
+        .into_iter()
+        .map(|row| row.values)
+        .collect();
+
+    let public = super::super::columnar_projection::public_storage_rows(
+        engine.storage.as_ref(),
+        collection,
+        &schema,
+        QueryResult {
+            columns: col_names,
+            rows: all_rows,
+            rows_affected: 0,
+            command: None,
+        },
+    )
+    .await?;
+    let col_names = public.columns;
+    let all_rows = public.rows;
 
     // Cursor is a msgpack-encoded row index (u64).
     let cursor_offset: u64 = if cursor.is_empty() {
@@ -256,13 +357,6 @@ pub async fn materialize_scan<S: StorageEngine>(
         if page.len() >= count {
             break;
         }
-
-        // bitemporal as-of filtering: rows from segments flushed after as-of
-        // are excluded. Since list_rows doesn't expose per-row system timestamps
-        // in Lite, we skip this sub-filter when as-of equals current state
-        // (which is the common case). Bitemporal collections that need strict
-        // as-of materialization flush first then scan.
-        let _ = _is_bitemporal;
 
         let obj = row_to_object(&col_names, &row);
         let bytes = zerompk::to_msgpack_vec(&obj).map_err(|e| LiteError::Serialization {
@@ -292,31 +386,28 @@ pub async fn materialize_scan<S: StorageEngine>(
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+fn validity_bound_ms(
+    collection: &str,
+    column: &str,
+    value: Option<&Value>,
+) -> Result<Option<i64>, LiteError> {
+    match value {
+        Some(Value::Integer(bound)) => Ok(Some(*bound)),
+        Some(Value::Null) => Ok(None),
+        _ => Err(LiteError::Unsupported {
+            detail: format!(
+                "valid-time reads on columnar collection '{collection}' require integer milliseconds or NULL in '{column}'; received {value:?}"
+            ),
+        }),
+    }
+}
+
 pub(super) fn row_to_object(col_names: &[String], row: &[Value]) -> Value {
     let mut map: HashMap<String, Value> = HashMap::with_capacity(col_names.len());
     for (i, name) in col_names.iter().enumerate() {
         map.insert(name.clone(), row.get(i).cloned().unwrap_or(Value::Null));
     }
     Value::Object(map)
-}
-
-fn compare_values(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
-        (Value::Integer(x), Value::Float(y)) => {
-            (*x as f64).partial_cmp(y).unwrap_or(Ordering::Equal)
-        }
-        (Value::Float(x), Value::Integer(y)) => {
-            x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Equal)
-        }
-        (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Less,
-        (_, Value::Null) => Ordering::Greater,
-        _ => Ordering::Equal,
-    }
 }
 
 fn encode_materialize_payload(next_cursor: &[u8], entries: &[Vec<u8>]) -> Vec<u8> {
@@ -331,50 +422,9 @@ fn encode_materialize_payload(next_cursor: &[u8], entries: &[Vec<u8>]) -> Vec<u8
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "scan_tests.rs"]
+mod tests;
 
-    #[test]
-    fn encode_materialize_empty() {
-        let payload = encode_materialize_payload(&[], &[]);
-        // [next_cursor: bin, entries: []] — 2-element fixarray
-        assert_eq!(payload[0], 0x92); // fixarray len 2
-        // next_cursor bin8 0 bytes
-        assert_eq!(payload[1], 0xc4);
-        assert_eq!(payload[2], 0x00);
-        // entries fixarray 0
-        assert_eq!(payload[3], 0x90);
-    }
-
-    #[test]
-    fn encode_materialize_one_entry() {
-        let entry = b"hello";
-        let cursor = b"abc";
-        let payload = encode_materialize_payload(cursor, &[entry.to_vec()]);
-        // Outer fixarray(2), cursor bin8(3), entries fixarray(1), entry bin8(5)
-        assert_eq!(payload[0], 0x92);
-        assert_eq!(payload[1], 0xc4);
-        assert_eq!(payload[2], 3);
-        assert_eq!(&payload[3..6], b"abc");
-        assert_eq!(payload[6], 0x91); // fixarray len 1
-        assert_eq!(payload[7], 0xc4);
-        assert_eq!(payload[8], 5);
-        assert_eq!(&payload[9..], b"hello");
-    }
-
-    #[test]
-    fn compare_values_ordering() {
-        assert_eq!(
-            compare_values(&Value::Integer(1), &Value::Integer(2)),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_values(&Value::String("b".into()), &Value::String("a".into())),
-            Ordering::Greater
-        );
-        assert_eq!(
-            compare_values(&Value::Null, &Value::Integer(0)),
-            Ordering::Less
-        );
-    }
-}
+#[cfg(test)]
+#[path = "valid_time_tests.rs"]
+mod valid_time_tests;

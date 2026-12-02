@@ -2,8 +2,15 @@
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use super::super::{LockExt, NodeDbLite};
-use crate::storage::engine::StorageEngine;
+use super::super::NodeDbLite;
+use super::identity::declaration_marker_key;
+use super::reserved::{check_user_collection, is_reserved_collection};
+use crate::storage::engine::{StorageEngine, WriteOp};
+
+/// Default `descriptor_version` for persisted metadata written prior to versioning.
+fn default_descriptor_version() -> u64 {
+    1
+}
 
 /// Collection metadata stored in the KV store.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -16,12 +23,10 @@ pub struct CollectionMeta {
     /// `StrictSchema` for strict collections). Empty for schemaless document collections.
     #[serde(default)]
     pub config_json: Option<String>,
-    /// Optional JSON-serialized full `CollectionDescriptor` (from
-    /// `nodedb_types::sync::wire::CollectionDescriptor`). Set for collections
-    /// materialized from an inbound sync schema announcement so the SQL catalog
-    /// can surface the real engine, bitemporal flag, and column schema, and so a
-    /// future emit path can reconstruct the descriptor losslessly. `None` for
-    /// locally-created collections.
+    /// Optional JSON-serialized `nodedb_types::sync::wire::CollectionDescriptor`.
+    /// Inbound schema announcements and local columnar-family DDL persist this descriptor.
+    /// The SQL catalog and outbound sync use its engine, bitemporal flag, and schema.
+    /// Local document and KV collection creation leaves this field `None`.
     #[serde(default)]
     pub descriptor_json: Option<String>,
     /// Whether the collection tracks system-time + valid-time versions.
@@ -35,6 +40,14 @@ pub struct CollectionMeta {
     /// NOT make a collection CRDT-declared.
     #[serde(default)]
     pub crdt: bool,
+    /// Monotonic schema descriptor version, incremented when schemaless writes
+    /// infer new `'any'` fields into `fields`.
+    #[serde(default = "default_descriptor_version")]
+    pub descriptor_version: u64,
+    /// Write-time type, requirement, CHECK, and DEFAULT/VALUE rules for
+    /// schemaless document collections.
+    #[serde(default)]
+    pub type_guards: Vec<nodedb_types::TypeGuardFieldDef>,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -47,7 +60,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         name: &str,
         fields: &[(String, String)],
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        check_user_collection(name)?;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .create_collection_admitted(guard.permit(), name, fields)
             .await;
@@ -69,12 +83,27 @@ impl<S: StorageEngine> NodeDbLite<S> {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
+            type_guards: Vec::new(),
         };
         let key = format!("collection:{name}");
-        let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
+        let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
         self.storage
-            .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
+            .batch_write(&[
+                WriteOp::Put {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: key.into_bytes(),
+                    value: bytes,
+                },
+                WriteOp::Delete {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: declaration_marker_key(name),
+                },
+            ])
             .await?;
+        self.query_engine.forget_field_rules(name)?;
+        self.query_engine.set_schema_version(name, 1);
+        self.fts_state.commits.snapshots.bump_structural(name);
         Ok(())
     }
 
@@ -87,7 +116,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         name: &str,
         config: &nodedb_types::KvConfig,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        check_user_collection(name)?;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = self
             .create_kv_collection_admitted(guard.permit(), name, config)
             .await;
@@ -108,7 +138,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .collect();
 
         let config_json =
-            sonic_rs::to_string(config).map_err(|e| NodeDbError::storage(e.to_string()))?;
+            sonic_rs::to_string(config).map_err(|e| NodeDbError::serialization("json", e))?;
 
         let meta = CollectionMeta {
             name: name.to_string(),
@@ -119,12 +149,27 @@ impl<S: StorageEngine> NodeDbLite<S> {
             descriptor_json: None,
             bitemporal: false,
             crdt: false,
+            descriptor_version: 1,
+            type_guards: Vec::new(),
         };
         let key = format!("collection:{name}");
-        let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
+        let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
         self.storage
-            .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
+            .batch_write(&[
+                WriteOp::Put {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: key.into_bytes(),
+                    value: bytes,
+                },
+                WriteOp::Delete {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: declaration_marker_key(name),
+                },
+            ])
             .await?;
+        self.query_engine.forget_field_rules(name)?;
+        self.query_engine.set_schema_version(name, 1);
+        self.fts_state.commits.snapshots.bump_structural(name);
         Ok(())
     }
 
@@ -132,7 +177,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// collection — one that exists in CRDT state (created by a document upsert,
     /// a vector insert, or an FTS write, with no explicit `create_collection`)
     /// and therefore has no persisted `collection:` meta. Returns `None` if the
-    /// collection is not present in CRDT state (or is an internal `__` name).
+    /// collection is not present in CRDT state (or is a reserved name).
     ///
     /// Mirrors the synthetic entry [`list_collections`](Self::list_collections)
     /// already produces for implicit collections, so the outbound sync announce
@@ -140,58 +185,32 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// descriptor before their overlay (vector/FTS) or document data arrives.
     /// Equivalent to the meta an explicit `create_collection` would persist
     /// (`collection_type = "document"`, no `descriptor_json`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn implicit_collection_meta(&self, name: &str) -> Option<CollectionMeta> {
-        if name.starts_with("__") {
-            return None;
-        }
-        let crdt = self.crdt.lock_or_recover();
-        if !crdt.collection_names().iter().any(|n| n == name) {
-            return None;
-        }
-        Some(CollectionMeta {
-            name: name.to_string(),
-            collection_type: "document".to_string(),
-            created_at_ms: 0,
-            fields: Vec::new(),
-            config_json: None,
-            descriptor_json: None,
-            bitemporal: false,
-            crdt: false,
-        })
+        implicit_collection_meta_for(&self.crdt, name)
+            .ok()
+            .flatten()
     }
 
     /// Drop a collection — deletes all documents and metadata.
     ///
-    /// Uses `clear_collection` for single-batch deletion (one Loro delta
-    /// for all document removals). Also removes the secondary and text
-    /// indexes.
+    /// Every document's delete, every key-value row, every index on the
+    /// collection, its sparse entries and its metadata commit in one
+    /// durable batch before the live state changes. The text index drops
+    /// after that batch.
     pub async fn drop_collection(&self, name: &str) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        check_user_collection(name)?;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             self.fts_state
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())
                 .await
                 .map_err(NodeDbError::from)?;
-            // Batch-delete all documents in one delta.
-            {
-                let mut crdt = self.crdt.lock_or_recover();
-                crdt.clear_collection(name).map_err(NodeDbError::storage)?;
-            }
-            crate::query::kv_ops::indexes::kv_drop_collection(&self.query_engine, name)
-                .await
-                .map_err(NodeDbError::storage)?;
-
-            // Remove text index for this collection.
-            {
-                let mut fts = self.fts_state.manager.lock_or_recover();
-                fts.drop_collection(name);
-            }
-
-            // Delete collection metadata from the KV store.
-            let key = format!("collection:{name}");
-            self.storage
-                .delete(nodedb_types::Namespace::Meta, key.as_bytes())
+            self.query_engine
+                .drop_document_collection_admitted(
+                    guard.permit(),
+                    name,
+                    crate::query::ddl::engine_meta::collection_meta_deletes(name),
+                )
                 .await?;
             Ok(())
         }
@@ -203,14 +222,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// CRDT (schemaless) collection, a strict or columnar collection, or one
     /// with persisted metadata.
     pub(crate) async fn collection_known(&self, name: &str) -> NodeDbResult<bool> {
-        if self
-            .crdt
-            .lock_or_recover()
-            .collection_names()
-            .iter()
-            .any(|n| n == name)
+        if crate::engine::crdt::crdt_view_for_collection(&self.crdt, name)
+            .map_err(NodeDbError::from)?
+            .has_collection(name)
             || self.strict.schema(name).is_some()
-            || self.columnar.schema(name).is_some()
+            || self.columnar.schema(name)?.is_some()
         {
             return Ok(true);
         }
@@ -235,12 +251,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
         // Also include implicit collections (from CRDT state without explicit DDL).
-        let crdt = self.crdt.lock_or_recover();
+        let crdt = crate::engine::crdt::crdt_view(&self.crdt).map_err(NodeDbError::from)?;
         let crdt_names = crdt.collection_names();
         let explicit: std::collections::HashSet<String> =
             result.iter().map(|m| m.name.clone()).collect();
         for name in crdt_names {
-            if !name.starts_with("__") && !explicit.contains(&name) {
+            if !is_reserved_collection(&name) && !explicit.contains(&name) {
                 result.push(CollectionMeta {
                     name,
                     collection_type: "document".to_string(),
@@ -250,6 +266,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     descriptor_json: None,
                     bitemporal: false,
                     crdt: false,
+                    descriptor_version: 1,
+                    type_guards: Vec::new(),
                 });
             }
         }
@@ -269,7 +287,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 /// engine building its catalog) can reuse the same scan-and-decode logic.
 pub(crate) async fn load_persisted_collection_metas<S: StorageEngine>(
     storage: &S,
-) -> NodeDbResult<std::collections::HashMap<String, CollectionMeta>> {
+) -> Result<std::collections::HashMap<String, CollectionMeta>, crate::error::LiteError> {
     let pairs = storage
         .scan_prefix(nodedb_types::Namespace::Meta, b"collection:")
         .await?;
@@ -280,4 +298,31 @@ pub(crate) async fn load_persisted_collection_metas<S: StorageEngine>(
         }
     }
     Ok(map)
+}
+
+/// Synthesize a base document [`CollectionMeta`] when `name` exists only in
+/// CRDT state and is not reserved.
+pub(crate) fn implicit_collection_meta_for(
+    crdt: &std::sync::Arc<std::sync::Mutex<crate::engine::crdt::CrdtEngine>>,
+    name: &str,
+) -> Result<Option<CollectionMeta>, crate::error::LiteError> {
+    if is_reserved_collection(name) {
+        return Ok(None);
+    }
+    let crdt = crate::engine::crdt::crdt_view_for_collection(crdt, name)?;
+    if !crdt.has_collection(name) {
+        return Ok(None);
+    }
+    Ok(Some(CollectionMeta {
+        name: name.to_string(),
+        collection_type: "document".to_string(),
+        created_at_ms: 0,
+        fields: Vec::new(),
+        config_json: None,
+        descriptor_json: None,
+        bitemporal: false,
+        crdt: false,
+        descriptor_version: 1,
+        type_guards: Vec::new(),
+    }))
 }

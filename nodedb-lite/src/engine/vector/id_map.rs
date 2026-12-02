@@ -2,16 +2,8 @@
 
 //! Bidirectional binding between HNSW node ids and document ids.
 //!
-//! Each HNSW index (keyed by its index key: `"{collection}"` for the base
-//! vector, `"{collection}:{field}"` for a named one) binds every document id
-//! to at most one live node, and every node to one document id. Both
-//! directions live behind one type, so no caller can update one side only.
-//!
-//! Bindings are grouped per index key rather than flattened into
-//! `"{index_key}:{node}"` strings. A flat string key makes `chat` a prefix of
-//! `chat2:*` and of the named key `chat:field:*`, so a prefix match leaks
-//! nodes of one index into another. The flat form survives only as the
-//! persisted layout ([`VectorIdMap::to_entries`] / [`VectorIdMap::from_entries`]).
+//! Each structured collection/field identity owns independent node bindings.
+//! Both directions live behind one type, so callers cannot update one side alone.
 
 use std::collections::HashMap;
 
@@ -75,16 +67,38 @@ impl IndexIdMap {
         self.by_doc.is_empty()
     }
 
+    pub(crate) fn memory_usage_bytes(&self) -> usize {
+        self.by_node.capacity() * (std::mem::size_of::<(u32, String)>() + 1)
+            + self.by_doc.capacity() * (std::mem::size_of::<(String, u32)>() + 1)
+            + self.by_node.values().map(String::capacity).sum::<usize>()
+            + self.by_doc.keys().map(String::capacity).sum::<usize>()
+    }
+
     /// Every `(doc_id, node)` binding, in no fixed order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> {
         self.by_doc.iter().map(|(doc, node)| (doc.as_str(), *node))
+    }
+
+    /// The bindings renumbered by a compaction map: `map[old]` is the new
+    /// node, or `u32::MAX` for a removed node. A binding to a removed node
+    /// or to a node past the map drops.
+    pub(crate) fn remapped(&self, map: &[u32]) -> Self {
+        let mut out = Self::default();
+        for (doc_id, &node) in &self.by_doc {
+            if let Some(&new) = map.get(node as usize)
+                && new != u32::MAX
+            {
+                out.bind(doc_id, new);
+            }
+        }
+        out
     }
 }
 
 /// The node ↔ document bindings of every HNSW index, keyed by index key.
 #[derive(Debug, Default, Clone)]
 pub struct VectorIdMap {
-    indexes: HashMap<String, IndexIdMap>,
+    indexes: HashMap<crate::engine::vector::VectorIndexKey, IndexIdMap>,
 }
 
 /// The vectors attached to one document id of one collection.
@@ -105,15 +119,7 @@ impl AttachedVectors {
 }
 
 /// One persisted binding: `("{index_key}:{node}", doc_id, node)`.
-pub type PersistedIdEntry = (String, String, u32);
-
-/// The index key of one persisted binding: its composite key minus the
-/// `":{node}"` suffix. `None` when the composite key does not end in its own
-/// node id.
-pub fn persisted_index_key(entry: &PersistedIdEntry) -> Option<&str> {
-    let (composite, _, node) = entry;
-    composite.strip_suffix(&format!(":{node}"))
-}
+pub type PersistedIdEntry = (crate::engine::vector::VectorIndexKey, String, u32);
 
 impl VectorIdMap {
     pub fn new() -> Self {
@@ -121,13 +127,18 @@ impl VectorIdMap {
     }
 
     /// The bindings of `index_key`, when it has any.
-    pub fn index(&self, index_key: &str) -> Option<&IndexIdMap> {
+    pub fn index(&self, index_key: &crate::engine::vector::VectorIndexKey) -> Option<&IndexIdMap> {
         self.indexes.get(index_key)
     }
 
     /// Bind `doc_id` to `node` in `index_key`. Returns the node `doc_id` was
     /// bound to before, when different: the caller tombstones it.
-    pub fn bind(&mut self, index_key: &str, doc_id: &str, node: u32) -> Option<u32> {
+    pub fn bind(
+        &mut self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        doc_id: &str,
+        node: u32,
+    ) -> Option<u32> {
         self.indexes
             .entry(index_key.to_owned())
             .or_default()
@@ -135,17 +146,29 @@ impl VectorIdMap {
     }
 
     /// The node bound to `doc_id` in `index_key`.
-    pub fn node(&self, index_key: &str, doc_id: &str) -> Option<u32> {
+    pub fn node(
+        &self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        doc_id: &str,
+    ) -> Option<u32> {
         self.indexes.get(index_key)?.node(doc_id)
     }
 
     /// The document bound to `node` in `index_key`.
-    pub fn doc_id(&self, index_key: &str, node: u32) -> Option<&str> {
+    pub fn doc_id(
+        &self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        node: u32,
+    ) -> Option<&str> {
         self.indexes.get(index_key)?.doc_id(node)
     }
 
     /// Remove the binding of `doc_id` in `index_key`. Returns its node.
-    pub fn unbind_doc(&mut self, index_key: &str, doc_id: &str) -> Option<u32> {
+    pub fn unbind_doc(
+        &mut self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        doc_id: &str,
+    ) -> Option<u32> {
         let ids = self.indexes.get_mut(index_key)?;
         let node = ids.unbind_doc(doc_id);
         if ids.is_empty() {
@@ -155,7 +178,11 @@ impl VectorIdMap {
     }
 
     /// Remove the binding of `node` in `index_key`. Returns its document id.
-    pub fn unbind_node(&mut self, index_key: &str, node: u32) -> Option<String> {
+    pub fn unbind_node(
+        &mut self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        node: u32,
+    ) -> Option<String> {
         let ids = self.indexes.get_mut(index_key)?;
         let doc_id = ids.unbind_node(node);
         if ids.is_empty() {
@@ -172,13 +199,13 @@ impl VectorIdMap {
             if ids.node(doc_id).is_none() {
                 continue;
             }
-            if index_key == collection {
+            if index_key.collection() != collection {
+                continue;
+            }
+            if index_key.field().is_empty() {
                 attached.base = true;
-            } else if let Some(field) = index_key
-                .strip_prefix(collection)
-                .and_then(|rest| rest.strip_prefix(':'))
-            {
-                attached.named.push(field.to_owned());
+            } else {
+                attached.named.push(index_key.field().to_owned());
             }
         }
         attached.named.sort();
@@ -186,12 +213,16 @@ impl VectorIdMap {
     }
 
     /// Remove every binding of `index_key`.
-    pub fn remove_index(&mut self, index_key: &str) {
+    pub fn remove_index(&mut self, index_key: &crate::engine::vector::VectorIndexKey) {
         self.indexes.remove(index_key);
     }
 
     /// Replace every binding of `index_key` with `ids`.
-    pub fn replace_index(&mut self, index_key: &str, ids: IndexIdMap) {
+    pub fn replace_index(
+        &mut self,
+        index_key: &crate::engine::vector::VectorIndexKey,
+        ids: IndexIdMap,
+    ) {
         if ids.is_empty() {
             self.indexes.remove(index_key);
         } else {
@@ -214,29 +245,17 @@ impl VectorIdMap {
         let mut out = Vec::with_capacity(self.len());
         for (index_key, ids) in &self.indexes {
             for (doc_id, node) in ids.iter() {
-                out.push((format!("{index_key}:{node}"), doc_id.to_owned(), node));
+                out.push((index_key.clone(), doc_id.to_owned(), node));
             }
         }
         out
     }
 
-    /// Rebuild from the persisted layout.
-    ///
-    /// The index key is the composite key minus its `":{node}"` suffix; an
-    /// entry whose composite key does not end in its own node id is skipped.
-    /// When one document holds several nodes in one index, the highest node
-    /// wins: node ids grow with each insert, so it is the latest vector. The
-    /// other nodes are returned as `(index_key, node)` for the caller to
-    /// tombstone.
-    pub fn from_entries(entries: Vec<PersistedIdEntry>) -> (Self, Vec<(String, u32)>) {
-        let mut parsed: Vec<(String, String, u32)> = entries
-            .into_iter()
-            .filter_map(|entry| {
-                let index_key = persisted_index_key(&entry)?.to_owned();
-                let (_, doc_id, node) = entry;
-                Some((index_key, doc_id, node))
-            })
-            .collect();
+    /// Rebuild exact index bindings. Higher node ids replace earlier bindings.
+    pub fn from_entries(
+        entries: Vec<PersistedIdEntry>,
+    ) -> (Self, Vec<(crate::engine::vector::VectorIndexKey, u32)>) {
+        let mut parsed = entries;
         parsed.sort_by_key(|(_, _, node)| *node);
         let mut map = Self::new();
         let mut displaced = Vec::new();
@@ -252,61 +271,71 @@ impl VectorIdMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::vector::VectorIndexKey;
+    fn base(name: &str) -> VectorIndexKey {
+        VectorIndexKey::new(name, "")
+    }
 
     #[test]
     fn rebinding_a_document_returns_the_displaced_node() {
         let mut map = VectorIdMap::new();
-        assert_eq!(map.bind("c", "a", 0), None);
-        assert_eq!(map.bind("c", "a", 1), Some(0));
-        assert_eq!(map.node("c", "a"), Some(1));
-        assert_eq!(map.doc_id("c", 0), None);
-        assert_eq!(map.doc_id("c", 1), Some("a"));
+        assert_eq!(map.bind(&base("c"), "a", 0), None);
+        assert_eq!(map.bind(&base("c"), "a", 1), Some(0));
+        assert_eq!(map.node(&base("c"), "a"), Some(1));
+        assert_eq!(map.doc_id(&base("c"), 0), None);
+        assert_eq!(map.doc_id(&base("c"), 1), Some("a"));
         assert_eq!(map.len(), 1);
     }
 
     #[test]
     fn indexes_with_shared_prefixes_stay_separate() {
         let mut map = VectorIdMap::new();
-        map.bind("chat", "a", 0);
-        map.bind("chat2", "b", 0);
-        map.bind("chat:emb", "c", 0);
-        assert_eq!(map.doc_id("chat", 0), Some("a"));
-        assert_eq!(map.index("chat").map(IndexIdMap::len), Some(1));
-        map.remove_index("chat");
-        assert_eq!(map.doc_id("chat2", 0), Some("b"));
-        assert_eq!(map.doc_id("chat:emb", 0), Some("c"));
+        map.bind(&base("chat"), "a", 0);
+        map.bind(&base("chat2"), "b", 0);
+        map.bind(&VectorIndexKey::new("chat", "emb"), "c", 0);
+        assert_eq!(map.doc_id(&base("chat"), 0), Some("a"));
+        assert_eq!(map.index(&base("chat")).map(IndexIdMap::len), Some(1));
+        map.remove_index(&base("chat"));
+        assert_eq!(map.doc_id(&base("chat2"), 0), Some("b"));
+        assert_eq!(
+            map.doc_id(&VectorIndexKey::new("chat", "emb"), 0),
+            Some("c")
+        );
     }
 
     #[test]
     fn unbind_removes_both_directions() {
         let mut map = VectorIdMap::new();
-        map.bind("c", "a", 3);
-        assert_eq!(map.unbind_doc("c", "a"), Some(3));
-        assert_eq!(map.doc_id("c", 3), None);
-        map.bind("c", "b", 4);
-        assert_eq!(map.unbind_node("c", 4), Some("b".to_owned()));
-        assert_eq!(map.node("c", "b"), None);
+        map.bind(&base("c"), "a", 3);
+        assert_eq!(map.unbind_doc(&base("c"), "a"), Some(3));
+        assert_eq!(map.doc_id(&base("c"), 3), None);
+        map.bind(&base("c"), "b", 4);
+        assert_eq!(map.unbind_node(&base("c"), 4), Some("b".to_owned()));
+        assert_eq!(map.node(&base("c"), "b"), None);
         assert!(map.is_empty());
     }
 
     #[test]
     fn persisted_entries_round_trip_named_keys() {
         let mut map = VectorIdMap::new();
-        map.bind("chat", "x:1", 0);
-        map.bind("chat:emb", "y", 7);
+        map.bind(&base("chat"), "x:1", 0);
+        map.bind(&VectorIndexKey::new("chat", "emb"), "y", 7);
         let (restored, displaced) = VectorIdMap::from_entries(map.to_entries());
         assert!(displaced.is_empty());
-        assert_eq!(restored.doc_id("chat", 0), Some("x:1"));
-        assert_eq!(restored.doc_id("chat:emb", 7), Some("y"));
+        assert_eq!(restored.doc_id(&base("chat"), 0), Some("x:1"));
+        assert_eq!(
+            restored.doc_id(&VectorIndexKey::new("chat", "emb"), 7),
+            Some("y")
+        );
     }
 
     #[test]
     fn attached_vectors_cover_base_and_named_indexes_only() {
         let mut map = VectorIdMap::new();
-        map.bind("chat", "a", 0);
-        map.bind("chat:emb", "a", 0);
-        map.bind("chat2", "a", 0);
-        map.bind("chat:title", "b", 0);
+        map.bind(&base("chat"), "a", 0);
+        map.bind(&VectorIndexKey::new("chat", "emb"), "a", 0);
+        map.bind(&base("chat2"), "a", 0);
+        map.bind(&VectorIndexKey::new("chat", "title"), "b", 0);
         assert_eq!(
             map.attached_vectors("chat", "a"),
             AttachedVectors {
@@ -318,13 +347,30 @@ mod tests {
     }
 
     #[test]
+    fn remapped_bindings_follow_the_map_and_drop_removed_nodes() {
+        let mut ids = IndexIdMap::default();
+        ids.bind("a", 0);
+        ids.bind("b", 2);
+        ids.bind("c", 3);
+        ids.bind("d", 9);
+        let map = [0, u32::MAX, 1, u32::MAX];
+        let out = ids.remapped(&map);
+        assert_eq!(out.node("a"), Some(0));
+        assert_eq!(out.node("b"), Some(1));
+        assert_eq!(out.doc_id(1), Some("b"));
+        assert_eq!(out.node("c"), None, "node 3 is removed");
+        assert_eq!(out.node("d"), None, "node 9 is past the map");
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
     fn persisted_duplicates_keep_the_latest_node() {
         let entries = vec![
-            ("c:5".to_owned(), "a".to_owned(), 5),
-            ("c:2".to_owned(), "a".to_owned(), 2),
+            (base("c"), "a".to_owned(), 5),
+            (base("c"), "a".to_owned(), 2),
         ];
         let (map, displaced) = VectorIdMap::from_entries(entries);
-        assert_eq!(map.node("c", "a"), Some(5));
-        assert_eq!(displaced, vec![("c".to_owned(), 2)]);
+        assert_eq!(map.node(&base("c"), "a"), Some(5));
+        assert_eq!(displaced, vec![(base("c"), 2)]);
     }
 }

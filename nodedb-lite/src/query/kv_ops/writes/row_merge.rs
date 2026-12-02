@@ -7,25 +7,35 @@
 //!   field set or transfer against it is a `TypeMismatch`, as Redis refuses
 //!   `HSET` on a string key. It is never replaced by a map.
 //! - Field values arrive as standard MessagePack. Empty bytes set `NULL`.
-//! - The result is a map body in the canonical encoding.
+//! - The result re-encodes in the shape the row was read in, so a native
+//!   row keeps its typed columns. A fresh row is a map body.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 
+use nodedb_physical::physical_plan::TransferAmount;
+use nodedb_query::msgpack_scan::KvBodyShape;
 use nodedb_types::value::Value;
+use rust_decimal::Decimal;
 
 use crate::error::LiteError;
-use crate::query::kv_ops::body::{decode_kv_map, encode_kv_map};
+use crate::query::kv_ops::body::{encode_kv_body, kv_body_columns};
 
-/// The typed columns of `body`, refusing a raw body with `TypeMismatch`.
+/// The typed columns of `body` and its shape, refusing a raw body with
+/// `TypeMismatch`.
 fn typed_columns(
     collection: &str,
     body: &[u8],
     what: &str,
-) -> Result<HashMap<String, Value>, LiteError> {
-    decode_kv_map(body)?.ok_or_else(|| LiteError::TypeMismatch {
-        collection: collection.to_owned(),
-        detail: format!("{what} holds a bare value, not a hash; it requires typed columns"),
-    })
+) -> Result<(HashMap<String, Value>, KvBodyShape), LiteError> {
+    let (columns, shape) = kv_body_columns(body)?;
+    if shape == KvBodyShape::Raw {
+        return Err(LiteError::TypeMismatch {
+            collection: collection.to_owned(),
+            detail: format!("{what} holds a bare value, not a hash; it requires typed columns"),
+        });
+    }
+    Ok((columns, shape))
 }
 
 /// Merge `updates` into `current` (an absent key starts from no columns)
@@ -35,8 +45,8 @@ pub(crate) fn merge_field_updates(
     current: Option<&[u8]>,
     updates: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, LiteError> {
-    let mut row = match current {
-        None => HashMap::new(),
+    let (mut row, shape) = match current {
+        None => (HashMap::new(), KvBodyShape::Map),
         Some(body) => typed_columns(collection, body, "key")?,
     };
     for (field, bytes) in updates {
@@ -49,7 +59,7 @@ pub(crate) fn merge_field_updates(
         };
         row.insert(field.clone(), value);
     }
-    encode_kv_map(row)
+    encode_kv_body(row, shape)
 }
 
 /// The two rows a fungible transfer writes.
@@ -65,37 +75,137 @@ pub(crate) struct TransferRows {
 /// `field` starts at 0. A source without a numeric `field`, a non-numeric
 /// `field` on either side, or a raw body on either side is a
 /// `TypeMismatch`. A source balance below `amount` is refused.
+///
+/// A decimal amount, or a decimal balance on either side, moves by exact
+/// decimal arithmetic, and both balances are stored as typed decimals.
+/// Every other transfer moves by float arithmetic.
 pub(crate) fn compute_transfer(
     collection: &str,
     source: &[u8],
     dest: Option<&[u8]>,
     field: &str,
-    amount: f64,
+    amount: TransferAmount,
 ) -> Result<TransferRows, LiteError> {
-    let mut source_row = typed_columns(collection, source, "source")?;
-    let have =
-        numeric_field(collection, &source_row, field)?.ok_or_else(|| LiteError::TypeMismatch {
-            collection: collection.to_owned(),
-            detail: format!("field '{field}' is not numeric or missing"),
-        })?;
-    if have < amount {
-        return Err(LiteError::BadRequest {
-            detail: format!(
-                "Transfer: insufficient balance in '{collection}': source has {have}, need {amount}"
-            ),
-        });
-    }
-    let mut dest_row = match dest.filter(|b| !b.is_empty()) {
-        None => HashMap::with_capacity(1),
+    let (mut source_row, source_shape) = typed_columns(collection, source, "source")?;
+    let (mut dest_row, dest_shape) = match dest.filter(|b| !b.is_empty()) {
+        None => (HashMap::with_capacity(1), KvBodyShape::Map),
         Some(body) => typed_columns(collection, body, "destination")?,
     };
-    let dest_balance = numeric_field(collection, &dest_row, field)?.unwrap_or(0.0);
-
-    source_row.insert(field.to_owned(), numeric_value(have - amount));
-    dest_row.insert(field.to_owned(), numeric_value(dest_balance + amount));
+    let holds_decimal =
+        |row: &HashMap<String, Value>| matches!(row.get(field), Some(Value::Decimal(_)));
+    let (source_after, dest_after) = if matches!(amount, TransferAmount::Decimal(_))
+        || holds_decimal(&source_row)
+        || holds_decimal(&dest_row)
+    {
+        move_decimal(collection, &source_row, &dest_row, field, amount)?
+    } else {
+        move_float(collection, &source_row, &dest_row, field, amount.to_f64())?
+    };
+    source_row.insert(field.to_owned(), source_after);
+    dest_row.insert(field.to_owned(), dest_after);
     Ok(TransferRows {
-        source: encode_kv_map(source_row)?,
-        dest: encode_kv_map(dest_row)?,
+        source: encode_kv_body(source_row, source_shape)?,
+        dest: encode_kv_body(dest_row, dest_shape)?,
+    })
+}
+
+/// The source and destination balances a float transfer stores.
+fn move_float(
+    collection: &str,
+    source: &HashMap<String, Value>,
+    dest: &HashMap<String, Value>,
+    field: &str,
+    amount: f64,
+) -> Result<(Value, Value), LiteError> {
+    let have =
+        numeric_field(collection, source, field)?.ok_or_else(|| missing(collection, field))?;
+    if have < amount {
+        return Err(insufficient(collection, have, amount));
+    }
+    let dest_balance = numeric_field(collection, dest, field)?.unwrap_or(0.0);
+    Ok((
+        numeric_value(have - amount),
+        numeric_value(dest_balance + amount),
+    ))
+}
+
+/// The source and destination balances an exact decimal transfer stores.
+/// A sum past the `Decimal` range is `NumericValueOutOfRange`.
+fn move_decimal(
+    collection: &str,
+    source: &HashMap<String, Value>,
+    dest: &HashMap<String, Value>,
+    field: &str,
+    amount: TransferAmount,
+) -> Result<(Value, Value), LiteError> {
+    let amount = amount
+        .to_decimal()
+        .ok_or_else(|| LiteError::NumericValueOutOfRange {
+            detail: format!("TRANSFER amount {amount} is out of range for DECIMAL field '{field}'"),
+        })?;
+    let have =
+        decimal_field(collection, source, field)?.ok_or_else(|| missing(collection, field))?;
+    if have < amount {
+        return Err(insufficient(collection, have, amount));
+    }
+    let dest_balance = decimal_field(collection, dest, field)?.unwrap_or(Decimal::ZERO);
+    let source_after =
+        have.checked_sub(amount)
+            .ok_or_else(|| LiteError::NumericValueOutOfRange {
+                detail: format!("field '{field}': {have} - {amount} is out of the DECIMAL range"),
+            })?;
+    let dest_after =
+        dest_balance
+            .checked_add(amount)
+            .ok_or_else(|| LiteError::NumericValueOutOfRange {
+                detail: format!(
+                    "field '{field}': {dest_balance} + {amount} is out of the DECIMAL range"
+                ),
+            })?;
+    Ok((Value::Decimal(source_after), Value::Decimal(dest_after)))
+}
+
+/// The refusal of a source row that holds no number in `field`.
+fn missing(collection: &str, field: &str) -> LiteError {
+    LiteError::TypeMismatch {
+        collection: collection.to_owned(),
+        detail: format!("field '{field}' is not numeric or missing"),
+    }
+}
+
+/// The refusal of a source balance below the amount.
+fn insufficient(collection: &str, have: impl Display, need: impl Display) -> LiteError {
+    LiteError::BadRequest {
+        detail: format!(
+            "Transfer: insufficient balance in '{collection}': source has {have}, need {need}"
+        ),
+    }
+}
+
+/// `field` as an exact decimal: `None` when absent, `TypeMismatch` when not
+/// a number. A float converts through its shortest round-trip text, and
+/// decimal text reads as its decimal.
+fn decimal_field(
+    collection: &str,
+    row: &HashMap<String, Value>,
+    field: &str,
+) -> Result<Option<Decimal>, LiteError> {
+    let parsed = match row.get(field) {
+        None => return Ok(None),
+        Some(Value::Decimal(d)) => Some(*d),
+        Some(Value::Integer(i)) => Some(Decimal::from(*i)),
+        Some(Value::Float(f)) => f.to_string().parse().ok(),
+        Some(Value::String(text)) => text.trim().parse().ok(),
+        Some(other) => {
+            return Err(LiteError::TypeMismatch {
+                collection: collection.to_owned(),
+                detail: format!("field '{field}' is {}, not numeric", other.type_name()),
+            });
+        }
+    };
+    parsed.map(Some).ok_or_else(|| LiteError::TypeMismatch {
+        collection: collection.to_owned(),
+        detail: format!("field '{field}' does not hold a DECIMAL value"),
     })
 }
 
@@ -128,6 +238,7 @@ fn numeric_value(v: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::kv_ops::body::{decode_kv_map, encode_kv_map};
 
     fn int(v: i64) -> Vec<u8> {
         nodedb_types::value_to_msgpack(&Value::Integer(v)).expect("encode")
@@ -174,26 +285,72 @@ mod tests {
         assert_eq!(column(&merged, "f"), Some(Value::Null));
     }
 
+    fn float(amount: f64) -> TransferAmount {
+        TransferAmount::Float(amount)
+    }
+
+    fn dec(text: &str) -> Decimal {
+        text.parse().expect("decimal")
+    }
+
     #[test]
     fn a_transfer_moves_an_integer_balance_and_keeps_it_integral() {
-        let rows = compute_transfer("c", &row(&[("bal", 10)]), None, "bal", 4.0).expect("move");
+        let rows =
+            compute_transfer("c", &row(&[("bal", 10)]), None, "bal", float(4.0)).expect("move");
         assert_eq!(column(&rows.source, "bal"), Some(Value::Integer(6)));
         assert_eq!(column(&rows.dest, "bal"), Some(Value::Integer(4)));
     }
 
     #[test]
     fn a_transfer_refuses_a_raw_side() {
-        let err = compute_transfer("c", b"10", None, "bal", 1.0).expect_err("raw source");
+        let err = compute_transfer("c", b"10", None, "bal", float(1.0)).expect_err("raw source");
         assert!(matches!(err, LiteError::TypeMismatch { .. }));
-        let err = compute_transfer("c", &row(&[("bal", 10)]), Some(b"5"), "bal", 1.0)
+        let err = compute_transfer("c", &row(&[("bal", 10)]), Some(b"5"), "bal", float(1.0))
             .expect_err("raw destination");
         assert!(matches!(err, LiteError::TypeMismatch { .. }));
     }
 
     #[test]
     fn a_transfer_refuses_an_insufficient_balance() {
-        let err =
-            compute_transfer("c", &row(&[("bal", 1)]), None, "bal", 5.0).expect_err("too little");
+        let err = compute_transfer("c", &row(&[("bal", 1)]), None, "bal", float(5.0))
+            .expect_err("too little");
         assert!(matches!(err, LiteError::BadRequest { .. }));
+    }
+
+    /// A decimal balance moves by the exact amount and stays a typed
+    /// decimal on both sides.
+    #[test]
+    fn a_decimal_balance_moves_exactly_and_stays_typed() {
+        let source = encode_kv_map(HashMap::from([(
+            "bal".to_string(),
+            Value::Decimal(dec("100.00")),
+        )]))
+        .expect("encode row");
+        let dest = encode_kv_map(HashMap::from([(
+            "bal".to_string(),
+            Value::Decimal(dec("5.25")),
+        )]))
+        .expect("encode row");
+        let rows = compute_transfer("c", &source, Some(&dest), "bal", float(30.1)).expect("move");
+        assert_eq!(
+            column(&rows.source, "bal"),
+            Some(Value::Decimal(dec("69.90")))
+        );
+        assert_eq!(
+            column(&rows.dest, "bal"),
+            Some(Value::Decimal(dec("35.35")))
+        );
+
+        let exact = compute_transfer(
+            "c",
+            &row(&[("bal", 2)]),
+            None,
+            "bal",
+            TransferAmount::Decimal(dec("0.25")),
+        )
+        .expect("move");
+        assert!(
+            matches!(column(&exact.source, "bal"), Some(Value::Decimal(d)) if d.to_string() == "1.75")
+        );
     }
 }

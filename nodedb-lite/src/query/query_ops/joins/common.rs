@@ -1,30 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared helpers reused across join variants.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::query::JoinProjection;
+use nodedb_physical::physical_plan::{ANTI_NULL_AWARE_CORRELATED_JOIN, SCALAR_LEFT_JOIN};
+use nodedb_query::join_match::{JoinBuckets, MatchScratch};
 use nodedb_query::scan_filter::ScanFilter;
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::document_ops::reads::scan;
+use crate::query::document_ops::history_reads::{ScanRead, scan_at};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
 // ─── Collection scan ─────────────────────────────────────────────────────────
 
-/// Scan all rows from a collection and return them as `HashMap<String, Value>`.
+/// Scan every row of a document collection at `scope`, each as a
+/// column-keyed map.
 ///
-/// Uses document_ops::reads::scan (schemaless/strict), then converts each row
-/// to a column-keyed map using the result's column names.
+/// A bitemporal collection reads its history at the cut `scope` names. A
+/// scope `read_cut` refuses answers that error.
 pub async fn scan_collection<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
+    scope: SystemTimeScope,
 ) -> Result<Vec<HashMap<String, Value>>, LiteError> {
-    let result = scan(engine, collection, usize::MAX, 0).await?;
-    Ok(rows_to_maps(result))
+    Ok(scan_collection_with_columns(engine, collection, scope)
+        .await?
+        .1)
+}
+
+pub(crate) async fn scan_collection_with_columns<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    scope: SystemTimeScope,
+) -> Result<(Vec<String>, Vec<HashMap<String, Value>>), LiteError> {
+    let result = scan_at(engine, collection, ScanRead::whole(scope)).await?;
+    Ok((result.columns.clone(), rows_to_maps(result)))
 }
 
 /// Convert a QueryResult into a list of column-keyed maps.
@@ -57,14 +73,17 @@ pub fn decode_filters(bytes: &[u8]) -> Result<Vec<ScanFilter>, LiteError> {
 pub fn apply_filters(
     rows: Vec<HashMap<String, Value>>,
     filters: &[ScanFilter],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<HashMap<String, Value>>, LiteError> {
     if filters.is_empty() {
         return Ok(rows);
     }
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
-        let doc = Value::Object(row.clone());
-        if ScanFilter::all_match_value(filters, &doc)? {
+        let doc = Value::Object(row);
+        if ScanFilter::all_match_value(filters, &doc, crs)?
+            && let Value::Object(row) = doc
+        {
             kept.push(row);
         }
     }
@@ -77,6 +96,16 @@ pub fn join_key(row: &HashMap<String, Value>, cols: &[String]) -> Vec<Value> {
     cols.iter()
         .map(|c| row.get(c).cloned().unwrap_or(Value::Null))
         .collect()
+}
+
+/// `rows` filed by their key over `keys`, numbered by position. A row with
+/// a NULL key component files nowhere and matches no row.
+pub(crate) fn file_rows(rows: &[HashMap<String, Value>], keys: &[String]) -> JoinBuckets {
+    let mut buckets = JoinBuckets::default();
+    for (index, row) in rows.iter().enumerate() {
+        buckets.insert(index, join_key(row, keys));
+    }
+    buckets
 }
 
 // ─── Merge rows ───────────────────────────────────────────────────────────────
@@ -124,19 +153,63 @@ pub fn apply_projection(
 
 /// Convert a list of maps to a QueryResult with stable column order.
 pub fn maps_to_result(rows: Vec<HashMap<String, Value>>) -> QueryResult {
-    if rows.is_empty() {
-        return QueryResult::empty();
+    maps_to_result_with_columns(rows, Vec::new())
+}
+
+pub fn maps_to_result_with_columns(
+    rows: Vec<HashMap<String, Value>>,
+    columns: Vec<String>,
+) -> QueryResult {
+    maps_to_result_with_projection(rows, columns, &[])
+}
+
+pub(super) fn columns_with_rows(
+    columns: &[String],
+    rows: &[HashMap<String, Value>],
+) -> Vec<String> {
+    columns
+        .iter()
+        .chain(rows.iter().flat_map(|row| row.keys()))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn maps_to_result_with_projection(
+    rows: Vec<HashMap<String, Value>>,
+    columns: Vec<String>,
+    projection: &[JoinProjection],
+) -> QueryResult {
+    if !projection.is_empty() {
+        let columns = projection
+            .iter()
+            .map(|column| column.output.clone())
+            .collect();
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                projection
+                    .iter()
+                    .map(|column| row.get(&column.source).cloned().unwrap_or(Value::Null))
+                    .collect()
+            })
+            .collect();
+        return QueryResult {
+            columns,
+            rows,
+            rows_affected: 0,
+            command: None,
+        };
     }
-    // Collect all column names from first row (stable insertion order not guaranteed,
-    // use a sorted list for determinism).
-    let mut columns: Vec<String> = rows[0].keys().cloned().collect();
+    let mut columns = columns_with_rows(&columns, &rows);
     columns.sort();
     let result_rows = rows
         .into_iter()
-        .map(|row| {
+        .map(|mut row| {
             columns
                 .iter()
-                .map(|col| row.get(col).cloned().unwrap_or(Value::Null))
+                .map(|col| row.remove(col).unwrap_or(Value::Null))
                 .collect()
         })
         .collect();
@@ -148,36 +221,7 @@ pub fn maps_to_result(rows: Vec<HashMap<String, Value>>) -> QueryResult {
     }
 }
 
-// ─── Hash-join core ───────────────────────────────────────────────────────────
-
-/// Stable string discriminant for a `Vec<Value>` join key.
-fn join_key_str(key: &[Value]) -> String {
-    key.iter()
-        .map(|v| match v {
-            Value::Null => "null".to_string(),
-            Value::Bool(b) => format!("b:{b}"),
-            Value::Integer(n) => format!("i:{n}"),
-            Value::Float(f) => format!("f:{f}"),
-            Value::String(s) => format!("s:{s}"),
-            Value::Uuid(s) | Value::Ulid(s) | Value::Regex(s) => format!("str:{s}"),
-            Value::Bytes(b) => format!("by:{}", b.len()),
-            Value::Array(a) | Value::Set(a) => format!("a:{}", a.len()),
-            Value::Object(m) => format!("o:{}", m.len()),
-            _ => "other".to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("|")
-}
-
-/// Core hash-join: build from `build_side`, probe `probe_side`.
-///
-/// Returns merged rows in probe order. `join_type` governs null-extension:
-/// - "inner": only matched rows
-/// - "left": all probe rows, right-null on miss
-/// - "right": all build rows, left-null on miss (inverted roles returned)
-/// - "full": union of left + right
-/// - "semi": probe rows that matched (no right cols)
-/// - "anti": probe rows that did NOT match (no right cols)
+/// Execute an equi-join without predicates.
 pub fn hash_join(
     build_side: Vec<HashMap<String, Value>>,
     probe_side: Vec<HashMap<String, Value>>,
@@ -186,75 +230,237 @@ pub fn hash_join(
     join_type: &str,
     right_alias: Option<&str>,
     limit: usize,
-) -> Vec<HashMap<String, Value>> {
-    // Build phase: HashMap<key_str, (original_build_indices, rows)>.
-    // We track the original index into `build_side` to enable right/full outer.
-    let mut build_map: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, row) in build_side.iter().enumerate() {
-        let key = join_key(row, build_keys);
-        let key_str = join_key_str(&key);
-        build_map.entry(key_str).or_default().push(idx);
+) -> Result<Vec<HashMap<String, Value>>, LiteError> {
+    let crs = CrsContext::builtin_only();
+    let spec = super::spec::JoinSpec {
+        join_type,
+        limit,
+        ..Default::default()
+    };
+    let mut stage = super::emission::JoinEmission::new(&spec, &crs, &[], None);
+    let mut output = Vec::new();
+    hash_join_into(
+        &build_side,
+        &probe_side,
+        build_keys,
+        probe_keys,
+        right_alias,
+        &mut stage,
+        &mut |row| {
+            output.push(row);
+            output.len() >= limit
+        },
+    )?;
+    Ok(output)
+}
+
+/// Whether the physical join `join_type` decides each outer row from every
+/// build row its key reaches: a scalar left join counts them, and a
+/// correlated `NOT IN` reads each group's NULL facts. The hash probe
+/// answers both.
+pub(super) fn reads_key_groups(join_type: &str) -> bool {
+    matches!(
+        join_type,
+        SCALAR_LEFT_JOIN | ANTI_NULL_AWARE_CORRELATED_JOIN
+    )
+}
+
+pub(super) fn hash_join_into(
+    build: &[HashMap<String, Value>],
+    probe: &[HashMap<String, Value>],
+    build_keys: &[String],
+    probe_keys: &[String],
+    right_alias: Option<&str>,
+    stage: &mut super::emission::JoinEmission<'_, '_>,
+    emit: &mut impl FnMut(HashMap<String, Value>) -> bool,
+) -> Result<(), LiteError> {
+    match stage.join_type() {
+        super::null_aware::NULL_AWARE_ANTI => {
+            return super::null_aware::hash_join_into(
+                build,
+                probe,
+                build_keys,
+                probe_keys,
+                right_alias,
+                stage,
+                emit,
+            );
+        }
+        ANTI_NULL_AWARE_CORRELATED_JOIN => {
+            return super::null_aware_correlated::hash_join_into(
+                build, probe, build_keys, probe_keys, stage, emit,
+            );
+        }
+        SCALAR_LEFT_JOIN => {
+            return super::scalar_cross::scalar_left_into(
+                build,
+                probe,
+                build_keys,
+                probe_keys,
+                right_alias,
+                stage,
+                emit,
+            );
+        }
+        _ => {}
     }
-
-    let mut output: Vec<HashMap<String, Value>> = Vec::new();
-    let mut matched_build: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
-    // Probe phase.
-    'probe: for probe_row in &probe_side {
-        let key = join_key(probe_row, probe_keys);
-        let key_str = join_key_str(&key);
-        match build_map.get(&key_str) {
-            Some(indices) => {
-                for &bi in indices {
-                    let build_row = &build_side[bi];
-                    matched_build.insert(bi);
-
-                    if join_type == "semi" {
-                        output.push(probe_row.clone());
-                        if output.len() >= limit {
-                            break 'probe;
-                        }
-                        break; // only one output per probe row for semi
-                    }
-                    if join_type == "anti" {
-                        break; // matched; do not emit for anti
-                    }
-                    let merged = merge_rows(probe_row, build_row, right_alias);
-                    output.push(merged);
-                    if output.len() >= limit {
-                        break 'probe;
-                    }
-                }
+    let buckets = file_rows(build, build_keys);
+    let mut scratch = MatchScratch::default();
+    let mut matched_build = vec![false; build.len()];
+    for left in probe {
+        // The hits are the build rows whose keys order `Equal` with the
+        // probe keys under `sql_order`, once each, in build order.
+        buckets.matches_into(&join_key(left, probe_keys), &mut scratch);
+        let semi = stage.join_type() == "semi";
+        let anti = stage.join_type() == "anti";
+        if (semi || anti) && !stage.has_residual() {
+            let matched = !scratch.hits.is_empty();
+            if ((semi && matched) || (anti && !matched)) && stage.emit(left.clone(), emit)? {
+                return Ok(());
             }
-            None => match join_type {
-                "left" | "full" => {
-                    output.push(probe_row.clone());
-                    if output.len() >= limit {
-                        break;
-                    }
-                }
-                "anti" => {
-                    output.push(probe_row.clone());
-                    if output.len() >= limit {
-                        break;
-                    }
-                }
-                _ => {}
-            },
+            continue;
+        }
+        let mut matched = false;
+        for &index in &scratch.hits {
+            let Some(right) = build.get(index) else {
+                continue;
+            };
+            let Some(row) = stage.accept(merge_rows(left, right, right_alias))? else {
+                continue;
+            };
+            matched = true;
+            if let Some(flag) = matched_build.get_mut(index) {
+                *flag = true;
+            }
+            if !semi && !anti && stage.emit(row, emit)? {
+                return Ok(());
+            }
+        }
+        if semi && matched && stage.emit(left.clone(), emit)? {
+            return Ok(());
+        }
+        if !matched
+            && super::scalar_cross::emits_unmatched_left(stage.join_type())
+            && stage.emit(left.clone(), emit)?
+        {
+            return Ok(());
         }
     }
-
-    // Right / full outer: emit unmatched build rows.
-    if join_type == "right" || join_type == "full" {
-        for (idx, build_row) in build_side.iter().enumerate() {
-            if !matched_build.contains(&idx) {
-                output.push(build_row.clone());
-                if output.len() >= limit {
-                    break;
-                }
+    if matches!(stage.join_type(), "right" | "full") {
+        for (index, row) in build.iter().enumerate() {
+            if !matched_build[index]
+                && stage.emit(merge_rows(&HashMap::new(), row, right_alias), emit)?
+            {
+                return Ok(());
             }
         }
     }
+    Ok(())
+}
 
-    output
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &str) -> Value {
+        Value::String(s.into())
+    }
+
+    /// The fixture of the join match rule: `'5'`, 5, 5.0, `'5.0'`, `'abc'`,
+    /// NULL.
+    fn fixture() -> Vec<Value> {
+        vec![
+            text("5"),
+            Value::Integer(5),
+            Value::Float(5.0),
+            text("5.0"),
+            text("abc"),
+            Value::Null,
+        ]
+    }
+
+    /// One build row per fixture value, numbered by position.
+    fn build_rows() -> Vec<HashMap<String, Value>> {
+        fixture()
+            .into_iter()
+            .zip(0i64..)
+            .map(|(k, id)| {
+                [("k".to_owned(), k), ("id".to_owned(), Value::Integer(id))]
+                    .into_iter()
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn probe_row(k: Value) -> HashMap<String, Value> {
+        [("p".to_owned(), k)].into_iter().collect()
+    }
+
+    fn join(probe: Vec<HashMap<String, Value>>, join_type: &str) -> Vec<HashMap<String, Value>> {
+        hash_join(
+            build_rows(),
+            probe,
+            &["k".into()],
+            &["p".into()],
+            join_type,
+            Some("r"),
+            usize::MAX,
+        )
+        .expect("join")
+    }
+
+    /// The build ids an inner join pairs with a probe of `k`.
+    fn matched_ids(k: Value) -> Vec<i64> {
+        join(vec![probe_row(k)], "inner")
+            .iter()
+            .filter_map(|row| match row.get("r.id") {
+                Some(Value::Integer(id)) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A probe pairs with the build rows `sql_order` reports equal.
+    #[test]
+    fn a_hash_join_matches_by_sql_order() {
+        assert_eq!(matched_ids(Value::Integer(5)), vec![0, 1, 2, 3]);
+        assert_eq!(matched_ids(Value::Float(5.0)), vec![0, 1, 2, 3]);
+        assert_eq!(matched_ids(text("5")), vec![0, 1, 2]);
+        assert_eq!(matched_ids(text("5.0")), vec![1, 2, 3]);
+        assert_eq!(matched_ids(text("abc")), vec![4]);
+        assert!(matched_ids(Value::Null).is_empty());
+        assert!(matched_ids(Value::Bool(true)).is_empty());
+    }
+
+    /// Semi and anti joins read whether any build row matches.
+    #[test]
+    fn semi_and_anti_read_any_match() {
+        let probes = || {
+            vec![
+                probe_row(text("5")),
+                probe_row(text("xyz")),
+                probe_row(Value::Null),
+            ]
+        };
+        assert_eq!(join(probes(), "semi"), vec![probe_row(text("5"))]);
+        assert_eq!(
+            join(probes(), "anti"),
+            vec![probe_row(text("xyz")), probe_row(Value::Null)]
+        );
+    }
+
+    /// A right join null-extends exactly the build rows no probe matches.
+    #[test]
+    fn a_right_join_flags_each_matched_build_row() {
+        let rows = join(vec![probe_row(text("5"))], "right");
+        let unmatched: Vec<&Value> = rows
+            .iter()
+            .filter(|row| !row.contains_key("p"))
+            .filter_map(|row| row.get("r.id"))
+            .collect();
+        assert_eq!(
+            unmatched,
+            vec![&Value::Integer(3), &Value::Integer(4), &Value::Integer(5)]
+        );
+    }
 }

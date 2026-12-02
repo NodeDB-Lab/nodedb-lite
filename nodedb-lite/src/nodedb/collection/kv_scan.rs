@@ -8,6 +8,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use super::super::{LockExt, NodeDbLite};
 use super::kv::{KV_FLUSH_THRESHOLD, decode_value, is_expired, kv_key, split_kv_key};
+use super::reserved::check_user_collection;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -30,30 +31,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> NodeDbResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.kv_flush_inner().await?;
+        check_user_collection(collection)?;
+        if let Some(pin) = self.pinned_read_scope(collection)? {
+            return self
+                .kv_range_scan_pinned(&pin, collection, start, end, limit)
+                .await;
+        }
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
-        let col_prefix_end = {
-            let mut p = collection.as_bytes().to_vec();
-            p.push(0);
-            p
-        };
-
-        // Build absolute start key (collection\0[user_start]).
-        let start_key: Option<Vec<u8>> = Some(match start {
-            Some(s) => {
-                let mut k = col_prefix_end.clone();
-                k.extend_from_slice(s);
-                k
-            }
-            None => col_prefix_end.clone(),
-        });
-
-        // Build absolute end key (collection\0[user_end]).
-        let end_key: Option<Vec<u8>> = end.map(|e| {
-            let mut k = col_prefix_end.clone();
-            k.extend_from_slice(e);
-            k
-        });
+        let (start_key, end_key) = range_bounds(collection, start, end);
 
         let entries = self
             .storage
@@ -63,8 +56,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 end_key.as_deref(),
                 limit.map(|l| l + 32), // over-fetch slightly to account for skipped expired keys
             )
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
 
         let mut results: Vec<(Vec<u8>, Vec<u8>)> =
             Vec::with_capacity(limit.unwrap_or(entries.len()).min(entries.len()));
@@ -92,12 +84,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
             results.push((user_key_bytes.to_vec(), user_bytes.to_vec()));
         }
 
-        // Lazy-delete expired keys discovered during scan.
-        if !expired_keys.is_empty() {
+        // Lazy-delete expired keys discovered during scan. A read-only
+        // database or a snapshot read reports them absent and keeps them.
+        // A snapshot read saw an older commit, so a key can hold a live value now.
+        if !expired_keys.is_empty()
+            && !self.fts_state.commits.is_read_only()
+            && !crate::storage::snapshot_scope::in_snapshot_scope()
+        {
             let should_flush = {
-                let mut buf = self.kv_local.write_buf.lock_or_recover();
+                let mut guard = self.kv_local.write_buf.lock_or_recover();
+                let buf = &mut *guard;
+                let overlay = std::sync::Arc::make_mut(&mut buf.overlay);
                 for rkey in &expired_keys {
-                    buf.overlay.insert(rkey.clone(), None);
+                    overlay.insert(rkey.clone(), None);
                     buf.ops.push(WriteOp::Delete {
                         ns: Namespace::Kv,
                         key: rkey.clone(),
@@ -113,10 +112,46 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
             if should_flush {
-                self.kv_flush_inner().await?;
+                self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
             }
         }
 
+        Ok(results)
+    }
+
+    async fn kv_range_scan_pinned(
+        &self,
+        pin: &crate::storage::pinned_read::PinnedRead,
+        collection: &str,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> NodeDbResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let (start_key, end_key) = range_bounds(collection, start, end);
+        let overlay_entries = crate::query::kv_ops::overlay::overlay_in_range(
+            pin.kv_overlay(),
+            collection,
+            start,
+            end,
+        );
+        let fetch_limit = limit.map(|l| pinned_fetch_limit(l, overlay_entries.len()));
+        let entries = self
+            .storage
+            .scan_range_bounded(
+                Namespace::Kv,
+                start_key.as_deref(),
+                end_key.as_deref(),
+                fetch_limit,
+            )
+            .await?;
+        let mut results = crate::query::kv_ops::overlay::merge_overlay_entries(
+            collection,
+            entries,
+            &overlay_entries,
+        );
+        if let Some(limit) = limit {
+            results.truncate(limit);
+        }
         Ok(results)
     }
 
@@ -126,7 +161,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// deletes any whose TTL deadline has passed. Returns the count of keys
     /// removed.
     pub async fn kv_compact_expired(&self, collection: &str) -> NodeDbResult<usize> {
-        self.kv_flush_inner().await?;
+        check_user_collection(collection)?;
+        self.fts_state
+            .commits
+            .check_writable("kv_compact_expired")
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
         let col_prefix = {
             let mut p = collection.as_bytes().to_vec();
@@ -137,8 +180,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let entries = self
             .storage
             .scan_range_bounded(Namespace::Kv, Some(&col_prefix), None, None)
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
 
         let now = crate::runtime::now_millis();
         let mut delete_ops: Vec<WriteOp> = Vec::new();
@@ -166,10 +208,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         let count = delete_ops.len();
         if count > 0 {
-            self.kv_local
-                .commit(&*self.storage, delete_ops)
+            let source = crate::query::kv_ops::source::engine_source(&self.query_engine);
+            #[cfg(not(target_arch = "wasm32"))]
+            let source = {
+                let mut source = source;
+                source.queue = None;
+                source
+            };
+            source
+                .commit(delete_ops, order, None, false, 0)
                 .await
-                .map_err(NodeDbError::storage)?;
+                .map_err(NodeDbError::from)?;
         }
 
         Ok(count)
@@ -188,15 +237,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
         cursor: &str,
         count: usize,
     ) -> NodeDbResult<Vec<(String, Vec<u8>)>> {
+        check_user_collection(collection)?;
+        if let Some(pin) = self.pinned_read_scope(collection)? {
+            return self.kv_scan_pinned(&pin, collection, cursor, count).await;
+        }
         // Flush pending writes so storage is up to date.
-        self.kv_flush_inner().await?;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
         let start = kv_key(collection, cursor.as_bytes());
         let entries = self
             .storage
             .scan_range(Namespace::Kv, &start, count)
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
 
         let mut results = Vec::with_capacity(entries.len());
         for (composite_key, raw_value) in entries {
@@ -220,17 +279,63 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(results)
     }
 
+    async fn kv_scan_pinned(
+        &self,
+        pin: &crate::storage::pinned_read::PinnedRead,
+        collection: &str,
+        cursor: &str,
+        count: usize,
+    ) -> NodeDbResult<Vec<(String, Vec<u8>)>> {
+        let overlay_entries = crate::query::kv_ops::overlay::overlay_in_range(
+            pin.kv_overlay(),
+            collection,
+            Some(cursor.as_bytes()),
+            None,
+        );
+        let fetch_limit = pinned_fetch_limit(count, overlay_entries.len());
+        let start = kv_key(collection, cursor.as_bytes());
+        let entries = self
+            .storage
+            .scan_range(Namespace::Kv, &start, fetch_limit)
+            .await?;
+        let merged = crate::query::kv_ops::overlay::merge_overlay_entries(
+            collection,
+            entries,
+            &overlay_entries,
+        );
+        let mut results = Vec::with_capacity(count.min(merged.len()));
+        for (key_bytes, user_bytes) in merged {
+            if results.len() >= count {
+                break;
+            }
+            if let Ok(key_str) = String::from_utf8(key_bytes) {
+                results.push((key_str, user_bytes));
+            }
+        }
+        Ok(results)
+    }
+
     /// List all keys in a KV collection.
     pub async fn kv_keys(&self, collection: &str) -> NodeDbResult<Vec<String>> {
+        check_user_collection(collection)?;
+        if let Some(pin) = self.pinned_read_scope(collection)? {
+            return self.kv_keys_pinned(&pin, collection).await;
+        }
         // Flush pending writes first.
-        self.kv_flush_inner().await?;
+        self.fts_state
+            .commits
+            .check_available()
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
 
         let prefix = kv_key(collection, b"");
         let entries = self
             .storage
             .scan_range(Namespace::Kv, &prefix, usize::MAX)
-            .await
-            .map_err(NodeDbError::storage)?;
+            .await?;
 
         let mut keys = Vec::with_capacity(entries.len());
         for (composite_key, raw_value) in entries {
@@ -253,6 +358,49 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
         Ok(keys)
+    }
+
+    fn pinned_read_scope(
+        &self,
+        collection: &str,
+    ) -> NodeDbResult<Option<crate::storage::pinned_read::SharedPin>> {
+        let Some(pin) = crate::storage::snapshot_scope::scoped_pin() else {
+            return Ok(None);
+        };
+        pin.check_collection(collection)
+            .map_err(NodeDbError::from)?;
+        self.fts_state
+            .commits
+            .check_readable()
+            .map_err(NodeDbError::from)?;
+        Ok(Some(pin))
+    }
+
+    async fn kv_keys_pinned(
+        &self,
+        pin: &crate::storage::pinned_read::PinnedRead,
+        collection: &str,
+    ) -> NodeDbResult<Vec<String>> {
+        let overlay_entries = crate::query::kv_ops::overlay::overlay_in_range(
+            pin.kv_overlay(),
+            collection,
+            None,
+            None,
+        );
+        let prefix = kv_key(collection, b"");
+        let entries = self
+            .storage
+            .scan_range(Namespace::Kv, &prefix, usize::MAX)
+            .await?;
+        let merged = crate::query::kv_ops::overlay::merge_overlay_entries(
+            collection,
+            entries,
+            &overlay_entries,
+        );
+        Ok(merged
+            .into_iter()
+            .filter_map(|(key_bytes, _)| String::from_utf8(key_bytes).ok())
+            .collect())
     }
 
     /// Subscribe to a subset of KV keys matching a pattern.
@@ -301,4 +449,35 @@ fn glob_matches(pattern: &str, input: &str) -> bool {
     }
 
     pi == pat.len()
+}
+
+fn pinned_fetch_limit(target: usize, overlay_len: usize) -> usize {
+    if target == 0 {
+        0
+    } else {
+        target.saturating_add(overlay_len).saturating_add(32)
+    }
+}
+
+fn range_bounds(
+    collection: &str,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let mut col_prefix = collection.as_bytes().to_vec();
+    col_prefix.push(0);
+    let start_key = Some(match start {
+        Some(s) => {
+            let mut k = col_prefix.clone();
+            k.extend_from_slice(s);
+            k
+        }
+        None => col_prefix.clone(),
+    });
+    let end_key = end.map(|e| {
+        let mut k = col_prefix;
+        k.extend_from_slice(e);
+        k
+    });
+    (start_key, end_key)
 }

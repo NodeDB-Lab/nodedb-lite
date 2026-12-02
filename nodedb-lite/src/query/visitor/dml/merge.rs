@@ -2,29 +2,20 @@
 
 //! `MERGE` lowering.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
-
 use nodedb_physical::physical_plan::document::merge_types::{
     MergeActionOp, MergeClauseKind, MergeClauseOp,
 };
 use nodedb_sql::MergeVisitArgs;
 use nodedb_sql::types::plan::{MergeClauseKind as SqlMergeKind, MergePlanAction, MergePlanClause};
-use nodedb_types::result::QueryResult;
-use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::query::assignments::convert_assignments_with_source;
-use crate::query::document_ops::sets::{
-    MergeWrite, apply_merge_write, collect_ids_pub, fetch_document_value_pub, plan_merge_write,
-};
+use crate::query::document_ops::sets::{MergeRows, plan_merge_rows};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::value_utils::value_to_string;
+use crate::query::scan_filter_convert::encode_scan_filters;
 use crate::storage::engine::StorageEngine;
 
 use crate::query::visitor::adapter::LiteFut;
-
-use super::rows::{extract_id, result_to_maps};
 
 // ── Merge ────────────────────────────────────────────────────────────────────
 
@@ -36,9 +27,13 @@ use super::rows::{extract_id, result_to_maps};
 /// leaves every row unchanged.
 pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: MergeVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let returning = args.returning.cloned();
+    let permit = context.permit.ok_or_else(|| LiteError::Unsupported {
+        detail: "source mutation requires SQL admission".into(),
+    })?;
     let MergeVisitArgs {
         target,
         source,
@@ -56,79 +51,36 @@ pub(in crate::query::visitor) fn lower_merge<'a, S: StorageEngine + 'a>(
     let phys_clauses = convert_merge_clauses(clauses, std::slice::from_ref(&alias))?;
 
     Ok(Box::pin(async move {
-        let source_result = engine.execute_plan_admitted(&source, Some(permit)).await?;
-        let source_maps = result_to_maps(source_result);
-
-        let mut source_index: HashMap<String, HashMap<String, Value>> = HashMap::new();
-        for row in source_maps {
-            if let Some(key_val) = row.get(&s_join) {
-                source_index.insert(value_to_string(key_val), row);
-            }
-        }
-
-        let target_ids = collect_ids_pub(engine, &target).await?;
-        let mut matched_source_keys: HashSet<String> = HashSet::new();
-        let mut planned: Vec<(String, MergeWrite)> = Vec::new();
-        let no_row: HashMap<String, Value> = HashMap::new();
-
-        for doc_id in &target_ids {
-            let target_val = fetch_document_value_pub(engine, &target, doc_id).await?;
-            let Some(join_key) = target_val.get(&t_join).map(value_to_string) else {
-                continue;
-            };
-
-            if let Some(source_row) = source_index.get(&join_key) {
-                matched_source_keys.insert(join_key);
-                let arm = phys_clauses
-                    .iter()
-                    .find(|c| c.kind == MergeClauseKind::Matched);
-                if let Some(arm) = arm {
-                    let write = plan_merge_write(&arm.action, &target_val, source_row, &alias)?;
-                    planned.push((doc_id.clone(), write));
-                }
-            } else {
-                let arm = phys_clauses
-                    .iter()
-                    .find(|c| c.kind == MergeClauseKind::NotMatchedBySource);
-                if let Some(arm) = arm {
-                    // No source row for this target — NOT MATCHED BY SOURCE arms
-                    // are UPDATE/DELETE only, so an empty source suffices.
-                    let write = plan_merge_write(&arm.action, &target_val, &no_row, &alias)?;
-                    planned.push((doc_id.clone(), write));
-                }
-            }
-        }
-
-        // Unmatched source rows → WHEN NOT MATCHED.
-        let not_matched_arm = phys_clauses
-            .iter()
-            .find(|c| c.kind == MergeClauseKind::NotMatched);
-        if let Some(arm) = not_matched_arm {
-            for (source_key, source_row) in &source_index {
-                if matched_source_keys.contains(source_key) {
-                    continue;
-                }
-                let write = plan_merge_write(&arm.action, &no_row, source_row, &alias)?;
-                // An inserted row is keyed by its own `id`.
-                let doc_id = match &write {
-                    MergeWrite::Insert(row) => extract_id(row),
-                    _ => extract_id(source_row),
-                };
-                planned.push((doc_id, write));
-            }
-        }
-
-        let affected = planned.len() as u64;
-        for (doc_id, write) in planned {
-            apply_merge_write(engine, permit, &target, &doc_id, write).await?;
-        }
-
-        Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            rows_affected: affected,
-            command: Some("MERGE".into()),
-        })
+        engine
+            .refuse_merge_generated(&target, &phys_clauses)
+            .await?;
+        let source_result = engine.execute_rows(&source, context).await?.relational()?;
+        let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
+        // The target rows include the block's own writes.
+        super::set_target::run(
+            engine,
+            permit,
+            super::set_target::SetWrite {
+                collection: &target,
+                command: "MERGE",
+                returning: returning.as_ref(),
+                reads_targets: true,
+            },
+            |targets| {
+                plan_merge_rows(
+                    engine,
+                    MergeRows {
+                        targets,
+                        sources: &source_maps,
+                        source_alias: &alias,
+                        target_join_col: &t_join,
+                        source_join_col: &s_join,
+                        clauses: &phys_clauses,
+                    },
+                )
+            },
+        )
+        .await
     }))
 }
 
@@ -156,7 +108,7 @@ pub(super) fn convert_one_clause(
     let action = convert_merge_action(&clause.action, source_refs)?;
     Ok(MergeClauseOp {
         kind,
-        extra_predicate: Vec::new(),
+        extra_predicate: encode_scan_filters(&clause.extra_predicate)?,
         action,
     })
 }
@@ -195,9 +147,11 @@ pub(super) fn convert_merge_action(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::query::document_ops::sets::{collect_ids_pub, fetch_document_value_pub};
     use crate::query::document_ops::writes::point_put;
     use crate::query::engine::test_engine;
+    use nodedb_types::Value;
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn merge_inserts_unmatched_schemaless_source_row()

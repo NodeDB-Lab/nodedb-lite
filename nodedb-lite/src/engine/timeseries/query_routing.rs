@@ -200,7 +200,7 @@ pub fn execute_routed_query(
     params: &RoutedQueryParams<'_>,
     engine: &super::engine::TimeseriesEngine,
     shape_mgr: &TimeseriesShapeManager,
-) -> HybridQueryResult {
+) -> Result<HybridQueryResult, crate::error::LiteError> {
     let RoutedQueryParams {
         scope,
         collection,
@@ -212,7 +212,7 @@ pub fn execute_routed_query(
     let _ = bucket_ms; // Reserved for future aggregation pushdown.
 
     let local = match scope {
-        QueryScope::Local | QueryScope::Hybrid => engine.scan(collection, range),
+        QueryScope::Local | QueryScope::Hybrid => engine.scan(collection, range)?,
         QueryScope::Cloud => {
             // Cloud-only: no local scan. Caller must forward SQL
             // via NodeDbRemote::execute_sql() over pgwire separately.
@@ -231,12 +231,12 @@ pub fn execute_routed_query(
         _ => (Vec::new(), u64::MAX),
     };
 
-    HybridQueryResult {
+    Ok(HybridQueryResult {
         local_available: !matches!(scope, QueryScope::Cloud),
         local,
         fleet,
         shape_staleness_ms,
-    }
+    })
 }
 
 #[cfg(test)]

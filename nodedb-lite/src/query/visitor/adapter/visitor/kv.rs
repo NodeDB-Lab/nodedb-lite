@@ -20,6 +20,7 @@ pub(super) fn kv_insert<'a, S: StorageEngine + 'a>(
     ttl_secs: u64,
     intent: KvInsertIntent,
     on_conflict_updates: &[(String, SqlExpr)],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
     lower_kv_insert(
         engine,
@@ -28,5 +29,6 @@ pub(super) fn kv_insert<'a, S: StorageEngine + 'a>(
         ttl_secs,
         intent,
         on_conflict_updates,
+        returning,
     )
 }

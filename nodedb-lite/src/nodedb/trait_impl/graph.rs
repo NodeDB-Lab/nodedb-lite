@@ -12,23 +12,18 @@ use nodedb_types::value::Value;
 
 use nodedb_graph::params::{AlgoParams, GraphAlgorithm};
 
-use crate::engine::graph::edge::{
-    edge_crdt_collection, edge_crdt_fields, edge_history_value, edge_id_for,
-};
-use crate::engine::graph::history;
-use crate::engine::graph::index::CsrIndex;
-use crate::nodedb::LockExt;
+use crate::engine::graph::edge::{edge_crdt_collection, edge_id_for};
+use crate::engine::graph::published::csr_view_for_collection;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_value_to_document;
+use crate::nodedb::graph_edges::EdgeInsert;
 use crate::query::graph_ops::algorithms;
-use crate::runtime::now_millis_i64;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Insert an edge into the collection-scoped CSR adjacency index and persist
-    /// a corresponding CRDT document holding `src`, `dst`, `label`, and any
-    /// user-supplied properties. Edges are stored under a per-collection CRDT
-    /// namespace so that collections are fully isolated from one another.
+    /// Insert one edge through the edge insert unit: the collection-scoped
+    /// CSR index, a CRDT row holding `src`, `dst`, `label` and the
+    /// properties, and edge history on a bitemporal collection.
     pub(super) async fn graph_insert_edge_impl(
         &self,
         collection: &str,
@@ -37,97 +32,33 @@ impl<S: StorageEngine> NodeDbLite<S> {
         edge_type: &str,
         properties: Option<Document>,
     ) -> NodeDbResult<EdgeId> {
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::storage(
-                crate::error::LiteError::Backpressure {
-                    detail: "graph edge insert rejected: memory governor is at Emergency pressure"
-                        .into(),
-                },
-            ));
-        }
-
-        {
-            let memory = self.memory_for(nodedb_mem::EngineId::Graph);
-            let mut csr_map = self.csr.lock_or_recover();
-            let csr = csr_map
-                .entry(collection.to_string())
-                .or_insert_with(|| CsrIndex::new(memory));
-            let _ = csr.add_edge(from.as_str(), edge_type, to.as_str());
-        }
-
         let edge_id = edge_id_for(from, to, edge_type)?;
-        let edge_key = format!("{edge_id}");
-        let edge_coll = edge_crdt_collection(collection);
-
-        {
-            let mut crdt = self.crdt.lock_or_recover();
-            let fields = edge_crdt_fields(from, to, edge_type, &properties);
-            crdt.upsert(&edge_coll, &edge_key, &fields)
-                .map_err(NodeDbError::storage)?;
-        }
-
-        // Record edge birth in the bitemporal history table if the collection
-        // has bitemporal tracking enabled.
-        let bitemporal = history::is_bitemporal(self.storage.as_ref(), collection)
-            .await
-            .unwrap_or(false);
-        if bitemporal {
-            let system_from_ms = now_millis_i64();
-            let props_value = edge_history_value(from, to, edge_type, &properties);
-            let _ = history::record_edge_insert(
-                self.storage.as_ref(),
-                collection,
-                &edge_key,
-                &props_value,
-                system_from_ms,
-            )
-            .await;
-        }
-
-        self.update_memory_stats();
+        let edge = EdgeInsert {
+            from,
+            to,
+            label: edge_type,
+            properties,
+            valid_from_ms: None,
+            valid_until_ms: None,
+        };
+        self.insert_edge_unit("graph_insert_edge", collection, &[edge])
+            .await?;
         Ok(edge_id)
     }
 
-    /// Remove an edge from both the collection-scoped CSR index and the
-    /// collection-scoped CRDT edge document store.
+    /// Delete one edge through the edge delete unit. An edge that is not
+    /// live deletes nothing.
     pub(super) async fn graph_delete_edge_impl(
         &self,
         collection: &str,
         edge_id: &EdgeId,
     ) -> NodeDbResult<()> {
-        let src = edge_id.src.as_str();
-        let dst = edge_id.dst.as_str();
-        let label = &edge_id.label;
-        {
-            let mut csr_map = self.csr.lock_or_recover();
-            if let Some(csr) = csr_map.get_mut(collection) {
-                csr.remove_edge(src, label, dst);
-            }
-        }
-
-        let edge_key = format!("{edge_id}");
-        let edge_coll = edge_crdt_collection(collection);
-        {
-            let mut crdt = self.crdt.lock_or_recover();
-            crdt.delete(&edge_coll, &edge_key)
-                .map_err(NodeDbError::storage)?;
-        }
-
-        // Finalize the history entry if the collection is bitemporal.
-        let bitemporal = history::is_bitemporal(self.storage.as_ref(), collection)
-            .await
-            .unwrap_or(false);
-        if bitemporal {
-            let system_to_ms = now_millis_i64();
-            let _ = history::record_edge_delete(
-                self.storage.as_ref(),
-                collection,
-                &edge_key,
-                system_to_ms,
-            )
-            .await;
-        }
-
+        self.delete_edge_unit(
+            "graph_delete_edge",
+            collection,
+            std::slice::from_ref(edge_id),
+        )
+        .await?;
         Ok(())
     }
 
@@ -144,12 +75,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
         as_of: Option<i64>,
     ) -> NodeDbResult<Vec<GraphStats>> {
         if as_of.is_some() {
-            return Err(NodeDbError::storage(
-                "AS OF SYSTEM TIME is not supported on the Lite backend",
-            ));
+            return Err(NodeDbError::from(crate::error::LiteError::Unsupported {
+                detail: "AS OF SYSTEM TIME is not supported on the Lite backend".into(),
+            }));
         }
 
-        let crdt = self.crdt.lock_or_recover();
+        let crdt = match collection {
+            Some(name) => crate::engine::crdt::crdt_view_for_collection(&self.crdt, name)?,
+            None => crate::engine::crdt::crdt_view(&self.crdt)?,
+        };
 
         // Determine which CRDT collections to aggregate.
         let edge_colls: Vec<String> = match collection {
@@ -170,7 +104,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             total_edges += edge_ids.len() as u64;
             for key in &edge_ids {
                 if let Some(loro_val) = crdt.read(ec, key) {
-                    let doc = loro_value_to_document(key, &loro_val);
+                    let doc = loro_value_to_document(key, &loro_val)?;
                     if let Some(label) = doc.get_str("label") {
                         *label_counts.entry(label.to_string()).or_insert(0) += 1;
                     }
@@ -208,13 +142,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         damping: Option<f64>,
         max_iterations: Option<u32>,
     ) -> NodeDbResult<Vec<(String, f64)>> {
-        // Fast path: if the collection isn't in the CSR map it has no edges.
-        {
-            let csr_map = self.csr.lock_or_recover();
-            if !csr_map.contains_key(collection) {
-                return Ok(Vec::new());
-            }
-        }
+        // Fast path: if the collection isn't in the CSR view it has no edges.
+        let Some(csr) = csr_view_for_collection(&self.csr, collection)? else {
+            return Ok(Vec::new());
+        };
 
         let params = AlgoParams {
             collection: collection.to_string(),
@@ -224,8 +155,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             ..Default::default()
         };
 
-        let result = algorithms::run_algo(&self.csr, GraphAlgorithm::PageRank, &params)
-            .map_err(|e| NodeDbError::storage(format!("graph_pagerank: {e}")))?;
+        let result =
+            algorithms::run_algo_on(Some(csr.as_ref()), GraphAlgorithm::PageRank, &params)?;
 
         // `result.columns` == ["node_id", "rank"]; extract and sort descending.
         let mut pairs: Vec<(String, f64)> = result

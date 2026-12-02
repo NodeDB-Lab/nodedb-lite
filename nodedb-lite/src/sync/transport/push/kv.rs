@@ -12,12 +12,11 @@ use futures::SinkExt;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
-use nodedb_types::sync::wire::{EngineKind, KvPushMsg, SyncFrame, SyncMessageType, stream_id_for};
+use nodedb_types::sync::wire::{KvPushMsg, SyncFrame, SyncMessageType};
 
 use super::send::send_binary;
 use crate::sync::client::SyncClient;
 use crate::sync::delegate::SyncDelegate;
-use crate::sync::outbound::kv::kv_batch_id;
 
 pub(super) async fn push<S>(
     client: &Arc<SyncClient>,
@@ -49,17 +48,10 @@ where
     let epoch = client.accepted_epoch().await;
 
     for (durable_key, mut entry) in pending {
-        let batch_id = match kv_batch_id(&durable_key) {
-            Ok(batch_id) => batch_id,
-            Err(e) => {
-                tracing::error!(
-                    collection = %entry.collection,
-                    error = %e,
-                    "KvPush: outbound entry has no batch id; it cannot be sent"
-                );
-                continue;
-            }
-        };
+        let batch_id = entry.batch_id;
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
         // Announce the collection's schema before its first write, so a
         // Lite-only KV collection exists on Origin before its rows land.
         if super::control::ensure_collection_announced(client, delegate, sink, &entry.collection)
@@ -68,21 +60,7 @@ where
         {
             return ControlFlow::Break(());
         }
-        if entry.seq == 0 {
-            entry.seq = delegate
-                .next_stream_seq(stream_id_for(EngineKind::Kv, &entry.collection))
-                .await;
-            if let Err(e) = delegate.persist_kv_write_seq(&durable_key, &entry).await {
-                tracing::error!(
-                    collection = %entry.collection,
-                    batch_id,
-                    error = %e,
-                    "KvPush: persisting the assigned seq failed; the write waits for the next tick"
-                );
-                return ControlFlow::Continue(());
-            }
-        }
-        let msg = KvPushMsg {
+        let mut msg = KvPushMsg {
             lite_id: lite_id.clone(),
             collection: entry.collection.clone(),
             key: entry.key.clone(),
@@ -92,27 +70,45 @@ where
             epoch,
             seq: entry.seq,
         };
-        let Some(frame) = SyncFrame::try_encode(SyncMessageType::KvPush, &msg) else {
-            // Kept at the head of the queue, the write would hold back every
-            // later write to Origin. It is retired the way every engine queue
-            // retires an entry it cannot encode.
+        let Some(preencoded) = SyncFrame::try_encode(SyncMessageType::KvPush, &msg) else {
             tracing::error!(
-                collection = %entry.collection,
-                key = %String::from_utf8_lossy(&entry.key),
                 batch_id,
-                "KvPush: frame encode failed; retiring the write — Origin does not get it"
+                "KV frame preencode failed; pending write retained and push halted"
             );
-            if let Err(e) = delegate.retire_kv_write(batch_id).await {
+            client.set_fenced();
+            return ControlFlow::Break(());
+        };
+        match delegate.stamp_kv_write(&durable_key, &mut entry).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::error!(%error, "KV sequence stamp failed; delivery stopped");
+                return ControlFlow::Break(());
+            }
+        }
+        let frame = if msg.seq == entry.seq {
+            preencoded
+        } else {
+            msg.seq = entry.seq;
+            let Some(frame) = SyncFrame::try_encode(SyncMessageType::KvPush, &msg) else {
                 tracing::error!(
                     batch_id,
-                    error = %e,
-                    "KvPush: retiring the unencodable write failed; it is retried next tick"
+                    "stamped KV frame encode failed; pending entry retained and push halted"
                 );
-                return ControlFlow::Continue(());
-            }
-            continue;
+                client.set_fenced();
+                return ControlFlow::Break(());
+            };
+            frame
         };
+        if let Err(error) = delegate.mark_kv_write_in_flight(&entry).await {
+            tracing::error!(%error, "KV in-flight registration failed; delivery stopped");
+            return ControlFlow::Break(());
+        }
+        if client.is_fenced() {
+            return ControlFlow::Break(());
+        }
         if let Err(e) = send_binary(sink, frame).await {
+            delegate.clear_engine_in_flight().await;
             tracing::warn!(
                 collection = %entry.collection,
                 batch_id,
@@ -122,7 +118,7 @@ where
             return ControlFlow::Break(());
         }
         // The durable entry stays until Origin's ack names this batch id.
-        delegate.mark_kv_write_in_flight(batch_id).await;
+
         tracing::debug!(
             collection = %entry.collection,
             batch_id,

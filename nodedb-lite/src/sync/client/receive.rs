@@ -1,8 +1,8 @@
 //! Receive-path handlers: shape snapshot/delta, clock sync, sequence gap detection, resync.
 
 use nodedb_types::sync::wire::{
-    ArrayAckMsg, ArrayCatchupRequestMsg, ResyncReason, ResyncRequestMsg, ShapeDeltaMsg,
-    ShapeSnapshotMsg, VectorClockSyncMsg,
+    ArrayAckMsg, ArrayCatchupRequestMsg, CollectionResyncMsg, ResyncReason, ResyncRequestMsg,
+    ShapeDeltaMsg, ShapeSnapshotMsg, VectorClockSyncMsg,
 };
 
 use super::state::SyncClient;
@@ -12,8 +12,8 @@ impl SyncClient {
     ///
     /// Marks the shape as snapshot-loaded and re-bases the sequence tracker
     /// so that gap detection restarts from the snapshot LSN rather than any
-    /// stale watermark from before the resync. Also clears the resync gate so
-    /// a future gap on this or another shape can trigger a new request.
+    /// stale watermark from before the resync. The snapshot answers the
+    /// shape's resync, so a later gap on the shape asks for another.
     pub async fn handle_shape_snapshot(&self, msg: &ShapeSnapshotMsg) {
         let mut shapes = self.shapes.lock().await;
         shapes.mark_snapshot_loaded(&msg.shape_id, msg.snapshot_lsn);
@@ -26,15 +26,46 @@ impl SyncClient {
             .await
             .insert(msg.shape_id.clone(), msg.snapshot_lsn);
 
-        // Clear the resync gate so future gaps can trigger new requests.
-        *self.resync_requested.lock().await = false;
-        *self.pending_resync.lock().await = None;
+        self.resyncs.lock().await.answered(&msg.shape_id);
 
         tracing::info!(
             shape_id = %msg.shape_id,
             lsn = msg.snapshot_lsn,
             doc_count = msg.doc_count,
             "shape snapshot received"
+        );
+    }
+
+    /// Process a collection resync from Origin.
+    ///
+    /// The resync is a snapshot of every shape it names, at one LSN. Each of
+    /// them is marked snapshot-loaded and re-based at that LSN, as a shape
+    /// snapshot does. It answers the resync each of them holds.
+    pub async fn handle_collection_resync(&self, msg: &CollectionResyncMsg) {
+        let mut shapes = self.shapes.lock().await;
+        for shape_id in &msg.shape_ids {
+            shapes.mark_snapshot_loaded(shape_id, msg.snapshot_lsn);
+        }
+        drop(shapes);
+
+        let mut last_seen = self.last_seen_lsn.lock().await;
+        for shape_id in &msg.shape_ids {
+            last_seen.insert(shape_id.clone(), msg.snapshot_lsn);
+        }
+        drop(last_seen);
+
+        let mut resyncs = self.resyncs.lock().await;
+        for shape_id in &msg.shape_ids {
+            resyncs.answered(shape_id);
+        }
+        drop(resyncs);
+
+        tracing::info!(
+            collection = %msg.collection,
+            shapes = msg.shape_ids.len(),
+            lsn = msg.snapshot_lsn,
+            doc_count = msg.doc_count,
+            "collection resync received"
         );
     }
 
@@ -65,9 +96,10 @@ impl SyncClient {
     ///
     /// For each shape, we track the last LSN received. If the incoming LSN
     /// is not contiguous (gap > 1), this indicates missing deltas in the stream.
-    /// Returns `Some(ResyncRequestMsg)` if a gap is detected, `None` otherwise.
+    /// A gap owes Origin a resync of the shape, and returns the request. A
+    /// shape that holds a resync asks for no second one, and returns `None`.
     pub async fn check_sequence_gap(&self, shape_id: &str, lsn: u64) -> Option<ResyncRequestMsg> {
-        if *self.resync_requested.lock().await {
+        if self.resyncs.lock().await.holds(shape_id) {
             return None;
         }
 
@@ -82,10 +114,9 @@ impl SyncClient {
                 "sequence gap detected in incoming delta stream"
             );
             tracker.insert(shape_id.to_string(), lsn);
+            drop(tracker);
 
-            *self.resync_requested.lock().await = true;
-
-            return Some(ResyncRequestMsg {
+            let request = ResyncRequestMsg {
                 reason: ResyncReason::SequenceGap {
                     expected: last_lsn + 1,
                     received: lsn,
@@ -93,27 +124,76 @@ impl SyncClient {
                 from_mutation_id: last_lsn + 1,
                 collection: String::new(),
                 shape_id: shape_id.to_string(),
-            });
+            };
+            self.resyncs.lock().await.request(request.clone());
+            return Some(request);
         }
         tracker.insert(shape_id.to_string(), lsn);
         None
     }
 
+    /// Ask Origin for the whole collection of `msg` after its delta failed to import.
+    ///
+    /// The delta counts as missing. Its LSN does not advance the shape, and
+    /// the gap tracker steps back before it. So the next delta of the shape
+    /// shows a gap when the shape already holds a resync. Returns whether
+    /// this call queued the request.
+    pub async fn request_import_resync(&self, msg: &ShapeDeltaMsg) -> bool {
+        {
+            let mut tracker = self.last_seen_lsn.lock().await;
+            if tracker.get(&msg.shape_id) == Some(&msg.lsn) {
+                tracker.insert(msg.shape_id.clone(), msg.lsn.saturating_sub(1));
+            }
+        }
+        self.resyncs.lock().await.request(ResyncRequestMsg {
+            reason: ResyncReason::CorruptedState,
+            from_mutation_id: 0,
+            collection: msg.collection.clone(),
+            shape_id: msg.shape_id.clone(),
+        })
+    }
+
+    /// Apply a shape answer whose body did not decode to the resyncs.
+    ///
+    /// The answer names no shape Lite can read, and it can answer a resync.
+    /// So every resync that awaits an answer is owed again after the
+    /// backoff a refused subscribe waits. Returns the shapes owed again,
+    /// sorted.
+    pub(crate) async fn record_undecodable_resync_answer(&self, now_ms: u64) -> Vec<String> {
+        self.resyncs.lock().await.reowe_unanswered(now_ms)
+    }
+
     /// Reset sequence tracking state on reconnect.
     pub async fn reset_sequence_tracking(&self) {
         self.last_seen_lsn.lock().await.clear();
-        *self.resync_requested.lock().await = false;
-        *self.pending_resync.lock().await = None;
+        self.resyncs.lock().await.clear();
     }
 
-    /// Store a pending re-sync request (set by gap detection in receive loop).
+    /// Owe Origin `msg`, due now. It replaces any resync its shape holds.
     pub async fn set_pending_resync(&self, msg: ResyncRequestMsg) {
-        *self.pending_resync.lock().await = Some(msg);
+        self.resyncs.lock().await.owe(msg);
     }
 
-    /// Take the pending re-sync request (consumed by delta push loop).
+    /// Take one owed resync due now. It awaits Origin's answer. The push
+    /// loop takes every due one through `due_resyncs`.
     pub async fn take_pending_resync(&self) -> Option<ResyncRequestMsg> {
-        self.pending_resync.lock().await.take()
+        let mut resyncs = self.resyncs.lock().await;
+        let mut due = resyncs.take_due(crate::runtime::now_millis()).into_iter();
+        let first = due.next();
+        let rest: Vec<ResyncRequestMsg> = due.collect();
+        resyncs.reowe(&rest);
+        first
+    }
+
+    /// Take every owed resync due at `now_ms`. Each one awaits Origin's
+    /// answer.
+    pub(crate) async fn due_resyncs(&self, now_ms: u64) -> Vec<ResyncRequestMsg> {
+        self.resyncs.lock().await.take_due(now_ms)
+    }
+
+    /// Owe `requests` again, due now: they did not go out.
+    pub(crate) async fn reowe_resyncs(&self, requests: &[ResyncRequestMsg]) {
+        self.resyncs.lock().await.reowe(requests);
     }
 
     /// Merge an `ArrayAck` into the pending-ack map.
@@ -248,22 +328,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_undecodable_answer_owes_the_unanswered_resync_again_after_backoff() {
+        let client = SyncClient::new(make_config());
+        assert!(client.check_sequence_gap("s1", 1).await.is_none());
+        assert!(client.check_sequence_gap("s1", 5).await.is_some());
+        let sent = client.due_resyncs(1_000).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].shape_id, "s1");
+        // The resync awaits its answer, so a second gap asks for nothing.
+        assert!(client.check_sequence_gap("s1", 9).await.is_none());
+
+        assert_eq!(
+            client.record_undecodable_resync_answer(1_000).await,
+            vec!["s1".to_string()]
+        );
+        assert!(client.due_resyncs(1_100).await.is_empty());
+        let again = client.due_resyncs(1_200).await;
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].from_mutation_id, sent[0].from_mutation_id);
+
+        // The snapshot answers the resync: the next gap asks for another.
+        client
+            .handle_shape_snapshot(&ShapeSnapshotMsg {
+                shape_id: "s1".into(),
+                data: Vec::new(),
+                snapshot_lsn: 20,
+                doc_count: 0,
+            })
+            .await;
+        assert!(client.check_sequence_gap("s1", 25).await.is_some());
+    }
+
+    #[tokio::test]
     async fn array_catchup_queue_keeps_one_request_per_array_in_name_order() {
         use nodedb_types::sync::wire::ArrayCatchupRequestMsg;
-        let req = |array: &str, byte: u8| ArrayCatchupRequestMsg {
+        let req = |array: &str, byte: u8, request_id: u64| ArrayCatchupRequestMsg {
             array: array.into(),
             from_hlc_bytes: [byte; 18],
+            request_id,
         };
         let client = SyncClient::new(make_config());
 
-        client.queue_array_catchup(req("stale", 1)).await;
+        client.queue_array_catchup(req("stale", 1, 1)).await;
         client
-            .reset_array_catchups(vec![req("b", 2), req("a", 3)])
+            .reset_array_catchups(vec![req("b", 2, 2), req("a", 3, 3)])
             .await;
-        client.queue_array_catchup(req("b", 0)).await;
+        client.queue_array_catchup(req("b", 0, 4)).await;
 
         let drained = client.drain_array_catchups().await;
-        assert_eq!(drained, vec![req("a", 3), req("b", 0)]);
+        assert_eq!(drained, vec![req("a", 3, 3), req("b", 0, 4)]);
         assert!(client.drain_array_catchups().await.is_empty());
     }
 

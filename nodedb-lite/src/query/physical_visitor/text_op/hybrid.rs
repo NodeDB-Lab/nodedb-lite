@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Hybrid reads: vector + BM25 text fused via RRF, with an optional graph
-//! BFS leg.
+//! BFS leg. One system-time scope reads every leg. At a cut, each leg reads
+//! its index at the cut and admits the document bodies visible there.
 
+use crate::engine::vector::VectorIndexKey;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nodedb_graph::Direction;
 use nodedb_graph::traversal::DEFAULT_MAX_VISITED;
@@ -13,19 +15,28 @@ use nodedb_types::result::{QueryResult, SearchResult};
 use nodedb_types::text_search::{QueryMode, TextSearchParams};
 use nodedb_types::value::Value;
 
-use crate::engine::crdt::CrdtEngine;
-use crate::engine::fts::state::FtsState;
-use crate::engine::fts::{TextSearchRequest, run_text_search};
-use crate::engine::vector::search::{
-    AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search,
+use nodedb_mem::{EngineId, ScopedMemory};
+use nodedb_types::{DatabaseId, SystemTimeScope, TenantId};
+
+use crate::engine::fts::manager::CutScope;
+use crate::engine::fts::{
+    TextSearchRequest, run_text_search, run_text_search_at, run_text_search_staged,
 };
-use crate::engine::vector::state::VectorState;
+use crate::engine::graph::index::CsrIndex;
+use crate::engine::graph::published::csr_view_for_collection;
+use crate::engine::vector::search::{
+    AnnTuning, SearchFilter, VectorSearchRequest, run_vector_search, run_vector_search_at,
+};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+use crate::query::graph_ops::temporal::{HistoricalCut, historical_view};
+use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::super::adapter::LitePhysicalFut;
-use super::rows::{TextRowGate, admitted_ids, is_eligible};
+use super::block::{BlockLegs, admitted_staged};
+use super::public_ids::PublicIds;
+use super::rows::{TextRowGate, admitted_at, admitted_current, is_eligible};
 
 /// `TextOp::HybridSearch` inputs.
 pub(super) struct HybridArgs<'o> {
@@ -44,6 +55,8 @@ pub(super) struct HybridArgs<'o> {
     pub vector_weight: f32,
     pub rls_filters: &'o [u8],
     pub score_alias: Option<&'o str>,
+    /// The system time every leg reads at.
+    pub system_time: SystemTimeScope,
 }
 
 /// `TextOp::HybridSearchTriple` inputs.
@@ -66,7 +79,67 @@ pub(super) struct HybridTripleArgs<'o> {
     pub rrf_k: (f64, f64, f64),
     pub rls_filters: &'o [u8],
     pub score_alias: Option<&'o str>,
+    /// The system time every leg reads at.
+    pub system_time: SystemTimeScope,
 }
+
+/// The rows the legs of one hybrid read admit, and the cut they read at.
+enum Admission {
+    /// A current read. `None` admits every row. Inside a block, `staged`
+    /// holds what the block wrote to the collection and its vector index.
+    Current {
+        ids: Option<HashSet<String>>,
+        staged: Option<BlockLegs>,
+    },
+    /// A read at ordinal `at`: the admitted documents visible there.
+    At { ids: HashSet<String>, at: i64 },
+}
+
+impl Admission {
+    /// The admission of a hybrid read of `collection` and its `key` vector
+    /// index at `system_time`.
+    async fn of<S: StorageEngine>(
+        engine: &LiteQueryEngine<S>,
+        collection: &str,
+        key: &VectorIndexKey,
+        gate: &TextRowGate,
+        system_time: SystemTimeScope,
+    ) -> Result<Self, LiteError> {
+        match search_cut(engine, HYBRID_SEARCH, collection, system_time).await? {
+            None => {
+                let mut ids = admitted_current(engine, collection, gate).await?;
+                let staged = BlockLegs::of(engine, collection, key).await?;
+                if let Some(documents) = staged.as_ref().and_then(|legs| legs.documents.as_ref()) {
+                    ids = admitted_staged(ids, documents, gate, &engine.crs_context())?;
+                }
+                Ok(Self::Current { ids, staged })
+            }
+            Some(at) => Ok(Self::At {
+                ids: admitted_at(engine, collection, gate, at).await?,
+                at,
+            }),
+        }
+    }
+
+    /// The admitted ids. `None` admits every row.
+    fn ids(&self) -> Option<&HashSet<String>> {
+        match self {
+            Self::Current { ids, .. } => ids.as_ref(),
+            Self::At { ids, .. } => Some(ids),
+        }
+    }
+
+    /// The ordinal of the cut. `None` reads the current state.
+    fn at(&self) -> Option<i64> {
+        match self {
+            Self::Current { .. } => None,
+            Self::At { at, .. } => Some(*at),
+        }
+    }
+}
+
+/// The name of a hybrid search in error text.
+const HYBRID_SEARCH: &str = "hybrid search";
 
 /// The text and vector legs shared by both hybrid reads.
 struct Legs {
@@ -82,54 +155,124 @@ struct Legs {
 
 /// The vector index key of `field` in `collection`: the bare collection for
 /// the default index, else `"{collection}:{field}"`.
-fn vector_index_key(collection: &str, field: &str) -> String {
-    if field.is_empty() {
-        collection.to_owned()
-    } else {
-        format!("{collection}:{field}")
-    }
+fn vector_index_key(collection: &str, field: &str) -> VectorIndexKey {
+    VectorIndexKey::new(collection, field)
 }
 
 impl Legs {
-    /// Run the text leg and the vector leg. Each leg keeps only the rows in
-    /// `admitted`. `None` admits every row.
+    /// The vector index the vector leg reads.
+    fn index_key(&self) -> VectorIndexKey {
+        vector_index_key(&self.collection, &self.vector_field)
+    }
+
+    /// Run the text leg and the vector leg at the cut of `admission`. Each
+    /// leg keeps only the rows it admits. Inside a block, each leg merges
+    /// what the block staged.
     async fn run<S: StorageEngine>(
         &self,
-        fts_state: &Arc<FtsState>,
-        vector_state: &Arc<VectorState<S>>,
-        crdt: &Arc<Mutex<CrdtEngine>>,
-        admitted: Option<&HashSet<String>>,
+        engine: &LiteQueryEngine<S>,
+        admission: &Admission,
     ) -> Result<(Vec<SearchResult>, Vec<SearchResult>), LiteError> {
-        let text_results = run_text_search(
-            fts_state,
-            crdt,
-            TextSearchRequest {
-                collection: &self.collection,
-                field: &self.text_field,
-                query: &self.query_text,
-                top_k: self.leg_k,
-                params: &self.params,
-                allowed_ids: admitted,
-            },
-        )?;
-        let mut vector_results = run_vector_search(
-            vector_state,
-            crdt,
-            VectorSearchRequest {
-                index_key: &vector_index_key(&self.collection, &self.vector_field),
-                collection: &self.collection,
-                query: &self.query_vector,
-                k: self.leg_k,
-                filter: SearchFilter::default(),
-                tuning: AnnTuning::default(),
-                skip_payload_fetch: false,
-            },
-        )
-        .await
-        .map_err(|e| LiteError::Query(e.to_string()))?;
-        vector_results.retain(|r| is_eligible(admitted, &r.id));
+        let fts_state = &engine.fts_state;
+        let vector_state = &engine.vector_state;
+        let crdt = &engine.crdt;
+        let index_key = self.index_key();
+        let staged = match admission {
+            Admission::Current { staged, .. } => staged.as_ref(),
+            Admission::At { .. } => None,
+        };
+        let request = VectorSearchRequest {
+            index_key: &index_key,
+            collection: &self.collection,
+            query: &self.query_vector,
+            k: self
+                .leg_k
+                .saturating_add(staged.map_or(0, BlockLegs::vector_margin)),
+            filter: SearchFilter::default(),
+            tuning: AnnTuning::default(),
+            skip_payload_fetch: false,
+        };
+        let (text_results, mut vector_results) = match admission {
+            Admission::Current { ids, .. } => {
+                let text_request = TextSearchRequest {
+                    collection: &self.collection,
+                    field: &self.text_field,
+                    query: &self.query_text,
+                    top_k: self.leg_k,
+                    params: &self.params,
+                    allowed_ids: ids.as_ref(),
+                };
+                let text = match staged.and_then(|legs| legs.documents.as_ref()) {
+                    Some(documents) => {
+                        run_text_search_staged(fts_state, crdt, text_request, documents)?
+                    }
+                    None => run_text_search(fts_state, crdt, text_request)?,
+                };
+                let vector = run_vector_search(vector_state, crdt, request)
+                    .await
+                    .map_err(|e| LiteError::Query(e.to_string()))?;
+                let vector = match staged {
+                    Some(legs) => {
+                        legs.merge_vectors(
+                            engine,
+                            &index_key,
+                            &self.query_vector,
+                            self.leg_k,
+                            vector,
+                        )
+                        .await?
+                    }
+                    None => vector,
+                };
+                (text, vector)
+            }
+            Admission::At { ids, at } => {
+                let cut = CutScope {
+                    params: &self.params,
+                    allowed: Some(ids),
+                    at: *at,
+                };
+                let text = run_text_search_at(
+                    fts_state,
+                    &self.collection,
+                    &self.text_field,
+                    &self.query_text,
+                    self.leg_k,
+                    cut,
+                )?;
+                let vector = run_vector_search_at(vector_state, request, *at).await?;
+                (text, vector)
+            }
+        };
+        vector_results.retain(|r| is_eligible(admission.ids(), &r.id));
         Ok((text_results, vector_results))
     }
+}
+
+/// Resolve the `Arc<CsrIndex>` the graph leg walks: live/pinned CSR, or
+/// built from edge history at `admission.at()`.
+async fn graph_csr<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    admission: &Admission,
+) -> Result<Option<Arc<CsrIndex>>, LiteError> {
+    let Some(at) = admission.at() else {
+        return csr_view_for_collection(&engine.csr, collection);
+    };
+    let memory = ScopedMemory::new(
+        Arc::clone(&engine.governor),
+        DatabaseId::DEFAULT,
+        TenantId::new(0),
+        EngineId::Graph,
+    );
+    let cut = HistoricalCut {
+        system_as_of: Some(at),
+        valid_at_ms: None,
+    };
+    let (view, key) =
+        historical_view(&engine.storage, &engine.csr, &memory, Some(collection), cut).await?;
+    let guard = view.lock().map_err(|_| LiteError::LockPoisoned)?;
+    Ok(guard.get(&key).cloned())
 }
 
 /// Rank search results in their returned order under `source`.
@@ -184,14 +327,17 @@ pub(super) fn hybrid_search<'a, S: StorageEngine + 'a>(
     let top_k = args.top_k;
     let vector_weight = args.vector_weight;
     let score_alias = args.score_alias.map(str::to_owned);
-    let fts_state = Arc::clone(&engine.fts_state);
-    let crdt = Arc::clone(&engine.crdt);
-    let vector_state = Arc::clone(&engine.vector_state);
+    let system_time = args.system_time;
     Ok(Box::pin(async move {
-        let admitted = admitted_ids(&crdt, &legs.collection, &gate)?;
-        let (text_results, vector_results) = legs
-            .run(&fts_state, &vector_state, &crdt, admitted.as_ref())
-            .await?;
+        let admission = Admission::of(
+            engine,
+            &legs.collection,
+            &legs.index_key(),
+            &gate,
+            system_time,
+        )
+        .await?;
+        let (text_results, vector_results) = legs.run(engine, &admission).await?;
 
         let text_k = 60.0 * (1.0 - vector_weight as f64);
         let vector_k = 60.0 * vector_weight as f64;
@@ -203,7 +349,9 @@ pub(super) fn hybrid_search<'a, S: StorageEngine + 'a>(
             &[vector_k, text_k],
             top_k,
         );
-        Ok(fused_result(score_alias, fused))
+        PublicIds::of(engine, &legs.collection, admission.at())
+            .await?
+            .publish(fused_result(score_alias, fused))
     }))
 }
 
@@ -234,21 +382,23 @@ pub(super) fn hybrid_search_triple<'a, S: StorageEngine + 'a>(
     let top_k = args.top_k;
     let (kv, kt, kg) = args.rrf_k;
     let score_alias = args.score_alias.map(str::to_owned);
-    let fts_state = Arc::clone(&engine.fts_state);
-    let crdt = Arc::clone(&engine.crdt);
-    let vector_state = Arc::clone(&engine.vector_state);
-    let csr = Arc::clone(&engine.csr);
+    let system_time = args.system_time;
     Ok(Box::pin(async move {
-        let admitted = admitted_ids(&crdt, &legs.collection, &gate)?;
+        let admission = Admission::of(
+            engine,
+            &legs.collection,
+            &legs.index_key(),
+            &gate,
+            system_time,
+        )
+        .await?;
+        let admitted = admission.ids();
         // Legs 1 and 2: text search and vector search.
-        let (text_results, vector_results) = legs
-            .run(&fts_state, &vector_state, &crdt, admitted.as_ref())
-            .await?;
+        let (text_results, vector_results) = legs.run(engine, &admission).await?;
 
-        // Leg 3: graph BFS from seed node.
+        // Leg 3: graph BFS from seed node, over the graph at the read's cut.
         let graph_ranked: Vec<RankedResult> = if graph_depth > 0 {
-            let csr_guard = csr.lock().map_err(|_| LiteError::LockPoisoned)?;
-            match csr_guard.get(legs.collection.as_str()) {
+            match graph_csr(engine, &legs.collection, &admission).await? {
                 Some(csr_idx) => {
                     let max_vis = graph_depth
                         .saturating_mul(legs.leg_k)
@@ -267,7 +417,7 @@ pub(super) fn hybrid_search_triple<'a, S: StorageEngine + 'a>(
                             None,
                         )
                         .into_iter()
-                        .filter(|id| is_eligible(admitted.as_ref(), id))
+                        .filter(|id| is_eligible(admitted, id))
                         .enumerate()
                         .map(|(rank, id)| RankedResult {
                             document_id: id,
@@ -292,6 +442,8 @@ pub(super) fn hybrid_search_triple<'a, S: StorageEngine + 'a>(
             &[kv, kt, kg],
             top_k,
         );
-        Ok(fused_result(score_alias, fused))
+        PublicIds::of(engine, &legs.collection, admission.at())
+            .await?
+            .publish(fused_result(score_alias, fused))
     }))
 }

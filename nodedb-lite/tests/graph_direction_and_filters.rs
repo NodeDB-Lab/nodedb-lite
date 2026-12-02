@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use nodedb_client::NodeDb;
+use nodedb_client::NodeDbGraph;
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::{
     Document, Value,
@@ -220,17 +220,9 @@ async fn batch_properties_and_missing_fields_use_shared_predicates() {
 }
 
 #[tokio::test]
-async fn empty_and_zero_hop_queries_skip_irrelevant_sql_properties() {
-    use nodedb_lite::storage::engine::StorageEngine;
-    use nodedb_types::Namespace;
-
-    let storage = PagedbStorageMem::open_in_memory().await.unwrap();
-    let db = NodeDbLite::open(storage.clone()).await.unwrap();
+async fn empty_unknown_and_zero_hop_queries_answer_without_a_walk() {
+    let db = open().await;
     let filter = score_filter();
-    storage
-        .put(Namespace::Graph, b"empty\0a\0LINK\0b", b"malformed")
-        .await
-        .unwrap();
     assert!(
         db.graph_traverse("empty", &node("a"), 1, Direction::Out, Some(&filter))
             .await
@@ -246,10 +238,6 @@ async fn empty_and_zero_hop_queries_skip_irrelevant_sql_properties() {
     );
 
     db.graph_insert_edge("graph", &node("a"), &node("b"), "LINK", Some(props(9)))
-        .await
-        .unwrap();
-    storage
-        .put(Namespace::Graph, b"graph\0a\0LINK\0b", b"malformed")
         .await
         .unwrap();
     assert!(
@@ -291,14 +279,18 @@ async fn empty_and_zero_hop_queries_skip_irrelevant_sql_properties() {
         .unwrap();
     assert_eq!(zero.nodes.len(), 1);
     assert!(zero.edges.is_empty());
-    assert!(
+    assert_eq!(
         db.graph_shortest_path("graph", &node("a"), &node("b"), 1, Some(&filter))
             .await
-            .is_err()
+            .unwrap(),
+        Some(vec![node("a"), node("b")])
     );
-    assert!(
+    assert_eq!(
         db.graph_traverse("graph", &node("a"), 1, Direction::Out, Some(&filter))
             .await
-            .is_err()
+            .unwrap()
+            .edges
+            .len(),
+        1
     );
 }

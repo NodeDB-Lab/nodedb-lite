@@ -21,24 +21,32 @@ impl CrdtEngine {
     }
 
     /// Restore pending deltas from bytes (cold start).
-    pub fn restore_pending_deltas(&mut self, bytes: &[u8]) {
-        match zerompk::from_msgpack::<Vec<PendingDelta>>(bytes) {
-            Ok(deltas) => {
-                // Advance mutation ID counter past any restored deltas.
-                let max_id = deltas.iter().map(|d| d.mutation_id).max().unwrap_or(0);
-                self.next_mutation_id.store(max_id + 1, Ordering::Relaxed);
-                // The bulk blob is the only copy these came from, so none of
-                // them is stored under its own key yet.
-                self.unpersisted_deltas.clear();
-                for delta in &deltas {
-                    self.mark_delta_unpersisted(delta.mutation_id);
-                }
-                self.pending_deltas = deltas;
+    /// Invalid encoding or an exhausted mutation counter returns corruption without modifying memory.
+    pub fn restore_pending_deltas(&mut self, bytes: &[u8]) -> Result<(), crate::error::LiteError> {
+        let deltas = zerompk::from_msgpack::<Vec<PendingDelta>>(bytes).map_err(|error| {
+            crate::error::LiteError::Corrupted {
+                detail: format!(
+                    "legacy CRDT queue 'crdt:pending_deltas' failed to decode: {error}. Preserve the blob and recover it before reopening"
+                ),
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to restore pending deltas, continuing with empty state");
-            }
+        })?;
+        let max_id = deltas
+            .iter()
+            .map(|delta| delta.mutation_id)
+            .max()
+            .unwrap_or(0);
+        let next_id = restored_next_mutation_id(max_id)?;
+        // Apply only after decoding and counter checks complete.
+        self.next_mutation_id.store(next_id, Ordering::Relaxed);
+        self.pending_max_mutation_id = max_id;
+        self.retired_deltas.clear();
+        // Every legacy entry needs its own incremental record before the blob can retire.
+        self.unpersisted_deltas.clear();
+        for delta in &deltas {
+            self.mark_delta_unpersisted(delta.mutation_id);
         }
+        self.pending_deltas = deltas;
+        Ok(())
     }
 
     /// Serialize a single pending delta to bytes (for append-only persistence).
@@ -89,9 +97,13 @@ impl CrdtEngine {
         // Sort by mutation_id to ensure ordering.
         deltas.sort_by_key(|d| d.mutation_id);
 
-        if let Some(max_id) = deltas.iter().map(|d| d.mutation_id).max() {
-            self.next_mutation_id.store(max_id + 1, Ordering::Relaxed);
+        let max_id = deltas.last().map_or(0, |delta| delta.mutation_id);
+        let next_id = restored_next_mutation_id(max_id)?;
+        self.pending_max_mutation_id = max_id;
+        if max_id != 0 {
+            self.next_mutation_id.store(next_id, Ordering::Relaxed);
         }
+        self.retired_deltas.clear();
         // Every one of these was just read from its own key, so the stored
         // form matches by construction.
         self.unpersisted_deltas.clear();
@@ -168,6 +180,14 @@ impl CrdtEngine {
     }
 }
 
+fn restored_next_mutation_id(max_id: u64) -> Result<u64, crate::error::LiteError> {
+    max_id.checked_add(1).ok_or_else(|| crate::error::LiteError::Corrupted {
+        detail: format!(
+            "saved CRDT mutation ID {max_id} exhausts the mutation counter. Preserve the queue and recover it before reopening"
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::CrdtEngine;
@@ -187,7 +207,7 @@ mod tests {
         assert!(!bytes.is_empty());
 
         let mut engine2 = CrdtEngine::new(1).unwrap();
-        engine2.restore_pending_deltas(&bytes);
+        engine2.restore_pending_deltas(&bytes).unwrap();
         assert_eq!(engine2.pending_count(), 2);
         // Mutation ID counter should be advanced past restored deltas.
         let mid = engine2
@@ -196,3 +216,7 @@ mod tests {
         assert!(mid > 2);
     }
 }
+
+#[cfg(test)]
+#[path = "pending_restore_tests.rs"]
+mod restore_tests;

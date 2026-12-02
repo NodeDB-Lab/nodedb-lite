@@ -2,33 +2,44 @@
 
 //! Collection restoration and engine lock access.
 
-use super::decode::rebuild_pk_from_column;
-use super::segments::load_segment_bytes;
-use super::state::{CollectionMap, CollectionState, ColumnarEngine, SegmentMeta};
+use super::persist;
+use super::state::{CollectionMap, CollectionSlot, CollectionState, ColumnarEngine, SegmentList};
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::outbound::columnar::ColumnarOutbound;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::outbound::timeseries::TimeseriesOutbound;
-use nodedb_columnar::delete_bitmap::DeleteBitmap;
 use nodedb_columnar::mutation::MutationEngine;
-use nodedb_columnar::reader::SegmentReader;
 use nodedb_mem::ScopedMemory;
 use nodedb_types::Namespace;
 use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 
 pub(super) const META_COLUMNAR_SCHEMA_PREFIX: &str = "columnar_schema:";
 pub(super) const META_COLUMNAR_COLLECTIONS: &[u8] = b"meta:columnar_collections";
 
 impl<S: StorageEngine> ColumnarEngine<S> {
     /// Create a new empty columnar engine.
+    #[cfg(test)]
     pub fn new(storage: Arc<S>, memory: ScopedMemory) -> Self {
+        Self::new_with_commits(storage, memory, Arc::default())
+    }
+
+    pub(crate) fn new_with_commits(
+        storage: Arc<S>,
+        memory: ScopedMemory,
+        commits: Arc<crate::engine::fts::critical::CriticalCommits>,
+    ) -> Self {
+        let collections = Arc::new(RwLock::new(HashMap::new()));
+        commits.snapshots.set_columnar_collections(&collections);
         Self {
             storage,
-            collections: RwLock::new(HashMap::new()),
+            commits,
+            collections,
+            catalog_preparation: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(not(target_arch = "wasm32"))]
             outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -56,8 +67,17 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     }
 
     /// Restore columnar collections from storage on startup.
+    #[cfg(test)]
     pub async fn restore(storage: Arc<S>, memory: ScopedMemory) -> Result<Self, LiteError> {
-        let engine = Self::new(Arc::clone(&storage), memory);
+        Self::restore_with_commits(storage, memory, Arc::default()).await
+    }
+
+    pub(crate) async fn restore_with_commits(
+        storage: Arc<S>,
+        memory: ScopedMemory,
+        commits: Arc<crate::engine::fts::critical::CriticalCommits>,
+    ) -> Result<Self, LiteError> {
+        let engine = Self::new_with_commits(Arc::clone(&storage), memory, commits);
 
         let list_bytes = storage
             .get(Namespace::Meta, META_COLUMNAR_COLLECTIONS)
@@ -79,56 +99,46 @@ impl<S: StorageEngine> ColumnarEngine<S> {
                 #[serde(default)]
                 bitemporal: bool,
             }
-            if let Some(schema_bytes) = storage.get(Namespace::Meta, meta_key.as_bytes()).await?
-                && let Ok(stored) = zerompk::from_msgpack::<StoredSchema>(&schema_bytes)
-            {
-                let seg_meta_key = format!("{name}:meta");
-                let segments: Vec<SegmentMeta> = storage
-                    .get(Namespace::Columnar, seg_meta_key.as_bytes())
-                    .await?
-                    .and_then(|b| zerompk::from_msgpack(&b).ok())
-                    .unwrap_or_default();
-
-                let next_id = segments.iter().map(|s| s.segment_id + 1).max().unwrap_or(1);
-
-                let mut mutation = MutationEngine::new(name.clone(), stored.schema.clone());
-
-                for seg_meta in &segments {
-                    // Skip fully-deleted segments — they have no physical segment file.
-                    if seg_meta.fully_deleted_at_ms.is_some() {
-                        continue;
-                    }
-
-                    if let Some(seg_bytes) =
-                        load_segment_bytes(&*storage, &name, seg_meta.segment_id).await?
-                        && let Ok(reader) = SegmentReader::open(&seg_bytes)
-                        && let Ok(pk_col) = reader.read_column(0)
-                    {
-                        rebuild_pk_from_column(&mut mutation, &pk_col, seg_meta.segment_id);
-                    }
-
-                    let del_key = format!("{name}:del:{}", seg_meta.segment_id);
-                    if let Some(del_bytes) =
-                        storage.get(Namespace::Columnar, del_key.as_bytes()).await?
-                        && let Ok(bitmap) = DeleteBitmap::from_bytes(&del_bytes)
-                    {
-                        for row_idx in bitmap.iter() {
-                            let _ = row_idx;
-                        }
-                    }
+            let Some(schema_bytes) = storage.get(Namespace::Meta, meta_key.as_bytes()).await?
+            else {
+                continue;
+            };
+            let stored = zerompk::from_msgpack::<StoredSchema>(&schema_bytes).map_err(|e| {
+                LiteError::Storage {
+                    detail: format!("columnar schema of '{name}' does not decode: {e}"),
                 }
+            })?;
+            let list: SegmentList = match storage
+                .get(Namespace::Columnar, persist::meta_key(&name).as_bytes())
+                .await?
+            {
+                Some(bytes) => zerompk::from_msgpack(&bytes).map_err(|e| LiteError::Storage {
+                    detail: format!("segment list of '{name}' does not decode: {e}"),
+                })?,
+                None => SegmentList::default(),
+            };
+            // The engine snapshot holds every row version. A collection that
+            // never persisted one holds no rows.
+            let mutation = match storage
+                .get(Namespace::Columnar, persist::state_key(&name).as_bytes())
+                .await?
+            {
+                Some(bytes) => persist::decode_state(&name, &bytes)?,
+                None => MutationEngine::new(name.clone(), stored.schema.clone()),
+            };
 
-                loaded.insert(
-                    name,
-                    Arc::new(Mutex::new(CollectionState {
-                        mutation,
-                        profile: stored.profile,
-                        bitemporal: stored.bitemporal,
-                        segments,
-                        next_segment_id: next_id,
-                    })),
-                );
-            }
+            loaded.insert(
+                name,
+                Arc::new(CollectionSlot::new(CollectionState {
+                    mutation,
+                    profile: stored.profile,
+                    bitemporal: stored.bitemporal,
+                    segments: list.segments,
+                    next_blob_id: list.next_blob_id,
+                    dirty: AtomicBool::new(false),
+                    memtable_epoch: 0,
+                })),
+            );
         }
 
         *engine
@@ -145,7 +155,8 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     pub(in crate::engine::columnar) fn lookup(
         &self,
         name: &str,
-    ) -> Result<Arc<Mutex<CollectionState>>, LiteError> {
+    ) -> Result<Arc<CollectionSlot>, LiteError> {
+        self.commits.check_readable()?;
         let guard = self
             .collections
             .read()
@@ -156,9 +167,55 @@ impl<S: StorageEngine> ColumnarEngine<S> {
             .ok_or_else(|| LiteError::collection_not_found("columnar", name))
     }
 
-    pub(in crate::engine::columnar) fn lock_state<'a>(
-        state: &'a Arc<Mutex<CollectionState>>,
-    ) -> Result<std::sync::MutexGuard<'a, CollectionState>, LiteError> {
-        state.lock().map_err(|_| LiteError::LockPoisoned)
+    pub(in crate::engine::columnar) fn read_state(
+        slot: &Arc<CollectionSlot>,
+    ) -> Result<Arc<CollectionState>, LiteError> {
+        slot.state
+            .lock()
+            .map(|guard| Arc::clone(&*guard))
+            .map_err(|_| LiteError::LockPoisoned)
+    }
+
+    /// Read `collection`'s state from the scoped snapshot pin if active (checking
+    /// structural epoch), or from the live slot otherwise.
+    pub(in crate::engine::columnar) fn state_for_read(
+        &self,
+        collection: &str,
+    ) -> Result<Arc<CollectionState>, LiteError> {
+        self.optional_state_for_read(collection)?
+            .ok_or_else(|| LiteError::collection_not_found("columnar", collection))
+    }
+
+    /// Like [`Self::state_for_read`], returning `Ok(None)` when absent.
+    pub(in crate::engine::columnar) fn optional_state_for_read(
+        &self,
+        collection: &str,
+    ) -> Result<Option<Arc<CollectionState>>, LiteError> {
+        self.commits.check_readable()?;
+        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+            pin.check_collection(collection)?;
+            return Ok(pin.columnar_state(collection).cloned());
+        }
+        let guard = self
+            .collections
+            .read()
+            .map_err(|_| LiteError::LockPoisoned)?;
+        match guard.get(collection) {
+            Some(slot) => Self::read_state(slot).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::columnar) fn mutate_state_for_test(
+        &self,
+        collection: &str,
+        mutate: impl FnOnce(&mut CollectionState),
+    ) {
+        let slot = self.lookup(collection).expect("lookup");
+        let mut guard = slot.state.lock().expect("lock");
+        let mut next = guard.try_clone(guard.is_dirty()).expect("clone");
+        mutate(&mut next);
+        *guard = Arc::new(next);
     }
 }

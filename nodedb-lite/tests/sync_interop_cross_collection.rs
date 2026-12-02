@@ -15,6 +15,11 @@
 //! to Origin (which would otherwise buffer them indefinitely, waiting for a
 //! dependency that will never arrive from `signals`).
 //!
+//! A third test writes a `probe` row with a valid interval on one device. It
+//! checks that Origin and a second device both read the row at that interval.
+//! A fourth test moves a row's interval with no field change. It checks that
+//! Origin reads the row at the new interval.
+//!
 //! ## How to run
 //!
 //! Build the Origin binary first:
@@ -163,6 +168,141 @@ async fn documents_only_replicate_to_origin() {
         "Origin must have 3 rows after documents-only sync; got {} (poll saw {origin_count})",
         rows.len()
     );
+
+    pg.execute("DROP COLLECTION probe").await;
+}
+
+/// The `probe` rows a SELECT on `lite` reads as valid at `at`.
+async fn lite_rows_valid_at(lite: &NodeDbLite<PagedbStorageMem>, at: i64) -> usize {
+    lite.execute_sql(
+        &format!("SELECT body FROM probe AS OF VALID TIME {at}"),
+        &[],
+    )
+    .await
+    .unwrap_or_else(|e| panic!("Lite valid-time read at {at}: {e}"))
+    .rows
+    .len()
+}
+
+/// A device writes a row valid over `[100, 200)`. Origin stores that
+/// interval, and its snapshot carries it to a second device. The second
+/// device reads the row at 150 and not at 250.
+#[tokio::test]
+async fn a_written_interval_reaches_a_second_device() {
+    let Some((_origin, pg, lite, _sync)) = setup_probe().await else {
+        eprintln!("SKIP: Origin binary unavailable (set NODEDB_BIN or run via `cargo nextest`)");
+        return;
+    };
+
+    lite.document_put_with_valid_time(PROBE, make_doc("p-vt", "bounded"), Some(100), Some(200))
+        .await
+        .unwrap_or_else(|e| panic!("Lite document_put_with_valid_time: {e}"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pg.poll_query("SELECT id FROM probe").await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the bounded row never reached Origin"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let origin_at = |at: i64| format!("SELECT id FROM probe AS OF VALID TIME {at}");
+    assert_eq!(pg.query(&origin_at(150)).await.len(), 1);
+    assert!(pg.query(&origin_at(250)).await.is_empty());
+
+    // The second device holds a shape on `probe`, so its first connect
+    // receives Origin's snapshot of the row with the stored interval.
+    let second = open_lite().await;
+    second
+        .execute_sql(CREATE_PROBE, &[])
+        .await
+        .expect("second device CREATE COLLECTION probe");
+    let sync_config = SyncConfig::new(common::origin::ORIGIN_WS, "");
+    let second_sync = Arc::new(SyncClient::new(sync_config));
+    second_sync
+        .shapes()
+        .lock()
+        .await
+        .subscribe(nodedb_types::sync::shape::ShapeDefinition {
+            shape_id: "probe-all".into(),
+            tenant_id: 1,
+            shape_type: nodedb_types::sync::shape::ShapeType::Document {
+                collection: PROBE.into(),
+                predicate: Vec::new(),
+            },
+            description: "every probe row".into(),
+            field_filter: Vec::new(),
+        });
+    let delegate = Arc::clone(&second) as Arc<dyn nodedb_lite::sync::SyncDelegate>;
+    let client = Arc::clone(&second_sync);
+    tokio::spawn(async move {
+        run_sync_loop(client, delegate).await;
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while lite_rows_valid_at(&second, 150).await == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the second device never read the row at valid time 150"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(lite_rows_valid_at(&second, 250).await, 0);
+    assert!(
+        second
+            .pending_crdt_deltas()
+            .expect("pending deltas")
+            .is_empty(),
+        "an inbound row queued a delta back to Origin"
+    );
+
+    pg.execute("DROP COLLECTION probe").await;
+}
+
+/// A device moves a row's interval with an UPDATE that changes no field.
+/// Loro stages no operation for it, so the device pushes an interval-only
+/// delta. Origin then reads the row at the new interval.
+#[tokio::test]
+async fn an_interval_only_update_reaches_origin() {
+    let Some((_origin, pg, lite, _sync)) = setup_probe().await else {
+        eprintln!("SKIP: Origin binary unavailable (set NODEDB_BIN or run via `cargo nextest`)");
+        return;
+    };
+
+    lite.execute_sql(
+        "INSERT INTO probe (id, body, _ts_valid_from, _ts_valid_until) \
+         VALUES ('p-iv', 'moved', 100, 200)",
+        &[],
+    )
+    .await
+    .expect("Lite INSERT with an interval");
+    let origin_at = |at: i64| format!("SELECT id FROM probe AS OF VALID TIME {at}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pg.poll_query(&origin_at(150)).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the bounded row never reached Origin"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(pg.query(&origin_at(250)).await.is_empty());
+
+    lite.execute_sql(
+        "UPDATE probe SET _ts_valid_until = 300 WHERE id = 'p-iv'",
+        &[],
+    )
+    .await
+    .expect("Lite UPDATE of the interval alone");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pg.poll_query(&origin_at(250)).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Origin never read the moved interval"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(pg.query(&origin_at(350)).await.is_empty());
 
     pg.execute("DROP COLLECTION probe").await;
 }

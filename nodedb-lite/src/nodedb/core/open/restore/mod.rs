@@ -9,8 +9,11 @@
 //! instead of serving a half-restored index.
 
 mod crdt;
+mod crdt_mode;
 mod csr;
 mod fts;
 mod hnsw;
 mod sparse;
 mod spatial;
+
+pub(in crate::nodedb::core::open) use crdt::CrdtTarget;

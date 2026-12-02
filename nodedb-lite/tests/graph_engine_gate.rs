@@ -5,7 +5,7 @@
 //! Scope: collection-scoped traversal, insert/delete, shortest path, and stats.
 //! Origin parity (distributed, bitemporal) is out of scope for this beta gate.
 
-use nodedb_client::NodeDb;
+use nodedb_client::NodeDbGraph;
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::id::{EdgeId, NodeId};
 

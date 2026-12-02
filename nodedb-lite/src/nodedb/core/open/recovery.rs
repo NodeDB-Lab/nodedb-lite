@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use nodedb_types::error::{ErrorDetails, NodeDbResult};
 
-use crate::config::LiteConfig;
+use crate::config::{LiteConfig, OpenMode};
 use crate::storage::encryption::Encryption;
 use crate::storage::pagedb_storage::PagedbStorageDefault;
 
@@ -44,6 +44,16 @@ impl NodeDbLite<PagedbStorageDefault> {
     /// renames the store aside and retries the open exactly once; the retry is
     /// unguarded, so a second corruption surfaces to the caller rather than
     /// looping.
+    ///
+    /// `config.secure_delete` sets pagedb's `secure_delete` on the opened
+    /// store and on a store the retry recreates.
+    ///
+    /// `config.open_mode` decides what a missing store does:
+    /// - [`OpenMode::Create`] creates it.
+    /// - [`OpenMode::OpenExisting`] fails with `LiteError::StoreNotFound`,
+    ///   mapped to `DATABASE_NOT_FOUND`, and creates nothing.
+    /// - [`OpenMode::ReadOnly`] fails the same way. An existing store opens
+    ///   as [`open_read_only`](Self::open_read_only) describes.
     pub async fn open_at_path_with_config(
         path: impl AsRef<Path>,
         encryption: Encryption,
@@ -51,12 +61,19 @@ impl NodeDbLite<PagedbStorageDefault> {
     ) -> NodeDbResult<Arc<Self>> {
         let path = path.as_ref();
         let policy = config.corruption_policy;
-        let storage =
-            PagedbStorageDefault::open_with_policy(path, encryption.clone(), policy).await?;
+        let storage = PagedbStorageDefault::open_with_mode(
+            path,
+            encryption.clone(),
+            policy,
+            config.secure_delete,
+            config.open_mode,
+        )
+        .await?;
         match Self::open_with_config(storage, config.clone()).await {
             Ok(db) => Ok(db),
             Err(e)
                 if policy.may_discard()
+                    && config.open_mode.writes()
                     && matches!(e.details(), ErrorDetails::SegmentCorrupted { .. }) =>
             {
                 tracing::error!(
@@ -65,11 +82,63 @@ impl NodeDbLite<PagedbStorageDefault> {
                     "post-open corruption detected after storage opened cleanly — the caller \
                      opted into discarding the store, renaming it aside and retrying once"
                 );
-                let storage = PagedbStorageDefault::discard_and_recreate(path, &encryption).await?;
+                let storage = PagedbStorageDefault::discard_and_recreate(
+                    path,
+                    &encryption,
+                    config.secure_delete,
+                )
+                .await?;
                 Self::open_with_config(storage, config).await
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Open the existing store at `path` for reads and writes. A missing
+    /// store fails with `LiteError::StoreNotFound` and nothing is created:
+    /// no directory, no file, no salt sidecar.
+    pub async fn open_existing_at_path(
+        path: impl AsRef<Path>,
+        encryption: Encryption,
+        config: LiteConfig,
+    ) -> NodeDbResult<Arc<Self>> {
+        let config = LiteConfig {
+            open_mode: OpenMode::OpenExisting,
+            ..config
+        };
+        Self::open_at_path_with_config(path, encryption, config).await
+    }
+
+    /// Open the existing store at `path` for reads only.
+    ///
+    /// The open writes nothing to the store: no epoch bump, no identity, no
+    /// salt sidecar, no lock file, no migration, no persisted rebuild. Index
+    /// rebuilds and CRDT mode conversions run in memory. A step that cannot
+    /// run without writing fails the open with
+    /// `LiteError::WritableOpenRequired`. The database runs local-only:
+    /// sync, auto-flush and auto-compact never start, whatever `config` says.
+    ///
+    /// A writer in this process or another can hold the same store open. The
+    /// view is fixed at open: a commit the writer makes later stays invisible
+    /// until the store is reopened. A writer that frees and reuses pages this
+    /// view still reads makes those reads fail; reopen to read again.
+    ///
+    /// Every write returns `LiteError::ReadOnly`, mapped to
+    /// `MIRROR_READ_ONLY`, SQLSTATE `25006`. That covers the `NodeDb` trait
+    /// writes, SQL DML and DDL, KV and array writes, `flush`, `compact`,
+    /// `snapshot_to` and `start_sync`. A missing store fails with
+    /// `LiteError::StoreNotFound`. A damaged store is reported and left
+    /// alone, whatever `config.corruption_policy` says.
+    pub async fn open_read_only(
+        path: impl AsRef<Path>,
+        encryption: Encryption,
+        config: LiteConfig,
+    ) -> NodeDbResult<Arc<Self>> {
+        let config = LiteConfig {
+            open_mode: OpenMode::ReadOnly,
+            ..config
+        };
+        Self::open_at_path_with_config(path, encryption, config).await
     }
 }
 
@@ -117,6 +186,19 @@ mod tests {
             self.inner.delete(ns, key).await
         }
 
+        async fn scan_prefix_from_budgeted(
+            &self,
+            ns: Namespace,
+            prefix: &[u8],
+            after_key: Option<&[u8]>,
+            max_records: usize,
+            max_bytes: usize,
+        ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+            self.inner
+                .scan_prefix_from_budgeted(ns, prefix, after_key, max_records, max_bytes)
+                .await
+        }
+
         async fn scan_prefix(
             &self,
             ns: Namespace,
@@ -144,6 +226,16 @@ mod tests {
             limit: usize,
         ) -> Result<Vec<KvPair>, LiteError> {
             self.inner.scan_range(ns, start, limit).await
+        }
+
+        async fn scan_keys_range(
+            &self,
+            ns: Namespace,
+            start: Option<&[u8]>,
+            end: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<Vec<Vec<u8>>, LiteError> {
+            self.inner.scan_keys_range(ns, start, end, limit).await
         }
 
         async fn scan_range_bounded(

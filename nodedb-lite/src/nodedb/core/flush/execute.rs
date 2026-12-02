@@ -6,6 +6,7 @@ use crate::storage::engine::{StorageEngine, WriteOp};
 use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::crdt::engine::local_rows::local_collection_key;
 use crate::engine::crdt::{CrdtEngine, CrdtWriteKind};
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::lock_ext::LockExt;
@@ -35,30 +36,53 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Persist all in-memory state to storage (call before shutdown).
     pub async fn flush(&self) -> NodeDbResult<()> {
-        let permit = self.fts_state.admit_exclusive().await;
+        let permit = self.fts_state.admit_exclusive().await?;
         self.flush_admitted(&permit).await
     }
 
-    pub(crate) async fn flush_admitted(&self, _permit: &TextMutationPermit) -> NodeDbResult<()> {
+    pub(crate) async fn flush_admitted(&self, permit: &TextMutationPermit) -> NodeDbResult<()> {
         // One flush at a time: the CRDT update sequence is allocated under the
         // `crdt` guard but committed after it is released, so concurrent
-        // flushes would hand out the same numbers. See `flush_lock`.
+        // flushes hand out the same numbers. See `flush_lock`.
         let _flush_guard = self.flush_lock.lock().await;
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(self.storage.as_ref())
             .await
             .map_err(NodeDbError::from)?;
 
         // Drain the buffered KV writes first — they have their own batch-commit
-        // path. Without this, `flush()` (and the auto-flush timer) would not
-        // persist KV `put`s, contradicting "persist all in-memory state".
+        // path. Without it, `flush()` and the auto-flush timer leave KV `put`s
+        // unpersisted, against "persist all in-memory state".
         self.kv_flush_inner().await?;
+
+        let vector_keys: Vec<_> = self
+            .vector_state
+            .index_configs
+            .lock_or_recover()
+            .keys()
+            .cloned()
+            .collect();
+        for key in vector_keys {
+            crate::engine::vector::durable::check_source_authority(&self.vector_state, &key)
+                .await?;
+        }
+
+        // ── Vector and R-tree version purge ──────────────────────────────────
+        // Runs before the index checkpoints below, so they persist the purged
+        // history. Enforce retained-byte bounds first so expired oldest pins
+        // are flagged before maintenance proceeds.
+        let garbage = self.storage.garbage_estimate().await?;
+        self.fts_state
+            .commits
+            .snapshots
+            .enforce_retained_bytes(garbage.retained_bytes);
+        self.purge_index_versions().await?;
 
         let mut ops = Vec::new();
 
         // Delta entries already on disk. Restore prefers these over the bulk
-        // blob, so any one that is no longer pending — acknowledged by Origin,
-        // or replaced by a peer-id rotation that re-authored the row — would
-        // come back on the next open and be pushed again. They are deleted in
+        // blob. An entry that is not pending (acknowledged by Origin, or
+        // replaced by a peer-id rotation that re-authored the row) comes back
+        // on the next open and is pushed again unless removed. They are deleted in
         // the same batch that writes the current set.
         let persisted_delta_keys: Vec<Vec<u8>> = self
             .storage
@@ -79,37 +103,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // write rate — unbounded file growth on an otherwise idle store, and an
         // export duty cycle that starved readers once the document outgrew the
         // flush interval.
-        let (persisted, written_deltas, index_flush) = {
+        let (persisted, written_deltas, retired_deltas, index_flush) = {
             let crdt = self.crdt.lock_or_recover();
-            let plan = crdt.plan_persistence().map_err(NodeDbError::storage)?;
+            let plan = crdt.plan_persistence()?;
             let mut persisted = Vec::with_capacity(plan.len());
             for write in plan {
                 persisted.push(write.persisted());
-                match write.kind {
-                    CrdtWriteKind::Checkpoint { superseded_deltas } => {
-                        // In the same batch as the new base, so no restore ever
-                        // sees a base with updates in front of it that it
-                        // already contains.
-                        for seq in 0..superseded_deltas {
-                            ops.push(WriteOp::Delete {
-                                ns: Namespace::LoroState,
-                                key: CrdtEngine::state_delta_key_for(&write.collection, seq),
-                            });
-                        }
-                        ops.push(WriteOp::Put {
-                            ns: Namespace::LoroState,
-                            key: CrdtEngine::snapshot_key_for(&write.collection),
-                            value: crate::storage::checksum::wrap(&write.bytes),
-                        });
-                    }
-                    CrdtWriteKind::Delta { seq } => {
-                        ops.push(WriteOp::Put {
-                            ns: Namespace::LoroState,
-                            key: CrdtEngine::state_delta_key_for(&write.collection, seq),
-                            value: crate::storage::checksum::wrap(&write.bytes),
-                        });
-                    }
-                }
+                append_crdt_state_write(&mut ops, &write);
             }
 
             // Write pending deltas individually (append-only persistence).
@@ -122,21 +122,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // deltas accumulates them without bound, which made that rewrite
             // the whole outbox, once per `auto_flush_ms`.
             let pending = crdt.pending_deltas();
-            let max_mid = pending.iter().map(|d| d.mutation_id).max().unwrap_or(0);
+            let max_mid = crdt.pending_max_mutation_id();
 
             let live_keys: std::collections::HashSet<Vec<u8>> = pending
                 .iter()
                 .map(|d| CrdtEngine::delta_storage_key(d.mutation_id))
                 .collect();
-            let mut retired_any = false;
+            let retired_deltas: Vec<_> = crdt.pending_retirements().collect();
+            let mut retired_keys: std::collections::HashSet<Vec<u8>> = retired_deltas
+                .iter()
+                .map(|(id, _)| CrdtEngine::delta_storage_key(*id))
+                .collect();
             for key in persisted_delta_keys {
                 if !live_keys.contains(&key) {
-                    retired_any = true;
-                    ops.push(WriteOp::Delete {
-                        ns: Namespace::Crdt,
-                        key,
-                    });
+                    retired_keys.insert(key);
                 }
+            }
+            let retired_any = !retired_keys.is_empty();
+            for key in retired_keys {
+                ops.push(WriteOp::Delete {
+                    ns: Namespace::Crdt,
+                    key,
+                });
             }
 
             // The revision each entry was written at travels with it: the
@@ -145,7 +152,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let mut written_deltas: Vec<(u64, u64)> = Vec::new();
             for (delta, revision) in crdt.pending_deltas_needing_write() {
                 let key = CrdtEngine::delta_storage_key(delta.mutation_id);
-                let value = CrdtEngine::serialize_delta(delta).map_err(NodeDbError::storage)?;
+                let value = CrdtEngine::serialize_delta(delta)?;
                 written_deltas.push((delta.mutation_id, revision));
                 ops.push(WriteOp::Put {
                     ns: Namespace::Crdt,
@@ -158,35 +165,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
             // restore). It duplicates every entry above, so it is rewritten only
             // when the queue actually changed rather than on every tick.
             let queue_changed = retired_any || crdt.has_unpersisted_deltas();
-            if queue_changed {
-                let deltas_bulk = crdt
-                    .serialize_pending_deltas()
-                    .map_err(NodeDbError::storage)?;
-                ops.push(WriteOp::Put {
-                    ns: Namespace::Crdt,
-                    key: META_CRDT_DELTAS.to_vec(),
-                    value: deltas_bulk,
-                });
-            }
+            let deltas_bulk = if queue_changed {
+                Some(crdt.serialize_pending_deltas()?)
+            } else {
+                None
+            };
+            append_crdt_queue_metadata(&mut ops, deltas_bulk, max_mid);
 
             // Index entries in the same batch and lock hold as the rows.
             let index_flush = self.query_engine.indexes.stage_flush(&mut ops);
 
-            // Write the last-flushed mutation_id for partial flush safety.
-            ops.push(WriteOp::Put {
-                ns: Namespace::Meta,
-                key: META_LAST_FLUSHED_MID.to_vec(),
-                value: max_mid.to_le_bytes().to_vec(),
-            });
-
-            (persisted, written_deltas, index_flush)
+            (persisted, written_deltas, retired_deltas, index_flush)
         };
 
-        let jobs = self.stage_indexes(&mut ops)?;
-        self.storage
-            .batch_write(&ops)
-            .await
-            .map_err(NodeDbError::storage)?;
+        let mut jobs = self.stage_indexes(&mut ops)?;
+        let csr_present = jobs.csr_present;
+        super::segments::write_vector_backings(self.storage.as_ref(), &mut jobs, &mut ops).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let vector_heads: Vec<_> = jobs.vectors.iter().map(|(key, _)| key.clone()).collect();
+        self.storage.batch_write(&ops).await?;
 
         // The CRDT writes are durable now, so advance the frontiers and the
         // checkpoint accounting. Doing this only after the write means a failed
@@ -196,17 +193,27 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let mut crdt = self.crdt.lock_or_recover();
             crdt.mark_persisted(persisted);
             crdt.mark_pending_deltas_persisted(written_deltas);
+            crdt.mark_pending_retirements_persisted(retired_deltas);
         }
         self.query_engine.indexes.mark_flushed(index_flush);
+        super::segments::publish_vectors(&self.vector_state, &mut jobs);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        super::segments::retire_vector_backings(self.storage.as_ref(), &vector_heads).await?;
         #[cfg(not(target_arch = "wasm32"))]
         super::segments::write_segments(self.storage.as_ref(), jobs).await?;
         #[cfg(target_arch = "wasm32")]
         let _ = jobs;
+        // Every CSR checkpoint is stored. A fenced database keeps them untrusted.
+        if csr_present && self.fts_state.commits.check_available().is_ok() {
+            crate::engine::graph::checkpoint::persist_complete(self.storage.as_ref())
+                .await
+                .map_err(NodeDbError::from)?;
+        }
 
         // ── Persist spatial indices (separate batch — includes docmap) ────────
         let (spatial_checkpoints, spatial_doc_to_entry, spatial_next_id) =
-            self.spatial.lock_or_recover().checkpoint_data();
+            self.spatial.lock_or_recover().checkpoint_data()?;
         crate::engine::spatial::checkpoint::flush_spatial(
             self.storage.as_ref(),
             &spatial_checkpoints,
@@ -214,6 +221,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             spatial_next_id,
         )
         .await?;
+        // The spatial checkpoint is stored. A fenced database keeps it untrusted.
+        if self.fts_state.commits.check_available().is_ok() {
+            crate::engine::spatial::trust::persist_complete(self.storage.as_ref())
+                .await
+                .map_err(NodeDbError::from)?;
+        }
 
         // ── Persist FTS indices (separate batch — potentially large) ──
         // Serialize is synchronous (no I/O); do it inside the lock so we don't
@@ -222,38 +235,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let (fts_ops, fts_segment_writes) = {
             let fts = self.fts_state.manager.lock_or_recover();
             let (indices, id_to_surrogate, next_surrogate) = fts.checkpoint_data();
-            crate::engine::fts::checkpoint::serialize_fts(indices, id_to_surrogate, next_surrogate)
-                .map_err(|e| NodeDbError::storage(format!("fts serialize: {e}")))?
+            crate::engine::fts::checkpoint::serialize_fts(indices, id_to_surrogate, next_surrogate)?
         };
         crate::engine::fts::checkpoint::write_serialized_fts(
             self.storage.as_ref(),
             fts_ops,
             fts_segment_writes,
         )
-        .await
-        .map_err(|e| NodeDbError::storage(format!("fts flush: {e}")))?;
+        .await?;
 
         // ── Persist sparse-vector inverted indices ────────────────────────────
-        // Same shape as the FTS block: serialize synchronously under the lock,
-        // then perform the storage write after releasing it.
-        let sparse_ops = {
-            let sparse = self.sparse_state.manager.lock_or_recover();
-            crate::engine::sparse_vector::checkpoint::serialize_sparse(sparse.checkpoint_data())
-                .map_err(|e| NodeDbError::storage(format!("sparse serialize: {e}")))?
-        };
-        crate::engine::sparse_vector::checkpoint::write_serialized_sparse(
-            self.storage.as_ref(),
-            sparse_ops,
-        )
-        .await
-        .map_err(|e| NodeDbError::storage(format!("sparse flush: {e}")))?;
+        // Capture under the manager lock, then replace the complete checkpoint
+        // and retire the public source rows atomically.
+        self.write_sparse_checkpoint().await?;
 
-        // ── Spill FTS + spatial staging buffers to durable queues ────────────
-        // These queues accumulate sync entries written synchronously by
-        // `index_document_text`, `remove_document_text`, `spatial_insert`, and
-        // `spatial_delete`. Spilling here (async, ~every second) keeps the
-        // staging buffers bounded and ensures entries are durable before the
-        // next sync transport drain.
+        // ── Columnar: flush due memtables, purge versions, persist state ─────
+        // Every columnar write keeps the version it ends as history. This
+        // pass purges history below each collection's horizon and compacts
+        // the segments it thinned, so segments do not grow without bound.
+        self.maintain_columnar(permit).await?;
+
+        // ── Spill the FTS staging buffer to its durable queue ────────────────
+        // Spilling here keeps the staging buffer bounded and makes its
+        // entries durable before the next sync transport drain.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(q) = &self.fts_outbound {
             q.flush_staging().await.map_err(NodeDbError::from)?;
@@ -280,6 +284,85 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
+/// Append a CRDT state write: a CRC-wrapped checkpoint or update, or the
+/// CRC-wrapped rows of a local-only collection.
+pub(crate) fn append_crdt_state_write(
+    ops: &mut Vec<WriteOp>,
+    write: &crate::engine::crdt::CrdtWrite,
+) {
+    match &write.kind {
+        CrdtWriteKind::Checkpoint { superseded_deltas } => {
+            for seq in 0..*superseded_deltas {
+                ops.push(WriteOp::Delete {
+                    ns: Namespace::LoroState,
+                    key: CrdtEngine::state_delta_key_for(&write.collection, seq),
+                });
+            }
+            ops.push(WriteOp::Put {
+                ns: Namespace::LoroState,
+                key: CrdtEngine::snapshot_key_for(&write.collection),
+                value: crate::storage::checksum::wrap(&write.bytes),
+            });
+        }
+        CrdtWriteKind::Delta { seq } => ops.push(WriteOp::Put {
+            ns: Namespace::LoroState,
+            key: CrdtEngine::state_delta_key_for(&write.collection, *seq),
+            value: crate::storage::checksum::wrap(&write.bytes),
+        }),
+        CrdtWriteKind::Rows { marker } => {
+            if *marker {
+                ops.push(WriteOp::Put {
+                    ns: Namespace::LoroState,
+                    key: local_collection_key(&write.collection),
+                    value: Vec::new(),
+                });
+            }
+            for row in &write.rows {
+                ops.push(match &row.body {
+                    Some(body) => WriteOp::Put {
+                        ns: Namespace::LoroState,
+                        key: row.key.clone(),
+                        value: crate::storage::checksum::wrap(body),
+                    },
+                    None => WriteOp::Delete {
+                        ns: Namespace::LoroState,
+                        key: row.key.clone(),
+                    },
+                });
+            }
+        }
+    }
+}
+
+/// Append canonical queue metadata alongside its exact native state and outbox writes.
+pub(crate) fn append_crdt_queue_metadata(
+    ops: &mut Vec<WriteOp>,
+    bulk: Option<Vec<u8>>,
+    max_mutation_id: u64,
+) {
+    if let Some(value) = bulk {
+        ops.push(WriteOp::Put {
+            ns: Namespace::Crdt,
+            key: META_CRDT_DELTAS.to_vec(),
+            value,
+        });
+    }
+    ops.push(WriteOp::Put {
+        ns: Namespace::Meta,
+        key: META_LAST_FLUSHED_MID.to_vec(),
+        value: max_mutation_id.to_le_bytes().to_vec(),
+    });
+}
+
+/// Incremental entries completely replace the legacy queue image in this atomic batch.
+pub(crate) fn append_incremental_crdt_queue_metadata(ops: &mut Vec<WriteOp>, max_mutation_id: u64) {
+    ops.push(WriteOp::Delete {
+        ns: Namespace::Crdt,
+        key: META_CRDT_DELTAS.to_vec(),
+    });
+    append_crdt_queue_metadata(ops, None, max_mutation_id);
+}
+
 #[cfg(test)]
 mod tests {
     use crate::nodedb::LockExt;
@@ -301,7 +384,7 @@ mod tests {
         )
         .await
         .unwrap();
-        drop(db.fts_state.admit_mutation().await);
+        drop(db.fts_state.admit_mutation().await.unwrap());
         let mut document = Document::new("one");
         document.set("body", Value::String("laterwrite".into()));
         db.document_put("articles", document).await.unwrap();

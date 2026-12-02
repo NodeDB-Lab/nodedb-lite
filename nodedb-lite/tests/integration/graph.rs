@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::fixtures::open_test_db;
-use nodedb_client::NodeDb;
+use nodedb_client::NodeDbGraph;
 use nodedb_lite::{Encryption, NodeDbLite, PagedbStorageDefault};
 use nodedb_types::document::Document;
 use nodedb_types::id::{EdgeId, NodeId};
@@ -213,16 +213,30 @@ async fn legacy_batch_edge_keys_are_migrated_on_open() {
             .unwrap();
         let db = NodeDbLite::open(storage).await.unwrap();
 
-        // Write a legacy-format edge document directly through the CRDT
-        // document API, mirroring what the pre-EdgeId batch insert path
-        // used to store: "{src}--{label}-->{dst}" as the CRDT doc id under
-        // "__edges__{collection}", with src/dst/label as its fields.
-        let mut legacy = Document::new("a--KNOWS-->b");
-        legacy.set("src", Value::String("a".into()));
-        legacy.set("dst", Value::String("b".into()));
-        legacy.set("label", Value::String("KNOWS".into()));
-        legacy.set("weight", Value::Integer(3));
-        db.document_put("__edges__social", legacy).await.unwrap();
+        // A legacy-format edge row arrives through sync import, as an older
+        // peer sends it: "{src}--{label}-->{dst}" as the CRDT doc id under
+        // "__edges__{collection}", with src/dst/label as its fields. The
+        // public document API refuses the reserved edge collection.
+        let mut peer = nodedb_lite::engine::crdt::CrdtEngine::new(4242).unwrap();
+        let delta = crate::crdt_unit::upsert_delta(
+            &mut peer,
+            "__edges__social",
+            "a--KNOWS-->b",
+            &[
+                ("src", loro::LoroValue::String("a".into())),
+                ("dst", loro::LoroValue::String("b".into())),
+                ("label", loro::LoroValue::String("KNOWS".into())),
+                ("weight", loro::LoroValue::I64(3)),
+            ],
+        );
+        let interval = [nodedb_types::sync::wire::RowValidInterval {
+            document_id: "a--KNOWS-->b".to_owned(),
+            valid_from_ms: i64::MIN,
+            valid_until_ms: i64::MAX,
+        }];
+        db.import_remote_deltas("__edges__social", &delta.delta_bytes, &interval)
+            .await
+            .unwrap();
 
         db.flush().await.unwrap();
         db.shutdown().await;

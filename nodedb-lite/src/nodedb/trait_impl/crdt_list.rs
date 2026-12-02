@@ -18,11 +18,11 @@ use crate::query::crdt_ops::list;
 use crate::storage::engine::StorageEngine;
 
 /// Extract the field map from `fields`, rejecting anything that is not a
-/// JSON-object-shaped `Value::Object`.
+/// `Value::Object`.
 ///
-/// `handle_list_insert` treats `fields_json` as a JSON object whose
-/// top-level keys become fields on the new list block; a scalar or array
-/// here would silently produce a malformed block.
+/// `handle_list_insert` makes each top-level field of the object a field on
+/// the new list block. A scalar or array here would produce a malformed
+/// block.
 fn require_object_fields(fields: &Value) -> NodeDbResult<&HashMap<String, Value>> {
     match fields {
         Value::Object(obj) => Ok(obj),
@@ -42,16 +42,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         fields: &Value,
     ) -> NodeDbResult<()> {
         let obj = require_object_fields(fields)?;
-        let fields_json = sonic_rs::to_string(obj)
-            .map_err(|e| NodeDbError::serialization("json", format!("list_insert fields: {e}")))?;
-
         list::handle_list_insert(
             &self.query_engine,
             collection,
             document_id,
             list_path,
             index,
-            &fields_json,
+            obj,
         )
         .await?;
         Ok(())

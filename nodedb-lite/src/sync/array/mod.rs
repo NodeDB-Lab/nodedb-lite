@@ -33,6 +33,7 @@
 
 pub mod ack_sender;
 pub mod catchup;
+mod catchup_holds;
 pub mod inbound;
 pub mod op_log_store;
 pub mod outbound;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tenant lifecycle operations for Lite: snapshot, restore, and purge.
+//! Tenant lifecycle operations for Lite: snapshot and restore.
 //!
 //! # Tenancy model on Lite
 //!
@@ -160,32 +160,6 @@ pub async fn handle_restore_tenant_snapshot<S: StorageEngine>(
     })
 }
 
-/// Handle `MetaOp::PurgeTenant { tenant_id }`.
-///
-/// Deletes every storage entry that belongs to `tenant_id` in a single atomic
-/// batch.  Idempotent: re-running after a crash is safe.
-pub async fn handle_purge_tenant<S: StorageEngine>(
-    storage: &S,
-    tenant_id: u64,
-) -> Result<QueryResult, LiteError> {
-    let raw = collect_tenant_keys(storage, tenant_id).await?;
-
-    let ops: Vec<WriteOp> = raw
-        .into_iter()
-        .map(|(full_key, _user_key, ns, _value)| WriteOp::Delete { ns, key: full_key })
-        .collect();
-
-    let deleted = ops.len() as u64;
-    storage.batch_write(&ops).await?;
-
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: deleted,
-        command: None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,34 +223,6 @@ mod tests {
 
         let val = s.get(Namespace::Strict, b"t/99/row:1").await.unwrap();
         assert_eq!(val.as_deref(), Some(b"strict_data".as_slice()));
-    }
-
-    #[tokio::test]
-    async fn purge_tenant_removes_only_target_tenant() {
-        let s = make_storage().await;
-        // Tenant 0 legacy keys.
-        s.put(Namespace::Kv, b"doc:1", b"v1").await.unwrap();
-        s.put(Namespace::Kv, b"doc:2", b"v2").await.unwrap();
-        // Tenant 1 key — must NOT be removed.
-        s.put(Namespace::Kv, b"t/1/doc:3", b"v3").await.unwrap();
-
-        let result = handle_purge_tenant(&s, 0).await.unwrap();
-        assert_eq!(result.rows_affected, 2);
-
-        assert!(s.get(Namespace::Kv, b"doc:1").await.unwrap().is_none());
-        assert!(s.get(Namespace::Kv, b"doc:2").await.unwrap().is_none());
-        // Tenant 1 key unaffected.
-        assert!(s.get(Namespace::Kv, b"t/1/doc:3").await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn purge_tenant_is_idempotent() {
-        let s = make_storage().await;
-        s.put(Namespace::Kv, b"x", b"y").await.unwrap();
-        handle_purge_tenant(&s, 0).await.unwrap();
-
-        let second = handle_purge_tenant(&s, 0).await.unwrap();
-        assert_eq!(second.rows_affected, 0);
     }
 
     #[tokio::test]

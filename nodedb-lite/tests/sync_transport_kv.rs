@@ -139,9 +139,11 @@ async fn a_rejected_ack_retires_the_write() {
     )
     .await;
     assert_eq!(mock.retired_kv(), vec![9]);
-    assert!(
-        mock.stream_acks().is_empty(),
-        "a refusal advances no frontier"
+    // Origin answers Rejected only after it durably consumes the refused
+    // sequence, so the refusal advances the stream frontier to it.
+    assert_eq!(
+        mock.stream_acks(),
+        vec![(stream_id_for(EngineKind::Kv, "cfg"), 1)]
     );
 }
 
@@ -191,6 +193,8 @@ async fn a_refused_row_push_goes_back_as_a_row_push_reject() {
         document_id: "k1".into(),
         payload: vec![0xc0],
         op: RowOp::Upsert,
+        valid_from_ms: i64::MIN,
+        valid_until_ms: i64::MAX,
         lsn: 5,
         peer_id: 2,
         sequence: 1,

@@ -54,6 +54,19 @@ impl<S: StorageEngine> KvOpLogStore<S> {
     pub fn new(storage: Arc<S>) -> Self {
         Self { storage }
     }
+
+    /// Append `op` from an async caller.
+    ///
+    /// The send path appends here. Unlike [`OpLog::append`], it needs no
+    /// multi-thread runtime, so a local write can record on any runtime.
+    pub async fn append_async(&self, op: &ArrayOp) -> Result<(), LiteError> {
+        let storage_error = |e: ArrayError| LiteError::Storage {
+            detail: format!("array sync op_log: {e}"),
+        };
+        let key = make_key(&op.header.array, op.header.hlc).map_err(storage_error)?;
+        let value = op_codec::encode_op(op).map_err(storage_error)?;
+        self.storage.put(Namespace::ArrayOpLog, &key, &value).await
+    }
 }
 
 // ─── Key helpers ──────────────────────────────────────────────────────────────

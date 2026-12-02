@@ -128,15 +128,117 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self.storage
     }
 
-    /// Compact the backing storage engine, reclaiming dead pages and
-    /// truncating the file to bound on-disk growth.
+    /// Remove deleted vectors from every HNSW index, then compact the backing
+    /// storage engine, reclaiming dead pages and truncating the file.
     ///
-    /// Forwards to [`StorageEngine::compact`]. For the pagedb-backed engine this
-    /// drains the deferred-free list and truncates `main.db`; for in-memory or
-    /// test engines it is a no-op returning a zero
-    /// [`CompactionOutcome`](crate::storage::engine::CompactionOutcome).
+    /// The vector pass purges the ended node versions of every collection
+    /// that is not bitemporal, as a flush does. It then removes each
+    /// soft-deleted node no retained system-time cut reads, and persists the
+    /// compacted graphs. A bitemporal collection keeps the nodes its past
+    /// cuts read.
+    ///
+    /// The storage pass is [`StorageEngine::compact`]. For the pagedb-backed
+    /// engine it drains the deferred-free list and truncates `main.db`, so it
+    /// reclaims the pages the vector pass freed. For in-memory or test
+    /// engines it reclaims nothing.
+    ///
+    /// Inside an open transaction block it fails with an invalid transaction
+    /// state error: the block holds the write admission the vector pass takes.
+    /// The vector pass takes that admission only when some graph holds a
+    /// soft-deleted node, so a store without one never waits on a writer.
+    ///
+    /// A read-only database refuses with `LiteError::ReadOnly`.
     pub async fn compact(&self) -> NodeDbResult<crate::storage::engine::CompactionOutcome> {
-        Ok(self.storage.compact().await?)
+        let removed = self.compact_vector_pass().await?;
+        let garbage = self.storage.garbage_estimate().await?;
+        self.fts_state
+            .commits
+            .snapshots
+            .enforce_retained_bytes(garbage.retained_bytes);
+        let mut outcome = self.storage.compact().await?;
+        self.fts_state
+            .commits
+            .snapshots
+            .record_compaction_outcome(outcome.declined_readers_pinned);
+        outcome.vector_nodes_removed = u64::try_from(removed).unwrap_or(u64::MAX);
+        Ok(outcome)
+    }
+
+    /// The automatic compaction pass: [`compact`](Self::compact), with the
+    /// storage pass gated on real garbage.
+    ///
+    /// The storage pass takes the writer lock and the reader gate. It repacks
+    /// the whole store whenever one page is free. Here it runs only when
+    /// [`StorageEngine::garbage_estimate`] reaches the ratio in
+    /// [`StorageGarbage`](crate::storage::engine::StorageGarbage). The vector
+    /// pass runs whenever some graph holds a soft-deleted node, as in
+    /// `compact`. The estimate is read after it, so it counts the pages that
+    /// pass frees.
+    ///
+    /// Returns `None` when the pass reclaimed nothing: no vector node went and
+    /// the storage pass did not run.
+    pub(crate) async fn auto_compact_pass(
+        &self,
+    ) -> NodeDbResult<Option<crate::storage::engine::CompactionOutcome>> {
+        let removed = self.compact_vector_pass().await?;
+        let garbage = self.storage.garbage_estimate().await?;
+        self.fts_state
+            .commits
+            .snapshots
+            .enforce_retained_bytes(garbage.retained_bytes);
+        let mut outcome = if garbage.warrants_auto_compaction() {
+            let outcome = self.storage.compact().await?;
+            self.fts_state
+                .commits
+                .snapshots
+                .record_compaction_outcome(outcome.declined_readers_pinned);
+            outcome
+        } else if removed > 0 {
+            crate::storage::engine::CompactionOutcome::default()
+        } else {
+            return Ok(None);
+        };
+        outcome.vector_nodes_removed = u64::try_from(removed).unwrap_or(u64::MAX);
+        Ok(Some(outcome))
+    }
+
+    /// Refuse a compaction the database cannot run, then remove the
+    /// soft-deleted HNSW nodes when some graph holds one.
+    ///
+    /// Returns the nodes removed.
+    async fn compact_vector_pass(&self) -> NodeDbResult<usize> {
+        self.require_writable("compact")?;
+        if self.fts_state.block_owner.is_caller() {
+            return Err(
+                crate::error::LiteError::from(crate::error::TxnError::WriteOutsideBlock).into(),
+            );
+        }
+        if !crate::engine::vector::compact::has_tombstones(&self.vector_state) {
+            return Ok(0);
+        }
+        let permit = self.fts_state.admit_exclusive().await?;
+        let removed = self.compact_vectors().await?;
+        drop(permit);
+        Ok(removed)
+    }
+
+    /// Remove the soft-deleted HNSW nodes no retained cut reads, and persist the compacted graphs.
+    ///
+    /// The caller holds the text mutation admission, which every writer takes before the vector lease.
+    /// Returns the nodes removed.
+    async fn compact_vectors(&self) -> NodeDbResult<usize> {
+        self.purge_vector_versions().await?;
+        let compaction =
+            crate::engine::vector::compact::VectorCompaction::prepare(&self.vector_state).await?;
+        if compaction.is_empty() {
+            return Ok(compaction.removed());
+        }
+        let metadata = Vec::from(self.vector_metadata_ops()?);
+        let removed = compaction.persist(metadata).await?;
+        if removed > 0 {
+            tracing::debug!(removed, "vector compaction removed deleted nodes");
+        }
+        Ok(removed)
     }
 
     /// Get a structured health report.
@@ -238,7 +340,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_with_data() {
-        use nodedb_client::NodeDb;
+        use nodedb_client::{NodeDb, NodeDbGraph};
 
         let db = make_db().await;
         db.vector_insert("vecs", "v1", &[1.0, 0.0, 0.0], None)

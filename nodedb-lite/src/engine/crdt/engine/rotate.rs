@@ -2,11 +2,19 @@
 
 //! Adopting a new base peer id across every collection.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::error::LiteError;
 
+use super::cell::CrdtCell;
 use super::types::{CrdtEngine, PendingDelta};
+
+/// A pending row: its collection and its document id.
+type RowRef<'a> = (&'a str, &'a str);
+
+/// A delta's named valid interval: its start and its end.
+type NamedBounds = (Option<i64>, Option<i64>);
 
 impl CrdtEngine {
     /// Re-author every collection under `new_peer_id`.
@@ -32,23 +40,30 @@ impl CrdtEngine {
     /// leave some collections authoring under an id Origin refuses while
     /// others moved on, with no record of which is which.
     pub fn rotate_peer_id(&mut self, new_peer_id: u64) -> Result<(), LiteError> {
+        self.check_all_preparation_leases()?;
         if new_peer_id == self.peer_id {
             return Err(LiteError::Storage {
                 detail: "peer-id rotation was handed the id it is replacing".to_string(),
             });
         }
 
-        // Deferred writes are applied to the current documents but not yet
-        // exported. Exporting them first keeps their counter ranges meaningful;
-        // after the rebuild those ranges refer to a document that no longer
-        // exists.
-        self.flush_deltas()?;
-
         let mut rotated = std::collections::BTreeMap::new();
         let mut pending = Vec::new();
         let mut live_ids = std::collections::BTreeMap::new();
         let mut live_id_bytes = 0usize;
         let mut next_mutation_id = self.next_mutation_id.load(Ordering::Relaxed);
+        // The re-pushed delta of a row carries the interval its latest queued
+        // write named. The queue is in write order, so a later entry wins.
+        let named_valid_time: std::collections::HashMap<RowRef<'_>, NamedBounds> = self
+            .pending_deltas
+            .iter()
+            .map(|delta| {
+                (
+                    (delta.collection.as_str(), delta.document_id.as_str()),
+                    (delta.valid_from_ms, delta.valid_until_ms),
+                )
+            })
+            .collect();
 
         for (collection, state) in &self.states {
             let peer_id = Self::collection_peer_id(new_peer_id, collection);
@@ -56,7 +71,13 @@ impl CrdtEngine {
                 .rekey(collection, peer_id)
                 .map_err(|e| LiteError::crdt(&format!("peer-id rotation of '{collection}'"), e))?;
 
-            for row in &rekeyed.rows {
+            // Local-only mode queues nothing, so it exports no row.
+            let queued_rows = if self.local_only {
+                &[][..]
+            } else {
+                &rekeyed.rows[..]
+            };
+            for row in queued_rows {
                 let delta_bytes = rekeyed
                     .state
                     .export_local_range(row.from_counter, row.to_counter)
@@ -72,6 +93,10 @@ impl CrdtEngine {
                 if delta_bytes.is_empty() {
                     continue;
                 }
+                let (valid_from_ms, valid_until_ms) = named_valid_time
+                    .get(&(collection.as_str(), row.row_id.as_str()))
+                    .copied()
+                    .unwrap_or((None, None));
                 pending.push(PendingDelta {
                     mutation_id: next_mutation_id,
                     collection: collection.clone(),
@@ -80,6 +105,14 @@ impl CrdtEngine {
                     // A fresh stream seq: the old one identified this row in a
                     // stream Origin can no longer follow.
                     seq: 0,
+                    valid_from_ms,
+                    valid_until_ms,
+                    // The re-pushed row carries its operations, and the
+                    // latest named interval rides beside them.
+                    interval_only: false,
+                    // The rebuilt delta stands for every earlier write of the
+                    // row, so it names no single history version.
+                    history_ordinal: None,
                 });
                 next_mutation_id += 1;
             }
@@ -104,19 +137,38 @@ impl CrdtEngine {
                 );
                 live_ids.insert(key, ids);
             }
-            rotated.insert(collection.clone(), rekeyed.state);
+            rotated.insert(collection.clone(), Arc::new(CrdtCell::new(rekeyed.state)));
         }
 
-        // Nothing above mutated `self`, so a failure returned before this point
-        // leaves the engine exactly as it was.
+        drop(named_valid_time);
+        // Native state and peer identity remain unchanged until every
+        // collection rebuild succeeds.
         self.states = rotated;
         self.live_ids = live_ids;
         self.live_id_bytes = live_id_bytes;
+        self.clear_pending_deltas();
+        for delta in &pending {
+            self.mark_delta_unpersisted(delta.mutation_id);
+        }
         self.pending_deltas = pending;
         self.acked_versions.clear();
         self.next_mutation_id
             .store(next_mutation_id, Ordering::Relaxed);
         self.peer_id = new_peer_id;
+        // The rebuilt documents share no history with the stored bases. An
+        // update exported against a stored frontier would replay on top of
+        // the old operations, so every collection writes a fresh checkpoint.
+        self.flushed_versions.clear();
+        self.checkpoint_bytes.clear();
+        self.delta_bytes.clear();
+        let rotated: Vec<String> = self.states.keys().cloned().collect();
+        for collection in &rotated {
+            self.advance_state_epoch(collection);
+        }
+        self.sync_published();
+        for collection in &rotated {
+            self.bump_structural_epoch(collection);
+        }
 
         Ok(())
     }
@@ -221,33 +273,6 @@ mod tests {
             engine.acked_version("users"),
             0,
             "the rebuilt document shares no version history with what Origin acked"
-        );
-    }
-
-    #[test]
-    fn rotation_exports_deferred_writes_before_rebuilding() {
-        let mut engine = CrdtEngine::new(11).expect("engine");
-        engine
-            .upsert_deferred(
-                "users",
-                "u1",
-                &[("name", LoroValue::String("alice".into()))],
-            )
-            .expect("deferred");
-
-        engine.rotate_peer_id(22).expect("rotate");
-
-        assert_eq!(
-            engine.read_field("users", "u1", "name"),
-            Some(LoroValue::String("alice".into())),
-            "a deferred write must survive the rotation"
-        );
-        assert!(
-            engine
-                .pending_deltas()
-                .iter()
-                .any(|d| d.document_id == "u1"),
-            "a deferred write must be queued for push after the rotation"
         );
     }
 

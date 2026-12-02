@@ -1,18 +1,20 @@
-//! Atomic transactions and conflict resolution policies.
+//! Atomic multi-document writes and conflict resolution policies.
 //!
-//! Loro transactions are operation bundling (not ACID rollback). Our
-//! approach: validate all operations upfront, then apply as a single
-//! `batch_upsert` + batch delete. One Loro delta for the entire
-//! transaction. If validation fails, nothing is applied.
+//! [`NodeDbLite::transaction`] stages every operation in one transaction
+//! block and commits the block once: one storage batch under one receipt.
 
 use std::collections::HashMap;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
-use super::super::convert::value_to_loro;
 use super::super::{LockExt, NodeDbLite};
-use crate::engine::crdt::engine::{CrdtBatchOp, CrdtField};
+use super::reserved::check_user_collection;
+use crate::error::{LiteError, TxnError};
+use crate::query::document_ops::unit::{
+    DocumentMutation, DocumentTarget, DocumentWriteOptions, execute_admitted,
+};
+use crate::query::txn::stage::TxnStage;
 use crate::storage::engine::StorageEngine;
 
 /// A single operation in a transaction batch.
@@ -29,132 +31,84 @@ pub enum TransactionOp {
     },
 }
 
+impl TransactionOp {
+    fn collection(&self) -> &str {
+        match self {
+            Self::Put { collection, .. } | Self::Delete { collection, .. } => collection,
+        }
+    }
+}
+
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Execute a batch of operations atomically.
+    /// Execute a batch of document operations atomically.
     ///
-    /// **Atomicity model**: all operations are validated upfront. If any
-    /// validation fails, none are applied. Once validation passes, all
-    /// operations are applied under a single CRDT lock hold. Each row still
-    /// exports its own delta (see `CrdtEngine::batch_upsert`) — a delta
-    /// spanning rows or collections is not independently applicable by the
-    /// receiver.
+    /// Every operation stages in one transaction block. The block commits
+    /// once: every row, history version, index entry and outbound delta
+    /// lands in one storage batch under one receipt. A failed operation
+    /// rolls the whole block back, and nothing persists.
     ///
-    /// This is NOT ACID rollback — Loro doesn't support undo. Instead,
-    /// we validate-then-apply: no partial commits are possible because
-    /// we only start writing after all checks pass.
-    ///
-    /// Returns the number of operations applied.
-    pub fn transaction(&self, ops: &[TransactionOp]) -> NodeDbResult<u64> {
-        let guard = self
-            .fts_state
-            .try_admit_mutation("transaction")
-            .map_err(NodeDbError::from)?;
-        let result = (|| {
-            if ops.is_empty() {
-                return Ok(0);
+    /// A put replaces the whole document. A delete of an absent document
+    /// changes nothing. Each operation names a schemaless or strict document
+    /// collection. A strict operation's `doc_id` is the row's primary key.
+    /// Returns the number of operations.
+    pub async fn transaction(&self, ops: &[TransactionOp]) -> NodeDbResult<u64> {
+        validate(ops)?;
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let engine = &self.query_engine;
+        // A put or delete names a document by id, which only the document
+        // unit resolves. A columnar collection takes its writes through SQL.
+        for op in ops {
+            let collection = op.collection();
+            if self.columnar.schema(collection)?.is_some() {
+                return Err(LiteError::from(TxnError::NotInTransactionBlock {
+                    statement: format!("transaction() write to columnar collection '{collection}'"),
+                })
+                .into());
             }
-
-            // Phase 1: Validate all operations.
-            // - Put: validate doc_id is non-empty, fields are non-empty.
-            // - Delete: validate doc_id is non-empty.
-            for (i, op) in ops.iter().enumerate() {
-                match op {
-                    TransactionOp::Put {
-                        collection,
-                        doc_id,
-                        fields,
-                    } => {
-                        if doc_id.is_empty() {
-                            return Err(NodeDbError::bad_request(format!(
-                                "transaction op {i}: Put requires non-empty doc_id"
-                            )));
-                        }
-                        if collection.is_empty() {
-                            return Err(NodeDbError::bad_request(format!(
-                                "transaction op {i}: Put requires non-empty collection"
-                            )));
-                        }
-                        if fields.is_empty() {
-                            return Err(NodeDbError::bad_request(format!(
-                                "transaction op {i}: Put requires at least one field"
-                            )));
-                        }
-                    }
-                    TransactionOp::Delete { collection, doc_id } => {
-                        if doc_id.is_empty() || collection.is_empty() {
-                            return Err(NodeDbError::bad_request(format!(
-                                "transaction op {i}: Delete requires non-empty collection and doc_id"
-                            )));
-                        }
-                    }
-                }
-            }
-
-            // Phase 2: Separate puts and deletes.
-            let mut put_ops: Vec<(&str, &str, Vec<CrdtField<'_>>)> = Vec::new();
-            let mut delete_ops: Vec<(&str, &str)> = Vec::new();
-
-            for op in ops {
-                match op {
-                    TransactionOp::Put {
-                        collection,
-                        doc_id,
-                        fields,
-                    } => {
-                        let loro_fields: Vec<CrdtField<'_>> = fields
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), value_to_loro(v)))
-                            .collect();
-                        put_ops.push((collection.as_str(), doc_id.as_str(), loro_fields));
-                    }
-                    TransactionOp::Delete { collection, doc_id } => {
-                        delete_ops.push((collection.as_str(), doc_id.as_str()));
-                    }
-                }
-            }
-
-            // Phase 3: Apply all operations under one CRDT lock hold.
-            // One delta export per row, not one for the transaction.
-            let mut crdt = self.crdt.lock_or_recover();
-
-            // Build batch ops with borrowed field slices.
-            let batch_refs: Vec<CrdtBatchOp<'_>> = put_ops
-                .iter()
-                .map(|(coll, id, fields)| (*coll, *id, fields.as_slice()))
-                .collect();
-
-            if !batch_refs.is_empty() {
-                crdt.batch_upsert(&batch_refs).map_err(NodeDbError::from)?;
-            }
-
-            // Deletes are applied individually but within the same lock hold;
-            // each one exports its own delta, like every upsert above.
-            for &(collection, doc_id) in &delete_ops {
-                crdt.delete(collection, doc_id)
-                    .map_err(NodeDbError::storage)?;
-            }
-
-            let count = (put_ops.len() + delete_ops.len()) as u64;
-            drop(crdt);
-
-            // Phase 4: Update text indices for all affected documents.
-            for (collection, doc_id, _) in &put_ops {
-                let crdt = self.crdt.lock_or_recover();
-                if let Some(loro_val) = crdt.read(collection, doc_id) {
-                    let doc = crate::nodedb::convert::loro_value_to_document(doc_id, &loro_val);
-                    drop(crdt);
-                    self.index_document_text(collection, doc_id, &doc.fields)?;
-                    self.index_document_sparse(collection, doc_id, &doc.fields);
-                }
-            }
-            for &(collection, doc_id) in &delete_ops {
-                self.remove_document_text(collection, doc_id)?;
-                self.remove_document_sparse(collection, doc_id);
-            }
-
-            Ok(count)
-        })();
-        guard.finish(result)
+        }
+        let mut stage = TxnStage::begin(engine);
+        let permit = stage.admit(engine).await?;
+        for op in ops {
+            let (collection, mutation, command) = match op {
+                TransactionOp::Put {
+                    collection,
+                    doc_id,
+                    fields,
+                } => (
+                    collection,
+                    DocumentMutation::Put {
+                        id: DocumentTarget::DocumentId(doc_id.clone()),
+                        body: zerompk::to_msgpack_vec(&Value::Object(fields.clone())).map_err(
+                            |error| LiteError::Serialization {
+                                detail: format!("encode transaction put '{doc_id}': {error}"),
+                            },
+                        )?,
+                        valid_time: Default::default(),
+                    },
+                    "PUT",
+                ),
+                TransactionOp::Delete { collection, doc_id } => (
+                    collection,
+                    DocumentMutation::Delete {
+                        id: DocumentTarget::DocumentId(doc_id.clone()),
+                    },
+                    "DELETE",
+                ),
+            };
+            execute_admitted(
+                engine,
+                permit,
+                collection,
+                vec![mutation],
+                DocumentWriteOptions::local(command),
+            )
+            .await?;
+        }
+        stage.commit(engine).await?;
+        u64::try_from(ops.len())
+            .map_err(|_| NodeDbError::bad_request("transaction operation count exceeds u64"))
     }
 
     /// Set conflict resolution policy for a collection.
@@ -169,4 +123,42 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut crdt = self.crdt.lock_or_recover();
         crdt.set_policy(collection, policy);
     }
+}
+
+/// Refuse a batch with an operation that names no document.
+fn validate(ops: &[TransactionOp]) -> NodeDbResult<()> {
+    for (i, op) in ops.iter().enumerate() {
+        check_user_collection(op.collection())?;
+        match op {
+            TransactionOp::Put {
+                collection,
+                doc_id,
+                fields,
+            } => {
+                if doc_id.is_empty() {
+                    return Err(NodeDbError::bad_request(format!(
+                        "transaction op {i}: Put requires non-empty doc_id"
+                    )));
+                }
+                if collection.is_empty() {
+                    return Err(NodeDbError::bad_request(format!(
+                        "transaction op {i}: Put requires non-empty collection"
+                    )));
+                }
+                if fields.is_empty() {
+                    return Err(NodeDbError::bad_request(format!(
+                        "transaction op {i}: Put requires at least one field"
+                    )));
+                }
+            }
+            TransactionOp::Delete { collection, doc_id } => {
+                if doc_id.is_empty() || collection.is_empty() {
+                    return Err(NodeDbError::bad_request(format!(
+                        "transaction op {i}: Delete requires non-empty collection and doc_id"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -5,17 +5,15 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::value_utils::value_to_string;
-use crate::query::visitor::scan_post::row_to_typed_value;
 use crate::storage::engine::StorageEngine;
 
 /// Encode the typed document object that `point_insert` decodes.
-pub(super) fn row_to_msgpack(row: HashMap<String, Value>) -> Result<Vec<u8>, LiteError> {
+pub(in crate::query) fn row_to_msgpack(row: HashMap<String, Value>) -> Result<Vec<u8>, LiteError> {
     zerompk::to_msgpack_vec(&Value::Object(row)).map_err(|e| LiteError::Serialization {
         detail: format!("encode row msgpack: {e}"),
     })
@@ -30,7 +28,7 @@ static GEN_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// process-wide monotonic counter so two inserts in the same millisecond
 /// produce distinct keys. `crate::runtime::now_millis()` is used instead of
 /// `SystemTime::now()` because the latter panics on wasm32.
-pub(super) fn extract_id(row: &HashMap<String, Value>) -> String {
+pub(in crate::query) fn extract_id(row: &HashMap<String, Value>) -> String {
     row.get("id").map(value_to_string).unwrap_or_else(|| {
         let ms = crate::runtime::now_millis();
         let seq = GEN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -38,26 +36,10 @@ pub(super) fn extract_id(row: &HashMap<String, Value>) -> String {
     })
 }
 
-/// Convert `QueryResult` rows to field maps. A schemaless document row
-/// (`id` plus one `document` JSON column) contributes its document's fields,
-/// so a source column reads the same whichever engine holds the source.
-pub(super) fn result_to_maps(result: QueryResult) -> Vec<HashMap<String, Value>> {
-    let cols = result.columns;
-    result
-        .rows
-        .into_iter()
-        .map(|row| match row_to_typed_value(&cols, &row) {
-            Value::Object(map) => map,
-            _ => HashMap::new(),
-        })
-        .collect()
-}
-
 // ── InsertSelect ─────────────────────────────────────────────────────────────
 
-/// The declared primary-key column of a strict target, or `None` when the
-/// target is schemaless (its `id` key is implicit, not declared).
-pub(super) fn declared_primary_key<S: StorageEngine>(
+/// The declared primary-key column of a strict target, or `None`.
+pub(super) fn strict_primary_key<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Option<String> {
@@ -70,17 +52,16 @@ pub(super) fn declared_primary_key<S: StorageEngine>(
         .map(|c| c.name.clone())
 }
 
-/// Convert a `nodedb_types::Value` to the nearest `SqlValue` equivalent.
-pub(super) fn value_to_sql_value(v: Value) -> nodedb_sql::types::SqlValue {
-    use nodedb_sql::types::SqlValue;
-    match v {
-        Value::String(s) => SqlValue::String(s),
-        Value::Integer(i) => SqlValue::Int(i),
-        Value::Float(f) => SqlValue::Float(f),
-        Value::Bool(b) => SqlValue::Bool(b),
-        Value::Null => SqlValue::Null,
-        _ => SqlValue::Null,
+/// The declared primary-key column of a strict or schemaless target, or `None`
+/// when the target is an undeclared schemaless collection.
+pub(super) async fn declared_primary_key<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+) -> Result<Option<String>, LiteError> {
+    if let Some(pk) = strict_primary_key(engine, collection) {
+        return Ok(Some(pk));
     }
+    crate::query::document_ops::unit::declared_primary_key_of(&*engine.storage, collection).await
 }
 
 #[cfg(test)]

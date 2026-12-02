@@ -37,6 +37,16 @@ pub async fn set_bitemporal<S: StorageEngine>(
         .await
 }
 
+/// The delete of `collection`'s bitemporal flag, for a batch the caller
+/// commits. A sync purge writes it, and wasm32 builds have no sync client.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn flag_delete(collection: &str) -> crate::storage::engine::WriteOp {
+    crate::storage::engine::WriteOp::Delete {
+        ns: Namespace::Meta,
+        key: format!("{META_DOCUMENT_BITEMPORAL_PREFIX}{collection}").into_bytes(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::storage::pagedb_storage::PagedbStorageMem;

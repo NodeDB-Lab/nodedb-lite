@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use nodedb_types::result::SearchResult;
 use nodedb_types::text_search::TextSearchParams;
 
-use crate::engine::crdt::CrdtEngine;
+use crate::engine::crdt::{CrdtEngine, crdt_view_for_collection};
+use crate::engine::fts::manager::{BlockDocuments, BlockSearch, CutScope};
 use crate::engine::fts::state::FtsState;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
@@ -49,34 +50,117 @@ pub(crate) fn run_text_search(
     crdt: &Arc<Mutex<CrdtEngine>>,
     req: TextSearchRequest<'_>,
 ) -> Result<Vec<SearchResult>, LiteError> {
-    let raw = {
-        let mgr = fts_state.manager.lock_or_recover();
-        match req.allowed_ids {
-            Some(ids) => mgr.search_with_allowed(
-                req.collection,
-                req.field,
-                req.query,
-                req.top_k,
-                req.params,
-                ids,
-            )?,
-            None => mgr.search(req.collection, req.field, req.query, req.top_k, req.params)?,
-        }
+    let crdt_view = crdt_view_for_collection(crdt, req.collection)?;
+    let mut hits = text_search_hits(fts_state, &req)?;
+    for hit in &mut hits {
+        hit.metadata = crdt_view
+            .read(req.collection, &hit.id)
+            .map(|value| loro_value_to_document(&hit.id, &value).map(|doc| doc.fields))
+            .transpose()?
+            .unwrap_or_default();
+    }
+    Ok(hits)
+}
+
+/// Fetch postings without guessing the source engine that owns their bodies.
+pub(crate) fn text_search_hits(
+    fts_state: &FtsState,
+    req: &TextSearchRequest<'_>,
+) -> Result<Vec<SearchResult>, LiteError> {
+    let mgr = fts_state.manager.lock_or_recover();
+    let raw = match req.allowed_ids {
+        Some(ids) => mgr.search_with_allowed(
+            req.collection,
+            req.field,
+            req.query,
+            req.top_k,
+            req.params,
+            ids,
+        )?,
+        None => mgr.search(req.collection, req.field, req.query, req.top_k, req.params)?,
     };
-    let crdt_guard = crdt.lock_or_recover();
     Ok(raw
         .into_iter()
-        .map(|r| {
-            let metadata = match crdt_guard.read(req.collection, &r.doc_id) {
-                Some(loro_val) => loro_value_to_document(&r.doc_id, &loro_val).fields,
-                None => HashMap::new(),
-            };
-            SearchResult {
-                id: r.doc_id,
-                node_id: None,
-                distance: 1.0 - (r.score / 20.0).min(1.0),
-                metadata,
-            }
+        .map(|hit| SearchResult {
+            id: hit.doc_id,
+            node_id: None,
+            distance: score_distance(hit.score),
+            metadata: HashMap::new(),
         })
         .collect())
+}
+
+/// [`run_text_search`] inside a transaction block that wrote `staged`, the
+/// rows of `req.collection` it staged. The index is read through the block's
+/// staged view. A staged hit takes its fields from its staged row.
+pub(crate) fn run_text_search_staged(
+    fts_state: &Arc<FtsState>,
+    crdt: &Arc<Mutex<CrdtEngine>>,
+    req: TextSearchRequest<'_>,
+    staged: &BlockDocuments,
+) -> Result<Vec<SearchResult>, LiteError> {
+    let crdt_view = crdt_view_for_collection(crdt, req.collection)?;
+    let raw = fts_state
+        .manager
+        .lock_or_recover()
+        .search_in_block(BlockSearch {
+            collection: req.collection,
+            field: req.field,
+            query: req.query,
+            top_k: req.top_k,
+            params: req.params,
+            allowed: req.allowed_ids,
+            staged,
+        })?;
+    raw.into_iter()
+        .map(|hit| {
+            let metadata = match staged.get(&hit.doc_id) {
+                Some(fields) => fields.clone().unwrap_or_default(),
+                None => crdt_view
+                    .read(req.collection, &hit.doc_id)
+                    .map(|value| loro_value_to_document(&hit.doc_id, &value).map(|doc| doc.fields))
+                    .transpose()?
+                    .unwrap_or_default(),
+            };
+            Ok(SearchResult {
+                id: hit.doc_id,
+                node_id: None,
+                distance: score_distance(hit.score),
+                metadata,
+            })
+        })
+        .collect()
+}
+
+/// [`run_text_search`] at the cut `cut`, through the `field` index's cut
+/// view. A hit carries no metadata: the caller reads bodies at the cut.
+pub(crate) fn run_text_search_at(
+    fts_state: &FtsState,
+    collection: &str,
+    field: &str,
+    query: &str,
+    top_k: usize,
+    cut: CutScope<'_>,
+) -> Result<Vec<SearchResult>, LiteError> {
+    let raw = fts_state
+        .manager
+        .lock_or_recover()
+        .search_at(collection, field, query, top_k, cut)?;
+    Ok(raw
+        .into_iter()
+        .map(|r| SearchResult {
+            id: r.doc_id,
+            node_id: None,
+            distance: score_distance(r.score),
+            metadata: HashMap::new(),
+        })
+        .collect())
+}
+
+/// BM25 score at which a hit reaches distance `0.0`.
+const SCORE_AT_ZERO_DISTANCE: f32 = 20.0;
+
+/// The distance in `[0.0, 1.0]` of a BM25 `score`. Lower is better.
+fn score_distance(score: f32) -> f32 {
+    1.0 - (score / SCORE_AT_ZERO_DISTANCE).min(1.0)
 }

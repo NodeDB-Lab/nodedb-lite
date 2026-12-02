@@ -1,12 +1,13 @@
 //! Tests for the strict document engine.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use nodedb_types::Namespace;
 use nodedb_types::columnar::{ColumnDef, ColumnType};
 use nodedb_types::value::Value;
 
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
@@ -14,13 +15,13 @@ use super::engine::StrictEngine;
 
 /// In-memory storage for tests.
 struct MemStorage {
-    data: tokio::sync::Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+    data: tokio::sync::Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl MemStorage {
     fn new() -> Self {
         Self {
-            data: tokio::sync::Mutex::new(HashMap::new()),
+            data: tokio::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -49,6 +50,58 @@ impl StorageEngine for MemStorage {
         let mut data = self.data.lock().await;
         data.remove(&Self::make_key(ns, key));
         Ok(())
+    }
+
+    async fn scan_prefix_from_budgeted(
+        &self,
+        ns: Namespace,
+        prefix: &[u8],
+        after_key: Option<&[u8]>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+        use crate::storage::engine::{
+            PrefixScan, PrefixScanLimit, check_prefix_cursor, prefix_scan_budget_error,
+        };
+
+        if max_records == 0 {
+            return Ok(PrefixScan::default());
+        }
+        check_prefix_cursor(prefix, after_key)?;
+        let data = self.data.lock().await;
+        let start = Self::make_key(ns, after_key.unwrap_or(prefix));
+        let mut result = PrefixScan::default();
+        let mut bytes = 0usize;
+        for (stored_key, value) in data.range(start..) {
+            if stored_key.first().copied() != Some(ns as u8) {
+                break;
+            }
+            let key = &stored_key[1..];
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if after_key.is_some_and(|after| key <= after) {
+                continue;
+            }
+            if result.entries.len() == max_records {
+                result.limit = Some(PrefixScanLimit::Records);
+                break;
+            }
+            let next_bytes = key
+                .len()
+                .checked_add(value.len())
+                .and_then(|size| bytes.checked_add(size));
+            let Some(next_bytes) = next_bytes.filter(|size| *size <= max_bytes) else {
+                if result.entries.is_empty() {
+                    return Err(prefix_scan_budget_error(prefix, after_key, max_bytes));
+                }
+                result.limit = Some(PrefixScanLimit::Bytes);
+                break;
+            };
+            bytes = next_bytes;
+            result.entries.push((key.to_vec(), value.clone()));
+        }
+        Ok(result)
     }
 
     async fn scan_prefix(
@@ -110,6 +163,36 @@ impl StorageEngine for MemStorage {
         Ok(results)
     }
 
+    async fn scan_keys_range(
+        &self,
+        ns: Namespace,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let data = self.data.lock().await;
+        let mut keys = std::collections::BTreeSet::new();
+        for stored_key in data.keys() {
+            let Some((&namespace, key)) = stored_key.split_first() else {
+                continue;
+            };
+            if namespace != ns as u8
+                || start.is_some_and(|start| key < start)
+                || end.is_some_and(|end| key >= end)
+            {
+                continue;
+            }
+            keys.insert(key);
+            if keys.len() > limit {
+                keys.pop_last();
+            }
+        }
+        Ok(keys.into_iter().map(<[u8]>::to_vec).collect())
+    }
+
     async fn scan_range_bounded(
         &self,
         ns: Namespace,
@@ -158,6 +241,42 @@ fn crm_schema() -> nodedb_types::columnar::StrictSchema {
     .expect("valid schema")
 }
 
+/// An engine without a pinned reader captures an unnumbered cut and reads the latest state.
+#[tokio::test]
+async fn default_snapshot_read_is_unnumbered_and_reads_latest_state() {
+    use crate::storage::publish_hook::UNNUMBERED_COMMIT;
+    use crate::storage::snapshot::SnapshotCore;
+
+    let snapshots = Arc::new(SnapshotCore::starting_at(4));
+    let storage = MemStorage::new();
+    storage.put(Namespace::Meta, b"k", b"v1").await.unwrap();
+    let pin = storage.begin_snapshot_read(&snapshots).await.unwrap();
+    assert_eq!(pin.commit(), UNNUMBERED_COMMIT);
+    assert_eq!(pin.cut().ordinal, 4);
+    assert_eq!(
+        snapshots.open_pins(),
+        1,
+        "the default capture registers its pin"
+    );
+    storage.put(Namespace::Meta, b"k", b"v2").await.unwrap();
+    assert_eq!(
+        storage.get_in(&pin, Namespace::Meta, b"k").await.unwrap(),
+        Some(b"v2".to_vec())
+    );
+
+    let pagedb = crate::storage::pagedb_storage::PagedbStorageMem::open_in_memory()
+        .await
+        .unwrap();
+    let foreign = pagedb.begin_snapshot_read(&snapshots).await.unwrap();
+    assert!(matches!(
+        storage.get_in(&foreign, Namespace::Meta, b"k").await,
+        Err(LiteError::BadRequest { .. })
+    ));
+    drop(pin);
+    drop(foreign);
+    assert_eq!(snapshots.open_pins(), 0, "a dropped pin deregisters");
+}
+
 #[tokio::test]
 async fn create_collection_and_insert() {
     let storage = Arc::new(MemStorage::new());
@@ -174,6 +293,7 @@ async fn create_collection_and_insert() {
     // Insert a row.
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -201,6 +321,7 @@ async fn get_by_pk() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(42),
@@ -235,6 +356,7 @@ async fn get_projected() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -270,6 +392,7 @@ async fn update_row() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -289,7 +412,12 @@ async fn update_row() {
         Value::Decimal(rust_decimal::Decimal::new(600, 0)),
     );
     let updated = engine
-        .update("customers", &Value::Integer(1), &updates)
+        .update(
+            OrdinalAdmission::for_tests(),
+            "customers",
+            &Value::Integer(1),
+            &updates,
+        )
         .await
         .expect("update");
     assert!(updated);
@@ -316,6 +444,7 @@ async fn delete_row() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -330,13 +459,21 @@ async fn delete_row() {
 
     assert!(
         engine
-            .delete("customers", &Value::Integer(1))
+            .delete(
+                OrdinalAdmission::for_tests(),
+                "customers",
+                &Value::Integer(1)
+            )
             .await
             .expect("delete")
     );
     assert!(
         !engine
-            .delete("customers", &Value::Integer(1))
+            .delete(
+                OrdinalAdmission::for_tests(),
+                "customers",
+                &Value::Integer(1)
+            )
             .await
             .expect("delete again")
     );
@@ -367,10 +504,12 @@ async fn duplicate_pk_rejected() {
     ];
 
     engine
-        .insert("customers", &row)
+        .insert(OrdinalAdmission::for_tests(), "customers", &row)
         .await
         .expect("first insert");
-    let err = engine.insert("customers", &row).await;
+    let err = engine
+        .insert(OrdinalAdmission::for_tests(), "customers", &row)
+        .await;
     assert!(err.is_err());
 }
 
@@ -386,6 +525,7 @@ async fn scan_and_count() {
     for i in 0..5 {
         engine
             .insert(
+                OrdinalAdmission::for_tests(),
                 "customers",
                 &[
                     Value::Integer(i),
@@ -418,6 +558,7 @@ async fn restore_from_storage() {
             .expect("create");
         engine
             .insert(
+                OrdinalAdmission::for_tests(),
                 "customers",
                 &[
                     Value::Integer(1),
@@ -468,11 +609,84 @@ async fn batch_insert() {
         .collect();
 
     engine
-        .insert_batch("customers", &rows)
+        .insert_batch(OrdinalAdmission::for_tests(), "customers", &rows)
         .await
         .expect("batch_insert");
 
     assert_eq!(engine.count("customers").await.expect("count"), 10);
+}
+
+/// The history entries of `collection`: each key's primary-key suffix and
+/// whether the entry is a birth entry of a current row.
+async fn history_entries(storage: &MemStorage, collection: &str) -> Vec<(Vec<u8>, bool)> {
+    let prefix = super::key::collection_prefix(collection);
+    let mut entries: Vec<(Vec<u8>, bool)> = storage
+        .scan_prefix(Namespace::StrictHistory, &prefix)
+        .await
+        .expect("scan history")
+        .into_iter()
+        .map(|(key, value)| {
+            // Key: `{collection}:{system_from_8be}:{pk}`. Value ends in an
+            // 8-byte `system_to`.
+            let pk = key[prefix.len() + 9..].to_vec();
+            let trailer: [u8; 8] = value[value.len() - 8..].try_into().expect("trailer");
+            (pk, u64::from_be_bytes(trailer) == i64::MAX as u64)
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// A batch insert into a bitemporal collection writes the birth entry of
+/// each row, as one insert per row does.
+#[tokio::test]
+async fn batch_insert_writes_birth_history_on_a_bitemporal_collection() {
+    let schema = || {
+        nodedb_types::columnar::StrictSchema::new_bitemporal(vec![
+            ColumnDef::required("id", ColumnType::Int64).with_primary_key(),
+            ColumnDef::nullable("name", ColumnType::String),
+        ])
+        .expect("valid schema")
+    };
+    let row = |id: i64| {
+        vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(i64::MAX),
+            Value::Integer(id),
+            Value::String(format!("n{id}")),
+        ]
+    };
+    let rows: Vec<Vec<Value>> = (1..=3).map(row).collect();
+
+    let single = Arc::new(MemStorage::new());
+    let engine = StrictEngine::new(Arc::clone(&single));
+    engine
+        .create_collection("h", schema())
+        .await
+        .expect("create");
+    for values in &rows {
+        engine
+            .insert(OrdinalAdmission::for_tests(), "h", values)
+            .await
+            .expect("insert");
+    }
+
+    let batched = Arc::new(MemStorage::new());
+    let engine = StrictEngine::new(Arc::clone(&batched));
+    engine
+        .create_collection("h", schema())
+        .await
+        .expect("create");
+    engine
+        .insert_batch(OrdinalAdmission::for_tests(), "h", &rows)
+        .await
+        .expect("batch insert");
+
+    let expected = history_entries(&single, "h").await;
+    assert_eq!(expected.len(), 3);
+    assert!(expected.iter().all(|(_, birth)| *birth));
+    assert_eq!(history_entries(&batched, "h").await, expected);
 }
 
 #[tokio::test]
@@ -486,6 +700,7 @@ async fn drop_collection() {
 
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),
@@ -516,6 +731,7 @@ async fn alter_add_column() {
     // Insert a row with the original 5-column schema.
     engine
         .insert(
+            OrdinalAdmission::for_tests(),
             "customers",
             &[
                 Value::Integer(1),

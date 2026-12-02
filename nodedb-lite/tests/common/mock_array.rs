@@ -19,13 +19,32 @@ use nodedb_types::sync::wire::{
 pub struct MockArrayState {
     catchups: Mutex<Vec<ArrayCatchupRequestMsg>>,
     catchup_rounds: AtomicU64,
+    next_request_id: AtomicU64,
     snapshot_frames: Mutex<Vec<String>>,
     pending: Mutex<Vec<PendingArrayOp>>,
     retired: Mutex<Vec<Hlc>>,
     schemas: Mutex<HashMap<String, ArraySchemaSyncMsg>>,
+    catchup_events: Mutex<Vec<String>>,
 }
 
 impl MockArrayState {
+    /// Record a catch-up event: `sent:{array}`, `complete:{array}` or
+    /// `refused:{array}`.
+    pub fn record_catchup_event(&self, event: String) {
+        self.catchup_events
+            .lock()
+            .expect("catchup_events lock")
+            .push(event);
+    }
+
+    /// Catch-up events routed to the delegate, in order.
+    pub fn catchup_events(&self) -> Vec<String> {
+        self.catchup_events
+            .lock()
+            .expect("catchup_events lock")
+            .clone()
+    }
+
     /// Requests `begin_array_catchup` returns on every session.
     pub fn set_catchups(&self, requests: Vec<ArrayCatchupRequestMsg>) {
         *self.catchups.lock().expect("catchups lock") = requests;
@@ -76,6 +95,12 @@ impl MockArrayState {
         self.catchups.lock().expect("catchups lock").clone()
     }
 
+    /// The requests an undecodable array frame forces: the configured
+    /// catch-ups. Not a catch-up round.
+    pub fn hold_catchup(&self) -> Vec<ArrayCatchupRequestMsg> {
+        self.catchups.lock().expect("catchups lock").clone()
+    }
+
     /// Mirror the real delegate: a `Drop` disposition removes the op, a
     /// `CatchUp` disposition asks for a snapshot, every other disposition
     /// keeps the op queued.
@@ -92,6 +117,7 @@ impl MockArrayState {
             RejectDisposition::CatchUp => Some(ArrayCatchupRequestMsg {
                 array: msg.array.clone(),
                 from_hlc_bytes: [0u8; 18],
+                request_id: self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1,
             }),
             RejectDisposition::ResendSchema | RejectDisposition::Park => None,
         }

@@ -3,7 +3,7 @@
 use std::os::raw::c_char;
 use std::str::FromStr as _;
 
-use nodedb_client::NodeDb;
+use nodedb_client::NodeDbGraph;
 
 use crate::{
     NODEDB_ERR_FAILED, NODEDB_ERR_NULL, NODEDB_ERR_UTF8, NODEDB_OK, NodeDbHandle,

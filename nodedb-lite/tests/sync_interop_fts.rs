@@ -26,6 +26,9 @@
 
 pub mod common;
 
+#[path = "sync_interop_fts/ordered.rs"]
+mod ordered;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,12 +45,13 @@ use common::sql::OriginPgwire;
 
 /// Schemaless document collection on Origin (pgwire dialect).
 ///
-/// FTS search works on any document collection via `text_match(field, 'query')`
-/// without requiring `CREATE FULLTEXT INDEX`; the BM25 index is always
-/// available on the schemaless engine.
+/// Origin indexes only declared full-text fields, so `text_match(body, ..)`
+/// needs the search index declared on `body`.
 const COLLECTION: &str = "fts_sync_test";
 
 const CREATE_ORIGIN: &str = "CREATE COLLECTION fts_sync_test WITH (engine='document_schemaless')";
+
+const CREATE_ORIGIN_SEARCH_INDEX: &str = "CREATE SEARCH INDEX ON fts_sync_test (body)";
 
 // ── Helper: open a Lite DB backed by in-memory storage ─────────────────────────
 
@@ -106,6 +110,7 @@ async fn fts_inserts_replicate_to_origin() {
 
     // Create the collection on Origin.
     pg.execute(CREATE_ORIGIN).await;
+    pg.execute(CREATE_ORIGIN_SEARCH_INDEX).await;
 
     let lite = open_lite().await;
     let _sync = start_sync(Arc::clone(&lite)).await;
@@ -165,6 +170,7 @@ async fn fts_delete_replicates_to_origin() {
     let pg = OriginPgwire::connect().await;
 
     pg.execute(CREATE_ORIGIN).await;
+    pg.execute(CREATE_ORIGIN_SEARCH_INDEX).await;
 
     let lite = open_lite().await;
     let _sync = start_sync(Arc::clone(&lite)).await;
@@ -282,6 +288,7 @@ async fn fts_pre_connection_inserts_sync_after_connect() {
     let pg = OriginPgwire::connect().await;
 
     pg.execute(CREATE_ORIGIN).await;
+    pg.execute(CREATE_ORIGIN_SEARCH_INDEX).await;
 
     let lite = open_lite().await;
 

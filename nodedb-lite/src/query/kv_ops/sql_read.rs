@@ -6,8 +6,9 @@
 //! - a raw body is a `value` column;
 //! - a typed body contributes its columns.
 //!
-//! The result's columns are `key`, then every other column any row carries,
-//! in name order. A row without a column holds `NULL` there. Expired
+//! The result's columns are `key`, then every column the collection declares
+//! or any row carries, in name order. A row without a column holds `NULL`
+//! there, so a read of no rows still names every declared column. Expired
 //! entries are invisible, because `kv_get` and `kv_scan` skip them.
 //!
 //! A read first commits the public KV API's buffered writes, so SQL sees
@@ -15,33 +16,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use nodedb_sql::types_expr::SqlValue;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use super::body::kv_read_row;
 use super::reads::{kv_get, kv_scan};
+use super::writes::statement::declared_columns;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
-
-/// The key bytes a SQL value names: strings and bytes as they are, integers
-/// as decimal text, anything else as its debug text. A SQL insert stores
-/// its key by the same rule.
-pub(crate) fn kv_key_bytes(v: &SqlValue) -> Vec<u8> {
-    match v {
-        SqlValue::String(s) => s.as_bytes().to_vec(),
-        SqlValue::Bytes(b) => b.clone(),
-        SqlValue::Int(i) => i.to_string().into_bytes(),
-        SqlValue::Float(_)
-        | SqlValue::Decimal(_)
-        | SqlValue::Bool(_)
-        | SqlValue::Null
-        | SqlValue::Timestamp(_)
-        | SqlValue::Timestamptz(_)
-        | SqlValue::Array(_) => format!("{v:?}").into_bytes(),
-    }
-}
 
 /// Every live row of `collection`.
 pub(crate) async fn kv_select_all<S: StorageEngine>(
@@ -56,11 +39,12 @@ pub(crate) async fn kv_select_entries<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<(QueryResult, Vec<Vec<u8>>), LiteError> {
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush(engine).await?;
     let scanned = kv_scan(engine, collection, b"", usize::MAX, None, None).await?;
     let entries = entries_of(scanned)?;
     let keys = entries.iter().map(|(key, _)| key.clone()).collect();
-    Ok((shape_rows(&entries)?, keys))
+    let declared = declared_columns(engine, collection).await?;
+    Ok((shape_rows(&entries, &declared)?, keys))
 }
 
 /// The live row at `key` in `collection`: one row, or none.
@@ -69,9 +53,10 @@ pub(crate) async fn kv_select_key<S: StorageEngine>(
     collection: &str,
     key: &[u8],
 ) -> Result<QueryResult, LiteError> {
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush(engine).await?;
     let found = kv_get(engine, collection, key, None).await?;
-    shape_rows(&entries_of(found)?)
+    let declared = declared_columns(engine, collection).await?;
+    shape_rows(&entries_of(found)?, &declared)
 }
 
 /// The live rows at `keys` in `collection`, in key order given; a key with
@@ -81,12 +66,13 @@ pub(crate) async fn kv_select_keys<S: StorageEngine>(
     collection: &str,
     keys: &[Vec<u8>],
 ) -> Result<QueryResult, LiteError> {
-    engine.kv_local.flush_to(&*engine.storage).await?;
+    crate::query::kv_ops::source::flush(engine).await?;
     let mut entries = Vec::with_capacity(keys.len());
     for key in keys {
         entries.extend(entries_of(kv_get(engine, collection, key, None).await?)?);
     }
-    shape_rows(&entries)
+    let declared = declared_columns(engine, collection).await?;
+    shape_rows(&entries, &declared)
 }
 
 /// One stored entry: its key bytes and its body bytes.
@@ -112,8 +98,9 @@ fn entries_of(result: QueryResult) -> Result<Vec<KvEntry>, LiteError> {
         .collect()
 }
 
-/// Shape `(key, body)` pairs as Origin's KV read rows.
-fn shape_rows(entries: &[KvEntry]) -> Result<QueryResult, LiteError> {
+/// Shape `(key, body)` pairs as Origin's KV read rows, with a column for
+/// each name in `declared`.
+fn shape_rows(entries: &[KvEntry], declared: &[String]) -> Result<QueryResult, LiteError> {
     let rows: Vec<HashMap<String, Value>> = entries
         .iter()
         .map(|(key, body)| kv_read_row(key, body))
@@ -121,6 +108,7 @@ fn shape_rows(entries: &[KvEntry]) -> Result<QueryResult, LiteError> {
     let others: BTreeSet<&String> = rows
         .iter()
         .flat_map(|row| row.keys())
+        .chain(declared)
         .filter(|name| name.as_str() != "key")
         .collect();
     let mut columns = Vec::with_capacity(others.len() + 1);

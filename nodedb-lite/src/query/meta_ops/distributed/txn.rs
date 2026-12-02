@@ -3,14 +3,13 @@
 //!
 //! On Origin these are dispatched by the Multi-Raft sequencer to guarantee
 //! deterministic ordering across shards. On Lite there is only one shard and
-//! one writer — single-node execution is already deterministic. All three
-//! Calvin variants and `TransactionBatch` collapse to the same operation:
-//! execute each physical plan in order, short-circuiting on the first error.
+//! one writer, so single-node execution is already deterministic. The three
+//! Calvin variants execute each physical plan in order, stopping at the
+//! first error.
 //!
-//! "Atomicity" on Lite is provided by executing plans sequentially while
-//! holding the engine's existing mutexes (CrdtEngine, StrictEngine, etc.).
-//! Because there is no concurrent writer, the sequence is equivalent to a
-//! single atomic commit.
+//! `TransactionBatch` runs its plans on one transaction block. Every write
+//! stages, and the block's COMMIT persists them in one storage batch, so
+//! the batch lands whole or not at all.
 
 use nodedb_physical::physical_plan::PhysicalPlan;
 use nodedb_types::result::QueryResult;
@@ -22,9 +21,9 @@ use crate::storage::engine::StorageEngine;
 
 /// Execute `plans` in order, stopping on the first error.
 ///
-/// This shared helper is used by `TransactionBatch`, `CalvinExecuteStatic`,
-/// and `CalvinExecuteActive`. Each plan is dispatched through the full
-/// `LiteDataPlaneVisitor` so every engine family is handled correctly.
+/// `CalvinExecuteStatic` and `CalvinExecuteActive` share this helper. Each
+/// plan is dispatched through the full `LiteDataPlaneVisitor`, so every
+/// engine family is handled.
 pub async fn execute_plans_in_order<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     plans: &[PhysicalPlan],
@@ -39,11 +38,15 @@ pub async fn execute_plans_in_order<S: StorageEngine>(
 }
 
 /// Handle `MetaOp::TransactionBatch { plans }`.
-pub async fn handle_txn_batch<S: StorageEngine>(
+///
+/// The plans run on one transaction block and commit in one storage batch,
+/// or not at all. `permit` is the admission the dispatching caller holds.
+pub(crate) async fn handle_txn_batch<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
     plans: &[PhysicalPlan],
 ) -> Result<QueryResult, LiteError> {
-    execute_plans_in_order(engine, plans).await
+    crate::query::txn::batch::run(engine, permit, plans).await
 }
 
 /// Handle `MetaOp::CalvinExecuteStatic { plans, .. }`.

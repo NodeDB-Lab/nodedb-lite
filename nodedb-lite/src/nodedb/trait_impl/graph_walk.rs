@@ -14,11 +14,11 @@ use nodedb_types::{
 
 use crate::{
     engine::{
-        crdt::CrdtEngine,
+        crdt::CrdtPublished,
         graph::{
             edge::edge_crdt_collection,
             index::CsrIndex,
-            properties::{EdgeKey, MAX_PROPERTY_BYTES, Properties, PropertyMap},
+            properties::{EdgeKey, MAX_PROPERTY_BYTES, Properties},
             traversal::DEFAULT_MAX_VISITED,
         },
     },
@@ -28,7 +28,6 @@ use crate::{
 pub(super) struct WalkResult {
     pub nodes: Vec<(String, u8)>,
     pub edges: Vec<SubGraphEdge>,
-    pub missing_properties: HashSet<EdgeKey>,
     pub parents: HashMap<String, String>,
 }
 
@@ -37,7 +36,6 @@ type RawEdgeKey = (u32, u32, u32);
 struct CachedEdge {
     edge: SubGraphEdge,
     matches: bool,
-    missing_crdt: bool,
 }
 
 pub(super) struct WalkParams<'a> {
@@ -47,18 +45,19 @@ pub(super) struct WalkParams<'a> {
     pub direction: Direction,
     pub filter: Option<&'a EdgeFilter>,
     pub destination: Option<&'a str>,
+    /// The edge rows a transaction block wrote, by edge id. A row there
+    /// gives the edge's properties in place of its stored row.
+    pub staged: Option<&'a std::collections::BTreeMap<String, Option<loro::LoroValue>>>,
 }
 
 pub(super) fn walk(
     csr: &CsrIndex,
-    crdt: &CrdtEngine,
-    sql: &PropertyMap,
+    crdt: &CrdtPublished,
     params: WalkParams<'_>,
 ) -> NodeDbResult<WalkResult> {
     let mut result = WalkResult {
         nodes: Vec::new(),
         edges: Vec::new(),
-        missing_properties: HashSet::new(),
         parents: HashMap::new(),
     };
     if !csr.contains_node(params.start) {
@@ -92,8 +91,8 @@ pub(super) fn walk(
                 let (Some(src), Some(dst)) =
                     (csr.node_name_checked(key.0), csr.node_name_checked(key.2))
                 else {
-                    return Err(NodeDbError::storage(
-                        "graph adjacency contains an invalid node: rebuild the graph",
+                    return Err(invalid_adjacency(
+                        "graph adjacency contains an invalid node",
                     ));
                 };
                 let identity = (
@@ -101,7 +100,7 @@ pub(super) fn walk(
                     csr.label_name(key.1).to_owned(),
                     dst.to_owned(),
                 );
-                let edge = materialize(crdt, sql, &params, &identity, &mut budget)?;
+                let edge = materialize(crdt, &params, &identity, &mut budget)?;
                 entry.insert(edge);
             }
             let Some(edge) = cache.get(&key) else {
@@ -131,13 +130,6 @@ pub(super) fn walk(
             && seen.contains(edge.edge.from.as_str())
             && seen.contains(edge.edge.to.as_str())
         {
-            if edge.missing_crdt {
-                result.missing_properties.insert((
-                    edge.edge.from.as_str().to_owned(),
-                    edge.edge.label.clone(),
-                    edge.edge.to.as_str().to_owned(),
-                ));
-            }
             result.edges.push(edge.edge);
         }
     }
@@ -172,8 +164,8 @@ fn oriented_neighbors<'a>(
             continue;
         }
         let Some(neighbor) = csr.node_name_checked(neighbor_id) else {
-            return Err(NodeDbError::storage(
-                "graph adjacency contains an invalid node: rebuild the graph",
+            return Err(invalid_adjacency(
+                "graph adjacency contains an invalid node",
             ));
         };
         if discovered.is_some_and(|nodes| !nodes.contains(neighbor)) {
@@ -207,28 +199,43 @@ fn oriented_neighbors<'a>(
     Ok(result)
 }
 
+/// A stored graph adjacency entry the index cannot resolve. The graph needs a
+/// rebuild, and the error carries the corruption class.
+fn invalid_adjacency(detail: impl std::fmt::Display) -> NodeDbError {
+    NodeDbError::from(crate::error::LiteError::Corrupted {
+        detail: format!("{detail}: rebuild the graph"),
+    })
+}
+
+/// The edge `key` with the properties of its CRDT row. Every edge write
+/// stores that row, so an edge without one carries no properties.
 fn materialize(
-    crdt: &CrdtEngine,
-    sql: &PropertyMap,
+    crdt: &CrdtPublished,
     params: &WalkParams<'_>,
     key: &EdgeKey,
     budget: &mut EdgeBudget,
 ) -> NodeDbResult<CachedEdge> {
-    let from = NodeId::try_new(key.0.clone()).map_err(NodeDbError::storage)?;
-    let to = NodeId::try_new(key.2.clone()).map_err(NodeDbError::storage)?;
+    let from = NodeId::try_new(key.0.clone()).map_err(invalid_adjacency)?;
+    let to = NodeId::try_new(key.2.clone()).map_err(invalid_adjacency)?;
     let id =
-        EdgeId::try_first(from.clone(), to.clone(), key.1.clone()).map_err(NodeDbError::storage)?;
+        EdgeId::try_first(from.clone(), to.clone(), key.1.clone()).map_err(invalid_adjacency)?;
     let row_id = id.to_string();
-    let crdt_row = crdt.read(&edge_crdt_collection(params.collection), &row_id);
-    let missing_crdt = crdt_row.is_none();
-    let properties: Properties = match crdt_row {
-        Some(row) => loro_value_to_document(&row_id, &row)
-            .fields
-            .into_iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "src" | "dst" | "label"))
-            .collect(),
-        None => sql.get(key).cloned().unwrap_or_default(),
+    let row = match params.staged.and_then(|staged| staged.get(&row_id)) {
+        Some(staged) => staged.clone(),
+        None => crdt.read(&edge_crdt_collection(params.collection), &row_id),
     };
+    let properties: Properties = row
+        .map(|row| {
+            Ok::<Properties, NodeDbError>(
+                loro_value_to_document(&row_id, &row)?
+                    .fields
+                    .into_iter()
+                    .filter(|(name, _)| !matches!(name.as_str(), "src" | "dst" | "label"))
+                    .collect(),
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
     let bytes = zerompk::to_msgpack_vec(&properties)
         .map_err(NodeDbError::storage)?
         .len();
@@ -251,7 +258,6 @@ fn materialize(
             properties,
         },
         matches,
-        missing_crdt,
     })
 }
 
@@ -311,6 +317,7 @@ mod tests {
             direction,
             filter: None,
             destination: None,
+            staged: None,
         }
     }
 

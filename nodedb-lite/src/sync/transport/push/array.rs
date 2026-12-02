@@ -69,9 +69,17 @@ where
             continue;
         }
         if op.seq == 0 {
-            op.seq = delegate
+            op.seq = match delegate
                 .next_stream_seq(stream_id_for(EngineKind::Array, &op.array))
-                .await;
+                .await
+            {
+                Ok(seq) => seq,
+                Err(error) => {
+                    tracing::error!(%error, "array sequence assignment failed; delivery stopped");
+                    client.array_push().lock().await.request_rewind();
+                    return ControlFlow::Break(());
+                }
+            };
             if let Err(e) = delegate.persist_array_op_seq(&op).await {
                 tracing::warn!(
                     array = %op.array,

@@ -2,30 +2,35 @@
 //! Vector-primary `DirectTruncate`, and the index clear a document
 //! `TRUNCATE` applies to every bucket its collection owns.
 //!
-//! Every stored row leaves through the same per-row path `DirectDelete`
-//! takes: HNSW tombstone, durable vector remove, payload row delete. A
-//! durable vector with no payload row behind it goes too, so a reopen
-//! cannot rebuild it. The index bucket is then reset: a fresh HNSW under
-//! the same dimension and params, an empty id map, no codec sidecar, and
-//! no stale checkpoint. The collection's config stays registered.
+//! A clear removes every durable vector of each bucket and restarts its graph
+//! empty under the same dimension and params. The removals and each advanced
+//! index config commit in one storage batch. The old graph checkpoint stays
+//! until the next flush. Its stamp trails the committed config, so a reopen
+//! before that flush rebuilds the bucket from its source rows, which are gone.
+//! The collection's config stays registered.
 
+use crate::engine::vector::VectorIndexKey;
 use std::sync::Arc;
 
-use nodedb_types::Namespace;
-
-use crate::engine::vector::resident::lock_resident;
-use crate::engine::vector::{HnswIndex, VectorState};
+use crate::engine::fts::ordinal_admission::OrdinalAdmission;
+use crate::engine::vector::VectorState;
+use crate::engine::vector::prepared_source::{
+    PreparedVectorGroup, VectorSourceMutation, index_configured,
+};
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
+#[cfg(test)]
 use crate::query::engine::LiteQueryEngine;
-use crate::query::truncate::truncated;
+use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
+#[cfg(test)]
 use super::super::adapter::LitePhysicalFut;
-use super::common::{delete_row, index_key, read_all_rows, remove_durable, remove_live_node};
-use crate::query::text_index::reindex_documents;
+#[cfg(test)]
+use super::common::read_all_rows;
 
 /// Remove every row of the collection's primary index and reset the bucket.
+#[cfg(test)]
 pub(in crate::query::physical_visitor) fn vector_direct_truncate<'a, S>(
     engine: &'a LiteQueryEngine<S>,
     collection: String,
@@ -37,6 +42,7 @@ where
     vector_direct_truncate_coordinated(engine, None, collection, field)
 }
 
+#[cfg(test)]
 pub(in crate::query::physical_visitor) fn vector_direct_truncate_coordinated<'a, S>(
     engine: &'a LiteQueryEngine<S>,
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
@@ -46,62 +52,55 @@ pub(in crate::query::physical_visitor) fn vector_direct_truncate_coordinated<'a,
 where
     S: StorageEngine + 'a,
 {
-    let key = index_key(&collection, &field);
-    let vector_state = Arc::clone(&engine.vector_state);
-    let crdt = Arc::clone(&engine.crdt);
-    Box::pin(async move {
-        let guard = if permit.is_none() {
-            Some(engine.fts_state.admit_mutation().await)
-        } else {
-            None
-        };
-        let result = async {
-            crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*engine.storage).await?;
-            for (doc_id, _) in read_all_rows(&crdt, &collection) {
-                remove_live_node(&vector_state, &key, &doc_id).await?;
-                remove_durable(&vector_state, &key, &doc_id, "DirectTruncate").await?;
-                delete_row(&crdt, &collection, &doc_id, "DirectTruncate")?;
-                reindex_documents(engine, &collection, [doc_id.as_str()])?;
-            }
-            clear_index(&vector_state, &key).await?;
-            Ok(truncated())
-        }
-        .await;
-        match guard {
-            Some(guard) => guard.finish(result),
-            None => result,
-        }
-    })
+    super::mutate::vector_direct_mutation(
+        engine,
+        permit,
+        collection,
+        field,
+        super::statement::VectorStatement::Truncate,
+        crate::query::document_ops::unit::DocumentWriteOptions::local("TRUNCATE"),
+    )
 }
 
-/// Remove every durable vector and live node under `index_key`, then reset
-/// the bucket.
-pub(crate) async fn clear_index<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    index_key: &str,
-) -> Result<(), LiteError> {
-    let rows =
-        crate::engine::vector::durable::load_collection(&*vector_state.storage, index_key).await?;
-    for (doc_id, _) in rows {
-        remove_live_node(vector_state, index_key, &doc_id).await?;
-        remove_durable(vector_state, index_key, &doc_id, "Truncate").await?;
-    }
-    reset_index(vector_state, index_key).await
-}
-
-/// Clear every index bucket `collection` owns: its base key and each
-/// `collection:<field>` key that is live, evicted, configured, or holds
-/// durable rows. Each bucket's durable rows are keyed by that bucket alone,
-/// so a named bucket that is not in memory is found through its rows.
-pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
+/// Stage into `group` the reset of every vector bucket `collection` owns.
+///
+/// A bucket is live, evicted, configured, or holds durable rows. Each bucket's
+/// durable rows are keyed by that bucket alone, so a named bucket that is not
+/// in memory is found through its rows. Each configured bucket removes every
+/// durable vector and restarts its graph empty under the same dimension and
+/// params. Its config stays registered.
+pub(crate) async fn stage_collection_clear<S: StorageEngine>(
+    group: &mut PreparedVectorGroup<S>,
+    admission: OrdinalAdmission<'_>,
     vector_state: &Arc<VectorState<S>>,
     collection: &str,
 ) -> Result<(), LiteError> {
-    let owned = |key: &str| {
-        key.strip_prefix(collection)
-            .is_some_and(|rest| rest.starts_with(':'))
-    };
-    let mut keys: Vec<String> = vec![collection.to_string()];
+    for key in configured_buckets(vector_state, collection).await? {
+        let ordinal = next_system_ordinal(admission);
+        let mutations =
+            crate::engine::vector::durable::load_collection(&*vector_state.storage, &key)
+                .await?
+                .into_iter()
+                .map(|(document_id, _)| VectorSourceMutation::Delete {
+                    document_id,
+                    ordinal,
+                })
+                .collect();
+        group.push(key, mutations, true).await?;
+    }
+    Ok(())
+}
+
+/// Every configured vector bucket `collection` owns, in key order.
+///
+/// A bucket is live, evicted, configured, or holds durable rows. A bucket
+/// that was never configured holds no source row and no graph.
+pub(crate) async fn configured_buckets<S: StorageEngine>(
+    vector_state: &Arc<VectorState<S>>,
+    collection: &str,
+) -> Result<Vec<VectorIndexKey>, LiteError> {
+    let owned = |key: &VectorIndexKey| key.collection() == collection;
+    let mut keys = vec![VectorIndexKey::new(collection, "")];
     {
         let indices = vector_state.hnsw_indices.lock_or_recover();
         keys.extend(indices.keys().filter(|k| owned(k)).cloned());
@@ -109,44 +108,22 @@ pub(crate) async fn clear_collection_indexes<S: StorageEngine>(
         keys.extend(evicted.iter().filter(|k| owned(k)).cloned());
     }
     {
-        let configs = vector_state.per_index_config.lock_or_recover();
+        let configs = vector_state.index_configs.lock_or_recover();
         keys.extend(configs.keys().filter(|k| owned(k)).cloned());
+        let primary = vector_state.per_index_config.lock_or_recover();
+        keys.extend(primary.keys().filter(|k| owned(k)).cloned());
     }
     let durable = crate::engine::vector::durable::list_collections(&*vector_state.storage).await?;
     keys.extend(durable.into_iter().filter(|k| owned(k)));
     keys.sort();
     keys.dedup();
-    for key in &keys {
-        clear_index(vector_state, key).await?;
-    }
-    Ok(())
-}
-
-/// Replace the HNSW bucket with an empty one of the same shape, drop its
-/// id-map entries, codec sidecar, and persisted checkpoint. An evicted
-/// bucket is loaded back first, so its shape is kept too.
-async fn reset_index<S: StorageEngine>(
-    vector_state: &Arc<VectorState<S>>,
-    index_key: &str,
-) -> Result<(), LiteError> {
-    {
-        let mut indices = lock_resident(vector_state, index_key).await?;
-        if let Some(index) = indices.get_mut(index_key) {
-            *index = HnswIndex::new(index.dim(), index.params().clone());
+    let mut configured = Vec::with_capacity(keys.len());
+    for key in keys {
+        if index_configured(vector_state, &key).await? {
+            configured.push(key);
         }
     }
-    vector_state
-        .vector_id_map
-        .lock_or_recover()
-        .remove_index(index_key);
-    vector_state.unloadable.lock_or_recover().remove(index_key);
-    crate::engine::vector::sidecar::remove_sidecar(vector_state, index_key).await?;
-    // The checkpoint describes the old graph; the next flush writes the
-    // empty index in its place.
-    vector_state
-        .storage
-        .delete(Namespace::Vector, format!("hnsw:{index_key}").as_bytes())
-        .await
+    Ok(configured)
 }
 
 #[cfg(test)]
@@ -186,7 +163,7 @@ mod tests {
     fn live_nodes(engine: &LiteQueryEngine<PagedbStorageMem>) -> usize {
         let indices = engine.vector_state.hnsw_indices.lock_or_recover();
         indices
-            .get(&format!("{COLLECTION}:{FIELD}"))
+            .get(&VectorIndexKey::new(COLLECTION, FIELD))
             .map(|idx| idx.live_count())
             .unwrap_or(0)
     }
@@ -198,7 +175,7 @@ mod tests {
             insert(&engine, id, vec![i as f32, 1.0]).await;
         }
         assert_eq!(live_nodes(&engine), 3);
-        let key = format!("{COLLECTION}:{FIELD}");
+        let key = VectorIndexKey::new(COLLECTION, FIELD);
 
         let r = vector_direct_truncate(&engine, COLLECTION.into(), FIELD.into())
             .await
@@ -232,39 +209,106 @@ mod tests {
         assert_eq!(read_all_rows(&engine.crdt, COLLECTION).len(), 1);
     }
 
+    /// Commit one vector source row and apply it to the live graph.
+    async fn seed(
+        engine: &LiteQueryEngine<PagedbStorageMem>,
+        key: VectorIndexKey,
+        id: &str,
+        vector: &[f32],
+    ) {
+        let permit = engine.fts_state.admit_exclusive().await.expect("admit");
+        let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
+        let mutation = VectorSourceMutation::Upsert {
+            document_id: id.into(),
+            vector: vector.to_vec(),
+            ordinal: next_system_ordinal(permit.ordinal_admission()),
+        };
+        group
+            .push(key, vec![mutation], false)
+            .await
+            .expect("prepare");
+        group
+            .commit(Arc::clone(&engine.fts_state.commits), &permit)
+            .await
+            .expect("commit");
+    }
+
     #[tokio::test]
-    async fn clear_collection_indexes_covers_base_and_named_buckets_only() {
-        use super::super::common::insert_node;
+    async fn collection_clear_covers_base_and_named_buckets_only() {
         let engine = test_engine().await;
         let state = &engine.vector_state;
-        insert_node(state, "docs", "a", &[1.0, 0.0], "test")
-            .await
-            .expect("base");
-        insert_node(state, "docs:emb", "a", &[0.0, 1.0], "test")
-            .await
-            .expect("named");
-        insert_node(state, "docs2", "z", &[1.0, 1.0], "test")
-            .await
-            .expect("other collection");
+        seed(&engine, VectorIndexKey::new("docs", ""), "a", &[1.0, 0.0]).await;
+        seed(
+            &engine,
+            VectorIndexKey::new("docs", "emb"),
+            "a",
+            &[0.0, 1.0],
+        )
+        .await;
+        seed(&engine, VectorIndexKey::new("docs2", ""), "z", &[1.0, 1.0]).await;
+        seed(
+            &engine,
+            VectorIndexKey::new("docs:emb", ""),
+            "neighbor",
+            &[1.0, 1.0],
+        )
+        .await;
 
-        clear_collection_indexes(state, "docs")
+        let permit = engine.fts_state.admit_exclusive().await.expect("admit");
+        let mut group = PreparedVectorGroup::begin(&engine.vector_state).await;
+        stage_collection_clear(
+            &mut group,
+            permit.ordinal_admission(),
+            &engine.vector_state,
+            "docs",
+        )
+        .await
+        .expect("stage");
+        group
+            .commit(Arc::clone(&engine.fts_state.commits), &permit)
             .await
             .expect("clear");
+        drop(permit);
 
         {
             let indices = state.hnsw_indices.lock_or_recover();
-            assert_eq!(indices.get("docs").map(|i| i.live_count()), Some(0));
-            assert_eq!(indices.get("docs:emb").map(|i| i.live_count()), Some(0));
             assert_eq!(
-                indices.get("docs2").map(|i| i.live_count()),
+                indices
+                    .get(&VectorIndexKey::new("docs", ""))
+                    .map(|i| i.live_count()),
+                Some(0)
+            );
+            assert_eq!(
+                indices
+                    .get(&VectorIndexKey::new("docs", "emb"))
+                    .map(|i| i.live_count()),
+                Some(0)
+            );
+            assert_eq!(
+                indices
+                    .get(&VectorIndexKey::new("docs2", ""))
+                    .map(|i| i.live_count()),
                 Some(1),
                 "a collection sharing the prefix is untouched"
+            );
+            assert_eq!(
+                indices
+                    .get(&VectorIndexKey::new("docs:emb", ""))
+                    .map(|i| i.live_count()),
+                Some(1),
+                "the colon collection is untouched"
             );
         }
         let durable = crate::engine::vector::durable::list_collections(&*state.storage)
             .await
             .expect("list");
-        assert_eq!(durable, vec!["docs2".to_string()]);
+        assert_eq!(
+            durable,
+            vec![
+                VectorIndexKey::new("docs2", ""),
+                VectorIndexKey::new("docs:emb", "")
+            ]
+        );
     }
 
     #[tokio::test]

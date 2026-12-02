@@ -25,7 +25,7 @@ See `docs/lite.md` for the current iOS status.
 | Engine                | What works                                                                                     | Evidence                                                                          |
 | --------------------- | ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
 | Strict document       | Binary-tuple rows, schema, CRUD, secondary indexes, Arrow mapping, full row scan               | `tests/strict_document.rs`, `tests/sql_parity/strict.rs`                          |
-| Document (schemaless) | Loro CRDT documents over redb, point-get, scan, insert/upsert/update/delete                    | `tests/document.rs`, `tests/sql_parity/document.rs`                               |
+| Document (schemaless) | Loro CRDT documents over pagedb, point-get, scan, insert/upsert/update/delete                    | `tests/document.rs`, `tests/sql_parity/document.rs`                               |
 | Columnar              | Memtable + segment store, per-column codecs, flush, compaction, full row scan                  | `tests/columnar.rs`, `tests/sql_parity/columnar.rs`                               |
 | Timeseries            | Backed by `ColumnarEngine` with `ColumnarProfile::Timeseries`; insert and row scan             | `tests/sql_parity/timeseries.rs`                                                  |
 | Vector                | HNSW + FP32 top-k ANN via `vector_search`                                                      | `tests/vector_engine_gate.rs`, `tests/sync_interop_vector.rs`                     |
@@ -35,8 +35,11 @@ See `docs/lite.md` for the current iOS status.
 | Key-value             | `kv_put` / `kv_get` / `kv_delete`, TTL via `kv_put_with_ttl`, range scan, compact-expired      | `tests/kv_engine_gate.rs`, `tests/kv_ttl_and_range.rs`                            |
 | Array                 | Tile-based ND store with catalog, manifest, memtable, segments, retention; sync receive wired  | `tests/array.rs`, `tests/array_sync_interop_real.rs`                              |
 
-Vector quantization, filtered search, and distributed modes are NodeDB
-Origin features that Lite does not implement; query them remotely.
+Vector search takes a filter: `vector_search` limits results to `allowed_ids`.
+Search-time quantization reranks HNSW candidates with a trained codec: SQ8,
+PQ, RaBitQ, Binary, BBQ, Ternary or OPQ. Lite keeps every vector as FP32 in
+memory and on disk, so quantization does not reduce memory. Distributed
+vector search is an Origin feature that Lite does not implement.
 HTAP materialized-view routing on top of the columnar engine is not
 exercised by the 0.1.0 gate tests.
 
@@ -86,7 +89,7 @@ drive a `NodeDbLite` instance against it.
 | Vector insert / delete sync | `VectorInsert` (`0xA2`/`0xA3`), `VectorDelete` (`0xA4`/`0xA5`)       | `tests/sync_interop_vector.rs`           |
 | FTS index / delete sync     | `FtsIndex` (`0xA6`/`0xA7`), `FtsDelete` (`0xA8`/`0xA9`)              | `tests/sync_interop_fts.rs`              |
 | Spatial insert / delete sync| `SpatialInsert` (`0xAA`/`0xAB`), `SpatialDelete` (`0xAC`/`0xAD`)     | `tests/sync_interop_spatial.rs`          |
-| Timeseries insert sync      | Shares the `ColumnarInsert` (`0xA0`) frame                           | `tests/sync_interop_timeseries.rs`       |
+| Timeseries insert sync      | `TimeseriesPush` (`0x40`), `TimeseriesAck` (`0x41`)                    | `tests/sync_interop_timeseries.rs`       |
 
 A documented public version of the sync wire contract (wire version,
 vector-clock encoding, frame catalogue) will land in `docs/` before 1.0.
@@ -95,8 +98,8 @@ vector-clock encoding, frame catalogue) will land in `docs/` before 1.0.
 
 ## Notes on Origin parity
 
-Lite is the embedded surface of NodeDB. Where Origin offers more — vector
-quantization, distributed vector search, full SQL parity including JOIN
+Lite is the embedded surface of NodeDB. Where Origin offers more — quantized
+vector storage, distributed vector search, full SQL parity including JOIN
 and aggregates, Array DDL/DML, OGC `SpatialScan` over arbitrary shapes,
 or KV breadth like sorted-range with secondary predicates — Lite expects
 applications to issue those queries against Origin directly via the

@@ -11,7 +11,9 @@ use super::defaults::{
     default_outbound_queue_cap, default_sparse_percent, default_spatial_percent,
     default_strict_percent, default_sync_enabled, default_timeseries_percent,
 };
+use super::open_mode::OpenMode;
 use crate::storage::corruption::CorruptionPolicy;
+use crate::storage::snapshot::SnapshotLimits;
 
 /// Runtime configuration for a NodeDB-Lite instance.
 ///
@@ -84,8 +86,26 @@ pub struct LiteConfig {
     ///
     /// When `true`, KV, columnar, timeseries, vector, FTS and spatial writes
     /// record themselves in their outbound queue, and the push loop sends
-    /// them to Origin. When `false`, those writes stay local. Documents sync
-    /// through Loro either way.
+    /// them to Origin. Schemaless documents queue Loro deltas, and each
+    /// collection persists as a Loro checkpoint with its history.
+    ///
+    /// When `false`, the store is local-only:
+    /// - No write queues anything for Origin. Open removes every queued
+    ///   document delta.
+    /// - Each schemaless document persists as one row holding its current
+    ///   value. A delete removes the row, so storage keeps no old value and
+    ///   no deleted document id.
+    /// - In-memory documents are rebuilt from their current values when
+    ///   their history grows, at open, and on compaction.
+    ///
+    /// The cost: no sync, and no version history. CRDT version reads,
+    /// version vectors, delta export, restore and compaction at a version
+    /// return `Unsupported`.
+    ///
+    /// The mode can change between opens. Opening local-only converts a Loro
+    /// store to rows. Opening with sync converts rows to Loro checkpoints,
+    /// adopts a new peer id, and queues every document for push. History
+    /// starts at that open. Each conversion commits in one batch.
     #[serde(default = "default_sync_enabled")]
     pub sync_enabled: bool,
 
@@ -142,9 +162,11 @@ pub struct LiteConfig {
     /// Interval between automatic background compactions, in milliseconds.
     /// Default: 0 (disabled).
     ///
-    /// When non-zero, opening a database spawns a background task that calls
-    /// the global `compact()` every `auto_compact_ms` milliseconds, reclaiming
-    /// dead pages and truncating the backing file to bound on-disk growth.
+    /// When non-zero, opening a database spawns a background task that
+    /// compacts every `auto_compact_ms` milliseconds, reclaiming dead pages
+    /// and truncating the backing file to bound on-disk growth. A tick
+    /// repacks the store only when its free pages reach one in four of its
+    /// allocated pages. An explicit `compact()` always repacks.
     /// Unlike auto-flush this is **opt-in**: compaction is a heavier operation
     /// (it repacks B+ trees and truncates the file, and no-ops while a reader
     /// pins the reclaimable range), so it is not imposed on every embedder by
@@ -167,6 +189,47 @@ pub struct LiteConfig {
     /// data can be rebuilt from somewhere else.
     #[serde(default)]
     pub corruption_policy: CorruptionPolicy,
+
+    /// Overwrite freed storage, so a deleted value does not stay in the
+    /// store files. Default: `false`.
+    ///
+    /// With this on, pagedb zero-fills a freed `main.db` page once nothing
+    /// reads it. It also zero-fills a removed segment file, spill file or
+    /// scratch image, and a replaced `main.db` image, before their space is
+    /// released. [`NodeDbLite::compact`](crate::NodeDbLite::compact) and
+    /// [`NodeDbLite::document_purge`](crate::NodeDbLite::document_purge)
+    /// free the pages a delete leaves.
+    ///
+    /// Scope:
+    /// - A page that retained commit history still holds stays intact until
+    ///   that history is released.
+    /// - Overwriting in place does not guarantee physical erasure on
+    ///   copy-on-write filesystems or on SSDs, which can keep old blocks.
+    ///   Full-disk encryption with a discarded key is the guarantee there.
+    /// - The flag is read once, when the storage opens. The path
+    ///   constructors and snapshot restore pass it to pagedb. A caller that
+    ///   opens the storage itself passes it to
+    ///   `PagedbStorageDefault::open_configured` or
+    ///   `PagedbStorageMem::open_in_memory_configured`.
+    #[serde(default)]
+    pub secure_delete: bool,
+
+    /// What a path or OPFS open does with the store it names. Default:
+    /// [`OpenMode::Create`].
+    ///
+    /// - `Create` creates a missing store.
+    /// - `OpenExisting` fails on a missing store and creates nothing.
+    /// - `ReadOnly` opens an existing store and writes nothing to it.
+    ///
+    /// An open over a storage engine the caller built reads the access from
+    /// that engine. There `ReadOnly` requires a read-only engine.
+    #[serde(default)]
+    pub open_mode: OpenMode,
+
+    /// Limits applied to open snapshot pins (`max_open`, `max_age_ms`,
+    /// `max_retained_bytes`, and `compaction_starvation`).
+    #[serde(default)]
+    pub snapshot_limits: SnapshotLimits,
 }
 
 impl Default for LiteConfig {
@@ -195,6 +258,9 @@ impl Default for LiteConfig {
             auto_flush_ms: default_auto_flush_ms(),
             auto_compact_ms: default_auto_compact_ms(),
             corruption_policy: CorruptionPolicy::FailClosed,
+            secure_delete: false,
+            open_mode: OpenMode::Create,
+            snapshot_limits: SnapshotLimits::default(),
         }
     }
 }
@@ -226,6 +292,9 @@ mod tests {
         assert_eq!(cfg.auto_flush_ms, 1_000);
         // Auto-compaction is opt-in: disabled by default.
         assert_eq!(cfg.auto_compact_ms, 0);
+        assert!(!cfg.secure_delete);
+        assert_eq!(cfg.open_mode, OpenMode::Create);
+        assert_eq!(cfg.snapshot_limits, SnapshotLimits::default());
     }
 
     #[test]
@@ -234,5 +303,18 @@ mod tests {
         let json = sonic_rs::to_string(&cfg).unwrap();
         let parsed: LiteConfig = sonic_rs::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
+
+        let with_custom = LiteConfig {
+            snapshot_limits: SnapshotLimits {
+                max_open: 32,
+                max_age_ms: 5_000,
+                max_retained_bytes: 1_048_576,
+                compaction_starvation: 2,
+            },
+            ..LiteConfig::default()
+        };
+        let custom_json = sonic_rs::to_string(&with_custom).unwrap();
+        let parsed_custom: LiteConfig = sonic_rs::from_str(&custom_json).unwrap();
+        assert_eq!(parsed_custom, with_custom);
     }
 }

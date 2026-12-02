@@ -10,7 +10,7 @@ import java.io.Closeable
  *
  * Usage:
  * ```kotlin
- * val db = NodeDbLite.open("/data/data/com.myapp/databases/nodedb.db", peerId = 1L)
+ * val db = NodeDbLite.open("/data/data/com.myapp/databases/nodedb.db")
  * db.vectorInsert("embeddings", "v1", floatArrayOf(1.0f, 0.0f, 0.0f))
  * val results = db.vectorSearch("embeddings", floatArrayOf(1.0f, 0.0f, 0.0f), k = 5)
  * db.close()
@@ -26,14 +26,56 @@ class NodeDbLite private constructor(private var handle: Long) : Closeable {
         /**
          * Open or create a database at the given path.
          *
-         * @param path Filesystem path to the SQLite database file.
-         * @param peerId Unique identifier for this device (for CRDT sync).
+         * @param path Filesystem path to the database, or `:memory:`.
+         * @param passphrase Encryption passphrase. Null opens the store unencrypted.
          * @throws NodeDbException if the database cannot be opened.
          */
-        fun open(path: String, peerId: Long): NodeDbLite {
-            val handle = nativeOpen(path, peerId)
+        @JvmOverloads
+        fun open(path: String, passphrase: String? = null): NodeDbLite {
+            val handle = nativeOpen(path, passphrase)
             if (handle == 0L) {
                 throw NodeDbException("Failed to open database at $path${detail()}")
+            }
+            return NodeDbLite(handle)
+        }
+
+        /**
+         * Open an existing database for reads and writes.
+         *
+         * A missing store fails the open and creates nothing: no directory,
+         * no file, no salt sidecar. `:memory:` is refused.
+         *
+         * @param path Filesystem path to the database.
+         * @param passphrase Encryption passphrase. Null opens the store unencrypted.
+         * @throws NodeDbException if the store is missing or cannot be opened.
+         */
+        @JvmOverloads
+        fun openExisting(path: String, passphrase: String? = null): NodeDbLite {
+            val handle = nativeOpenExisting(path, passphrase)
+            if (handle == 0L) {
+                throw NodeDbException("Failed to open existing database at $path${detail()}")
+            }
+            return NodeDbLite(handle)
+        }
+
+        /**
+         * Open an existing database for reads only.
+         *
+         * The open writes nothing to the store, and a writer in this process
+         * or another can keep the store open. The view is fixed at open. No
+         * background flush, compaction or sync starts, and every write call
+         * fails as read-only. A missing store fails the open and creates
+         * nothing. `:memory:` is refused.
+         *
+         * @param path Filesystem path to the database.
+         * @param passphrase Encryption passphrase. Null opens the store unencrypted.
+         * @throws NodeDbException if the store is missing or cannot be opened.
+         */
+        @JvmOverloads
+        fun openReadOnly(path: String, passphrase: String? = null): NodeDbLite {
+            val handle = nativeOpenReadOnly(path, passphrase)
+            if (handle == 0L) {
+                throw NodeDbException("Failed to open read-only database at $path${detail()}")
             }
             return NodeDbLite(handle)
         }
@@ -68,7 +110,9 @@ class NodeDbLite private constructor(private var handle: Long) : Closeable {
             nativeGenerateIdTyped(idType)
                 ?: throw NodeDbException("generateId($idType) failed${detail()}")
 
-        @JvmStatic private external fun nativeOpen(path: String, peerId: Long): Long
+        @JvmStatic private external fun nativeOpen(path: String, passphrase: String?): Long
+        @JvmStatic private external fun nativeOpenExisting(path: String, passphrase: String?): Long
+        @JvmStatic private external fun nativeOpenReadOnly(path: String, passphrase: String?): Long
         @JvmStatic private external fun nativeLastError(): String?
         @JvmStatic private external fun nativeGenerateId(): String?
         @JvmStatic private external fun nativeGenerateIdTyped(idType: String): String?

@@ -1,223 +1,152 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! FTS-specific staging owns every entry until durable persistence completes.
+//! Short synchronous admission and independent durable IO ownership.
 
-use super::{PendingFtsDelete, PendingFtsIndex, staging::Staging};
-use crate::{
-    error::LiteError, storage::engine::StorageEngine,
-    sync::outbound::durable_queue::DurableOutboundQueue,
-};
+use super::{PendingFtsOperation, types::invalid};
+use crate::{error::LiteError, nodedb::lock_ext::LockExt, storage::engine::StorageEngine};
 use nodedb_types::Namespace;
 use std::{
-    collections::HashMap,
-    sync::{Arc, atomic::AtomicU64},
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::{Arc, Mutex},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedRwLockReadGuard, RwLock};
 
-/// Unflushed staging remains volatile. Durable queues preserve each kind's FIFO order.
-pub struct FtsOutbound<S: StorageEngine> {
-    pub(super) staging_indexes: Staging<PendingFtsIndex>,
-    pub(super) staging_deletes: Staging<PendingFtsDelete>,
-    pub(super) durable_indexes: DurableOutboundQueue<S>,
-    pub(super) durable_deletes: DurableOutboundQueue<S>,
-    pub(super) ids: AtomicU64,
-    pub(super) flush_mutex: Mutex<()>,
-    pub(super) in_flight_indexes: Mutex<HashMap<u64, Vec<u8>>>,
-    pub(super) in_flight_deletes_map: Mutex<HashMap<u64, Vec<u8>>>,
+pub(super) struct Admission {
+    pub next_batch: u64,
+    pub next_insert: u64,
+    pub next_delete: u64,
+    pub high_water: Option<Vec<u8>>,
+    pub durable: [u64; 2],
+    pub volatile: [u64; 2],
+    pub dirty: [bool; 2],
+    pub staged: VecDeque<PendingFtsOperation>,
+    pub private: BTreeSet<u64>,
+    pub in_flight: HashMap<u64, (Namespace, Vec<u8>)>,
+    pub cap: usize,
+    pub sealed: bool,
+    pub fence: Option<String>,
+}
+impl Admission {
+    pub fn check(&self) -> Result<(), LiteError> {
+        if let Some(detail) = &self.fence {
+            return Err(LiteError::Storage {
+                detail: detail.clone(),
+            });
+        }
+        if self.sealed {
+            return Err(LiteError::Backpressure {
+                detail: "FTS outbound is closing; reopen before writing text".into(),
+            });
+        }
+        Ok(())
+    }
+    pub fn barrier(&self) -> Option<u64> {
+        self.staged
+            .front()
+            .map(PendingFtsOperation::batch_id)
+            .into_iter()
+            .chain(self.private.iter().next().copied())
+            .min()
+    }
+    pub fn room(&self, additional: [u64; 2]) -> Result<(), LiteError> {
+        for (kind, extra) in additional.into_iter().enumerate() {
+            let volatile = self.volatile[kind];
+            let total = self.durable[kind]
+                .checked_add(volatile)
+                .and_then(|v| v.checked_add(extra))
+                .ok_or_else(|| invalid("pending count exceeds u64"))?;
+            if self.dirty[kind] {
+                return Err(LiteError::Backpressure {
+                    detail:
+                        "FTS pending count needs refresh; drain outbound operations before retrying"
+                            .into(),
+                });
+            }
+            if total > self.cap as u64 {
+                return Err(LiteError::Backpressure {
+                    detail: format!(
+                        "FTS outbound capacity {} reached; acknowledge pending operations before retrying",
+                        self.cap
+                    ),
+                });
+            }
+        }
+        if self
+            .volatile
+            .iter()
+            .zip(additional)
+            .any(|(current, extra)| {
+                current.saturating_add(extra) > super::staging::STAGING_CAP as u64
+            })
+        {
+            return Err(LiteError::Backpressure { detail: "FTS staging capacity reached; flush or acknowledge pending operations before retrying".into() });
+        }
+        Ok(())
+    }
 }
 
+pub(super) struct Shared {
+    pub state: Mutex<Admission>,
+    pub io: Arc<AsyncMutex<()>>,
+    pub changed: Notify,
+    pub lifecycle: Arc<RwLock<()>>,
+    #[cfg(test)]
+    pub publication_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// FTS admission preserves one index/delete order while source writes await IO.
+pub struct FtsOutbound<S: StorageEngine> {
+    pub(super) storage: Arc<S>,
+    pub(super) shared: Arc<Shared>,
+}
 impl<S: StorageEngine> FtsOutbound<S> {
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
-        Self::open_with_cap(storage, DurableOutboundQueue::<S>::DEFAULT_CAP).await
-    }
-
-    pub async fn open_with_cap(storage: Arc<S>, cap: usize) -> Result<Self, LiteError> {
-        let durable_indexes = DurableOutboundQueue::open_with_cap(
-            Arc::clone(&storage),
-            Namespace::FtsIndexPending,
-            cap,
+        Self::open_with_cap(
+            storage,
+            super::super::durable_queue::DurableOutboundQueue::<S>::DEFAULT_CAP,
         )
-        .await?;
-        let durable_deletes =
-            DurableOutboundQueue::open_with_cap(storage, Namespace::FtsDeletePending, cap).await?;
+        .await
+    }
+    pub async fn open_with_cap(storage: Arc<S>, cap: usize) -> Result<Self, LiteError> {
+        let mut admission = super::recovery::recover(storage.as_ref()).await?;
+        admission.cap = cap;
         Ok(Self {
-            staging_indexes: Staging::new(),
-            staging_deletes: Staging::new(),
-            durable_indexes,
-            durable_deletes,
-            ids: AtomicU64::new(1),
-            flush_mutex: Mutex::new(()),
-            in_flight_indexes: Mutex::new(HashMap::new()),
-            in_flight_deletes_map: Mutex::new(HashMap::new()),
+            storage,
+            shared: Arc::new(Shared {
+                state: Mutex::new(admission),
+                io: Arc::new(AsyncMutex::new(())),
+                changed: Notify::new(),
+                lifecycle: Arc::new(RwLock::new(())),
+                #[cfg(test)]
+                publication_hook: Mutex::new(None),
+            }),
         })
     }
+    #[cfg(test)]
+    pub(super) fn set_publication_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.shared.publication_hook.lock_or_recover() = Some(Box::new(hook));
+    }
+
+    pub fn seal(&self) {
+        self.shared.state.lock_or_recover().sealed = true;
+        self.shared.changed.notify_waiters();
+    }
+    pub async fn seal_and_drain(&self) {
+        self.seal();
+        let _lifecycle = self.shared.lifecycle.write().await;
+        let _io = self.shared.io.lock().await;
+    }
+    pub(crate) async fn admit_ack(&self) -> Result<OwnedRwLockReadGuard<()>, LiteError> {
+        self.shared.state.lock_or_recover().check()?;
+        let guard = Arc::clone(&self.shared.lifecycle).read_owned().await;
+        self.shared.state.lock_or_recover().check()?;
+        Ok(guard)
+    }
 }
-
-#[cfg(test)]
-pub(super) mod injected {
-    //! Deterministic storage interruptions for outbound ownership tests.
-
-    use crate::{
-        error::LiteError,
-        nodedb::lock_ext::LockExt,
-        storage::{
-            engine::{KvPair, StorageEngine, WriteOp},
-            pagedb_storage::PagedbStorageMem,
-        },
-    };
-    use nodedb_types::Namespace;
-    use std::sync::Mutex;
-    use tokio::sync::Notify;
-
-    #[derive(Clone, Copy)]
-    pub(in crate::sync::outbound::fts) enum Interruption {
-        ErrorBefore,
-        ErrorAfter,
-        PauseBefore,
-        PauseAfter,
-        BackpressureAfter,
-    }
-
-    pub(in crate::sync::outbound::fts) struct PutRule {
-        pub namespace: Namespace,
-        pub skip: usize,
-        pub interruption: Interruption,
-    }
-
-    pub(in crate::sync::outbound::fts) struct InterruptedStorage {
-        pub inner: PagedbStorageMem,
-        pub rule: Mutex<Option<PutRule>>,
-        pub scan_error: Mutex<Option<Namespace>>,
-        pub get_backpressure: Mutex<Option<Namespace>>,
-        pub entered: Notify,
-        pub resume: Notify,
-    }
-
-    impl InterruptedStorage {
-        pub async fn new() -> Self {
-            Self {
-                inner: PagedbStorageMem::open_in_memory().await.unwrap(),
-                rule: Mutex::new(None),
-                scan_error: Mutex::new(None),
-                get_backpressure: Mutex::new(None),
-                entered: Notify::new(),
-                resume: Notify::new(),
-            }
-        }
-
-        fn interruption(&self, namespace: Namespace) -> Option<Interruption> {
-            let mut rule = self.rule.lock_or_recover();
-            if let Some(current) = rule.as_mut()
-                && current.namespace == namespace
-            {
-                if current.skip == 0 {
-                    return rule.take().map(|rule| rule.interruption);
-                }
-                current.skip -= 1;
-            }
-            None
-        }
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-    impl StorageEngine for InterruptedStorage {
-        async fn get(&self, ns: Namespace, key: &[u8]) -> Result<Option<Vec<u8>>, LiteError> {
-            let excluded = {
-                let mut target = self.get_backpressure.lock_or_recover();
-                if *target == Some(ns) {
-                    target.take();
-                    true
-                } else {
-                    false
-                }
-            };
-            if excluded {
-                return Err(LiteError::Backpressure {
-                    detail: "injected read backpressure".into(),
-                });
-            }
-            self.inner.get(ns, key).await
-        }
-
-        async fn put(&self, ns: Namespace, key: &[u8], value: &[u8]) -> Result<(), LiteError> {
-            let interruption = self.interruption(ns);
-            match interruption {
-                Some(Interruption::ErrorBefore) => {
-                    return Err(LiteError::Storage {
-                        detail: "injected pre-commit storage error".into(),
-                    });
-                }
-                Some(Interruption::PauseBefore) => {
-                    self.entered.notify_one();
-                    self.resume.notified().await;
-                }
-                _ => {}
-            }
-            self.inner.put(ns, key, value).await?;
-            match interruption {
-                Some(Interruption::ErrorAfter) => Err(LiteError::Storage {
-                    detail: "injected post-commit storage error".into(),
-                }),
-                Some(Interruption::BackpressureAfter) => Err(LiteError::Backpressure {
-                    detail: "injected post-commit backpressure".into(),
-                }),
-                Some(Interruption::PauseAfter) => {
-                    self.entered.notify_one();
-                    self.resume.notified().await;
-                    Ok(())
-                }
-                _ => Ok(()),
-            }
-        }
-
-        async fn delete(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
-            self.inner.delete(ns, key).await
-        }
-        async fn scan_prefix(
-            &self,
-            ns: Namespace,
-            prefix: &[u8],
-        ) -> Result<Vec<KvPair>, LiteError> {
-            self.inner.scan_prefix(ns, prefix).await
-        }
-        async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
-            self.inner.batch_write(ops).await
-        }
-        async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {
-            self.inner.count(ns).await
-        }
-        async fn scan_range(
-            &self,
-            ns: Namespace,
-            start: &[u8],
-            limit: usize,
-        ) -> Result<Vec<KvPair>, LiteError> {
-            let excluded = {
-                let mut target = self.scan_error.lock_or_recover();
-                if *target == Some(ns) {
-                    target.take();
-                    true
-                } else {
-                    false
-                }
-            };
-            if excluded {
-                return Err(LiteError::Storage {
-                    detail: "injected drain storage error".into(),
-                });
-            }
-            self.inner.scan_range(ns, start, limit).await
-        }
-
-        async fn scan_range_bounded(
-            &self,
-            ns: Namespace,
-            start: Option<&[u8]>,
-            end: Option<&[u8]>,
-            limit: Option<usize>,
-        ) -> Result<Vec<KvPair>, LiteError> {
-            self.inner.scan_range_bounded(ns, start, end, limit).await
-        }
+pub(super) fn index(namespace: Namespace) -> Result<usize, LiteError> {
+    match namespace {
+        Namespace::FtsIndexPending => Ok(0),
+        Namespace::FtsDeletePending => Ok(1),
+        _ => Err(invalid("unexpected pending namespace")),
     }
 }

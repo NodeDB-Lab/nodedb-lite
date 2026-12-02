@@ -32,6 +32,9 @@
 
 pub mod common;
 
+#[path = "sync_interop_vector/ordered.rs"]
+mod ordered;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,10 +52,11 @@ use common::sql::OriginPgwire;
 /// The collection must be pre-created on Origin because the sync path writes
 /// directly to the HNSW index via `VectorOp::Insert`, which calls
 /// `get_or_create_vector_index`. The DDL establishes the schema so that
-/// vector_distance queries work.
+/// vector_distance queries work. Origin's vector engine requires
+/// `vector_field` and `dim`.
 const CREATE_ORIGIN: &str = "CREATE COLLECTION vec_sync_test \
-    FIELDS (id TEXT, embedding VECTOR(3)) \
-    WITH (engine='vector', m=8, ef_construction=50)";
+    (id STRING PRIMARY KEY, embedding VECTOR(3)) \
+    WITH (engine='vector', vector_field='embedding', dim=3, m=8, ef_construction=50)";
 
 // NOTE: The Lite vector engine auto-creates collections on first `vector_insert`.
 // No explicit DDL is required on the Lite side.

@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! WHERE-predicate evaluation for MATCH executor: plain node equality, numeric
-//! and lexicographic comparison, `NOT EXISTS` sub-pattern, plus CRDT
-//! sub-field hydration (`WHERE a.field <op> 'literal'`).
+//! WHERE-predicate evaluation for the MATCH executor:
+//!
+//! - node-id comparison, as text bytes;
+//! - property comparison through `Value::sql_order`, over the CRDT document
+//!   bound to the node (`WHERE a.field <op> 'literal'`);
+//! - the `NOT EXISTS` sub-pattern.
+
+use std::cmp::Ordering;
 
 use nodedb_graph::CsrIndex;
 use nodedb_types::SurrogateBitmap;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
-use crate::query::document_ops::reads::loro_value_to_ndb_value;
+use crate::nodedb::convert::loro_value_to_value;
 
 use super::ast::{ComparisonOp, WherePredicate};
 use super::executor::{BindingRow, HydrationCtx, execute_clause};
@@ -38,100 +43,62 @@ fn hydrate_field(
         None => return Ok(None),
     };
 
-    let crdt = ctx.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let loro_val = match crdt.read(ctx.collection, node_id) {
+    let loro_val = match ctx.crdt.read(ctx.collection, node_id) {
         Some(v) => v,
         None => return Ok(None),
     };
-    drop(crdt);
 
-    let ndb_val = loro_value_to_ndb_value(&loro_val);
+    let ndb_val = loro_value_to_value(&loro_val)?;
     match ndb_val {
         Value::Object(mut map) => Ok(map.remove(field)),
         _ => Ok(None),
     }
 }
 
-/// Compare a hydrated `Value` against a string literal using a `ComparisonOp`.
+/// Compare a hydrated `Value` against a WHERE literal using a `ComparisonOp`.
+///
+/// The literal is typed as a WHERE literal is. The pair compares through
+/// `Value::sql_order`: numbers of any kind by value, instants by time, two
+/// strings as bytes. A NULL or an incomparable pair is unknown, so no
+/// comparison holds, its negation included.
 fn compare_value(val: &Value, op: &ComparisonOp, rhs: &str) -> bool {
-    match val {
-        Value::Integer(n) => {
-            if let Ok(b) = rhs.parse::<i64>() {
-                return match op {
-                    ComparisonOp::Eq => *n == b,
-                    ComparisonOp::Neq => *n != b,
-                    ComparisonOp::Lt => *n < b,
-                    ComparisonOp::Lte => *n <= b,
-                    ComparisonOp::Gt => *n > b,
-                    ComparisonOp::Gte => *n >= b,
-                };
-            }
-            if let Ok(b) = rhs.parse::<f64>() {
-                let a = *n as f64;
-                return match op {
-                    ComparisonOp::Eq => (a - b).abs() < f64::EPSILON,
-                    ComparisonOp::Neq => (a - b).abs() >= f64::EPSILON,
-                    ComparisonOp::Lt => a < b,
-                    ComparisonOp::Lte => a <= b,
-                    ComparisonOp::Gt => a > b,
-                    ComparisonOp::Gte => a >= b,
-                };
-            }
-            false
-        }
-        Value::Float(a) => {
-            if let Ok(b) = rhs.parse::<f64>() {
-                return match op {
-                    ComparisonOp::Eq => (a - b).abs() < f64::EPSILON,
-                    ComparisonOp::Neq => (a - b).abs() >= f64::EPSILON,
-                    ComparisonOp::Lt => a < &b,
-                    ComparisonOp::Lte => a <= &b,
-                    ComparisonOp::Gt => a > &b,
-                    ComparisonOp::Gte => a >= &b,
-                };
-            }
-            false
-        }
-        Value::String(s) => match op {
-            ComparisonOp::Eq => s == rhs,
-            ComparisonOp::Neq => s != rhs,
-            ComparisonOp::Lt => s.as_str() < rhs,
-            ComparisonOp::Lte => s.as_str() <= rhs,
-            ComparisonOp::Gt => s.as_str() > rhs,
-            ComparisonOp::Gte => s.as_str() >= rhs,
-        },
-        Value::Bool(b) => {
-            let rhs_bool = rhs == "true";
-            match op {
-                ComparisonOp::Eq => *b == rhs_bool,
-                ComparisonOp::Neq => *b != rhs_bool,
-                _ => false,
-            }
-        }
-        _ => false,
+    let expected = coerce_literal(rhs);
+    val.sql_order(&expected)
+        .is_some_and(|order| op_holds(op, order))
+}
+
+/// The typed value of a raw WHERE literal. The parser stores the literal
+/// as a bare string, so `"25"` compares as the integer `25` against an
+/// integer field. The ladder is integer, float, bool, else text.
+fn coerce_literal(rhs: &str) -> Value {
+    if let Ok(i) = rhs.parse::<i64>() {
+        Value::Integer(i)
+    } else if let Ok(f) = rhs.parse::<f64>() {
+        Value::Float(f)
+    } else if let Ok(b) = rhs.parse::<bool>() {
+        Value::Bool(b)
+    } else {
+        Value::String(rhs.to_string())
     }
 }
 
-/// Compare a bound node-id string against a literal using a `ComparisonOp`,
-/// preferring numeric comparison when both sides parse as `f64`.
+/// Compare a bound node-id string against a literal using a `ComparisonOp`.
+///
+/// A node id and the literal are both text, so they compare as bytes under
+/// `Value::sql_order`. Neither side reads as a number.
 fn compare_bound_string(bound: &str, op: &ComparisonOp, rhs: &str) -> bool {
-    if let (Ok(a), Ok(b)) = (bound.parse::<f64>(), rhs.parse::<f64>()) {
-        return match op {
-            ComparisonOp::Eq => (a - b).abs() < f64::EPSILON,
-            ComparisonOp::Neq => (a - b).abs() >= f64::EPSILON,
-            ComparisonOp::Lt => a < b,
-            ComparisonOp::Lte => a <= b,
-            ComparisonOp::Gt => a > b,
-            ComparisonOp::Gte => a >= b,
-        };
-    }
+    op_holds(op, bound.as_bytes().cmp(rhs.as_bytes()))
+}
+
+/// Whether `op` holds for two operands in `order`.
+fn op_holds(op: &ComparisonOp, order: Ordering) -> bool {
     match op {
-        ComparisonOp::Eq => bound == rhs,
-        ComparisonOp::Neq => bound != rhs,
-        ComparisonOp::Lt => bound < rhs,
-        ComparisonOp::Lte => bound <= rhs,
-        ComparisonOp::Gt => bound > rhs,
-        ComparisonOp::Gte => bound >= rhs,
+        ComparisonOp::Eq => order == Ordering::Equal,
+        ComparisonOp::Neq => order != Ordering::Equal,
+        ComparisonOp::Lt => order == Ordering::Less,
+        ComparisonOp::Lte => order != Ordering::Greater,
+        ComparisonOp::Gt => order == Ordering::Greater,
+        ComparisonOp::Gte => order != Ordering::Less,
     }
 }
 
@@ -198,5 +165,98 @@ pub(super) fn apply_predicate(
                     .is_empty()
             })
             .collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_null_property_fails_every_comparison() {
+        for op in [
+            ComparisonOp::Eq,
+            ComparisonOp::Neq,
+            ComparisonOp::Lt,
+            ComparisonOp::Lte,
+            ComparisonOp::Gt,
+            ComparisonOp::Gte,
+        ] {
+            assert!(!compare_value(&Value::Null, &op, "5"), "{op:?}");
+        }
+        assert!(compare_value(&Value::Integer(12), &ComparisonOp::Gt, "5"));
+        assert!(compare_value(
+            &Value::Float(12.5),
+            &ComparisonOp::Eq,
+            "12.5"
+        ));
+        assert!(compare_value(&Value::Integer(5), &ComparisonOp::Neq, "4"));
+        assert!(compare_value(
+            &Value::String("bob".into()),
+            &ComparisonOp::Eq,
+            "bob"
+        ));
+    }
+
+    const ALL_OPS: [ComparisonOp; 6] = [
+        ComparisonOp::Eq,
+        ComparisonOp::Neq,
+        ComparisonOp::Lt,
+        ComparisonOp::Lte,
+        ComparisonOp::Gt,
+        ComparisonOp::Gte,
+    ];
+
+    /// An incomparable pair is NULL under `Value::sql_order`, so it holds
+    /// under no operator, its negation included. A bool is not a number,
+    /// and text that does not read as a number does not compare to one.
+    #[test]
+    fn an_incomparable_property_holds_under_no_operator() {
+        let cases = [
+            (Value::String("abc".into()), "5"),
+            (Value::Bool(true), "1"),
+            (Value::Integer(1), "true"),
+            (Value::Array(vec![Value::Integer(1)]), "1"),
+        ];
+        for (stored, literal) in cases {
+            for op in ALL_OPS {
+                assert!(
+                    !compare_value(&stored, &op, literal),
+                    "{stored:?} {op:?} {literal}"
+                );
+            }
+        }
+    }
+
+    /// Text against a number reads as that number.
+    #[test]
+    fn numeric_text_property_compares_as_a_number() {
+        let stored = Value::String("10".into());
+        assert!(compare_value(&stored, &ComparisonOp::Eq, "10"));
+        assert!(compare_value(&stored, &ComparisonOp::Gt, "9"));
+        assert!(!compare_value(&stored, &ComparisonOp::Lt, "9"));
+    }
+
+    /// Two strings compare as bytes, and a bool property matches a bool
+    /// literal.
+    #[test]
+    fn text_compares_as_bytes_and_bools_match_bools() {
+        let stored = Value::String("apple".into());
+        assert!(compare_value(&stored, &ComparisonOp::Lt, "banana"));
+        assert!(compare_value(&Value::Bool(true), &ComparisonOp::Eq, "true"));
+        assert!(compare_value(
+            &Value::Bool(true),
+            &ComparisonOp::Neq,
+            "false"
+        ));
+    }
+
+    /// Node ids are text, so they compare as bytes: `"10"` sorts before
+    /// `"9"`.
+    #[test]
+    fn node_ids_compare_as_bytes() {
+        assert!(compare_bound_string("10", &ComparisonOp::Lt, "9"));
+        assert!(!compare_bound_string("1.0", &ComparisonOp::Eq, "1"));
+        assert!(compare_bound_string("u1", &ComparisonOp::Eq, "u1"));
     }
 }

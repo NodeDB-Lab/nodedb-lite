@@ -1,21 +1,30 @@
-//! Compensation handling for rejected sync deltas.
+//! Compensation handling for rejected sync writes.
 //!
 //! When Origin rejects a delta (UNIQUE violation, RLS, rate limit), the
 //! edge receives a `DeltaRejectMsg` with a `CompensationHint`. This module
 //! rolls back the optimistic local state and notifies the application.
+//!
+//! When Origin refuses an engine write for good, for example on a missing
+//! grant, Lite retires the queued write and notifies the application here.
 
 use std::sync::{Arc, Mutex};
 
 use nodedb_types::sync::compensation::CompensationHint;
+use nodedb_types::sync::wire::EngineKind;
 
-/// Event delivered to the application when a delta is rejected.
+/// Event delivered to the application when a sync write is rejected.
 #[derive(Debug, Clone)]
 pub struct CompensationEvent {
-    /// Mutation ID that was rejected.
+    /// The engine stream the write travelled on. `EngineKind::Crdt` for a
+    /// CRDT delta.
+    pub engine: EngineKind,
+    /// The rejected write: a delta's mutation ID, or the batch ID of an
+    /// engine write. Each engine numbers its own writes.
     pub mutation_id: u64,
     /// Collection the rejected operation targeted.
     pub collection: String,
-    /// Document ID affected.
+    /// Document ID affected. Empty when the write names no single document,
+    /// as a columnar or timeseries batch does.
     pub document_id: String,
     /// Why it was rejected.
     pub hint: CompensationHint,
@@ -114,6 +123,7 @@ mod tests {
 
     fn make_event(mutation_id: u64) -> CompensationEvent {
         CompensationEvent {
+            engine: EngineKind::Crdt,
             mutation_id,
             collection: "users".into(),
             document_id: "u1".into(),

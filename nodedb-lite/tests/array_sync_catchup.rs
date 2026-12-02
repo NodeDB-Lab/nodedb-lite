@@ -57,6 +57,8 @@ async fn first_connect_requires_catchup() {
         Hlc::ZERO.to_bytes(),
         "first connect request must start from HLC::ZERO"
     );
+    let req2 = harness.catchup.build_request("fresh");
+    assert!(req2.request_id > req.request_id);
 }
 
 /// After `record_reject_retention_floor`, the array is flagged as needing
@@ -223,4 +225,107 @@ async fn catchup_last_seen_persists_across_reload() {
             "last_seen_hlc must survive storage restart"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catchup_tracker_pairs_exact_request_id_and_ignores_none_lag_recovery() {
+    let harness = common::SyncHarness::new_in_memory().await;
+    harness.create_array("a").await;
+    harness
+        .catchup
+        .record("a", common::hlc1(100))
+        .await
+        .expect("record");
+
+    let req1 = harness.catchup.build_request("a");
+    harness
+        .catchup
+        .catchup_sent("a", req1.request_id)
+        .expect("catchup_sent 1");
+    harness.catchup.hold_mark("a").expect("hold");
+    let req2 = harness.catchup.build_request("a");
+    harness
+        .catchup
+        .catchup_sent("a", req2.request_id)
+        .expect("catchup_sent 2");
+    assert!(req2.request_id > req1.request_id);
+
+    // Origin lag recovery (None) releases neither the hold nor req1/req2.
+    assert!(
+        !harness
+            .catchup
+            .complete_catchup("a", common::hlc1(500), None)
+            .await
+            .expect("complete None")
+    );
+    assert_eq!(harness.catchup.last_seen("a"), common::hlc1(100));
+
+    // Completing req2 out of order releases the hold and advances to 500.
+    assert!(
+        harness
+            .catchup
+            .complete_catchup("a", common::hlc1(500), Some(req2.request_id))
+            .await
+            .expect("complete req2")
+    );
+    assert_eq!(harness.catchup.last_seen("a"), common::hlc1(500));
+
+    // A hold set after req2 stays when late req1 completes.
+    harness.catchup.hold_mark("a").expect("hold after req2");
+    assert!(
+        !harness
+            .catchup
+            .complete_catchup("a", common::hlc1(900), Some(req1.request_id))
+            .await
+            .expect("complete req1")
+    );
+    assert_eq!(harness.catchup.last_seen("a"), common::hlc1(500));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catchup_tracker_refusal_pairs_request_id_and_preserves_unrelated_holds() {
+    let harness = common::SyncHarness::new_in_memory().await;
+    harness.create_array("a").await;
+    harness.create_array("b").await;
+    harness.catchup.hold_mark("a").expect("hold a");
+    harness.catchup.hold_mark("b").expect("hold b");
+
+    let req_a = harness.catchup.build_request("a");
+    let req_b = harness.catchup.build_request("b");
+    harness
+        .catchup
+        .catchup_sent("a", req_a.request_id)
+        .expect("catchup_sent a");
+    harness
+        .catchup
+        .catchup_sent("b", req_b.request_id)
+        .expect("catchup_sent b");
+
+    // Refusal with None does not release or end b's active catchup.
+    harness
+        .catchup
+        .refuse_catchup("a", None)
+        .expect("refuse None");
+    assert!(
+        harness
+            .catchup
+            .complete_catchup("b", common::hlc1(300), Some(req_b.request_id))
+            .await
+            .expect("complete b")
+    );
+    assert_eq!(harness.catchup.last_seen("b"), common::hlc1(300));
+
+    // Refusal with Some(req_a.request_id) ends req_a and keeps "a" held.
+    harness
+        .catchup
+        .refuse_catchup("a", Some(req_a.request_id))
+        .expect("refuse req_a");
+    assert!(
+        !harness
+            .catchup
+            .complete_catchup("a", common::hlc1(900), Some(req_a.request_id))
+            .await
+            .expect("complete req_a after refusal")
+    );
+    assert_eq!(harness.catchup.last_seen("a"), Hlc::ZERO);
 }

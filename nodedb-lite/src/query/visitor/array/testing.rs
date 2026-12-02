@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use nodedb_sql::types_array::{
-    ArrayAttrAst, ArrayAttrType, ArrayDimAst, ArrayDimType, ArrayDomainBound,
+    ArrayAttrAst, ArrayAttrMetaAst, ArrayAttrType, ArrayDimAst, ArrayDimType, ArrayDomainBound,
 };
 
 use crate::PagedbStorageMem;
@@ -83,5 +83,28 @@ pub(super) fn attr1_ast() -> Vec<ArrayAttrAst> {
         name: "v".to_string(),
         dtype: ArrayAttrType::Int64,
         nullable: false,
+        meta: ArrayAttrMetaAst::default(),
     }]
+}
+
+/// `CreateArrayVisitArgs` for a Hilbert-ordered array with no georef and
+/// no retention policy.
+pub(super) fn create_args<'a>(
+    name: &'a str,
+    dims: &'a [ArrayDimAst],
+    attrs: &'a [ArrayAttrAst],
+    tile_extents: &'a [i64],
+) -> nodedb_sql::CreateArrayVisitArgs<'a> {
+    nodedb_sql::CreateArrayVisitArgs {
+        name,
+        dims,
+        attrs,
+        tile_extents,
+        cell_order: nodedb_sql::types_array::ArrayCellOrderAst::Hilbert,
+        tile_order: nodedb_sql::types_array::ArrayTileOrderAst::Hilbert,
+        georef: None,
+        prefix_bits: 0,
+        audit_retain_ms: None,
+        minimum_audit_retain_ms: None,
+    }
 }

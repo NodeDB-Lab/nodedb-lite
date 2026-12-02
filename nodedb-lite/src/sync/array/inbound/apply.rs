@@ -7,6 +7,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use nodedb_array::error::ArrayError;
+use nodedb_array::schema::ArraySchema;
 use nodedb_array::sync::apply::ApplyEngine;
 use nodedb_array::sync::hlc::Hlc;
 use nodedb_array::sync::op::ArrayOp;
@@ -148,6 +149,21 @@ impl<S: StorageEngine> LiteApplyEngine<S> {
 impl<S: StorageEngine> ApplyEngine for &LiteApplyEngine<S> {
     fn schema_hlc(&self, array: &str) -> nodedb_array::error::ArrayResult<Option<Hlc>> {
         Ok(self.schemas.schema_hlc(array))
+    }
+
+    /// The schema the engine stores `array`'s cells by. A put whose attrs
+    /// do not match it is rejected before it reaches the engine.
+    fn array_schema(&self, array: &str) -> nodedb_array::error::ArrayResult<Option<ArraySchema>> {
+        let array_state = Arc::clone(&self.array_state);
+        let array = array.to_owned();
+        Ok(block(async move {
+            array_state
+                .lock()
+                .await
+                .arrays
+                .get(&array)
+                .map(|state| state.schema.clone())
+        }))
     }
 
     fn already_seen(&self, array: &str, hlc: Hlc) -> nodedb_array::error::ArrayResult<bool> {

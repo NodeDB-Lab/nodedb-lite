@@ -1,22 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::super::is_strict;
-use super::super::reads::{
-    loro_value_to_ndb_value, msgpack_bytes_to_crdt_fields, ndb_value_to_loro,
-};
-use super::super::write_helpers::affected;
-use super::super::write_helpers::{decode_strict_fields, fields_to_values, strict_schema};
-use super::UpdateValue;
+
+use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
-use crate::query::assignments::{coerce_to_columns, resolve_updates_with_excluded, row_object};
+use crate::query::document_ops::unit::{self, DocumentMutation, DocumentWriteOptions};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::text_index::{reindex_documents, reindex_strict_rows};
 use crate::storage::engine::StorageEngine;
 use nodedb_types::result::QueryResult;
-use nodedb_types::value::Value;
-use std::collections::HashMap;
 
-/// Upsert: insert or update. When `on_conflict_updates` is non-empty, applies
-/// those assignments on conflict instead of merging the new value.
+use super::UpdateValue;
+
+/// Resolve insert/update conflicts inside the statement's private candidate.
 pub async fn upsert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -37,116 +30,200 @@ pub async fn upsert<S: StorageEngine>(
 
 pub(crate) async fn upsert_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
-    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
+    permit: Option<&TextMutationPermit>,
     collection: &str,
     document_id: &str,
     value_bytes: &[u8],
     on_conflict_updates: &[(String, UpdateValue)],
 ) -> Result<QueryResult, LiteError> {
-    if let Some(permit) = permit {
-        return upsert_admitted(
-            engine,
-            permit,
-            collection,
-            document_id,
-            value_bytes,
-            on_conflict_updates,
-        )
-        .await;
-    }
-    let guard = engine.fts_state.admit_mutation().await;
-    let result = upsert_admitted(
+    unit::execute_coordinated(
         engine,
-        guard.permit(),
+        permit,
         collection,
-        document_id,
-        value_bytes,
-        on_conflict_updates,
+        vec![DocumentMutation::Upsert {
+            id: document_id.to_owned().into(),
+            body: value_bytes.to_vec(),
+            on_conflict_updates: on_conflict_updates.to_vec(),
+            valid_time: Default::default(),
+        }],
+        DocumentWriteOptions::local("UPSERT"),
     )
-    .await;
-    guard.finish(result)
+    .await
 }
 
-pub(crate) async fn upsert_admitted<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    permit: &crate::engine::fts::coordinator::TextMutationPermit,
-    collection: &str,
-    document_id: &str,
-    value_bytes: &[u8],
-    on_conflict_updates: &[(String, UpdateValue)],
-) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
-    if is_strict(engine, collection) {
-        let pk = Value::String(document_id.to_string());
-        let schema = strict_schema(engine, collection)?;
-        match engine.strict.get(collection, &pk).await? {
-            Some(row) if !on_conflict_updates.is_empty() => {
-                // Each assignment reads the stored row, with `EXCLUDED.col`
-                // bound to the incoming row.
-                let incoming: HashMap<String, Value> =
-                    decode_strict_fields(value_bytes)?.into_iter().collect();
-                let resolved = resolve_updates_with_excluded(
-                    on_conflict_updates,
-                    &row_object(&schema.columns, &row),
-                    &Value::Object(incoming),
-                )?;
-                let field_updates = coerce_to_columns(resolved, &schema.columns)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodedb_types::Value;
+    use nodedb_types::columnar::{ColumnDef, ColumnType, StrictSchema};
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn physical_strict_merge_preserves_omitted_defaults_and_insert_materializes_them() {
+        let engine = crate::query::engine::test_engine().await;
+        let schema = StrictSchema::new(vec![
+            ColumnDef::required("key", ColumnType::Int64).with_primary_key(),
+            ColumnDef::required("body", ColumnType::String),
+            ColumnDef::nullable("n", ColumnType::Int64).with_default("9"),
+        ])
+        .expect("schema");
+        engine
+            .strict
+            .create_collection("typed", schema)
+            .await
+            .expect("create");
+        engine
+            .strict
+            .insert(
+                crate::engine::fts::ordinal_admission::OrdinalAdmission::for_tests(),
+                "typed",
+                &[
+                    Value::Integer(1),
+                    Value::String("alpha".into()),
+                    Value::Integer(2),
+                ],
+            )
+            .await
+            .expect("stored row");
+        for key in [1, 2] {
+            let payload = zerompk::to_msgpack_vec(&Value::Object(HashMap::from([
+                ("key".into(), Value::Integer(key)),
+                ("body".into(), Value::String("beta".into())),
+            ])))
+            .expect("payload");
+            upsert(&engine, "typed", &key.to_string(), &payload, &[])
+                .await
+                .expect("physical upsert");
+        }
+        for (key, n) in [(1, 2), (2, 9)] {
+            assert_eq!(
                 engine
                     .strict
-                    .update(collection, &pk, &field_updates)
-                    .await?;
-            }
-            Some(_) => {
-                let updates: HashMap<String, Value> =
-                    decode_strict_fields(value_bytes)?.into_iter().collect();
-                engine.strict.update(collection, &pk, &updates).await?;
-            }
-            None => {
-                let fields = decode_strict_fields(value_bytes)?;
-                let values = fields_to_values(&fields, &schema.columns);
-                engine.strict.insert(collection, &values).await?;
-            }
+                    .get("typed", &Value::Integer(key))
+                    .await
+                    .expect("read"),
+                Some(vec![
+                    Value::Integer(key),
+                    Value::String("beta".into()),
+                    Value::Integer(n)
+                ])
+            );
         }
-        reindex_strict_rows(engine, collection, &[pk]).await?;
-    } else {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let stored = if on_conflict_updates.is_empty() {
-            None
-        } else {
-            crdt.read(collection, document_id)
-        };
-        match stored {
-            Some(stored) => {
-                // Each assignment reads the stored row, with `EXCLUDED.col`
-                // bound to the incoming row. Unassigned fields keep their values.
-                let incoming: HashMap<String, Value> =
-                    decode_strict_fields(value_bytes)?.into_iter().collect();
-                let resolved = resolve_updates_with_excluded(
-                    on_conflict_updates,
-                    &loro_value_to_ndb_value(&stored),
-                    &Value::Object(incoming),
-                )?;
-                let assigned: Vec<(String, loro::LoroValue)> = resolved
-                    .into_iter()
-                    .map(|(k, v)| (k, ndb_value_to_loro(v)))
-                    .collect();
-                let fields: Vec<(&str, loro::LoroValue)> = assigned
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect();
-                crdt.set_fields(collection, document_id, &fields)?;
-            }
-            None => {
-                let crdt_fields = msgpack_bytes_to_crdt_fields(value_bytes)?;
-                let loro_fields: Vec<(&str, loro::LoroValue)> = crdt_fields
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect();
-                crdt.upsert(collection, document_id, &loro_fields)?;
-            }
-        }
-        drop(crdt);
-        reindex_documents(engine, collection, [document_id])?;
     }
-    Ok(affected(1, "UPSERT"))
+
+    #[tokio::test]
+    async fn physical_strict_upsert_binds_omitted_primary_keys_to_document_identity() {
+        let engine = crate::query::engine::test_engine().await;
+        for (collection, key_column) in [
+            (
+                "integers",
+                ColumnDef::required("key", ColumnType::Int64).with_primary_key(),
+            ),
+            (
+                "uuids",
+                ColumnDef::required("key", ColumnType::Uuid)
+                    .with_primary_key()
+                    .with_default("UUID_V7"),
+            ),
+        ] {
+            let schema = StrictSchema::new(vec![
+                key_column,
+                ColumnDef::required("body", ColumnType::String),
+            ])
+            .expect("schema");
+            engine
+                .strict
+                .create_collection(collection, schema)
+                .await
+                .expect("create");
+        }
+        let payload = |body: &str| {
+            zerompk::to_msgpack_vec(&Value::Object(HashMap::from([(
+                "body".into(),
+                Value::String(body.into()),
+            )])))
+            .expect("payload")
+        };
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        for (collection, document_id, key) in [
+            ("integers", "7", Value::Integer(7)),
+            ("uuids", uuid, Value::Uuid(uuid.into())),
+        ] {
+            upsert(&engine, collection, document_id, &payload("alpha"), &[])
+                .await
+                .expect("insert omitted primary key");
+            upsert(&engine, collection, document_id, &payload("beta"), &[])
+                .await
+                .expect("merge omitted primary key");
+            assert_eq!(
+                engine.strict.get(collection, &key).await.expect("read"),
+                Some(vec![key.clone(), Value::String("beta".into())])
+            );
+            let updates = vec![
+                (
+                    "key".into(),
+                    UpdateValue::Expr(nodedb_query::expr::SqlExpr::ExcludedColumn("key".into())),
+                ),
+                (
+                    "body".into(),
+                    UpdateValue::Expr(nodedb_query::expr::SqlExpr::ExcludedColumn("body".into())),
+                ),
+            ];
+            upsert(
+                &engine,
+                collection,
+                document_id,
+                &payload("gamma"),
+                &updates,
+            )
+            .await
+            .expect("excluded omitted primary key");
+            assert_eq!(
+                engine.strict.get(collection, &key).await.expect("read"),
+                Some(vec![key.clone(), Value::String("gamma".into())])
+            );
+            assert_eq!(
+                engine
+                    .strict
+                    .list_rows(collection)
+                    .await
+                    .expect("rows")
+                    .len(),
+                1
+            );
+            let mismatched = match &key {
+                Value::Integer(_) => Value::Integer(8),
+                _ => Value::Uuid("550e8400-e29b-41d4-a716-446655440001".into()),
+            };
+            let bad_payload = zerompk::to_msgpack_vec(&Value::Object(HashMap::from([
+                ("key".into(), mismatched.clone()),
+                ("body".into(), Value::String("refused".into())),
+            ])))
+            .expect("mismatched payload");
+            let error = upsert(&engine, collection, document_id, &bad_payload, &[])
+                .await
+                .expect_err("identity mismatch");
+            assert!(
+                matches!(error, LiteError::BadRequest { ref detail }
+                if detail == "payload primary-key column 'key' differs from the strict target"),
+                "{error:?}"
+            );
+            assert_eq!(
+                engine
+                    .strict
+                    .get(collection, &key)
+                    .await
+                    .expect("unchanged row"),
+                Some(vec![key, Value::String("gamma".into())])
+            );
+            assert!(
+                engine
+                    .strict
+                    .get(collection, &mismatched)
+                    .await
+                    .expect("other identity")
+                    .is_none()
+            );
+        }
+    }
 }

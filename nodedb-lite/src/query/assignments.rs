@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 
+use nodedb_crs::CrsContext;
 use nodedb_physical::physical_plan::document::types::UpdateValue;
 use nodedb_sql::types_expr::SqlExpr;
 use nodedb_types::columnar::ColumnDef;
@@ -99,8 +100,9 @@ pub(crate) fn has_expr(updates: &[(String, UpdateValue)]) -> bool {
 pub(crate) fn resolve_updates(
     updates: &[(String, UpdateValue)],
     current_row: &Value,
+    crs: &CrsContext<'_>,
 ) -> Result<HashMap<String, Value>, LiteError> {
-    resolve(updates, current_row, None)
+    resolve(updates, current_row, None, crs)
 }
 
 /// [`resolve_updates`] with `EXCLUDED.col` bound to `excluded`, the row an
@@ -109,14 +111,16 @@ pub(crate) fn resolve_updates_with_excluded(
     updates: &[(String, UpdateValue)],
     current_row: &Value,
     excluded: &Value,
+    crs: &CrsContext<'_>,
 ) -> Result<HashMap<String, Value>, LiteError> {
-    resolve(updates, current_row, Some(excluded))
+    resolve(updates, current_row, Some(excluded), crs)
 }
 
 fn resolve(
     updates: &[(String, UpdateValue)],
     current_row: &Value,
     excluded: Option<&Value>,
+    crs: &CrsContext<'_>,
 ) -> Result<HashMap<String, Value>, LiteError> {
     let mut resolved = HashMap::with_capacity(updates.len());
     for (field, update) in updates {
@@ -127,8 +131,8 @@ fn resolve(
                 })?
             }
             UpdateValue::Expr(expr) => match excluded {
-                Some(excluded) => expr.eval_with_excluded(current_row, excluded)?,
-                None => expr.eval(current_row)?,
+                Some(excluded) => expr.eval_with_excluded(current_row, excluded, crs)?,
+                None => expr.eval(current_row, crs)?,
             },
         };
         resolved.insert(field.clone(), value);
@@ -222,8 +226,12 @@ mod tests {
                 right: Box::new(QExpr::Literal(Value::Integer(1))),
             }),
         )];
-        let resolved =
-            resolve_updates(&updates, &row(&[("n", Value::Integer(4))])).expect("resolve n + 1");
+        let resolved = resolve_updates(
+            &updates,
+            &row(&[("n", Value::Integer(4))]),
+            &CrsContext::builtin_only(),
+        )
+        .expect("resolve n + 1");
         assert_eq!(resolved.get("n"), Some(&Value::Integer(5)));
     }
 
@@ -234,7 +242,8 @@ mod tests {
             ("b".to_string(), UpdateValue::Expr(column("a"))),
         ];
         let current = row(&[("a", Value::Integer(1)), ("b", Value::Integer(2))]);
-        let resolved = resolve_updates(&updates, &current).expect("resolve swap");
+        let resolved =
+            resolve_updates(&updates, &current, &CrsContext::builtin_only()).expect("resolve swap");
         assert_eq!(resolved.get("a"), Some(&Value::Integer(2)));
         assert_eq!(resolved.get("b"), Some(&Value::Integer(1)));
     }
@@ -242,7 +251,8 @@ mod tests {
     #[test]
     fn undecodable_literal_names_its_field() {
         let updates = vec![("n".to_string(), UpdateValue::Literal(vec![0xC1]))];
-        let err = resolve_updates(&updates, &row(&[])).expect_err("0xC1 is never valid msgpack");
+        let err = resolve_updates(&updates, &row(&[]), &CrsContext::builtin_only())
+            .expect_err("0xC1 is never valid msgpack");
         assert!(err.to_string().contains("'n'"), "{err}");
     }
 
@@ -256,7 +266,8 @@ mod tests {
                 right: Box::new(column("d")),
             }),
         )];
-        assert!(resolve_updates(&updates, &row(&[("d", Value::Integer(0))])).is_err());
+        let current = row(&[("d", Value::Integer(0))]);
+        assert!(resolve_updates(&updates, &current, &CrsContext::builtin_only()).is_err());
     }
 
     #[test]

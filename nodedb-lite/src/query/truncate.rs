@@ -26,38 +26,32 @@ pub(crate) fn truncated() -> QueryResult {
     }
 }
 
-/// Apply `RESTART IDENTITY`: every sequence named `<collection>_<field>_seq`
-/// restarts at its start value. A no-op when `restart_identity` is false.
-pub(crate) fn restart_identity<S: StorageEngine>(
+/// Apply `RESTART IDENTITY` for a truncate under `permit`: every sequence
+/// named `<collection>_<field>_seq` restarts at its start value. A no-op
+/// when `restart` is false.
+///
+/// Inside a transaction block the restart waits for the block's COMMIT, as
+/// Origin's does. A ROLLBACK then leaves every sequence where it was.
+pub(crate) fn restart_identity_under<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
+    permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
     collection: &str,
-    restart_identity: bool,
-) {
-    if restart_identity {
-        engine.sequences.restart_collection_sequences(collection);
-    }
-}
-
-/// Empty every R-tree entry `collection` owns. Each removed entry is staged
-/// as a delete on the spatial outbound queue, the path `SpatialOp::Delete`
-/// takes, so Origin drops the same entries.
-pub(crate) fn clear_spatial<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
+    restart: bool,
 ) -> Result<(), LiteError> {
-    let removed = engine
-        .spatial
-        .lock()
-        .map_err(|_| LiteError::LockPoisoned)?
-        .truncate_collection(collection);
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(q) = &engine.spatial_outbound {
-        for (field, doc_id) in &removed {
-            q.stage_delete(collection, field, doc_id);
-        }
+    if !restart {
+        return Ok(());
     }
-    #[cfg(target_arch = "wasm32")]
-    drop(removed);
+    if let Some(block) = permit.and_then(|permit| engine.txn_blocks.block_for(permit)) {
+        block.state()?.mark_truncated(
+            collection,
+            crate::query::txn::truncate::marker::TruncateMarker {
+                restart_identity: true,
+                ..Default::default()
+            },
+        );
+        return Ok(());
+    }
+    engine.sequences.restart_collection_sequences(collection);
     Ok(())
 }
 
@@ -67,26 +61,32 @@ const ARRAY_REFUSAL: &str = "TRUNCATE is not supported on the array engine: \
      use DROP ARRAY <name> to remove the array, or \
      DELETE FROM ARRAY <name> WHERE COORDS IN (...) to remove cells";
 
-/// Clear `collection` through the engine `engine_type` names. Exhaustive
-/// over `EngineType`: a new engine is a compile error here.
+/// Clear `collection` through the engine `engine_type` names, outside any
+/// transaction block. `mode` applies to a columnar or spatial collection.
+/// Exhaustive over `EngineType`: a new engine is a compile error here.
 pub(crate) async fn truncate_engine_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,
     collection: &str,
     engine_type: EngineType,
+    mode: crate::engine::columnar::TruncateMode,
 ) -> Result<QueryResult, LiteError> {
     match engine_type {
         EngineType::DocumentSchemaless | EngineType::DocumentStrict => {
             document_ops::writes::truncate_coordinated(engine, permit, collection).await
         }
         // Records a delete of every key for the sync push to Origin.
-        EngineType::KeyValue => kv_ops::sync_capture::truncate_recorded(engine, collection).await,
+        EngineType::KeyValue => {
+            kv_ops::sync_capture::truncate_recorded(engine, permit, collection).await
+        }
         // Lite keeps spatial rows in the columnar engine under the spatial
         // profile; the columnar clear also empties the R-tree entries.
         EngineType::Columnar | EngineType::Spatial => {
-            columnar_ops::writes::truncate_coordinated(engine, permit, collection).await
+            columnar_ops::writes::truncate_coordinated(engine, permit, collection, mode).await
         }
-        EngineType::Timeseries => timeseries_ops::truncate::truncate(engine, collection).await,
+        EngineType::Timeseries => {
+            timeseries_ops::truncate::truncate_coordinated(engine, permit, collection).await
+        }
         EngineType::Array => Err(LiteError::Unsupported {
             detail: ARRAY_REFUSAL.into(),
         }),
@@ -128,19 +128,25 @@ mod tests {
         engine.sequences.nextval("t_id_seq").expect("nextval");
         engine.sequences.nextval("t_id_seq").expect("nextval");
 
-        restart_identity(&engine, "t", false);
+        restart_identity_under(&engine, None, "t", false).expect("no restart");
         assert_eq!(engine.sequences.nextval("t_id_seq").expect("nextval"), 12);
 
-        restart_identity(&engine, "t", true);
+        restart_identity_under(&engine, None, "t", true).expect("restart");
         assert_eq!(engine.sequences.nextval("t_id_seq").expect("nextval"), 10);
     }
 
     #[tokio::test]
     async fn array_engine_is_refused_naming_drop_array() {
         let engine = test_engine().await;
-        let err = truncate_engine_coordinated(&engine, None, "grid", EngineType::Array)
-            .await
-            .expect_err("array truncate is refused");
+        let err = truncate_engine_coordinated(
+            &engine,
+            None,
+            "grid",
+            EngineType::Array,
+            crate::engine::columnar::TruncateMode::Now,
+        )
+        .await
+        .expect_err("array truncate is refused");
         assert!(err.to_string().contains("DROP ARRAY"), "{err}");
     }
 }

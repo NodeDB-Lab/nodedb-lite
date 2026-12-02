@@ -1,7 +1,9 @@
 //! Inbound collection-schema registration.
 //!
 //! Materializes a collection locally from a [`CollectionDescriptor`] announced
-//! by a sync peer (opcode `0x13`, `SyncMessageType::CollectionSchema`). This is
+//! by the current Origin sync endpoint (opcode `0x13`, `SyncMessageType::CollectionSchema`).
+//! Its declared-primary-key field is authoritative. Legacy peer descriptors are unsupported.
+//! This is
 //! the receive side of collection-schema sync: it create-if-absent registers
 //! the collection with the correct engine and persists an authoritative
 //! [`CollectionMeta`] so the SQL catalog surfaces the real engine, bitemporal
@@ -13,35 +15,69 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::sync::wire::CollectionDescriptor;
 
 use crate::nodedb::collection::CollectionMeta;
+use crate::nodedb::collection::identity::{DECLARATION_RECORDED, declaration_marker_key};
 use crate::nodedb::core::NodeDbLite;
-use crate::storage::engine::StorageEngine;
+use crate::storage::engine::{StorageEngine, WriteOp};
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Create-if-absent a local collection from an inbound sync descriptor.
+    /// Materialize a local collection from an Origin [`CollectionDescriptor`],
+    /// or apply a newer compatible version of its metadata.
     ///
-    /// Idempotent: if a collection with this name already has persisted
-    /// metadata, this is a no-op (create-only — never clobber existing local
-    /// state), mirroring Origin's `PutCollectionIfAbsent`. Otherwise it
-    /// performs per-engine materialization and writes one authoritative
-    /// [`CollectionMeta`] carrying the collection-type string, field hints,
-    /// engine config JSON (for KV), the full serialized descriptor, and the
-    /// bitemporal flag.
+    /// - Absent: materializes engine state and persists [`CollectionMeta`].
+    /// - Present with `descriptor.descriptor_version <= existing.descriptor_version`:
+    ///   no-op so existing local state is never clobbered.
+    /// - Present with `descriptor.descriptor_version > existing.descriptor_version`
+    ///   and a compatible collection type: updates `fields`, `descriptor_json`,
+    ///   and `descriptor_version`, persists [`CollectionMeta`], invalidates
+    ///   `FieldRulesCache`, and updates the in-memory schema version.
     pub(crate) async fn register_collection_from_descriptor(
         &self,
         descriptor: &CollectionDescriptor,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let name = descriptor.name.as_str();
             let key = format!("collection:{name}");
 
-            // Idempotent create-only: never clobber existing local metadata.
-            if self
+            if let Some(existing_bytes) = self
                 .storage
                 .get(nodedb_types::Namespace::Meta, key.as_bytes())
                 .await?
-                .is_some()
             {
+                let mut existing: CollectionMeta = sonic_rs::from_slice(&existing_bytes)
+                    .map_err(|e| NodeDbError::serialization("json", e))?;
+                if descriptor.descriptor_version <= existing.descriptor_version {
+                    return Ok(());
+                }
+                if !collection_type_compatible(&existing, &descriptor.collection_type) {
+                    tracing::warn!(
+                        collection = %name,
+                        existing = %existing.collection_type,
+                        incoming = %descriptor.collection_type.as_str(),
+                        "ignoring incompatible collection descriptor update"
+                    );
+                    return Ok(());
+                }
+                let descriptor_json = sonic_rs::to_string(descriptor)
+                    .map_err(|e| NodeDbError::serialization("json", e))?;
+                let version = descriptor.descriptor_version.max(1);
+                existing.fields = descriptor.fields.clone();
+                existing.descriptor_json = Some(descriptor_json);
+                existing.descriptor_version = version;
+                if let CollectionType::KeyValue(cfg) = &descriptor.collection_type {
+                    existing.config_json = Some(
+                        sonic_rs::to_string(cfg)
+                            .map_err(|e| NodeDbError::serialization("json", e))?,
+                    );
+                }
+                let bytes = sonic_rs::to_vec(&existing)
+                    .map_err(|e| NodeDbError::serialization("json", e))?;
+                self.storage
+                    .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
+                    .await?;
+                self.query_engine.forget_field_rules(name)?;
+                self.query_engine.set_schema_version(name, version);
+                self.fts_state.commits.snapshots.bump_structural(name);
                 return Ok(());
             }
 
@@ -73,14 +109,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         .await?;
                     config_json = Some(
                         sonic_rs::to_string(cfg)
-                            .map_err(|e| NodeDbError::storage(e.to_string()))?,
+                            .map_err(|e| NodeDbError::serialization("json", e))?,
                     );
                 }
             }
 
-            let descriptor_json =
-                sonic_rs::to_string(descriptor).map_err(|e| NodeDbError::storage(e.to_string()))?;
+            let descriptor_json = sonic_rs::to_string(descriptor)
+                .map_err(|e| NodeDbError::serialization("json", e))?;
 
+            let version = descriptor.descriptor_version.max(1);
             let meta = CollectionMeta {
                 name: name.to_string(),
                 collection_type: descriptor.collection_type.as_str().to_string(),
@@ -90,15 +127,43 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 descriptor_json: Some(descriptor_json),
                 bitemporal: descriptor.bitemporal,
                 crdt: descriptor.crdt,
+                descriptor_version: version,
+                type_guards: Vec::new(),
             };
-            let bytes = sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::storage(e.to_string()))?;
-            self.storage
-                .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
-                .await?;
+            let bytes =
+                sonic_rs::to_vec(&meta).map_err(|e| NodeDbError::serialization("json", e))?;
+            let mut writes = vec![WriteOp::Put {
+                ns: nodedb_types::Namespace::Meta,
+                key: key.into_bytes(),
+                value: bytes,
+            }];
+            if matches!(descriptor.collection_type, CollectionType::Columnar(_)) {
+                writes.push(WriteOp::Put {
+                    ns: nodedb_types::Namespace::Meta,
+                    key: declaration_marker_key(name),
+                    value: DECLARATION_RECORDED.to_vec(),
+                });
+            }
+            self.storage.batch_write(&writes).await?;
+            self.query_engine.forget_field_rules(name)?;
+            self.query_engine.set_schema_version(name, version);
+            self.fts_state.commits.snapshots.bump_structural(name);
             Ok(())
         }
         .await;
         guard.finish(result)
+    }
+}
+
+fn collection_type_compatible(existing: &CollectionMeta, incoming: &CollectionType) -> bool {
+    match existing.collection_type.as_str() {
+        "document" | "document_schemaless" => incoming.is_schemaless(),
+        "document_strict" => incoming.is_strict(),
+        "columnar" => incoming.is_plain_columnar(),
+        "timeseries" => incoming.is_timeseries(),
+        "spatial" => incoming.is_spatial(),
+        "kv" => incoming.is_kv(),
+        _ => false,
     }
 }
 
@@ -130,8 +195,9 @@ mod tests {
             primary: PrimaryEngine::Document,
             vector_primary: None,
             partition_strategy: PartitionStrategy::default(),
-            declared_primary_key: None,
+            declared_primary_key: Vec::new(),
             descriptor_version: 1,
+            added_columns: Vec::new(),
         }
     }
 
@@ -216,6 +282,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_columnar_descriptor_accepts_local_implicit_identity_inserts() {
+        use nodedb_types::Value;
+        use nodedb_types::columnar::{ColumnarProfile, ColumnarSchema};
+
+        let db = make_db().await;
+        let mut descriptor = base_descriptor("metrics", CollectionType::columnar(), false);
+        descriptor.fields = vec![
+            ("id".into(), "TEXT".into()),
+            ("value".into(), "BIGINT".into()),
+        ];
+        db.register_collection_from_descriptor(&descriptor)
+            .await
+            .expect("descriptor");
+        // Columnar sync registers metadata before its first row materializes the schema.
+        let schema = ColumnarSchema::new(vec![
+            ColumnDef::required("id", ColumnType::String)
+                .with_primary_key()
+                .with_default("UUID_V7"),
+            ColumnDef::nullable("value", ColumnType::Int64),
+        ])
+        .expect("schema");
+        db.columnar
+            .create_collection("metrics", schema, ColumnarProfile::Plain, false)
+            .await
+            .expect("materialize");
+        db.query_engine
+            .execute_sql("INSERT INTO metrics (value) VALUES (1)")
+            .await
+            .expect("omitted identity");
+        db.query_engine
+            .execute_sql("INSERT INTO metrics (id, value) VALUES (NULL, 2)")
+            .await
+            .expect("NULL identity");
+        let rows = db.columnar.list_rows("metrics").await.expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0][0], rows[1][0]);
+        assert!(
+            rows.iter()
+                .all(|row| matches!(&row[0], Value::String(id) if !id.is_empty()))
+        );
+    }
+
+    #[tokio::test]
     async fn apply_is_idempotent_and_never_clobbers() {
         let db = make_db().await;
         let desc = base_descriptor("s", CollectionType::strict(strict_schema()), true);
@@ -233,5 +342,92 @@ mod tests {
         let meta = meta_of(&db, "s").await;
         assert_eq!(meta.collection_type, "document_strict");
         assert!(meta.bitemporal, "original meta must not be clobbered");
+    }
+
+    #[tokio::test]
+    async fn higher_descriptor_version_updates_meta_and_invalidates_field_rules_cache() {
+        use std::sync::Arc;
+
+        use nodedb_client::NodeDb;
+        use nodedb_types::Value;
+        use nodedb_types::document::Document;
+
+        let db = make_db().await;
+        let desc_v1 = base_descriptor("items", CollectionType::document(), false);
+        db.register_collection_from_descriptor(&desc_v1)
+            .await
+            .unwrap();
+
+        // Populate FieldRulesCache with v1 rules before the schema update.
+        let rules_v1 = db.query_engine.field_rules("items").await.unwrap();
+        assert!(!rules_v1.known_fields().contains("qty"));
+        assert!(rules_v1.is_empty());
+
+        // Higher descriptor_version updates meta and invalidates FieldRulesCache.
+        let mut desc_v2 = desc_v1.clone();
+        desc_v2.descriptor_version = 2;
+        desc_v2.fields = vec![
+            ("email".into(), "TEXT".into()),
+            ("qty".into(), "INT".into()),
+        ];
+        db.register_collection_from_descriptor(&desc_v2)
+            .await
+            .unwrap();
+
+        let meta_v2 = meta_of(&db, "items").await;
+        assert_eq!(meta_v2.descriptor_version, 2);
+        assert_eq!(meta_v2.fields, desc_v2.fields);
+        let decoded_v2: CollectionDescriptor =
+            sonic_rs::from_str(meta_v2.descriptor_json.as_deref().unwrap()).unwrap();
+        assert_eq!(decoded_v2, desc_v2);
+        assert_eq!(
+            db.query_engine.snapshot_schema_versions().get("items"),
+            Some(&2)
+        );
+
+        let rules_v2 = db.query_engine.field_rules("items").await.unwrap();
+        assert!(!Arc::ptr_eq(&rules_v1, &rules_v2));
+        assert!(rules_v2.known_fields().contains("qty"));
+
+        // Newly declared INT rule takes effect immediately on writes.
+        let mut invalid = Document::new("d1");
+        invalid.set("qty", Value::String("not_an_int".into()));
+        assert!(db.document_put("items", invalid).await.is_err());
+
+        let mut valid = Document::new("d1");
+        valid.set("qty", Value::String("42".into()));
+        db.document_put("items", valid).await.unwrap();
+        let stored = db.document_get("items", "d1").await.unwrap().unwrap();
+        assert_eq!(stored.get("qty"), Some(&Value::Integer(42)));
+
+        // Equal and lower descriptor versions stay idempotent.
+        let mut desc_equal = desc_v2.clone();
+        desc_equal.fields = vec![("other".into(), "TEXT".into())];
+        db.register_collection_from_descriptor(&desc_equal)
+            .await
+            .unwrap();
+
+        let mut desc_lower = desc_v1;
+        desc_lower.fields = vec![("stale".into(), "TEXT".into())];
+        db.register_collection_from_descriptor(&desc_lower)
+            .await
+            .unwrap();
+
+        let meta_after = meta_of(&db, "items").await;
+        assert_eq!(meta_after.descriptor_version, 2);
+        assert_eq!(meta_after.fields, desc_v2.fields);
+
+        // Incompatible collection type with higher version must not clobber.
+        let mut desc_incompat = desc_v2.clone();
+        desc_incompat.descriptor_version = 3;
+        desc_incompat.collection_type = CollectionType::columnar();
+        db.register_collection_from_descriptor(&desc_incompat)
+            .await
+            .unwrap();
+
+        let meta_final = meta_of(&db, "items").await;
+        assert_eq!(meta_final.collection_type, "document_schemaless");
+        assert_eq!(meta_final.descriptor_version, 2);
+        assert_eq!(meta_final.fields, desc_v2.fields);
     }
 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CRDT version-history handlers: time-travel reads, delta export, restore, compaction.
+//!
+//! Local-only mode keeps no history. Every handler returns `Unsupported` there.
 
 use std::collections::HashMap;
 
@@ -8,6 +10,7 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::error::LiteError;
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
@@ -58,14 +61,8 @@ pub async fn handle_read_at_version<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let vv = parse_version_vector(version_vector_json)?;
 
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-    let state = crdt
-        .state(collection)
-        .ok_or_else(|| missing_collection("ReadAtVersion", collection))?;
-
-    let value = state
-        .read_at_version(collection, document_id, &vv)
-        .map_err(|e| LiteError::crdt("ReadAtVersion", e))?;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
+    let value = crdt.read_at_version(collection, document_id, &vv)?;
 
     let row = match value {
         Some(v) => {
@@ -89,7 +86,10 @@ pub async fn handle_read_at_version<S: StorageEngine>(
 pub async fn handle_get_version_vector<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
 ) -> Result<QueryResult, LiteError> {
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let crdt = crate::engine::crdt::crdt_view(&engine.crdt)?;
+    // Local-only documents are rebuilt without history, so a version vector
+    // names no stable point to read at.
+    crdt.check_history_available("GetVersionVector")?;
     let clock = crdt.export_vector_clock();
     let json = sonic_rs::to_string(&clock).map_err(|e| LiteError::Serialization {
         detail: format!("GetVersionVector serialize: {e}"),
@@ -110,7 +110,8 @@ pub async fn handle_export_delta<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let vv = parse_version_vector(from_version_json)?;
 
-    let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let crdt = crate::engine::crdt::crdt_view_for_collection(&engine.crdt, collection)?;
+    crdt.check_history_available("ExportDelta")?;
     if crdt.state(collection).is_none() {
         return Err(missing_collection("ExportDelta", collection));
     }
@@ -126,7 +127,9 @@ pub async fn handle_export_delta<S: StorageEngine>(
 
 /// Restore a document to a historical version via a forward mutation.
 ///
-/// The restore delta joins the sync queue. Returns its bytes.
+/// The restore stages in a private candidate. It commits with the row's
+/// history version and derived entries, its text stamped with the write's
+/// ordinal. Its delta then joins the sync queue. Returns the delta's bytes.
 pub async fn handle_restore_to_version<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -160,7 +163,7 @@ pub(crate) async fn handle_restore_to_version_coordinated<S: StorageEngine>(
         )
         .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result = handle_restore_to_version_admitted(
         engine,
         guard.permit(),
@@ -179,18 +182,25 @@ pub(crate) async fn handle_restore_to_version_admitted<S: StorageEngine>(
     document_id: &str,
     target_version_json: &str,
 ) -> Result<QueryResult, LiteError> {
-    let _permit = permit;
     let vv = parse_version_vector(target_version_json)?;
-
-    let delta_bytes = {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    {
+        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        crdt.check_history_available("RestoreToVersion")?;
         if crdt.state(collection).is_none() {
             return Err(missing_collection("RestoreToVersion", collection));
         }
-        crdt.restore_to_version(collection, document_id, &vv)?
-    };
-    // The restore is a local write: the text index follows the restored row.
-    crate::query::text_index::reindex_documents(engine, collection, [document_id])?;
+    }
+
+    // The restore is a local write. The row's text and index entries follow
+    // the restored row in the same commit, stamped with the write's ordinal.
+    let delta_bytes = HistoryWrite::commit_keeping_intervals(
+        engine,
+        permit,
+        collection,
+        &[document_id],
+        |history, crdt| history.restore_to_version(crdt, collection, document_id, &vv),
+    )
+    .await?;
 
     Ok(QueryResult {
         columns: vec!["delta_bytes".to_string()],
@@ -220,7 +230,7 @@ pub(crate) async fn handle_compact_at_version_coordinated<S: StorageEngine>(
         return handle_compact_at_version_admitted(engine, permit, collection, target_version_json)
             .await;
     }
-    let guard = engine.fts_state.admit_mutation().await;
+    let guard = engine.fts_state.admit_mutation().await?;
     let result =
         handle_compact_at_version_admitted(engine, guard.permit(), collection, target_version_json)
             .await;
@@ -237,6 +247,7 @@ pub(crate) async fn handle_compact_at_version_admitted<S: StorageEngine>(
     let vv = parse_version_vector(target_version_json)?;
 
     let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    crdt.check_history_available("CompactAtVersion")?;
     if crdt.state(collection).is_none() {
         return Err(missing_collection("CompactAtVersion", collection));
     }
@@ -248,4 +259,36 @@ pub(crate) async fn handle_compact_at_version_admitted<S: StorageEngine>(
         rows_affected: 1,
         command: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use loro::LoroValue;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn local_only_history_reads_are_unsupported() {
+        let engine = crate::query::engine::test_engine().await;
+        {
+            let mut crdt = engine.crdt.lock().expect("crdt");
+            crdt.set_local_only(true);
+            crdt.upsert("docs", "a", &[("v", LoroValue::I64(1))])
+                .expect("write");
+        }
+        let vv = "{}";
+        let results = [
+            handle_read_at_version(&engine, "docs", "a", vv).await,
+            handle_get_version_vector(&engine).await,
+            handle_export_delta(&engine, "docs", vv).await,
+            handle_restore_to_version(&engine, "docs", "a", vv).await,
+            handle_compact_at_version(&engine, "docs", vv).await,
+        ];
+        for result in results {
+            assert!(
+                matches!(result, Err(LiteError::Unsupported { .. })),
+                "{result:?}"
+            );
+        }
+    }
 }

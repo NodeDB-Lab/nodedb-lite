@@ -34,10 +34,9 @@ use nodedb_client::NodeDb;
 use nodedb_lite::sync::{SyncClient, SyncConfig, SyncState, run_sync_loop};
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::sync::wire::{
-    AckStatus, HandshakeAckMsg, HandshakeMsg, KvPushAckMsg, KvPushMsg, KvPushOp, SyncFrame,
-    SyncMessageType,
+    AckStatus, HandshakeAckMsg, HandshakeMsg, KvPushAckMsg, KvPushMsg, KvPushOp, SYNC_WIRE_VERSION,
+    SyncFrame, SyncMessageType,
 };
-use nodedb_types::wire_version::WIRE_FORMAT_VERSION;
 use tokio_tungstenite::tungstenite::Message;
 
 use common::origin::{ORIGIN_WS, OriginServer, OriginWs};
@@ -187,7 +186,8 @@ async fn raw_session(lite_id: &str) -> (OriginWs, u64) {
         client_version: "kv-interop-test".into(),
         lite_id: lite_id.into(),
         epoch: 1,
-        wire_version: WIRE_FORMAT_VERSION,
+        wire_version: SYNC_WIRE_VERSION,
+        last_server_watermark: 0,
     };
     send(&mut ws, SyncMessageType::Handshake, &hello).await;
     let ack: HandshakeAckMsg = next_of(&mut ws, SyncMessageType::HandshakeAck).await;
@@ -234,7 +234,7 @@ fn put(collection: &str, key: &str, value: &str, producer_id: u64, seq: u64) -> 
         collection: collection.into(),
         key: key.as_bytes().to_vec(),
         op: KvPushOp::Put {
-            row: nodedb_query::msgpack_scan::kv_row_msgpack(key, value.as_bytes()),
+            row: nodedb_query::msgpack_scan::kv_row_msgpack(key, value.as_bytes()).expect("kv row"),
             expire_at_ms: 0,
         },
         batch_id: seq,

@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use crate::engine::columnar::ColumnarEngine;
 use crate::nodedb::core::types::NodeDbLite;
 use crate::storage::engine::StorageEngine;
 
@@ -27,14 +26,12 @@ pub(super) struct OutboundQueues<S: StorageEngine> {
     pub(super) kv_outbound: Option<Arc<crate::sync::KvOutbound<S>>>,
 }
 
-/// Array CRDT sync state: send path (outbound), receive path (inbound), and
-/// the outbound stream sequence frontier.
+/// Array CRDT sync state: send path and receive path.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct ArraySyncState<S: StorageEngine> {
     pub(super) array_schemas: Arc<crate::sync::array::SchemaRegistry<S>>,
     pub(super) array_outbound: Arc<crate::sync::array::ArrayOutbound<S>>,
     pub(super) array_inbound: Arc<crate::sync::array::ArrayInbound<S>>,
-    pub(super) stream_seq: Arc<crate::sync::StreamSeqTracker<S>>,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -44,44 +41,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
         storage: &Arc<S>,
         sync_enabled: bool,
         outbound_queue_cap: usize,
-        columnar: &mut ColumnarEngine<S>,
+        vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>>,
+        fts_outbound: Option<Arc<crate::sync::FtsOutbound<S>>>,
     ) -> NodeDbResult<OutboundQueues<S>> {
-        let columnar_outbound: Option<Arc<crate::sync::ColumnarOutbound<S>>> = if sync_enabled {
-            let q = Arc::new(
-                crate::sync::ColumnarOutbound::open_with_cap(
-                    Arc::clone(storage),
-                    outbound_queue_cap,
-                )
-                .await
-                .map_err(|e| NodeDbError::storage(format!("columnar outbound open: {e}")))?,
-            );
-            columnar.set_outbound(Arc::clone(&q));
-            Some(q)
-        } else {
-            None
-        };
-
-        let vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>> = if sync_enabled {
-            let q = Arc::new(
-                crate::sync::VectorOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
-                    .await
-                    .map_err(|e| NodeDbError::storage(format!("vector outbound open: {e}")))?,
-            );
-            Some(q)
-        } else {
-            None
-        };
-
-        let fts_outbound_init: Option<Arc<crate::sync::FtsOutbound<S>>> = if sync_enabled {
-            let q = Arc::new(
-                crate::sync::FtsOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
-                    .await
-                    .map_err(|e| NodeDbError::storage(format!("fts outbound open: {e}")))?,
-            );
-            Some(q)
-        } else {
-            None
-        };
+        let columnar_queue = Arc::new(
+            crate::sync::ColumnarOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
+                .await?,
+        );
+        let columnar_outbound = sync_enabled.then_some(columnar_queue);
 
         let spatial_outbound_init: Option<Arc<crate::sync::SpatialOutbound<S>>> = if sync_enabled {
             let q = Arc::new(
@@ -89,71 +56,52 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     Arc::clone(storage),
                     outbound_queue_cap,
                 )
-                .await
-                .map_err(|e| NodeDbError::storage(format!("spatial outbound open: {e}")))?,
+                .await?,
             );
             Some(q)
         } else {
             None
         };
 
-        let timeseries_outbound_init: Option<Arc<crate::sync::TimeseriesOutbound<S>>> =
-            if sync_enabled {
-                let q = Arc::new(
-                    crate::sync::TimeseriesOutbound::open_with_cap(
-                        Arc::clone(storage),
-                        outbound_queue_cap,
-                    )
-                    .await
-                    .map_err(|e| NodeDbError::storage(format!("timeseries outbound open: {e}")))?,
-                );
-                columnar.set_timeseries_outbound(Arc::clone(&q));
-                Some(q)
-            } else {
-                None
-            };
-
-        let kv_outbound: Option<Arc<crate::sync::KvOutbound<S>>> = if sync_enabled {
-            let q = Arc::new(
-                crate::sync::KvOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
-                    .await
-                    .map_err(|e| NodeDbError::storage(format!("kv outbound open: {e}")))?,
-            );
-            Some(q)
-        } else {
-            None
-        };
+        let timeseries_queue = Arc::new(
+            crate::sync::TimeseriesOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
+                .await?,
+        );
+        let timeseries_outbound_init = sync_enabled.then_some(timeseries_queue);
+        let kv_queue = Arc::new(
+            crate::sync::KvOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap).await?,
+        );
+        let kv_outbound = sync_enabled.then_some(kv_queue);
 
         Ok(OutboundQueues {
             columnar_outbound,
             vector_outbound,
-            fts_outbound: fts_outbound_init,
+            fts_outbound,
             spatial_outbound: spatial_outbound_init,
             timeseries_outbound: timeseries_outbound_init,
             kv_outbound,
         })
     }
 
-    /// Build array CRDT sync state (send path, receive path, and the outbound
-    /// stream sequence frontier) — native only.
+    /// Build array CRDT sync send and receive state on native targets.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) async fn build_array_sync_state(
         storage: &Arc<S>,
         array_state: &Arc<tokio::sync::Mutex<crate::engine::array::engine::ArrayEngineState>>,
+        access: crate::storage::access::StoreAccess,
     ) -> NodeDbResult<ArraySyncState<S>> {
         // ── Array CRDT sync state (non-wasm only) ─────────────────────────────
         let array_replica = Arc::new(
-            crate::sync::array::ReplicaState::load_or_init(&**storage)
+            crate::sync::array::ReplicaState::load_with(&**storage, access)
                 .await
-                .map_err(NodeDbError::storage)?,
+                .map_err(NodeDbError::from)?,
         );
         let array_schemas = Arc::new(
             crate::sync::array::SchemaRegistry::load(
                 Arc::clone(storage),
                 Arc::clone(&array_replica),
             )
-            .await
-            .map_err(NodeDbError::storage)?,
+            .await?,
         );
         let array_op_log = Arc::new(crate::sync::array::KvOpLogStore::new(Arc::clone(storage)));
         let array_pending = Arc::new(crate::sync::array::PendingQueue::new(Arc::clone(storage)));
@@ -165,18 +113,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         ));
 
         // ── Array CRDT inbound receive path (non-wasm only) ───────────────────
-        let array_catchup = Arc::new(
-            crate::sync::array::CatchupTracker::load(Arc::clone(storage))
-                .await
-                .map_err(NodeDbError::storage)?,
-        );
+        let array_catchup =
+            Arc::new(crate::sync::array::CatchupTracker::load(Arc::clone(storage)).await?);
 
-        // ── Outbound stream sequence frontier ────────────────────────────────
-        let stream_seq = Arc::new(
-            crate::sync::StreamSeqTracker::load(Arc::clone(storage))
-                .await
-                .map_err(NodeDbError::storage)?,
-        );
         let array_apply_engine = Arc::new(
             crate::sync::array::LiteApplyEngine::new(
                 Arc::clone(storage),
@@ -198,7 +137,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             array_schemas,
             array_outbound,
             array_inbound,
-            stream_seq,
         })
     }
 }

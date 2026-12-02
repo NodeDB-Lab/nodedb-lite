@@ -1,269 +1,254 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! EdgePut, EdgePutBatch, EdgeDelete, EdgeDeleteBatch handlers.
+//!
+//! Each handler runs its edges through the edge unit the `NodeDbLite` graph
+//! API runs: the same write gates, CSR pass, CRDT unit and history batch.
+//! So a SQL edge and an API edge are one edge, and a unit on one path never
+//! overwrites a unit on the other.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
-use nodedb_mem::ScopedMemory;
-use nodedb_physical::physical_plan::graph::BatchEdge;
-use nodedb_types::Namespace;
+use nodedb_physical::physical_plan::BatchEdge;
+use nodedb_types::document::Document;
+use nodedb_types::id::{EdgeId, NodeId};
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
-use crate::engine::graph::edge_storage::{edge_store_key, edge_to_value};
-use crate::engine::graph::history;
-use crate::engine::graph::index::CsrIndex;
 use crate::error::LiteError;
-use crate::runtime::now_millis_i64;
-use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::nodedb::graph_edges::{
+    EdgeInsert, EdgeUnitHandles, check_edge_count, delete_edges, insert_edges,
+};
+use crate::query::engine::LiteQueryEngine;
+use crate::storage::engine::StorageEngine;
 
-/// Edge identity fields for `edge_put`, grouped out of the argument list to
-/// stay under clippy's argument-count lint.
+/// The statement name an edge insert's refusals carry, as on Origin.
+const INSERT_STATEMENT: &str = "GRAPH INSERT EDGE";
+
+/// The statement name an edge delete's refusals carry, as on Origin.
+const DELETE_STATEMENT: &str = "GRAPH DELETE EDGE";
+
+/// One edge of a put: its identity, its MessagePack properties, and the
+/// valid time it names.
 pub struct EdgePutArgs<'a> {
     pub collection: &'a str,
     pub src_id: &'a str,
     pub label: &'a str,
     pub dst_id: &'a str,
     pub properties: &'a [u8],
+    /// Start of the valid time. `None` makes the edge valid from `i64::MIN`.
+    pub valid_from_ms: Option<i64>,
+    /// Exclusive end of the valid time. `None` leaves it open.
+    pub valid_until_ms: Option<i64>,
+}
+
+/// One edge of a delete: `(collection, src, label, dst)`.
+type EdgeTarget<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+impl<S: StorageEngine> LiteQueryEngine<S> {
+    /// The edge unit handles of this engine. The owning `NodeDbLite` builds
+    /// the same handles for its graph API.
+    pub(in crate::query) fn edge_unit_handles(&self) -> EdgeUnitHandles<'_, S> {
+        EdgeUnitHandles {
+            admission: &self.fts_state,
+            permit: None,
+            storage: &self.storage,
+            crdt: &self.crdt,
+            csr: &self.csr,
+            csr_published: &self.csr_published,
+            engine: self,
+            gates: &self.edge_write_gates,
+            governor: &self.governor,
+        }
+    }
 }
 
 /// Handle `GraphOp::EdgePut`.
-pub async fn edge_put<S: StorageEngine>(
-    storage: &Arc<S>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
-    memory: &ScopedMemory,
+pub(crate) async fn edge_put<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
     args: EdgePutArgs<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let EdgePutArgs {
-        collection,
-        src_id,
-        label,
-        dst_id,
-        properties,
-    } = args;
-
-    // Insert into CSR.
-    {
-        let mut map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let csr = map
-            .entry(collection.to_string())
-            .or_insert_with(|| CsrIndex::new(memory.clone()));
-        csr.add_edge(src_id, label, dst_id)
-            .map_err(|e| LiteError::Storage {
-                detail: e.to_string(),
-            })?;
-    }
-
-    // Persist edge data.
-    let key = edge_store_key(collection, src_id, label, dst_id);
-    let value = edge_to_value(collection, src_id, label, dst_id, properties)?;
-    storage.put(Namespace::Graph, &key, &value).await?;
-
-    // Record bitemporal insert if enabled.
-    if history::is_bitemporal(storage.as_ref(), collection)
-        .await
-        .unwrap_or(false)
-    {
-        let edge_key = format!("{src_id}->{dst_id}:{label}");
-        let props_val = Value::Bytes(properties.to_vec());
-        let _ = history::record_edge_insert(
-            storage.as_ref(),
-            collection,
-            &edge_key,
-            &props_val,
-            now_millis_i64(),
-        )
-        .await;
-    }
-
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: 1,
-        command: Some("INSERT".into()),
-    })
+    let written = put_edges(handles, std::slice::from_ref(&args)).await?;
+    Ok(affected(written, "INSERT"))
 }
 
 /// Handle `GraphOp::EdgePutBatch`.
-pub async fn edge_put_batch<S: StorageEngine>(
-    storage: &Arc<S>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
-    memory: &ScopedMemory,
+pub(crate) async fn edge_put_batch<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
     edges: &[BatchEdge],
 ) -> Result<QueryResult, LiteError> {
     if edges.is_empty() {
         return Ok(QueryResult::empty());
     }
-
-    let ts = now_millis_i64();
-    let mut write_ops: Vec<WriteOp> = Vec::with_capacity(edges.len());
-    let mut bitemporal_edges: Vec<(String, String)> = Vec::new();
-
-    {
-        let mut map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-        for e in edges {
-            let csr = map
-                .entry(e.collection.as_str().to_string())
-                .or_insert_with(|| CsrIndex::new(memory.clone()));
-            csr.add_edge(&e.src_id, &e.label, &e.dst_id)
-                .map_err(|g| LiteError::Storage {
-                    detail: g.to_string(),
-                })?;
-        }
-    }
-
-    for e in edges {
-        let key = edge_store_key(e.collection.as_str(), &e.src_id, &e.label, &e.dst_id);
-        let value = edge_to_value(e.collection.as_str(), &e.src_id, &e.label, &e.dst_id, &[])?;
-        write_ops.push(WriteOp::Put {
-            ns: Namespace::Graph,
-            key,
-            value,
-        });
-        // Collect bitemporal edges.
-        if history::is_bitemporal(storage.as_ref(), e.collection.as_str())
-            .await
-            .unwrap_or(false)
-        {
-            bitemporal_edges.push((
-                e.collection.as_str().to_string(),
-                format!("{}->{}: {}", e.src_id, e.dst_id, e.label),
-            ));
-        }
-    }
-
-    storage.batch_write(&write_ops).await?;
-
-    for (collection, edge_key) in &bitemporal_edges {
-        let _ =
-            history::record_edge_insert(storage.as_ref(), collection, edge_key, &Value::Null, ts)
-                .await;
-    }
-
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: edges.len() as u64,
-        command: Some("INSERT".into()),
-    })
+    let args: Vec<EdgePutArgs<'_>> = edges
+        .iter()
+        .map(|e| EdgePutArgs {
+            collection: e.collection.as_str(),
+            src_id: &e.src_id,
+            label: &e.label,
+            dst_id: &e.dst_id,
+            properties: &e.properties,
+            valid_from_ms: e.valid_from_ms,
+            valid_until_ms: e.valid_until_ms,
+        })
+        .collect();
+    let written = put_edges(handles, &args).await?;
+    Ok(affected(written, "INSERT"))
 }
 
 /// Handle `GraphOp::EdgeDelete`.
-pub async fn edge_delete<S: StorageEngine>(
-    storage: &Arc<S>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
-    collection: &str,
-    src_id: &str,
-    label: &str,
-    dst_id: &str,
+pub(crate) async fn edge_delete<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
+    target: EdgeTarget<'_>,
 ) -> Result<QueryResult, LiteError> {
-    {
-        let mut map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-        if let Some(csr) = map.get_mut(collection) {
-            csr.remove_edge(src_id, label, dst_id);
-        }
-    }
-
-    let key = edge_store_key(collection, src_id, label, dst_id);
-    storage.delete(Namespace::Graph, &key).await?;
-
-    if history::is_bitemporal(storage.as_ref(), collection)
-        .await
-        .unwrap_or(false)
-    {
-        let edge_key = format!("{src_id}->{dst_id}:{label}");
-        let _ =
-            history::record_edge_delete(storage.as_ref(), collection, &edge_key, now_millis_i64())
-                .await;
-    }
-
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: 1,
-        command: Some("DELETE".into()),
-    })
+    let removed = remove_edges(handles, &[target]).await?;
+    Ok(affected(removed, "DELETE"))
 }
 
 /// Handle `GraphOp::EdgeDeleteBatch`.
-pub async fn edge_delete_batch<S: StorageEngine>(
-    storage: &Arc<S>,
-    csr_map: &Arc<Mutex<HashMap<String, CsrIndex>>>,
+pub(crate) async fn edge_delete_batch<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
     edges: &[BatchEdge],
 ) -> Result<QueryResult, LiteError> {
     if edges.is_empty() {
         return Ok(QueryResult::empty());
     }
+    let targets: Vec<EdgeTarget<'_>> = edges
+        .iter()
+        .map(|e| {
+            (
+                e.collection.as_str(),
+                e.src_id.as_str(),
+                e.label.as_str(),
+                e.dst_id.as_str(),
+            )
+        })
+        .collect();
+    let removed = remove_edges(handles, &targets).await?;
+    Ok(affected(removed, "DELETE"))
+}
 
-    let ts = now_millis_i64();
-    let mut write_ops: Vec<WriteOp> = Vec::with_capacity(edges.len());
-
-    {
-        let mut map = csr_map.lock().map_err(|_| LiteError::LockPoisoned)?;
-        for e in edges {
-            if let Some(csr) = map.get_mut(e.collection.as_str()) {
-                csr.remove_edge(&e.src_id, &e.label, &e.dst_id);
-            }
-            let key = edge_store_key(e.collection.as_str(), &e.src_id, &e.label, &e.dst_id);
-            write_ops.push(WriteOp::Delete {
-                ns: Namespace::Graph,
-                key,
-            });
-        }
+/// Write `edges` as one insert unit. Returns the edges written.
+async fn put_edges<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
+    edges: &[EdgePutArgs<'_>],
+) -> Result<u64, LiteError> {
+    check_edge_count(INSERT_STATEMENT, edges.len())?;
+    let nodes: Vec<(NodeId, NodeId)> = edges
+        .iter()
+        .map(|e| -> Result<(NodeId, NodeId), LiteError> {
+            Ok((
+                node(INSERT_STATEMENT, e.src_id)?,
+                node(INSERT_STATEMENT, e.dst_id)?,
+            ))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut groups: Vec<(&str, Vec<EdgeInsert<'_>>)> = Vec::new();
+    for (e, (from, to)) in edges.iter().zip(&nodes) {
+        let insert = EdgeInsert {
+            from,
+            to,
+            label: e.label,
+            properties: sql_properties(e)?,
+            valid_from_ms: e.valid_from_ms,
+            valid_until_ms: e.valid_until_ms,
+        };
+        group_of(&mut groups, e.collection).push(insert);
     }
+    let groups: Vec<(&str, &[EdgeInsert<'_>])> = groups
+        .iter()
+        .map(|(collection, edges)| (*collection, edges.as_slice()))
+        .collect();
+    let written = insert_edges(handles, INSERT_STATEMENT, &groups).await?;
+    Ok(written.len() as u64)
+}
 
-    storage.batch_write(&write_ops).await?;
-
-    for e in edges {
-        if history::is_bitemporal(storage.as_ref(), e.collection.as_str())
-            .await
-            .unwrap_or(false)
-        {
-            let edge_key = format!("{}->{}: {}", e.src_id, e.dst_id, e.label);
-            let _ =
-                history::record_edge_delete(storage.as_ref(), e.collection.as_str(), &edge_key, ts)
-                    .await;
-        }
+/// Delete `edges` as one delete unit. Returns the edges that were live and
+/// are now deleted. An edge named twice counts once.
+async fn remove_edges<S: StorageEngine>(
+    handles: EdgeUnitHandles<'_, S>,
+    edges: &[EdgeTarget<'_>],
+) -> Result<u64, LiteError> {
+    check_edge_count(DELETE_STATEMENT, edges.len())?;
+    let mut groups: Vec<(&str, Vec<EdgeId>)> = Vec::new();
+    for &(collection, src, label, dst) in edges {
+        let id = EdgeId::try_first(
+            node(DELETE_STATEMENT, src)?,
+            node(DELETE_STATEMENT, dst)?,
+            label,
+        )
+        .map_err(|e| LiteError::BadRequest {
+            detail: format!(
+                "{DELETE_STATEMENT}: edge label '{}' is refused: {e}",
+                label.escape_debug()
+            ),
+        })?;
+        group_of(&mut groups, collection).push(id);
     }
+    let groups: Vec<(&str, &[EdgeId])> = groups
+        .iter()
+        .map(|(collection, ids)| (*collection, ids.as_slice()))
+        .collect();
+    delete_edges(handles, DELETE_STATEMENT, &groups).await
+}
 
-    Ok(QueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        rows_affected: edges.len() as u64,
-        command: Some("DELETE".into()),
+/// The edges of `groups` that name `collection`, created empty the first
+/// time it is named. Groups keep the order their collections first appear.
+fn group_of<'g, 'a, T>(
+    groups: &'g mut Vec<(&'a str, Vec<T>)>,
+    collection: &'a str,
+) -> &'g mut Vec<T> {
+    let at = match groups.iter().position(|(name, _)| *name == collection) {
+        Some(at) => at,
+        None => {
+            groups.push((collection, Vec::new()));
+            groups.len() - 1
+        }
+    };
+    &mut groups[at].1
+}
+
+/// The node `id` names. An id the node rules refuse is a bad request.
+fn node(statement: &str, id: &str) -> Result<NodeId, LiteError> {
+    NodeId::try_new(id).map_err(|e| LiteError::BadRequest {
+        detail: format!(
+            "{statement}: node id '{}' is refused: {e}",
+            id.escape_debug()
+        ),
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_csr_map() -> Arc<Mutex<HashMap<String, CsrIndex>>> {
-        Arc::new(Mutex::new(HashMap::new()))
+/// The properties a SQL edge carries as a MessagePack map. Empty bytes, a
+/// nil or an empty map carry none.
+fn sql_properties(edge: &EdgePutArgs<'_>) -> Result<Option<Document>, LiteError> {
+    if edge.properties.is_empty() {
+        return Ok(None);
     }
-
-    #[test]
-    fn edge_store_key_layout() {
-        let k = edge_store_key("social", "alice", "KNOWS", "bob");
-        // Must contain all four components separated by NUL.
-        let s = String::from_utf8_lossy(&k);
-        assert!(s.contains("social"));
-        assert!(s.contains("alice"));
-        assert!(s.contains("KNOWS"));
-        assert!(s.contains("bob"));
+    let refuse = |what: String| LiteError::BadRequest {
+        detail: format!(
+            "{INSERT_STATEMENT}: properties of edge ({})-[{}]->({}) {what}",
+            edge.src_id, edge.label, edge.dst_id
+        ),
+    };
+    match zerompk::from_msgpack::<Value>(edge.properties) {
+        Ok(Value::Object(fields)) if fields.is_empty() => Ok(None),
+        Ok(Value::Object(fields)) => {
+            let mut document = Document::new("");
+            document.fields = fields;
+            Ok(Some(document))
+        }
+        Ok(Value::Null) => Ok(None),
+        Ok(other) => Err(refuse(format!(
+            "must be a map, and they hold a {}",
+            other.type_name()
+        ))),
+        Err(e) => Err(refuse(format!("do not decode as MessagePack: {e}"))),
     }
+}
 
-    #[test]
-    fn csr_map_insert_and_lookup() {
-        let memory = crate::query::graph_ops::test_memory();
-        let map = make_csr_map();
-        let mut locked = map.lock().unwrap();
-        let csr = locked
-            .entry("g".to_string())
-            .or_insert_with(|| CsrIndex::new(memory.clone()));
-        csr.add_edge("a", "E", "b").unwrap();
-        assert!(csr.contains_node("a"));
-        assert!(csr.contains_node("b"));
+fn affected(rows_affected: u64, command: &str) -> QueryResult {
+    QueryResult {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        rows_affected,
+        command: Some(command.into()),
     }
 }

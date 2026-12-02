@@ -11,7 +11,7 @@ use crate::storage::engine::StorageEngine;
 use std::collections::HashMap;
 
 use super::super::key::{
-    coll_prefix, doc_prefix, latest_version_key, parse_sys_from, versioned_doc_key,
+    coll_prefix, decode_versioned_key, doc_prefix, latest_version_key, versioned_doc_key,
 };
 use super::super::value::{DecodedVersion, VersionTag, decode_value};
 
@@ -22,8 +22,7 @@ use super::super::value::{DecodedVersion, VersionTag, decode_value};
 /// (document never written, tombstoned, or GDPR-erased).
 ///
 /// Call [`backfill_latest_version`](super::backfill::backfill_latest_version)
-/// on collection open to populate the index for databases written before this
-/// index was introduced.
+/// on collection open to recompute missing or stale pointers.
 pub async fn versioned_get_current<S: StorageEngine>(
     storage: &S,
     collection: &str,
@@ -38,14 +37,14 @@ pub async fn versioned_get_current<S: StorageEngine>(
         std::str::from_utf8(&pointer_bytes).map_err(|_| LiteError::Serialization {
             detail: "LatestVersion pointer is not valid UTF-8".into(),
         })?;
-    let sys_from_ms: i64 = sys_from_str
+    let sys_from: i64 = sys_from_str
         .trim()
         .parse()
         .map_err(|_| LiteError::Serialization {
             detail: format!("LatestVersion pointer is not a valid i64 decimal: {sys_from_str:?}"),
         })?;
 
-    let history_key = versioned_doc_key(collection, doc_id, sys_from_ms)?;
+    let history_key = versioned_doc_key(collection, doc_id, sys_from)?;
     let Some(history_bytes) = storage
         .get(Namespace::DocumentHistory, &history_key)
         .await?
@@ -54,7 +53,7 @@ pub async fn versioned_get_current<S: StorageEngine>(
         return Err(LiteError::Serialization {
             detail: format!(
                 "LatestVersion pointer for {collection}/{doc_id} points to \
-                 system_from_ms={sys_from_ms} but no DocumentHistory row exists"
+                 system_from={sys_from} but no DocumentHistory row exists"
             ),
         });
     };
@@ -68,20 +67,21 @@ pub async fn versioned_get_current<S: StorageEngine>(
     }
 }
 
-/// Read the version that was current at `system_as_of_ms`.
+/// Read the version that was current at the system-time ordinal `system_as_of`.
 ///
 /// Scans all history rows for the document in ascending key order and finds
-/// the last version where `system_from_ms <= system_as_of_ms`. If that version
-/// is not `Live`, returns `None`.
+/// the last version where `system_from <= system_as_of`. If that version
+/// is not `Live`, returns `None`. A cut `AS OF SYSTEM TIME <ms>` passes
+/// `SystemTimeScope::as_of_ordinal`, the last ordinal of `ms`.
 ///
 /// When `valid_time_ms` is `Some(vt)`, the returned version must additionally
 /// satisfy `valid_from_ms <= vt < valid_until_ms`. Returns `None` if the
-/// version visible at `system_as_of_ms` does not cover `valid_time_ms`.
+/// version visible at `system_as_of` does not cover `valid_time_ms`.
 pub async fn versioned_get_as_of<S: StorageEngine>(
     storage: &S,
     collection: &str,
     doc_id: &str,
-    system_as_of_ms: i64,
+    system_as_of: i64,
     valid_time_ms: Option<i64>,
 ) -> Result<Option<DecodedVersion>, LiteError> {
     let prefix = doc_prefix(collection, doc_id);
@@ -90,20 +90,17 @@ pub async fn versioned_get_as_of<S: StorageEngine>(
         .await?;
 
     // Walk entries in reverse (most-recent first). The first entry where
-    // system_from_ms <= system_as_of_ms is the version visible at that point
-    // in system time.
-    for (_key, value) in entries.iter().rev() {
+    // system_from <= system_as_of is the version visible at the cut.
+    for (key, value) in entries.iter().rev() {
         let decoded = decode_value(value)?;
-        let sys_from = parse_sys_from(_key).ok_or_else(|| LiteError::Serialization {
-            detail: "document history key missing NUL separator".into(),
-        })?;
+        let (_, _, sys_from) = decode_versioned_key(key)?;
 
-        if sys_from > system_as_of_ms {
+        if sys_from > system_as_of {
             // This version was written after the requested point — skip.
             continue;
         }
 
-        // This is the version visible at system_as_of_ms.
+        // This is the version visible at system_as_of.
         if decoded.tag != VersionTag::Live {
             return Ok(None);
         }
@@ -143,35 +140,11 @@ pub async fn scan_live_documents<S: StorageEngine>(
         .scan_prefix(Namespace::DocumentHistory, &prefix)
         .await?;
 
-    // Group rows by doc_id, keeping only the latest (highest system_from_ms).
-    // Key layout: `{coll}:{doc_id}\x00{system_from_ms:020}` — rows for the
-    // same doc_id are adjacent and sorted ascending by key, so the last row
-    // per doc_id is the current version.
+    // Ordered keys place each document's newest version last.
     let mut latest: HashMap<String, (VersionTag, Vec<u8>)> = HashMap::new();
-
     for (key, value) in &entries {
-        // Extract doc_id from the key by splitting at the NUL separator.
-        let after_prefix = match key.get(prefix.len()..) {
-            Some(s) => s,
-            None => continue,
-        };
-        let nul = match after_prefix.iter().position(|&b| b == 0) {
-            Some(p) => p,
-            None => continue,
-        };
-        let doc_id = match std::str::from_utf8(&after_prefix[..nul]) {
-            Ok(s) => s.to_owned(),
-            Err(_) => continue,
-        };
-
-        let decoded = match decode_value(value) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-
-        // Later keys overwrite earlier ones (ascending sort = ascending
-        // system_from_ms), so the final entry per doc_id is the current
-        // version.
+        let (_, doc_id, _) = decode_versioned_key(key)?;
+        let decoded = decode_value(value)?;
         latest.insert(doc_id, (decoded.tag, decoded.body));
     }
 

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Secondary-index upkeep on every row write.
+//! Secondary-index upkeep on every in-place row write.
 //!
-//! Every path that changes a row — a local upsert, merge or delete, a batch, a
-//! deferred write, a list edit, an imported remote delta, a rolled-back
-//! rejection — passes through this engine. Hooking the index here keeps it
-//! current for all of them, under the same borrow that makes the row change,
-//! so no write path can skip it and a flush never sees one without the other.
+//! An in-place write changes the live document directly: an update replayed
+//! at open, or an open-time install. Hooking the index here keeps it current
+//! for each of them, under the same borrow that makes the row change, so a
+//! flush never sees one without the other. A prepared
+//! candidate takes its index entries from its derived publication instead.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use crate::error::LiteError;
 use crate::index::IndexCatalog;
 use crate::index::document::{predicted_row, row_value};
 
+use super::reserved_fields::refuse_reserved_fields;
 use super::types::{CrdtEngine, CrdtRowOp};
 
 /// Predicted rows of one collection: `(doc_id, row after the write)`.
@@ -29,15 +30,20 @@ impl CrdtEngine {
     }
 
     /// A document's current contents.
-    fn current_row(&self, collection: &str, doc_id: &str) -> Option<Value> {
-        self.read(collection, doc_id).map(|row| row_value(&row))
+    fn current_row(&self, collection: &str, doc_id: &str) -> Result<Option<Value>, LiteError> {
+        self.read_document(collection, doc_id)
+            .map(|row| row_value(&row))
+            .transpose()
     }
 
-    /// Refuse the row writes `rows`, before any is applied, when one would
-    /// give a unique index a value another document holds. Rows are predicted
-    /// in order, so a merge onto a row written earlier in the same batch sees
-    /// that write.
+    /// Refuse the row writes `rows`, before any is applied, when one names a
+    /// reserved field or would give a unique index a value another document
+    /// holds. Rows are predicted in order, so a merge onto a row written
+    /// earlier in the same batch sees that write.
     pub fn check_unique_writes(&self, rows: &[CrdtRowOp<'_>]) -> Result<(), LiteError> {
+        for &(_, collection, _, fields) in rows {
+            refuse_reserved_fields(collection, fields)?;
+        }
         let Some(catalog) = &self.indexes else {
             return Ok(());
         };
@@ -47,11 +53,11 @@ impl CrdtEngine {
             if !catalog.is_indexed(collection) {
                 continue;
             }
-            let base = predicted
-                .get(&(collection, doc_id))
-                .cloned()
-                .or_else(|| self.current_row(collection, doc_id));
-            let row = predicted_row(base, mode, fields);
+            let base = match predicted.get(&(collection, doc_id)) {
+                Some(row) => Some(row.clone()),
+                None => self.current_row(collection, doc_id)?,
+            };
+            let row = predicted_row(base, mode, fields)?;
             predicted.insert((collection, doc_id), row.clone());
             match by_collection.iter_mut().find(|(c, _)| *c == collection) {
                 Some((_, list)) => list.push((doc_id, Some(row))),
@@ -65,21 +71,26 @@ impl CrdtEngine {
     }
 
     /// Bring the index entries of `doc_ids` in line with their current rows.
+    /// A row that does not read as a document is a `DataException`, and no
+    /// entry changes. In local-only mode each row is also marked for storage.
     pub(in crate::engine::crdt) fn sync_indexes<'a>(
         &mut self,
         collection: &str,
         doc_ids: impl IntoIterator<Item = &'a str>,
-    ) {
+    ) -> Result<(), LiteError> {
         let ids: Vec<&str> = doc_ids.into_iter().collect();
         for id in &ids {
             self.reconcile_live_id(collection, id);
         }
-        if let Some(catalog) = &self.indexes {
-            catalog.resync(collection, ids, |id| self.current_row(collection, id));
+        self.mark_rows_dirty(collection, ids.iter().copied());
+        match &self.indexes {
+            Some(catalog) => catalog.resync(collection, ids, |id| self.current_row(collection, id)),
+            None => Ok(()),
         }
     }
 
     /// Remove every index entry of `collection`, keeping the definitions.
+    #[cfg(test)]
     pub(in crate::engine::crdt) fn clear_index_entries(&self, collection: &str) {
         if let Some(catalog) = &self.indexes {
             catalog.clear_document_entries(collection);

@@ -66,6 +66,8 @@ NodeDB Lite is in **public beta** as of **v0.1.0 (2026-10-16)**. All engines lis
 
 Pre-1.0 versions may change internals between releases — that work is critical-path hardening (persistence layouts, sync coordination, platform packaging) that has to be exercised in real production conditions before we put a stability stamp on it. The public API, SQL surface, and sync wire frames won't break; everything underneath is fair game until 1.0.
 
+**Stores from earlier development builds:** history and index keys changed after 0.1.0 without a format version change. A store from an earlier development build stops with an error at open, before anything is written. No export or migration tool exists. Create the store again with the current build.
+
 > **Note:** This release track applies to **NodeDB Lite** only. [NodeDB Origin](https://github.com/NodeDB-Lab/nodedb), [`ndb` CLI](https://github.com/NodeDB-Lab/nodedb-cli), and [NodeDB Studio](https://github.com/NodeDB-Lab/nodedb-studio) are versioned independently on their own tracks.
 
 ## Why NodeDB Lite
@@ -139,9 +141,42 @@ let start = NodeId::try_new("alice")?;
 let subgraph = db.graph_traverse("social", &start, 3, Direction::Out, None).await?;
 ```
 
+### Store on disk
+
+`open_at_path` opens an encrypted store on disk, and creates it if none exists. A store is a directory. `Encryption::RawKey` takes a 32-byte key, for example from the OS key store. `Encryption::passphrase` derives the key with Argon2id and writes a salt file at `<path>.salt`.
+
+Document writes are buffered. Call `flush()` to make them durable, and `shutdown()` before the program exits or reopens the store.
+
+```rust
+use nodedb_client::NodeDb;
+use nodedb_lite::{Encryption, NodeDbLite};
+use nodedb_types::document::Document;
+
+let key = [0x42_u8; 32]; // read from the OS key store in a real application
+let db = NodeDbLite::open_at_path("notes.store", Encryption::RawKey(key)).await?;
+db.execute_sql("CREATE COLLECTION notes", &[]).await?;
+let mut doc = Document::new("n1");
+doc.set("title", "Hello".into());
+db.document_put("notes", doc).await?;
+db.flush().await?;
+db.shutdown().await;
+```
+
+The runnable version is `examples/on_disk.rs`:
+
+```bash
+cargo run -p nodedb-lite --example on_disk --no-default-features
+```
+
+It prints:
+
+```
+title after reopen: Some(String("Hello"))
+```
+
 ## Same API, Any Runtime
 
-The `NodeDb` trait is identical across Lite and Origin. Application code doesn't change for the operations both implementations expose — Origin offers more (full SQL, Array DDL/DML, vector quantization, distributed search); see [`docs/lite-support-matrix.md`](docs/lite-support-matrix.md) for the exact Lite surface.
+The `NodeDb` trait is identical across Lite and Origin. Application code doesn't change for the operations both implementations expose — Origin offers more (full SQL, Array DDL/DML, quantized vector storage, distributed search); see [`docs/lite-support-matrix.md`](docs/lite-support-matrix.md) for the exact Lite surface.
 
 ```rust
 // Works with both NodeDbLite (in-process) and NodeDbRemote (over network)
@@ -177,6 +212,23 @@ The `sync` Cargo feature gates the WebSocket client and is on by default. Build 
 nodedb-lite = { version = "0.1", default-features = false }
 ```
 
+## CRS Features
+
+The `epsg` Cargo feature includes the full built-in EPSG table and supplement. All three crates enable it by default. Core EPSG codes remain available without it: WGS 84 (4326), Web Mercator (3857), and WGS 84 UTM/UPS grids. NodeDB built-ins and custom CRS registration and persistence remain available.
+
+| Crate | Flags | Effect |
+| --- | --- | --- |
+| `nodedb-lite` | `--no-default-features` | Omits WebSocket sync and the full EPSG table. |
+| `nodedb-lite` | `--no-default-features --features sync` | Retains WebSocket sync and omits the full EPSG table. |
+| `nodedb-lite-wasm` | `--no-default-features --features opfs` | Retains browser OPFS and omits the full EPSG table. |
+| `nodedb-lite-ffi` | `--no-default-features` | Retains native WebSocket sync and omits the full EPSG table. |
+
+```bash
+cargo build -p nodedb-lite-wasm --target wasm32-unknown-unknown --release --no-default-features --features opfs
+```
+
+Cargo features are additive. Another dependency enabling `nodedb-crs/epsg` restores the full table. Select one package when checking a slim build, since workspace builds unify features across selected crates.
+
 ## Key Features
 
 - **Multi-model locally** -- Vector, graph, document, full-text, timeseries, key-value, and more, all in-process with no network
@@ -188,6 +240,14 @@ nodedb-lite = { version = "0.1", default-features = false }
 ## SQL support
 
 NodeDB Lite parses SQL via `nodedb-sql` and executes supported plans against local engines. SQL coverage includes document mutations, joins, aggregates, CTEs, and search index declarations. Unsupported plans return `LiteError::Unsupported`. The regression gates include `tests/sql_matrix.rs` and `tests/sql_parity.rs`.
+
+Nonrecursive CTEs and non-`LATERAL` derived tables reject positional column alias lists. Name output columns in their `SELECT` bodies.
+
+SQL temporal qualifiers apply across a statement. Independent cutoffs inside CTEs or subqueries are unsupported.
+
+Schemaless SQL `SELECT *` returns `id` and `document`. The document payload contains MessagePack bytes and preserves native binary values. Physical document envelopes retain `id` and `data`. Decode payloads with `nodedb_types::json_msgpack::value_from_msgpack`.
+
+SQL UPSERT accepts one document or columnar row per statement. Multirow UPSERT returns an unsupported error before mutation.
 
 See [docs/lite-support-matrix.md](docs/lite-support-matrix.md) for the full engine, SQL, and sync support matrix.
 

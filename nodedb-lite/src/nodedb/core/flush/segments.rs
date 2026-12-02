@@ -3,25 +3,74 @@
 //! Persist vector payloads and graph adjacency segments.
 
 use super::indexes::IndexJobs;
-use crate::{engine::vector::segment::segment_payload, storage::engine::StorageEngine};
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::engine::vector::segment::segment_payload;
+use crate::storage::engine::{StorageEngine, WriteOp};
+#[cfg(not(target_arch = "wasm32"))]
+use nodedb_types::error::NodeDbError;
+use nodedb_types::error::NodeDbResult;
 
+/// Backings become durable before any graph head can reference them.
+///
+/// Each segment write stages its ledger op in `ops`, the batch that commits its head.
+/// [`retire_vector_backings`] then deletes the segments no head references.
+pub(super) async fn write_vector_backings<S: StorageEngine>(
+    storage: &S,
+    jobs: &mut IndexJobs,
+    ops: &mut Vec<WriteOp>,
+) -> NodeDbResult<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(ext) = storage.as_vector_segment_ext() {
+        for (key, prepared) in &mut jobs.vectors {
+            let Some(name) = &prepared.backing_name else {
+                continue;
+            };
+            let sources = std::mem::take(&mut prepared.sources);
+            let payload = segment_payload(storage, key, sources).await?;
+            if let Some(op) =
+                crate::engine::vector::segment_retire::write(storage, ext, key, name, payload)
+                    .await?
+            {
+                ops.push(op);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (storage, jobs, ops);
+    Ok(())
+}
+
+/// Delete the segments of `keys` that no committed head references, and the segments of dropped indexes.
+///
+/// Call it after the batch that carries the ledger ops of [`write_vector_backings`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) async fn retire_vector_backings<S: StorageEngine>(
+    storage: &S,
+    keys: &[crate::engine::vector::VectorIndexKey],
+) -> NodeDbResult<()> {
+    if let Some(ext) = storage.as_vector_segment_ext() {
+        for key in keys {
+            crate::engine::vector::segment_retire::drain(storage, ext, key).await?;
+        }
+        crate::engine::vector::segment_retire::drain_dropped(storage, ext).await?;
+    }
+    Ok(())
+}
+
+pub(super) fn publish_vectors<S: StorageEngine>(
+    state: &crate::engine::vector::VectorState<S>,
+    jobs: &mut IndexJobs,
+) {
+    for (key, prepared) in std::mem::take(&mut jobs.vectors) {
+        prepared.publish(state, &key);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn write_segments<S: StorageEngine>(
     storage: &S,
     jobs: IndexJobs,
 ) -> NodeDbResult<()> {
-    if let Some(ext) = storage.as_vector_segment_ext() {
-        for (name, sources) in jobs.vectors {
-            if let Some((dim, vectors, surrogates)) = segment_payload(storage, &name, sources)
-                .await
-                .map_err(NodeDbError::from)?
-            {
-                ext.write_vector_segment(&name, dim, &vectors, &surrogates)
-                    .await
-                    .map_err(NodeDbError::from)?;
-            }
-        }
-    }
     if let Some(ext) = storage.as_graph_segment_ext() {
         for (name, checkpoint) in jobs.csr {
             ext.write_graph_segment(&name, &checkpoint)
@@ -32,9 +81,13 @@ pub(super) async fn write_segments<S: StorageEngine>(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::engine::vector::{
+        VectorIndexKey,
+        checkpoint::{backing_name, decode_checkpoint},
+    };
     use crate::{
         PagedbStorageMem,
         config::LiteConfig,
@@ -48,7 +101,7 @@ mod tests {
         },
     };
     use async_trait::async_trait;
-    use nodedb_client::NodeDb;
+    use nodedb_client::{NodeDb, NodeDbGraph};
     use nodedb_types::{Namespace, id::NodeId};
     use std::sync::{
         Arc,
@@ -92,6 +145,25 @@ mod tests {
         async fn delete(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
             self.inner.delete(ns, key).await
         }
+        async fn scan_prefix_from_budgeted(
+            &self,
+            ns: Namespace,
+            prefix: &[u8],
+            after_key: Option<&[u8]>,
+            max_records: usize,
+            max_bytes: usize,
+        ) -> Result<crate::storage::engine::PrefixScan, LiteError> {
+            if self.mode.load(Ordering::Relaxed) == VECTOR_READ
+                && ns == Namespace::Vector
+                && prefix.starts_with(b"vr:")
+            {
+                return Err(injected("durable vector read"));
+            }
+            self.inner
+                .scan_prefix_from_budgeted(ns, prefix, after_key, max_records, max_bytes)
+                .await
+        }
+
         async fn scan_prefix(
             &self,
             ns: Namespace,
@@ -105,7 +177,23 @@ mod tests {
             }
             self.inner.scan_prefix(ns, prefix).await
         }
+        /// Outbound queues stage their entries through one batch write, so
+        /// the fault lands on a batch that writes a pending namespace.
         async fn batch_write(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
+            let mode = self.mode.load(Ordering::Relaxed);
+            for op in ops {
+                if let WriteOp::Put { ns, .. } = op {
+                    match (mode, *ns) {
+                        (FTS_WRITE, Namespace::FtsDeletePending) => {
+                            return Err(injected("fts outbound write"));
+                        }
+                        (SPATIAL_WRITE, Namespace::SpatialDeletePending) => {
+                            return Err(injected("spatial outbound write"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             self.inner.batch_write(ops).await
         }
         async fn count(&self, ns: Namespace) -> Result<u64, LiteError> {
@@ -119,6 +207,16 @@ mod tests {
         ) -> Result<Vec<KvPair>, LiteError> {
             self.inner.scan_range(ns, start, limit).await
         }
+        async fn scan_keys_range(
+            &self,
+            ns: Namespace,
+            start: Option<&[u8]>,
+            end: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<Vec<Vec<u8>>, LiteError> {
+            self.inner.scan_keys_range(ns, start, end, limit).await
+        }
+
         async fn scan_range_bounded(
             &self,
             ns: Namespace,
@@ -158,6 +256,13 @@ mod tests {
         ) -> Result<Option<PagedbBacking>, LiteError> {
             self.inner.open_vector_segment(name).await
         }
+        async fn open_vector_segment_in(
+            &self,
+            pin: &crate::storage::pinned_read::PinnedRead,
+            name: &str,
+        ) -> Result<Option<PagedbBacking>, LiteError> {
+            self.inner.open_vector_segment_in(pin, name).await
+        }
         async fn delete_vector_segment(&self, name: &str) -> Result<(), LiteError> {
             self.inner.delete_vector_segment(name).await
         }
@@ -173,6 +278,13 @@ mod tests {
         }
         async fn open_graph_segment(&self, name: &str) -> Result<Option<Box<[u8]>>, LiteError> {
             self.inner.open_graph_segment(name).await
+        }
+        async fn open_graph_segment_in(
+            &self,
+            pin: &crate::storage::pinned_read::PinnedRead,
+            name: &str,
+        ) -> Result<Option<Box<[u8]>>, LiteError> {
+            self.inner.open_graph_segment_in(pin, name).await
         }
         async fn delete_graph_segment(&self, name: &str) -> Result<(), LiteError> {
             self.inner.delete_graph_segment(name).await
@@ -222,10 +334,20 @@ mod tests {
             assert!(db.flush().await.unwrap_err().to_string().contains(expected));
             mode.store(0, Ordering::Relaxed);
             db.flush().await.unwrap();
+            let key = VectorIndexKey::new("vectors", "");
+            let raw_key = key.checkpoint_key().unwrap();
+            let envelope = db
+                .storage
+                .get(Namespace::Vector, &raw_key)
+                .await
+                .unwrap()
+                .unwrap();
+            let checkpoint = decode_checkpoint(&raw_key, &envelope).unwrap();
+            let name = backing_name(&key, &checkpoint.stamp).unwrap();
             assert!(
                 db.storage
                     .inner
-                    .open_vector_segment("vectors")
+                    .open_vector_segment(&name)
                     .await
                     .unwrap()
                     .is_some()
@@ -247,9 +369,13 @@ mod tests {
         db.vector_insert("vectors", "a", &[1.0, 2.0], None)
             .await
             .unwrap();
-        crate::engine::vector::durable::remove(&db.storage.inner, "vectors", "a")
-            .await
-            .unwrap();
+        crate::engine::vector::durable::remove(
+            &db.storage.inner,
+            &VectorIndexKey::new("vectors", ""),
+            "a",
+        )
+        .await
+        .unwrap();
         let error = db.flush().await.unwrap_err();
         assert!(error.to_string().contains("no durable row"));
     }

@@ -91,33 +91,79 @@ async fn evicted_collection_lazily_reloads_on_search() {
     );
 }
 
-#[tokio::test]
-async fn check_and_evict_responds_to_pressure() {
-    // Tiny budget so any data triggers pressure.
-    let db = open_db_with_budget(100).await;
-
-    let vecs: Vec<(String, Vec<f32>)> = (0..10)
+/// One batch of `count` distinct `dim`-wide vectors, ids prefixed by `batch`.
+fn pressure_batch(batch: usize, count: usize, dim: usize) -> Vec<(String, Vec<f32>)> {
+    (0..count)
         .map(|i| {
-            let emb: Vec<f32> = (0..4).map(|d| ((i * 4 + d) as f32) * 0.1).collect();
-            (format!("v{i}"), emb)
+            let seed = batch * count + i;
+            let emb = (0..dim)
+                .map(|d| ((seed * 31 + d * 7) % 1009) as f32 * 0.001 + 0.001)
+                .collect();
+            (format!("b{batch}_{i}"), emb)
         })
-        .collect();
-    let refs: Vec<(&str, &[f32])> = vecs
+        .collect()
+}
+
+fn as_refs(batch: &[(String, Vec<f32>)]) -> Vec<(&str, &[f32])> {
+    batch
         .iter()
         .map(|(id, e)| (id.as_str(), e.as_slice()))
-        .collect();
-    db.batch_vector_insert("pressure_coll", &refs)
-        .await
-        .unwrap();
-    db.flush().await.unwrap();
+        .collect()
+}
 
-    // Memory pressure should be high.
-    db.update_memory_stats();
+/// Admission refuses a write that does not fit, so admitted writes fill the
+/// vector budget to its top without passing it. That level is Critical or
+/// worse. `check_and_evict` then frees graph memory a later write uses.
+#[tokio::test]
+async fn check_and_evict_relieves_pressure_that_admitted_writes_build() {
+    use nodedb_mem::{EngineId, PressureLevel};
+    const DIM: usize = 256;
+    const BATCH: usize = 10;
+    const COLLECTIONS: usize = 8;
+    let db = open_db_with_budget(10 * 1024 * 1024).await;
+
+    let mut written = 0usize;
+    let refusal = loop {
+        let batch = pressure_batch(written, BATCH, DIM);
+        let collection = format!("pressure_{}", written % COLLECTIONS);
+        match db.batch_vector_insert(&collection, &as_refs(&batch)).await {
+            Ok(()) => written += 1,
+            Err(error) => break error,
+        }
+        assert!(written < 10_000, "admission never refused a vector write");
+    };
+    // Either vector admission check refuses: the Emergency-pressure gate, or the
+    // reservation the write needs.
+    let refusal = refusal.to_string();
+    assert!(
+        refusal.contains("backpressure")
+            && (refusal.contains("vector preparation")
+                || refusal.contains("batch vector insert rejected")),
+        "the vector budget refuses the write: {refusal}"
+    );
+    assert!(
+        written > COLLECTIONS,
+        "every collection holds admitted writes"
+    );
+
+    let governor = db.governor();
+    assert!(governor.total_allocated() <= governor.global_ceiling());
+    assert!(governor.engine_pressure(EngineId::Vector) >= PressureLevel::Critical);
+    let before = governor.budget(EngineId::Vector).allocated();
 
     let evicted = db.check_and_evict().await.unwrap();
-    // Should evict something if pressure is Critical/Warning.
-    // With 100 byte budget, any HNSW data exceeds it.
-    assert!(evicted > 0 || db.governor().total_allocated() <= db.governor().global_ceiling());
+    assert!(evicted > 0, "pressure at the budget top evicts a graph");
+    assert!(governor.budget(EngineId::Vector).allocated() < before);
+    assert_eq!(
+        db.loaded_collections().unwrap().len(),
+        COLLECTIONS - evicted
+    );
+
+    // The freed graph memory admits a write the full budget refused.
+    let relief = pressure_batch(written, BATCH, DIM);
+    db.batch_vector_insert("pressure_relief", &as_refs(&relief))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

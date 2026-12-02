@@ -1,8 +1,19 @@
 //! COPY FROM: NDJSON and CSV file import into collections.
 
+use std::collections::{BTreeSet, HashMap};
+
+use nodedb_types::Value;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use super::super::{LockExt, NodeDbLite};
+use super::super::NodeDbLite;
+use super::super::convert::loro_fields;
+use super::reserved::check_user_collection;
+use crate::engine::crdt::engine::{CrdtField, CrdtUnitWrite};
+use crate::error::LiteError;
+use crate::query::document_ops::field_rules::{
+    FieldScope, PreparedFields, apply_field_rules, new_inferred_names,
+};
+use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -13,9 +24,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// Returns the number of documents imported.
     pub async fn copy_from_ndjson(&self, collection: &str, ndjson: &str) -> NodeDbResult<u64> {
-        let guard = self.fts_state.admit_mutation().await;
+        check_user_collection(collection)?;
+        let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let mut docs: Vec<(String, Vec<(String, loro::LoroValue)>)> = Vec::new();
+            let rules = self.query_engine.field_rules(collection).await?;
+            let declared_pk = crate::query::document_ops::unit::declared_primary_key_of(
+                &*self.storage,
+                collection,
+            )
+            .await?;
+            let mut docs: Vec<(String, PreparedFields<'static>)> = Vec::new();
+            let mut inferred_set = BTreeSet::new();
             for line in ndjson.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -24,47 +43,64 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 let obj: serde_json::Value = sonic_rs::from_str(line)
                     .map_err(|e| NodeDbError::bad_request(format!("invalid JSON: {e}")))?;
 
-                let id = obj
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(nodedb_types::id_gen::uuid_v7);
-
-                let mut fields = Vec::new();
-                if let serde_json::Value::Object(map) = &obj {
-                    for (k, v) in map {
-                        if k == "id" {
-                            continue;
-                        }
-                        fields.push((k.clone(), json_to_loro(v)));
+                let (id, fields) = match declared_pk.as_deref() {
+                    Some(pk) => {
+                        let fields = json_fields(obj, false);
+                        let value = fields.get(pk).ok_or_else(|| {
+                            NodeDbError::bad_request(format!(
+                                "row for '{collection}' omits declared primary-key column '{pk}'"
+                            ))
+                        })?;
+                        let id = crate::query::document_ops::unit::declared_key_identity(
+                            collection, pk, value,
+                        )?;
+                        (id, fields)
                     }
-                }
-                docs.push((id, fields));
+                    None => {
+                        let id = obj
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(nodedb_types::id_gen::uuid_v7);
+                        (id, json_fields(obj, true))
+                    }
+                };
+                let prepared = apply_field_rules(
+                    &rules,
+                    None,
+                    fields,
+                    FieldScope::Document,
+                    &self.query_engine.crs_context(),
+                )?;
+                inferred_set.extend(new_inferred_names(&rules, &prepared));
+                docs.push((id, prepared));
             }
 
-            let mut crdt = self.crdt.lock_or_recover();
             let count = docs.len() as u64;
-
-            use crate::engine::crdt::engine::CrdtField;
             let borrowed_fields: Vec<Vec<CrdtField<'_>>> = docs
                 .iter()
-                .map(|(_, fields)| {
-                    fields
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.clone()))
-                        .collect()
-                })
-                .collect();
-
-            let ops: Vec<(&str, &str, &[CrdtField<'_>])> = docs
+                .map(|(_, fields)| loro_fields(fields))
+                .collect::<Result<_, LiteError>>()?;
+            let rows: Vec<(&str, CrdtUnitWrite<'_>)> = docs
                 .iter()
                 .zip(borrowed_fields.iter())
-                .map(|((id, _), fields)| (collection, id.as_str(), fields.as_slice()))
+                .map(|((id, _), fields)| (id.as_str(), CrdtUnitWrite::Upsert(fields)))
                 .collect();
 
-            crdt.batch_upsert(&ops).map_err(NodeDbError::from)?;
-            drop(crdt);
-            self.reindex_documents_local(collection, docs.iter().map(|(id, _)| id.as_str()))?;
+            // Every document stages in one candidate and commits with its
+            // history versions and derived entries. A replaced row keeps its
+            // valid interval. The live documents change only after the commit.
+            let ids: Vec<&str> = rows.iter().map(|&(id, _)| id).collect();
+            let inferred: Vec<String> = inferred_set.into_iter().collect();
+            HistoryWrite::commit_keeping_intervals_with_inferred(
+                &self.query_engine,
+                guard.permit(),
+                collection,
+                &ids,
+                inferred,
+                |history, crdt| history.apply(crdt, collection, &rows),
+            )
+            .await?;
             Ok(count)
         }
         .await;
@@ -80,6 +116,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// ALL rows. Second pass coerces every value to the column's dominant type.
     /// This ensures type consistency within each column.
     pub async fn copy_from_csv(&self, collection: &str, csv_text: &str) -> NodeDbResult<u64> {
+        check_user_collection(collection)?;
+        let declared_pk =
+            crate::query::document_ops::unit::declared_primary_key_of(&*self.storage, collection)
+                .await?;
         let mut lines_iter = csv_text.lines();
         let header = lines_iter
             .next()
@@ -145,7 +185,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     obj.insert(col.to_string(), json_val);
                 }
             }
-            if id_col.is_none() {
+            if declared_pk.is_none() && id_col.is_none() {
                 obj.insert(
                     "id".to_string(),
                     serde_json::Value::String(nodedb_types::id_gen::uuid_v7()),
@@ -160,34 +200,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-/// Convert serde_json::Value to LoroValue for COPY FROM import.
-///
-/// Also used by the CRDT document-row ops, which receive their fields as a
-/// Control-Plane-built JSON object.
-pub(crate) fn json_to_loro(v: &serde_json::Value) -> loro::LoroValue {
-    match v {
-        serde_json::Value::Null => loro::LoroValue::Null,
-        serde_json::Value::Bool(b) => loro::LoroValue::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                loro::LoroValue::I64(i)
-            } else if let Some(f) = n.as_f64() {
-                loro::LoroValue::Double(f)
-            } else {
-                loro::LoroValue::String(n.to_string().into())
-            }
-        }
-        serde_json::Value::String(s) => loro::LoroValue::String(s.clone().into()),
-        serde_json::Value::Array(arr) => {
-            loro::LoroValue::List(arr.iter().map(json_to_loro).collect::<Vec<_>>().into())
-        }
-        serde_json::Value::Object(map) => loro::LoroValue::Map(
-            map.iter()
-                .map(|(k, v)| (k.to_string(), json_to_loro(v)))
-                .collect::<std::collections::HashMap<_, _>>()
-                .into(),
-        ),
-    }
+/// The fields of a COPY FROM JSON object. When `strip_id` is true (collections
+/// without a declared key), `id` is omitted because it lives as the document key.
+/// Each value reads as a `nodedb_types::Value`, so an integer past `i64` stays an
+/// exact number. A JSON value that is not an object has no field.
+fn json_fields(object: serde_json::Value, strip_id: bool) -> HashMap<String, Value> {
+    let serde_json::Value::Object(map) = object else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter(|(name, _)| !strip_id || name != "id")
+        .map(|(name, value)| (name, Value::from(value)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -195,15 +219,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_to_loro_roundtrip() {
+    fn json_fields_keep_every_field_but_the_id() {
         let json = serde_json::json!({
+            "id": "a",
             "name": "Alice",
             "age": 30,
             "active": true,
             "score": 99.5,
             "tags": ["a", "b"]
         });
-        let loro = json_to_loro(&json);
-        assert!(matches!(loro, loro::LoroValue::Map(_)));
+        let fields = json_fields(json.clone(), true);
+        assert_eq!(fields.len(), 5);
+        assert!(!fields.contains_key("id"));
+        assert_eq!(fields.get("age"), Some(&Value::Integer(30)));
+        let kept = json_fields(json, false);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept.get("id"), Some(&Value::String("a".into())));
+        let prepared = PreparedFields::derived(fields);
+        let loro = loro_fields(&prepared).expect("encode");
+        assert_eq!(loro.len(), 5);
     }
 }

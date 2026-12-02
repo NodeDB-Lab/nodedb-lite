@@ -7,13 +7,14 @@
 //! The variant is fully implemented (not `unreachable!`) because valid SQL can
 //! produce a ShuffleJoin plan and must return correct rows.
 
+use nodedb_types::SystemTimeScope;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::common::{hash_join, maps_to_result, scan_collection};
+use super::common::{hash_join, maps_to_result_with_columns, scan_collection_with_columns};
 
 pub async fn execute_shuffle_join<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
@@ -25,8 +26,11 @@ pub async fn execute_shuffle_join<S: StorageEngine>(
     // target_core is ignored on Lite: all data is local, no cross-core dispatch needed.
     _target_core: usize,
 ) -> Result<QueryResult, LiteError> {
-    let left_rows = scan_collection(engine, left_collection).await?;
-    let right_rows = scan_collection(engine, right_collection).await?;
+    // A shuffle join carries no system-time scope: it reads current rows.
+    let (mut columns, left_rows) =
+        scan_collection_with_columns(engine, left_collection, SystemTimeScope::Current).await?;
+    let (right_columns, right_rows) =
+        scan_collection_with_columns(engine, right_collection, SystemTimeScope::Current).await?;
 
     let left_keys: Vec<String> = on.iter().map(|(l, _)| l.clone()).collect();
     let right_keys: Vec<String> = on.iter().map(|(_, r)| r.clone()).collect();
@@ -41,8 +45,11 @@ pub async fn execute_shuffle_join<S: StorageEngine>(
         join_type,
         None,
         effective_limit,
-    );
-    Ok(maps_to_result(joined))
+    )?;
+    if !super::null_aware::emits_left_only(join_type) {
+        columns.extend(right_columns);
+    }
+    Ok(maps_to_result_with_columns(joined, columns))
 }
 
 #[cfg(test)]
@@ -77,7 +84,8 @@ mod tests {
             "inner",
             None,
             usize::MAX,
-        );
+        )
+        .expect("join");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["val"], Value::Integer(10));
         assert_eq!(result[0]["extra"], Value::Integer(99));

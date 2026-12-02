@@ -2,6 +2,7 @@
 //! Field-level and cross-key writes for the KV engine: field_set, transfer,
 //! transfer_item.
 
+use nodedb_physical::physical_plan::TransferAmount;
 use nodedb_types::Namespace;
 use nodedb_types::result::QueryResult;
 
@@ -27,150 +28,158 @@ pub async fn kv_field_set<S: StorageEngine>(
     field_updates: &[(String, Vec<u8>)],
     if_present: bool,
 ) -> Result<QueryResult, LiteError> {
-    let rkey = kv_key(collection, key);
-    let stored = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
-
-    let live = match stored {
-        None => None,
-        Some(raw) => {
-            let (deadline, user_bytes) = decode_value(&raw).ok_or_else(|| LiteError::Storage {
-                detail: "corrupt KV entry".into(),
+    crate::query::kv_ops::source::ordered(engine, async {
+        let rkey = kv_key(collection, key);
+        let stored = engine
+            .storage
+            .get(Namespace::Kv, &rkey)
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
             })?;
-            if is_expired(deadline) {
-                None
-            } else {
-                Some((deadline, user_bytes.to_vec()))
+
+        let live = match stored {
+            None => None,
+            Some(raw) => {
+                let (deadline, user_bytes) =
+                    decode_value(&raw).ok_or_else(|| LiteError::Storage {
+                        detail: "corrupt KV entry".into(),
+                    })?;
+                if is_expired(deadline) {
+                    None
+                } else {
+                    Some((deadline, user_bytes.to_vec()))
+                }
             }
+        };
+        if if_present && live.is_none() {
+            return Ok(QueryResult {
+                columns: vec![],
+                rows: vec![],
+                rows_affected: 0,
+                command: Some("UPDATE".into()),
+            });
         }
-    };
-    if if_present && live.is_none() {
-        return Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: 0,
-            command: Some("UPDATE".into()),
-        });
-    }
-    let old_deadline = live.as_ref().map_or(0, |(deadline, _)| *deadline);
-    let new_user_bytes = merge_field_updates(
-        collection,
-        live.as_ref().map(|(_, body)| body.as_slice()),
-        field_updates,
-    )?;
-    let encoded = encode_value(old_deadline, &new_user_bytes);
-    engine
-        .kv_local
-        .commit(
-            &*engine.storage,
+        let old_deadline = live.as_ref().map_or(0, |(deadline, _)| *deadline);
+        let new_user_bytes = merge_field_updates(
+            collection,
+            live.as_ref().map(|(_, body)| body.as_slice()),
+            field_updates,
+        )?;
+        let encoded = encode_value(old_deadline, &new_user_bytes);
+        crate::query::kv_ops::source::commit_engine(
+            engine,
             vec![WriteOp::Put {
                 ns: Namespace::Kv,
                 key: rkey,
                 value: encoded,
             }],
+            None,
         )
         .await?;
 
-    Ok(QueryResult {
-        columns: vec![],
-        rows: vec![],
-        rows_affected: 1,
-        command: Some("UPDATE".into()),
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: 1,
+            command: Some("UPDATE".into()),
+        })
     })
+    .await
 }
 
 /// Transfer: atomic fungible transfer between two keys in the same collection.
 ///
 /// Reads source and dest, validates source.field >= amount, writes both back.
+/// A decimal amount or balance moves by exact decimal arithmetic.
 pub async fn kv_transfer<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     source_key: &[u8],
     dest_key: &[u8],
     field: &str,
-    amount: f64,
+    amount: TransferAmount,
 ) -> Result<QueryResult, LiteError> {
-    let src_rkey = kv_key(collection, source_key);
-    let dst_rkey = kv_key(collection, dest_key);
+    crate::query::kv_ops::source::ordered(engine, async {
+        let src_rkey = kv_key(collection, source_key);
+        let dst_rkey = kv_key(collection, dest_key);
 
-    let src_raw = engine
-        .storage
-        .get(Namespace::Kv, &src_rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?
-        .ok_or_else(|| LiteError::BadRequest {
-            detail: format!("Transfer: source key not found in '{collection}'"),
-        })?;
-
-    let (src_deadline, src_user_bytes) =
-        decode_value(&src_raw).ok_or_else(|| LiteError::Storage {
-            detail: "corrupt KV entry: source".into(),
-        })?;
-    if is_expired(src_deadline) {
-        return Err(LiteError::BadRequest {
-            detail: "Transfer: source key is expired".into(),
-        });
-    }
-
-    let dst_raw = engine
-        .storage
-        .get(Namespace::Kv, &dst_rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
-    let dst_live = match dst_raw {
-        None => None,
-        Some(raw) => {
-            let (deadline, user_bytes) = decode_value(&raw).ok_or_else(|| LiteError::Storage {
-                detail: "corrupt KV entry: dest".into(),
+        let src_raw = engine
+            .storage
+            .get(Namespace::Kv, &src_rkey)
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
+            })?
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("Transfer: source key not found in '{collection}'"),
             })?;
-            if is_expired(deadline) {
-                None
-            } else {
-                Some((deadline, user_bytes.to_vec()))
-            }
+
+        let (src_deadline, src_user_bytes) =
+            decode_value(&src_raw).ok_or_else(|| LiteError::Storage {
+                detail: "corrupt KV entry: source".into(),
+            })?;
+        if is_expired(src_deadline) {
+            return Err(LiteError::BadRequest {
+                detail: "Transfer: source key is expired".into(),
+            });
         }
-    };
-    let dst_deadline = dst_live.as_ref().map_or(0, |(deadline, _)| *deadline);
-    let TransferRows {
-        source: src_bytes,
-        dest: dst_bytes,
-    } = compute_transfer(
-        collection,
-        src_user_bytes,
-        dst_live.as_ref().map(|(_, body)| body.as_slice()),
-        field,
-        amount,
-    )?;
 
-    let ops = vec![
-        WriteOp::Put {
-            ns: Namespace::Kv,
-            key: src_rkey,
-            value: encode_value(src_deadline, &src_bytes),
-        },
-        WriteOp::Put {
-            ns: Namespace::Kv,
-            key: dst_rkey,
-            value: encode_value(dst_deadline, &dst_bytes),
-        },
-    ];
-    engine.kv_local.commit(&*engine.storage, ops).await?;
+        let dst_raw = engine
+            .storage
+            .get(Namespace::Kv, &dst_rkey)
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
+            })?;
+        let dst_live = match dst_raw {
+            None => None,
+            Some(raw) => {
+                let (deadline, user_bytes) =
+                    decode_value(&raw).ok_or_else(|| LiteError::Storage {
+                        detail: "corrupt KV entry: dest".into(),
+                    })?;
+                if is_expired(deadline) {
+                    None
+                } else {
+                    Some((deadline, user_bytes.to_vec()))
+                }
+            }
+        };
+        let dst_deadline = dst_live.as_ref().map_or(0, |(deadline, _)| *deadline);
+        let TransferRows {
+            source: src_bytes,
+            dest: dst_bytes,
+        } = compute_transfer(
+            collection,
+            src_user_bytes,
+            dst_live.as_ref().map(|(_, body)| body.as_slice()),
+            field,
+            amount,
+        )?;
 
-    Ok(QueryResult {
-        columns: vec![],
-        rows: vec![],
-        rows_affected: 2,
-        command: None,
+        let ops = vec![
+            WriteOp::Put {
+                ns: Namespace::Kv,
+                key: src_rkey,
+                value: encode_value(src_deadline, &src_bytes),
+            },
+            WriteOp::Put {
+                ns: Namespace::Kv,
+                key: dst_rkey,
+                value: encode_value(dst_deadline, &dst_bytes),
+            },
+        ];
+        crate::query::kv_ops::source::commit_engine(engine, ops, None).await?;
+
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: 2,
+            command: None,
+        })
     })
+    .await
 }
 
 /// TransferItem: atomic non-fungible item transfer between two collections.
@@ -183,51 +192,54 @@ pub async fn kv_transfer_item<S: StorageEngine>(
     item_key: &[u8],
     dest_key: &[u8],
 ) -> Result<QueryResult, LiteError> {
-    let src_rkey = kv_key(source_collection, item_key);
-    let src_raw = engine
-        .storage
-        .get(Namespace::Kv, &src_rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?
-        .ok_or_else(|| LiteError::BadRequest {
-            detail: format!(
-                "TransferItem: item not found in source collection '{source_collection}'"
-            ),
-        })?;
+    crate::query::kv_ops::source::ordered(engine, async {
+        let src_rkey = kv_key(source_collection, item_key);
+        let src_raw = engine
+            .storage
+            .get(Namespace::Kv, &src_rkey)
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
+            })?
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!(
+                    "TransferItem: item not found in source collection '{source_collection}'"
+                ),
+            })?;
 
-    let (src_deadline, src_user_bytes) =
-        decode_value(&src_raw).ok_or_else(|| LiteError::Storage {
-            detail: "corrupt KV entry: source item".into(),
-        })?;
-    if is_expired(src_deadline) {
-        return Err(LiteError::BadRequest {
-            detail: "TransferItem: source item is expired".into(),
-        });
-    }
-    let item_bytes = src_user_bytes.to_vec();
+        let (src_deadline, src_user_bytes) =
+            decode_value(&src_raw).ok_or_else(|| LiteError::Storage {
+                detail: "corrupt KV entry: source item".into(),
+            })?;
+        if is_expired(src_deadline) {
+            return Err(LiteError::BadRequest {
+                detail: "TransferItem: source item is expired".into(),
+            });
+        }
+        let item_bytes = src_user_bytes.to_vec();
 
-    let dst_rkey = kv_key(dest_collection, dest_key);
-    let ops = vec![
-        WriteOp::Delete {
-            ns: Namespace::Kv,
-            key: src_rkey,
-        },
-        WriteOp::Put {
-            ns: Namespace::Kv,
-            key: dst_rkey,
-            value: encode_value(0, &item_bytes),
-        },
-    ];
-    engine.kv_local.commit(&*engine.storage, ops).await?;
+        let dst_rkey = kv_key(dest_collection, dest_key);
+        let ops = vec![
+            WriteOp::Delete {
+                ns: Namespace::Kv,
+                key: src_rkey,
+            },
+            WriteOp::Put {
+                ns: Namespace::Kv,
+                key: dst_rkey,
+                value: encode_value(0, &item_bytes),
+            },
+        ];
+        crate::query::kv_ops::source::commit_engine(engine, ops, None).await?;
 
-    Ok(QueryResult {
-        columns: vec![],
-        rows: vec![],
-        rows_affected: 1,
-        command: None,
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            rows_affected: 1,
+            command: None,
+        })
     })
+    .await
 }
 
 #[cfg(test)]

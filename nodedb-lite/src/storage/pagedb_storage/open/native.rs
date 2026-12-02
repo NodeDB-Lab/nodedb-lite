@@ -3,14 +3,14 @@
 //! Native constructors: open an on-disk store, and the opt-in discard path.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use pagedb::vfs::DefaultVfs;
-use pagedb::{Db, RealmId};
+use pagedb::{Db, PagedbError, RealmId};
 
+use crate::config::OpenMode;
 use crate::error::LiteError;
 use crate::storage::corruption::CorruptionPolicy;
-use crate::storage::encryption::Encryption;
+use crate::storage::encryption::{Encryption, SaltSource};
 use crate::storage::pagedb_storage::errors::is_corruption;
 use crate::storage::pagedb_storage::types::{PagedbStorage, lite_open_options};
 
@@ -49,22 +49,94 @@ impl PagedbStorage<DefaultVfs> {
         encryption: Encryption,
         policy: CorruptionPolicy,
     ) -> Result<Self, LiteError> {
+        Self::open_configured(path, encryption, policy, false).await
+    }
+
+    /// [`Self::open_with_policy`] with pagedb's `secure_delete` set to
+    /// `secure_delete`, as `LiteConfig::secure_delete` names it.
+    ///
+    /// A store this call recreates after corruption takes the same flag.
+    pub async fn open_configured(
+        path: impl AsRef<Path>,
+        encryption: Encryption,
+        policy: CorruptionPolicy,
+        secure_delete: bool,
+    ) -> Result<Self, LiteError> {
+        Self::open_with_mode(path, encryption, policy, secure_delete, OpenMode::Create).await
+    }
+
+    /// Open the store at `path` for reads only.
+    ///
+    /// The handle is a pagedb observer. The open writes nothing: no salt
+    /// sidecar, no lock file, no header. A writer in this process or another
+    /// keeps its store open beside it. Every write returns
+    /// [`LiteError::ReadOnly`]. The view is fixed at open, so a later commit
+    /// by a writer stays invisible until the store is reopened.
+    ///
+    /// A missing store returns [`LiteError::StoreNotFound`]. A damaged store
+    /// is reported and left alone, whatever the corruption policy.
+    pub async fn open_read_only(
+        path: impl AsRef<Path>,
+        encryption: Encryption,
+    ) -> Result<Self, LiteError> {
+        Self::open_with_mode(
+            path,
+            encryption,
+            CorruptionPolicy::FailClosed,
+            false,
+            OpenMode::ReadOnly,
+        )
+        .await
+    }
+
+    /// Open the store at `path` as `mode` says.
+    ///
+    /// - [`OpenMode::Create`] creates a missing store.
+    /// - [`OpenMode::OpenExisting`] and [`OpenMode::ReadOnly`] return
+    ///   [`LiteError::StoreNotFound`] for a missing store. That open creates
+    ///   nothing: no directory, no file, no salt sidecar.
+    /// - [`OpenMode::ReadOnly`] opens a pagedb observer, as
+    ///   [`Self::open_read_only`] describes. It never discards a damaged store.
+    pub async fn open_with_mode(
+        path: impl AsRef<Path>,
+        encryption: Encryption,
+        policy: CorruptionPolicy,
+        secure_delete: bool,
+        mode: OpenMode,
+    ) -> Result<Self, LiteError> {
         let path = path.as_ref();
-        let kek = crate::storage::encryption::resolve_kek_native(&encryption, path)?;
+        let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
+        let salt_source = if mode.creates() {
+            SaltSource::CreateIfMissing
+        } else {
+            // The probe reads only, so a missing store is refused before any
+            // salt, lock, or directory exists.
+            if !Db::exists(&vfs).await.map_err(LiteError::from)? {
+                return Err(store_not_found(path));
+            }
+            SaltSource::Existing
+        };
+        let kek = crate::storage::encryption::resolve_kek_native(&encryption, path, salt_source)?;
         let snapshot_descriptor = Some(
-            super::super::snapshot::metadata::SnapshotDescriptor::from_native(&encryption, path)?,
+            super::super::snapshot::metadata::SnapshotDescriptor::from_native(
+                &encryption,
+                path,
+                salt_source,
+            )?,
         );
         let realm = RealmId::new([0u8; 16]);
+        let options = lite_open_options(secure_delete).with_create_if_missing(mode.creates());
 
-        let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
-
-        match Db::open(vfs, kek, 4096, realm, lite_open_options()).await {
-            Ok(db) => Ok(Self {
-                db: Arc::new(db),
-                snapshot_descriptor,
-            }),
+        let opened = if mode.writes() {
+            Db::open(vfs, *kek, 4096, realm, options).await
+        } else {
+            Db::open_observer(vfs, *kek, 4096, realm, options).await
+        };
+        match opened {
+            Ok(db) => Ok(Self::from_db(db, snapshot_descriptor)),
+            Err(PagedbError::NotFound) => Err(store_not_found(path)),
             Err(e) if is_corruption(&e) && path.exists() => {
-                if !policy.may_discard() {
+                if !policy.may_discard() || !mode.writes() {
                     tracing::error!(
                         path = %path.display(),
                         error = %e,
@@ -79,7 +151,7 @@ impl PagedbStorage<DefaultVfs> {
                     "pagedb open detected corruption — the caller opted into discarding the \
                      store (rename aside, recreate fresh). The new database is empty."
                 );
-                Self::discard_and_recreate(path, &encryption).await
+                Self::discard_and_recreate(path, &encryption, secure_delete).await
             }
             Err(e) => Err(LiteError::from(e)),
         }
@@ -98,10 +170,19 @@ impl PagedbStorage<DefaultVfs> {
     pub(crate) async fn discard_and_recreate(
         path: &Path,
         encryption: &Encryption,
+        secure_delete: bool,
     ) -> Result<Self, LiteError> {
-        let kek = crate::storage::encryption::resolve_kek_native(encryption, path)?;
+        let kek = crate::storage::encryption::resolve_kek_native(
+            encryption,
+            path,
+            SaltSource::CreateIfMissing,
+        )?;
         let snapshot_descriptor = Some(
-            super::super::snapshot::metadata::SnapshotDescriptor::from_native(encryption, path)?,
+            super::super::snapshot::metadata::SnapshotDescriptor::from_native(
+                encryption,
+                path,
+                SaltSource::CreateIfMissing,
+            )?,
         );
         let realm = RealmId::new([0u8; 16]);
 
@@ -122,7 +203,7 @@ impl PagedbStorage<DefaultVfs> {
         }
 
         let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
-        let db = Db::open(vfs, kek, 4096, realm, lite_open_options())
+        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options(secure_delete))
             .await
             .map_err(|e2| LiteError::Storage {
                 detail: format!(
@@ -130,9 +211,13 @@ impl PagedbStorage<DefaultVfs> {
                     corrupt_path.display()
                 ),
             })?;
-        Ok(Self {
-            db: Arc::new(db),
-            snapshot_descriptor,
-        })
+        Ok(Self::from_db(db, snapshot_descriptor))
+    }
+}
+
+/// The refusal of an open that must find a store at `path`.
+fn store_not_found(path: &Path) -> LiteError {
+    LiteError::StoreNotFound {
+        path: path.display().to_string(),
     }
 }

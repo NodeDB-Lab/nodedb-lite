@@ -9,6 +9,7 @@
 //! - `exprs`: complex `QExpr` predicates (functions, arithmetic, IS NULL on
 //!   expressions) evaluated row-by-row in post-scan
 
+use nodedb_crs::CrsContext;
 use nodedb_query::expr::types::SqlExpr as QExpr;
 use nodedb_query::value_ops::is_truthy;
 use nodedb_sql::types::SqlValue;
@@ -50,9 +51,9 @@ impl LiteFilter {
     /// `Ok(true)` when `exprs` is empty. Short-circuits on the first `false`
     /// and on the first evaluation error, so a divide-by-zero in a predicate
     /// fails the statement instead of silently dropping the row.
-    pub fn eval_exprs(&self, doc: &Value) -> Result<bool, LiteError> {
+    pub fn eval_exprs(&self, doc: &Value, crs: &CrsContext<'_>) -> Result<bool, LiteError> {
         for e in &self.exprs {
-            if !is_truthy(&e.eval(doc)?) {
+            if !is_truthy(&e.eval(doc, crs)?) {
                 return Ok(false);
             }
         }
@@ -63,13 +64,13 @@ impl LiteFilter {
 /// Convert SQL WHERE filters and payload atoms into a `LiteFilter`.
 ///
 /// Primitive conditions (`Comparison`, `InList`, `Between`, `IsNull`,
-/// `IsNotNull`, `And`, `Or`, `Not`) are lowered into the `meta` field.
-/// Complex `Expr(SqlExpr)` predicates (functions, arithmetic, CASE, CAST …)
-/// are converted to `QExpr` and stored in `exprs` for row-by-row evaluation.
+/// `IsNotNull`, `And`, `Or`) are lowered into the `meta` field. A `Not`
+/// and a complex `Expr(SqlExpr)` predicate (functions, arithmetic, CASE,
+/// CAST …) are converted to `QExpr` and stored in `exprs` for row-by-row
+/// evaluation in three-valued logic.
 ///
 /// The only remaining `Err` paths are genuine client input errors:
 /// - `Range` payload atom with no bounds (malformed request)
-/// - Decimal literals that do not fit in `f64` (malformed request)
 /// - `SqlExpr` shapes with no evaluator form: a subquery or a wildcard.
 ///   The planner hands `IN`, `BETWEEN` and `LIKE` over as `Expr`
 ///   predicates, and `convert_sql_expr` lowers them.
@@ -109,8 +110,8 @@ pub(crate) fn sql_filters_to_metadata(
 ///
 /// The function drives the "primitive vs. expression" split:
 /// - Simple field predicates → `meta_parts`
-/// - `Expr(SqlExpr)` → converted to `QExpr` → `exprs`
-/// - `And` / `Or` / `Not` with mixed children → the whole subtree becomes
+/// - `Not` and `Expr(SqlExpr)` → converted to `QExpr` → `exprs`
+/// - `And` / `Or` with a `Not` or `Expr` child → the whole subtree becomes
 ///   a `QExpr` via expression conversion so that truth values compose
 ///   correctly across primitive and non-primitive children.
 fn convert_filter(
@@ -131,50 +132,69 @@ fn convert_filter(
     Ok(())
 }
 
+/// A filter that admits no row. A comparison with a NULL literal is
+/// unknown for every row, so WHERE keeps none.
+fn admits_none() -> MetadataFilter {
+    MetadataFilter::Or(Vec::new())
+}
+
+/// `field op value` as a filter that admits a row only when the comparison
+/// is TRUE. A NULL `value` makes the comparison unknown for every row. `<>`
+/// is unknown for a NULL or absent field, so it fails that row too.
+pub(crate) fn comparison_meta(field: &str, op: CompareOp, value: Value) -> MetadataFilter {
+    if value.is_null() {
+        return admits_none();
+    }
+    let field = field.to_string();
+    match op {
+        CompareOp::Eq => MetadataFilter::Eq { field, value },
+        CompareOp::Ne => MetadataFilter::And(vec![
+            MetadataFilter::Ne {
+                field: field.clone(),
+                value,
+            },
+            MetadataFilter::Ne {
+                field,
+                value: Value::Null,
+            },
+        ]),
+        CompareOp::Gt => MetadataFilter::Gt { field, value },
+        CompareOp::Ge => MetadataFilter::Gte { field, value },
+        CompareOp::Lt => MetadataFilter::Lt { field, value },
+        CompareOp::Le => MetadataFilter::Lte { field, value },
+    }
+}
+
+/// `field IN (values)` as a filter that admits a row only when the
+/// predicate is TRUE. A NULL list item equals no field, so it is dropped.
+pub(crate) fn in_list_meta(field: &str, values: impl IntoIterator<Item = Value>) -> MetadataFilter {
+    MetadataFilter::In {
+        field: field.to_string(),
+        values: values.into_iter().filter(|v| !v.is_null()).collect(),
+    }
+}
+
 /// Attempt to lower a `Filter` to a primitive `MetadataFilter` without any
-/// complex sub-expressions.  Returns `Err(())` when the filter contains
-/// `Expr(SqlExpr)` at any depth, signalling that the whole tree must be
-/// evaluated as a `QExpr`.
+/// complex sub-expressions. Returns `Err(())` when the filter holds a
+/// `Not` or an `Expr(SqlExpr)` at any depth: the whole tree then evaluates
+/// as a `QExpr`.
+///
+/// Each primitive admits a row only when its predicate is TRUE, so an
+/// unknown predicate fails the row. `And` and `Or` of such primitives keep
+/// that rule. `Not` of an unknown predicate is unknown, which no primitive
+/// form expresses, so `Not` evaluates in three-valued logic as a `QExpr`.
 fn try_convert_filter_to_meta(f: &Filter) -> Result<MetadataFilter, ()> {
     match &f.expr {
         FilterExpr::Comparison { field, op, value } => {
             let v = sql_value_to_value(value).map_err(|_| ())?;
-            Ok(match op {
-                CompareOp::Eq => MetadataFilter::Eq {
-                    field: field.clone(),
-                    value: v,
-                },
-                CompareOp::Ne => MetadataFilter::Ne {
-                    field: field.clone(),
-                    value: v,
-                },
-                CompareOp::Gt => MetadataFilter::Gt {
-                    field: field.clone(),
-                    value: v,
-                },
-                CompareOp::Ge => MetadataFilter::Gte {
-                    field: field.clone(),
-                    value: v,
-                },
-                CompareOp::Lt => MetadataFilter::Lt {
-                    field: field.clone(),
-                    value: v,
-                },
-                CompareOp::Le => MetadataFilter::Lte {
-                    field: field.clone(),
-                    value: v,
-                },
-            })
+            Ok(comparison_meta(field, *op, v))
         }
         FilterExpr::InList { field, values } => {
             let vs: Result<Vec<Value>, _> = values
                 .iter()
                 .map(|v| sql_value_to_value(v).map_err(|_| ()))
                 .collect();
-            Ok(MetadataFilter::In {
-                field: field.clone(),
-                values: vs?,
-            })
+            Ok(in_list_meta(field, vs?))
         }
         FilterExpr::Between { field, low, high } => {
             let lo = sql_value_to_value(low).map_err(|_| ())?;
@@ -208,11 +228,8 @@ fn try_convert_filter_to_meta(f: &Filter) -> Result<MetadataFilter, ()> {
                 sub.iter().map(try_convert_filter_to_meta).collect();
             Ok(MetadataFilter::Or(parts?))
         }
-        FilterExpr::Not(inner) => Ok(MetadataFilter::Not(Box::new(try_convert_filter_to_meta(
-            inner,
-        )?))),
-        // Complex expression: cannot be lowered to a primitive MetadataFilter.
-        FilterExpr::Expr(_) => Err(()),
+        // A negation and a complex expression have no primitive form.
+        FilterExpr::Not(_) | FilterExpr::Expr(_) => Err(()),
     }
 }
 
@@ -242,10 +259,18 @@ fn combine_arms(
 /// equivalent `QExpr::BinaryOp` so that `And`/`Or`/`Not` subtrees that mix
 /// primitives and expressions work correctly.
 pub(crate) fn filter_to_qexpr(f: &Filter) -> Result<QExpr, LiteError> {
+    filter_to_qexpr_with(f, &convert_sql_expr, &|field| Ok(field.to_string()))
+}
+
+pub(crate) fn filter_to_qexpr_with(
+    f: &Filter,
+    convert_expr: &dyn Fn(&nodedb_sql::types_expr::SqlExpr) -> Result<QExpr, LiteError>,
+    resolve: &dyn Fn(&str) -> Result<String, LiteError>,
+) -> Result<QExpr, LiteError> {
     use nodedb_query::expr::types::BinaryOp;
     match &f.expr {
         FilterExpr::Comparison { field, op, value } => {
-            let left = QExpr::Column(field.clone());
+            let left = QExpr::Column(resolve(field)?);
             let right = QExpr::Literal(sql_value_to_value(value)?);
             let qop = match op {
                 CompareOp::Eq => BinaryOp::Eq,
@@ -263,7 +288,7 @@ pub(crate) fn filter_to_qexpr(f: &Filter) -> Result<QExpr, LiteError> {
         }
         FilterExpr::InList { field, values } => {
             // Rewrite as OR of equality checks.
-            let col = QExpr::Column(field.clone());
+            let col = QExpr::Column(resolve(field)?);
             let arms: Result<Vec<QExpr>, LiteError> = values
                 .iter()
                 .map(|v| {
@@ -278,7 +303,7 @@ pub(crate) fn filter_to_qexpr(f: &Filter) -> Result<QExpr, LiteError> {
             Ok(combine_arms(arms?, BinaryOp::Or, false))
         }
         FilterExpr::Between { field, low, high } => {
-            let col = QExpr::Column(field.clone());
+            let col = QExpr::Column(resolve(field)?);
             let lo = QExpr::Literal(sql_value_to_value(low)?);
             let hi = QExpr::Literal(sql_value_to_value(high)?);
             let gte = QExpr::BinaryOp {
@@ -298,48 +323,49 @@ pub(crate) fn filter_to_qexpr(f: &Filter) -> Result<QExpr, LiteError> {
             })
         }
         FilterExpr::IsNull { field } => Ok(QExpr::IsNull {
-            expr: Box::new(QExpr::Column(field.clone())),
+            expr: Box::new(QExpr::Column(resolve(field)?)),
             negated: false,
         }),
         FilterExpr::IsNotNull { field } => Ok(QExpr::IsNull {
-            expr: Box::new(QExpr::Column(field.clone())),
+            expr: Box::new(QExpr::Column(resolve(field)?)),
             negated: true,
         }),
         FilterExpr::And(sub) => {
-            let arms: Result<Vec<QExpr>, LiteError> = sub.iter().map(filter_to_qexpr).collect();
+            let arms: Result<Vec<QExpr>, LiteError> = sub
+                .iter()
+                .map(|f| filter_to_qexpr_with(f, convert_expr, resolve))
+                .collect();
             Ok(combine_arms(arms?, BinaryOp::And, true))
         }
         FilterExpr::Or(sub) => {
-            let arms: Result<Vec<QExpr>, LiteError> = sub.iter().map(filter_to_qexpr).collect();
+            let arms: Result<Vec<QExpr>, LiteError> = sub
+                .iter()
+                .map(|f| filter_to_qexpr_with(f, convert_expr, resolve))
+                .collect();
             Ok(combine_arms(arms?, BinaryOp::Or, false))
         }
         FilterExpr::Not(inner) => {
-            let inner_q = filter_to_qexpr(inner)?;
+            let inner_q = filter_to_qexpr_with(inner, convert_expr, resolve)?;
             Ok(QExpr::BinaryOp {
                 left: Box::new(inner_q),
                 op: BinaryOp::Eq,
                 right: Box::new(QExpr::Literal(Value::Bool(false))),
             })
         }
-        FilterExpr::Expr(sql_expr) => convert_sql_expr(sql_expr),
+        FilterExpr::Expr(sql_expr) => convert_expr(sql_expr),
     }
 }
 
 fn convert_payload_atom(atom: &SqlPayloadAtom) -> Result<MetadataFilter, LiteError> {
     match atom {
-        SqlPayloadAtom::Eq(field, value) => {
-            let v = sql_value_to_value(value)?;
-            Ok(MetadataFilter::Eq {
-                field: field.clone(),
-                value: v,
-            })
-        }
+        SqlPayloadAtom::Eq(field, value) => Ok(comparison_meta(
+            field,
+            CompareOp::Eq,
+            sql_value_to_value(value)?,
+        )),
         SqlPayloadAtom::In(field, values) => {
             let vs: Result<Vec<Value>, LiteError> = values.iter().map(sql_value_to_value).collect();
-            Ok(MetadataFilter::In {
-                field: field.clone(),
-                values: vs?,
-            })
+            Ok(in_list_meta(field, vs?))
         }
         SqlPayloadAtom::Range {
             field,
@@ -388,29 +414,10 @@ fn convert_payload_atom(atom: &SqlPayloadAtom) -> Result<MetadataFilter, LiteErr
     }
 }
 
+/// The value a SQL literal denotes, by the conversion Origin's evaluator
+/// uses: a decimal stays exact, a UUID, duration or object keeps its type.
 pub(crate) fn sql_value_to_value(v: &SqlValue) -> Result<Value, LiteError> {
-    match v {
-        SqlValue::Int(i) => Ok(Value::Integer(*i)),
-        SqlValue::Float(f) => Ok(Value::Float(*f)),
-        SqlValue::Decimal(d) => {
-            d.to_string()
-                .parse::<f64>()
-                .map(Value::Float)
-                .map_err(|_| LiteError::BadRequest {
-                    detail: format!("decimal value {d} could not be converted to f64"),
-                })
-        }
-        SqlValue::String(s) => Ok(Value::String(s.clone())),
-        SqlValue::Bool(b) => Ok(Value::Bool(*b)),
-        SqlValue::Null => Ok(Value::Null),
-        SqlValue::Bytes(b) => Ok(Value::Bytes(b.clone())),
-        SqlValue::Array(elems) => {
-            let vs: Result<Vec<Value>, LiteError> = elems.iter().map(sql_value_to_value).collect();
-            Ok(Value::Array(vs?))
-        }
-        SqlValue::Timestamp(ts) => Ok(Value::NaiveDateTime(*ts)),
-        SqlValue::Timestamptz(ts) => Ok(Value::DateTime(*ts)),
-    }
+    nodedb_sql::query_expr::sql_value_to_value(v).map_err(LiteError::from)
 }
 
 #[cfg(test)]
@@ -471,7 +478,8 @@ mod tests {
             }
             Value::Object(map)
         };
-        lf.eval_exprs(&typed).expect("filter evaluation failed")
+        lf.eval_exprs(&typed, &CrsContext::builtin_only())
+            .expect("filter evaluation failed")
     }
 
     #[test]
@@ -577,7 +585,11 @@ mod tests {
             m.insert("age".to_string(), Value::Integer(30));
             m
         });
-        assert!(lf.eval_exprs(&doc_pass).expect("filter evaluation failed"));
+        let crs = CrsContext::builtin_only();
+        assert!(
+            lf.eval_exprs(&doc_pass, &crs)
+                .expect("filter evaluation failed")
+        );
 
         // age=29 → 29+1=30 > 30 → false
         let doc_fail = Value::Object({
@@ -585,7 +597,10 @@ mod tests {
             m.insert("age".to_string(), Value::Integer(29));
             m
         });
-        assert!(!lf.eval_exprs(&doc_fail).expect("filter evaluation failed"));
+        assert!(
+            !lf.eval_exprs(&doc_fail, &crs)
+                .expect("filter evaluation failed")
+        );
     }
 
     #[test]
@@ -608,5 +623,46 @@ mod tests {
         let lf2 = sql_filters_to_metadata(&[is_not_null], &[]).expect("ok");
         assert!(!eval_lite_filter(&lf2, &json!({"email": null})));
         assert!(eval_lite_filter(&lf2, &json!({"email": "x@y.z"})));
+    }
+
+    /// A predicate that is unknown for a NULL or absent field fails the row,
+    /// and so does its negation.
+    #[test]
+    fn an_unknown_predicate_fails_the_row() {
+        let lower = |filter: Filter| sql_filters_to_metadata(&[filter], &[]).expect("ok");
+        let ne = lower(make_comparison("a", CompareOp::Ne, SqlValue::Int(5)));
+        assert!(eval_lite_filter(&ne, &json!({"a": 4})));
+        assert!(!eval_lite_filter(&ne, &json!({"a": 5})));
+        assert!(!eval_lite_filter(&ne, &json!({"a": null})));
+        assert!(!eval_lite_filter(&ne, &json!({})));
+
+        for op in [CompareOp::Eq, CompareOp::Ne, CompareOp::Gt] {
+            let null_literal = lower(make_comparison("a", op, SqlValue::Null));
+            assert!(!eval_lite_filter(&null_literal, &json!({"a": null})));
+            assert!(!eval_lite_filter(&null_literal, &json!({"a": 4})));
+        }
+
+        let in_list = lower(Filter {
+            expr: FilterExpr::InList {
+                field: "a".into(),
+                values: vec![SqlValue::Int(5), SqlValue::Null],
+            },
+        });
+        assert!(eval_lite_filter(&in_list, &json!({"a": 5})));
+        assert!(!eval_lite_filter(&in_list, &json!({"a": 4})));
+        assert!(!eval_lite_filter(&in_list, &json!({"a": null})));
+
+        let not_gt = lower(Filter {
+            expr: FilterExpr::Not(Box::new(make_comparison(
+                "a",
+                CompareOp::Gt,
+                SqlValue::Int(6),
+            ))),
+        });
+        assert!(not_gt.meta.is_none());
+        assert!(eval_lite_filter(&not_gt, &json!({"a": 5})));
+        assert!(!eval_lite_filter(&not_gt, &json!({"a": 10})));
+        assert!(!eval_lite_filter(&not_gt, &json!({"a": null})));
+        assert!(!eval_lite_filter(&not_gt, &json!({})));
     }
 }

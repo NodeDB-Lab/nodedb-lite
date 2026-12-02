@@ -51,17 +51,16 @@ async fn write_body<S: StorageEngine>(
     deadline: u64,
     body: &[u8],
 ) -> Result<(), LiteError> {
-    engine
-        .kv_local
-        .commit(
-            &*engine.storage,
-            vec![WriteOp::Put {
-                ns: Namespace::Kv,
-                key: rkey.to_vec(),
-                value: encode_value(deadline, body),
-            }],
-        )
-        .await
+    crate::query::kv_ops::source::commit_engine(
+        engine,
+        vec![WriteOp::Put {
+            ns: Namespace::Kv,
+            key: rkey.to_vec(),
+            value: encode_value(deadline, body),
+        }],
+        None,
+    )
+    .await
 }
 
 /// The `LiteError` for an atomic that computed no value. The variants carry
@@ -94,23 +93,26 @@ pub async fn kv_incr<S: StorageEngine>(
     ttl_ms: u64,
     shape: &KvCounterShape,
 ) -> Result<QueryResult, LiteError> {
-    let rkey = kv_key(collection, key);
-    let (current, old_deadline) = read_live(engine, &rkey).await?;
-    let (value, written) =
-        compute::incr(current.as_deref(), delta, shape).map_err(|e| atomic_error(collection, e))?;
-    let deadline = if ttl_ms > 0 {
-        crate::runtime::now_millis().saturating_add(ttl_ms)
-    } else {
-        old_deadline
-    };
-    write_body(engine, &rkey, deadline, &written).await?;
+    crate::query::kv_ops::source::ordered(engine, async {
+        let rkey = kv_key(collection, key);
+        let (current, old_deadline) = read_live(engine, &rkey).await?;
+        let (value, written) = compute::incr(current.as_deref(), delta, shape)
+            .map_err(|e| atomic_error(collection, e))?;
+        let deadline = if ttl_ms > 0 {
+            crate::runtime::now_millis().saturating_add(ttl_ms)
+        } else {
+            old_deadline
+        };
+        write_body(engine, &rkey, deadline, &written).await?;
 
-    Ok(QueryResult {
-        columns: vec!["value".into()],
-        rows: vec![vec![Value::Integer(value)]],
-        rows_affected: 1,
-        command: None,
+        Ok(QueryResult {
+            columns: vec!["value".into()],
+            rows: vec![vec![Value::Integer(value)]],
+            rows_affected: 1,
+            command: None,
+        })
     })
+    .await
 }
 
 /// IncrFloat: atomic float increment. Returns the new value.
@@ -127,18 +129,21 @@ pub async fn kv_incr_float<S: StorageEngine>(
     delta: &str,
     shape: &KvCounterShape,
 ) -> Result<QueryResult, LiteError> {
-    let rkey = kv_key(collection, key);
-    let (current, old_deadline) = read_live(engine, &rkey).await?;
-    let (value, written) = compute::incr_float(current.as_deref(), delta, shape)
-        .map_err(|e| atomic_error(collection, e))?;
-    write_body(engine, &rkey, old_deadline, &written).await?;
+    crate::query::kv_ops::source::ordered(engine, async {
+        let rkey = kv_key(collection, key);
+        let (current, old_deadline) = read_live(engine, &rkey).await?;
+        let (value, written) = compute::incr_float(current.as_deref(), delta, shape)
+            .map_err(|e| atomic_error(collection, e))?;
+        write_body(engine, &rkey, old_deadline, &written).await?;
 
-    Ok(QueryResult {
-        columns: vec!["value".into()],
-        rows: vec![vec![Value::Float(value)]],
-        rows_affected: 1,
-        command: None,
+        Ok(QueryResult {
+            columns: vec!["value".into()],
+            rows: vec![vec![Value::Float(value)]],
+            rows_affected: 1,
+            command: None,
+        })
     })
+    .await
 }
 
 /// Cas: compare-and-swap.
@@ -153,23 +158,26 @@ pub async fn kv_cas<S: StorageEngine>(
     expected: &[u8],
     new_value: &[u8],
 ) -> Result<QueryResult, LiteError> {
-    let rkey = kv_key(collection, key);
-    let (current, old_deadline) = read_live(engine, &rkey).await?;
-    let (success, written) = compute::cas(current.as_deref(), expected, new_value)
-        .map_err(|e| atomic_error(collection, e))?;
-    if success {
-        write_body(engine, &rkey, old_deadline, &written).await?;
-    }
+    crate::query::kv_ops::source::ordered(engine, async {
+        let rkey = kv_key(collection, key);
+        let (current, old_deadline) = read_live(engine, &rkey).await?;
+        let (success, written) = compute::cas(current.as_deref(), expected, new_value)
+            .map_err(|e| atomic_error(collection, e))?;
+        if success {
+            write_body(engine, &rkey, old_deadline, &written).await?;
+        }
 
-    Ok(QueryResult {
-        columns: vec!["success".into(), "current_value".into()],
-        rows: vec![vec![
-            Value::Bool(success),
-            Value::Bytes(current.unwrap_or_default()),
-        ]],
-        rows_affected: if success { 1 } else { 0 },
-        command: None,
+        Ok(QueryResult {
+            columns: vec!["success".into(), "current_value".into()],
+            rows: vec![vec![
+                Value::Bool(success),
+                Value::Bytes(current.unwrap_or_default()),
+            ]],
+            rows_affected: if success { 1 } else { 0 },
+            command: None,
+        })
     })
+    .await
 }
 
 /// GetSet: atomically set a new value and return the old one.
@@ -181,18 +189,21 @@ pub async fn kv_get_set<S: StorageEngine>(
     key: &[u8],
     new_value: &[u8],
 ) -> Result<QueryResult, LiteError> {
-    let rkey = kv_key(collection, key);
-    let (old, old_deadline) = read_live(engine, &rkey).await?;
-    let written =
-        compute::getset(old.as_deref(), new_value).map_err(|e| atomic_error(collection, e))?;
-    write_body(engine, &rkey, old_deadline, &written).await?;
+    crate::query::kv_ops::source::ordered(engine, async {
+        let rkey = kv_key(collection, key);
+        let (old, old_deadline) = read_live(engine, &rkey).await?;
+        let written =
+            compute::getset(old.as_deref(), new_value).map_err(|e| atomic_error(collection, e))?;
+        write_body(engine, &rkey, old_deadline, &written).await?;
 
-    Ok(QueryResult {
-        columns: vec!["old_value".into()],
-        rows: vec![vec![old.map_or(Value::Null, Value::Bytes)]],
-        rows_affected: 1,
-        command: None,
+        Ok(QueryResult {
+            columns: vec!["old_value".into()],
+            rows: vec![vec![old.map_or(Value::Null, Value::Bytes)]],
+            rows_affected: 1,
+            command: None,
+        })
     })
+    .await
 }
 
 #[cfg(test)]

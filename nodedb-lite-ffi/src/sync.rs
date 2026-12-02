@@ -57,15 +57,20 @@ pub unsafe extern "C" fn nodedb_start_sync(
 
         // start_sync spawns the loop, so it needs a runtime context.
         let _guard = h.rt.enter();
-        if h.db.start_sync(config).is_none() {
-            record_error(
-                "sync is already running on this handle: stop it with \
-                 nodedb_stop_sync before starting it again",
-            );
-            return NODEDB_ERR_FAILED;
+        match h.db.start_sync(config) {
+            Ok(Some(_)) => NODEDB_OK,
+            Ok(None) => {
+                record_error(
+                    "sync is already running on this handle: stop it with \
+                     nodedb_stop_sync before starting it again",
+                );
+                NODEDB_ERR_FAILED
+            }
+            Err(e) => {
+                record_error(e);
+                NODEDB_ERR_FAILED
+            }
         }
-
-        NODEDB_OK
     })
 }
 

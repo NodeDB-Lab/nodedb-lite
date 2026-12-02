@@ -2,7 +2,10 @@
 //! ColumnarOp dispatch for the Lite physical visitor.
 
 use nodedb_physical::physical_plan::ColumnarOp;
+use nodedb_types::SystemTimeScope;
 
+use crate::engine::columnar::TruncateMode;
+use crate::engine::fts::ordinal_admission::SystemStamp;
 use crate::error::LiteError;
 use crate::query::columnar_ops;
 use crate::query::engine::LiteQueryEngine;
@@ -11,26 +14,15 @@ use crate::storage::engine::StorageEngine;
 use super::LitePhysicalFut;
 use super::policy::deny_policy;
 
-pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
+/// Run the write `op` under fresh write admission.
+fn admitted<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     op: &ColumnarOp,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
-    if permit.is_some()
-        || !matches!(
-            op,
-            ColumnarOp::Insert { .. }
-                | ColumnarOp::Update { .. }
-                | ColumnarOp::Delete { .. }
-                | ColumnarOp::Truncate { .. }
-        )
-    {
-        return dispatch_admitted(engine, permit, op);
-    }
     let op = op.clone();
     Ok(Box::pin(async move {
-        let guard = engine.fts_state.admit_mutation().await;
-        let result = match dispatch_admitted(engine, Some(guard.permit()), &op) {
+        let guard = engine.fts_state.admit_mutation().await?;
+        let result = match dispatch(engine, Some(guard.permit()), &op) {
             Ok(future) => future.await,
             Err(error) => Err(error),
         };
@@ -38,7 +30,11 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     }))
 }
 
-pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
+/// Dispatch `op` under `permit`. A write with no permit takes write
+/// admission first, so every write draws its ordinals under admission. A
+/// row write under the admission of an open transaction block stages into
+/// the block, as a SQL write does.
+pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
     op: &ColumnarOp,
@@ -56,27 +52,12 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             computed_columns,
             ..
         } => {
-            use nodedb_types::SystemTimeScope;
-            // Columnar does not implement all-versions audit in Lite.
-            if system_time.is_all_versions() {
-                return Err(LiteError::Unsupported {
-                    detail: "AS OF SYSTEM TIME NULL (all-versions) is not supported on \
-                             the columnar engine in Lite"
-                        .into(),
-                });
-            }
+            let cut = columnar_ops::reads::scan_cut(engine, collection.as_str(), *system_time)?;
             let col = collection.clone();
             let proj = projection.clone();
             let lim = *limit;
             let filt = filters.clone();
             let sort = sort_keys.clone();
-            // Only an explicit `AS OF SYSTEM TIME <ts>` narrows the read; every
-            // other scope (`Current`, and the all-versions case already rejected
-            // above) means "no system-time filter" → read the latest version.
-            let system_as_of_ms: Option<i64> = match system_time {
-                SystemTimeScope::AsOf(ms) => Some(*ms),
-                _ => None,
-            };
             let valid_at = *valid_at_ms;
             let pf = prefilter.clone();
             let cc = computed_columns.clone();
@@ -89,7 +70,7 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
                         limit: lim,
                         filters_bytes: filt,
                         sort_keys: sort,
-                        system_as_of_ms,
+                        cut,
                         valid_at_ms: valid_at,
                         prefilter: pf,
                         computed_columns: cc,
@@ -105,14 +86,20 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             format,
             intent,
             on_conflict_updates,
-            surrogates,
+            // Lite rows carry no global surrogate.
+            surrogates: _,
             schema_bytes,
             wal_lsn: _,
             provenance: _,
+            system_from,
+            restored_versions,
             rls_write_check,
             returning,
             rls_filters,
         } => {
+            let Some(permit) = permit else {
+                return admitted(engine, op);
+            };
             deny_policy(
                 "ColumnarOp::Insert",
                 returning.as_ref(),
@@ -124,36 +111,25 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             let fmt = format.clone();
             let int = *intent;
             let ocu = on_conflict_updates.clone();
-            let surr = surrogates.clone();
             let sb = schema_bytes.clone();
+            let first_stamp = *system_from;
+            let restored = restored_versions.clone();
             Ok(Box::pin(async move {
-                // `inserted_rows` feeds outbound sync, which is compiled out on wasm32.
-                #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-                let (result, inserted_rows) = columnar_ops::writes::insert(
+                let (result, _inserted_rows) = columnar_ops::writes::insert(
                     engine,
+                    permit,
                     col.as_str(),
                     columnar_ops::writes::InsertParams {
                         payload: &pay,
                         format: &fmt,
                         intent: int,
                         on_conflict_updates: &ocu,
-                        surrogates: &surr,
                         schema_bytes: &sb,
+                        system_from: SystemStamp::or_fresh(first_stamp, permit.ordinal_admission()),
+                        restored_versions: &restored,
                     },
                 )
                 .await?;
-                #[cfg(not(target_arch = "wasm32"))]
-                if !inserted_rows.is_empty() {
-                    crate::sync::reconcile_outbound_enqueue(
-                        engine
-                            .columnar
-                            .enqueue_outbound(col.as_str(), &inserted_rows)
-                            .await,
-                        "columnar insert",
-                        col.as_str(),
-                        "",
-                    )?;
-                }
                 Ok(result)
             }))
         }
@@ -162,42 +138,85 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             collection,
             filters,
             updates,
+            system_from,
             rls_write_check,
+            system_time,
         } => {
+            let Some(permit) = permit else {
+                return admitted(engine, op);
+            };
             deny_policy("ColumnarOp::Update", None, &[], rls_write_check)?;
+            dml_match_current("ColumnarOp::Update", collection.as_str(), system_time)?;
             let col = collection.clone();
             let filt = filters.clone();
             let upd = updates.clone();
+            let stamp = *system_from;
             Ok(Box::pin(async move {
-                columnar_ops::writes::update(engine, col.as_str(), &filt, &upd).await
+                let stamp = SystemStamp::or_fresh(stamp, permit.ordinal_admission());
+                columnar_ops::writes::update(engine, permit, col.as_str(), &filt, &upd, stamp).await
             }))
         }
 
         ColumnarOp::Delete {
             collection,
             filters,
+            system_from,
             rls_write_check,
+            system_time,
         } => {
+            let Some(permit) = permit else {
+                return admitted(engine, op);
+            };
             deny_policy("ColumnarOp::Delete", None, &[], rls_write_check)?;
+            dml_match_current("ColumnarOp::Delete", collection.as_str(), system_time)?;
             let col = collection.clone();
             let filt = filters.clone();
+            let stamp = *system_from;
             Ok(Box::pin(async move {
-                columnar_ops::writes::delete(engine, col.as_str(), &filt).await
+                let stamp = SystemStamp::or_fresh(stamp, permit.ordinal_admission());
+                columnar_ops::writes::delete(engine, permit, col.as_str(), &filt, stamp).await
             }))
         }
 
         ColumnarOp::Truncate {
             collection,
             restart_identity,
+            system_from,
+            erase_history,
+            provenance,
         } => {
+            // Sync provenance gates a truncate frame a Lite peer sends to
+            // Origin. Lite runs no idempotency gate for it.
+            if provenance.is_some() {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "ColumnarOp::Truncate on {collection} carries sync provenance, \
+                         which only Origin applies"
+                    ),
+                });
+            }
+            let Some(permit) = permit else {
+                return admitted(engine, op);
+            };
             let col = collection.clone();
             let restart = *restart_identity;
+            let mode = match (*erase_history, *system_from) {
+                (true, _) => TruncateMode::EraseHistory,
+                (false, Some(stamp)) => TruncateMode::At(stamp),
+                (false, None) => TruncateMode::Now,
+            };
             Ok(Box::pin(async move {
-                let result =
-                    columnar_ops::writes::truncate_coordinated(engine, permit, col.as_str())
-                        .await?;
-                crate::query::truncate::restart_identity(engine, col.as_str(), restart);
-                Ok(result)
+                crate::query::txn::truncate::stage::truncate(
+                    engine,
+                    Some(permit),
+                    crate::query::txn::truncate::stage::TruncateTarget {
+                        collection: col.as_str(),
+                        engine: nodedb_sql::types::query::EngineType::Columnar,
+                        mode,
+                        restart_identity: restart,
+                    },
+                )
+                .await
             }))
         }
 
@@ -207,13 +226,13 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             count,
             system_as_of_ms,
         } => {
+            let scope = system_as_of_ms.map_or(SystemTimeScope::Current, SystemTimeScope::AsOf);
+            let cut = columnar_ops::reads::scan_cut(engine, collection.as_str(), scope)?;
             let col = collection.clone();
             let cur = cursor.clone();
             let cnt = *count;
-            let sys_as_of = *system_as_of_ms;
             Ok(Box::pin(async move {
-                columnar_ops::reads::materialize_scan(engine, col.as_str(), &cur, cnt, sys_as_of)
-                    .await
+                columnar_ops::reads::materialize_scan(engine, col.as_str(), &cur, cnt, cut).await
             }))
         }
 
@@ -246,4 +265,20 @@ pub(super) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             ),
         }),
     }
+}
+
+/// An UPDATE or DELETE matches the newest version of each key. Lite keeps
+/// no transaction snapshot, so a `TxnSnapshot` match, or any other scope,
+/// answers `Unsupported`. Inside a block the newest version is the block's
+/// own.
+fn dml_match_current(op: &str, collection: &str, scope: &SystemTimeScope) -> Result<(), LiteError> {
+    if scope.is_current() {
+        return Ok(());
+    }
+    Err(LiteError::Unsupported {
+        detail: format!(
+            "{op} on {collection}: matching rows at {scope:?} needs a transaction \
+             snapshot, which Lite does not keep; Lite matches the current rows"
+        ),
+    })
 }

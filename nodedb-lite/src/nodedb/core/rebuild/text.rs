@@ -19,7 +19,7 @@ const CRDT_REBUILD_ID_COUNT: usize = 256;
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Rebuild ordinary document text and legacy columnar text after an incompatible checkpoint.
     pub(crate) async fn rebuild_text_indices(&self) -> Result<(), LiteError> {
-        let permit = self.fts_state.admit_exclusive().await;
+        let permit = self.fts_state.admit_exclusive().await?;
         let mut collections: BTreeSet<String> = self
             .crdt
             .lock_or_recover()
@@ -34,8 +34,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .into_keys(),
         );
         for collection in collections {
-            if collection.starts_with("__")
-                || self.columnar.schema(&collection).is_some()
+            if crate::nodedb::collection::is_reserved_collection(&collection)
+                || self
+                    .columnar
+                    .schema(&collection)
+                    .expect("columnar metadata")
+                    .is_some()
                 || self.is_authoritative_text_collection(&collection).await?
             {
                 continue;
@@ -48,7 +52,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.fts_state
                 .manager
                 .lock_or_recover()
-                .release_for_rebuild(&collection);
+                .release_for_rebuild(&collection)?;
             let candidate = build_collection_replacement(
                 &*self.storage,
                 &self.crdt,
@@ -62,16 +66,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.fts_state
                 .manager
                 .lock_or_recover()
-                .publish_replacement(candidate);
+                .publish_replacement(candidate)?;
+            self.fts_state
+                .commits
+                .snapshots
+                .bump_structural(&collection);
         }
-        self.rebuild_sparse_documents().await?;
         self.rebuild_columnar_text().await?;
         Ok(())
     }
 
     /// Strict and valid-time text replaces checkpoint postings on every open.
     pub(crate) async fn rebuild_authoritative_text_indices(&self) -> Result<(), LiteError> {
-        let permit = self.fts_state.admit_exclusive().await;
+        let permit = self.fts_state.admit_exclusive().await?;
         let mut collections: BTreeSet<String> =
             self.strict.collection_names().into_iter().collect();
         collections.extend(self.list_bitemporal_collections().await?);
@@ -84,7 +91,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.fts_state
                 .manager
                 .lock_or_recover()
-                .release_for_rebuild(&collection);
+                .release_for_rebuild(&collection)?;
             let candidate = build_collection_replacement(
                 &*self.storage,
                 &self.crdt,
@@ -98,7 +105,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.fts_state
                 .manager
                 .lock_or_recover()
-                .publish_replacement(candidate);
+                .publish_replacement(candidate)?;
+            self.fts_state
+                .commits
+                .snapshots
+                .bump_structural(&collection);
         }
         Ok(())
     }

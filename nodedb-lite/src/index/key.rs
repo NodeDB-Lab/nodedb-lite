@@ -15,8 +15,10 @@
 //! an equality lookup is a prefix scan over `prefix | value`.
 //!
 //! A value encodes as one class tag byte followed by the payload. Classes sort
-//! `bool < number < datetime < string < other`; within a class the bytes sort
-//! as the values do, so a range scan over one class is a byte-range scan.
+//! `bool < number < datetime < duration < string < other`. Within a class
+//! the bytes sort as the values do, so a range scan over one class is a
+//! byte-range scan. A UUID encodes in the string class as its canonical
+//! text, the text `Value::sql_order` compares it by.
 
 use nodedb_types::value::Value;
 
@@ -35,6 +37,7 @@ pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const TAG_BOOL: u8 = 0x10;
 pub(crate) const TAG_NUMBER: u8 = 0x20;
 pub(crate) const TAG_DATETIME: u8 = 0x30;
+pub(crate) const TAG_DURATION: u8 = 0x38;
 pub(crate) const TAG_STRING: u8 = 0x40;
 pub(crate) const TAG_OTHER: u8 = 0x50;
 
@@ -68,9 +71,15 @@ pub(crate) fn defs_prefix() -> Vec<u8> {
 
 /// The key one index definition is stored under.
 pub(crate) fn def_key(collection: &str, name: &str) -> Vec<u8> {
+    let mut key = collection_defs_prefix(collection);
+    push_component(&mut key, name);
+    key
+}
+
+/// Prefix of every stored index definition on `collection`.
+pub(crate) fn collection_defs_prefix(collection: &str) -> Vec<u8> {
     let mut key = defs_prefix();
     push_component(&mut key, collection);
-    push_component(&mut key, name);
     key
 }
 
@@ -203,7 +212,12 @@ pub(crate) fn encode_typed(value: &Value) -> Option<Vec<u8>> {
         // Coerced comparison reads a decimal as the f64 it denotes.
         Value::Decimal(d) => d.to_string().parse::<f64>().ok().map(encode_number),
         Value::DateTime(dt) | Value::NaiveDateTime(dt) => Some(encode_datetime(dt.micros)),
+        Value::Duration(d) => Some(encode_signed(TAG_DURATION, d.micros)),
         Value::String(s) => Some(encode_escaped(TAG_STRING, s.as_bytes())),
+        Value::Uuid(u) => {
+            let text = nodedb_types::id_gen::canonical_uuid(u).unwrap_or_else(|| u.clone());
+            Some(encode_escaped(TAG_STRING, text.as_bytes()))
+        }
         other => {
             let bytes = zerompk::to_msgpack_vec(other).ok()?;
             Some(encode_escaped(TAG_OTHER, &bytes))
@@ -216,9 +230,11 @@ pub(crate) fn encode_typed(value: &Value) -> Option<Vec<u8>> {
 /// SQL equality and ordering on documents coerce: the string `'7'` equals the
 /// number `7`, and a timestamp string compares as a timestamp. A string is
 /// therefore stored as a string, and also as a number when it parses as one
-/// and as a datetime when it parses as one. A lookup probes the same classes,
-/// so the entries it finds are a superset of the rows the comparison matches;
-/// the reader checks each candidate against the comparison itself.
+/// and as a datetime when it parses as one. A string that reads as a UUID,
+/// and as no number, is also stored as the UUID's canonical text. A lookup
+/// probes the same classes, so the entries it finds are a superset of the
+/// rows the comparison matches; the reader checks each candidate against the
+/// comparison itself.
 pub(crate) fn encode_coercible(value: &Value) -> Vec<Vec<u8>> {
     let Value::String(s) = value else {
         return encode_typed(value).into_iter().collect();
@@ -226,6 +242,10 @@ pub(crate) fn encode_coercible(value: &Value) -> Vec<Vec<u8>> {
     let mut keys = vec![encode_escaped(TAG_STRING, s.as_bytes())];
     if let Ok(n) = s.parse::<f64>() {
         keys.push(encode_number(n));
+    } else if let Some(uuid) = nodedb_types::id_gen::canonical_uuid(s)
+        && uuid != *s
+    {
+        keys.push(encode_escaped(TAG_STRING, uuid.as_bytes()));
     }
     if let Some(dt) = nodedb_types::NdbDateTime::parse(s) {
         keys.push(encode_datetime(dt.micros));
@@ -237,7 +257,7 @@ pub(crate) fn encode_coercible(value: &Value) -> Vec<Vec<u8>> {
 pub(crate) fn encoded_len(bytes: &[u8]) -> Option<usize> {
     match *bytes.first()? {
         TAG_BOOL => (bytes.len() >= 2).then_some(2),
-        TAG_NUMBER | TAG_DATETIME => (bytes.len() >= 9).then_some(9),
+        TAG_NUMBER | TAG_DATETIME | TAG_DURATION => (bytes.len() >= 9).then_some(9),
         TAG_STRING | TAG_OTHER => {
             let mut i = 1;
             while i + 1 < bytes.len() {
@@ -279,9 +299,15 @@ fn encode_number(f: f64) -> Vec<u8> {
 }
 
 fn encode_datetime(micros: i64) -> Vec<u8> {
-    let sortable = (micros as u64) ^ (1u64 << 63);
+    encode_signed(TAG_DATETIME, micros)
+}
+
+/// `tag` then `value` big-endian with the sign bit flipped, so byte order
+/// is value order.
+fn encode_signed(tag: u8, value: i64) -> Vec<u8> {
+    let sortable = (value as u64) ^ (1u64 << 63);
     let mut out = Vec::with_capacity(9);
-    out.push(TAG_DATETIME);
+    out.push(tag);
     out.extend_from_slice(&sortable.to_be_bytes());
     out
 }
@@ -356,6 +382,31 @@ mod tests {
         assert!(keys.contains(&typed(Value::String("7".into()))));
     }
 
+    /// A UUID compares by its canonical text under `Value::sql_order`, so a
+    /// typed UUID and UUID text in any case share a key.
+    #[test]
+    fn a_uuid_and_its_text_share_a_key() {
+        let canonical = "550e8400-e29b-41d4-a716-446655440000";
+        let typed_uuid = typed(Value::Uuid(canonical.to_uppercase()));
+        assert_eq!(typed_uuid, typed(Value::String(canonical.into())));
+        let keys = encode_coercible(&Value::String(canonical.to_uppercase()));
+        assert!(keys.contains(&typed_uuid));
+    }
+
+    #[test]
+    fn durations_sort_by_micros() {
+        let keys: Vec<Vec<u8>> = [-5, 0, 7]
+            .into_iter()
+            .map(|micros| {
+                typed(Value::Duration(nodedb_types::NdbDuration::from_micros(
+                    micros,
+                )))
+            })
+            .collect();
+        assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
+        assert_eq!(encoded_len(&keys[0]), Some(9));
+    }
+
     #[test]
     fn values_containing_separators_keep_their_document_id() {
         let prefix = index_prefix("c:x", "i:y");
@@ -384,5 +435,12 @@ mod tests {
         let ab = collection_prefix("a:b");
         assert!(!ab.starts_with(&a));
         assert!(!a.starts_with(&ab));
+
+        let a = collection_defs_prefix("a");
+        let ab = collection_defs_prefix("a:b");
+        assert!(!ab.starts_with(&a));
+        assert!(!a.starts_with(&ab));
+        assert!(def_key("a", "index:b").starts_with(&a));
+        assert!(!def_key("a:b", "index").starts_with(&a));
     }
 }

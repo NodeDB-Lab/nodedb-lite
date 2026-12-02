@@ -8,6 +8,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::msgpack_helpers::{write_array_header, write_bin};
+use crate::query::txn::kv::StagedState;
 use crate::storage::engine::StorageEngine;
 
 // ─── Encoding helpers ────────────────────────────────────────────────────────
@@ -61,14 +62,24 @@ pub async fn kv_get<S: StorageEngine>(
     key: &[u8],
     _surrogate_ceiling: Option<u32>,
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
-    let stored = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
+    // Inside a block, a key the block wrote reads its staged entry.
+    match crate::query::txn::kv::scoped_live(&rkey)? {
+        StagedState::Value { body, .. } => {
+            return Ok(QueryResult {
+                columns: vec!["key".into(), "value".into()],
+                rows: vec![vec![Value::Bytes(key.to_vec()), Value::Bytes(body)]],
+                rows_affected: 0,
+                command: None,
+            });
+        }
+        StagedState::Deleted => return Ok(QueryResult::empty()),
+        StagedState::Unstaged => {}
+    }
+    let pin = crate::storage::snapshot_scope::scoped_pin();
+    let stored =
+        super::overlay::read_stored_with_pin(&*engine.storage, pin.as_deref(), &rkey).await?;
 
     match stored {
         None => Ok(QueryResult::empty()),
@@ -103,14 +114,11 @@ pub async fn kv_get_ttl<S: StorageEngine>(
     collection: &str,
     key: &[u8],
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
-    let stored = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
+    let stored =
+        super::overlay::read_stored_with_pin(&*engine.storage, pin.as_deref(), &rkey).await?;
 
     let ttl_ms: i64 = match stored {
         None => -2,
@@ -142,16 +150,13 @@ pub async fn kv_batch_get<S: StorageEngine>(
     collection: &str,
     keys: &[Vec<u8>],
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
     for key in keys {
         let rkey = kv_key(collection, key);
-        let stored = engine
-            .storage
-            .get(Namespace::Kv, &rkey)
-            .await
-            .map_err(|e| LiteError::Storage {
-                detail: e.to_string(),
-            })?;
+        let stored =
+            super::overlay::read_stored_with_pin(&*engine.storage, pin.as_deref(), &rkey).await?;
         let val = match stored {
             None => Value::Null,
             Some(raw) => match decode_value(&raw) {
@@ -182,14 +187,11 @@ pub async fn kv_field_get<S: StorageEngine>(
     key: &[u8],
     fields: &[String],
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
     let rkey = kv_key(collection, key);
-    let stored = engine
-        .storage
-        .get(Namespace::Kv, &rkey)
-        .await
-        .map_err(|e| LiteError::Storage {
-            detail: e.to_string(),
-        })?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
+    let stored =
+        super::overlay::read_stored_with_pin(&*engine.storage, pin.as_deref(), &rkey).await?;
 
     let raw = match stored {
         None => return Ok(QueryResult::empty()),
@@ -234,44 +236,59 @@ pub async fn kv_scan<S: StorageEngine>(
     match_pattern: Option<&str>,
     _surrogate_ceiling: Option<u32>,
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
+    let pin = crate::storage::snapshot_scope::scoped_pin();
     let start = kv_key(collection, cursor);
     // Every key of `collection` sorts below `{collection}\x01`, so the scan
     // stops at the collection's end instead of reading later collections.
     let mut end = collection.as_bytes().to_vec();
     end.push(1);
+    // Inside a block that wrote the collection, its staged entries merge
+    // over the published ones. Each staged delete can hide one published
+    // entry, so the read takes that many more.
+    let staged = match crate::query::txn::kv::scoped_block() {
+        Some(block) => block.kv_staged(collection)?,
+        None => None,
+    };
+    let overlay_entries = pin
+        .as_deref()
+        .map(|pin| {
+            super::overlay::overlay_in_range(pin.kv_overlay(), collection, Some(cursor), None)
+        })
+        .unwrap_or_default();
+    let extra = overlay_entries.len().saturating_add(
+        staged
+            .as_ref()
+            .map_or(0, crate::query::txn::kv::StagedKv::len),
+    );
+    let limit = if count == 0 {
+        0
+    } else if pin.is_some() {
+        count.saturating_add(extra).saturating_add(32)
+    } else {
+        count.saturating_add(extra)
+    };
     let entries = engine
         .storage
-        .scan_range_bounded(Namespace::Kv, Some(&start), Some(&end), Some(count))
+        .scan_range_bounded(Namespace::Kv, Some(&start), Some(&end), Some(limit))
         .await
         .map_err(|e| LiteError::Storage {
             detail: e.to_string(),
         })?;
 
-    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(count.min(entries.len()));
-    for (composite_key, raw_value) in &entries {
-        let Some((coll, user_key_bytes)) = split_kv_key(composite_key) else {
-            continue;
-        };
-        if coll != collection {
-            break;
-        }
-        let Some((deadline, user_bytes)) = decode_value(raw_value) else {
-            continue;
-        };
-        if is_expired(deadline) {
-            continue;
-        }
-        if let Some(pattern) = match_pattern {
-            let key_str = String::from_utf8_lossy(user_key_bytes);
-            if !glob_matches(pattern, &key_str) {
-                continue;
-            }
-        }
-        rows.push(vec![
-            Value::Bytes(user_key_bytes.to_vec()),
-            Value::Bytes(user_bytes.to_vec()),
-        ]);
+    let mut found = super::overlay::merge_overlay_entries(collection, entries, &overlay_entries);
+    if let Some(staged) = &staged {
+        found = staged.overlay(found)?;
+        found.retain(|(key, _)| key.as_slice() >= cursor);
     }
+    if let Some(pattern) = match_pattern {
+        found.retain(|(key, _)| glob_matches(pattern, &String::from_utf8_lossy(key)));
+    }
+    found.truncate(count);
+    let rows = found
+        .into_iter()
+        .map(|(key, body)| vec![Value::Bytes(key), Value::Bytes(body)])
+        .collect();
 
     Ok(QueryResult {
         columns: vec!["key".into(), "value".into()],
@@ -291,6 +308,9 @@ pub async fn kv_scan<S: StorageEngine>(
 ///   `[ next_cursor: bytes, entries: [[key: bytes, value: bytes], ...] ]`
 /// `next_cursor` is empty when the scan is complete.
 ///
+/// `only_key` reads that one key in place of a page after `cursor`, as a
+/// clone copy-up does. It answers at most one entry and an empty cursor.
+///
 /// `surrogate_ceiling` is accepted for plan-shape compatibility with Origin
 /// but unused — see [`kv_get`] for the rationale.
 pub async fn kv_materialize_scan<S: StorageEngine>(
@@ -298,8 +318,32 @@ pub async fn kv_materialize_scan<S: StorageEngine>(
     collection: &str,
     cursor: &[u8],
     count: usize,
+    only_key: Option<&[u8]>,
     _surrogate_ceiling: Option<u32>,
 ) -> Result<QueryResult, LiteError> {
+    let _source = super::source::read(engine).await?;
+    if let Some(key) = only_key {
+        let stored = engine
+            .storage
+            .get(Namespace::Kv, &kv_key(collection, key))
+            .await
+            .map_err(|e| LiteError::Storage {
+                detail: e.to_string(),
+            })?;
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = stored
+            .as_deref()
+            .and_then(decode_value)
+            .filter(|(deadline, _)| !is_expired(*deadline))
+            .map(|(_, user_bytes)| (key.to_vec(), user_bytes.to_vec()))
+            .into_iter()
+            .collect();
+        return Ok(QueryResult {
+            columns: vec!["payload".into()],
+            rows: vec![vec![Value::Bytes(encode_materialize_payload(&[], &pairs))]],
+            rows_affected: 0,
+            command: None,
+        });
+    }
     let start = kv_key(collection, cursor);
     let raw_entries = engine
         .storage
@@ -389,3 +433,7 @@ fn glob_matches(pattern: &str, input: &str) -> bool {
     }
     pi == pat.len()
 }
+
+#[cfg(test)]
+#[path = "reads_tests.rs"]
+mod tests;

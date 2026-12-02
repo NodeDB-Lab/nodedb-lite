@@ -14,8 +14,8 @@
 //!   `nodedb_columnar::SegmentWriter`.  These are potentially large and
 //!   immutable once written.
 //! - **B+ tree** (`Namespace::Columnar`): segment metadata list
-//!   (`{collection}:meta`), delete bitmaps (`{collection}:del:{id}`), and
-//!   schema entries.  All small and point-lookup hot.
+//!   (`{collection}:meta`), the engine state with delete bitmaps and row
+//!   version stamps (`{collection}:state`), and schema entries.
 //!
 //! Segment metadata already carries the full list of segment IDs, so no
 //! auxiliary sentinel index is needed (unlike the FTS path which lacks an
@@ -24,6 +24,7 @@
 //! Only compiled on non-WASM targets.  WASM stays on the KV blob path.
 
 use crate::error::LiteError;
+use crate::storage::pinned_read::PinnedRead;
 
 /// Extension trait: write, open, and delete columnar segment data backed by
 /// pagedb encrypted segment files.
@@ -67,6 +68,17 @@ pub trait ColumnarSegmentExt: Send + Sync {
         collection: &str,
         segment_id: u32,
     ) -> Result<Option<Box<[u8]>>, LiteError>;
+
+    /// Open a columnar segment through `pin`.
+    async fn open_columnar_segment_in(
+        &self,
+        pin: &PinnedRead,
+        collection: &str,
+        segment_id: u32,
+    ) -> Result<Option<Box<[u8]>>, LiteError> {
+        pin.require_unpinned()?;
+        self.open_columnar_segment(collection, segment_id).await
+    }
 
     /// Delete the columnar segment for `(collection, segment_id)`.
     ///

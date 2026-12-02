@@ -2,141 +2,399 @@
 
 //! Text-index upkeep for SQL writes.
 //!
-//! Every SQL write to a schemaless or strict collection ends here, so a
-//! SQL-written row is text-searchable and a SQL update or delete leaves no
-//! stale terms. The index work itself is shared with the `NodeDb` trait
-//! path: `engine::fts::maintain` for schemaless documents and
-//! `engine::index_integration` for strict rows.
+//! Prepared sources stage text changes and build sparse candidates before storage.
+//! Schemaless sources also prepare document indexes here.
+//! Strict scalar indexes stay with their strict source candidate.
 
 use nodedb_types::value::Value;
 
-use crate::engine::fts::maintain;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::fts::maintain::FtsOutbound;
-use crate::engine::index_integration::{
-    deindex_row_text, index_geohash, index_row_text, pk_row_id, row_id,
-};
+use crate::engine::fts::manager::{PreparedCollectionMutation, TextStamp};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+use crate::storage::publish_hook::CommitId;
+use crate::storage::publish_notes::PublishNotes;
+use crate::storage::source_commit::PreparedSourcePublication;
+
+#[path = "text_index_columnar.rs"]
+mod columnar;
+#[path = "text_index_hydration.rs"]
+mod hydration;
+pub(crate) use columnar::{
+    ColumnarDerivedContext, prepare_columnar_derived_publication, prepare_columnar_derived_with,
+};
+pub(crate) use hydration::{
+    NativeRow, hydrate_native_text_hits, native_index_fields, native_rows, native_text_allowed_ids,
+    publish_native_ids,
+};
+
+pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
+    fts: std::sync::Arc<crate::engine::fts::FtsState>,
+    indexes: std::sync::Arc<crate::index::IndexCatalog>,
+    text: Option<crate::engine::fts::manager::PreparedCollectionMutation>,
+    text_error: Option<LiteError>,
+    document: Option<crate::index::prepared::PreparedDocumentIndexes>,
+    sparse_state: std::sync::Arc<crate::engine::sparse_vector::SparseVectorState>,
+    sparse: crate::engine::sparse_vector::prepared::PreparedSparseDocuments,
+    #[cfg(not(target_arch = "wasm32"))]
+    outbound: Option<crate::sync::outbound::fts::PreparedFtsEntries<S>>,
+    #[cfg(target_arch = "wasm32")]
+    storage_type: std::marker::PhantomData<S>,
+    writes: Vec<crate::storage::engine::WriteOp>,
+}
+
+const DERIVED_APPLY_CHUNK_SIZE: usize = 64;
+
+impl<S: StorageEngine> PreparedDerivedPublication<S> {
+    pub(crate) fn take_writes(&mut self) -> Vec<crate::storage::engine::WriteOp> {
+        std::mem::take(&mut self.writes)
+    }
+
+    /// Commit `writes` after this publication's own writes in the batch.
+    pub(crate) fn append_writes(&mut self, writes: Vec<crate::storage::engine::WriteOp>) {
+        self.writes.extend(writes);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_outbound(
+        &mut self,
+    ) -> Option<crate::sync::outbound::fts::PreparedFtsEntries<S>> {
+        self.outbound.take()
+    }
+
+    /// Stage work that stays invisible until [`Self::expose`]. The reader gate is free.
+    pub(crate) fn apply(&mut self, _commit: CommitId) {
+        use crate::nodedb::lock_ext::LockExt;
+
+        loop {
+            let more = self
+                .sparse_state
+                .manager
+                .lock_or_recover()
+                .apply_chunk(&mut self.sparse, DERIVED_APPLY_CHUNK_SIZE);
+            if !more {
+                break;
+            }
+        }
+        apply_text_chunks(&self.fts, &mut self.text, &mut self.text_error);
+    }
+
+    /// Publish the derived state of a committed batch.
+    ///
+    /// The storage reader gate is held for write. A failed text publication logs after the gate.
+    pub(crate) fn expose(self, _commit: CommitId) -> PublishNotes {
+        use crate::nodedb::lock_ext::LockExt;
+
+        let mut notes = PublishNotes::new();
+
+        if let Some(document) = self.document {
+            self.indexes.publish_document_changes(document);
+        }
+        self.sparse_state
+            .manager
+            .lock_or_recover()
+            .publish_document_changes(self.sparse);
+        expose_text_stage(&self.fts, self.text_error, self.text, &mut notes);
+        notes
+    }
+}
+
+/// Staged FTS document mutation without sparse or secondary-index coupling.
+pub(crate) struct PreparedTextPublication {
+    fts: std::sync::Arc<crate::engine::fts::FtsState>,
+    text: Option<PreparedCollectionMutation>,
+    error: Option<LiteError>,
+}
+
+impl PreparedTextPublication {
+    pub(crate) fn new(
+        fts: std::sync::Arc<crate::engine::fts::FtsState>,
+        text: PreparedCollectionMutation,
+    ) -> Self {
+        Self {
+            fts,
+            text: Some(text),
+            error: None,
+        }
+    }
+}
+
+impl PreparedSourcePublication for PreparedTextPublication {
+    fn apply(&mut self, _commit: CommitId) {
+        apply_text_chunks(&self.fts, &mut self.text, &mut self.error);
+    }
+
+    fn expose(self, _commit: CommitId) -> PublishNotes {
+        let mut notes = PublishNotes::new();
+        expose_text_stage(&self.fts, self.error, self.text, &mut notes);
+        notes
+    }
+
+    fn abort(self, error: LiteError) -> LiteError {
+        error
+    }
+
+    fn abandon(self) {}
+}
+
+fn apply_text_chunks(
+    fts: &crate::engine::fts::FtsState,
+    text: &mut Option<PreparedCollectionMutation>,
+    text_error: &mut Option<LiteError>,
+) {
+    use crate::nodedb::lock_ext::LockExt;
+
+    if let Some(prepared) = text
+        && text_error.is_none()
+    {
+        loop {
+            let more = {
+                let mut manager = fts.manager.lock_or_recover();
+                manager.apply_chunk(prepared, DERIVED_APPLY_CHUNK_SIZE)
+            };
+            match more {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    *text_error = Some(error);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn expose_text_stage(
+    fts: &crate::engine::fts::FtsState,
+    text_error: Option<LiteError>,
+    text: Option<PreparedCollectionMutation>,
+    notes: &mut PublishNotes,
+) {
+    use crate::nodedb::lock_ext::LockExt;
+
+    let published = match (text_error, text) {
+        (Some(error), _) => Err(error),
+        (None, Some(prepared)) => fts
+            .manager
+            .lock_or_recover()
+            .finish_collection_documents(prepared),
+        (None, None) => Ok(()),
+    };
+    // The committed rows stay the truth. The collection refuses text reads,
+    // and the checkpoint stays incomplete, so the next open rebuilds it.
+    if let Err(error) = published {
+        fts.distrust_checkpoint();
+        notes.after_gate(move || {
+            tracing::error!(
+                %error,
+                "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
+            );
+        });
+    }
+}
+
+/// Hold source admission, the collection lease, and `durable_ddl` through publication.
+pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    stamp: TextStamp,
+    sync_enabled: bool,
+    read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    prepare_derived_with_removals(
+        engine,
+        collection,
+        rows,
+        stamp,
+        sync_enabled,
+        read_current,
+        &[],
+    )
+    .await
+}
+
+/// [`prepare_derived_publication`] with additional collection text removals
+/// (such as retired storage identities during format conversion).
+pub(crate) async fn prepare_derived_with_removals<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    stamp: TextStamp,
+    sync_enabled: bool,
+    read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
+    extra_text_removals: &[(&str, TextStamp)],
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    let document = engine.indexes.prepare_document_changes(
+        collection,
+        rows,
+        stamp.keep_history,
+        read_current,
+    )?;
+    prepare_collection_publication(
+        engine,
+        collection,
+        rows,
+        stamp,
+        sync_enabled,
+        Some(document),
+        extra_text_removals,
+    )
+    .await
+}
+
+/// [`prepare_derived_publication`] for rows Origin already judged.
+///
+/// Secondary, unique and sparse-vector entries follow the merged rows, and no
+/// unique refusal runs.
+pub(crate) async fn prepare_authoritative_derived_publication<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    stamp: TextStamp,
+    sync_enabled: bool,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    let document =
+        engine
+            .indexes
+            .prepare_authoritative_document_changes(collection, rows, stamp.keep_history);
+    prepare_collection_publication(
+        engine,
+        collection,
+        rows,
+        stamp,
+        sync_enabled,
+        Some(document),
+        &[],
+    )
+    .await
+}
+
+/// Prepare strict source overlays while its scalar candidate owns strict indexes.
+pub(crate) async fn prepare_strict_derived_publication<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    stamp: TextStamp,
+    sync_enabled: bool,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    prepare_strict_derived_with_removals(engine, collection, rows, stamp, sync_enabled, &[]).await
+}
+
+/// [`prepare_strict_derived_publication`] with additional collection text removals.
+pub(crate) async fn prepare_strict_derived_with_removals<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    stamp: TextStamp,
+    sync_enabled: bool,
+    extra_text_removals: &[(&str, TextStamp)],
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    prepare_collection_publication(
+        engine,
+        collection,
+        rows,
+        stamp,
+        sync_enabled,
+        None,
+        extra_text_removals,
+    )
+    .await
+}
+
+async fn prepare_collection_publication<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    stamp: TextStamp,
+    sync_enabled: bool,
+    mut document: Option<crate::index::prepared::PreparedDocumentIndexes>,
+    extra_text_removals: &[(&str, TextStamp)],
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    use crate::nodedb::lock_ext::LockExt;
+
+    #[cfg(target_arch = "wasm32")]
+    let _ = sync_enabled;
+
+    let mut writes = document
+        .as_mut()
+        .map(crate::index::prepared::PreparedDocumentIndexes::take_writes)
+        .unwrap_or_default();
+    let mut sparse = engine
+        .sparse_state
+        .manager
+        .lock_or_recover()
+        .prepare_document_changes_at(collection, rows, stamp.ordinal)?;
+    writes.extend(sparse.take_writes());
+    let text = if crate::nodedb::collection::is_reserved_collection(collection) {
+        None
+    } else if extra_text_removals.is_empty() {
+        Some(
+            engine
+                .fts_state
+                .manager
+                .lock_or_recover()
+                .prepare_collection_documents(collection, rows, stamp)?,
+        )
+    } else {
+        let mut versions: Vec<_> = rows
+            .iter()
+            .map(|(id, body)| crate::engine::fts::manager::PreparedTextRow {
+                id,
+                body: body.as_ref(),
+                stamp,
+                geohash: None,
+            })
+            .collect();
+        for &(id, removal_stamp) in extra_text_removals {
+            versions.push(crate::engine::fts::manager::PreparedTextRow {
+                id,
+                body: None,
+                stamp: removal_stamp,
+                geohash: None,
+            });
+        }
+        let (candidate, mut entries) = engine
+            .fts_state
+            .manager
+            .lock_or_recover()
+            .prepare_collection_versions(collection, &versions, false)?;
+        entries.truncate(rows.len());
+        Some((candidate, entries))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let outbound =
+        if let (true, Some(queue), Some((_, entries))) = (sync_enabled, outbound(engine), &text) {
+            Some(queue.prepare_document_entries(collection, entries).await?)
+        } else {
+            None
+        };
+    writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
+    Ok(PreparedDerivedPublication {
+        fts: std::sync::Arc::clone(&engine.fts_state),
+        indexes: std::sync::Arc::clone(&engine.indexes),
+        text: text.map(|(candidate, _)| candidate),
+        text_error: None,
+        document,
+        sparse_state: std::sync::Arc::clone(&engine.sparse_state),
+        sparse,
+        #[cfg(not(target_arch = "wasm32"))]
+        outbound,
+        #[cfg(target_arch = "wasm32")]
+        storage_type: std::marker::PhantomData,
+        writes,
+    })
+}
 
 /// The queue a SQL write's text is staged on for Origin, like the CRDT delta
 /// the same write produces.
+#[cfg(not(target_arch = "wasm32"))]
 fn outbound<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> Option<&FtsOutbound<S>> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        engine.fts_outbound.as_deref()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = engine;
-        None
-    }
+    engine.fts_outbound.as_deref()
 }
 
-/// Bring the text entries of SQL-written schemaless documents in line with
-/// their current CRDT state: a document that exists is re-indexed, one that
-/// does not is removed.
-pub(crate) fn reindex_documents<'a, S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    doc_ids: impl IntoIterator<Item = &'a str>,
-) -> Result<(), LiteError> {
-    maintain::reindex_crdt_documents(
-        &engine.fts_state,
-        &engine.crdt,
-        outbound(engine),
-        collection,
-        doc_ids,
-    )
-}
-
-/// Index strict rows a SQL insert wrote, given their values in schema order.
-pub(crate) fn index_strict_rows<'a, S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    rows: impl IntoIterator<Item = &'a [Value]>,
-) -> Result<(), LiteError> {
-    let Some(schema) = engine.strict.schema(collection) else {
-        return Ok(());
-    };
-    for values in rows {
-        index_row_text(
-            collection,
-            &row_id(&schema.columns, values),
-            &schema.columns,
-            values,
-            &engine.fts_state.manager,
-        )?;
-    }
-    Ok(())
-}
-
-/// Index columnar rows a SQL write stored, given their values in schema
-/// order: text columns per field and whole, and a spatial profile's geohash.
-pub(crate) fn index_columnar_rows<'a, S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    rows: impl IntoIterator<Item = &'a [Value]>,
-) -> Result<(), LiteError> {
-    let Some(schema) = engine.columnar.schema(collection) else {
-        return Ok(());
-    };
-    let profile = engine.columnar.profile(collection);
-    for values in rows {
-        let id = row_id(&schema.columns, values);
-        index_row_text(
-            collection,
-            &id,
-            &schema.columns,
-            values,
-            &engine.fts_state.manager,
-        )?;
-        index_geohash(
-            collection,
-            &id,
-            &schema,
-            profile.as_ref(),
-            values,
-            &engine.fts_state.manager,
-        )?;
-    }
-    Ok(())
-}
-
-/// Remove the text entries of columnar rows a SQL delete removed.
-pub(crate) fn remove_columnar_rows<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    pks: &[Value],
-) -> Result<(), LiteError> {
-    for pk in pks {
-        deindex_row_text(collection, &pk_row_id(pk), &engine.fts_state.manager)?;
-    }
-    Ok(())
-}
-
-/// Bring the text entries of strict rows in line with their stored state
-/// after a SQL update or delete: a row that exists is re-indexed, a key with
-/// no row is removed.
-pub(crate) async fn reindex_strict_rows<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    pks: &[Value],
-) -> Result<(), LiteError> {
-    let Some(schema) = engine.strict.schema(collection) else {
-        return Ok(());
-    };
-    for pk in pks {
-        match engine.strict.get(collection, pk).await? {
-            Some(values) => index_row_text(
-                collection,
-                &row_id(&schema.columns, &values),
-                &schema.columns,
-                &values,
-                &engine.fts_state.manager,
-            )?,
-            None => deindex_row_text(collection, &pk_row_id(pk), &engine.fts_state.manager)?,
-        }
-    }
-    Ok(())
-}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "text_index_prepared_tests.rs"]
+mod prepared_tests;

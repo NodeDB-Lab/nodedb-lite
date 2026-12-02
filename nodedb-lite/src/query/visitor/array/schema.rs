@@ -9,16 +9,20 @@ use nodedb_array::schema::{
     DimType as EngineDimType, TileOrder,
 };
 use nodedb_array::types::domain::{Domain, DomainBound};
-use nodedb_sql::temporal::TemporalScope;
+use nodedb_crs::CrsContext;
+use nodedb_sql::temporal::{TemporalScope, ValidTime};
 use nodedb_sql::types_array::{
     ArrayAttrAst, ArrayAttrType, ArrayCellOrderAst, ArrayDimAst, ArrayDimType, ArrayDomainBound,
-    ArrayTileOrderAst,
+    ArrayGeorefAst, ArrayTileOrderAst,
 };
-use nodedb_types::TenantId;
+use nodedb_types::{SystemTimeScope, TenantId};
 
+use crate::engine::array::errors::array_error;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+
+use super::georef::{georef_from_ast, meta_from_ast};
 
 /// Lite is single-tenant; all `ArrayId` allocations use tenant 0.
 pub(super) const LITE_TENANT: TenantId = TenantId::new(0);
@@ -38,6 +42,13 @@ pub(super) fn map_attr_type(t: ArrayAttrType) -> EngineAttrType {
         ArrayAttrType::Float64 => EngineAttrType::Float64,
         ArrayAttrType::String => EngineAttrType::String,
         ArrayAttrType::Bytes => EngineAttrType::Bytes,
+        ArrayAttrType::UInt8 => EngineAttrType::UInt8,
+        ArrayAttrType::Int16 => EngineAttrType::Int16,
+        ArrayAttrType::UInt16 => EngineAttrType::UInt16,
+        ArrayAttrType::Int32 => EngineAttrType::Int32,
+        ArrayAttrType::UInt32 => EngineAttrType::UInt32,
+        ArrayAttrType::Float32 => EngineAttrType::Float32,
+        ArrayAttrType::Int8 => EngineAttrType::Int8,
     }
 }
 
@@ -68,63 +79,83 @@ fn bound_to_engine(b: &ArrayDomainBound) -> DomainBound {
     }
 }
 
+/// The SQL parts of an array schema.
+pub(super) struct SchemaParts<'a> {
+    pub name: &'a str,
+    pub dims: &'a [ArrayDimAst],
+    pub attrs: &'a [ArrayAttrAst],
+    pub tile_extents: &'a [i64],
+    pub cell_order: ArrayCellOrderAst,
+    pub tile_order: ArrayTileOrderAst,
+    pub georef: Option<&'a ArrayGeorefAst>,
+}
+
+/// The engine schema `parts` name, its georef SRID resolved through `crs`.
 pub(super) fn build_schema(
-    name: &str,
-    dims: &[ArrayDimAst],
-    attrs: &[ArrayAttrAst],
-    tile_extents: &[i64],
-    cell_order: ArrayCellOrderAst,
-    tile_order: ArrayTileOrderAst,
+    parts: SchemaParts<'_>,
+    crs: &CrsContext<'_>,
 ) -> Result<ArraySchema, LiteError> {
+    let SchemaParts {
+        name,
+        dims,
+        attrs,
+        tile_extents,
+        cell_order,
+        tile_order,
+        georef,
+    } = parts;
+    let engine_dims: Vec<DimSpec> = dims
+        .iter()
+        .map(|d| {
+            let dtype = map_dim_type(d.dtype);
+            let domain = Domain::new(bound_to_engine(&d.lo), bound_to_engine(&d.hi));
+            DimSpec::new(d.name.clone(), dtype, domain)
+        })
+        .collect();
     let mut builder = ArraySchemaBuilder::new(name);
-    for d in dims {
-        let dtype = map_dim_type(d.dtype);
-        let lo = bound_to_engine(&d.lo);
-        let hi = bound_to_engine(&d.hi);
-        builder = builder.dim(DimSpec::new(d.name.clone(), dtype, Domain::new(lo, hi)));
+    if let Some(georef) = georef {
+        builder = builder.georef(georef_from_ast(name, georef, &engine_dims, crs)?);
+    }
+    for d in engine_dims {
+        builder = builder.dim(d);
     }
     for a in attrs {
-        let dtype = map_attr_type(a.dtype);
-        builder = builder.attr(AttrSpec::new(a.name.clone(), dtype, a.nullable));
+        let spec = AttrSpec::new(a.name.clone(), map_attr_type(a.dtype), a.nullable)
+            .with_meta(meta_from_ast(&a.meta));
+        builder = builder.attr(spec);
     }
     let extents: Vec<u64> = tile_extents.iter().map(|n| *n as u64).collect();
     builder = builder
         .tile_extents(extents)
         .cell_order(map_cell_order(cell_order))
         .tile_order(map_tile_order(tile_order));
-    builder.build().map_err(|e| LiteError::BadRequest {
-        detail: format!("CREATE ARRAY {name}: {e}"),
-    })
+    builder
+        .build()
+        .map_err(|e| array_error(&format!("CREATE ARRAY {name}"), e))
 }
 
-/// Extract temporal parameters from a `TemporalScope` for array operations.
+/// The `(system_time, valid_at_ms)` pair an array op carries.
 ///
-/// Array is a point-in-time engine; `AS OF SYSTEM TIME NULL` (all-versions)
-/// is not supported. Returns `Err(LiteError::Unsupported)` when the scope
-/// carries `SystemTimeScope::AllVersions` so that it never silently degrades
-/// into a current-state read.
+/// An array cell carries one valid interval, so a valid-time range
+/// predicate is refused. The physical read refuses a system-time scope Lite
+/// cannot hold.
 pub(super) fn extract_temporal(
+    op: &str,
     scope: &TemporalScope,
-) -> Result<(Option<i64>, Option<i64>), LiteError> {
-    use nodedb_sql::temporal::ValidTime;
-    use nodedb_types::SystemTimeScope;
-    if scope.system_time.is_all_versions() {
-        return Err(LiteError::Unsupported {
-            detail: "AS OF SYSTEM TIME NULL (all-versions) is not supported on the array engine"
-                .into(),
-        });
-    }
-    let sys = match &scope.system_time {
-        SystemTimeScope::Current => None,
-        SystemTimeScope::AsOf(ms) => Some(*ms),
-        // AllVersions is rejected above; this arm is unreachable.
-        SystemTimeScope::AllVersions => None,
+) -> Result<(SystemTimeScope, Option<i64>), LiteError> {
+    let valid = match scope.valid_time {
+        ValidTime::Any => None,
+        ValidTime::At(ms) => Some(ms),
+        ValidTime::Range(lo, hi) => {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "{op}: FOR VALID_TIME FROM {lo} TO {hi} is not supported on array reads; \
+                     use FOR VALID_TIME CONTAINS <t>"
+                ),
+            });
+        }
     };
-    let valid = match &scope.valid_time {
-        ValidTime::At(ms) => Some(*ms),
-        _ => None,
-    };
-    Ok((sys, valid))
+    Ok((scope.system_time, valid))
 }
 
 /// Read the schema for `name` from the locked array state.
@@ -136,6 +167,16 @@ pub(super) fn load_schema<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     name: &str,
 ) -> Result<ArraySchema, LiteError> {
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    if let Some(pin_result) =
+        crate::engine::array::published::array_state_from_pin(scoped.as_deref(), name)?
+    {
+        return pin_result
+            .map(|s| s.schema.clone())
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("array '{name}' not found"),
+            });
+    }
     let state = engine
         .array_state
         .try_lock()
@@ -149,13 +190,23 @@ pub(super) fn load_schema<S: StorageEngine>(
         })
 }
 
-/// Read `audit_retain_ms` for `name` from the locked array state.
+/// Read `audit_retain_ms` for `name` from the pinned snapshot or locked array state.
 ///
 /// Uses `try_lock` — same rationale as `load_schema`.
 pub(super) fn load_audit_retain<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     name: &str,
 ) -> Result<Option<i64>, LiteError> {
+    let scoped = crate::storage::snapshot_scope::scoped_pin();
+    if let Some(pin_result) =
+        crate::engine::array::published::array_state_from_pin(scoped.as_deref(), name)?
+    {
+        return pin_result
+            .map(|s| s.audit_retain_ms)
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!("array '{name}' not found"),
+            });
+    }
     let state = engine
         .array_state
         .try_lock()

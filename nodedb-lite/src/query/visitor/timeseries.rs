@@ -6,35 +6,22 @@ use nodedb_physical::PhysicalTaskVisitor;
 use nodedb_physical::physical_plan::TimeseriesOp;
 use nodedb_sql::TimeseriesScanVisitArgs;
 use nodedb_sql::temporal::TemporalScope;
-use nodedb_sql::types::filter::Filter;
+use nodedb_sql::types::TimeseriesAggOutput;
 use nodedb_sql::types::query::AggregateExpr;
 use nodedb_sql::types_expr::SqlExpr;
 use nodedb_sql::types_expr::SqlValue;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::filter_convert::sql_filters_to_metadata;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
+use crate::query::scan_filter_convert::encode_scan_filters;
+use crate::query::timeseries_ops;
 use crate::query::visitor::scan_post::sort_rows;
 use crate::storage::engine::StorageEngine;
 
 use super::adapter::LiteFut;
 use super::having_eval::{apply_having_result, make_agg_alias_map};
 use super::projection::projection_names;
-
-fn encode_filters(filters: &[Filter]) -> Result<Vec<u8>, LiteError> {
-    if filters.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Complex QExpr predicates are evaluated post-scan; only primitive conditions
-    // are pushed to the physical visitor via serialized MetadataFilter.
-    match sql_filters_to_metadata(filters, &[])?.meta {
-        None => Ok(Vec::new()),
-        Some(mf) => zerompk::to_msgpack_vec(&mf).map_err(|e| LiteError::Serialization {
-            detail: format!("encode timeseries filters: {e}"),
-        }),
-    }
-}
 
 /// Convert SQL `AggregateExpr` list to `(op, field)` pairs expected by `TimeseriesOp::Scan`.
 ///
@@ -66,6 +53,24 @@ fn convert_aggregates(aggregates: &[AggregateExpr]) -> Result<Vec<(String, Strin
         .collect()
 }
 
+/// The `(encoded key, output name)` of each SELECT-list output column of an
+/// aggregating scan, as Origin's converter builds them.
+fn output_columns(
+    output: &[TimeseriesAggOutput],
+    aggregates: &[AggregateExpr],
+) -> Result<Vec<(String, String)>, LiteError> {
+    output
+        .iter()
+        .map(|column| {
+            column.key_and_name(aggregates).ok_or_else(|| {
+                LiteError::Query(format!(
+                    "timeseries output column {column:?} names no aggregate of the scan"
+                ))
+            })
+        })
+        .collect()
+}
+
 // ── TimeseriesScan ────────────────────────────────────────────────────────────
 
 /// Lower `SqlPlan::TimeseriesScan` to `TimeseriesOp::Scan`.
@@ -86,13 +91,19 @@ pub(super) fn lower_timeseries_scan<'a, S: StorageEngine + 'a>(
         limit,
         sort_keys,
         temporal,
-        ..
+        output,
+        // Lite's catalog reports no AUTO_TIER policy, so the planner never
+        // marks a scan tiered.
+        tiered: _,
     } = args;
-    let filter_bytes = encode_filters(filters)?;
+    // Every predicate encodes, so the scan refuses a WHERE it cannot
+    // evaluate and never drops one.
+    let filter_bytes = encode_scan_filters(filters)?;
     let proj_cols = projection_names(projection, "timeseries scan")?;
     let agg_pairs = convert_aggregates(aggregates)?;
+    let output_columns = output_columns(output, aggregates)?;
 
-    let (system_time, valid_at_ms) = extract_temporal(temporal);
+    let (system_time, valid_at_ms) = extract_temporal(temporal)?;
 
     // ORDER BY and HAVING must see the FULL result before it is truncated, so
     // an ordered or filtered query returns the first `limit` qualifying rows
@@ -102,6 +113,13 @@ pub(super) fn lower_timeseries_scan<'a, S: StorageEngine + 'a>(
     // Otherwise the limit is pushed into the scan.
     let post_processed = !sort_keys.is_empty() || !having.is_empty();
     let scan_limit = if post_processed { 0 } else { limit };
+    // HAVING and the sort keys read the encoded keys, so a post-processed
+    // scan renames to the output names last, as Origin does.
+    let (scan_output, output_columns) = if post_processed {
+        (Vec::new(), output_columns)
+    } else {
+        (output_columns, Vec::new())
+    };
 
     let op = TimeseriesOp::Scan {
         // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
@@ -125,6 +143,7 @@ pub(super) fn lower_timeseries_scan<'a, S: StorageEngine + 'a>(
         // HAVING is applied below, over the scan's grouped rows.
         having: Vec::new(),
         tiering: None,
+        output_columns: scan_output,
     };
 
     let mut phys = LiteDataPlaneVisitor::new(engine);
@@ -138,29 +157,42 @@ pub(super) fn lower_timeseries_scan<'a, S: StorageEngine + 'a>(
     let agg_alias_map = make_agg_alias_map(aggregates);
     Ok(Box::pin(async move {
         let result = fut.await?;
-        let mut result = apply_having_result(result, &having, &agg_alias_map);
-        sort_rows(&mut result, &sort_keys)?;
+        let mut result =
+            apply_having_result(result, &having, &agg_alias_map, &engine.crs_context())?;
+        sort_rows(&mut result, &sort_keys, &engine.crs_context())?;
         if limit > 0 {
             result.rows.truncate(limit);
         }
-        Ok(result)
+        Ok(timeseries_ops::reads::select_output(
+            result,
+            &output_columns,
+        ))
     }))
 }
 
 /// Extract the system-time scope and valid-time point from a `TemporalScope`.
 ///
-/// Returns `(SystemTimeScope, Option<i64>)`. The caller passes the full
-/// `SystemTimeScope` to `TimeseriesOp::Scan` so that `AllVersions` is
-/// preserved faithfully; the physical adapter then uses `.is_all_versions()`
-/// and `.as_of_ms()` to drive the engine, matching Origin's behaviour.
-fn extract_temporal(scope: &TemporalScope) -> (nodedb_types::SystemTimeScope, Option<i64>) {
+/// Returns `(SystemTimeScope, Option<i64>)`. The caller passes both to
+/// `TimeseriesOp::Scan` unchanged. The physical adapter refuses every cut.
+///
+/// A valid-time range answers `Unsupported`, as Origin's converter answers it.
+fn extract_temporal(
+    scope: &TemporalScope,
+) -> Result<(nodedb_types::SystemTimeScope, Option<i64>), LiteError> {
     use nodedb_sql::temporal::ValidTime;
-    let sys = scope.system_time;
-    let valid = match &scope.valid_time {
-        ValidTime::At(ms) => Some(*ms),
-        _ => None,
+    let valid = match scope.valid_time {
+        ValidTime::Any => None,
+        ValidTime::At(ms) => Some(ms),
+        ValidTime::Range(lo, hi) => {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "FOR VALID_TIME FROM {lo} TO {hi} is not supported on timeseries reads; use \
+                     AS OF VALID TIME <t> or FOR VALID_TIME CONTAINS <t>"
+                ),
+            });
+        }
     };
-    (sys, valid)
+    Ok((scope.system_time, valid))
 }
 
 // ── TimeseriesIngest ──────────────────────────────────────────────────────────
@@ -176,6 +208,7 @@ pub(super) fn lower_timeseries_ingest<'a, S: StorageEngine + 'a>(
     permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
     collection: &str,
     rows: &[Vec<(String, SqlValue)>],
+    returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<LiteFut<'a>, LiteError> {
     use nodedb_types::value::Value;
     use std::collections::HashMap;
@@ -196,31 +229,24 @@ pub(super) fn lower_timeseries_ingest<'a, S: StorageEngine + 'a>(
         detail: format!("encode timeseries ingest payload: {e}"),
     })?;
 
-    let op = TimeseriesOp::Ingest {
-        // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
-        collection: nodedb_types::QualifiedCollection::new(
-            nodedb_types::DatabaseId::DEFAULT,
-            collection,
-        ),
-        payload,
-        format: "samples".to_string(),
-        wal_lsn: None,
-        surrogates: Vec::new(),
-        provenance: None,
-        // Lite's planner produces no RLS program and no RETURNING projection;
-        // the adapter rejects either if one ever appears.
-        // Lite has no RLS policy engine: no write policy applies.
-        rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
-        returning: None,
-        rls_filters: Vec::new(),
-    };
-
-    let mut phys = LiteDataPlaneVisitor {
-        engine,
-        permit: Some(permit),
-    };
-    let fut = phys.timeseries(&op)?;
-    Ok(Box::pin(fut))
+    let collection = collection.to_owned();
+    let returning = returning.cloned();
+    Ok(Box::pin(async move {
+        let (result, _) = timeseries_ops::writes::ingest_with_options(
+            engine,
+            &collection,
+            &payload,
+            "samples",
+            None,
+            Some(permit),
+            crate::query::document_ops::unit::DocumentWriteOptions::sql(
+                "INSERT",
+                returning.as_ref(),
+            ),
+        )
+        .await?;
+        Ok(result)
+    }))
 }
 
 #[cfg(test)]
@@ -306,9 +332,45 @@ mod tests {
                 sort_keys: &[],
                 tiered: false,
                 temporal: &TemporalScope::default(),
+                output: &[],
             },
         );
         assert!(result.is_ok());
+    }
+
+    /// A scan at a system-time cut is refused: the Lite timeseries engine
+    /// records no system time per sample.
+    #[tokio::test]
+    async fn test_timeseries_scan_at_a_cut_is_refused() {
+        use nodedb_sql::temporal::TemporalScope;
+        let engine = make_engine().await;
+        let temporal = TemporalScope {
+            system_time: nodedb_types::SystemTimeScope::AsOf(1_000),
+            ..TemporalScope::default()
+        };
+        let result = super::lower_timeseries_scan(
+            &engine,
+            nodedb_sql::TimeseriesScanVisitArgs {
+                collection: "metrics",
+                time_range: (0, i64::MAX),
+                bucket_interval_ms: 0,
+                group_by: &[],
+                aggregates: &[],
+                filters: &[],
+                having: &[],
+                projection: &[],
+                gap_fill: "",
+                limit: 100,
+                sort_keys: &[],
+                tiered: false,
+                temporal: &temporal,
+                output: &[],
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(crate::error::LiteError::Unsupported { .. })
+        ));
     }
 
     #[tokio::test]
@@ -319,8 +381,9 @@ mod tests {
             ("ts".to_string(), SqlValue::Int(1_700_000_000_000)),
             ("value".to_string(), SqlValue::Float(42.0)),
         ]];
-        let guard = engine.fts_state.admit_mutation().await;
-        let result = super::lower_timeseries_ingest(&engine, guard.permit(), "metrics", &rows);
+        let guard = engine.fts_state.admit_mutation().await.unwrap();
+        let result =
+            super::lower_timeseries_ingest(&engine, guard.permit(), "metrics", &rows, None);
         assert!(result.is_ok());
     }
 }

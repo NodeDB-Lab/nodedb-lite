@@ -4,36 +4,37 @@
 
 use std::sync::Arc;
 
+use nodedb_types::error::NodeDbResult;
+
 use crate::storage::engine::StorageEngine;
 
 use crate::nodedb::core::types::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
-    /// Restore sparse-vector inverted indices from a persistent checkpoint.
+    /// Restore sparse-vector inverted indices from a persistent checkpoint,
+    /// then apply the public source rows when the checkpoint is behind them.
     ///
-    /// Returns the restored manager plus whether a checkpoint was found. The
-    /// caller uses the flag to decide whether a rebuild from source documents
-    /// is needed — an empty manager from a real checkpoint means "no sparse
-    /// columns", which needs no rebuild. A restore failure is logged and
-    /// reported as "no checkpoint" so the rebuild path repopulates the index
-    /// rather than leaving searches silently empty.
+    /// Only an absent checkpoint permits a rebuild from source documents.
+    /// Corrupt checkpoints and source rows return errors without discarding
+    /// manual indexes.
     pub(in crate::nodedb::core::open) async fn restore_sparse_indices(
         storage: &Arc<S>,
-    ) -> (crate::engine::sparse_vector::SparseVectorManager, bool) {
+    ) -> NodeDbResult<(crate::engine::sparse_vector::SparseVectorManager, bool)> {
         let mut mgr = crate::engine::sparse_vector::SparseVectorManager::new();
-        match crate::engine::sparse_vector::checkpoint::restore_sparse(storage.as_ref()).await {
-            Ok(Some(indices)) => {
-                mgr.load_checkpoint(indices);
-                (mgr, true)
-            }
-            Ok(None) => (mgr, false),
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    "sparse vector checkpoint restore failed — rebuilding from source documents"
-                );
-                (mgr, false)
-            }
+        let present =
+            match crate::engine::sparse_vector::checkpoint::restore_sparse(storage.as_ref()).await?
+            {
+                Some(indices) => {
+                    mgr.load_checkpoint(indices);
+                    true
+                }
+                None => false,
+            };
+        if !crate::engine::sparse_vector::trust::is_complete(storage.as_ref()).await? {
+            mgr.apply_sources(
+                crate::engine::sparse_vector::source::read_all(storage.as_ref()).await?,
+            );
         }
+        Ok((mgr, present))
     }
 }

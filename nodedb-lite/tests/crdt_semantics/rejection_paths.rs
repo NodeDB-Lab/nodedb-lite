@@ -44,7 +44,15 @@ async fn origin_rejects_unauthenticated_push_with_permission_denied() {
         .expect("connect to Origin");
 
     let delta = minimal_delta_payload();
-    let msg = push_msg_no_crc("crdt_test", "doc-unauth", 10, 3001, delta);
+    // The auth check comes first, so no incarnation is needed.
+    let msg = push_msg_no_crc(
+        "crdt_test",
+        "doc-unauth",
+        10,
+        3001,
+        delta,
+        nodedb_types::hlc::Hlc::ZERO,
+    );
 
     let frame_bytes = SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
         .expect("encode DeltaPush")
@@ -79,8 +87,8 @@ async fn origin_rejects_unauthenticated_push_with_permission_denied() {
 
 /// A delta with a wrong CRC32C checksum produces `IntegrityViolation`.
 ///
-/// Evidence: `nodedb/nodedb/src/control/server/sync/session/delta.rs:52-72`
-/// — CRC32C check fires when `msg.checksum != 0`.
+/// Evidence: `nodedb/nodedb/src/control/server/sync/session/delta.rs:65-85`
+/// — the CRC32C check runs on every non-empty delta.
 #[tokio::test]
 async fn origin_rejects_crc_mismatch_with_integrity_violation() {
     let Some(_server) = OriginServer::try_spawn() else {
@@ -101,12 +109,17 @@ async fn origin_rejects_crc_mismatch_with_integrity_violation() {
         peer_id: 3002,
         mutation_id: 20,
         checksum: wrong_crc,
-        device_valid_time_ms: None,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        // The checksum check comes before the incarnation check.
+        collection_incarnation: nodedb_types::hlc::Hlc::ZERO,
     };
 
     let reject = expect_reject(&mut ws, &msg, "INTEGRITY_VIOLATION").await;
@@ -118,43 +131,37 @@ async fn origin_rejects_crc_mismatch_with_integrity_violation() {
     );
 }
 
-// ── §12.1c — IntegrityViolation: checksum=0 skips the check ──────────────────
+// ── §12.1c — IntegrityViolation: checksum=0 is a mismatch ────────────────────
 
-/// When `checksum = 0`, Origin skips the CRC check (legacy client path).
-/// The delta is accepted as long as auth + non-empty conditions pass.
+/// A zero checksum on a non-empty delta is a CRC mismatch like any other.
+/// Origin has no skip-CRC path: every client computes the checksum.
 ///
-/// Evidence: `session/delta.rs:52` — `if msg.checksum != 0` guard.
+/// Evidence: `session/delta.rs:65-67` — unconditional `computed != msg.checksum`.
 #[tokio::test]
-async fn origin_accepts_delta_with_zero_checksum() {
+async fn origin_rejects_delta_with_zero_checksum() {
     let Some(_server) = OriginServer::try_spawn() else {
         eprintln!("SKIP: Origin binary unavailable (set NODEDB_BIN or run via `cargo nextest`)");
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
+    // Announced, so only the checksum can reject the delta.
+    let incarnation = announce_collection(&mut ws, "crdt_test").await;
 
     let delta = minimal_delta_payload();
-    // checksum=0 disables the CRC check; the delta reaches the Data Plane.
-    let msg = push_msg_no_crc("crdt_test", "doc-no-crc", 30, 3003, delta);
+    assert_ne!(
+        crc32c_of(&delta),
+        0,
+        "the payload CRC must differ from zero"
+    );
+    let msg = push_msg_no_crc("crdt_test", "doc-no-crc", 30, 3003, delta, incarnation);
 
-    // We expect either a DeltaAck (constraint validation passed) or a
-    // DeltaReject with a non-IntegrityViolation hint (constraint violation
-    // from the Data Plane). Either outcome proves CRC was not the rejection
-    // cause.
-    match push_delta(&mut ws, &msg).await {
-        Ok(_ack) => {
-            // Best path: accepted.
-        }
-        Err(reject) => {
-            // Constraint or quota rejection from Data Plane is acceptable;
-            // IntegrityViolation is not — that would mean CRC check fired
-            // despite checksum=0.
-            assert_ne!(
-                reject.compensation.as_ref().map(|h| h.code()),
-                Some("INTEGRITY_VIOLATION"),
-                "checksum=0 must NOT trigger IntegrityViolation; got: {reject:?}"
-            );
-        }
-    }
+    let reject = expect_reject(&mut ws, &msg, "INTEGRITY_VIOLATION").await;
+    assert_eq!(reject.mutation_id, 30, "reject must echo mutation_id");
+    assert!(
+        reject.reason.contains("CRC32C"),
+        "reject reason must name CRC32C, got: {:?}",
+        reject.reason
+    );
 }
 
 // ── §12.1d — UniqueViolation: Data Plane CRDT constraint ─────────────────────
@@ -179,7 +186,7 @@ async fn origin_unique_violation_produces_compensation_hint() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
-    announce_collection(&mut ws, "users_unique").await;
+    let incarnation = announce_collection(&mut ws, "users_unique").await;
 
     // Build a Loro-style delta payload with a CRDT upsert for field "email".
     // The raw bytes are a minimal Loro export_updates snapshot. We use the
@@ -187,11 +194,18 @@ async fn origin_unique_violation_produces_compensation_hint() {
     let delta = build_crdt_delta_for_field("email", "alice@example.com", 3004);
 
     // First push — should be acknowledged (or possibly rejected for other reasons).
-    let first_msg = push_msg_with_crc("users_unique", "user-alice", 40, 3004, delta.clone());
+    let first_msg = push_msg_with_crc(
+        "users_unique",
+        "user-alice",
+        40,
+        3004,
+        delta.clone(),
+        incarnation,
+    );
     let first_result = push_delta(&mut ws, &first_msg).await;
 
     // Second push of the same document — may collide if UNIQUE is enforced.
-    let second_msg = push_msg_with_crc("users_unique", "user-bob", 41, 3004, delta);
+    let second_msg = push_msg_with_crc("users_unique", "user-bob", 41, 3004, delta, incarnation);
     let second_result = push_delta(&mut ws, &second_msg).await;
 
     // Record what actually happened (both ack and reject are valid in beta).
@@ -227,11 +241,11 @@ async fn origin_fk_missing_produces_compensation_hint() {
         return;
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
-    announce_collection(&mut ws, "posts_fk").await;
+    let incarnation = announce_collection(&mut ws, "posts_fk").await;
 
     // Delta for a "posts" document referencing a "user-nonexistent" parent.
     let delta = build_crdt_delta_for_field("author_id", "user-nonexistent", 3005);
-    let msg = push_msg_with_crc("posts_fk", "post-orphan", 50, 3005, delta);
+    let msg = push_msg_with_crc("posts_fk", "post-orphan", 50, 3005, delta, incarnation);
 
     match push_delta(&mut ws, &msg).await {
         Err(reject) => {

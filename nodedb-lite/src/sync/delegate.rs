@@ -9,14 +9,17 @@
 //! by an embedder-provided transport. Only the WebSocket transport that
 //! drives it is feature-gated.
 
+use super::delegate_array_catch_up::SyncArrayCatchUpDelegate;
+use super::delegate_catch_up::SyncCatchUpDelegate;
 use crate::engine::crdt::engine::PendingDelta;
+use crate::error::LiteError;
 use crate::sync::array::PendingArrayOp;
-use crate::sync::outbound::columnar::PendingColumnarBatch;
-use crate::sync::outbound::fts::{PendingFtsDelete, PendingFtsIndex};
+use crate::sync::outbound::columnar::PendingColumnarEntry;
+use crate::sync::outbound::fts::PendingFtsOperation;
 use crate::sync::outbound::kv::PendingKvWrite;
 use crate::sync::outbound::spatial::{PendingSpatialDelete, PendingSpatialInsert};
 use crate::sync::outbound::timeseries::PendingTimeseriesBatch;
-use crate::sync::outbound::vector::{PendingVectorDelete, PendingVectorInsert};
+use crate::sync::outbound::vector::PendingVectorOperation;
 
 /// Callback interface for the sync runner to read/write pending deltas
 /// from the owning `NodeDbLite`. This avoids the runner owning the database.
@@ -30,7 +33,13 @@ use crate::sync::outbound::vector::{PendingVectorDelete, PendingVectorInsert};
 /// is `async fn` for that reason. Sync methods that touch only in-memory
 /// state may stay sync.
 #[async_trait::async_trait]
-pub trait SyncDelegate: Send + Sync + 'static {
+///
+/// The purge catch-up, the sync watermark and the persisted shape set live
+/// on the supertrait [`SyncCatchUpDelegate`]. The end of each array
+/// catch-up lives on [`SyncArrayCatchUpDelegate`].
+pub trait SyncDelegate:
+    SyncCatchUpDelegate + SyncArrayCatchUpDelegate + Send + Sync + 'static
+{
     /// This instance's durable identity: `lite_id`, `epoch`, and the Loro peer
     /// id local operations are authored under.
     ///
@@ -62,10 +71,10 @@ pub trait SyncDelegate: Send + Sync + 'static {
     /// Acknowledge deltas up to the given mutation_id.
     fn acknowledge(&self, mutation_id: u64);
     /// Reject a specific delta (rollback optimistic state).
-    fn reject(&self, mutation_id: u64);
+    async fn reject(&self, mutation_id: u64);
     /// Reject a delta with policy-aware resolution.
     /// Consults the PolicyRegistry before deciding how to handle the rejection.
-    fn reject_with_policy(
+    async fn reject_with_policy(
         &self,
         mutation_id: u64,
         hint: &nodedb_types::sync::compensation::CompensationHint,
@@ -74,7 +83,32 @@ pub trait SyncDelegate: Send + Sync + 'static {
     ///
     /// The collection travels with the update because each collection has its
     /// own Loro document; the update bytes alone do not identify the target.
-    fn import_remote(&self, collection: &str, data: &[u8]);
+    /// `row_intervals` names the stored valid interval of each row the
+    /// update writes live. Each row's history version takes it.
+    ///
+    /// An error leaves the collection without the update. The transport
+    /// then holds the delta unacknowledged and asks Origin to resync the
+    /// collection.
+    async fn import_remote(
+        &self,
+        collection: &str,
+        data: &[u8],
+        row_intervals: &[nodedb_types::sync::wire::RowValidInterval],
+    ) -> Result<(), nodedb_types::error::NodeDbError>;
+
+    /// Replace one document shape's rows on `collection` with a complete
+    /// Origin snapshot.
+    ///
+    /// Every row of `rows` lands as Origin's post-image, as a row push does.
+    /// A local row the snapshot lacks is removed when `scope` says it leaves,
+    /// and no local write of it waits to reach Origin. See
+    /// [`crate::sync::shape_snapshot`] for the rule.
+    async fn apply_shape_snapshot(
+        &self,
+        collection: &str,
+        rows: Vec<crate::sync::shape_snapshot::SnapshotRow>,
+        scope: &crate::sync::shape_snapshot::ShapeRowScope,
+    ) -> Result<crate::sync::shape_snapshot::ShapeSnapshotApplied, nodedb_types::error::NodeDbError>;
 
     /// Apply a server-originated row post-image (opcode `0x15`).
     ///
@@ -82,7 +116,9 @@ pub trait SyncDelegate: Send + Sync + 'static {
     /// Origin sends this for writes with no client-authored CRDT operation to
     /// replicate — SQL DML, and DDL-managed system rows such as retention
     /// policies and alerts — carrying the row's full post-image (or, for a
-    /// delete, an empty payload and [`RowOp::Delete`]).
+    /// delete, an empty payload and [`RowOp::Delete`]). An upsert names the
+    /// stored valid interval of the Origin version it reflects, and the
+    /// row's history version takes it.
     ///
     /// A KV collection's post-image is the `{key, value…}` row every KV read
     /// returns. A payload that is not a row map is a serialization error,
@@ -175,6 +211,13 @@ pub trait SyncDelegate: Send + Sync + 'static {
     /// the previous session. Returns an empty list when no arrays exist.
     fn begin_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
 
+    /// Apply an array frame from Origin whose body did not decode. It names
+    /// no array, so every array's catch-up high-water mark holds. Returns
+    /// one catch-up request per array from its held mark, so this session
+    /// asks Origin for the skipped op too. Each catch-up's end marker
+    /// releases its array.
+    fn hold_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
+
     // ── Array push ───────────────────────────────────────────────────────────
     /// Up to `limit` queued local array ops with an HLC strictly greater than
     /// `after`, in HLC order. `None` starts at the head of the queue.
@@ -188,10 +231,7 @@ pub trait SyncDelegate: Send + Sync + 'static {
     ///
     /// On an error the caller does not send, and the op waits for a later
     /// tick.
-    async fn persist_array_op_seq(
-        &self,
-        op: &PendingArrayOp,
-    ) -> Result<(), crate::error::LiteError>;
+    async fn persist_array_op_seq(&self, op: &PendingArrayOp) -> Result<(), LiteError>;
 
     /// Remove the queued array ops named in `hlcs`: ops Origin applied, and
     /// ops the push loop cannot encode. Ops no longer queued are skipped.
@@ -209,70 +249,92 @@ pub trait SyncDelegate: Send + Sync + 'static {
     ) -> Result<Option<nodedb_types::sync::wire::ArraySchemaSyncMsg>, crate::error::LiteError>;
 
     // ── Columnar ─────────────────────────────────────────────────────────────
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending batches from durable storage,
-    /// skipping any currently in-flight entries.
-    ///
-    /// Returns `(durable_key, batch)` pairs. On successful send, call
-    /// `mark_columnar_batch_in_flight`. The durable entry is deleted only when
-    /// Origin's ack arrives via `ack_columnar_batch_in_flight`.
-    async fn pending_columnar_batches(&self) -> Vec<(Vec<u8>, PendingColumnarBatch)>;
-    /// Record that a columnar batch has been sent and is awaiting Origin ack.
-    async fn mark_columnar_batch_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_columnar_batch_in_flight(&self, batch_id: u64);
-    /// Delete the durable entry for a confirmed batch directly (used for
-    /// un-encodable entries that must be discarded at send time).
-    async fn acknowledge_columnar_batch(&self, durable_key: Vec<u8>);
+    /// Read a bounded durable prefix of inserts and deletes, excluding
+    /// in-flight entries.
+    async fn pending_columnar_batches(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, PendingColumnarEntry)>, crate::error::LiteError>;
+    /// Atomically stamp pending bytes. False means the entry already retired.
+    async fn stamp_columnar_batch(
+        &self,
+        key: &[u8],
+        batch: &mut PendingColumnarEntry,
+    ) -> Result<bool, crate::error::LiteError>;
+    /// Register exact durable bytes before sending.
+    async fn mark_columnar_batch_in_flight(
+        &self,
+        batch: &PendingColumnarEntry,
+    ) -> Result<(), crate::error::LiteError>;
+    /// Retire exact identity. A consumed ACK atomically records its frontier.
+    async fn acknowledge_columnar_batch(
+        &self,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError>;
 
     // ── Vector ───────────────────────────────────────────────────────────────
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending insert entries, skipping in-flight.
-    async fn pending_vector_inserts(&self) -> Vec<(Vec<u8>, PendingVectorInsert)>;
-    /// Record that a vector insert has been sent and is awaiting Origin ack.
-    async fn mark_vector_insert_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_vector_insert_in_flight(&self, batch_id: u64);
-    /// Delete the durable insert entry directly (for un-encodable entries).
-    async fn acknowledge_vector_insert(&self, durable_key: Vec<u8>);
+    /// Read one bounded operation prefix across vector inserts and deletes.
+    async fn pending_vector_operations(&self) -> Result<Vec<PendingVectorOperation>, LiteError>;
 
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending delete entries, skipping in-flight.
-    async fn pending_vector_deletes(&self) -> Vec<(Vec<u8>, PendingVectorDelete)>;
-    /// Record that a vector delete has been sent and is awaiting Origin ack.
-    async fn mark_vector_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_vector_delete_in_flight(&self, batch_id: u64);
-    /// Delete the durable delete entry directly (for un-encodable entries).
-    async fn acknowledge_vector_delete(&self, durable_key: Vec<u8>);
+    /// Atomically stamp the durable operation. False means an ACK already retired it.
+    async fn stamp_vector_operation(
+        &self,
+        operation: &mut PendingVectorOperation,
+    ) -> Result<bool, crate::error::LiteError>;
+
+    /// Register the stamped operation before sending its frame.
+    async fn mark_vector_operation_in_flight(
+        &self,
+        operation: &PendingVectorOperation,
+    ) -> Result<(), crate::error::LiteError>;
+
+    /// Commit the terminal ACK and exact pending deletion before removing in-flight state.
+    async fn acknowledge_vector_operation(
+        &self,
+        namespace: nodedb_types::Namespace,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError>;
 
     // ── FTS ──────────────────────────────────────────────────────────────────
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending index entries, skipping in-flight.
-    async fn pending_fts_indexes(
-        &self,
-    ) -> Result<Vec<(Vec<u8>, PendingFtsIndex)>, crate::error::LiteError>;
-    /// Record that an FTS index entry has been sent and is awaiting Origin ack.
-    async fn mark_fts_index_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_fts_index_in_flight(&self, batch_id: u64);
-    /// Delete the durable index entry directly (for un-encodable entries).
-    async fn acknowledge_fts_index(&self, durable_key: Vec<u8>);
+    /// Read one bounded operation prefix across fts inserts and deletes.
+    async fn pending_fts_operations(&self) -> Result<Vec<PendingFtsOperation>, LiteError>;
 
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending FTS delete entries, skipping in-flight.
-    async fn pending_fts_deletes(
+    /// Atomically stamp the durable operation. False means an ACK already retired it.
+    async fn stamp_fts_operation(
         &self,
-    ) -> Result<Vec<(Vec<u8>, PendingFtsDelete)>, crate::error::LiteError>;
-    /// Record that an FTS delete entry has been sent and is awaiting Origin ack.
-    async fn mark_fts_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_fts_delete_in_flight(&self, batch_id: u64);
-    /// Delete the durable delete entry directly (for un-encodable entries).
-    async fn acknowledge_fts_delete(&self, durable_key: Vec<u8>);
+        operation: &mut PendingFtsOperation,
+    ) -> Result<bool, crate::error::LiteError>;
+
+    /// Register the stamped operation before sending its frame.
+    async fn mark_fts_operation_in_flight(
+        &self,
+        operation: &PendingFtsOperation,
+    ) -> Result<(), crate::error::LiteError>;
+
+    /// Commit the terminal ACK and exact pending deletion before removing in-flight state.
+    async fn acknowledge_fts_operation(
+        &self,
+        namespace: nodedb_types::Namespace,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
+    ) -> Result<(), crate::error::LiteError>;
 
     // ── Spatial ──────────────────────────────────────────────────────────────
     /// Drain up to `PUSH_DRAIN_LIMIT` pending insert entries, skipping in-flight.
     async fn pending_spatial_inserts(&self) -> Vec<(Vec<u8>, PendingSpatialInsert)>;
     /// Record that a spatial insert has been sent and is awaiting Origin ack.
     async fn mark_spatial_insert_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_spatial_insert_in_flight(&self, batch_id: u64);
+    /// Inspect the in-flight spatial insert entry for `batch_id`, if any.
+    async fn in_flight_spatial_insert(
+        &self,
+        batch_id: u64,
+    ) -> Result<Option<PendingSpatialInsert>, LiteError>;
+    /// On Origin ack: delete the durable entry and remove the in-flight record.
+    async fn ack_spatial_insert_in_flight(&self, batch_id: u64) -> Result<(), LiteError>;
     /// Delete the durable insert entry directly (for un-encodable entries).
     async fn acknowledge_spatial_insert(&self, durable_key: Vec<u8>);
 
@@ -280,102 +342,57 @@ pub trait SyncDelegate: Send + Sync + 'static {
     async fn pending_spatial_deletes(&self) -> Vec<(Vec<u8>, PendingSpatialDelete)>;
     /// Record that a spatial delete has been sent and is awaiting Origin ack.
     async fn mark_spatial_delete_in_flight(&self, batch_id: u64, durable_key: Vec<u8>);
-    /// On Origin ack: remove in-flight record and delete the durable entry.
-    async fn ack_spatial_delete_in_flight(&self, batch_id: u64);
+    /// Inspect the in-flight spatial delete entry for `batch_id`, if any.
+    async fn in_flight_spatial_delete(
+        &self,
+        batch_id: u64,
+    ) -> Result<Option<PendingSpatialDelete>, LiteError>;
+    /// On Origin ack: delete the durable entry and remove the in-flight record.
+    async fn ack_spatial_delete_in_flight(&self, batch_id: u64) -> Result<(), LiteError>;
     /// Delete the durable delete entry directly (for un-encodable entries).
     async fn acknowledge_spatial_delete(&self, durable_key: Vec<u8>);
 
     // ── Timeseries ───────────────────────────────────────────────────────────
-    /// Drain up to `PUSH_DRAIN_LIMIT` pending batches, skipping in-flight entries.
-    async fn pending_timeseries_batches(&self) -> Vec<(Vec<u8>, PendingTimeseriesBatch)>;
-    /// Record that a timeseries batch has been sent and is awaiting Origin ack.
-    ///
-    /// Indexed by `stream_seq` for the cumulative `applied_seq` success path,
-    /// and carrying `batch_id` so a terminally rejected batch — which never
-    /// advances that frontier — can still be named and retired.
+    /// Read a bounded durable prefix, excluding in-flight entries.
+    async fn pending_timeseries_batches(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, PendingTimeseriesBatch)>, crate::error::LiteError>;
+    /// Atomically stamp pending bytes. False means the entry already retired.
+    async fn stamp_timeseries_batch(
+        &self,
+        key: &[u8],
+        batch: &mut PendingTimeseriesBatch,
+    ) -> Result<bool, crate::error::LiteError>;
+    /// Register exact durable bytes before sending.
     async fn mark_timeseries_batch_in_flight(
         &self,
-        stream_seq: u64,
-        batch_id: u64,
-        durable_key: Vec<u8>,
-    );
-    /// On Origin ack: delete all durable entries whose seq ≤ `applied_seq`.
-    async fn ack_timeseries_batches_through_seq(&self, applied_seq: u64);
-    /// On terminal rejection: delete the durable entry for exactly `batch_id`.
-    ///
-    /// Required alongside the sweep above because a rejected batch's seq sits
-    /// *above* `applied_seq` (it never applied), so the cumulative path can
-    /// never retire it and the push loop would re-send it indefinitely.
-    async fn ack_timeseries_batch_by_id(&self, batch_id: u64);
-    /// Delete the durable entry directly (for empty/un-encodable batches).
-    async fn acknowledge_timeseries_batch(&self, durable_key: Vec<u8>);
-
-    // ── KV ───────────────────────────────────────────────────────────────────
-    /// Up to `PUSH_DRAIN_LIMIT` pending KV writes in queue order, skipping
-    /// the ones in flight. Returns `(durable_key, write)` pairs.
-    async fn pending_kv_writes(
-        &self,
-    ) -> Result<Vec<(Vec<u8>, PendingKvWrite)>, crate::error::LiteError>;
-    /// Persist the seq assigned to the KV write stored under `key`.
-    ///
-    /// Called before the frame is sent. On an error the caller does not
-    /// send, and the write waits for the next tick.
-    async fn persist_kv_write_seq(
-        &self,
-        key: &[u8],
-        write: &PendingKvWrite,
-    ) -> Result<(), crate::error::LiteError>;
-    /// Record that the KV write with `batch_id` was sent and awaits its ack.
-    async fn mark_kv_write_in_flight(&self, batch_id: u64);
-    /// Retire the KV write with `batch_id` after Origin's final answer:
-    /// forget it is in flight and delete its durable entry.
-    async fn retire_kv_write(&self, batch_id: u64) -> Result<(), crate::error::LiteError>;
-
-    // ── Stable seq persistence ────────────────────────────────────────────────
-
-    /// Persist an assigned stream seq into the durable columnar entry at `key`.
-    ///
-    /// Must be called before sending the frame. If this returns an error the
-    /// caller must NOT send — it should retain the entry for the next drain tick.
-    async fn persist_columnar_seq(
-        &self,
-        key: &[u8],
-        batch: &PendingColumnarBatch,
-    ) -> Result<(), crate::error::LiteError>;
-
-    /// Persist an assigned stream seq into the durable timeseries entry at `key`.
-    async fn persist_timeseries_seq(
-        &self,
-        key: &[u8],
         batch: &PendingTimeseriesBatch,
     ) -> Result<(), crate::error::LiteError>;
-
-    /// Persist an assigned stream seq into the durable vector insert entry at `key`.
-    async fn persist_vector_insert_seq(
+    /// Retire exact identity. Consumed ACKs also retire this collection's applied prefix.
+    async fn acknowledge_timeseries_batch(
         &self,
-        key: &[u8],
-        insert: &PendingVectorInsert,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
     ) -> Result<(), crate::error::LiteError>;
 
-    /// Persist an assigned stream seq into the durable vector delete entry at `key`.
-    async fn persist_vector_delete_seq(
+    // ── KV ───────────────────────────────────────────────────────────────────
+    /// Read a bounded durable prefix, excluding in-flight entries.
+    async fn pending_kv_writes(&self) -> Result<Vec<(Vec<u8>, PendingKvWrite)>, LiteError>;
+    /// Atomically stamp pending bytes. False means the entry already retired.
+    async fn stamp_kv_write(
         &self,
         key: &[u8],
-        delete: &PendingVectorDelete,
-    ) -> Result<(), crate::error::LiteError>;
-
-    /// Persist an assigned stream seq into the durable FTS index entry at `key`.
-    async fn persist_fts_index_seq(
+        write: &mut PendingKvWrite,
+    ) -> Result<bool, LiteError>;
+    /// Register exact durable bytes before sending.
+    async fn mark_kv_write_in_flight(&self, write: &PendingKvWrite) -> Result<(), LiteError>;
+    /// Retire exact identity. A consumed ACK atomically records its frontier.
+    async fn retire_kv_write(
         &self,
-        key: &[u8],
-        entry: &PendingFtsIndex,
-    ) -> Result<(), crate::error::LiteError>;
-
-    /// Persist an assigned stream seq into the durable FTS delete entry at `key`.
-    async fn persist_fts_delete_seq(
-        &self,
-        key: &[u8],
-        entry: &PendingFtsDelete,
+        batch_id: u64,
+        collection: &str,
+        applied_seq: u64,
     ) -> Result<(), crate::error::LiteError>;
 
     /// Persist an assigned stream seq into the durable spatial insert entry at `key`.
@@ -417,13 +434,8 @@ pub trait SyncDelegate: Send + Sync + 'static {
 
     // ── Stream sequence ──────────────────────────────────────────────────────
 
-    /// Assign the next monotonic sequence number for the given `stream_id`.
-    ///
-    /// Delegates to `StreamSeqTracker::next_seq` which persists before
-    /// returning (persist-before-send invariant). On storage error, logs a
-    /// warning and returns `0` — a zero seq applies unconditionally on Origin,
-    /// so this is safe degradation with no data loss.
-    async fn next_stream_seq(&self, stream_id: u64) -> u64;
+    /// Persist the next monotonic sequence before returning it.
+    async fn next_stream_seq(&self, stream_id: u64) -> Result<u64, crate::error::LiteError>;
 
     /// Record that Origin has applied `applied_seq` for `stream_id`.
     ///
@@ -438,12 +450,47 @@ pub trait SyncDelegate: Send + Sync + 'static {
     /// outbound `CollectionSchema` (opcode `0x13`) announce sent before a
     /// collection's first CRDT delta in a sync session.
     ///
-    /// Returns `None` if the collection has no explicitly persisted metadata
-    /// (e.g. an implicit CRDT-only collection created without DDL) — the
-    /// caller skips announcing it and lets Origin infer a schemaless
-    /// collection from the first delta, matching pre-announce behavior.
+    /// Returns `None` when the collection has neither persisted metadata nor
+    /// a local CRDT document. The caller skips the announce. Its CRDT deltas
+    /// then wait: Origin refuses a delta that states no incarnation.
     async fn get_collection_meta(
         &self,
         name: &str,
     ) -> Option<crate::nodedb::collection::CollectionMeta>;
+    /// Current `descriptor_version` per collection for schema re-announce detection.
+    fn collection_schema_versions(&self) -> std::collections::HashMap<String, u64> {
+        std::collections::HashMap::new()
+    }
+
+    // ── Collection incarnation ──────────────────────────────────────────────
+
+    /// Every collection incarnation Origin reported, as last persisted, by
+    /// collection name. Read on each connect. Empty on a first run.
+    async fn load_collection_incarnations(
+        &self,
+    ) -> std::collections::HashMap<String, nodedb_types::hlc::Hlc>;
+
+    /// Collections whose stale incarnation requires another schema announcement after restart.
+    async fn pending_collection_reannouncements(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Persist the incarnation Origin reported for `collection`. `None`
+    /// removes the held value and persists another schema announcement.
+    async fn persist_collection_incarnation(
+        &self,
+        collection: &str,
+        incarnation: Option<nodedb_types::hlc::Hlc>,
+    ) -> Result<(), nodedb_types::error::NodeDbError>;
+
+    /// Drop `collection`'s local CRDT state and its pending CRDT deltas,
+    /// durably, and without queueing a delta.
+    ///
+    /// Origin asks for this when it dropped the collection and created it
+    /// again: the local rows and the queued deltas belong to the replaced
+    /// incarnation. Returns the number of pending deltas dropped.
+    async fn drop_collection_sync_state(
+        &self,
+        collection: &str,
+    ) -> Result<usize, nodedb_types::error::NodeDbError>;
 }

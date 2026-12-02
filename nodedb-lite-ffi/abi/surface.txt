@@ -40,6 +40,8 @@ int32_t nodedb_vector_insert(struct NodeDbNodeDbHandle *handle, const char *coll
 int32_t nodedb_vector_search(struct NodeDbNodeDbHandle *handle, const char *collection, const float *query, uintptr_t dim, uintptr_t k, char **out_json)
 struct NodeDbNodeDbHandle *nodedb_open(const char *path, const char *passphrase)
 struct NodeDbNodeDbHandle *nodedb_open_discarding_corrupt_store(const char *path, uint64_t memory_mb, const char *passphrase)
+struct NodeDbNodeDbHandle *nodedb_open_existing(const char *path, uint64_t memory_mb, const char *passphrase)
+struct NodeDbNodeDbHandle *nodedb_open_read_only(const char *path, uint64_t memory_mb, const char *passphrase)
 struct NodeDbNodeDbHandle *nodedb_open_with_config(const char *path, uint64_t memory_mb, const char *passphrase)
 struct NodeDbNodeDbHandle *nodedb_restore_from(const char *source, const char *destination, uint64_t memory_mb, const char *passphrase)
 uint32_t nodedb_abi_version(void)
@@ -52,6 +54,8 @@ Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeGenerateId() -> jstring
 Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeGenerateIdTyped(JString) -> jstring
 Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeLastError() -> jstring
 Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeOpen(JString, JString) -> jlong
+Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeOpenExisting(JString, JString) -> jlong
+Java_com_nodedb_lite_NodeDbLite_00024Companion_nativeOpenReadOnly(JString, JString) -> jlong
 Java_com_nodedb_lite_NodeDbLite_nativeArrayCreate(jlong, JString, JByteArray) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeArrayDeleteCell(jlong, JString, JByteArray) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeArrayGdprEraseCell(jlong, JString, JByteArray) -> jint

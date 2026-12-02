@@ -7,6 +7,8 @@
 //! In-memory storage (`open_in_memory`) is volatile and does not use this
 //! module — no at-rest encryption is meaningful there.
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::error::LiteError;
 
 // ─── Public enum ─────────────────────────────────────────────────────────────
@@ -45,6 +47,18 @@ pub enum Encryption {
     RawKey([u8; 32]),
 }
 
+/// Wipes the passphrase or raw key when the value is dropped. Each clone
+/// wipes its own copy.
+impl Drop for Encryption {
+    fn drop(&mut self) {
+        match self {
+            Encryption::Plaintext => {}
+            Encryption::Passphrase { passphrase, .. } => passphrase.zeroize(),
+            Encryption::RawKey(key) => key.zeroize(),
+        }
+    }
+}
+
 impl std::fmt::Debug for Encryption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -77,8 +91,8 @@ pub(crate) fn derive_key(
     m_cost: u32,
     t_cost: u32,
     p_cost: u32,
-) -> Result<[u8; 32], LiteError> {
-    let mut key = [0u8; 32];
+) -> Result<Zeroizing<[u8; 32]>, LiteError> {
+    let mut key = Zeroizing::new([0u8; 32]);
     let argon2 = argon2::Argon2::new(
         argon2::Algorithm::Argon2id,
         argon2::Version::V0x13,
@@ -89,7 +103,7 @@ pub(crate) fn derive_key(
         })?,
     );
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
         .map_err(|e| LiteError::Encryption {
             detail: format!("argon2 key derivation failed: {e}"),
         })?;
@@ -103,10 +117,33 @@ pub(crate) fn salt_sidecar_path(db_path: &std::path::Path) -> std::path::PathBuf
     std::path::PathBuf::from(format!("{}.salt", db_path.display()))
 }
 
+/// Whether an open may write a missing salt sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaltSource {
+    /// Generate and write a salt when the sidecar is missing.
+    CreateIfMissing,
+    /// Read the sidecar. A missing sidecar is an error, and nothing is written.
+    Existing,
+}
+
+/// Read the salt sidecar of `db_path`. `source` decides whether a missing
+/// sidecar is written or refused.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn load_or_create_salt(db_path: &std::path::Path) -> Result<[u8; 16], LiteError> {
+pub(crate) fn load_salt(
+    db_path: &std::path::Path,
+    source: SaltSource,
+) -> Result<[u8; 16], LiteError> {
     let sidecar = salt_sidecar_path(db_path);
 
+    if !sidecar.exists() && source == SaltSource::Existing {
+        return Err(LiteError::Encryption {
+            detail: format!(
+                "salt sidecar {} is missing, so the passphrase key cannot be derived. Restore \
+                 the sidecar beside the store; this open writes no new one",
+                sidecar.display()
+            ),
+        });
+    }
     if sidecar.exists() {
         let bytes = std::fs::read(&sidecar).map_err(|e| LiteError::Encryption {
             detail: format!("failed to read salt sidecar {}: {e}", sidecar.display()),
@@ -155,21 +192,24 @@ pub(crate) fn load_or_create_salt(db_path: &std::path::Path) -> Result<[u8; 16],
 /// - `Encryption::RawKey(k)` returns `k` directly.
 /// - `Encryption::Passphrase { .. }` loads or generates the `.salt` sidecar
 ///   adjacent to `db_path`, then runs Argon2id to derive the key.
+///
+/// `source` decides whether a missing sidecar is written or refused.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_kek_native(
     enc: &Encryption,
     db_path: &std::path::Path,
-) -> Result<[u8; 32], LiteError> {
+    source: SaltSource,
+) -> Result<Zeroizing<[u8; 32]>, LiteError> {
     match enc {
-        Encryption::Plaintext => Ok([0u8; 32]),
-        Encryption::RawKey(k) => Ok(*k),
+        Encryption::Plaintext => Ok(Zeroizing::new([0u8; 32])),
+        Encryption::RawKey(k) => Ok(Zeroizing::new(*k)),
         Encryption::Passphrase {
             passphrase,
             m_cost,
             t_cost,
             p_cost,
         } => {
-            let salt = load_or_create_salt(db_path)?;
+            let salt = load_salt(db_path, source)?;
             derive_key(passphrase, &salt, *m_cost, *t_cost, *p_cost)
         }
     }
@@ -177,24 +217,32 @@ pub(crate) fn resolve_kek_native(
 
 // ─── WASM-only helpers (OPFS salt sidecar + KEK resolution) ─────────────────
 
-/// Open (or create) the salt sidecar file at `salt_path` inside OPFS, read
-/// or generate the 16-byte random salt, and return it.
+/// Read the 16-byte salt from the OPFS sidecar at `salt_path`.
 ///
-/// If the file does not yet exist (or is shorter than 16 bytes) a fresh salt
-/// is generated via `getrandom::fill`, written at offset 0, and flushed
-/// before returning.
+/// With [`SaltSource::CreateIfMissing`], a missing or short sidecar gets a
+/// fresh salt from `getrandom::fill`, written at offset 0 and flushed. With
+/// [`SaltSource::Existing`], the sidecar is opened for reads only, and a
+/// missing or short one is an error.
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn load_or_create_salt_opfs(
+pub(crate) async fn load_salt_opfs(
     vfs: &pagedb::vfs::opfs::OpfsVfs,
     salt_path: &str,
+    source: SaltSource,
 ) -> Result<[u8; 16], LiteError> {
     use pagedb::vfs::{OpenMode, Vfs, VfsFile};
 
+    let mode = match source {
+        SaltSource::CreateIfMissing => OpenMode::CreateOrOpen,
+        SaltSource::Existing => OpenMode::Read,
+    };
     let mut file = vfs
-        .open(salt_path, OpenMode::CreateOrOpen)
+        .open(salt_path, mode)
         .await
         .map_err(|e| LiteError::Encryption {
-            detail: format!("failed to open OPFS salt sidecar '{salt_path}': {e}"),
+            detail: format!(
+                "failed to open OPFS salt sidecar '{salt_path}': {e}. A store opened as \
+                 existing needs its sidecar; this open writes no new one"
+            ),
         })?;
 
     let file_len = file.len().await.map_err(|e| LiteError::Encryption {
@@ -209,6 +257,14 @@ pub(crate) async fn load_or_create_salt_opfs(
                 detail: format!("failed to read OPFS salt sidecar '{salt_path}': {e}"),
             })?;
         return Ok(salt);
+    }
+    if source == SaltSource::Existing {
+        return Err(LiteError::Encryption {
+            detail: format!(
+                "OPFS salt sidecar '{salt_path}' holds {file_len} bytes, not 16, so the \
+                 passphrase key cannot be derived; this open writes no new salt"
+            ),
+        });
     }
 
     // Generate a fresh salt and persist it.
@@ -239,21 +295,23 @@ pub(crate) async fn load_or_create_salt_opfs(
 ///
 /// `vfs` is used only for salt I/O; pass a clone so the caller can forward
 /// the original into `Db::open`.
+/// `source` decides whether a missing sidecar is written or refused.
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn resolve_kek_opfs(
     enc: &Encryption,
     vfs: &pagedb::vfs::opfs::OpfsVfs,
-) -> Result<[u8; 32], LiteError> {
+    source: SaltSource,
+) -> Result<Zeroizing<[u8; 32]>, LiteError> {
     match enc {
-        Encryption::Plaintext => Ok([0u8; 32]),
-        Encryption::RawKey(k) => Ok(*k),
+        Encryption::Plaintext => Ok(Zeroizing::new([0u8; 32])),
+        Encryption::RawKey(k) => Ok(Zeroizing::new(*k)),
         Encryption::Passphrase {
             passphrase,
             m_cost,
             t_cost,
             p_cost,
         } => {
-            let salt = load_or_create_salt_opfs(vfs, "__nodedb_salt").await?;
+            let salt = load_salt_opfs(vfs, "__nodedb_salt", source).await?;
             derive_key(passphrase, &salt, *m_cost, *t_cost, *p_cost)
         }
     }
@@ -278,10 +336,23 @@ mod tests {
         let salt = [0x42; 16];
         std::fs::write(&legacy_sidecar, salt).unwrap();
 
-        assert_eq!(load_or_create_salt(&path).unwrap(), salt);
+        assert_eq!(load_salt(&path, SaltSource::CreateIfMissing).unwrap(), salt);
         let mut byte_preserving_path = path.into_os_string();
         byte_preserving_path.push(".salt");
         assert!(!std::path::PathBuf::from(byte_preserving_path).exists());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_existing_salt_source_writes_no_sidecar() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.pagedb");
+        let error = load_salt(&path, SaltSource::Existing).unwrap_err();
+        assert!(matches!(error, LiteError::Encryption { .. }), "{error:?}");
+        assert!(!salt_sidecar_path(&path).exists());
+
+        let salt = load_salt(&path, SaltSource::CreateIfMissing).unwrap();
+        assert_eq!(load_salt(&path, SaltSource::Existing).unwrap(), salt);
     }
 
     #[test]
@@ -289,7 +360,7 @@ mod tests {
         let salt = [0x42u8; 16];
         let k1 = derive_key("hunter2", &salt, 8, 1, 1).unwrap();
         let k2 = derive_key("hunter2", &salt, 8, 1, 1).unwrap();
-        assert_eq!(k1, k2);
+        assert_eq!(*k1, *k2);
     }
 
     #[test]
@@ -298,7 +369,7 @@ mod tests {
         let salt_b = [0x02u8; 16];
         let k1 = derive_key("same-pass", &salt_a, 8, 1, 1).unwrap();
         let k2 = derive_key("same-pass", &salt_b, 8, 1, 1).unwrap();
-        assert_ne!(k1, k2);
+        assert_ne!(*k1, *k2);
     }
 
     #[test]
@@ -307,8 +378,10 @@ mod tests {
         {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("dummy.pagedb");
-            let kek = resolve_kek_native(&Encryption::Plaintext, &path).unwrap();
-            assert_eq!(kek, [0u8; 32]);
+            let kek =
+                resolve_kek_native(&Encryption::Plaintext, &path, SaltSource::CreateIfMissing)
+                    .unwrap();
+            assert_eq!(*kek, [0u8; 32]);
         }
     }
 
@@ -319,8 +392,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("dummy.pagedb");
             let raw = [0xABu8; 32];
-            let kek = resolve_kek_native(&Encryption::RawKey(raw), &path).unwrap();
-            assert_eq!(kek, raw);
+            let kek =
+                resolve_kek_native(&Encryption::RawKey(raw), &path, SaltSource::CreateIfMissing)
+                    .unwrap();
+            assert_eq!(*kek, raw);
         }
     }
 

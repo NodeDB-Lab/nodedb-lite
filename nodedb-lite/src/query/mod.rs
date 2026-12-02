@@ -1,19 +1,29 @@
 pub(crate) mod assignments;
 pub mod catalog;
-mod catalog_columns;
+mod catalog_array;
+pub(crate) mod catalog_columns;
+mod catalog_resolve;
 pub mod coerce;
+mod columnar_defaults;
 pub mod columnar_dml;
+mod columnar_identity;
 pub mod columnar_ops;
+mod columnar_projection;
 pub mod crdt_ops;
 pub mod ddl;
+pub(crate) mod declared_value;
 pub(crate) mod dml_targets;
 pub mod document_ops;
 pub(crate) mod document_rows;
 pub mod engine;
 pub(crate) mod engine_dml;
+mod engine_execute;
 pub(crate) mod engine_read;
+#[cfg(test)]
+pub(crate) mod engine_test_support;
 pub(crate) mod expr_convert;
 pub(crate) mod filter_convert;
+pub(crate) mod generated_columns;
 pub(crate) mod graph_ops;
 pub mod kv_ops;
 pub mod meta_ops;
@@ -22,14 +32,25 @@ pub(crate) mod on_conflict;
 pub(crate) mod payload_filter;
 pub(crate) mod physical_visitor;
 pub mod query_ops;
-pub(crate) mod returning;
 pub(crate) mod scan_filter_convert;
+pub(crate) mod search_cut;
+pub(crate) mod sparse_writes;
 pub mod spatial_ops;
+mod statement_rows;
+#[cfg(test)]
+mod statement_rows_tests;
+mod statement_scan;
 pub mod strict_dml;
+pub(crate) mod system_cut;
+#[cfg(test)]
+pub(crate) mod test_storage;
 pub(crate) mod text_index;
 pub mod timeseries_ops;
 pub(crate) mod truncate;
+pub mod txn;
+pub(crate) mod value_identity;
 pub(crate) mod value_utils;
+pub(crate) mod vector_source;
 mod visitor;
 
 pub use engine::{LiteQueryEngine, LiteQueryEngineParams};

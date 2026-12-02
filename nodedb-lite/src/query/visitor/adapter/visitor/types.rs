@@ -18,14 +18,14 @@ pub(crate) type LiteFut<'a> = Pin<Box<dyn Future<Output = Result<QueryResult, Li
 
 pub(crate) struct LiteVisitor<'a, S: StorageEngine> {
     pub(crate) engine: &'a LiteQueryEngine<S>,
-    pub(crate) permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
+    pub(crate) context: crate::query::statement_rows::ExecutionContext<'a>,
 }
 
 impl<'a, S: StorageEngine> LiteVisitor<'a, S> {
     pub(super) fn mutation_permit(
         &self,
     ) -> Result<&'a crate::engine::fts::coordinator::TextMutationPermit, LiteError> {
-        self.permit.ok_or_else(|| LiteError::Unsupported {
+        self.context.permit.ok_or_else(|| LiteError::Unsupported {
             detail: "source mutation lacks admission: execute through the SQL dispatcher".into(),
         })
     }

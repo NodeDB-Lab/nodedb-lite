@@ -1,5 +1,7 @@
 //! Retention and sync-aware lifecycle management.
 
+use std::sync::Arc;
+
 use super::core::TimeseriesEngine;
 
 /// Warning emitted when retention drops unsynced data.
@@ -21,7 +23,7 @@ impl TimeseriesEngine {
     pub fn purge_before_ms(&mut self, collection: &str, cutoff_ms: i64) -> Vec<String> {
         let mut dropped = Vec::new();
         if let Some(coll) = self.collections.get_mut(collection) {
-            coll.partitions.retain(|p| {
+            Arc::make_mut(coll).partitions.retain(|p| {
                 if p.meta.max_ts < cutoff_ms {
                     dropped.push(p.key_prefix.clone());
                     false
@@ -42,7 +44,7 @@ impl TimeseriesEngine {
         let mut dropped = Vec::new();
 
         for coll in self.collections.values_mut() {
-            coll.partitions.retain(|p| {
+            Arc::make_mut(coll).partitions.retain(|p| {
                 if p.meta.max_ts < cutoff {
                     dropped.push(p.key_prefix.clone());
                     false
@@ -71,7 +73,7 @@ impl TimeseriesEngine {
         let mut warnings = Vec::new();
 
         for (collection, coll) in &mut self.collections {
-            coll.partitions.retain(|p| {
+            Arc::make_mut(coll).partitions.retain(|p| {
                 if p.meta.max_ts >= cutoff {
                     return true;
                 }

@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: BUSL-1.1
+
+//! Freeze native collection payloads before durable storage, then publish owned state.
+
+use std::sync::Arc;
+
+use super::bound::PublishedCrdtLease;
+use super::cell::CrdtCell;
+use super::checkpoint::CrdtWrite;
+use super::prepared::PreparedCrdtUnit;
+use super::types::CrdtEngine;
+use crate::error::LiteError;
+use crate::storage::publish_notes::PublishNotes;
+
+/// A frozen native candidate with its private queue revisions.
+#[must_use]
+pub struct PreparedCrdtCommit {
+    unit: PreparedCrdtUnit,
+    state_write: Option<CrdtWrite>,
+    new_revisions: Vec<(u64, u64)>,
+    live_id_bytes: usize,
+}
+
+impl PreparedCrdtCommit {
+    /// Read the frozen candidate for derived publication preparation.
+    pub fn unit(&self) -> &PreparedCrdtUnit {
+        &self.unit
+    }
+
+    /// Existing checkpoint format payload and receipt metadata.
+    pub fn state_write(&self) -> Option<&CrdtWrite> {
+        self.state_write.as_ref()
+    }
+}
+
+impl CrdtEngine {
+    /// Freeze a candidate using current native persistence bookkeeping.
+    /// The caller holds storage admission through durable storage and publication.
+    pub fn plan_prepared_persistence(
+        &mut self,
+        mut unit: PreparedCrdtUnit,
+    ) -> Result<PreparedCrdtCommit, LiteError> {
+        self.check_unit_owner(&unit)?;
+        unit.check_valid()?;
+        let state_write = if self.local_only {
+            self.plan_collection_rows(
+                &unit.collection,
+                &unit.state,
+                unit.rows.keys().map(String::as_str),
+            )?
+        } else {
+            self.plan_collection_state(&unit.collection, &unit.state)?
+        };
+        if let Some(write) = &state_write {
+            unit.reserve(write.payload_len())?;
+        }
+        let mut new_revisions = Vec::new();
+        if unit.sync {
+            for delta in &unit.pending {
+                self.delta_revision += 1;
+                new_revisions.push((delta.mutation_id, self.delta_revision));
+            }
+        }
+        let live_id_bytes = if unit.live_ids.is_empty() {
+            0
+        } else {
+            unit.live_ids.iter().fold(
+                unit.collection
+                    .capacity()
+                    .saturating_add(super::live_ids::TREE_ENTRY_BYTES),
+                |bytes, id| {
+                    bytes
+                        .saturating_add(id.capacity())
+                        .saturating_add(super::live_ids::TREE_ENTRY_BYTES)
+                },
+            )
+        };
+        Ok(PreparedCrdtCommit {
+            unit,
+            state_write,
+            new_revisions,
+            live_id_bytes,
+        })
+    }
+
+    /// Publish after the complete atomic batch commits. No fallible work runs here.
+    /// The replaced state and the candidate's remaining parts drop here.
+    #[cfg(test)]
+    pub(super) fn publish_unit(&mut self, commit: PreparedCrdtCommit) -> PublishedCrdtLease {
+        let mut notes = PublishNotes::new();
+        let lease = self.publish_unit_into(commit, &mut notes);
+        notes.handle();
+        lease
+    }
+
+    /// [`Self::publish_unit`] under the storage reader gate. The replaced
+    /// state and the candidate's remaining parts drop with `notes`.
+    pub(super) fn publish_unit_into(
+        &mut self,
+        commit: PreparedCrdtCommit,
+        notes: &mut PublishNotes,
+    ) -> PublishedCrdtLease {
+        let PreparedCrdtCommit {
+            unit,
+            state_write,
+            new_revisions,
+            live_id_bytes,
+        } = commit;
+        let PreparedCrdtUnit {
+            collection,
+            state,
+            lease,
+            memory,
+            reservations,
+            rows,
+            touched_at,
+            pending,
+            live_ids,
+            sync,
+            valid: _,
+            fresh_ops,
+        } = unit;
+        notes.defer_drop((memory, reservations, rows, touched_at));
+        notes.defer_drop(
+            self.states
+                .insert(collection.clone(), Arc::new(CrdtCell::new(state))),
+        );
+        if let Some(ops) = fresh_ops {
+            self.local_rebuilt_ops.insert(collection.clone(), ops);
+        }
+        let old_bytes = self.live_ids.get(&collection).map_or(0, |ids| {
+            ids.iter().fold(
+                collection
+                    .capacity()
+                    .saturating_add(super::live_ids::TREE_ENTRY_BYTES),
+                |bytes, id| {
+                    bytes
+                        .saturating_add(id.capacity())
+                        .saturating_add(super::live_ids::TREE_ENTRY_BYTES)
+                },
+            )
+        });
+        self.live_id_bytes = self
+            .live_id_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(live_id_bytes);
+        let replaced_ids = if live_ids.is_empty() {
+            self.live_ids.remove(&collection)
+        } else {
+            self.live_ids.insert(collection, live_ids)
+        };
+        notes.defer_drop(replaced_ids);
+        if sync {
+            self.pending_max_mutation_id = new_revisions
+                .iter()
+                .fold(self.pending_max_mutation_id, |maximum, (id, _)| {
+                    maximum.max(*id)
+                });
+            self.pending_deltas.extend(pending);
+            self.unpersisted_deltas
+                .extend(new_revisions.iter().copied());
+        }
+        if let Some(write) = state_write {
+            self.mark_persisted([write.persisted()]);
+        }
+        self.mark_pending_deltas_persisted(new_revisions);
+        notes.defer_drop(self.swap_published());
+        PublishedCrdtLease::new(lease)
+    }
+}

@@ -265,7 +265,7 @@ impl TimeseriesEngine {
         new_size_bytes: u64,
     ) {
         if let Some(coll) = self.collections.get_mut(collection)
-            && let Some(partition) = coll
+            && let Some(partition) = std::sync::Arc::make_mut(coll)
                 .partitions
                 .iter_mut()
                 .find(|p| p.key_prefix == key_prefix)

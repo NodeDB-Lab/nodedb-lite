@@ -79,7 +79,7 @@ impl FtsCollectionManager {
                 if !self.indices.contains_key(&key) {
                     let mut retained = super::retained::RetainedIndex::default();
                     retained.reserve_base(std::sync::Arc::clone(&self.governor), &key)?;
-                    let index = self.new_index_for(collection, &key)?;
+                    let index = self.new_index_for(&key)?;
                     self.indices.insert(key.clone(), index);
                     self.retained.insert(key.clone(), retained);
                 }
@@ -90,21 +90,29 @@ impl FtsCollectionManager {
                     )
                 })?;
                 index
-                    .set_collection_analyzer(0, 0, &key, &declaration.analyzer)
+                    .set_collection_analyzer(0, 0, key.collection(), &declaration.analyzer)
                     .map_err(|error| super::registry::fts_err(collection, error))?;
                 index
-                    .set_collection_fuzzy(0, 0, &key, declaration.fuzzy)
+                    .set_collection_fuzzy(0, 0, key.collection(), declaration.fuzzy)
                     .map_err(|error| super::registry::fts_err(collection, error))?;
             }
         }
         Ok(())
     }
 
-    pub(crate) fn remove_collection_postings(&mut self, collection: &str) {
+    /// Drop every index and lease of `collection`.
+    ///
+    /// The postings leave first. Then each id the dropped indexes held is
+    /// released when no index of another collection holds it.
+    pub(crate) fn remove_collection_postings(&mut self, collection: &str) -> Result<(), LiteError> {
+        let dropped =
+            self.surrogates_of_indexes(|key| super::registry::key_of_collection(key, collection));
+        self.stale.remove(collection);
         self.indices
             .retain(|key, _| !super::registry::key_of_collection(key, collection));
         self.retained
             .retain(|key, _| !super::registry::key_of_collection(key, collection));
+        self.release_unheld(dropped?)
     }
 
     pub(crate) fn remove_declaration_policy(&mut self, collection: &str) {
@@ -221,21 +229,27 @@ mod tests {
             .await
             .unwrap();
         for (key, index) in &checkpoint.indices {
-            assert!(index.get_collection_fuzzy(0, 0, key).unwrap());
-            index.set_collection_fuzzy(0, 0, key, false).unwrap();
-            index.set_collection_analyzer(0, 0, key, "german").unwrap();
+            assert!(index.get_collection_fuzzy(0, 0, key.collection()).unwrap());
+            index
+                .set_collection_fuzzy(0, 0, key.collection(), false)
+                .unwrap();
+            index
+                .set_collection_analyzer(0, 0, key.collection(), "german")
+                .unwrap();
         }
         let mut restored = FtsCollectionManager::new(governor);
         restored.load_declarations(catalog::load_declarations(&storage).await.unwrap());
-        restored.load_checkpoint(
-            checkpoint.indices,
-            checkpoint.id_to_surrogate,
-            checkpoint.surrogate_to_id,
-            checkpoint.next_surrogate,
-        );
+        restored
+            .load_checkpoint(
+                checkpoint.indices,
+                checkpoint.id_to_surrogate,
+                checkpoint.surrogate_to_id,
+                checkpoint.next_surrogate,
+            )
+            .unwrap();
         restored.ensure_declaration_indices().unwrap();
         for (key, index) in &restored.indices {
-            assert!(index.get_collection_fuzzy(0, 0, key).unwrap());
+            assert!(index.get_collection_fuzzy(0, 0, key.collection()).unwrap());
         }
         restored
             .index_document_fields(

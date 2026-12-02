@@ -2,12 +2,11 @@
 
 //! Browser OPFS constructor (wasm32 only).
 
-use std::sync::Arc;
-
 use pagedb::{Db, PagedbError, RealmId};
 
+use crate::config::OpenMode;
 use crate::error::LiteError;
-use crate::storage::encryption::Encryption;
+use crate::storage::encryption::{Encryption, SaltSource};
 use crate::storage::pagedb_storage::types::{PagedbStorage, lite_open_options};
 
 /// Validate an OPFS database name before it is used as the VFS root directory.
@@ -77,6 +76,46 @@ impl PagedbStorage<pagedb::vfs::opfs::OpfsVfs> {
         worker_url: &str,
         encryption: Encryption,
     ) -> Result<Self, LiteError> {
+        Self::open_opfs_configured(db_name, worker_url, encryption, false).await
+    }
+
+    /// [`Self::open_opfs`] with pagedb's `secure_delete` set to
+    /// `secure_delete`, as `LiteConfig::secure_delete` names it.
+    ///
+    /// OPFS has no hard links, so a replaced `main.db` image is not wiped.
+    /// Compaction still blanks the free pages nothing reads before the rename.
+    pub async fn open_opfs_configured(
+        db_name: &str,
+        worker_url: &str,
+        encryption: Encryption,
+        secure_delete: bool,
+    ) -> Result<Self, LiteError> {
+        Self::open_opfs_with_mode(
+            db_name,
+            worker_url,
+            encryption,
+            secure_delete,
+            OpenMode::Create,
+        )
+        .await
+    }
+
+    /// Open the OPFS database `db_name` as `mode` says.
+    ///
+    /// - [`OpenMode::Create`] creates a missing database.
+    /// - [`OpenMode::OpenExisting`] and [`OpenMode::ReadOnly`] return
+    ///   [`LiteError::StoreNotFound`] for a missing database, and write no
+    ///   file and no salt sidecar.
+    /// - [`OpenMode::ReadOnly`] opens a pagedb observer. It writes nothing to
+    ///   the database, and every write returns [`LiteError::ReadOnly`]. The
+    ///   view is fixed at open.
+    pub async fn open_opfs_with_mode(
+        db_name: &str,
+        worker_url: &str,
+        encryption: Encryption,
+        secure_delete: bool,
+        mode: OpenMode,
+    ) -> Result<Self, LiteError> {
         validate_opfs_db_name(db_name)?;
 
         let realm = RealmId::new([0u8; 16]);
@@ -87,26 +126,48 @@ impl PagedbStorage<pagedb::vfs::opfs::OpfsVfs> {
             }
         })?;
 
+        let salt_source = if mode.creates() {
+            SaltSource::CreateIfMissing
+        } else {
+            // The probe reads only, so a missing database is refused before
+            // any salt or database file exists.
+            if !Db::exists(&vfs).await.map_err(LiteError::from)? {
+                return Err(LiteError::StoreNotFound {
+                    path: format!("opfs:{db_name}"),
+                });
+            }
+            SaltSource::Existing
+        };
+
         // Resolve the KEK using a clone of the VFS so the original can be
         // forwarded into Db::open below. OpfsVfs::clone is cheap (Arc clone).
-        let kek = crate::storage::encryption::resolve_kek_opfs(&encryption, &vfs.clone()).await?;
+        let kek =
+            crate::storage::encryption::resolve_kek_opfs(&encryption, &vfs.clone(), salt_source)
+                .await?;
 
-        let db = Db::open(vfs, kek, 4096, realm, lite_open_options())
-            .await
-            .map_err(|e| match e {
-                // Typed as corruption rather than a worker failure so the
-                // caller matches the same way it would on native.
-                PagedbError::Corruption(_) | PagedbError::ChecksumFailure => LiteError::Corrupted {
-                    detail: format!(
-                        "OPFS database is corrupted and has been left untouched. Recovery \
-                             is the caller's decision: re-sync from Origin into a new database \
-                             name, or delete the OPFS directory to start empty. Original \
-                             error: {e}"
-                    ),
-                },
-                other => LiteError::from(other),
-            })?;
+        let options = lite_open_options(secure_delete).with_create_if_missing(mode.creates());
+        let opened = if mode.writes() {
+            Db::open(vfs, *kek, 4096, realm, options).await
+        } else {
+            Db::open_observer(vfs, *kek, 4096, realm, options).await
+        };
+        let db = opened.map_err(|e| match e {
+            PagedbError::NotFound => LiteError::StoreNotFound {
+                path: format!("opfs:{db_name}"),
+            },
+            // Typed as corruption rather than a worker failure so the
+            // caller matches the same way it would on native.
+            PagedbError::Corruption(_) | PagedbError::ChecksumFailure => LiteError::Corrupted {
+                detail: format!(
+                    "OPFS database is corrupted and has been left untouched. Recovery \
+                         is the caller's decision: re-sync from Origin into a new database \
+                         name, or delete the OPFS directory to start empty. Original \
+                         error: {e}"
+                ),
+            },
+            other => LiteError::from(other),
+        })?;
 
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self::from_db(db))
     }
 }

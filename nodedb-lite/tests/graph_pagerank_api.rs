@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use nodedb_client::NodeDb;
+use nodedb_client::NodeDbGraph;
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::id::NodeId;
 

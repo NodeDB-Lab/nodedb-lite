@@ -19,10 +19,12 @@ use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_lite::sync::*;
 use nodedb_types::sync::shape::{ShapeDefinition, ShapeType};
 use nodedb_types::sync::wire::{
-    ResyncReason, ShapeDeltaMsg, ShapeSnapshotMsg, ShapeSubscribeMsg, SyncFrame, SyncMessageType,
+    ResyncReason, ShapeDeltaMsg, ShapeRefusalClass, ShapeSnapshotMsg, ShapeSnapshotRefusal,
+    ShapeSubscribeMsg, SyncFrame, SyncMessageType,
 };
 use tokio_tungstenite::tungstenite::Message;
 
+use common::crdt_unit::{import_remote, upsert_delta};
 use common::origin::{OriginServer, connect_and_handshake};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -184,6 +186,7 @@ async fn shape_delta_advances_lsn_after_snapshot() {
         document_id: "doc-delta".into(),
         operation: "INSERT".into(),
         delta: vec![0xDE, 0xAD], // payload bytes; content irrelevant for LSN tracking
+        row_intervals: Vec::new(),
         lsn: delta_lsn,
     };
 
@@ -283,7 +286,7 @@ async fn sequence_gap_detection_and_resync_on_real_connection() {
     assert_eq!(frame.msg_type, SyncMessageType::ResyncRequest);
 
     // After resync is taken, the client must return no further resync
-    // (already consumed; the `resync_requested` flag prevents double-fire).
+    // (the shape's resync awaits its answer, so a second gap asks for none).
     let no_second = client.check_sequence_gap("§9.3-shape", base + 20).await;
     assert!(
         no_second.is_none(),
@@ -302,33 +305,36 @@ async fn sequence_gap_detection_and_resync_on_real_connection() {
 // ── §9.4 — Local query surface after shape-synced data import ─────────────────
 
 /// §9.4: Verify that shape-synced data is immediately queryable locally
-/// after the snapshot bytes are imported into a CrdtEngine.
+/// after a Loro snapshot is imported into a CrdtEngine.
+///
+/// Origin does not send Loro snapshot bytes in a ShapeSnapshot. It sends a
+/// MessagePack array of `{id, data}` row envelopes. This test covers only the
+/// CRDT import and query layer that backs the local query surface.
 ///
 /// Approach:
 ///   1. Create a "remote" CrdtEngine that simulates Origin's state.
 ///   2. Export a snapshot from the remote engine.
-///   3. Import the snapshot into a "local" CrdtEngine (as import_remote does).
+///   3. Import the snapshot into a "local" CrdtEngine through a prepared
+///      remote import.
 ///   4. Query the local engine to confirm the document is accessible.
 ///
-/// This is the same call sequence as `dispatch_frame` → ShapeSnapshot arm:
-///   `delegate.import_remote(collection, &snapshot.data)` then
-///   `client.handle_shape_snapshot`.
+/// This test stages the import with `CrdtEngine::prepare_remote_import`.
+/// The ShapeSnapshot dispatch awaits `SyncDelegate::import_remote` before updating client state.
 /// The full SQL surface (execute_sql) is exercised in `sync_interop_delta_ack.rs`
 /// via the nodedb-client trait; here we verify the CRDT layer that backs it.
 #[tokio::test]
 async fn shape_snapshot_data_queryable_after_import() {
     // Build a "remote" engine and write a known document.
     let mut remote = CrdtEngine::new(9004).expect("remote CRDT engine");
-    remote
-        .upsert(
-            "query_test",
-            "doc-q1",
-            &[
-                ("name", loro::LoroValue::String("Alice".into())),
-                ("active", loro::LoroValue::Bool(true)),
-            ],
-        )
-        .expect("remote upsert");
+    upsert_delta(
+        &mut remote,
+        "query_test",
+        "doc-q1",
+        &[
+            ("name", loro::LoroValue::String("Alice".into())),
+            ("active", loro::LoroValue::Bool(true)),
+        ],
+    );
 
     // Export a full snapshot — this is what Origin would encode into
     // ShapeSnapshotMsg::data before sending to Lite.
@@ -339,9 +345,8 @@ async fn shape_snapshot_data_queryable_after_import() {
 
     // Create a fresh local engine (no prior state) and import the snapshot.
     let mut local = CrdtEngine::new(9005).expect("local CRDT engine");
-    local
-        .import_remote("query_test", &snapshot_bytes)
-        .expect("import_remote must succeed on valid snapshot bytes");
+    let changed = import_remote(&mut local, "query_test", &snapshot_bytes);
+    assert_eq!(changed, ["doc-q1"], "the import reports the row it wrote");
 
     // Verify the document is accessible and contains the expected data.
     assert!(
@@ -369,41 +374,76 @@ async fn shape_snapshot_data_queryable_after_import() {
     );
 }
 
-// ── §9.5 — CollectionPurged: documented as out of scope for beta ──────────────
+// ── §9.5 — CollectionPurged ──────────────────────────────────────────────────
 //
-// Status: OUT OF SCOPE for 0.1.0.
+// Lite handles `CollectionPurged` online and ahead of the `HandshakeAck`: it
+// drops the collection's local state in every engine, its pending outbound
+// writes, its incarnation and its shapes, then runs the
+// `on_collection_purged` handlers. A `DatabaseResync` ahead of the ack drops
+// every held collection and re-subscribes the shapes.
 //
-// Origin's event plane DOES wire `CollectionPurged`:
-//   - `nodedb/nodedb/src/event/crdt_sync/delivery.rs` has
-//     `broadcast_collection_purged()` which encodes a
-//     `CollectionPurgedMsg` (0x14) and enqueues it into every
-//     matching session's control channel.
-//   - `SyncSession::track_collection()` records which collections a
-//     session has subscribed to, so the broadcast is filtered correctly.
-//   - The trigger is a hard collection DELETE, wired in
-//     `control/catalog_entry/post_apply/async_dispatch/collection.rs`.
-//
-// Lite's `dispatch_frame` does NOT handle `SyncMessageType::CollectionPurged`:
-//   - The frame falls through to the `_ =>` arm and is logged as
-//     "unexpected frame type from Origin".
-//   - There is no `SyncClient::handle_collection_purged` method.
-//   - There is no eviction of shape subscriptions or local state on purge.
-//
-// Why out of scope:
-//   - Triggering the purge broadcast requires issuing a DDL `DROP COLLECTION`
-//     against the Origin binary, which requires a pgwire or HTTP control
-//     connection — neither is exposed in the current interop test harness
-//     (the harness provides only the sync WebSocket on port 9090).
-//   - Lite receiving the 0x14 frame today would silently log a warning;
-//     asserting on that behavior would couple tests to log output.
-//   - The correct fix — adding `handle_collection_purged` to `dispatch_frame`
-//     and evicting the shape + local collection state — is a Lite-side change
-//     that has not been made for beta.
-//
-// When to promote to in-scope:
-//   - When Lite's `dispatch_frame` handles `CollectionPurged` by evicting
-//     the subscribed shape and notifying the application layer.
-//   - When the test harness exposes the pgwire or HTTP endpoint so tests
-//     can issue `DROP COLLECTION` to trigger the broadcast.
-//
-// This comment is the §9.5 deliverable per the §9 specification.
+// This interop harness exposes only the sync WebSocket, so it cannot issue
+// the `DROP COLLECTION ... PURGE` that makes Origin send one. The coverage
+// lives in:
+//   - `tests/sync_purge_catch_up.rs`: the transport against a mock Origin.
+//   - `src/nodedb/sync_delegate/purge.rs`: eviction, idempotence and the
+//     persisted watermark against real storage.
+//   - Origin's `sync_purge_catch_up` in-process suite: the replay a real
+//     Origin sends after a purge.
+
+// ── Shape refusal class ──────────────────────────────────────────────────────
+
+/// Origin refuses a shape whose collection is not valid in the session
+/// database with `InvalidCollection`, a permanent refusal. Lite drops the
+/// shape and surfaces the refusal as a `SyncFault::ShapeRefused`.
+#[tokio::test]
+async fn an_invalid_collection_shape_is_refused_permanently() {
+    let Some(server) = OriginServer::try_spawn() else {
+        eprintln!("SKIP: Origin binary unavailable (set NODEDB_BIN or run via `cargo nextest`)");
+        return;
+    };
+    const SHAPE: &str = "foreign-database-shape";
+
+    let client = Arc::new(SyncClient::new(SyncConfig::new(server.ws_url, "")));
+    // A database qualifier other than the session's own is not a valid
+    // collection name in the session database.
+    client.shapes().lock().await.subscribe(ShapeDefinition {
+        shape_id: SHAPE.into(),
+        tenant_id: 0,
+        shape_type: ShapeType::Document {
+            collection: "7/orders".into(),
+            predicate: Vec::new(),
+        },
+        description: "refusal class interop test".into(),
+        field_filter: vec![],
+    });
+    let delegate: Arc<dyn SyncDelegate> = Arc::new(common::mock_delegate::MockDelegate::new());
+    let sync = tokio::spawn(run_sync_loop(Arc::clone(&client), delegate));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let refusal = loop {
+        let faults = client.sync_faults().await;
+        let refused = faults.iter().find_map(|fault| match fault {
+            SyncFault::ShapeRefused {
+                shape_id, refusal, ..
+            } if shape_id == SHAPE => Some(*refusal),
+            _ => None,
+        });
+        if let Some(refusal) = refused {
+            break refusal;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Origin did not refuse the shape; faults: {faults:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    sync.abort();
+
+    assert_eq!(refusal, ShapeSnapshotRefusal::InvalidCollection);
+    assert_eq!(refusal.class(), ShapeRefusalClass::Permanent);
+    assert!(
+        !client.shapes().lock().await.is_subscribed(SHAPE),
+        "a shape whose collection is not valid stayed in the shape set"
+    );
+}

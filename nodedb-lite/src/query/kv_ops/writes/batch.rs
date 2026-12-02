@@ -39,19 +39,22 @@ pub async fn kv_batch_write<S: StorageEngine>(
     ttl_ms: u64,
     intent: &KvBatchIntent,
 ) -> Result<QueryResult, LiteError> {
-    match intent {
-        KvBatchIntent::Put | KvBatchIntent::Upsert => {
-            kv_batch_put(engine, collection, entries, ttl_ms).await
+    crate::query::kv_ops::source::ordered(engine, async {
+        match intent {
+            KvBatchIntent::Put | KvBatchIntent::Upsert => {
+                kv_batch_put(engine, collection, entries, ttl_ms).await
+            }
+            KvBatchIntent::Insert => insert_batch(engine, collection, entries, ttl_ms, false).await,
+            KvBatchIntent::InsertIfAbsent => {
+                insert_batch(engine, collection, entries, ttl_ms, true).await
+            }
+            KvBatchIntent::Merge {
+                updates,
+                rls_write_check: _,
+            } => merge_batch(engine, collection, entries, ttl_ms, updates).await,
         }
-        KvBatchIntent::Insert => insert_batch(engine, collection, entries, ttl_ms, false).await,
-        KvBatchIntent::InsertIfAbsent => {
-            insert_batch(engine, collection, entries, ttl_ms, true).await
-        }
-        KvBatchIntent::Merge {
-            updates,
-            rls_write_check: _,
-        } => merge_batch(engine, collection, entries, ttl_ms, updates).await,
-    }
+    })
+    .await
 }
 
 /// The deadline a write with `ttl_ms` stamps. 0 never expires.
@@ -114,7 +117,7 @@ async fn insert_batch<S: StorageEngine>(
     }
     let count = ops.len() as u64;
     if !ops.is_empty() {
-        engine.kv_local.commit(&*engine.storage, ops).await?;
+        crate::query::kv_ops::source::commit_engine(engine, ops, None).await?;
     }
     Ok(QueryResult {
         columns: vec![],
@@ -151,7 +154,7 @@ async fn merge_batch<S: StorageEngine>(
                 // stored body's shape, so a raw row stays raw.
                 let (mut row, shape) = kv_body_columns(&stored)?;
                 let (excluded, _) = kv_body_columns(value)?;
-                apply_patch(&mut row, updates, &excluded)?;
+                apply_patch(&mut row, updates, &excluded, &engine.crs_context())?;
                 let keep = if ttl_ms > 0 { deadline } else { old_deadline };
                 (keep, encode_kv_body(row, shape)?)
             }
@@ -177,7 +180,7 @@ async fn merge_batch<S: StorageEngine>(
         .collect();
     let count = entries.len() as u64;
     if !ops.is_empty() {
-        engine.kv_local.commit(&*engine.storage, ops).await?;
+        crate::query::kv_ops::source::commit_engine(engine, ops, None).await?;
     }
     Ok(QueryResult {
         columns: vec![],

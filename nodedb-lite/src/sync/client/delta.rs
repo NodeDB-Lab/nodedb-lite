@@ -1,5 +1,8 @@
 //! Delta push / ack / reject.
 
+use std::collections::HashMap;
+
+use nodedb_types::hlc::Hlc;
 use nodedb_types::sync::wire::{DeltaAckMsg, DeltaPushMsg, DeltaRejectMsg};
 
 use super::state::SyncClient;
@@ -16,20 +19,40 @@ impl SyncClient {
     /// `peer_id` is passed in rather than held on the client: it changes when
     /// a collision refusal rotates this replica's identity, and a delta pushed
     /// under the previous one is refused again.
+    ///
+    /// Each message states its collection's incarnation from `incarnations`.
+    /// A delta whose collection has none there stays queued: Origin refuses
+    /// a delta that states no incarnation, so it waits for the announce
+    /// answer. Read `incarnations` before `pending`, so a delta queued
+    /// before a recreated collection's local state was dropped never carries
+    /// the new incarnation.
     pub async fn build_delta_pushes(
         &self,
         pending: &[PendingDelta],
         peer_id: u64,
+        incarnations: &HashMap<String, Hlc>,
     ) -> Vec<DeltaPushMsg> {
-        let flow = self.flow.lock().await;
-        let batch_limit = flow.next_batch_size();
-        drop(flow);
-
-        if batch_limit == 0 {
+        // A delta in flight awaits its ack. It goes out again only once the
+        // stale-entry pass or a reconnect clears it from the window.
+        let batch: Vec<(&PendingDelta, Hlc)> = {
+            let flow = self.flow.lock().await;
+            let batch_limit = flow.next_batch_size();
+            pending
+                .iter()
+                .filter(|delta| !flow.is_in_flight(delta.mutation_id))
+                .filter_map(|delta| {
+                    incarnations
+                        .get(&delta.collection)
+                        .map(|incarnation| (delta, *incarnation))
+                })
+                .take(batch_limit)
+                .collect()
+        };
+        if batch.is_empty() {
             return Vec::new();
         }
 
-        let device_valid_time_ms = crate::runtime::now_millis() as i64;
+        let device_sent_ms = crate::runtime::now_millis_i64();
 
         // Remember what each in-flight mutation targets. A `DeltaRejectMsg`
         // carries only the mutation id, so without this the compensation event
@@ -38,25 +61,35 @@ impl SyncClient {
         // prompt for the write that failed.
         {
             let mut targets = self.delta_targets.lock().await;
-            for delta in pending.iter().take(batch_limit) {
+            for (delta, incarnation) in &batch {
                 targets.insert(
                     delta.mutation_id,
-                    (delta.collection.clone(), delta.document_id.clone()),
+                    (
+                        delta.collection.clone(),
+                        delta.document_id.clone(),
+                        *incarnation,
+                    ),
                 );
             }
         }
 
-        pending
-            .iter()
-            .take(batch_limit)
-            .map(|delta| DeltaPushMsg {
+        batch
+            .into_iter()
+            .map(|(delta, collection_incarnation)| DeltaPushMsg {
                 collection: delta.collection.clone(),
                 document_id: delta.document_id.clone(),
                 checksum: crc32c::crc32c(&delta.delta_bytes),
                 delta: delta.delta_bytes.clone(),
                 peer_id,
                 mutation_id: delta.mutation_id,
-                device_valid_time_ms: Some(device_valid_time_ms),
+                // The interval the write named. Each pending delta covers one
+                // row write, so deltas with different intervals never merge.
+                valid_from_ms: delta.valid_from_ms,
+                valid_until_ms: delta.valid_until_ms,
+                // An interval-only delta carries no bytes. The flag tells
+                // Origin to move the row's interval and keep its body.
+                interval_only: delta.interval_only,
+                device_sent_ms,
                 // producer_id, epoch, and seq are overwritten with real producer/epoch/stable-seq in push_crdt_deltas.
                 producer_id: 0,
                 epoch: 0,
@@ -68,6 +101,7 @@ impl SyncClient {
                 // fabricate a signature it cannot compute.
                 device_id: 0,
                 delta_signature: [0u8; 32],
+                collection_incarnation,
             })
             .collect()
     }
@@ -130,7 +164,7 @@ impl SyncClient {
         }
         self.metrics.record_reject();
 
-        let (collection, document_id) = self
+        let (collection, document_id, _) = self
             .delta_targets
             .lock()
             .await
@@ -154,6 +188,7 @@ impl SyncClient {
             }
 
             self.compensation.dispatch(CompensationEvent {
+                engine: nodedb_types::sync::wire::EngineKind::Crdt,
                 mutation_id: reject.mutation_id,
                 collection,
                 document_id,
@@ -173,6 +208,56 @@ mod tests {
         SyncConfig::new("wss://localhost:9090/sync", "test.jwt.token")
     }
 
+    /// An incarnation for every collection the tests push to.
+    fn known() -> HashMap<String, Hlc> {
+        ["orders", "users", "test", "a"]
+            .into_iter()
+            .map(|name| (name.to_string(), Hlc::new(1_000, 0)))
+            .collect()
+    }
+
+    /// Each delta states its collection's incarnation. A delta whose
+    /// collection has no known incarnation stays queued.
+    #[tokio::test]
+    async fn a_delta_states_its_collection_incarnation_or_waits() {
+        let client = SyncClient::new(make_config());
+        let pending = vec![
+            PendingDelta {
+                mutation_id: 1,
+                collection: "unknown".into(),
+                document_id: "x".into(),
+                delta_bytes: vec![1],
+                seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
+            },
+            PendingDelta {
+                mutation_id: 2,
+                collection: "orders".into(),
+                document_id: "o1".into(),
+                delta_bytes: vec![2],
+                seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
+            },
+        ];
+        let incarnations = HashMap::from([("orders".to_string(), Hlc::new(7_000, 3))]);
+
+        let msgs = client.build_delta_pushes(&pending, 42, &incarnations).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].mutation_id, 2);
+        assert_eq!(msgs[0].collection_incarnation, Hlc::new(7_000, 3));
+        assert_eq!(
+            client.delta_target_incarnation(2).await,
+            Some(("orders".to_string(), Hlc::new(7_000, 3)))
+        );
+        assert_eq!(client.delta_target_incarnation(1).await, None);
+    }
+
     #[tokio::test]
     async fn build_delta_pushes() {
         let client = SyncClient::new(make_config());
@@ -183,6 +268,10 @@ mod tests {
                 document_id: "o1".into(),
                 delta_bytes: vec![1, 2, 3],
                 seq: 0,
+                valid_from_ms: Some(100),
+                valid_until_ms: Some(200),
+                interval_only: false,
+                history_ordinal: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -190,16 +279,57 @@ mod tests {
                 document_id: "u1".into(),
                 delta_bytes: vec![4, 5, 6],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
         ];
 
-        let msgs = client.build_delta_pushes(&pending, 42).await;
+        let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].peer_id, 42);
         assert_eq!(msgs[0].mutation_id, 1);
         assert_eq!(msgs[1].collection, "users");
-        assert!(msgs[0].device_valid_time_ms.is_some());
-        assert!(msgs[0].device_valid_time_ms.unwrap() > 0);
+        assert!(msgs[0].device_sent_ms > 0);
+        // Each push carries the interval of its own pending delta.
+        assert_eq!(
+            (msgs[0].valid_from_ms, msgs[0].valid_until_ms),
+            (Some(100), Some(200))
+        );
+        assert_eq!(
+            (msgs[1].valid_from_ms, msgs[1].valid_until_ms),
+            (None, None)
+        );
+        assert!(!msgs[0].interval_only);
+    }
+
+    /// An interval-only pending delta pushes with no bytes, its bounds, and
+    /// the interval-only flag.
+    #[tokio::test]
+    async fn an_interval_only_delta_pushes_its_flag() {
+        let client = SyncClient::new(make_config());
+        let pending = vec![PendingDelta {
+            mutation_id: 3,
+            collection: "orders".into(),
+            document_id: "o1".into(),
+            delta_bytes: Vec::new(),
+            seq: 0,
+            valid_from_ms: Some(100),
+            valid_until_ms: Some(300),
+            interval_only: true,
+            history_ordinal: Some(7),
+        }];
+
+        let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].interval_only);
+        assert!(msgs[0].delta.is_empty());
+        assert_eq!(msgs[0].checksum, crc32c::crc32c(&[]));
+        assert_eq!(
+            (msgs[0].valid_from_ms, msgs[0].valid_until_ms),
+            (Some(100), Some(300))
+        );
     }
 
     #[tokio::test]
@@ -256,8 +386,12 @@ mod tests {
             document_id: "d1".into(),
             delta_bytes,
             seq: 0,
+            valid_from_ms: None,
+            valid_until_ms: None,
+            interval_only: false,
+            history_ordinal: None,
         }];
-        let msgs = client.build_delta_pushes(&pending, 42).await;
+        let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
         assert_eq!(msgs[0].checksum, expected_crc);
         assert_ne!(msgs[0].checksum, 0);
     }
@@ -279,6 +413,10 @@ mod tests {
                 document_id: "d1".into(),
                 delta_bytes: vec![1],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -286,6 +424,10 @@ mod tests {
                 document_id: "d2".into(),
                 delta_bytes: vec![2],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
             PendingDelta {
                 mutation_id: 3,
@@ -293,15 +435,19 @@ mod tests {
                 document_id: "d3".into(),
                 delta_bytes: vec![3],
                 seq: 0,
+                valid_from_ms: None,
+                valid_until_ms: None,
+                interval_only: false,
+                history_ordinal: None,
             },
         ];
 
-        let msgs = client.build_delta_pushes(&pending, 42).await;
+        let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
         assert_eq!(msgs.len(), 2);
 
         client.record_push(&[1, 2]).await;
 
-        let msgs = client.build_delta_pushes(&pending, 42).await;
+        let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
         assert_eq!(msgs.len(), 0);
 
         client
@@ -313,7 +459,7 @@ mod tests {
                 status: nodedb_types::sync::wire::AckStatus::Applied,
             })
             .await;
-        let msgs = client.build_delta_pushes(&pending, 42).await;
+        let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
         assert_eq!(msgs.len(), 1);
     }
 }

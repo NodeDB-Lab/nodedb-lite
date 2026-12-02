@@ -257,14 +257,18 @@ async fn scan_where_predicate_is_supported() {
 // ── CTE ──────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn cte_resolves_inline() {
+async fn cte_reads_materialized_named_rows() {
     let db = open_db().await;
     seed(&db, "cte_coll", "c1").await;
-    assert_ok(
-        &db,
-        "WITH cte AS (SELECT id FROM cte_coll) SELECT id FROM cte",
-    )
-    .await;
+    let result = db
+        .execute_sql(
+            "WITH cte AS (SELECT id FROM cte_coll) SELECT id FROM cte",
+            &[],
+        )
+        .await
+        .expect("named CTE");
+    assert_eq!(result.columns, ["id"]);
+    assert_eq!(result.rows, vec![vec![Value::String("c1".into())]]);
 }
 
 // ── Vector / FTS / Spatial ────────────────────────────────────────────────────

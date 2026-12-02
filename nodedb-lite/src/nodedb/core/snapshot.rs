@@ -19,7 +19,12 @@ impl NodeDbLite<PagedbStorageDefault> {
     /// Quiesce concurrent writes for one application-level point in time.
     /// PageDB pins its published state and blocks storage writes during export.
     /// This API is unavailable on WASM.
+    ///
+    /// A read-only database refuses with `LiteError::ReadOnly`. A writer
+    /// beside it can reuse the pages the copy reads, so only the writer
+    /// exports a consistent snapshot.
     pub async fn snapshot_to(&self, path: impl AsRef<Path>) -> NodeDbResult<()> {
+        self.require_writable("snapshot_to")?;
         self.flush().await?;
         self.storage
             .export_snapshot(path.as_ref())
@@ -40,17 +45,24 @@ impl NodeDbLite<PagedbStorageDefault> {
     ) -> NodeDbResult<Arc<Self>> {
         config.corruption_policy = crate::storage::corruption::CorruptionPolicy::FailClosed;
         let destination = destination.as_ref();
-        let storage =
-            PagedbStorageDefault::restore_snapshot(source.as_ref(), destination, encryption)
-                .await
-                .map_err(NodeDbError::from)?;
+        let storage = PagedbStorageDefault::restore_snapshot(
+            source.as_ref(),
+            destination,
+            encryption,
+            config.secure_delete,
+        )
+        .await
+        .map_err(NodeDbError::from)?;
         Self::open_with_config(storage, config)
             .await
             .map_err(|error| {
-                NodeDbError::storage(format!(
-                    "snapshot writable fork remains at {} but Lite reopen returned: {error}",
-                    destination.display()
-                ))
+                NodeDbError::from_wire(
+                    error.code(),
+                    format!(
+                        "snapshot writable fork remains at {} but Lite reopen returned: {error}",
+                        destination.display()
+                    ),
+                )
             })
     }
 }
@@ -77,9 +89,13 @@ mod tests {
         db.vector_insert("vectors", "v1", &[1.0, 0.0], None)
             .await
             .unwrap();
-        crate::engine::vector::durable::remove(&*db.storage, "vectors", "v1")
-            .await
-            .unwrap();
+        crate::engine::vector::durable::remove(
+            &*db.storage,
+            &crate::engine::vector::VectorIndexKey::new("vectors", ""),
+            "v1",
+        )
+        .await
+        .unwrap();
         let destination = dir.path().join("snapshot");
         assert!(db.snapshot_to(&destination).await.is_err());
         assert!(!destination.exists());

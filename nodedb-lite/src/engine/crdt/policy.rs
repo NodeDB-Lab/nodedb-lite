@@ -1,21 +1,17 @@
-//! Conflict resolution policy execution for rejected CRDT deltas.
+//! Violations reported for a delta Origin rejected.
 //!
-//! When Origin rejects a delta (e.g., UNIQUE violation), the policy
-//! registry determines the appropriate local action: auto-rename,
-//! defer for retry, escalate to DLQ, or overwrite.
+//! `CrdtEngine::decide_reject_with_policy` reports them in the
+//! `PolicyResolution` it returns.
 
 use nodedb_crdt::validator::Violation;
-use nodedb_crdt::{ConflictPolicy, PolicyResolution, ResolvedAction};
 use nodedb_types::sync::compensation::CompensationHint;
-
-use super::engine::CrdtEngine;
 
 /// Map the wire-level rejection reason (`nodedb_types::sync::compensation::
 /// CompensationHint`, sent from Origin to edge) to the CRDT validator's own
 /// remediation-hint type (`nodedb_crdt::CompensationHint`, i.e.
 /// `nodedb_crdt::dead_letter::CompensationHint`). The two enums model
 /// different concerns — one is "why was this rejected", the other is "what
-/// should the caller do about it" — so there is no lossless 1:1 variant
+/// the caller does about it" — so there is no lossless 1:1 variant
 /// correspondence. Each arm below picks the closest remediation action,
 /// mirroring the mapping `nodedb_crdt::constraint_checks` itself uses
 /// (`RetryWithDifferentValue` for UNIQUE, `CreateReferencedRow` for FK,
@@ -77,148 +73,10 @@ fn to_crdt_hint(hint: &CompensationHint) -> nodedb_crdt::CompensationHint {
 /// Build the single-violation list carried by `PolicyResolution` variants
 /// that report `violations`. Lite only ever validates one delta at a time
 /// (one `CompensationHint` per rejection), so the list always has length 1.
-fn violation_from_hint(hint: &CompensationHint) -> Vec<Violation> {
+pub(super) fn violation_from_hint(hint: &CompensationHint) -> Vec<Violation> {
     vec![Violation {
         constraint_name: format!("{hint:?}"),
         reason: hint.to_string(),
         hint: to_crdt_hint(hint),
     }]
-}
-
-impl CrdtEngine {
-    /// Reject a delta using the registered conflict resolution policy.
-    ///
-    /// Instead of blindly deleting the document, consults the `PolicyRegistry`
-    /// to determine the appropriate action based on the `CompensationHint`:
-    ///
-    /// - **UniqueViolation + RenameSuffix policy** → auto-rename field, re-upsert
-    /// - **ForeignKey + CascadeDefer policy** → return Deferred (caller should retry)
-    /// - **EscalateToDlq** → return Escalate (caller routes to DLQ)
-    /// - **LastWriterWins** → accept the incoming write (overwrite)
-    /// - **IntegrityViolation** → always delete (data corruption, no auto-resolve)
-    ///
-    /// Returns the `PolicyResolution` so the caller knows what action was taken.
-    pub fn reject_delta_with_policy(
-        &mut self,
-        mutation_id: u64,
-        hint: &CompensationHint,
-    ) -> Option<PolicyResolution> {
-        let pos = self
-            .pending_deltas
-            .iter()
-            .position(|d| d.mutation_id == mutation_id)?;
-
-        let delta = &self.pending_deltas[pos];
-        let collection = delta.collection.clone();
-        let doc_id = delta.document_id.clone();
-
-        let policy = self.policies.get_owned(&collection);
-
-        let resolution = match hint {
-            CompensationHint::UniqueViolation { field, .. } => match &policy.unique {
-                ConflictPolicy::LastWriterWins => {
-                    PolicyResolution::AutoResolved(ResolvedAction::OverwriteExisting)
-                }
-                ConflictPolicy::RenameSuffix => {
-                    let resolved = (|| {
-                        let state = self.states.get(&collection)?;
-                        let loro_val = state.read_row(&collection, &doc_id)?;
-                        let loro::LoroValue::Map(map) = &loro_val else {
-                            return None;
-                        };
-                        let current_val = map.get(field.as_str())?;
-                        let val_str = match current_val {
-                            loro::LoroValue::String(s) => s.to_string(),
-                            loro::LoroValue::I64(n) => n.to_string(),
-                            loro::LoroValue::Double(n) => n.to_string(),
-                            other => format!("{other:?}"),
-                        };
-                        let new_val = format!("{val_str}_1");
-                        state
-                            .upsert(
-                                &collection,
-                                &doc_id,
-                                &[(
-                                    field.as_str(),
-                                    loro::LoroValue::String(new_val.clone().into()),
-                                )],
-                            )
-                            .ok()?;
-                        Some(PolicyResolution::AutoResolved(
-                            ResolvedAction::RenamedField {
-                                field: field.clone(),
-                                new_value: new_val,
-                            },
-                        ))
-                    })();
-                    resolved.unwrap_or(PolicyResolution::Escalate {
-                        violations: violation_from_hint(hint),
-                    })
-                }
-                ConflictPolicy::CascadeDefer { max_retries, .. } => PolicyResolution::Deferred {
-                    retry_after_ms: 1000,
-                    attempt: 1.min(*max_retries),
-                    violations: violation_from_hint(hint),
-                },
-                ConflictPolicy::EscalateToDlq => PolicyResolution::Escalate {
-                    violations: violation_from_hint(hint),
-                },
-                ConflictPolicy::Custom { .. } => PolicyResolution::Escalate {
-                    violations: violation_from_hint(hint),
-                },
-            },
-            CompensationHint::ForeignKeyMissing { .. } => match &policy.foreign_key {
-                ConflictPolicy::CascadeDefer {
-                    max_retries,
-                    ttl_secs,
-                } => PolicyResolution::Deferred {
-                    retry_after_ms: (*ttl_secs * 1000 / (*max_retries).max(1) as u64).max(1000),
-                    attempt: 1,
-                    violations: violation_from_hint(hint),
-                },
-                ConflictPolicy::LastWriterWins => {
-                    PolicyResolution::AutoResolved(ResolvedAction::OverwriteExisting)
-                }
-                ConflictPolicy::RenameSuffix
-                | ConflictPolicy::Custom { .. }
-                | ConflictPolicy::EscalateToDlq => PolicyResolution::Escalate {
-                    violations: violation_from_hint(hint),
-                },
-            },
-            CompensationHint::IntegrityViolation => {
-                self.delete_local_row(&collection, &doc_id);
-                self.sync_indexes(&collection, [doc_id.as_str()]);
-                self.pending_deltas.remove(pos);
-                return Some(PolicyResolution::Escalate {
-                    violations: violation_from_hint(hint),
-                });
-            }
-            _ => PolicyResolution::Escalate {
-                violations: violation_from_hint(hint),
-            },
-        };
-
-        match &resolution {
-            PolicyResolution::Escalate { .. } => {
-                self.delete_local_row(&collection, &doc_id);
-                self.pending_deltas.remove(pos);
-            }
-            PolicyResolution::AutoResolved(_) => {
-                self.pending_deltas.remove(pos);
-            }
-            PolicyResolution::Deferred { .. } | PolicyResolution::WebhookRequired { .. } => {}
-        }
-        // A rename or a rollback changed the row; its index entries follow.
-        self.sync_indexes(&collection, [doc_id.as_str()]);
-
-        Some(resolution)
-    }
-
-    /// Best-effort local removal of a row from its own collection's document.
-    /// A collection with no document has nothing to roll back.
-    fn delete_local_row(&self, collection: &str, doc_id: &str) {
-        if let Some(state) = self.states.get(collection) {
-            let _ = state.delete(collection, doc_id);
-        }
-    }
 }

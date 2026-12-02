@@ -1,219 +1,271 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Restore a persisted FTS checkpoint on cold open.
+//! Read every checkpoint artifact before startup can modify storage.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use nodedb_fts::backend::FtsBackend;
-use nodedb_fts::backend::memory::MemoryBackend;
-use nodedb_fts::{FtsIndex, IndexScope};
 use nodedb_mem::MemoryGovernor;
 use nodedb_types::Namespace;
-use nodedb_types::Surrogate;
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+use nodedb_types::error::NodeDbResult;
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::format::segment_name;
 use super::format::{
-    COLLECTIONS_KEY, DB, FtsSurrogateState, LAYOUT_KEY, LAYOUT_PER_FIELD, META_SUBKEYS,
-    SURROGATES_KEY, SerPosting, TID, doclens_key, meta_key, postings_prefix, scoped_term_prefix,
-    ser_to_compact,
+    COLLECTIONS_KEY, FtsSurrogateState, LAYOUT_KEY, LAYOUT_PER_FIELD, SURROGATES_KEY, SerPosting,
+    doclens_key,
 };
-use crate::engine::fts::manager::resident_index;
+use super::keys::{StoredKey, decode_key, invalid};
+use super::{payload, restore_index};
+use crate::engine::fts::{LiteFtsIndex, key::FtsIndexKey, manager::resident_index};
 use crate::storage::engine::StorageEngine;
 
-/// FTS state read back from a checkpoint.
 #[derive(Default)]
 pub(crate) struct RestoredFts {
-    pub indices: HashMap<String, FtsIndex<MemoryBackend>>,
+    pub indices: HashMap<FtsIndexKey, LiteFtsIndex>,
     pub id_to_surrogate: HashMap<String, u32>,
     pub surrogate_to_id: HashMap<u32, String>,
     pub next_surrogate: u32,
-    /// `true` when the checkpoint was written with per-field indexes for
-    /// schemaless documents. `false` for an older checkpoint, whose
-    /// schemaless documents need re-indexing to gain them.
     pub per_field_layout: bool,
 }
 
-fn decode_err(what: &str, e: impl std::fmt::Display) -> NodeDbError {
-    NodeDbError::serialization("msgpack", format!("fts checkpoint {what}: {e}"))
-}
-
-fn backend_err(index_key: &str, e: impl std::fmt::Display) -> NodeDbError {
-    NodeDbError::storage(format!("fts checkpoint restore of '{index_key}': {e}"))
-}
-
-/// Load the postings of `index_key` into `idx`: from its pagedb segment when
-/// one exists, else from the legacy per-term KV entries.
-///
-/// Stored terms carry the [`scoped_term_prefix`] of `index_key`. The
-/// memtable holds bare terms, so the prefix is stripped on insert.
-async fn restore_postings<S: StorageEngine>(
+pub(crate) async fn restore_fts<S: StorageEngine>(
     storage: &S,
-    index_key: &str,
-    idx: &FtsIndex<MemoryBackend>,
-) -> NodeDbResult<()> {
-    let scope = IndexScope::document(index_key);
-    let term_scope = scoped_term_prefix(index_key);
+    governor: Arc<MemoryGovernor>,
+) -> NodeDbResult<RestoredFts> {
+    restore_fts_with_mode(storage, governor, true).await
+}
 
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(seg_ext) = storage.as_fts_segment_ext()
-        && let Some(blob) = seg_ext
-            .open_fts_segment(index_key)
-            .await
-            .map_err(|e| backend_err(index_key, e))?
+/// Incomplete checkpoints can contain canonical orphan artifacts from interrupted flushes.
+/// Check those artifacts without hydrating indexes or requiring completed catalog membership.
+pub(crate) async fn restore_fts_with_mode<S: StorageEngine>(
+    storage: &S,
+    governor: Arc<MemoryGovernor>,
+    load_postings: bool,
+) -> NodeDbResult<RestoredFts> {
+    let catalog_bytes = storage.get(Namespace::Fts, COLLECTIONS_KEY).await?;
+    let layout = storage.get(Namespace::Fts, LAYOUT_KEY).await?;
+    if layout
+        .as_ref()
+        .is_some_and(|bytes| bytes.as_slice() != [LAYOUT_PER_FIELD])
     {
-        let entries = zerompk::from_msgpack::<super::format::PostingsBlob>(&blob)
-            .map_err(|e| decode_err(&format!("segment of '{index_key}'"), e))?;
-        for (scoped_term, postings) in entries {
-            // A segment belongs to one index, so a term without the prefix
-            // is already bare.
-            let term = scoped_term
-                .strip_prefix(term_scope.as_str())
-                .unwrap_or(&scoped_term);
-            for sp in postings {
-                idx.memtable()
-                    .insert(DB, TID, scope, term, ser_to_compact(sp));
+        return Err(invalid(LAYOUT_KEY, "invalid checkpoint layout byte"));
+    }
+    let mut catalog = BTreeSet::new();
+    if let Some(bytes) = &catalog_bytes {
+        for (collection, field) in payload::decode::<Vec<(String, String)>>(COLLECTIONS_KEY, bytes)?
+        {
+            if !catalog.insert(FtsIndexKey::new(&collection, &field)) {
+                return Err(invalid(COLLECTIONS_KEY, "duplicate index identity"));
             }
         }
-        return Ok(());
     }
-
-    // A posting key holds a term scoped to this index. Keys of an index
-    // whose name extends this one (`"{key}:mt…"`) share the key prefix but
-    // not the term prefix, and are skipped.
-    let prefix = postings_prefix(index_key);
-    for (raw_key, value) in storage
-        .scan_prefix(Namespace::Fts, prefix.as_bytes())
-        .await?
-    {
-        let scoped_term = std::str::from_utf8(&raw_key)
-            .ok()
-            .and_then(|k| k.strip_prefix(&prefix))
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| {
-                decode_err(
-                    &format!("posting key of '{index_key}'"),
-                    "not a UTF-8 term key",
-                )
-            })?;
-        let Some(term) = scoped_term.strip_prefix(term_scope.as_str()) else {
-            continue;
-        };
-        let postings = zerompk::from_msgpack::<Vec<SerPosting>>(&value)
-            .map_err(|e| decode_err(&format!("postings of '{scoped_term}'"), e))?;
-        for sp in postings {
-            idx.memtable()
-                .insert(DB, TID, scope, term, ser_to_compact(sp));
+    let mut restored = RestoredFts {
+        per_field_layout: layout.is_some(),
+        next_surrogate: 1,
+        ..RestoredFts::default()
+    };
+    let surrogate_bytes = storage.get(Namespace::Fts, SURROGATES_KEY).await?;
+    if let Some(bytes) = &surrogate_bytes {
+        let state: FtsSurrogateState = payload::decode(SURROGATES_KEY, bytes)?;
+        if state.next_surrogate == 0 {
+            return Err(invalid(SURROGATES_KEY, "surrogate counter is zero"));
         }
+        // Released surrogates leave gaps. Each mapping must still be nonzero,
+        // below the counter, and unique in both directions.
+        for (id, surrogate) in state.id_to_surrogate {
+            if surrogate == 0
+                || surrogate >= state.next_surrogate
+                || restored
+                    .surrogate_to_id
+                    .insert(surrogate, id.clone())
+                    .is_some()
+                || restored.id_to_surrogate.insert(id, surrogate).is_some()
+            {
+                return Err(invalid(
+                    SURROGATES_KEY,
+                    "duplicate or unassigned surrogate mapping",
+                ));
+            }
+        }
+        restored.next_surrogate = state.next_surrogate;
+    }
+    let complete_globals = catalog_bytes.is_some() && layout.is_some() && surrogate_bytes.is_some();
+    if load_postings && catalog_bytes.is_some() && !complete_globals {
+        return Err(invalid(
+            COLLECTIONS_KEY,
+            "checkpoint requires layout and surrogate records",
+        ));
+    }
+    let mut required_postings: HashMap<FtsIndexKey, HashSet<u32>> = HashMap::new();
+    if load_postings && complete_globals {
+        for identity in &catalog {
+            let index = resident_index(Arc::clone(&governor));
+            let required = restore_index::load_metadata(
+                storage,
+                identity,
+                &index,
+                &restored.surrogate_to_id,
+                restored.next_surrogate,
+            )
+            .await?;
+            required_postings.insert(identity.clone(), required);
+            restored.indices.insert(identity.clone(), index);
+        }
+    }
+    let mut representations: HashMap<FtsIndexKey, bool> = HashMap::new();
+    let mut start: Option<Vec<u8>> = None;
+    let mut any = false;
+    loop {
+        let keys = storage
+            .scan_keys_range(Namespace::Fts, start.as_deref(), None, 128)
+            .await?;
+        if keys.is_empty() {
+            break;
+        }
+        any = true;
+        for raw in &keys {
+            let stored = decode_key(raw)?;
+            match stored {
+                StoredKey::Collections | StoredKey::Surrogates | StoredKey::Layout => {}
+                StoredKey::DocLengths(identity) => {
+                    if !restored.indices.contains_key(&identity) {
+                        let bytes = required_value(storage, raw).await?;
+                        restore_index::doc_lengths(raw, &bytes)?;
+                    }
+                }
+                StoredKey::Meta(identity, subkey) => {
+                    if !restored.indices.contains_key(&identity) {
+                        let bytes = required_value(storage, raw).await?;
+                        payload::metadata(raw, subkey, &bytes)?;
+                    }
+                }
+                StoredKey::Posting(identity, term) => {
+                    register_representation(
+                        raw,
+                        &identity,
+                        false,
+                        &restored.indices,
+                        &mut representations,
+                    )?;
+                    let bytes = required_value(storage, raw).await?;
+                    let values: Vec<SerPosting> = payload::decode(raw, &bytes)?;
+                    restore_index::restore_postings(
+                        raw,
+                        &identity,
+                        &term,
+                        values,
+                        restored.indices.get(&identity),
+                        required_postings.get_mut(&identity),
+                    )?;
+                }
+                StoredKey::Segment(identity) => {
+                    if !required_value(storage, raw).await?.is_empty() {
+                        return Err(invalid(
+                            raw,
+                            "native segment sentinel must contain an empty value",
+                        ));
+                    }
+                    register_representation(
+                        raw,
+                        &identity,
+                        true,
+                        &restored.indices,
+                        &mut representations,
+                    )?;
+                    restore_segment(
+                        storage,
+                        raw,
+                        &identity,
+                        restored.indices.get(&identity),
+                        required_postings.get_mut(&identity),
+                    )
+                    .await?;
+                }
+            }
+        }
+        if let Some(mut last) = keys.into_iter().last() {
+            last.push(0);
+            start = Some(last);
+        }
+    }
+    if load_postings && any && !complete_globals {
+        return Err(invalid(
+            COLLECTIONS_KEY,
+            "trusted checkpoint has no complete catalog",
+        ));
+    }
+    for (identity, required) in required_postings {
+        if !required.is_empty() {
+            return Err(invalid(
+                &doclens_key(&identity)?,
+                "document lengths refer to missing postings",
+            ));
+        }
+    }
+    Ok(restored)
+}
+
+async fn required_value<S: StorageEngine>(storage: &S, key: &[u8]) -> NodeDbResult<Vec<u8>> {
+    storage
+        .get(Namespace::Fts, key)
+        .await?
+        .ok_or_else(|| invalid(key, "record disappeared during restore"))
+}
+
+fn register_representation(
+    raw: &[u8],
+    identity: &FtsIndexKey,
+    native: bool,
+    indices: &HashMap<FtsIndexKey, LiteFtsIndex>,
+    representations: &mut HashMap<FtsIndexKey, bool>,
+) -> NodeDbResult<()> {
+    if indices.contains_key(identity)
+        && representations
+            .insert(identity.clone(), native)
+            .is_some_and(|prior| prior != native)
+    {
+        return Err(invalid(raw, "listed index mixes native and KV postings"));
     }
     Ok(())
 }
 
-/// Restore FTS state from storage on cold open.
-///
-/// `governor` is bound into every restored [`FtsIndex`] for memory accounting.
-///
-/// Returns an empty state if no checkpoint is found. Fails when any part of
-/// the checkpoint cannot be read or decoded: a partial restore would serve
-/// an index silently missing documents.
-pub(crate) async fn restore_fts<S>(
+async fn restore_segment<S: StorageEngine>(
     storage: &S,
-    governor: Arc<MemoryGovernor>,
-) -> NodeDbResult<RestoredFts>
-where
-    S: StorageEngine,
-{
-    // ── Read collection list ──────────────────────────────────────────────────
-    let Some(keys_bytes) = storage.get(Namespace::Fts, COLLECTIONS_KEY).await? else {
-        return Ok(RestoredFts::default());
-    };
-    let mut index_keys = zerompk::from_msgpack::<Vec<String>>(&keys_bytes)
-        .map_err(|e| decode_err("index key list", e))?;
-
-    let per_field_layout = storage
-        .get(Namespace::Fts, LAYOUT_KEY)
-        .await?
-        .is_some_and(|v| v.first().copied() == Some(LAYOUT_PER_FIELD));
-    if !per_field_layout {
-        // An older layout kept the whole-document index under
-        // `"{collection}:_doc"`. The re-index that follows an outdated
-        // restore rebuilds it under the current key, so the old one is not
-        // loaded: it would pose as a field named `_doc`.
-        index_keys.retain(|k| !k.ends_with(":_doc"));
+    raw: &[u8],
+    identity: &FtsIndexKey,
+    index: Option<&LiteFtsIndex>,
+    mut required: Option<&mut HashSet<u32>>,
+) -> NodeDbResult<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let segments = storage
+            .as_fts_segment_ext()
+            .ok_or_else(|| invalid(raw, "native segment reader is unavailable"))?;
+        let name = segment_name(identity)?;
+        let bytes = segments
+            .open_fts_segment(&name)
+            .await
+            .map_err(|error| invalid(raw, error))?
+            .ok_or_else(|| invalid(raw, "native segment sentinel refers to a missing segment"))?;
+        payload::segment(raw, &bytes, |term, values| {
+            restore_index::restore_postings(
+                raw,
+                identity,
+                term,
+                values,
+                index,
+                required.as_deref_mut(),
+            )
+        })
     }
-    if index_keys.is_empty() {
-        return Ok(RestoredFts::default());
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (storage, identity, index, &mut required);
+        Err(invalid(raw, "native segment reader is unavailable"))
     }
-
-    // ── Read surrogate maps ───────────────────────────────────────────────────
-    let surrogate_bytes = storage
-        .get(Namespace::Fts, SURROGATES_KEY)
-        .await?
-        .ok_or_else(|| decode_err("surrogate maps", "missing"))?;
-    let state = zerompk::from_msgpack::<FtsSurrogateState>(&surrogate_bytes)
-        .map_err(|e| decode_err("surrogate maps", e))?;
-    let mut id_to_surrogate: HashMap<String, u32> =
-        HashMap::with_capacity(state.id_to_surrogate.len());
-    let mut surrogate_to_id: HashMap<u32, String> =
-        HashMap::with_capacity(state.id_to_surrogate.len());
-    for (id, s) in state.id_to_surrogate {
-        surrogate_to_id.insert(s, id.clone());
-        id_to_surrogate.insert(id, s);
-    }
-
-    // ── Restore per-index data ────────────────────────────────────────────────
-    let mut indices: HashMap<String, FtsIndex<MemoryBackend>> =
-        HashMap::with_capacity(index_keys.len());
-
-    for index_key in &index_keys {
-        let scope = IndexScope::document(index_key);
-        let idx = resident_index(Arc::clone(&governor));
-        restore_postings(storage, index_key, &idx).await?;
-
-        // ── Doc lengths (always on B+ tree) ──────────────────────────────────
-        if let Some(data) = storage
-            .get(Namespace::Fts, doclens_key(index_key).as_bytes())
-            .await?
-        {
-            let pairs = zerompk::from_msgpack::<Vec<(u32, u32)>>(&data)
-                .map_err(|e| decode_err(&format!("doc lengths of '{index_key}'"), e))?;
-            for (s, len) in pairs {
-                idx.backend()
-                    .write_doc_length(DB, TID, scope, Surrogate(s), len)
-                    .map_err(|e| backend_err(index_key, e))?;
-                idx.backend()
-                    .increment_stats(DB, TID, scope, len)
-                    .map_err(|e| backend_err(index_key, e))?;
-            }
-        }
-
-        // ── Meta blobs (always on B+ tree) ────────────────────────────────────
-        for &subkey in META_SUBKEYS {
-            if let Some(data) = storage
-                .get(Namespace::Fts, meta_key(index_key, subkey).as_bytes())
-                .await?
-            {
-                idx.backend()
-                    .write_meta(DB, TID, scope, subkey, &data)
-                    .map_err(|e| backend_err(index_key, e))?;
-            }
-        }
-
-        indices.insert(index_key.clone(), idx);
-    }
-
-    tracing::debug!(
-        index_count = indices.len(),
-        surrogate_count = id_to_surrogate.len(),
-        per_field_layout,
-        "fts checkpoint restored"
-    );
-
-    Ok(RestoredFts {
-        indices,
-        id_to_surrogate,
-        surrogate_to_id,
-        next_surrogate: state.next_surrogate,
-        per_field_layout,
-    })
 }
+
+#[cfg(test)]
+#[path = "restore_tests.rs"]
+mod tests;

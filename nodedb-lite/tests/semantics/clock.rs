@@ -8,9 +8,10 @@ use nodedb_types::sync::wire::HandshakeMsg;
 
 /// §8.1a — Lite's `_global` vector-clock encoding is accepted by Origin.
 ///
-/// Origin computes `last_seen_lsn` as the max value across all inner maps of
-/// all collection keys.  Lite sends `{ "_global": { peer_hex: counter } }`.
-/// This must be accepted without error.
+/// Lite sends its peer clock as `{ "_global": { peer_hex: counter } }`.
+/// Origin reads the vector clock keys as the collections the client holds,
+/// and names no collection `_global`. The handshake is accepted without
+/// error.
 #[tokio::test]
 async fn global_clock_encoding_is_accepted() {
     let Some(_server) = OriginServer::try_spawn() else {

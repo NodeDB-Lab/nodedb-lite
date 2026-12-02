@@ -5,82 +5,69 @@
 //! `Namespace::StrictHistory` table.
 //!
 //! History key layout:
-//!   `{collection}:{system_from_ms_8be}:{pk_bytes}`
+//!   `{collection_prefix}{system_from_8be}:{pk_bytes}`
 //!
 //! History value layout:
-//!   `{tuple_bytes}{system_to_ms_8be}`
+//!   `{tuple_bytes}{system_to_8be}`
 //!
-//! Where `system_to_ms_8be` = u64::MAX means the row is still current
-//! at the time it was superseded (i.e., this is the version that was
-//! replaced). Current rows are always in `Namespace::Strict`; history
-//! rows are copies of the *old* version written when the current row
-//! changes.
+//! `system_from` and `system_to` are system-time ordinals in nanoseconds.
+//! Slot 0 of every bitemporal tuple holds the version's `system_from`.
+//! A `system_to` of `i64::MAX` marks a birth record of a current row.
+//! Current rows are always in `Namespace::Strict`. History rows are copies
+//! of the *old* version written when the current row changes.
 //!
-//! `purge_history_before(collection, cutoff_ms)` deletes history rows
-//! where `system_to_ms < cutoff_ms as u64` — i.e., rows that were
-//! superseded before the cutoff. Rows without a system_to (still live
-//! in history as of that version) are never deleted by purge.
+//! `purge_history_before(collection, horizon)` deletes history rows whose
+//! `system_to` is below the ordinal `horizon`. A birth record of a current
+//! row is never deleted by purge.
 
+use nodedb_columnar::VersionCut;
 use nodedb_types::Namespace;
+use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 use super::engine::StrictEngine;
 
-/// Trailer size appended to every history value: 8-byte big-endian system_to_ms.
+/// Trailer size appended to every history value: the 8-byte big-endian
+/// `system_to` ordinal.
 const HISTORY_TRAILER_LEN: usize = 8;
 
 impl<S: StorageEngine> StrictEngine<S> {
-    /// Record the supersession of an old row version in the history table.
+    /// The history write that ends an old row version at `system_to`.
     ///
-    /// Called by write operations (update, delete) **before** the current row
-    /// is overwritten or deleted. Reads the existing tuple bytes and writes
-    /// them into `Namespace::StrictHistory` keyed by their system_from_ms,
-    /// appending the `system_to_ms` trailer.
-    pub(super) async fn record_history_supersession(
+    /// Write operations (update, delete) commit it in the same storage
+    /// batch that overwrites or deletes the current row. The entry holds the
+    /// old tuple bytes, keyed by their system-time ordinal, with the
+    /// `system_to` ordinal trailer.
+    #[cfg(test)]
+    pub(super) fn history_supersession_op(
         &self,
         collection: &str,
         pk_bytes: &[u8],
         old_tuple: &[u8],
-        system_to_ms: i64,
-    ) -> Result<(), LiteError> {
-        // Extract system_from_ms from slot 0 of the tuple (first 8 bytes after
-        // the Binary Tuple header). The tuple encoder places `__system_from_ms`
-        // as the first fixed-size Int64 field (8 bytes) in the data section.
-        // Binary Tuple layout: [null bitmap | offset table | fixed data | variable data]
-        // For a bitemporal schema, slot 0 is Int64 (8 bytes), always non-null.
-        // We store it directly in the history key as big-endian u64 so keys sort
-        // chronologically within the collection prefix.
-        let system_from_ms = extract_system_from_ms(old_tuple);
-
-        let hist_key = history_key(collection, system_from_ms, pk_bytes);
-        let hist_value = history_value(old_tuple, system_to_ms);
-
-        self.storage
-            .put(Namespace::StrictHistory, &hist_key, &hist_value)
-            .await
+        system_to: i64,
+    ) -> Result<WriteOp, LiteError> {
+        // Slot 0 of the old tuple holds the ordinal the old version started
+        // at. The history key stores it big-endian so keys sort by time.
+        let state = self.get_state(collection)?;
+        let old_values = super::crud::decode_tuple(&state, old_tuple)?;
+        let system_from = super::crud::extract_system_from_values(&old_values);
+        Ok(WriteOp::Put {
+            ns: Namespace::StrictHistory,
+            key: history_key(collection, system_from, pk_bytes),
+            value: history_value(old_tuple, system_to),
+        })
     }
 
-    /// Write the initial history entry for a newly inserted row.
-    ///
-    /// This is the "birth record" of the row at `system_from_ms`. No trailer
-    /// is written at insert time — the row is current, so system_to is
-    /// effectively +∞. When the row is later updated or deleted, the
-    /// supersession record is written via `record_history_supersession`.
-    /// This initial record is not needed for purge — purge only removes
-    /// superseded rows — so we skip it to keep the history table lean.
-    ///
-    /// This function intentionally does nothing: the "current" row in
-    /// `Namespace::Strict` already carries `__system_from_ms` in slot 0,
-    /// so the single source of truth for live rows is the primary table.
-    /// Purge history rows for `collection` whose `system_to_ms < cutoff_ms`.
+    /// Purge history rows for `collection` whose `system_to` ordinal is below
+    /// the ordinal `horizon`.
     ///
     /// Returns the number of history rows deleted.
     pub async fn purge_history_before(
         &self,
         collection: &str,
-        cutoff_ms: i64,
+        horizon: i64,
     ) -> Result<u64, LiteError> {
         let state = self.get_state(collection)?;
         if !state.schema.bitemporal {
@@ -96,10 +83,10 @@ impl<S: StorageEngine> StrictEngine<S> {
 
         let mut to_delete: Vec<Vec<u8>> = Vec::new();
         for (key, value) in &entries {
-            if let Some(system_to_ms) = extract_system_to_from_value(value) {
-                // system_to_ms == u64::MAX means the row is still current in history
-                // (no supersession timestamp was written), so never purge it.
-                if system_to_ms < u64::MAX && (system_to_ms as i64) < cutoff_ms {
+            super::key_validation::checked_history(&state, collection, key, value)?;
+            if let Some(system_to) = extract_system_to_from_value(value) {
+                // A birth record ends at i64::MAX and is never below a horizon.
+                if (system_to as i64) < horizon {
                     to_delete.push(key.clone());
                 }
             }
@@ -120,33 +107,201 @@ impl<S: StorageEngine> StrictEngine<S> {
 
         Ok(count)
     }
+
+    /// The rows of `collection` the cut `cut` selects, values in current
+    /// schema order.
+    ///
+    /// A version is visible at ordinal `t` when its `system_from <= t` and
+    /// its `system_to > t`. `Current` reads at `i64::MAX`. `Current` and
+    /// `At` rows ascend by primary key, as a current scan does. `All`
+    /// answers every version, ascending by system time, ties by primary key.
+    /// With `valid_at_ms`, only a version whose valid interval holds that
+    /// instant passes.
+    pub async fn rows_at(
+        &self,
+        collection: &str,
+        cut: VersionCut,
+        valid_at_ms: Option<i64>,
+    ) -> Result<Vec<Vec<Value>>, LiteError> {
+        let mut versions = self.history_versions(collection, None).await?;
+        match cut {
+            VersionCut::All => {}
+            VersionCut::Current => versions.retain(|v| v.visible_at(i64::MAX)),
+            VersionCut::At(ordinal) => versions.retain(|v| v.visible_at(ordinal)),
+        }
+        if !matches!(cut, VersionCut::All) {
+            versions.sort_by(|a, b| a.pk_bytes.cmp(&b.pk_bytes));
+        }
+        Ok(versions
+            .into_iter()
+            .filter(|v| v.covers(valid_at_ms))
+            .map(|v| v.values)
+            .collect())
+    }
+
+    /// The row of `collection` with primary key `pk` visible at `ordinal`,
+    /// when it covers `valid_at_ms`.
+    pub async fn get_at(
+        &self,
+        collection: &str,
+        pk: &Value,
+        ordinal: i64,
+        valid_at_ms: Option<i64>,
+    ) -> Result<Option<Vec<Value>>, LiteError> {
+        let state = self.get_state(collection)?;
+        let key = state.storage_key_from_pk(collection, pk)?;
+        let pk_bytes = &key[super::key::collection_prefix(collection).len()..];
+        Ok(self
+            .history_versions(collection, Some(pk_bytes))
+            .await?
+            .into_iter()
+            .find(|v| v.visible_at(ordinal))
+            .filter(|v| v.covers(valid_at_ms))
+            .map(|v| v.values))
+    }
+
+    /// Read a historical row through its explicit internal storage identity.
+    pub(crate) async fn get_at_by_doc_id(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        ordinal: i64,
+    ) -> Result<Option<Vec<Value>>, LiteError> {
+        let suffix =
+            crate::index::key::key_of_doc_id(doc_id).ok_or_else(|| LiteError::Corrupted {
+                detail: format!("strict index identity '{doc_id}' is malformed"),
+            })?;
+        Ok(self
+            .history_versions(collection, Some(&suffix))
+            .await?
+            .into_iter()
+            .find(|version| version.visible_at(ordinal))
+            .map(|version| version.values))
+    }
+
+    /// The history keys of every stored version of the row whose primary key
+    /// encodes to `pk_bytes`. A collection that is not bitemporal holds none.
+    pub(crate) async fn history_keys_of(
+        &self,
+        collection: &str,
+        pk_bytes: &[u8],
+    ) -> Result<Vec<Vec<u8>>, LiteError> {
+        let state = self.get_state(collection)?;
+        if !state.schema.bitemporal {
+            return Ok(Vec::new());
+        }
+        let prefix = history_prefix(collection);
+        let entries = self
+            .storage
+            .scan_prefix(Namespace::StrictHistory, &prefix)
+            .await?;
+        let mut keys = Vec::new();
+        for (key, _) in entries {
+            let rest = key
+                .get(prefix.len()..)
+                .ok_or_else(|| corrupt(collection, "key"))?;
+            if rest.get(9..).ok_or_else(|| corrupt(collection, "key"))? == pk_bytes {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Every stored version of `collection`, ascending by system time. With
+    /// `pk_bytes`, only the versions of that primary key.
+    async fn history_versions(
+        &self,
+        collection: &str,
+        pk_bytes: Option<&[u8]>,
+    ) -> Result<Vec<StrictVersion>, LiteError> {
+        let state = self.get_state(collection)?;
+        let prefix = history_prefix(collection);
+        let entries = self
+            .storage
+            .scan_prefix(Namespace::StrictHistory, &prefix)
+            .await?;
+        let mut versions = Vec::new();
+        for (key, value) in entries {
+            let values = super::key_validation::checked_history(&state, collection, &key, &value)?;
+            let rest = &key[prefix.len()..];
+            let (Some(from), Some(pk)) = (rest.get(..8), rest.get(9..)) else {
+                return Err(corrupt(collection, "key"));
+            };
+            if pk_bytes.is_some_and(|wanted| wanted != pk) {
+                continue;
+            }
+            let system_to =
+                extract_system_to_from_value(&value).ok_or_else(|| corrupt(collection, "value"))?;
+            let from: [u8; 8] = from.try_into().map_err(|_| corrupt(collection, "key"))?;
+            versions.push(StrictVersion {
+                system_from: u64::from_be_bytes(from) as i64,
+                system_to: system_to as i64,
+                pk_bytes: pk.to_vec(),
+                values,
+            });
+        }
+        Ok(versions)
+    }
 }
 
-/// Compose the history table key: `{collection_bytes}:{system_from_ms_8be}:{pk_bytes}`.
-pub(super) fn history_key(collection: &str, system_from_ms: i64, pk_bytes: &[u8]) -> Vec<u8> {
-    let mut key = collection.as_bytes().to_vec();
-    key.push(b':');
-    key.extend_from_slice(&(system_from_ms as u64).to_be_bytes());
+/// One stored version of a strict row.
+struct StrictVersion {
+    system_from: i64,
+    system_to: i64,
+    pk_bytes: Vec<u8>,
+    /// The row in current schema order. Slots 1 and 2 hold its valid
+    /// interval in milliseconds.
+    values: Vec<Value>,
+}
+
+impl StrictVersion {
+    /// A `system_to` of `i64::MAX` is a current row's birth entry: it stays
+    /// visible at every ordinal from its `system_from` on.
+    fn visible_at(&self, ordinal: i64) -> bool {
+        self.system_from <= ordinal && (self.system_to == i64::MAX || ordinal < self.system_to)
+    }
+
+    fn covers(&self, valid_at_ms: Option<i64>) -> bool {
+        let Some(at) = valid_at_ms else {
+            return true;
+        };
+        let bound = |slot: usize, open: i64| match self.values.get(slot) {
+            Some(Value::Integer(ms)) => *ms,
+            _ => open,
+        };
+        bound(1, i64::MIN) <= at && at < bound(2, i64::MAX)
+    }
+}
+
+fn corrupt(collection: &str, part: &str) -> LiteError {
+    LiteError::Serialization {
+        detail: format!("strict history {part} of '{collection}' is malformed"),
+    }
+}
+
+/// Compose the history table key: `{collection_prefix}{system_from_8be}:{pk_bytes}`.
+pub(super) fn history_key(collection: &str, system_from: i64, pk_bytes: &[u8]) -> Vec<u8> {
+    let mut key = super::key::collection_prefix(collection);
+    key.extend_from_slice(&(system_from as u64).to_be_bytes());
     key.push(b':');
     key.extend_from_slice(pk_bytes);
     key
 }
 
-/// Compose the scan prefix for a collection's history: `{collection_bytes}:`.
+/// Compose the scan prefix for a collection's history: `collection_prefix(collection)`.
 fn history_prefix(collection: &str) -> Vec<u8> {
-    let mut prefix = collection.as_bytes().to_vec();
-    prefix.push(b':');
-    prefix
+    super::key::collection_prefix(collection)
 }
 
-/// Compose the history value: tuple bytes concatenated with 8-byte big-endian system_to_ms.
-pub(super) fn history_value(tuple: &[u8], system_to_ms: i64) -> Vec<u8> {
+/// Compose the history value: tuple bytes concatenated with the 8-byte
+/// big-endian `system_to` ordinal.
+pub(super) fn history_value(tuple: &[u8], system_to: i64) -> Vec<u8> {
     let mut v = tuple.to_vec();
-    v.extend_from_slice(&(system_to_ms as u64).to_be_bytes());
+    v.extend_from_slice(&(system_to as u64).to_be_bytes());
     v
 }
 
-/// Extract `system_to_ms` from the trailer of a history value.
+/// Extract the `system_to` ordinal from the trailer of a history value.
 fn extract_system_to_from_value(value: &[u8]) -> Option<u64> {
     if value.len() < HISTORY_TRAILER_LEN {
         return None;
@@ -156,53 +311,38 @@ fn extract_system_to_from_value(value: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(bytes))
 }
 
-/// Extract `system_from_ms` from a bitemporal Binary Tuple.
-///
-/// The `__system_from_ms` column is at slot 0 (Int64, always non-null) in
-/// every bitemporal strict schema. Binary Tuple format stores fixed-size
-/// fields after the null bitmap. For a schema with `n` columns total, the
-/// null bitmap is `ceil(n / 8)` bytes. Then fixed fields follow.
-///
-/// In practice, we do a best-effort extraction: if we can't read 8 bytes
-/// at the expected offset, we fall back to 0 (epoch), which is still
-/// correct for purge (epoch is always before any real cutoff).
-fn extract_system_from_ms(tuple: &[u8]) -> i64 {
-    // Binary Tuple header: [null_bitmap (variable)] [offset_table (variable)] [fixed data ...]
-    // For 3 fixed Int64 columns at the front (slots 0/1/2), the null bitmap
-    // is ceil(n/8) bytes. We don't know n here, but for typical schemas the
-    // null bitmap is at most a few bytes. Rather than replicating the full
-    // Binary Tuple header parser, we use the tuple decoder indirectly via
-    // storage key encoding.
-    //
-    // Alternative: read the raw value from the Int64 fixed section.
-    // Binary Tuple for bitemporal strict schema with slot-0 Int64:
-    //   null_bitmap_bytes = ceil(n / 8)  where n = total column count
-    //   offset_table_bytes = 2 * variable_column_count (u16 per variable col)
-    //   data: [slot0: 8 bytes] [slot1: 8 bytes] [slot2: 8 bytes] [user cols...]
-    //
-    // We store system_from_ms in the history key separately, so this function
-    // is only called when we need the value from the tuple (for old-version
-    // rows being superseded). For a robust implementation, we always pass
-    // system_from_ms explicitly from the call site using now_ms().
-    //
-    // This path is a fallback for completeness; callers supply system_from_ms
-    // directly where possible.
-    let _ = tuple;
-    0i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn history_key_roundtrip() {
-        let key = history_key("orders", 1_700_000_000_000, b"pk42");
-        // Starts with collection + ':'
-        assert!(key.starts_with(b"orders:"));
-        // 8 bytes of system_from_ms follow the colon
-        let from_bytes: [u8; 8] = key[7..15].try_into().unwrap();
-        assert_eq!(u64::from_be_bytes(from_bytes), 1_700_000_000_000u64);
+        let collection = "orders:regional";
+        let prefix = super::super::key::collection_prefix(collection);
+        let pk = b"\xffSK\x04pk42\x00\x01";
+        let ordinal = 1_700_000_000_000;
+        let key = history_key(collection, ordinal, pk);
+        assert_eq!(
+            super::super::key::collection_of_key(&key).as_deref(),
+            Some(collection)
+        );
+        let suffix = key
+            .strip_prefix(prefix.as_slice())
+            .expect("exact authority prefix");
+        let from_bytes: [u8; 8] = suffix[..8].try_into().expect("ordinal bytes");
+        assert_eq!(i64::from_be_bytes(from_bytes), ordinal);
+        assert_eq!(suffix[8], b':');
+        assert_eq!(&suffix[9..], pk);
+        assert_eq!(
+            key,
+            [
+                prefix,
+                ordinal.to_be_bytes().to_vec(),
+                vec![b':'],
+                pk.to_vec()
+            ]
+            .concat()
+        );
     }
 
     #[test]

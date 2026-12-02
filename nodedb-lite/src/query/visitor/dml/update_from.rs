@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use nodedb_physical::physical_plan::document::types::UpdateValue;
+use nodedb_crs::CrsContext;
 use nodedb_sql::UpdateFromVisitArgs;
 use nodedb_sql::types::SqlPlan;
 use nodedb_sql::types::filter::Filter;
@@ -15,16 +15,13 @@ use crate::error::LiteError;
 use crate::query::assignments::{
     convert_assignments_with_source, joined_row, literal_updates, resolve_updates,
 };
-use crate::query::document_ops::sets::{collect_ids_pub, fetch_document_value_pub};
-use crate::query::document_ops::writes::point_update_admitted;
+use crate::query::document_ops::sets::JoinSource;
+use crate::query::document_ops::unit::DocumentMutation;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::value_utils::value_to_string;
 use crate::storage::engine::StorageEngine;
 
 use crate::query::visitor::adapter::LiteFut;
 use crate::query::visitor::scan_post::filter_mask;
-
-use super::rows::result_to_maps;
 
 // ── UpdateFrom ───────────────────────────────────────────────────────────────
 
@@ -36,9 +33,13 @@ use super::rows::result_to_maps;
 /// unchanged.
 pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    permit: &'a crate::engine::fts::coordinator::TextMutationPermit,
+    context: crate::query::statement_rows::ExecutionContext<'a>,
     args: UpdateFromVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
+    let returning = args.returning.cloned();
+    let permit = context.permit.ok_or_else(|| LiteError::Unsupported {
+        detail: "source mutation requires SQL admission".into(),
+    })?;
     let UpdateFromVisitArgs {
         collection,
         engine: _,
@@ -60,44 +61,51 @@ pub(in crate::query::visitor) fn lower_update_from<'a, S: StorageEngine + 'a>(
     let target_filters = target_filters.to_vec();
 
     Ok(Box::pin(async move {
-        let source_result = engine.execute_plan_admitted(&source, Some(permit)).await?;
-        let source_maps = result_to_maps(source_result);
-
-        let mut source_index: HashMap<String, HashMap<String, Value>> = HashMap::new();
-        for row in source_maps {
-            if let Some(key_val) = row.get(&s_join) {
-                source_index.insert(value_to_string(key_val), row);
-            }
-        }
-
-        let target_ids = collect_ids_pub(engine, &target).await?;
-        let mut planned: Vec<(String, Vec<(String, UpdateValue)>)> = Vec::new();
-        for doc_id in &target_ids {
-            let target_val = fetch_document_value_pub(engine, &target, doc_id).await?;
-            if !target_matches(&target_val, &target_filters)? {
-                continue;
-            }
-            let Some(join_key) = target_val.get(&t_join).map(value_to_string) else {
-                continue;
+        engine
+            .refuse_assigned_generated(&target, updates.iter().map(|(name, _)| name.as_str()))
+            .await?;
+        let source_result = engine.execute_rows(&source, context).await?.relational()?;
+        let source_maps = crate::query::query_ops::joins::common::rows_to_maps(source_result);
+        let plan =
+            |targets: &super::set_target::TargetRows| -> Result<Vec<DocumentMutation>, LiteError> {
+                let source_index =
+                    JoinSource::build("UPDATE ... FROM", &source_alias, &s_join, &source_maps)?;
+                let crs = engine.crs_context();
+                let mut mutations = Vec::new();
+                for (id, target_row) in targets {
+                    if !target_matches(target_row, &target_filters, &crs)? {
+                        continue;
+                    }
+                    let Some(source_row) = source_index
+                        .probe(target_row.get(&t_join))?
+                        .and_then(|index| source_maps.get(index))
+                    else {
+                        continue;
+                    };
+                    let row = update_from_row(target_row, source_row, &source_alias);
+                    let updates =
+                        literal_updates(resolve_updates(&updates, &Value::Object(row), &crs)?)?;
+                    mutations.push(DocumentMutation::Update {
+                        id: id.clone(),
+                        updates,
+                        valid_time: Default::default(),
+                    });
+                }
+                Ok(mutations)
             };
-            let Some(source_val) = source_index.get(&join_key) else {
-                continue;
-            };
-            let row = update_from_row(&target_val, source_val, &source_alias);
-            let resolved = resolve_updates(&updates, &Value::Object(row))?;
-            planned.push((doc_id.clone(), literal_updates(resolved)?));
-        }
-
-        for (doc_id, resolved) in &planned {
-            point_update_admitted(engine, permit, &target, doc_id, resolved).await?;
-        }
-
-        Ok(QueryResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            rows_affected: planned.len() as u64,
-            command: Some("UPDATE".into()),
-        })
+        // The target rows include the block's own writes.
+        super::set_target::run(
+            engine,
+            permit,
+            super::set_target::SetWrite {
+                collection: &target,
+                command: "UPDATE",
+                returning: returning.as_ref(),
+                reads_targets: true,
+            },
+            plan,
+        )
+        .await
     }))
 }
 
@@ -124,7 +132,11 @@ fn source_refs(source_alias: &str, plan: &SqlPlan) -> Vec<String> {
 
 /// Whether a target row satisfies the WHERE conjuncts that read only the
 /// target. Every row passes when `filters` is empty.
-fn target_matches(row: &HashMap<String, Value>, filters: &[Filter]) -> Result<bool, LiteError> {
+fn target_matches(
+    row: &HashMap<String, Value>,
+    filters: &[Filter],
+    crs: &CrsContext<'_>,
+) -> Result<bool, LiteError> {
     if filters.is_empty() {
         return Ok(true);
     }
@@ -136,7 +148,7 @@ fn target_matches(row: &HashMap<String, Value>, filters: &[Filter]) -> Result<bo
         rows_affected: 0,
         command: None,
     };
-    Ok(filter_mask(&single, filters)?
+    Ok(filter_mask(&single, filters, crs)?
         .first()
         .copied()
         .unwrap_or(false))

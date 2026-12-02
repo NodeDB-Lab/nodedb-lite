@@ -17,32 +17,53 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_document;
-use crate::query::engine::{LiteQueryEngine, sql_value_to_string};
+use crate::query::coerce::sql_value_to_string;
+use crate::query::engine::LiteQueryEngine;
+use crate::query::txn::view::CandidateRows;
 use crate::query::visitor::scan_post::filter_mask;
 use crate::storage::engine::StorageEngine;
 
 /// Ids of the schemaless documents of `collection` a statement targets: the
 /// named keys, or else every document `filters` match.
-pub(crate) fn document_targets<S: StorageEngine>(
+///
+/// Inside a transaction block, `own_writes` holds the rows the block wrote.
+/// The WHERE then reads them merged over the published rows.
+pub(crate) async fn document_targets<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     filters: &[Filter],
     target_keys: &[SqlValue],
+    own_writes: Option<&CandidateRows>,
 ) -> Result<Vec<String>, LiteError> {
     if !target_keys.is_empty() {
-        return Ok(target_keys.iter().map(sql_value_to_string).collect());
+        // `<key> = NULL` is unknown for every row, so a NULL key names none.
+        return Ok(target_keys
+            .iter()
+            .filter(|key| !matches!(key, SqlValue::Null))
+            .map(sql_value_to_string)
+            .collect());
     }
-    let docs: Vec<(String, std::collections::HashMap<String, Value>)> = {
-        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        crdt.list_ids(collection)
-            .into_iter()
-            .filter_map(|id| {
-                let value = crdt.read(collection, &id)?;
-                let fields = loro_value_to_document(&id, &value).fields;
-                Some((id, fields))
-            })
-            .collect()
+    let identity_column =
+        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
+    let published = engine
+        .crdt
+        .lock()
+        .map_err(|_| LiteError::LockPoisoned)?
+        .scan_documents(collection);
+    let documents = match own_writes {
+        Some(rows) => rows.overlay_documents(published),
+        None => published,
     };
+    let docs: Vec<(String, std::collections::HashMap<String, Value>)> = documents
+        .into_iter()
+        .map(|(id, value)| {
+            let mut doc = loro_value_to_document(&id, &value)?;
+            doc.fields
+                .entry(identity_column.clone())
+                .or_insert_with(|| Value::String(id.clone()));
+            Ok((id, doc.fields))
+        })
+        .collect::<Result<_, LiteError>>()?;
     // One result shaped as the documents' SQL read: a column per field any
     // document holds, NULL where a document lacks it.
     let columns: Vec<String> = docs
@@ -68,6 +89,7 @@ pub(crate) fn document_targets<S: StorageEngine>(
             command: None,
         },
         filters,
+        &engine.crs_context(),
     )?;
     Ok(docs
         .into_iter()
@@ -83,15 +105,40 @@ pub(crate) async fn strict_targets<S: StorageEngine>(
     collection: &str,
     filters: &[Filter],
     named_keys: Vec<Value>,
-    pk_idx: usize,
-) -> Result<Vec<Value>, LiteError> {
-    if !named_keys.is_empty() {
-        return Ok(named_keys);
-    }
+) -> Result<Vec<crate::engine::strict::key::StrictKey>, LiteError> {
+    strict_targets_in(engine, collection, filters, named_keys, None).await
+}
+
+/// [`strict_targets`] over `staged`, the current rows of a block that wrote
+/// `collection`. `None` reads the published rows.
+pub(crate) async fn strict_targets_in<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    filters: &[Filter],
+    named_keys: Vec<Value>,
+    staged: Option<Vec<Vec<Value>>>,
+) -> Result<Vec<crate::engine::strict::key::StrictKey>, LiteError> {
     let Some(schema) = engine.strict.schema(collection) else {
-        return Ok(Vec::new());
+        return Err(LiteError::collection_not_found("strict", collection));
     };
-    let rows = engine.strict.list_rows(collection).await?;
+    let composite = schema
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .count()
+        > 1;
+    if !named_keys.is_empty()
+        && (!composite || named_keys.iter().all(|key| matches!(key, Value::Array(_))))
+    {
+        return named_keys
+            .iter()
+            .map(|value| engine.strict.key_from_value(collection, value))
+            .collect();
+    }
+    let rows = match staged {
+        Some(rows) => rows,
+        None => engine.strict.list_rows(collection).await?,
+    };
     let keep = filter_mask(
         &QueryResult {
             columns: schema.columns.iter().map(|c| c.name.clone()).collect(),
@@ -100,10 +147,11 @@ pub(crate) async fn strict_targets<S: StorageEngine>(
             command: None,
         },
         filters,
+        &engine.crs_context(),
     )?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .zip(keep)
-        .filter_map(|(row, keep)| if keep { row.get(pk_idx).cloned() } else { None })
-        .collect())
+        .filter_map(|(row, keep)| keep.then_some(row))
+        .map(|row| engine.strict.key_from_row(collection, &row))
+        .collect::<Result<Vec<_>, _>>()
 }

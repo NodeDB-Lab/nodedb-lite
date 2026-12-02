@@ -10,6 +10,7 @@
 use super::core::{FlushedPartition, TimeseriesEngine};
 use nodedb_types::timeseries::{PartitionMeta, PartitionState};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Result of a compaction operation.
 #[derive(Debug)]
@@ -56,27 +57,35 @@ impl TimeseriesEngine {
         // Sort by min_ts for time-ordered merge.
         merge_indices.sort_by_key(|&i| coll.partitions[i].meta.min_ts);
 
-        // Merge all selected partitions into one.
-        // In a real implementation, this would re-read segment data from the KV store,
-        // concatenate, sort by timestamp, and re-encode. Since Lite stores
-        // partition metadata in-memory and data in the KV store, we merge the metadata
-        // and produce a combined partition descriptor.
-        let mut total_rows = 0u64;
-        let mut total_size = 0u64;
-        let mut global_min_ts = i64::MAX;
-        let mut global_max_ts = i64::MIN;
-
-        for &idx in &merge_indices {
-            let meta = &coll.partitions[idx].meta;
-            total_rows += meta.row_count;
-            total_size += meta.size_bytes;
-            if meta.min_ts < global_min_ts {
-                global_min_ts = meta.min_ts;
-            }
-            if meta.max_ts > global_max_ts {
-                global_max_ts = meta.max_ts;
-            }
+        let mut rows = Vec::new();
+        for &index in &merge_indices {
+            let partition = &coll.partitions[index];
+            let timestamps = Self::decode_timestamps(&partition.ts_block);
+            let values = Self::decode_values(&partition.val_block);
+            let series = Self::decode_series_ids(&partition.series_block);
+            rows.extend(
+                timestamps
+                    .into_iter()
+                    .zip(values)
+                    .zip(series)
+                    .map(|((timestamp, value), series)| (timestamp, value, series)),
+            );
         }
+        rows.sort_by_key(|row| row.0);
+        let global_min_ts = rows.first()?.0;
+        let global_max_ts = rows.last()?.0;
+        let total_rows = rows.len() as u64;
+        let mut timestamps = nodedb_codec::gorilla::GorillaEncoder::new();
+        let mut values = nodedb_codec::gorilla::GorillaEncoder::new();
+        let mut series_block = Vec::with_capacity(rows.len().saturating_mul(8));
+        for (index, (timestamp, value, series)) in rows.into_iter().enumerate() {
+            timestamps.encode(timestamp, 0.0);
+            values.encode(index as i64, value);
+            series_block.extend_from_slice(&series.to_le_bytes());
+        }
+        let ts_block = timestamps.finish();
+        let val_block = values.finish();
+        let total_size = (ts_block.len() + val_block.len() + series_block.len()) as u64;
 
         let merged_meta = PartitionMeta {
             min_ts: global_min_ts,
@@ -89,25 +98,27 @@ impl TimeseriesEngine {
             last_flushed_wal_lsn: 0,
             column_stats: HashMap::new(),
             max_system_ts: 0,
+            // Lite's `TRUNCATE` removes every partition and ends none, so
+            // every merged partition holds current rows.
+            ended_at: None,
         };
 
         let merged_partition = FlushedPartition {
             meta: merged_meta,
             key_prefix: format!("ts:{collection}:{global_min_ts}"),
+            ts_block,
+            val_block,
+            series_block,
         };
 
         let partitions_merged = merge_indices.len();
 
         // Replace merged partitions: remove sources, add merged result.
         // Remove in reverse order to preserve indices.
-        let coll = self.collections.get_mut(collection)?;
-        let mut removed = 0;
-        for &idx in merge_indices.iter().rev() {
-            let adjusted = idx - removed.min(idx);
-            if adjusted < coll.partitions.len() {
-                coll.partitions.remove(adjusted);
-                removed += 1;
-            }
+        let coll = Arc::make_mut(self.collections.get_mut(collection)?);
+        merge_indices.sort_unstable();
+        for &index in merge_indices.iter().rev() {
+            coll.partitions.remove(index);
         }
         coll.partitions.push(merged_partition);
 
@@ -216,6 +227,34 @@ mod tests {
         assert_eq!(result.total_rows, 10);
         // After compaction: 1 merged partition.
         assert_eq!(engine.partition_count("m"), 1);
+    }
+
+    /// A flushed partition and a merged one hold current rows: neither is
+    /// ended, so a read at any cut sees their rows, as Origin's meta reads.
+    #[test]
+    fn flushed_and_merged_partitions_are_not_ended() {
+        let mut engine = engine_with_threshold(2);
+        for i in 0..3 {
+            engine.ingest_metric(
+                "m",
+                "cpu",
+                vec![],
+                MetricSample {
+                    timestamp_ms: i * 10000,
+                    value: 1.0,
+                },
+            );
+            let flushed = engine.flush("m").expect("flush");
+            assert_eq!(flushed.meta.ended_at, None);
+        }
+        engine.compact_partitions("m").expect("should compact");
+        let coll = engine.collections.get("m").expect("collection");
+        assert!(!coll.partitions.is_empty());
+        for partition in &coll.partitions {
+            assert_eq!(partition.meta.ended_at, None);
+            assert!(partition.meta.open_at(None));
+            assert!(partition.meta.open_at(Some(1)));
+        }
     }
 
     #[test]

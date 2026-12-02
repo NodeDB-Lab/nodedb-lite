@@ -1,113 +1,109 @@
-//! Free functions extracted from the FTS-related `SyncDelegate` methods.
-//!
-//! These are called from the thin delegation methods in `delegate_impl.rs` to
-//! keep the `impl SyncDelegate` block concise.
+// SPDX-License-Identifier: Apache-2.0
 
+//! Ordered fts delivery and durable stream bookkeeping.
+
+use std::sync::Arc;
+
+use nodedb_types::Namespace;
+use nodedb_types::sync::wire::{EngineKind, stream_id_for};
+
+use crate::error::LiteError;
 use crate::nodedb::core::NodeDbLite;
 use crate::storage::engine::StorageEngine;
+use crate::sync::outbound::fts::{PendingFtsDelete, PendingFtsIndex, PendingFtsOperation};
+use crate::sync::stream_seq::PendingStamp;
 
-pub(super) async fn pending_fts_indexes_impl<S: StorageEngine>(
+pub(super) async fn pending_fts_operations_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
-) -> Result<Vec<(Vec<u8>, crate::sync::outbound::fts::PendingFtsIndex)>, crate::error::LiteError> {
+) -> Result<Vec<PendingFtsOperation>, LiteError> {
     match &db.fts_outbound {
-        Some(q) => q.drain_indexes(crate::sync::PUSH_DRAIN_LIMIT).await,
+        Some(queue) => queue.drain_operations(crate::sync::PUSH_DRAIN_LIMIT).await,
         None => Ok(Vec::new()),
     }
 }
 
-pub(super) async fn mark_fts_index_in_flight_impl<S: StorageEngine>(
+pub(super) async fn stamp_fts_operation_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
+    operation: &mut PendingFtsOperation,
+) -> Result<bool, LiteError> {
+    let stream_id = stream_id_for(EngineKind::Fts, operation.collection());
+    let namespace = operation.namespace();
+    let candidate = operation.clone();
+    let stamped = db
+        .stream_seq
+        .stamp_pending(
+            stream_id,
+            namespace,
+            operation.durable_key().to_vec(),
+            move |seq| candidate.encode_with_seq(seq),
+            move |bytes| decode_sequence(namespace, bytes),
+        )
+        .await?;
+    match stamped {
+        PendingStamp::Ready(seq) => {
+            operation.set_seq(seq);
+            Ok(true)
+        }
+        PendingStamp::Retired => Ok(false),
+    }
+}
+
+fn decode_sequence(namespace: Namespace, bytes: &[u8]) -> Result<u64, LiteError> {
+    let decoded = match namespace {
+        Namespace::FtsIndexPending => {
+            zerompk::from_msgpack::<PendingFtsIndex>(bytes).map(|entry| entry.seq)
+        }
+        Namespace::FtsDeletePending => {
+            zerompk::from_msgpack::<PendingFtsDelete>(bytes).map(|entry| entry.seq)
+        }
+        _ => return Err(protocol_error("invalid fts pending namespace")),
+    };
+    decoded.map_err(|error| LiteError::Serialization {
+        detail: format!("fts pending sequence decode: {error}"),
+    })
+}
+
+pub(super) async fn mark_fts_operation_in_flight_impl<S: StorageEngine>(
+    db: &NodeDbLite<S>,
+    operation: &PendingFtsOperation,
+) -> Result<(), LiteError> {
+    if operation.seq() == 0 {
+        return Err(protocol_error("cannot send an unstamped fts operation"));
+    }
+    let Some(queue) = &db.fts_outbound else {
+        return Err(protocol_error("fts outbound queue is unavailable"));
+    };
+    queue.mark_operation_in_flight(operation).await
+}
+
+pub(super) async fn acknowledge_fts_operation_impl<S: StorageEngine>(
+    db: &NodeDbLite<S>,
+    namespace: Namespace,
     batch_id: u64,
-    durable_key: Vec<u8>,
-) {
-    if let Some(q) = &db.fts_outbound {
-        q.mark_index_in_flight(batch_id, durable_key).await;
-    }
+    collection: &str,
+    applied_seq: u64,
+) -> Result<(), LiteError> {
+    let Some(queue) = db.fts_outbound.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    let ack_admission = queue.admit_ack().await?;
+    let tracker = Arc::clone(&db.stream_seq);
+    let collection = collection.to_owned();
+    // Retirement and its in-flight publication survive receive-task cancellation.
+    tokio::spawn(async move {
+        let _ack_admission = ack_admission;
+        queue
+            .retire_ack(&tracker, namespace, batch_id, &collection, applied_seq)
+            .await
+    })
+    .await
+    .map_err(|error| LiteError::JoinError {
+        detail: format!("fts ACK retirement task: {error}"),
+    })?
 }
 
-pub(super) async fn ack_fts_index_in_flight_impl<S: StorageEngine>(
-    db: &NodeDbLite<S>,
-    batch_id: u64,
-) {
-    if let Some(q) = &db.fts_outbound
-        && let Some(key) = q.ack_index_in_flight(batch_id).await
-        && let Err(e) = q.ack_index_keys(&[key]).await
-    {
-        tracing::warn!(batch_id, error = %e, "fts index in-flight ack_keys failed");
-    }
-}
-
-pub(super) async fn acknowledge_fts_index_impl<S: StorageEngine>(
-    db: &NodeDbLite<S>,
-    durable_key: Vec<u8>,
-) {
-    if let Some(q) = &db.fts_outbound
-        && let Err(e) = q.ack_index_keys(&[durable_key]).await
-    {
-        tracing::warn!(error = %e, "fts index outbound ack_keys failed");
-    }
-}
-
-pub(super) async fn pending_fts_deletes_impl<S: StorageEngine>(
-    db: &NodeDbLite<S>,
-) -> Result<Vec<(Vec<u8>, crate::sync::outbound::fts::PendingFtsDelete)>, crate::error::LiteError> {
-    match &db.fts_outbound {
-        Some(q) => q.drain_deletes(crate::sync::PUSH_DRAIN_LIMIT).await,
-        None => Ok(Vec::new()),
-    }
-}
-
-pub(super) async fn mark_fts_delete_in_flight_impl<S: StorageEngine>(
-    db: &NodeDbLite<S>,
-    batch_id: u64,
-    durable_key: Vec<u8>,
-) {
-    if let Some(q) = &db.fts_outbound {
-        q.mark_delete_in_flight(batch_id, durable_key).await;
-    }
-}
-
-pub(super) async fn ack_fts_delete_in_flight_impl<S: StorageEngine>(
-    db: &NodeDbLite<S>,
-    batch_id: u64,
-) {
-    if let Some(q) = &db.fts_outbound
-        && let Some(key) = q.ack_delete_in_flight(batch_id).await
-        && let Err(e) = q.ack_delete_keys(&[key]).await
-    {
-        tracing::warn!(batch_id, error = %e, "fts delete in-flight ack_keys failed");
-    }
-}
-
-pub(super) async fn acknowledge_fts_delete_impl<S: StorageEngine>(
-    db: &NodeDbLite<S>,
-    durable_key: Vec<u8>,
-) {
-    if let Some(q) = &db.fts_outbound
-        && let Err(e) = q.ack_delete_keys(&[durable_key]).await
-    {
-        tracing::warn!(error = %e, "fts delete outbound ack_keys failed");
-    }
-}
-
-pub(super) async fn persist_fts_index_seq_impl<S: StorageEngine>(
-    db: &NodeDbLite<S>,
-    key: &[u8],
-    entry: &crate::sync::outbound::fts::PendingFtsIndex,
-) -> Result<(), crate::error::LiteError> {
-    match &db.fts_outbound {
-        Some(q) => q.update_index_entry(key, entry).await,
-        None => Ok(()),
-    }
-}
-
-pub(super) async fn persist_fts_delete_seq_impl<S: StorageEngine>(
-    db: &NodeDbLite<S>,
-    key: &[u8],
-    entry: &crate::sync::outbound::fts::PendingFtsDelete,
-) -> Result<(), crate::error::LiteError> {
-    match &db.fts_outbound {
-        Some(q) => q.update_delete_entry(key, entry).await,
-        None => Ok(()),
+fn protocol_error(detail: impl Into<String>) -> LiteError {
+    LiteError::Sync {
+        detail: detail.into(),
     }
 }

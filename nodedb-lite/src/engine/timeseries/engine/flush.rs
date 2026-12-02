@@ -1,5 +1,7 @@
 //! Flush memtable to Gorilla-compressed KV entries.
 
+use std::sync::Arc;
+
 use nodedb_codec::gorilla::GorillaEncoder;
 use nodedb_types::timeseries::{PartitionMeta, PartitionState};
 
@@ -49,7 +51,7 @@ impl FlushResult {
 impl TimeseriesEngine {
     /// Flush a collection's memtable to Gorilla-compressed KV entries.
     pub fn flush(&mut self, collection: &str) -> Option<FlushResult> {
-        let coll = self.collections.get_mut(collection)?;
+        let coll = Arc::make_mut(self.collections.get_mut(collection)?);
         if coll.timestamps.is_empty() {
             return None;
         }
@@ -89,11 +91,16 @@ impl TimeseriesEngine {
             last_flushed_wal_lsn: 0,
             column_stats: std::collections::HashMap::new(),
             max_system_ts: 0,
+            // A flush writes current rows. Only a `TRUNCATE` ends a partition.
+            ended_at: None,
         };
 
         let partition = FlushedPartition {
             meta: meta.clone(),
             key_prefix: key_prefix.clone(),
+            ts_block: ts_block.clone(),
+            val_block: val_block.clone(),
+            series_block: series_block.clone(),
         };
         coll.partitions.push(partition);
 
@@ -110,8 +117,11 @@ impl TimeseriesEngine {
         coll.memory_bytes = 0;
 
         // Fire continuous aggregate refresh now that `coll` borrow is released.
-        self.continuous_agg_mgr
-            .on_flush_simple(collection, &ts_snapshot, &val_snapshot);
+        Arc::make_mut(&mut self.continuous_agg_mgr).on_flush_simple(
+            collection,
+            &ts_snapshot,
+            &val_snapshot,
+        );
 
         Some(FlushResult {
             key_prefix,

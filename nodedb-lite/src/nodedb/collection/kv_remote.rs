@@ -14,7 +14,7 @@
 use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
-use super::super::{LockExt, NodeDbLite};
+use super::super::NodeDbLite;
 use super::ddl::CollectionMeta;
 use super::kv::{encode_value, kv_key};
 use crate::storage::engine::{StorageEngine, WriteOp};
@@ -25,12 +25,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// A name with no persisted collection meta is not a KV collection.
     pub(crate) async fn is_kv_collection(&self, name: &str) -> NodeDbResult<bool> {
         let key = format!("collection:{name}");
-        let Some(bytes) = self
-            .storage
-            .get(Namespace::Meta, key.as_bytes())
-            .await
-            .map_err(NodeDbError::storage)?
-        else {
+        let Some(bytes) = self.storage.get(Namespace::Meta, key.as_bytes()).await? else {
             return Ok(false);
         };
         let meta: CollectionMeta = sonic_rs::from_slice(&bytes).map_err(|e| {
@@ -67,25 +62,36 @@ impl<S: StorageEngine> NodeDbLite<S> {
             Some(encode_value(0, &body))
         };
 
-        // Scope the guard so it is not live at the await point.
-        {
-            let mut buf = self.kv_local.write_buf.lock_or_recover();
-            buf.overlay.insert(rkey.clone(), entry.clone());
-            buf.ops.push(match entry {
-                Some(value) => WriteOp::Put {
-                    ns: Namespace::Kv,
-                    key: rkey.clone(),
-                    value,
-                },
-                None => WriteOp::Delete {
-                    ns: Namespace::Kv,
-                    key: rkey.clone(),
-                },
-            });
-        }
-        self.kv_local.cache.lock_or_recover().pop(&rkey);
-
-        self.kv_flush_inner().await?;
+        self.fts_state
+            .commits
+            .check_writable("kv remote row")
+            .map_err(NodeDbError::from)?;
+        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
+            .await
+            .map_err(NodeDbError::from)?;
+        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
+        let write = match entry {
+            Some(value) => WriteOp::Put {
+                ns: Namespace::Kv,
+                key: rkey,
+                value,
+            },
+            None => WriteOp::Delete {
+                ns: Namespace::Kv,
+                key: rkey,
+            },
+        };
+        let source = crate::query::kv_ops::source::engine_source(&self.query_engine);
+        #[cfg(not(target_arch = "wasm32"))]
+        let source = {
+            let mut source = source;
+            source.queue = None;
+            source
+        };
+        source
+            .commit(vec![write], order, None, false, 0)
+            .await
+            .map_err(NodeDbError::from)?;
         Ok(())
     }
 }
@@ -127,8 +133,8 @@ mod tests {
         let db = open_db_with_kv("cfg").await;
         db.kv_put("cfg", "local", b"v1").await.expect("local put");
 
-        let row = kv_row_msgpack("remote", b"v1");
-        db.apply_remote_row("cfg", "remote", &row, false)
+        let row = kv_row_msgpack("remote", b"v1").expect("row");
+        db.apply_remote_row("cfg", "remote", crate::sync::RemoteRow::all_time(&row))
             .await
             .expect("apply row");
 
@@ -141,8 +147,8 @@ mod tests {
     #[tokio::test]
     async fn a_pushed_kv_row_is_durable_without_a_flush() {
         let db = open_db_with_kv("cfg").await;
-        let row = kv_row_msgpack("k", b"v1");
-        db.apply_remote_row("cfg", "k", &row, false)
+        let row = kv_row_msgpack("k", b"v1").expect("row");
+        db.apply_remote_row("cfg", "k", crate::sync::RemoteRow::all_time(&row))
             .await
             .expect("apply row");
 
@@ -159,7 +165,7 @@ mod tests {
         let db = open_db_with_kv("cfg").await;
         db.kv_put("cfg", "k", b"v1").await.expect("local put");
 
-        db.apply_remote_row("cfg", "k", &[], true)
+        db.apply_remote_row("cfg", "k", crate::sync::RemoteRow::Delete)
             .await
             .expect("apply delete");
 
@@ -171,7 +177,7 @@ mod tests {
         let db = open_db_with_kv("cfg").await;
 
         let err = db
-            .apply_remote_row("cfg", "k", b"v1", false)
+            .apply_remote_row("cfg", "k", crate::sync::RemoteRow::all_time(b"v1"))
             .await
             .expect_err("raw bytes are not a row");
         assert!(err.message().contains("KV row push for 'cfg'"), "{err}");
@@ -192,7 +198,8 @@ mod tests {
             nodedb_query::msgpack_scan::KvBodyShape::Map,
         )
         .expect("origin body");
-        db.apply_remote_row("cfg", "t", &kv_row_msgpack("t", &origin_body), false)
+        let row = kv_row_msgpack("t", &origin_body).expect("row");
+        db.apply_remote_row("cfg", "t", crate::sync::RemoteRow::all_time(&row))
             .await
             .expect("apply row");
 
@@ -211,8 +218,8 @@ mod tests {
     #[tokio::test]
     async fn a_pushed_row_for_a_kv_collection_stays_out_of_the_crdt_log() {
         let db = open_db_with_kv("cfg").await;
-        let row = kv_row_msgpack("k", b"v1");
-        db.apply_remote_row("cfg", "k", &row, false)
+        let row = kv_row_msgpack("k", b"v1").expect("row");
+        db.apply_remote_row("cfg", "k", crate::sync::RemoteRow::all_time(&row))
             .await
             .expect("apply row");
 

@@ -70,7 +70,10 @@ async fn cdc_replicates_inserts_to_materialized_view() {
 
     // Verify: columnar materialized view received the rows.
     let columnar = db.columnar_engine();
-    assert_eq!(columnar.row_count("customer_analytics"), 2);
+    assert_eq!(
+        columnar.row_count("customer_analytics").expect("row count"),
+        2
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -203,7 +206,7 @@ async fn auto_routing_for_analytical_queries() {
     // The HTAP routing detects GROUP BY and routes to the columnar view.
     // Note: the columnar table provider needs flushed segments to scan.
     let columnar = db.columnar_engine();
-    let count = columnar.row_count("sales_analytics");
+    let count = columnar.row_count("sales_analytics").expect("row count");
     assert_eq!(count, 10, "materialized view should have 10 rows");
 }
 
@@ -241,7 +244,10 @@ async fn strong_consistency_flushes_before_read() {
 
     // The materialized view should have the data immediately (synchronous CDC).
     let columnar = db.columnar_engine();
-    assert_eq!(columnar.row_count("inventory_report"), 5);
+    assert_eq!(
+        columnar.row_count("inventory_report").expect("row count"),
+        5
+    );
     // In Lite, "strong consistency" is the default because CDC is synchronous.
     // There's no lag between source writes and materialized view updates.
 }
@@ -288,4 +294,48 @@ async fn staleness_tracking() {
     // Lag should be near-zero for synchronous CDC.
     let lag = htap.lag_ms("telemetry_report");
     assert!(lag < 1000, "lag should be minimal: {lag}ms");
+}
+
+/// A purge of a strict row removes its replica from the materialized view.
+#[tokio::test]
+async fn purge_removes_the_row_from_the_materialized_view() {
+    let db = open_db().await;
+    db.execute_sql(
+        "CREATE COLLECTION accounts (
+            id BIGINT NOT NULL PRIMARY KEY,
+            name TEXT NOT NULL
+        ) WITH storage = 'strict'",
+        &[],
+    )
+    .await
+    .unwrap();
+    db.execute_sql("CREATE MATERIALIZED VIEW account_view FROM accounts", &[])
+        .await
+        .unwrap();
+    for (id, name) in [(1, "purged-marker"), (2, "kept")] {
+        db.strict_insert(
+            "accounts",
+            &[Value::Integer(id), Value::String(name.into())],
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(db.columnar_engine().row_count("account_view").unwrap(), 2);
+
+    let outcome = db.document_purge("accounts", "1").await.unwrap();
+    assert!(outcome.removed_anything(), "{outcome:?}");
+
+    assert_eq!(db.columnar_engine().row_count("account_view").unwrap(), 1);
+    let rows = db
+        .execute_sql("SELECT name FROM account_view", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::String("kept".into())]]);
+    let source = db
+        .execute_sql("SELECT name FROM accounts", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(source, vec![vec![Value::String("kept".into())]]);
 }

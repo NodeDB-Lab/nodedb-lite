@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nodedb_crs::CrsContext;
 use nodedb_query::expr_parse::parser::parse_generated_expr;
 use nodedb_query::value_ops::is_truthy;
 use nodedb_types::result::QueryResult;
@@ -15,6 +16,17 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::query::query_ops::joins::common::maps_to_result;
 
+/// The recursive CTE a [`execute_recursive_value`] call evaluates.
+pub struct RecursiveValueSpec<'a> {
+    pub cte_name: &'a str,
+    pub columns: &'a [String],
+    pub init_exprs: &'a [String],
+    pub step_exprs: &'a [String],
+    pub condition: Option<&'a str>,
+    pub max_depth: usize,
+    pub distinct: bool,
+}
+
 /// Iterative expression evaluation for value-generating recursive CTEs.
 ///
 /// Evaluates `init_exprs` once to produce the anchor row, then iterates:
@@ -22,15 +34,22 @@ use crate::query::query_ops::joins::common::maps_to_result;
 /// false), evaluate `step_exprs` to get the next row.  Stops at `max_depth`
 /// iterations (returns a typed error when exceeded) or when `condition` is
 /// false.  Deduplicates if `distinct` is true.
-pub async fn execute_recursive_value(
-    cte_name: &str,
-    columns: &[String],
-    init_exprs: &[String],
-    step_exprs: &[String],
-    condition: Option<&str>,
-    max_depth: usize,
-    distinct: bool,
+///
+/// The function is synchronous: a CRS context is not `Sync`, so an async
+/// function that borrows one is not `Send`.
+pub fn execute_recursive_value(
+    spec: &RecursiveValueSpec<'_>,
+    crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
+    let RecursiveValueSpec {
+        cte_name,
+        columns,
+        init_exprs,
+        step_exprs,
+        condition,
+        max_depth,
+        distinct,
+    } = *spec;
     if columns.len() != init_exprs.len() || columns.len() != step_exprs.len() {
         return Err(LiteError::Storage {
             detail: format!(
@@ -67,8 +86,8 @@ pub async fn execute_recursive_value(
 
     // Evaluate anchor row against an empty document.
     let empty_doc = Value::Object(HashMap::new());
-    let anchor_row = eval_exprs(&init_parsed, &empty_doc, columns)?;
-    maybe_push(&mut accumulator, &mut seen, anchor_row.clone(), distinct);
+    let anchor_row = eval_exprs(&init_parsed, &empty_doc, columns, crs)?;
+    maybe_push(&mut accumulator, &mut seen, anchor_row.clone(), distinct)?;
 
     let mut current_row = anchor_row;
 
@@ -83,7 +102,7 @@ pub async fn execute_recursive_value(
 
         // Evaluate condition; stop when false (or absent after first anchor).
         if let Some(cond) = &cond_parsed {
-            let result = cond.eval(&doc)?;
+            let result = cond.eval(&doc, crs)?;
             if !is_truthy(&result) {
                 break;
             }
@@ -95,15 +114,15 @@ pub async fn execute_recursive_value(
             }
         }
 
-        let next_row = eval_exprs(&step_parsed, &doc, columns)?;
+        let next_row = eval_exprs(&step_parsed, &doc, columns, crs)?;
         // When distinct, a duplicate step row means fixed point — stop.
         if distinct {
-            let key = row_dedup_key(&next_row);
+            let key = row_dedup_key(&next_row)?;
             if seen.contains(&key) {
                 break;
             }
         }
-        maybe_push(&mut accumulator, &mut seen, next_row.clone(), distinct);
+        maybe_push(&mut accumulator, &mut seen, next_row.clone(), distinct)?;
         current_row = next_row;
     }
 
@@ -127,11 +146,12 @@ fn eval_exprs(
     exprs: &[nodedb_query::expr::types::SqlExpr],
     doc: &Value,
     columns: &[String],
+    crs: &CrsContext<'_>,
 ) -> Result<HashMap<String, Value>, LiteError> {
     columns
         .iter()
         .zip(exprs.iter())
-        .map(|(col, expr)| Ok((col.clone(), expr.eval(doc)?)))
+        .map(|(col, expr)| Ok((col.clone(), expr.eval(doc, crs)?)))
         .collect()
 }
 
@@ -140,25 +160,22 @@ fn maybe_push(
     seen: &mut HashSet<String>,
     row: HashMap<String, Value>,
     distinct: bool,
-) {
+) -> Result<(), LiteError> {
     if distinct {
-        let key = row_dedup_key(&row);
+        let key = row_dedup_key(&row)?;
         if seen.contains(&key) {
-            return;
+            return Ok(());
         }
         seen.insert(key);
     }
     acc.push(row);
+    Ok(())
 }
 
-fn row_dedup_key(row: &HashMap<String, Value>) -> String {
-    let mut pairs: Vec<(&String, &Value)> = row.iter().collect();
-    pairs.sort_by_key(|(k, _)| k.as_str());
-    pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v:?}"))
-        .collect::<Vec<_>>()
-        .join(";")
+/// The identity a step row deduplicates by: its canonical row identity, so
+/// `1.5` and `1.50` are one row.
+fn row_dedup_key(row: &HashMap<String, Value>) -> Result<String, LiteError> {
+    crate::query::value_identity::named_row_identity(row)
 }
 
 #[cfg(test)]
@@ -166,17 +183,22 @@ mod tests {
     use super::*;
 
     /// Counter CTE: VALUES(1) UNION ALL SELECT n+1 FROM cte WHERE n < 10.
-    #[tokio::test]
-    async fn test_recursive_value_counter_1_to_10() {
+    #[test]
+    fn test_recursive_value_counter_1_to_10() {
         let columns = vec!["n".to_string()];
         let init = vec!["1".to_string()];
         let step = vec!["n + 1".to_string()];
-        let condition = Some("n < 10");
 
-        let result =
-            execute_recursive_value("counter", &columns, &init, &step, condition, 50, false)
-                .await
-                .unwrap();
+        let spec = RecursiveValueSpec {
+            cte_name: "counter",
+            columns: &columns,
+            init_exprs: &init,
+            step_exprs: &step,
+            condition: Some("n < 10"),
+            max_depth: 50,
+            distinct: false,
+        };
+        let result = execute_recursive_value(&spec, &CrsContext::builtin_only()).unwrap();
 
         // Rows: n = 1, 2, ..., 10.
         assert_eq!(result.rows.len(), 10, "expected 10 rows (1 through 10)");
@@ -189,20 +211,25 @@ mod tests {
 
     /// Distinct deduplication: all step values are the same constant, so only
     /// the anchor should appear.
-    #[tokio::test]
-    async fn test_recursive_value_distinct_deduplication() {
+    #[test]
+    fn test_recursive_value_distinct_deduplication() {
         // init = 5, step = 5, condition = n < 10 — step never changes n.
         // Without distinct: would loop to max_depth producing [5, 5, 5, ...].
         // With distinct: stops after anchor because the next row is a duplicate.
         let columns = vec!["n".to_string()];
         let init = vec!["5".to_string()];
         let step = vec!["5".to_string()]; // constant
-        let condition = Some("n < 10");
 
-        let result =
-            execute_recursive_value("dup_cte", &columns, &init, &step, condition, 20, true)
-                .await
-                .unwrap();
+        let spec = RecursiveValueSpec {
+            cte_name: "dup_cte",
+            columns: &columns,
+            init_exprs: &init,
+            step_exprs: &step,
+            condition: Some("n < 10"),
+            max_depth: 20,
+            distinct: true,
+        };
+        let result = execute_recursive_value(&spec, &CrsContext::builtin_only()).unwrap();
 
         // Only the anchor row should appear (dedup eliminates identical step rows).
         assert_eq!(result.rows.len(), 1);

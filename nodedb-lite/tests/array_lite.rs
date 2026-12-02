@@ -204,7 +204,7 @@ async fn restart_durability() {
     }
 
     // Reopen from the same storage.
-    let mut engine2 = open_engine(&storage).await;
+    let engine2 = open_engine(&storage).await;
 
     // Array should be restored from catalog.
     let result = engine2
@@ -325,7 +325,7 @@ async fn gdpr_erasure() {
     // Additionally check that the erasure is durable across restart.
     drop(engine);
 
-    let mut engine2 = open_engine(&storage).await;
+    let engine2 = open_engine(&storage).await;
     let result2 = engine2
         .read_coord(&storage, "gdpr", &[CoordValue::Int64(2)], i64::MAX)
         .await

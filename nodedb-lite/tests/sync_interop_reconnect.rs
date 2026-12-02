@@ -16,6 +16,7 @@ use nodedb_lite::engine::crdt::CrdtEngine;
 use nodedb_types::sync::wire::{DeltaPushMsg, SyncFrame, SyncMessageType};
 use tokio_tungstenite::tungstenite::Message;
 
+use common::crdt_unit::upsert_delta;
 use common::origin::{OriginServer, announce_collection, connect_and_handshake};
 
 async fn push_delta(
@@ -27,20 +28,27 @@ async fn push_delta(
     delta: Vec<u8>,
     peer_id: u64,
     mutation_id: u64,
+    collection_incarnation: nodedb_types::hlc::Hlc,
 ) -> SyncMessageType {
+    // Origin checks CRC32C on every non-empty delta.
+    let checksum = crc32c::crc32c(&delta);
     let msg = DeltaPushMsg {
         collection: collection.into(),
         document_id: doc_id.into(),
         delta,
         peer_id,
         mutation_id,
-        checksum: 0,
-        device_valid_time_ms: None,
+        checksum,
+        valid_from_ms: None,
+        valid_until_ms: None,
+        interval_only: false,
+        device_sent_ms: 0,
         producer_id: 0,
         epoch: 0,
         seq: 0,
         device_id: 0,
         delta_signature: [0u8; 32],
+        collection_incarnation,
     };
     let bytes = SyncFrame::try_encode(SyncMessageType::DeltaPush, &msg)
         .expect("encode DeltaPush")
@@ -109,7 +117,7 @@ async fn reconnect_latency_under_200ms() {
     );
 }
 
-/// §7.5c — Replaying the same mutation_id is deduped with DeltaAck (not error).
+/// §7.5c — Replaying an unfenced delta after reconnect returns DeltaAck.
 #[tokio::test]
 async fn replay_dedup_returns_ack() {
     let Some(_server) = OriginServer::try_spawn() else {
@@ -119,20 +127,18 @@ async fn replay_dedup_returns_ack() {
     let peer_id = 3001u64;
 
     let mut engine = CrdtEngine::new(peer_id).expect("create engine");
-    engine
-        .upsert(
-            "reconnect_test",
-            "doc-replay",
-            &[("v", loro::LoroValue::I64(1))],
-        )
-        .expect("upsert");
-
-    let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+    let delta_bytes = upsert_delta(
+        &mut engine,
+        "reconnect_test",
+        "doc-replay",
+        &[("v", loro::LoroValue::I64(1))],
+    )
+    .delta_bytes;
 
     // First connection: send the delta, receive ack.
     {
         let mut ws = connect_and_handshake(_server.ws_url).await;
-        announce_collection(&mut ws, "reconnect_test").await;
+        let incarnation = announce_collection(&mut ws, "reconnect_test").await;
         let msg_type = push_delta(
             &mut ws,
             "reconnect_test",
@@ -140,6 +146,7 @@ async fn replay_dedup_returns_ack() {
             delta_bytes.clone(),
             peer_id,
             1,
+            incarnation,
         )
         .await;
         assert_eq!(
@@ -150,13 +157,13 @@ async fn replay_dedup_returns_ack() {
         let _ = ws.close(None).await;
     }
 
-    // Small pause to let Origin record the session state.
+    // Let Origin finish closing the first session before reconnecting.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Second connection: replay the same mutation_id — must also get DeltaAck.
     {
         let mut ws = connect_and_handshake(_server.ws_url).await;
-        announce_collection(&mut ws, "reconnect_test").await;
+        let incarnation = announce_collection(&mut ws, "reconnect_test").await;
         let msg_type = push_delta(
             &mut ws,
             "reconnect_test",
@@ -164,11 +171,10 @@ async fn replay_dedup_returns_ack() {
             delta_bytes,
             peer_id,
             1, // same mutation_id
+            incarnation,
         )
         .await;
-        // Note: replay dedup is per-session on Origin (session state is in-memory).
-        // A new session after reconnect will NOT have the dedup state from the old
-        // session — it will process the delta again and ack it.
+        // Unfenced deltas use idempotent Loro merge across sessions.
         assert_eq!(
             msg_type,
             SyncMessageType::DeltaAck,
@@ -190,17 +196,16 @@ async fn new_mutations_after_reconnect_are_processed() {
 
     // First connection: push mutation 1.
     {
-        engine
-            .upsert(
-                "reconnect_progress",
-                "doc-1",
-                &[("v", loro::LoroValue::I64(1))],
-            )
-            .expect("upsert");
-        let delta_bytes = engine.pending_deltas()[0].delta_bytes.clone();
+        let delta_bytes = upsert_delta(
+            &mut engine,
+            "reconnect_progress",
+            "doc-1",
+            &[("v", loro::LoroValue::I64(1))],
+        )
+        .delta_bytes;
 
         let mut ws = connect_and_handshake(_server.ws_url).await;
-        announce_collection(&mut ws, "reconnect_progress").await;
+        let incarnation = announce_collection(&mut ws, "reconnect_progress").await;
         let msg_type = push_delta(
             &mut ws,
             "reconnect_progress",
@@ -208,6 +213,7 @@ async fn new_mutations_after_reconnect_are_processed() {
             delta_bytes,
             peer_id,
             1,
+            incarnation,
         )
         .await;
         assert_eq!(msg_type, SyncMessageType::DeltaAck);
@@ -216,23 +222,16 @@ async fn new_mutations_after_reconnect_are_processed() {
 
     // Second connection: push mutation 2.
     {
-        engine
-            .upsert(
-                "reconnect_progress",
-                "doc-2",
-                &[("v", loro::LoroValue::I64(2))],
-            )
-            .expect("upsert");
-
-        let pending = engine.pending_deltas();
-        let delta_bytes = pending
-            .iter()
-            .find(|d| d.document_id == "doc-2")
-            .map(|d| d.delta_bytes.clone())
-            .expect("delta for doc-2");
+        let delta_bytes = upsert_delta(
+            &mut engine,
+            "reconnect_progress",
+            "doc-2",
+            &[("v", loro::LoroValue::I64(2))],
+        )
+        .delta_bytes;
 
         let mut ws = connect_and_handshake(_server.ws_url).await;
-        announce_collection(&mut ws, "reconnect_progress").await;
+        let incarnation = announce_collection(&mut ws, "reconnect_progress").await;
         let msg_type = push_delta(
             &mut ws,
             "reconnect_progress",
@@ -240,6 +239,7 @@ async fn new_mutations_after_reconnect_are_processed() {
             delta_bytes,
             peer_id,
             2,
+            incarnation,
         )
         .await;
         assert_eq!(

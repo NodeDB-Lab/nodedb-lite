@@ -5,7 +5,7 @@
 //! Verifies per-collection and tenant-wide call shapes, correct count
 //! aggregation, and that `as_of` is rejected with the expected error.
 
-use nodedb_client::NodeDb;
+use nodedb_client::NodeDbGraph;
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
 use nodedb_types::id::NodeId;
 

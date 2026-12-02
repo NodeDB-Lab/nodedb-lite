@@ -26,7 +26,7 @@ pub struct ArrayCatalogEntry {
     pub name: String,
     /// Serialized schema (zerompk of `ArraySchema`).
     pub schema_bytes: Vec<u8>,
-    /// FNV-1a hash of the schema used for open-guard mismatch detection.
+    /// [`hash_schema`] of the schema, the hash each segment header carries.
     pub schema_hash: u64,
     /// Optional bitemporal audit retention in milliseconds.
     pub audit_retain_ms: Option<i64>,
@@ -150,17 +150,28 @@ impl<S: StorageEngine> ArrayCatalog<S> {
     }
 }
 
-/// Compute a stable FNV-1a hash for an `ArraySchema`.
+/// The schema hash Origin computes for `schema`.
+///
+/// It hashes `content_msgpack`: dims, attr names, types and nullability,
+/// tile extents and orders. The name, the georef and the attr metadata stay
+/// out, so an `ALTER ARRAY` of a georef or attr metadata keeps the hash and
+/// every segment valid. The hash is the CRC32C of each half of the content,
+/// the second half in the high 32 bits.
 pub fn hash_schema(schema: &ArraySchema) -> Result<u64, LiteError> {
-    let bytes = zerompk::to_msgpack_vec(schema).map_err(|e| LiteError::Serialization {
-        detail: format!("hash_schema encode: {e}"),
-    })?;
-    let mut h: u64 = 14695981039346656037;
-    for b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(1099511628211);
+    let bytes = schema
+        .content_msgpack()
+        .map_err(|e| LiteError::Serialization {
+            detail: format!("hash_schema encode: {e}"),
+        })?;
+    Ok(stable_schema_hash(&bytes))
+}
+
+fn stable_schema_hash(bytes: &[u8]) -> u64 {
+    if bytes.len() <= 4 {
+        return u64::from(crc32c::crc32c(bytes));
     }
-    Ok(h)
+    let (lo, hi) = bytes.split_at(bytes.len() / 2);
+    (u64::from(crc32c::crc32c(hi)) << 32) | u64::from(crc32c::crc32c(lo))
 }
 
 #[cfg(test)]
@@ -233,5 +244,33 @@ mod tests {
         let h1 = hash_schema(&s).unwrap();
         let h2 = hash_schema(&s).unwrap();
         assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn hash_schema_ignores_name_georef_and_attr_meta() {
+        use nodedb_array::schema::{ArrayGeoref, AttrMeta};
+        let plain = test_schema();
+        let mut dressed = plain.clone();
+        dressed.name = "renamed".into();
+        dressed.attrs[0].meta = AttrMeta {
+            nodata: Some(0.0),
+            scale: Some(0.5),
+            offset: None,
+            units: None,
+        };
+        dressed.georef = Some(ArrayGeoref {
+            srid: nodedb_types::geometry::Srid::WGS84,
+            x_dim: 0,
+            y_dim: 0,
+            transform: None,
+        });
+        assert_eq!(hash_schema(&plain).unwrap(), hash_schema(&dressed).unwrap());
+
+        let mut narrowed = plain.clone();
+        narrowed.attrs[0].dtype = AttrType::Int32;
+        assert_ne!(
+            hash_schema(&plain).unwrap(),
+            hash_schema(&narrowed).unwrap()
+        );
     }
 }

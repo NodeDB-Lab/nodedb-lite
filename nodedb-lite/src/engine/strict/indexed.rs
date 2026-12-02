@@ -2,10 +2,10 @@
 
 //! Strict rows and the secondary-index catalog.
 //!
-//! Every strict row write commits through [`StrictEngine::commit`], which
-//! adds the index entries the written rows imply to the same storage batch.
-//! An index entry names a row by the hex of its storage key after
-//! `{collection}:`, which reads the row back whatever its primary key type.
+//! SQL and indexed API writes stage a prepared strict unit. Its rows,
+//! index entries, derived text and VECTOR column sources share one batch.
+//! An index entry names a row by its complete encoded primary-key suffix.
+//! Its lowercase hex representation reads every primary-key type exactly.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,12 +15,9 @@ use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 use crate::index::IndexCatalog;
-use crate::index::IndexEngine;
-use crate::index::durable::RowImage;
 use crate::index::key::{doc_id_of_key, key_of_doc_id};
-use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::engine::StorageEngine;
 
-use super::crud::decode_tuple;
 use super::engine::{CollectionState, StrictEngine};
 
 /// A strict row as a document value: column name to value.
@@ -45,9 +42,8 @@ impl<S: StorageEngine> StrictEngine<S> {
     }
 
     /// The document id an index entry names the row stored at `key` by.
-    fn doc_id_of(collection: &str, key: &[u8]) -> Option<String> {
-        key.strip_prefix(collection.as_bytes())
-            .and_then(|rest| rest.strip_prefix(b":"))
+    pub(crate) fn doc_id_of(collection: &str, key: &[u8]) -> Option<String> {
+        key.strip_prefix(super::key::collection_prefix(collection).as_slice())
             .map(doc_id_of_key)
     }
 
@@ -58,14 +54,15 @@ impl<S: StorageEngine> StrictEngine<S> {
         doc_id: &str,
     ) -> Result<Option<Vec<Value>>, LiteError> {
         let state = self.get_state(collection)?;
-        let Some(suffix) = key_of_doc_id(doc_id) else {
-            return Ok(None);
-        };
-        let mut key = collection.as_bytes().to_vec();
-        key.push(b':');
+        let suffix = key_of_doc_id(doc_id).ok_or_else(|| LiteError::Corrupted {
+            detail: format!("strict index identity '{doc_id}' is malformed"),
+        })?;
+        let mut key = super::key::collection_prefix(collection);
         key.extend_from_slice(&suffix);
         match self.storage.get(Namespace::Strict, &key).await? {
-            Some(bytes) => decode_tuple(&state, &bytes).map(Some),
+            Some(bytes) => {
+                super::key_validation::checked_row(&state, collection, &key, &bytes).map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -76,65 +73,14 @@ impl<S: StorageEngine> StrictEngine<S> {
         collection: &str,
     ) -> Result<Vec<(String, Value)>, LiteError> {
         let state = self.get_state(collection)?;
-        let prefix = format!("{collection}:");
+        let prefix = super::key::collection_prefix(collection);
         let mut rows = Vec::new();
-        for (key, bytes) in self
-            .storage
-            .scan_prefix(Namespace::Strict, prefix.as_bytes())
-            .await?
-        {
+        for (key, bytes) in self.storage.scan_prefix(Namespace::Strict, &prefix).await? {
             if let Some(id) = Self::doc_id_of(collection, &key) {
-                let values = decode_tuple(&state, &bytes)?;
+                let values = super::key_validation::checked_row(&state, collection, &key, &bytes)?;
                 rows.push((id, row_object(&state, &values)));
             }
         }
         Ok(rows)
-    }
-
-    /// Commit strict row writes `ops` of `collection` — puts of encoded
-    /// tuples and deletes — with the index entries they imply, in one storage
-    /// batch. A write a unique index refuses commits nothing.
-    pub(crate) async fn commit(
-        &self,
-        collection: &str,
-        ops: Vec<WriteOp>,
-    ) -> Result<(), LiteError> {
-        let Some(catalog) = self.indexes.get() else {
-            return self.storage.batch_write(&ops).await;
-        };
-        let state = self.get_state(collection)?;
-        let mut images = Vec::new();
-        for op in &ops {
-            let (key, row) = match op {
-                WriteOp::Put { ns, key, value } if *ns == Namespace::Strict => {
-                    let values = decode_tuple(&state, value)?;
-                    (key, Some(row_object(&state, &values)))
-                }
-                WriteOp::Delete { ns, key } if *ns == Namespace::Strict => (key, None),
-                _ => continue,
-            };
-            if let Some(doc_id) = Self::doc_id_of(collection, key) {
-                images.push(RowImage {
-                    collection: collection.to_string(),
-                    doc_id,
-                    row,
-                });
-            }
-        }
-        catalog
-            .commit_rows(
-                &*self.storage,
-                IndexEngine::Strict,
-                ops,
-                images,
-                |coll, id| async move {
-                    let state = self.get_state(&coll)?;
-                    Ok(self
-                        .row_by_doc_id(&coll, &id)
-                        .await?
-                        .map(|values| row_object(&state, &values)))
-                },
-            )
-            .await
     }
 }
