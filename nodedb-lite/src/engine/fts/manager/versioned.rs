@@ -379,6 +379,9 @@ impl FtsCollectionManager {
             if let Some(horizon) = horizon {
                 purged_surrogates(collection, index, horizon, &mut purged)?;
                 key_dropped += purge_below(collection, index, horizon)?;
+                if let Some(lease) = self.retained.get_mut(key) {
+                    lease.release_kept_through(horizon);
+                }
             }
             if key_dropped > 0 {
                 changed.insert(collection.to_owned());
