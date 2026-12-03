@@ -19,7 +19,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<(crate::engine::fts::FtsCollectionManager, bool)> {
         let mut mgr = crate::engine::fts::FtsCollectionManager::new(Arc::clone(governor));
         let declarations = crate::engine::fts::catalog::load_declarations(storage.as_ref()).await?;
-        mgr.load_declarations(declarations);
+        mgr.load_declarations(declarations.clone());
         let compatible = crate::engine::fts::checkpoint::checkpoint_compatible(
             storage.as_ref(),
             &mgr.declaration_revisions(),
@@ -36,17 +36,43 @@ impl<S: StorageEngine> NodeDbLite<S> {
             )
             .await?
         };
-        let complete = compatible && !restored.indices.is_empty() && restored.per_field_layout;
-        if complete {
-            mgr.load_checkpoint(
+        let mut complete = compatible && !restored.indices.is_empty() && restored.per_field_layout;
+        if complete
+            && let Err(error) = mgr.load_checkpoint(
                 restored.indices,
                 restored.id_to_surrogate,
                 restored.surrogate_to_id,
                 restored.next_surrogate,
-            )?;
+            )
+        {
+            match error {
+                crate::error::LiteError::Backpressure { detail } => {
+                    tracing::warn!(
+                        error = %detail,
+                        "FTS checkpoint restore exceeded FTS memory budget; falling back to per-collection rebuild"
+                    );
+                    mgr = crate::engine::fts::FtsCollectionManager::new(Arc::clone(governor));
+                    mgr.load_declarations(declarations);
+                    complete = false;
+                }
+                other => return Err(other.into()),
+            }
         }
         mgr.ensure_declaration_indices()?;
         Ok((mgr, complete))
+    }
+
+    pub(in crate::nodedb::core::open) fn mark_fts_trusted_if_clean(&self) {
+        use crate::nodedb::lock_ext::LockExt;
+
+        if !self
+            .fts_state
+            .manager
+            .lock_or_recover()
+            .has_degraded_collections()
+        {
+            self.fts_state.mark_checkpoint_trusted();
+        }
     }
 }
 

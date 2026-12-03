@@ -9,6 +9,7 @@ use crate::engine::fts::maintain::FtsOutbound;
 use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::nodedb::core::types::NodeDbLite;
+use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -21,13 +22,38 @@ impl<S: StorageEngine> NodeDbLite<S> {
         doc_ids: impl IntoIterator<Item = &'a str>,
         stamp: TextStamp,
     ) -> Result<(), LiteError> {
-        maintain::reindex_crdt_documents(
+        if self
+            .fts_state
+            .manager
+            .lock_or_recover()
+            .is_suspended(collection)
+        {
+            return Ok(());
+        }
+        if let Err(error) = maintain::reindex_crdt_documents(
             &self.fts_state,
             &self.crdt,
             None::<&FtsOutbound<S>>,
             collection,
             doc_ids,
             stamp,
-        )
+        ) {
+            match error {
+                LiteError::Backpressure { detail } => {
+                    tracing::warn!(
+                        collection = %collection,
+                        error = %detail,
+                        "local FTS reindex exceeded FTS memory budget; suspending collection"
+                    );
+                    self.fts_state
+                        .manager
+                        .lock_or_recover()
+                        .suspend_collection(collection, detail)?;
+                    self.fts_state.distrust_checkpoint();
+                }
+                other => return Err(other),
+            }
+        }
+        Ok(())
     }
 }

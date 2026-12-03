@@ -174,7 +174,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .fts_state
                     .manager
                     .lock_or_recover()
-                    .prepare_collection_documents(collection, &rows, stamp)
+                    .prepare_collection_documents_degradable(collection, &rows, stamp)
                     .map_err(NodeDbError::from)?;
                 (
                     vec![
@@ -201,6 +201,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
             .execute_admitted(guard.permit())
             .await?;
+            {
+                let mut manager = self.fts_state.manager.lock_or_recover();
+                if manager.is_suspended(collection) {
+                    manager
+                        .drop_collection(collection)
+                        .map_err(NodeDbError::from)?;
+                    manager
+                        .ensure_declaration_indices()
+                        .map_err(NodeDbError::from)?;
+                }
+            }
             self.flush_admitted(guard.permit()).await?;
             Ok(forgotten.mutation_ids.len())
         }

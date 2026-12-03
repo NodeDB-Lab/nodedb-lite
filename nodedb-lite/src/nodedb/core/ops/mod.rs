@@ -12,6 +12,8 @@ mod text_index;
 #[cfg(not(target_arch = "wasm32"))]
 mod timeseries;
 
+pub(crate) use memory_engines::check_write_pressure;
+
 #[cfg(test)]
 mod columnar_derived_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]

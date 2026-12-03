@@ -22,6 +22,7 @@ pub(crate) async fn execute_coordinated<S: StorageEngine>(
     if let Some(permit) = permit {
         return execute_admitted(engine, permit, collection, mutations, options).await;
     }
+    check_unit_pressure(engine, collection, &mutations, options.command)?;
     let guard = engine.fts_state.admit_mutation().await?;
     let result = execute_admitted(engine, guard.permit(), collection, mutations, options).await;
     guard.finish(result)
@@ -34,6 +35,7 @@ pub(crate) async fn execute_admitted<S: StorageEngine>(
     mutations: Vec<DocumentMutation>,
     options: DocumentWriteOptions<'_>,
 ) -> Result<QueryResult, LiteError> {
+    check_unit_pressure(engine, collection, &mutations, options.command)?;
     refuse_valid_time_only_conflict(collection, &mutations)?;
     let policy = DocumentWritePolicy::compile(collection, options.write_check)?;
     if super::super::is_strict(engine, collection) {
@@ -42,6 +44,29 @@ pub(crate) async fn execute_admitted<S: StorageEngine>(
     } else {
         super::native::execute(engine, permit, collection, mutations, options, policy).await
     }
+}
+
+fn check_unit_pressure<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    mutations: &[DocumentMutation],
+    command: &str,
+) -> Result<(), LiteError> {
+    let has_write = mutations
+        .iter()
+        .any(|mutation| !matches!(mutation, DocumentMutation::Delete { .. }));
+    if !has_write {
+        return Ok(());
+    }
+    let engines: &[nodedb_mem::EngineId] = if super::super::is_strict(engine, collection) {
+        &[nodedb_mem::EngineId::DocumentStrict]
+    } else {
+        &[
+            nodedb_mem::EngineId::Crdt,
+            nodedb_mem::EngineId::DocumentSchemaless,
+        ]
+    };
+    crate::nodedb::check_write_pressure(&engine.governor, engines, command)
 }
 
 /// Refuse an UPSERT whose `DO UPDATE SET` names only valid-time columns.

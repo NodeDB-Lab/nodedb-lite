@@ -73,15 +73,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         doc: Document,
     ) -> NodeDbResult<()> {
+        self.check_document_put_pressure(false, "document put")?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-                return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
-                    detail: "document put rejected: memory governor is at Emergency pressure"
-                        .into(),
-                }));
-            }
-
             let (doc_id, fields) =
                 crate::query::document_ops::unit::resolve_owned_document_identity(
                     &*self.storage,
@@ -244,6 +238,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let Some(interval) = interval else {
             return self.document_put_impl(collection, doc).await;
         };
+        self.check_document_put_pressure(false, "document put")?;
         let (from_ms, until_ms) = ValidInterval::stored_bounds(Some(interval));
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {

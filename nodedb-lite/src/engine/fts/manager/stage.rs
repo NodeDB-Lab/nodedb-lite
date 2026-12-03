@@ -175,6 +175,9 @@ impl<'m> Stage<'m> {
             .ok_or_else(|| fts_err(&self.collection, format!("staged index '{key}' is absent")))?
             .analyze_for_collection(0, 0, key.collection(), text)
             .map_err(|error| fts_err(&self.collection, error))?;
+        if tokens.is_empty() {
+            return self.retract(key, surrogate, stamp);
+        }
         let history = self.held_history(&key, surrogate)?;
         let manager = self.manager;
         let governor = Arc::clone(&manager.governor);
@@ -229,19 +232,25 @@ impl<'m> Stage<'m> {
         if !self.holds(&key, surrogate)? {
             return Ok(());
         }
+        let history = if stamp.is_versioned() {
+            self.held_history(&key, surrogate)?
+        } else {
+            0
+        };
+        let manager = self.manager;
+        let growth = self
+            .growth
+            .entry(key.clone())
+            .or_insert_with(|| LeaseGrowth::over(manager.retained.get(&key)));
+        growth.reserve_retract(surrogate);
         if stamp.is_versioned() {
-            let history = self.held_history(&key, surrogate)?;
-            let manager = self.manager;
-            self.growth
-                .entry(key.clone())
-                .or_insert_with(|| LeaseGrowth::over(manager.retained.get(&key)))
-                .reserve_ended(
-                    Arc::clone(&manager.governor),
-                    &key,
-                    surrogate,
-                    history,
-                    stamp,
-                )?;
+            growth.reserve_ended(
+                Arc::clone(&manager.governor),
+                &key,
+                surrogate,
+                history,
+                stamp,
+            )?;
         }
         self.held.insert((key.clone(), surrogate.0), 0);
         self.steps.push(TextStep {
@@ -257,9 +266,14 @@ impl<'m> Stage<'m> {
 
     /// Stage the erasure of `surrogate` from every index of the collection.
     ///
-    /// Each step removes the live text and every history row, so it reserves no memory.
+    /// Each step removes the live text and every history row, so it releases live memory.
     pub(super) fn purge(&mut self, surrogate: Surrogate) {
+        let manager = self.manager;
         for key in self.collection_keys() {
+            self.growth
+                .entry(key.clone())
+                .or_insert_with(|| LeaseGrowth::over(manager.retained.get(&key)))
+                .reserve_retract(surrogate);
             self.held.insert((key.clone(), surrogate.0), 0);
             self.steps.push(TextStep {
                 key,

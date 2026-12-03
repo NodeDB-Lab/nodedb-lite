@@ -71,6 +71,7 @@ pub struct EngineMemoryBreakdown {
     pub hnsw: EngineMemory,
     pub csr: EngineMemory,
     pub loro: EngineMemory,
+    pub fts: EngineMemory,
     pub query: EngineMemory,
 }
 
@@ -97,9 +98,28 @@ pub struct EnginesHealth {
     pub crdt_collection_count: usize,
     /// Number of text-indexed collections.
     pub text_index_count: usize,
+    /// Number of collections whose full-text index is suspended due to FTS memory pressure.
+    pub text_suspended_count: usize,
+    /// Number of collections whose full-text index lacks a committed write.
+    pub text_stale_count: usize,
+    /// Sorted list of collections with suspended or stale full-text indexes.
+    pub fts_degraded_collections: Vec<String>,
     /// Total pending CRDT deltas awaiting sync.
     pub pending_deltas: usize,
 }
+
+const PRIMARY_ENGINES: &[EngineId] = &[
+    EngineId::Vector,
+    EngineId::Graph,
+    EngineId::Crdt,
+    EngineId::Columnar,
+    EngineId::Timeseries,
+    EngineId::Spatial,
+    EngineId::Kv,
+    EngineId::DocumentSchemaless,
+    EngineId::DocumentStrict,
+    EngineId::Array,
+];
 
 fn pressure_str(p: PressureLevel) -> &'static str {
     match p {
@@ -260,6 +280,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 hnsw: engine_memory(gov, EngineId::Vector),
                 csr: engine_memory(gov, EngineId::Graph),
                 loro: engine_memory(gov, EngineId::Crdt),
+                fts: engine_memory(gov, EngineId::Fts),
                 query: engine_memory(gov, EngineId::Query),
             },
         };
@@ -283,9 +304,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
             (crdt.collection_names().len(), crdt.pending_count())
         };
 
-        let text_count = {
+        let (text_count, text_suspended_count, text_stale_count, fts_degraded_collections) = {
             let fts = self.fts_state.manager.lock_or_recover();
-            fts.collection_count()
+            let suspended = fts.suspended_collections();
+            let stale = fts.stale_collections();
+            let degraded: std::collections::BTreeSet<String> = suspended
+                .iter()
+                .cloned()
+                .chain(stale.iter().cloned())
+                .collect();
+            (
+                fts.collection_count(),
+                suspended.len(),
+                stale.len(),
+                degraded.into_iter().collect(),
+            )
         };
 
         let engines = EnginesHealth {
@@ -295,17 +328,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
             csr_edge_count: csr_edges,
             crdt_collection_count: crdt_collections,
             text_index_count: text_count,
+            text_suspended_count,
+            text_stale_count,
+            fts_degraded_collections,
             pending_deltas,
         };
 
-        // Determine overall status. Matches the old thresholds: nodedb_mem's
-        // Critical (85-95%) is where Lite's own Warning used to start, and
-        // Emergency (>95%) is where Lite's own Critical used to start.
-        let overall = match gov.global_pressure() {
-            PressureLevel::Emergency => OverallStatus::Unhealthy,
-            PressureLevel::Critical => OverallStatus::Degraded,
-            PressureLevel::Warning => OverallStatus::Healthy,
-            PressureLevel::Normal => OverallStatus::Healthy,
+        let any_primary_emergency = PRIMARY_ENGINES
+            .iter()
+            .any(|engine| gov.engine_pressure(*engine) == PressureLevel::Emergency);
+        let overall = if gov.global_pressure() == PressureLevel::Emergency
+            || self.fts_state.commits.is_fenced()
+            || any_primary_emergency
+        {
+            OverallStatus::Unhealthy
+        } else if gov.global_pressure() == PressureLevel::Critical
+            || gov.worst_engine_pressure() >= PressureLevel::Critical
+            || text_suspended_count > 0
+            || text_stale_count > 0
+        {
+            OverallStatus::Degraded
+        } else {
+            OverallStatus::Healthy
         };
 
         HealthStatus {
@@ -371,6 +415,10 @@ mod tests {
         assert!(json.contains("\"storage\""));
         assert!(json.contains("\"memory\""));
         assert!(json.contains("\"engines\""));
+        assert!(json.contains("\"fts\""));
+        assert!(json.contains("\"text_suspended_count\""));
+        assert!(json.contains("\"text_stale_count\""));
+        assert!(json.contains("\"fts_degraded_collections\""));
     }
 
     #[tokio::test]

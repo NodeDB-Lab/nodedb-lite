@@ -325,8 +325,9 @@ fn a_transient_write_stamps_its_ordinal_and_the_purge_releases_its_ended_text() 
 
     let before = allocated(&governor);
     write_a(&mut manager, "beta", TextStamp::transient(20));
+    let charged = allocated(&governor);
     assert!(
-        allocated(&governor) > before,
+        charged > before,
         "the ended text charges its history memory"
     );
     assert_eq!(hits_at(&manager, "alpha", 15), ["a"]);
@@ -342,10 +343,17 @@ fn a_transient_write_stamps_its_ordinal_and_the_purge_releases_its_ended_text() 
     );
     assert!(hits_at(&manager, "alpha", 15).is_empty());
     assert_eq!(hits_at(&manager, "beta", 25), ["a"]);
+    let after_purge = allocated(&governor);
+    assert!(
+        after_purge < before,
+        "purge releases history memory ({charged} -> {after_purge}) and overwrite shrinks live memory below {before}"
+    );
+    let mut fresh = FtsCollectionManager::new(roomy_governor());
+    write_a(&mut fresh, "beta", TextStamp::transient(20));
+    let fresh_alloc = allocated(&fresh.governor);
     assert_eq!(
-        allocated(&governor),
-        before,
-        "the purge releases the history memory"
+        after_purge, fresh_alloc,
+        "the purge restores live-only footprint for 'beta'"
     );
 }
 
@@ -388,5 +396,11 @@ fn an_immediate_transient_write_releases_its_history_at_the_purge() {
         .unwrap();
     assert!(hits_at(&manager, "alpha", 15).is_empty());
     assert!(manager.lookup_surrogate("a").is_none());
-    assert_eq!(allocated(&governor), before);
+    let after_purge = allocated(&governor);
+    assert!(
+        after_purge < before,
+        "purge releases history and live row memory ({after_purge} < {before})"
+    );
+    manager.drop_collection("docs").unwrap();
+    assert_eq!(allocated(&governor), 0);
 }

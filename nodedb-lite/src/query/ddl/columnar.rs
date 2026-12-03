@@ -114,8 +114,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         name: &str,
     ) -> Result<QueryResult, LiteError> {
+        use crate::nodedb::LockExt;
+
         let guard = self.fts_state.admit_mutation().await?;
         let result: Result<(), LiteError> = async {
+            self.fts_state
+                .persist_collection_tombstone(&*self.storage, name, guard.permit())
+                .await?;
             let mut sparse = crate::engine::sparse_vector::clear::PreparedSparseClear::prepare(
                 &self.sparse_state,
                 self.storage.as_ref(),
@@ -127,6 +132,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .drop_collection_with(name, writes, sparse, Some(guard.permit()))
                 .await?;
             self.remove_engine_collection_meta(name).await?;
+            self.fts_state
+                .manager
+                .lock_or_recover()
+                .drop_collection(name)?;
             self.fts_state.commits.snapshots.bump_structural(name);
             Ok(())
         }

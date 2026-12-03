@@ -4,16 +4,66 @@
 
 use std::sync::{Arc, Mutex};
 
-use nodedb_mem::{EngineId, MemoryGovernor, ReservationToken, ScopedMemory};
-use nodedb_types::error::NodeDbResult;
+use nodedb_mem::{EngineId, MemoryGovernor, PressureLevel, ReservationToken, ScopedMemory};
+use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::{DatabaseId, TenantId};
 
 use crate::engine::strict::StrictEngine;
+use crate::error::LiteError;
 use crate::nodedb::core::types::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
 
+const DOC_PUT_ENGINES: &[EngineId] = &[EngineId::Crdt, EngineId::DocumentSchemaless];
+const DOC_PUT_VECTOR_ENGINES: &[EngineId] = &[
+    EngineId::Crdt,
+    EngineId::DocumentSchemaless,
+    EngineId::Vector,
+];
+
+/// Reject writes when the global memory ceiling or any specified engine is at
+/// [`PressureLevel::Emergency`].
+pub(crate) fn check_write_pressure(
+    governor: &MemoryGovernor,
+    engines: &[EngineId],
+    op: &str,
+) -> Result<(), LiteError> {
+    if governor.global_pressure() == PressureLevel::Emergency {
+        return Err(LiteError::Backpressure {
+            detail: format!("{op} rejected: global memory governor is at Emergency pressure"),
+        });
+    }
+    for &engine in engines {
+        if governor.engine_pressure(engine) == PressureLevel::Emergency {
+            return Err(LiteError::Backpressure {
+                detail: format!("{op} rejected: {engine} memory budget is at Emergency pressure"),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl<S: StorageEngine> NodeDbLite<S> {
+    /// Reject writes when the global memory ceiling or any specified engine is at
+    /// `Emergency` pressure.
+    pub(crate) fn check_pressure(&self, engines: &[EngineId], op: &str) -> NodeDbResult<()> {
+        check_write_pressure(&self.governor, engines, op).map_err(NodeDbError::from)
+    }
+
+    /// Reject document writes under global or document/CRDT (plus vector when attached)
+    /// `Emergency` pressure.
+    pub(crate) fn check_document_put_pressure(
+        &self,
+        with_vector: bool,
+        op: &str,
+    ) -> NodeDbResult<()> {
+        let engines = if with_vector {
+            DOC_PUT_VECTOR_ENGINES
+        } else {
+            DOC_PUT_ENGINES
+        };
+        self.check_pressure(engines, op)
+    }
     /// A scope charging `engine` against Lite's single database and tenant.
     ///
     /// Lite runs one database and one tenant, so every scope it builds uses

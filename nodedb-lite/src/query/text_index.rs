@@ -10,7 +10,7 @@ use nodedb_types::value::Value;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::fts::maintain::FtsOutbound;
-use crate::engine::fts::manager::{PreparedCollectionMutation, TextStamp};
+use crate::engine::fts::manager::{TextPreparation, TextStamp};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
@@ -33,7 +33,7 @@ pub(crate) use hydration::{
 pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
     indexes: std::sync::Arc<crate::index::IndexCatalog>,
-    text: Option<crate::engine::fts::manager::PreparedCollectionMutation>,
+    text: Option<crate::engine::fts::manager::TextPreparation>,
     text_error: Option<LiteError>,
     document: Option<crate::index::prepared::PreparedDocumentIndexes>,
     sparse_state: std::sync::Arc<crate::engine::sparse_vector::SparseVectorState>,
@@ -104,20 +104,78 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
 /// Staged FTS document mutation without sparse or secondary-index coupling.
 pub(crate) struct PreparedTextPublication {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
-    text: Option<PreparedCollectionMutation>,
+    text: Option<TextPreparation>,
     error: Option<LiteError>,
 }
 
 impl PreparedTextPublication {
     pub(crate) fn new(
         fts: std::sync::Arc<crate::engine::fts::FtsState>,
-        text: PreparedCollectionMutation,
+        text: TextPreparation,
     ) -> Self {
         Self {
             fts,
             text: Some(text),
             error: None,
         }
+    }
+}
+
+/// Clears a collection's FTS suspension once a committed `TRUNCATE` clears its rows.
+pub(crate) struct ClearTextSuspended {
+    fts: std::sync::Arc<crate::engine::fts::FtsState>,
+    collection: String,
+    recreate_declared: bool,
+}
+
+impl ClearTextSuspended {
+    pub(crate) fn new(
+        fts: std::sync::Arc<crate::engine::fts::FtsState>,
+        collection: impl Into<String>,
+        recreate_declared: bool,
+    ) -> Self {
+        Self {
+            fts,
+            collection: collection.into(),
+            recreate_declared,
+        }
+    }
+}
+
+impl crate::query::document_ops::source_commit::SourceCommitFinalizer for ClearTextSuspended {
+    fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
+        use crate::nodedb::lock_ext::LockExt;
+
+        let mut notes = PublishNotes::new();
+        let cleared = {
+            let mut manager = self.fts.manager.lock_or_recover();
+            if manager.is_suspended(&self.collection) {
+                manager.drop_collection(&self.collection).and_then(|()| {
+                    if self.recreate_declared {
+                        manager.ensure_declaration_indices()
+                    } else {
+                        Ok(())
+                    }
+                })
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(error) = cleared {
+            let fts = std::sync::Arc::clone(&self.fts);
+            notes.after_gate(move || {
+                fts.commits.fence(format!(
+                    "a committed TRUNCATE could not clear or restore its text indexes: {error}"
+                ));
+            });
+        }
+        notes
+    }
+
+    fn abandon(self: Box<Self>) {}
+
+    fn abort(self: Box<Self>, error: LiteError) -> LiteError {
+        error
     }
 }
 
@@ -141,12 +199,12 @@ impl PreparedSourcePublication for PreparedTextPublication {
 
 fn apply_text_chunks(
     fts: &crate::engine::fts::FtsState,
-    text: &mut Option<PreparedCollectionMutation>,
+    text: &mut Option<TextPreparation>,
     text_error: &mut Option<LiteError>,
 ) {
     use crate::nodedb::lock_ext::LockExt;
 
-    if let Some(prepared) = text
+    if let Some(TextPreparation::Publish(prepared)) = text
         && text_error.is_none()
     {
         loop {
@@ -169,29 +227,58 @@ fn apply_text_chunks(
 fn expose_text_stage(
     fts: &crate::engine::fts::FtsState,
     text_error: Option<LiteError>,
-    text: Option<PreparedCollectionMutation>,
+    text: Option<TextPreparation>,
     notes: &mut PublishNotes,
 ) {
     use crate::nodedb::lock_ext::LockExt;
 
-    let published = match (text_error, text) {
-        (Some(error), _) => Err(error),
-        (None, Some(prepared)) => fts
-            .manager
-            .lock_or_recover()
-            .finish_collection_documents(prepared),
-        (None, None) => Ok(()),
-    };
-    // The committed rows stay the truth. The collection refuses text reads,
-    // and the checkpoint stays incomplete, so the next open rebuilds it.
-    if let Err(error) = published {
-        fts.distrust_checkpoint();
-        notes.after_gate(move || {
-            tracing::error!(
-                %error,
-                "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
-            );
-        });
+    match (text_error, text) {
+        (Some(error), _) => {
+            fts.distrust_checkpoint();
+            notes.after_gate(move || {
+                tracing::error!(
+                    %error,
+                    "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
+                );
+            });
+        }
+        (None, Some(TextPreparation::Suspend { collection, reason })) => {
+            fts.distrust_checkpoint();
+            let suspended = fts
+                .manager
+                .lock_or_recover()
+                .suspend_collection(&collection, reason.clone());
+            notes.after_gate(move || match suspended {
+                Ok(()) => tracing::warn!(
+                    collection = %collection,
+                    reason = %reason,
+                    "full-text search suspended for collection due to FTS memory budget; collection writes remain accepted"
+                ),
+                Err(error) => tracing::error!(
+                    collection = %collection,
+                    %error,
+                    "text suspension failed after commit; reopen rebuilds the collection's text from stored rows"
+                ),
+            });
+        }
+        (None, Some(TextPreparation::Publish(prepared))) => {
+            let published = fts
+                .manager
+                .lock_or_recover()
+                .finish_collection_documents(prepared);
+            // The committed rows stay the truth. The collection refuses text reads,
+            // and the checkpoint stays incomplete, so the next open rebuilds it.
+            if let Err(error) = published {
+                fts.distrust_checkpoint();
+                notes.after_gate(move || {
+                    tracing::error!(
+                        %error,
+                        "text publication failed after commit; reopen rebuilds the collection's text from stored rows"
+                    );
+                });
+            }
+        }
+        (None, None) => {}
     }
 }
 
@@ -336,7 +423,7 @@ async fn prepare_collection_publication<S: StorageEngine>(
                 .fts_state
                 .manager
                 .lock_or_recover()
-                .prepare_collection_documents(collection, rows, stamp)?,
+                .prepare_collection_documents_degradable(collection, rows, stamp)?,
         )
     } else {
         let mut versions: Vec<_> = rows
@@ -360,7 +447,7 @@ async fn prepare_collection_publication<S: StorageEngine>(
             .fts_state
             .manager
             .lock_or_recover()
-            .prepare_collection_versions(collection, &versions, false)?;
+            .prepare_collection_versions_degradable(collection, &versions, false)?;
         entries.truncate(rows.len());
         Some((candidate, entries))
     };

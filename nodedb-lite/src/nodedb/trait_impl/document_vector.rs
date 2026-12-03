@@ -45,9 +45,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
         id: &str,
         embedding: &[f32],
     ) -> NodeDbResult<()> {
+        let with_vector = !embedding.is_empty();
+        self.check_document_put_pressure(with_vector, "document put")?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            let with_vector = !embedding.is_empty();
             let vector_key = VectorIndexKey::new(vector_collection, "");
             let (doc_id, fields) =
                 crate::query::document_ops::unit::resolve_owned_document_identity(

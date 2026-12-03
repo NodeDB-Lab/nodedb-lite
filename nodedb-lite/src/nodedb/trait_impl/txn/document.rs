@@ -110,13 +110,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             id,
             embedding,
         } = put;
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::from(LiteError::Backpressure {
-                detail: "document put rejected: memory governor is at Emergency pressure".into(),
-            }));
-        }
-        let engine = &self.query_engine;
         let with_vector = !embedding.is_empty();
+        self.check_document_put_pressure(with_vector, "document put")?;
+        let engine = &self.query_engine;
         let vector_key = VectorIndexKey::new(vector_collection, "");
         let (doc_id, fields) = crate::query::document_ops::unit::resolve_owned_document_identity(
             &*self.storage,

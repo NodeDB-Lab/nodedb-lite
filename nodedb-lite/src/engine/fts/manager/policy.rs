@@ -70,32 +70,67 @@ impl FtsCollectionManager {
     }
 
     pub(crate) fn ensure_declaration_indices(&mut self) -> Result<(), LiteError> {
-        for (collection, record) in &self.declarations {
-            let Some(declaration) = &record.declaration else {
-                continue;
-            };
-            for field in std::iter::once("").chain(declaration.fields.iter().map(String::as_str)) {
-                let key = super::index_key(collection, field);
-                if !self.indices.contains_key(&key) {
-                    let mut retained = super::retained::RetainedIndex::default();
-                    retained.reserve_base(std::sync::Arc::clone(&self.governor), &key)?;
-                    let index = self.new_index_for(&key)?;
-                    self.indices.insert(key.clone(), index);
-                    self.retained.insert(key.clone(), retained);
+        let declared: Vec<(String, String, bool, Vec<String>)> = self
+            .declarations
+            .iter()
+            .filter_map(|(collection, record)| {
+                let declaration = record.declaration.as_ref()?;
+                if self.suspended.contains_key(collection) || self.stale.contains(collection) {
+                    return None;
                 }
-                let index = self.indices.get(&key).ok_or_else(|| {
-                    super::registry::fts_err(
-                        collection,
-                        format!("declared index '{key}' is absent"),
-                    )
-                })?;
-                index
-                    .set_collection_analyzer(0, 0, key.collection(), &declaration.analyzer)
-                    .map_err(|error| super::registry::fts_err(collection, error))?;
-                index
-                    .set_collection_fuzzy(0, 0, key.collection(), declaration.fuzzy)
-                    .map_err(|error| super::registry::fts_err(collection, error))?;
+                Some((
+                    collection.clone(),
+                    declaration.analyzer.clone(),
+                    declaration.fuzzy,
+                    declaration.fields.clone(),
+                ))
+            })
+            .collect();
+        for (collection, analyzer, fuzzy, fields) in declared {
+            if let Err(error) =
+                self.ensure_collection_declaration_indices(&collection, &analyzer, fuzzy, &fields)
+            {
+                match error {
+                    LiteError::Backpressure { detail } => {
+                        tracing::warn!(
+                            collection = %collection,
+                            error = %detail,
+                            "FTS declaration initialization hit FTS budget limit; suspending collection"
+                        );
+                        self.suspend_collection(&collection, detail)?;
+                    }
+                    other => return Err(other),
+                }
             }
+        }
+        Ok(())
+    }
+
+    fn ensure_collection_declaration_indices(
+        &mut self,
+        collection: &str,
+        analyzer: &str,
+        fuzzy: bool,
+        fields: &[String],
+    ) -> Result<(), LiteError> {
+        for field in std::iter::once("").chain(fields.iter().map(String::as_str)) {
+            let key = super::index_key(collection, field);
+            if !self.indices.contains_key(&key) {
+                let mut retained = super::retained::RetainedIndex::default();
+                retained.reserve_base(std::sync::Arc::clone(&self.governor), &key)?;
+                let index = self.new_index_for(&key)?;
+                self.indices.insert(key.clone(), index);
+                self.retained.insert(key.clone(), retained);
+            }
+            let index = self.indices.get(&key).ok_or_else(|| {
+                super::registry::fts_err(collection, format!("declared index '{key}' is absent"))
+            })?;
+            index
+                .set_collection_analyzer(0, 0, key.collection(), analyzer)
+                .map_err(|error| super::registry::fts_err(collection, error))?;
+            index
+                .set_collection_fuzzy(0, 0, key.collection(), fuzzy)
+                .map_err(|error| super::registry::fts_err(collection, error))?;
         }
         Ok(())
     }
@@ -108,6 +143,7 @@ impl FtsCollectionManager {
         let dropped =
             self.surrogates_of_indexes(|key| super::registry::key_of_collection(key, collection));
         self.stale.remove(collection);
+        self.clear_suspended(collection);
         self.indices
             .retain(|key, _| !super::registry::key_of_collection(key, collection));
         self.retained

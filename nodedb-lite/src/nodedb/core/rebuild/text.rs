@@ -44,33 +44,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             {
                 continue;
             }
-            let record = self
-                .fts_state
-                .manager
-                .lock_or_recover()
-                .current_declaration_record(&collection);
-            self.fts_state
-                .manager
-                .lock_or_recover()
-                .release_for_rebuild(&collection)?;
-            let candidate = build_collection_replacement(
-                &*self.storage,
-                &self.crdt,
-                &self.strict,
-                &self.fts_state,
-                &collection,
-                record,
-                &permit,
-            )
-            .await?;
-            self.fts_state
-                .manager
-                .lock_or_recover()
-                .publish_replacement(candidate)?;
-            self.fts_state
-                .commits
-                .snapshots
-                .bump_structural(&collection);
+            self.rebuild_collection_text(&collection, &permit).await?;
         }
         self.rebuild_columnar_text().await?;
         Ok(())
@@ -83,34 +57,58 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.strict.collection_names().into_iter().collect();
         collections.extend(self.list_bitemporal_collections().await?);
         for collection in collections {
-            let record = self
-                .fts_state
-                .manager
-                .lock_or_recover()
-                .current_declaration_record(&collection);
-            self.fts_state
-                .manager
-                .lock_or_recover()
-                .release_for_rebuild(&collection)?;
-            let candidate = build_collection_replacement(
-                &*self.storage,
-                &self.crdt,
-                &self.strict,
-                &self.fts_state,
-                &collection,
-                record,
-                &permit,
-            )
-            .await?;
-            self.fts_state
-                .manager
-                .lock_or_recover()
-                .publish_replacement(candidate)?;
-            self.fts_state
-                .commits
-                .snapshots
-                .bump_structural(&collection);
+            self.rebuild_collection_text(&collection, &permit).await?;
         }
+        Ok(())
+    }
+
+    async fn rebuild_collection_text(
+        &self,
+        collection: &str,
+        permit: &crate::engine::fts::coordinator::TextMutationPermit,
+    ) -> Result<(), LiteError> {
+        let record = self
+            .fts_state
+            .manager
+            .lock_or_recover()
+            .current_declaration_record(collection);
+        self.fts_state
+            .manager
+            .lock_or_recover()
+            .release_for_rebuild(collection)?;
+        let candidate = match build_collection_replacement(
+            &*self.storage,
+            &self.crdt,
+            &self.strict,
+            &self.fts_state,
+            collection,
+            record,
+            permit,
+        )
+        .await
+        {
+            Ok(candidate) => candidate,
+            Err(LiteError::Backpressure { detail }) => {
+                tracing::warn!(
+                    collection = %collection,
+                    error = %detail,
+                    "FTS rebuild exceeded FTS memory budget; suspending collection"
+                );
+                self.fts_state
+                    .manager
+                    .lock_or_recover()
+                    .suspend_collection(collection, detail)?;
+                self.fts_state.distrust_checkpoint();
+                self.fts_state.commits.snapshots.bump_structural(collection);
+                return Ok(());
+            }
+            Err(other) => return Err(other),
+        };
+        self.fts_state
+            .manager
+            .lock_or_recover()
+            .publish_replacement(candidate)?;
+        self.fts_state.commits.snapshots.bump_structural(collection);
         Ok(())
     }
 

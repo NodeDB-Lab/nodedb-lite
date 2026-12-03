@@ -84,6 +84,7 @@ impl FtsCollectionManager {
                 },
             );
         }
+        self.refuse_degraded(collection)?;
         if terms.is_empty() {
             return Ok(Vec::new());
         }

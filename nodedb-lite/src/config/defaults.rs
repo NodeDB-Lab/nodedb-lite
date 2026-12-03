@@ -43,6 +43,11 @@ pub(crate) fn default_argon2_p_cost() -> u32 {
     1
 }
 
+/// Percentage of `memory_budget` reserved for query scratch space.
+pub(crate) fn default_query_percent() -> usize {
+    8
+}
+
 /// Percentage of `memory_budget` reserved for the key-value engine.
 pub(crate) fn default_kv_percent() -> usize {
     2
@@ -75,7 +80,7 @@ pub(crate) fn default_spatial_percent() -> usize {
 
 /// Percentage of `memory_budget` reserved for the full-text search engine.
 pub(crate) fn default_fts_percent() -> usize {
-    1
+    8
 }
 
 /// Percentage of `memory_budget` reserved for the array engine.

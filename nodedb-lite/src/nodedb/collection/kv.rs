@@ -101,14 +101,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await
     }
 
-    /// Refuse a KV write while the memory governor is at Emergency pressure.
+    /// Refuse a KV write while the global or KV memory budget is at Emergency pressure.
     pub(super) fn kv_check_pressure(&self) -> NodeDbResult<()> {
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
-                detail: "KV write rejected: memory governor is at Emergency pressure".into(),
-            }));
-        }
-        Ok(())
+        self.check_pressure(&[nodedb_mem::EngineId::Kv], "KV write")
     }
 
     /// Buffer a put of `value` at `key` with the expiry `deadline_ms`.

@@ -128,6 +128,11 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     // Lite on wasm keeps no spatial outbound queue.
     #[cfg(target_arch = "wasm32")]
     drop(spatial.queues);
+    source.chain_finalizer(Box::new(crate::query::text_index::ClearTextSuspended::new(
+        Arc::clone(&engine.fts_state),
+        collection,
+        true,
+    )));
     source
         .with_publication((publications, sparse))
         .execute()

@@ -215,6 +215,11 @@ async fn columnar_upsert<S: StorageEngine>(
     primary_key: &str,
     returning: Option<&nodedb_sql::types::ResolvedReturning>,
 ) -> Result<QueryResult, LiteError> {
+    crate::nodedb::check_write_pressure(
+        &engine.governor,
+        &[nodedb_mem::EngineId::Columnar],
+        "UPSERT",
+    )?;
     let mut write =
         crate::query::txn::columnar::ColumnarWrite::begin(engine, permit, collection).await?;
     let schema = write.schema().clone();

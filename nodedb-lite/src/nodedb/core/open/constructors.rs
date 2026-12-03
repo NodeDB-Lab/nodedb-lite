@@ -440,13 +440,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     continue;
                 }
                 // The replay runs at open, before any reader exists.
-                db.reindex_documents_local(
-                    collection,
-                    rows.iter().map(String::as_str),
-                    crate::engine::fts::manager::TextStamp::UNVERSIONED,
-                )?;
+                let ts = crate::engine::fts::manager::TextStamp::UNVERSIONED;
+                db.reindex_documents_local(collection, rows.iter().map(String::as_str), ts)?;
             }
-            db.fts_state.mark_checkpoint_trusted();
+            db.mark_fts_trusted_if_clean();
         }
 
         // Rebuild every R-tree when no checkpoint exists, or when the stored
