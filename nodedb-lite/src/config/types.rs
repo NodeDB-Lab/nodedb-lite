@@ -8,8 +8,9 @@ use super::defaults::{
     default_argon2_m_cost, default_argon2_p_cost, default_argon2_t_cost, default_array_percent,
     default_auto_compact_ms, default_auto_flush_ms, default_columnar_percent,
     default_document_percent, default_fts_percent, default_kv_cache_capacity, default_kv_percent,
-    default_outbound_queue_cap, default_sparse_percent, default_spatial_percent,
-    default_strict_percent, default_sync_enabled, default_timeseries_percent,
+    default_outbound_queue_cap, default_query_percent, default_sparse_percent,
+    default_spatial_percent, default_strict_percent, default_sync_enabled,
+    default_timeseries_percent,
 };
 use super::open_mode::OpenMode;
 use crate::storage::corruption::CorruptionPolicy;
@@ -43,7 +44,8 @@ pub struct LiteConfig {
     /// Percentage of `memory_budget` reserved for Loro CRDT engine. Default: 15.
     pub loro_percent: usize,
 
-    /// Percentage of `memory_budget` reserved for query scratch space. Default: 15.
+    /// Percentage of `memory_budget` reserved for query scratch space. Default: 8.
+    #[serde(default = "default_query_percent")]
     pub query_percent: usize,
 
     /// Percentage of `memory_budget` reserved for the key-value engine. Default: 2.
@@ -70,7 +72,7 @@ pub struct LiteConfig {
     #[serde(default = "default_spatial_percent")]
     pub spatial_percent: usize,
 
-    /// Percentage of `memory_budget` reserved for the full-text search engine. Default: 1.
+    /// Percentage of `memory_budget` reserved for the full-text search engine. Default: 8.
     #[serde(default = "default_fts_percent")]
     pub fts_percent: usize,
 
@@ -239,7 +241,7 @@ impl Default for LiteConfig {
             hnsw_percent: 40,
             csr_percent: 15,
             loro_percent: 15,
-            query_percent: 15,
+            query_percent: default_query_percent(),
             kv_percent: default_kv_percent(),
             document_percent: default_document_percent(),
             strict_percent: default_strict_percent(),
@@ -276,14 +278,14 @@ mod tests {
         assert_eq!(cfg.hnsw_percent, 40);
         assert_eq!(cfg.csr_percent, 15);
         assert_eq!(cfg.loro_percent, 15);
-        assert_eq!(cfg.query_percent, 15);
+        assert_eq!(cfg.query_percent, 8);
         assert_eq!(cfg.kv_percent, 2);
         assert_eq!(cfg.document_percent, 2);
         assert_eq!(cfg.strict_percent, 2);
         assert_eq!(cfg.columnar_percent, 2);
         assert_eq!(cfg.timeseries_percent, 1);
         assert_eq!(cfg.spatial_percent, 1);
-        assert_eq!(cfg.fts_percent, 1);
+        assert_eq!(cfg.fts_percent, 8);
         assert_eq!(cfg.array_percent, 1);
         assert_eq!(cfg.sparse_percent, 1);
         assert_eq!(cfg.argon2_m_cost, 19_456);
