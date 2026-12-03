@@ -68,21 +68,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         items: &[BatchItem<'_>],
     ) -> NodeDbResult<Vec<String>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let has_vectors = items.iter().any(|item| nonempty_embedding(item).is_some());
+        self.check_document_put_pressure(has_vectors, "batch ingest")?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            if items.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            // Reject the whole batch up front under critical memory pressure, matching
-            // the single-item `document_put_impl` / `vector_insert_impl` guard.
-            if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-                return Err(NodeDbError::from(LiteError::Backpressure {
-                    detail: "batch ingest rejected: memory governor is at Emergency pressure"
-                        .into(),
-                }));
-            }
-
             // Every embedding must fit its loaded index, or the first embedding
             // bound for the same index when none is loaded. A refusal writes nothing.
             let mut widths: Vec<(VectorIndexKey, Vec<usize>)> = Vec::new();

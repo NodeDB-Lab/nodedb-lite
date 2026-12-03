@@ -21,6 +21,11 @@ pub(crate) async fn insert<S: StorageEngine>(
     permit: &TextMutationPermit,
     args: nodedb_sql::InsertVisitArgs<'_>,
 ) -> Result<QueryResult, LiteError> {
+    crate::nodedb::check_write_pressure(
+        &engine.governor,
+        &[nodedb_mem::EngineId::Columnar],
+        "INSERT",
+    )?;
     let mut write = ColumnarWrite::begin(engine, permit, args.collection).await?;
     let schema = write.schema().clone();
     let identity = crate::query::columnar_identity::IdentityPolicy::load(
@@ -82,6 +87,11 @@ pub(crate) async fn update<S: StorageEngine>(
     permit: &TextMutationPermit,
     request: DirectUpdate<'_>,
 ) -> Result<QueryResult, LiteError> {
+    crate::nodedb::check_write_pressure(
+        &engine.governor,
+        &[nodedb_mem::EngineId::Columnar],
+        "UPDATE",
+    )?;
     let mut write = ColumnarWrite::begin(engine, permit, request.collection).await?;
     let schema = write.schema().clone();
     let prepared = write.prepared();

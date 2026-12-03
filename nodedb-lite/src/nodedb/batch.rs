@@ -33,17 +33,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if vectors.is_empty() {
             return Ok(());
         }
+        self.check_pressure(
+            &[nodedb_mem::EngineId::Vector, nodedb_mem::EngineId::Crdt],
+            "batch vector insert",
+        )?;
 
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
-            if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-                return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
-                    detail:
-                        "batch vector insert rejected: memory governor is at Emergency pressure"
-                            .into(),
-                }));
-            }
-
             let index_key = VectorIndexKey::new(collection, "");
             // Every vector must fit the collection's index, loaded back if it was
             // evicted, or the batch's first vector when there is none; a refusal
@@ -292,20 +288,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(evicted)
     }
 
-    /// Check memory pressure and evict collections by the worst engine level.
+    /// Check memory pressure and evict collections by vector/global level.
     ///
     /// - Emergency (above 95%): evicts 2 collections.
     /// - Critical (85-95%): evicts 1 collection.
     /// - Warning (70-85%) and Normal: evict nothing.
     pub async fn check_and_evict(&self) -> NodeDbResult<usize> {
-        use nodedb_mem::PressureLevel;
+        use nodedb_mem::{EngineId, PressureLevel};
 
         self.update_memory_stats();
-        match self.governor.worst_engine_pressure() {
+        let pressure = self
+            .governor
+            .engine_pressure(EngineId::Vector)
+            .max(self.governor.global_pressure());
+        match pressure {
             PressureLevel::Emergency => self.evict_collections(2).await,
             PressureLevel::Critical => self.evict_collections(1).await,
-            PressureLevel::Warning => Ok(0),
-            PressureLevel::Normal => Ok(0),
+            PressureLevel::Warning | PressureLevel::Normal => Ok(0),
         }
     }
 }

@@ -112,6 +112,11 @@ pub(crate) async fn insert<S: StorageEngine>(
     if matches!(intent, ColumnarInsertIntent::Restore) {
         return Err(restore_refused(collection));
     }
+    crate::nodedb::check_write_pressure(
+        &engine.governor,
+        &[nodedb_mem::EngineId::Columnar],
+        "INSERT",
+    )?;
     let mut write = ColumnarWrite::begin(engine, permit, collection).await?;
     let first_stamp = system_from.first_of(rows.len());
     let mark = write.mark();
@@ -210,6 +215,11 @@ pub(crate) async fn update<S: StorageEngine>(
     system_from: SystemStamp<'_>,
 ) -> Result<QueryResult, LiteError> {
     let filters = decode_filters(filters_bytes, "update")?;
+    crate::nodedb::check_write_pressure(
+        &engine.governor,
+        &[nodedb_mem::EngineId::Columnar],
+        "UPDATE",
+    )?;
     let mut write = ColumnarWrite::begin(engine, permit, collection).await?;
     let col_names: Vec<String> = write
         .schema()

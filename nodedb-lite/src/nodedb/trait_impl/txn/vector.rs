@@ -73,11 +73,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             embedding,
             metadata,
         } = attach;
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::from(LiteError::Backpressure {
-                detail: "vector insert rejected: memory governor is at Emergency pressure".into(),
-            }));
-        }
+        self.check_pressure(
+            &[nodedb_mem::EngineId::Vector, nodedb_mem::EngineId::Crdt],
+            "vector insert",
+        )?;
         let engine = &self.query_engine;
         let index_key = VectorIndexKey::new(collection, field_name);
         // A vector of another width than the collection's index is refused

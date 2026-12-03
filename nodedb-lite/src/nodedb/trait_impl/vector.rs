@@ -175,11 +175,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         embedding: &[f32],
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
-        if self.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-            return Err(NodeDbError::from(crate::error::LiteError::Backpressure {
-                detail: "vector insert rejected: memory governor is at Emergency pressure".into(),
-            }));
-        }
         self.attach_vector(VectorAttach {
             collection,
             field_name: "",
@@ -295,6 +290,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Attach one vector to its row through one durable commit.
     async fn attach_vector(&self, attach: VectorAttach<'_>) -> NodeDbResult<()> {
+        self.check_pressure(
+            &[nodedb_mem::EngineId::Vector, nodedb_mem::EngineId::Crdt],
+            "vector insert",
+        )?;
         let VectorAttach {
             collection,
             field_name,

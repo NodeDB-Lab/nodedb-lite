@@ -80,11 +80,11 @@ async fn insert_edges_admitted<S: StorageEngine>(
     if edge_count == 0 {
         return Ok(Vec::new());
     }
-    if handles.governor.worst_engine_pressure() == nodedb_mem::PressureLevel::Emergency {
-        return Err(LiteError::Backpressure {
-            detail: format!("{statement} rejected: memory governor is at Emergency pressure"),
-        });
-    }
+    crate::nodedb::check_write_pressure(
+        handles.governor,
+        &[nodedb_mem::EngineId::Graph, nodedb_mem::EngineId::Crdt],
+        statement,
+    )?;
     // Inside a transaction block the edges stage until the block's COMMIT.
     if let Some(block) = handles.engine.txn_blocks.block_for(permit) {
         return super::block::stage_inserts(handles, &block, statement, groups).await;

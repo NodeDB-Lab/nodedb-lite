@@ -32,4 +32,6 @@ pub use remote_row::RemoteRow;
 pub use session::{LiteSession, Transaction, TxnStatus};
 pub use trait_impl::BatchItem;
 
-pub(crate) use core::{append_crdt_state_write, append_incremental_crdt_queue_metadata};
+pub(crate) use core::{
+    append_crdt_state_write, append_incremental_crdt_queue_metadata, check_write_pressure,
+};
