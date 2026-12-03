@@ -224,6 +224,7 @@ impl FtsCollectionManager {
         top_k: usize,
         mut cut: CutScope<'_>,
     ) -> Result<Vec<FtsResult>, LiteError> {
+        self.refuse_degraded(collection)?;
         if terms.is_empty() {
             return Ok(Vec::new());
         }

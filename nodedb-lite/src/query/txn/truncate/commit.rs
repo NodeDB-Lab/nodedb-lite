@@ -231,7 +231,15 @@ impl PreparedSourcePublication for OverlayClear {
         // Each collection's text ends even when an earlier one fails.
         let mut released: Result<(), LiteError> = Ok(());
         for collection in text {
-            let cleared = manager.end_collection_text(collection, *stamp);
+            let cleared = manager
+                .end_collection_text(collection, *stamp)
+                .and_then(|()| {
+                    if manager.is_suspended(collection) {
+                        manager.drop_collection(collection)?;
+                        manager.ensure_declaration_indices()?;
+                    }
+                    Ok(())
+                });
             released = released.and(cleared);
         }
         // The batch is durable and marked the text checkpoint incomplete, so

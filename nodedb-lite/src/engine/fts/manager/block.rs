@@ -70,6 +70,7 @@ impl FtsCollectionManager {
         let scratch;
         let index = match self.resolve(collection, field) {
             Ok(Some(index)) => index,
+            Err(e @ LiteError::FtsSearch { .. }) => return Err(e),
             // No published row holds text in this index. A staged row that
             // does reads through an empty index with the collection's analyzer.
             resolved => {

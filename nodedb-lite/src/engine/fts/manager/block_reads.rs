@@ -72,12 +72,14 @@ impl FtsCollectionManager {
             allowed,
             staged,
         } = phrase;
+        self.refuse_degraded(collection)?;
         if terms.is_empty() {
             return Ok(Vec::new());
         }
         let scratch;
         let index = match self.resolve(collection, field) {
             Ok(Some(index)) => index,
+            Err(e @ LiteError::FtsSearch { .. }) => return Err(e),
             resolved => {
                 if !self.stages_text(collection, field, staged) {
                     return resolved.map(|_| Vec::new());

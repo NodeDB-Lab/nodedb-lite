@@ -34,7 +34,7 @@ pub(crate) use block::{BlockDocuments, BlockSearch};
 pub(crate) use block_reads::BlockPhrase;
 pub(crate) use cut::CutScope;
 pub use index::whole_document_text;
-pub(crate) use prepared::{PreparedCollectionMutation, PreparedTextRow};
+pub(crate) use prepared::{PreparedCollectionMutation, PreparedTextRow, TextPreparation};
 pub(crate) use registry::resident_index;
 #[cfg(test)]
 pub(crate) use registry::test_governor;

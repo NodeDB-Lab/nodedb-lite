@@ -208,7 +208,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .fts_state
             .manager
             .lock_or_recover()
-            .prepare_collection_documents(name, &stale, stamp)?;
+            .prepare_collection_documents_degradable(name, &stale, stamp)?;
         Ok((
             vec![crate::engine::fts::checkpoint::checkpoint_incomplete_op()?],
             Some(PreparedTextPublication::new(

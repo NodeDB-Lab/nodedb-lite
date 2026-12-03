@@ -115,7 +115,7 @@ pub(crate) async fn prepare_columnar_derived_with<S: StorageEngine>(
             ctx.fts
                 .manager
                 .lock_or_recover()
-                .prepare_collection_versions(collection, &rows, true)?,
+                .prepare_collection_versions_degradable(collection, &rows, true)?,
         )
     };
     #[cfg(not(target_arch = "wasm32"))]

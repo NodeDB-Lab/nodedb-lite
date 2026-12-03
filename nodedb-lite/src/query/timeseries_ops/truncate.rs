@@ -203,17 +203,22 @@ impl PreparedSourcePublication for ClearTextOverlays {
             collection,
             end,
         } = self;
-        let cleared = {
+        let cleared = (|| {
             let mut manager = fts.manager.lock_or_recover();
             match end {
                 TruncateEnd::CloseAt(ordinal) => {
-                    manager.end_collection_text(&collection, TextStamp::transient(ordinal))
+                    manager.end_collection_text(&collection, TextStamp::transient(ordinal))?;
+                    if manager.is_suspended(&collection) {
+                        manager.drop_collection(&collection)?;
+                        manager.ensure_declaration_indices()?;
+                    }
+                    Ok(())
                 }
                 TruncateEnd::Erase => manager
                     .remove_collection_postings(&collection)
                     .and_then(|()| manager.ensure_declaration_indices()),
             }
-        };
+        })();
         let mut notes = PublishNotes::new();
         if let Err(error) = cleared {
             notes.after_gate(move || {

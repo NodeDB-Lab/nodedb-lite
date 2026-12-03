@@ -10,7 +10,7 @@
 //! - Persistent: checkpoint serialized to `Namespace::Fts` on `flush()`,
 //!   restored on `NodeDbLite::open` without re-tokenizing source documents.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -141,6 +141,11 @@ pub struct FtsCollectionManager {
     ///
     /// They refuse reads and staged writes until a rebuild replaces their indexes.
     pub(super) stale: HashSet<String>,
+    /// Collections whose FTS index was suspended due to FTS memory budget exhaustion.
+    ///
+    /// Resident postings and leases for the collection are dropped; declarations,
+    /// analyzer bindings, and fuzzy defaults remain, and outbound FTS sync still emits.
+    pub(super) suspended: BTreeMap<String, String>,
     /// Prepared statements of the open commit, not yet published or dropped.
     pub(super) staged: Vec<std::sync::Weak<super::prepared::StagedSurrogates>>,
     /// Surrogates a collection rebuild reserved, by collection, until its replacement publishes.
@@ -170,6 +175,7 @@ impl FtsCollectionManager {
             governor,
             clearing: HashMap::new(),
             stale: HashSet::new(),
+            suspended: BTreeMap::new(),
             staged: Vec::new(),
             reserved: HashMap::new(),
             orphaned: HashMap::new(),
@@ -280,6 +286,79 @@ impl FtsCollectionManager {
         self.remove_collection_postings(collection)
     }
 
+    /// Whether `collection`'s FTS index is currently suspended due to memory pressure.
+    pub fn is_suspended(&self, collection: &str) -> bool {
+        self.suspended.contains_key(collection)
+    }
+
+    /// Sorted list of collection names whose FTS index is suspended.
+    pub fn suspended_collections(&self) -> Vec<String> {
+        self.suspended.keys().cloned().collect()
+    }
+
+    /// Sorted list of collection names whose FTS index is stale.
+    pub fn stale_collections(&self) -> Vec<String> {
+        let mut stale: Vec<String> = self.stale.iter().cloned().collect();
+        stale.sort();
+        stale
+    }
+
+    /// Whether any collection has a suspended or stale FTS index.
+    pub fn has_degraded_collections(&self) -> bool {
+        !self.suspended.is_empty() || !self.stale.is_empty()
+    }
+
+    /// Drop `collection`'s resident postings and retained leases, freeing FTS budget immediately.
+    ///
+    /// Preserves declarations, analyzer bindings, and fuzzy defaults so the collection can
+    /// resume after `TRUNCATE`, declaration narrowing, or reopen under a larger budget.
+    pub(crate) fn suspend_collection(
+        &mut self,
+        collection: &str,
+        reason: impl Into<String>,
+    ) -> Result<(), LiteError> {
+        let mut candidates =
+            self.surrogates_of_indexes(|key| key_of_collection(key, collection))?;
+        if let Some(orphaned) = self.orphaned.remove(collection) {
+            candidates.extend(orphaned);
+        }
+        if let Some(reserved) = self.reserved.remove(collection) {
+            candidates.extend(reserved);
+        }
+        self.stale.remove(collection);
+        self.indices
+            .retain(|key, _| !key_of_collection(key, collection));
+        self.retained
+            .retain(|key, _| !key_of_collection(key, collection));
+        self.suspended.insert(collection.to_owned(), reason.into());
+        self.release_unheld(candidates)
+    }
+
+    /// Clear suspension state for `collection` (called on TRUNCATE or full collection rebuild).
+    pub(crate) fn clear_suspended(&mut self, collection: &str) {
+        self.suspended.remove(collection);
+    }
+
+    /// Extract outbound `(doc_id, [(field, text)])` tuples without touching local FTS indexes.
+    pub(crate) fn extract_outbound_texts(
+        &self,
+        collection: &str,
+        rows: &[(&str, Option<nodedb_types::Value>)],
+    ) -> Result<super::prepared::OutboundDocumentTexts, LiteError> {
+        let declaration = self.declaration_for(collection);
+        let mut outbound = Vec::with_capacity(rows.len());
+        for (id, body) in rows {
+            let pairs = super::prepared::outbound_pairs_for_body(
+                collection,
+                id,
+                body.as_ref(),
+                declaration,
+            )?;
+            outbound.push(((*id).to_owned(), pairs));
+        }
+        Ok(outbound)
+    }
+
     // ── Checkpoint helpers (used by core.rs flush/restore) ────────────────────
 
     /// Borrow the index map, surrogate map, and next-surrogate counter for
@@ -306,23 +385,19 @@ impl FtsCollectionManager {
         surrogate_to_id: HashMap<u32, String>,
         next_surrogate: u32,
     ) -> Result<(), LiteError> {
-        self.retained = indices
-            .iter()
-            .map(|(key, index)| {
-                (
-                    key.clone(),
-                    super::retained::RetainedIndex::restored(
-                        Arc::clone(&self.governor),
-                        key,
-                        index,
-                    ),
-                )
-            })
-            .collect();
+        let mut next_retained = HashMap::with_capacity(indices.len());
+        for (key, index) in &indices {
+            let lease =
+                super::retained::RetainedIndex::restored(Arc::clone(&self.governor), key, index)?;
+            next_retained.insert(key.clone(), lease);
+        }
+        self.retained = next_retained;
         self.indices = indices;
         self.id_to_surrogate = id_to_surrogate;
         self.surrogate_to_id = surrogate_to_id;
         self.next_surrogate = next_surrogate;
+        self.stale.clear();
+        self.suspended.clear();
         // origin_surrogate_to_doc_id is not persisted across restarts because
         // origin surrogates are only relevant for the lifetime of a sync session;
         // FtsIndexDoc frames re-register the mapping on re-sync.

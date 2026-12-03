@@ -122,6 +122,7 @@ impl FtsCollectionManager {
         self.indices.extend(indices);
         self.retained.extend(retained);
         self.stale.remove(&collection);
+        self.clear_suspended(&collection);
         self.remove_declaration_policy(&collection);
         if let Some(declaration) = &record.declaration {
             self.collection_analyzers
@@ -191,9 +192,18 @@ impl CollectionReplacement {
                 if ordinal != UNVERSIONED
                     && let Some(retained) = self.retained.get_mut(key)
                 {
-                    retained.reserve_history(Arc::clone(&self.governor), key, index, surrogate)?;
+                    retained.reserve_history(
+                        Arc::clone(&self.governor),
+                        key,
+                        index,
+                        surrogate,
+                        ordinal,
+                    )?;
                 }
                 super::versioned::retract_at(&self.collection, index, key, surrogate, ordinal)?;
+                if let Some(retained) = self.retained.get_mut(key) {
+                    retained.release_live(Arc::clone(&self.governor), key, surrogate);
+                }
             }
         }
         Ok(())
@@ -209,16 +219,28 @@ impl CollectionReplacement {
         ordinal: i64,
     ) -> Result<(), LiteError> {
         let key = index_key(&self.collection, field);
-        if text.is_empty() {
-            if let Some(index) = self.indices.get_mut(&key) {
+        let retract_only = |this: &mut Self| -> Result<(), LiteError> {
+            if let Some(index) = this.indices.get_mut(&key) {
                 if ordinal != UNVERSIONED
-                    && let Some(retained) = self.retained.get_mut(&key)
+                    && let Some(retained) = this.retained.get_mut(&key)
                 {
-                    retained.reserve_history(Arc::clone(&self.governor), &key, index, surrogate)?;
+                    retained.reserve_history(
+                        Arc::clone(&this.governor),
+                        &key,
+                        index,
+                        surrogate,
+                        ordinal,
+                    )?;
                 }
-                super::versioned::retract_at(&self.collection, index, &key, surrogate, ordinal)?;
+                super::versioned::retract_at(&this.collection, index, &key, surrogate, ordinal)?;
+                if let Some(retained) = this.retained.get_mut(&key) {
+                    retained.release_live(Arc::clone(&this.governor), &key, surrogate);
+                }
             }
-            return Ok(());
+            Ok(())
+        };
+        if text.is_empty() {
+            return retract_only(self);
         }
         self.ensure_index(field)?;
         let tokens = self
@@ -232,26 +254,39 @@ impl CollectionReplacement {
             })?
             .analyze_for_collection(0, 0, key.collection(), text)
             .map_err(|error| fts_err(&self.collection, error))?;
-        self.retained
-            .get_mut(&key)
-            .ok_or_else(|| {
+        if tokens.is_empty() {
+            return retract_only(self);
+        }
+        let prev_history = if ordinal != UNVERSIONED {
+            let index = self.indices.get(&key).ok_or_else(|| {
                 fts_err(
                     &self.collection,
-                    format!("candidate lease '{key}' is absent"),
+                    format!("candidate index '{key}' is absent"),
                 )
-            })?
-            .reserve_write(Arc::clone(&self.governor), &key, surrogate, &tokens)?;
+            })?;
+            let bytes = super::retained::history_bytes_in(&key, index, surrogate);
+            super::retained::reserve_history_bytes(Arc::clone(&self.governor), &key, bytes)?
+        } else {
+            None
+        };
+        let retained = self.retained.get_mut(&key).ok_or_else(|| {
+            fts_err(
+                &self.collection,
+                format!("candidate lease '{key}' is absent"),
+            )
+        })?;
+        retained.reserve_write(Arc::clone(&self.governor), &key, surrogate, &tokens)?;
+        retained.record_ended_token(
+            surrogate,
+            super::stamp::TextStamp::kept(ordinal),
+            prev_history,
+        );
         let index = self.indices.get_mut(&key).ok_or_else(|| {
             fts_err(
                 &self.collection,
                 format!("candidate index '{key}' is absent"),
             )
         })?;
-        if ordinal != UNVERSIONED
-            && let Some(retained) = self.retained.get_mut(&key)
-        {
-            retained.reserve_history(Arc::clone(&self.governor), &key, index, surrogate)?;
-        }
         super::versioned::retract_at(&self.collection, index, &key, surrogate, ordinal)?;
         super::versioned::index_at(&self.collection, index, &key, surrogate, &tokens, ordinal)
     }

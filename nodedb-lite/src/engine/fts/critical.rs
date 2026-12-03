@@ -210,6 +210,11 @@ impl CriticalCommits {
     /// memory or storage: source commits, text mutations, buffered KV writes,
     /// and array writes. `operation` names the refused write.
     /// A write inside a snapshot scope refuses here too.
+    /// Whether commits are currently fenced due to an unrecoverable storage error.
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.state.lock_or_recover().fence.is_some()
+    }
+
     pub(crate) fn check_writable(&self, operation: &str) -> Result<(), LiteError> {
         self.check_available()?;
         if self.state.lock_or_recover().read_only {

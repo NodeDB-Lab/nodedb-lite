@@ -40,7 +40,7 @@ impl FtsCollectionManager {
         collection: &str,
         field: &str,
     ) -> Result<Option<Resolved<'_>>, LiteError> {
-        self.refuse_stale(collection)?;
+        self.refuse_degraded(collection)?;
         let key = index_key(collection, field);
         if let Some(idx) = self.indices.get(&key) {
             return Ok(Some(Resolved { key, idx }));

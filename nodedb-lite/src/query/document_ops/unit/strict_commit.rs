@@ -265,6 +265,15 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
             sparse,
         };
         commit_overlay_clears(engine, permit, clears).await?;
+        if matches!(vectors, StrictVectorWrites::Clear) {
+            use crate::nodedb::lock_ext::LockExt;
+
+            let mut manager = engine.fts_state.manager.lock_or_recover();
+            if manager.is_suspended(collection) {
+                manager.drop_collection(collection)?;
+                manager.ensure_declaration_indices()?;
+            }
+        }
         return Ok(());
     }
     source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
@@ -393,6 +402,13 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
     }
     if let Some(sparse) = sparse {
         commit.chain_finalizer(Box::new(sparse));
+    }
+    if matches!(vectors, StrictVectorWrites::Clear) {
+        commit.chain_finalizer(Box::new(crate::query::text_index::ClearTextSuspended::new(
+            Arc::clone(&engine.fts_state),
+            collection,
+            true,
+        )));
     }
     commit.execute().await
 }

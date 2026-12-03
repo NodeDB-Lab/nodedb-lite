@@ -71,6 +71,11 @@ pub(crate) struct PreparedCollectionMutation {
     pub(super) installed: bool,
 }
 
+pub(crate) enum TextPreparation {
+    Publish(PreparedCollectionMutation),
+    Suspend { collection: String, reason: String },
+}
+
 pub(crate) struct PreparedTextRow<'a> {
     pub(crate) id: &'a str,
     pub(crate) body: Option<&'a Value>,
@@ -79,8 +84,29 @@ pub(crate) struct PreparedTextRow<'a> {
     pub(crate) geohash: Option<Option<&'a str>>,
 }
 
+pub(super) fn outbound_pairs_for_body(
+    collection: &str,
+    id: &str,
+    body: Option<&Value>,
+    declaration: Option<&crate::engine::fts::catalog::SearchDeclaration>,
+) -> Result<Vec<(String, String)>, LiteError> {
+    match body {
+        Some(Value::Object(fields)) => Ok(super::fields::selected_texts(fields, declaration)
+            .into_iter()
+            .filter(|(field, _)| !field.is_empty())
+            .map(|(field, text)| (field.to_owned(), text.to_owned()))
+            .collect()),
+        Some(_) => Err(fts_err(
+            collection,
+            format!("document '{id}' is not an object. Supply its materialized fields"),
+        )),
+        None => Ok(Vec::new()),
+    }
+}
+
 impl FtsCollectionManager {
     /// Hold text admission through preparation, storage, and publication.
+    #[cfg(test)]
     pub(crate) fn prepare_collection_documents(
         &mut self,
         collection: &str,
@@ -97,6 +123,85 @@ impl FtsCollectionManager {
             })
             .collect();
         self.prepare_collection_versions(collection, &versions, false)
+    }
+
+    /// Prepare document text mutations, degrading to collection suspension on FTS budget exhaustion.
+    pub(crate) fn prepare_collection_documents_degradable(
+        &mut self,
+        collection: &str,
+        rows: &[(&str, Option<Value>)],
+        stamp: TextStamp,
+    ) -> Result<(TextPreparation, OutboundDocumentTexts), LiteError> {
+        if let Some(reason) = self.suspended.get(collection).cloned() {
+            let outbound = self.extract_outbound_texts(collection, rows)?;
+            return Ok((
+                TextPreparation::Suspend {
+                    collection: collection.to_owned(),
+                    reason,
+                },
+                outbound,
+            ));
+        }
+        let versions: Vec<_> = rows
+            .iter()
+            .map(|(id, body)| PreparedTextRow {
+                id,
+                body: body.as_ref(),
+                stamp,
+                geohash: None,
+            })
+            .collect();
+        self.prepare_collection_versions_degradable(collection, &versions, false)
+    }
+
+    /// Prepare versioned text mutations, degrading to collection suspension on FTS budget exhaustion.
+    ///
+    /// Already-suspended collections skip local staging immediately while still validating row
+    /// shapes and returning full [`OutboundDocumentTexts`] for Origin sync.
+    pub(crate) fn prepare_collection_versions_degradable(
+        &mut self,
+        collection: &str,
+        rows: &[PreparedTextRow<'_>],
+        owns_system: bool,
+    ) -> Result<(TextPreparation, OutboundDocumentTexts), LiteError> {
+        if let Some(reason) = self.suspended.get(collection).cloned() {
+            let outbound = self.extract_outbound_version_texts(collection, rows)?;
+            return Ok((
+                TextPreparation::Suspend {
+                    collection: collection.to_owned(),
+                    reason,
+                },
+                outbound,
+            ));
+        }
+        match self.prepare_collection_versions(collection, rows, owns_system) {
+            Ok((prepared, outbound)) => Ok((TextPreparation::Publish(prepared), outbound)),
+            Err(LiteError::Backpressure { detail }) => {
+                let outbound = self.extract_outbound_version_texts(collection, rows)?;
+                Ok((
+                    TextPreparation::Suspend {
+                        collection: collection.to_owned(),
+                        reason: detail,
+                    },
+                    outbound,
+                ))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn extract_outbound_version_texts(
+        &self,
+        collection: &str,
+        rows: &[PreparedTextRow<'_>],
+    ) -> Result<OutboundDocumentTexts, LiteError> {
+        let declaration = self.declaration_for(collection);
+        let mut outbound = Vec::with_capacity(rows.len());
+        for version in rows {
+            let pairs = outbound_pairs_for_body(collection, version.id, version.body, declaration)?;
+            outbound.push((version.id.to_owned(), pairs));
+        }
+        Ok(outbound)
     }
 
     /// Stage `rows` of `collection` in order.
@@ -180,9 +285,12 @@ impl FtsCollectionManager {
         Ok(pending)
     }
 
-    fn install_mutation(&mut self, prepared: &mut PreparedCollectionMutation) {
+    fn install_mutation(
+        &mut self,
+        prepared: &mut PreparedCollectionMutation,
+    ) -> Result<(), LiteError> {
         if prepared.installed {
-            return;
+            return Ok(());
         }
         for (id, &surrogate) in &prepared.surrogates.forward {
             self.id_to_surrogate.insert(id.clone(), surrogate);
@@ -194,14 +302,16 @@ impl FtsCollectionManager {
         }
         for (key, growth) in prepared.growth.drain() {
             match self.retained.get_mut(&key) {
-                Some(lease) => lease.absorb(growth),
+                Some(lease) => lease.absorb(growth, Arc::clone(&self.governor), &key)?,
                 None => {
-                    self.retained
-                        .insert(key, RetainedIndex::from_growth(growth));
+                    let lease =
+                        RetainedIndex::from_growth(growth, Arc::clone(&self.governor), &key)?;
+                    self.retained.insert(key, lease);
                 }
             }
         }
         prepared.installed = true;
+        Ok(())
     }
 
     /// Apply up to `chunk_size` non-purge steps of `prepared` in place.
@@ -217,7 +327,10 @@ impl FtsCollectionManager {
         if chunk_size == 0 || self.is_clearing(&prepared.collection) {
             return Ok(false);
         }
-        self.install_mutation(prepared);
+        if let Err(error) = self.install_mutation(prepared) {
+            self.stale.insert(prepared.collection.clone());
+            return Err(error);
+        }
         for _ in 0..chunk_size {
             let Some(step) = prepared.steps.pop_front() else {
                 break;
@@ -243,7 +356,10 @@ impl FtsCollectionManager {
         &mut self,
         mut prepared: PreparedCollectionMutation,
     ) -> Result<(), LiteError> {
-        self.install_mutation(&mut prepared);
+        if let Err(error) = self.install_mutation(&mut prepared) {
+            self.stale.insert(prepared.collection.clone());
+            return Err(error);
+        }
         let PreparedCollectionMutation {
             collection,
             surrogates,
@@ -290,7 +406,11 @@ impl FtsCollectionManager {
         })?;
         match &step.change {
             StepChange::Purge => {
-                super::versioned::purge_at(collection, index, &step.key, step.surrogate)
+                super::versioned::purge_at(collection, index, &step.key, step.surrogate)?;
+                if let Some(lease) = self.retained.get_mut(&step.key) {
+                    lease.purge_surrogate(Arc::clone(&self.governor), &step.key, step.surrogate);
+                }
+                Ok(())
             }
             StepChange::Write { tokens, ordinal } => {
                 super::versioned::retract_at(
@@ -324,5 +444,24 @@ impl FtsCollectionManager {
             });
         }
         Ok(())
+    }
+
+    /// Refuse `collection` while its text index is suspended due to memory pressure.
+    pub(super) fn refuse_suspended(&self, collection: &str) -> Result<(), LiteError> {
+        if let Some(reason) = self.suspended.get(collection) {
+            return Err(LiteError::FtsSearch {
+                collection: collection.to_owned(),
+                detail: format!(
+                    "full-text search on '{collection}' is suspended due to FTS memory pressure ({reason}). Increase memory_budget_bytes, narrow indexed fields with CREATE SEARCH INDEX, or TRUNCATE the collection"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuse `collection` when its live text index is either stale or suspended.
+    pub(super) fn refuse_degraded(&self, collection: &str) -> Result<(), LiteError> {
+        self.refuse_stale(collection)?;
+        self.refuse_suspended(collection)
     }
 }

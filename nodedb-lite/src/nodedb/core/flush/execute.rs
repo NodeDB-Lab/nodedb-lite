@@ -267,12 +267,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
             q.flush_staging().await.map_err(NodeDbError::from)?;
         }
 
-        if self.fts_state.checkpoint_trusted() {
-            let revisions = self
-                .fts_state
-                .manager
-                .lock_or_recover()
-                .declaration_revisions();
+        let trusted_revisions = self
+            .fts_state
+            .checkpoint_trusted()
+            .then(|| {
+                let manager = self.fts_state.manager.lock_or_recover();
+                (!manager.has_degraded_collections()).then(|| manager.declaration_revisions())
+            })
+            .flatten();
+        if let Some(revisions) = trusted_revisions {
             crate::engine::fts::checkpoint::persist_checkpoint_complete(
                 self.storage.as_ref(),
                 &revisions,
