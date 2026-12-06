@@ -1,6 +1,6 @@
 # NodeDB-Lite
 
-NodeDB-Lite is a fully capable embedded database for edge devices — phones, tablets, browsers, and desktops. It runs all seven engines in-process with sub-millisecond reads, no server required. Offline-first with CRDT sync to Origin when connectivity returns.
+NodeDB-Lite is an embedded database for edge devices — phones, tablets, browsers, and desktops. It runs vector, graph, document (schemaless and strict), full-text, columnar, timeseries, spatial, key-value, and array engines in-process with sub-millisecond reads, no server required. It works offline-first with CRDT sync to Origin when connectivity returns.
 
 ## When to Use
 
@@ -15,7 +15,7 @@ NodeDB-Lite is a fully capable embedded database for edge devices — phones, ta
 | Platform                                  | Backend                   | Binary Size                                                        |
 | ----------------------------------------- | ------------------------- | ------------------------------------------------------------------ |
 | Linux, macOS, Windows                     | pagedb (file-backed)        | Native                                                             |
-| iOS _(in progress — not in 0.1.0)_ | pagedb + C FFI (cbindgen)   | Native _(requires macOS build environment — not yet built/tested)_ |
+| iOS _(in progress — not in 0.2.0)_ | pagedb + C FFI (cbindgen)   | Native _(requires macOS build environment — not yet built or tested)_ |
 | Android                                   | pagedb + C FFI + Kotlin/JNI | Native                                                             |
 | Browser (WASM)                            | pagedb (in-memory + OPFS)   | ~4.5 MB                                                            |
 
@@ -23,7 +23,7 @@ For the full release posture of each surface and engine, see [lite-support-matri
 
 ## Key Features
 
-- **All engines locally** — Vector search, graph traversal, document CRUD, full-text search, timeseries, spatial, KV — all in-process, no network
+- **All engines locally** — Vector search, graph traversal, document CRUD, full-text search, columnar, timeseries, spatial, KV, and ND array run in-process without a network.
 - **Sub-millisecond reads** — Hot data lives in memory indexes (HNSW, CSR, Loro)
 - **CRDT sync** — CRDT document writes produce deltas. Deltas sync to Origin over WebSocket when online. Multiple devices converge regardless of operation order.
 - **Shape subscriptions** — Control what data each device holds: `WHERE user_id = $me`, not the entire database
@@ -34,7 +34,7 @@ For the full release posture of each surface and engine, see [lite-support-matri
 
 ## Same API, Any Runtime
 
-The `NodeDb` trait is identical across Lite and Origin. Application code doesn't change for the operations both implementations expose; Origin offers more (full SQL, Array DDL/DML, quantized vector storage, distributed search). See the support matrix for the Lite-side surface.
+The `NodeDb` trait is identical across Lite and Origin. Application code does not change for operations both runtimes expose. Origin adds distributed SQL execution, on-disk quantized vector storage, distributed search, and cluster graph supersteps. See the support matrix for the Lite-side surface.
 
 ```rust
 // Works with both NodeDbLite (in-process) and NodeDbRemote (over network)

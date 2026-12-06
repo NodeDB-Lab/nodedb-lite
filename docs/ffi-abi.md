@@ -38,7 +38,7 @@ number, so an equal value means every symbol you know still has the shape you
 built against. A different value means at least one of them does not, and
 which one is not encoded in the integer.
 
-`nodedb_version()` returns a display string such as `0.1.0+a26ffcd` — use it in
+`nodedb_version()` returns a display string such as `0.2.0+a26ffcd` — use it in
 logs and bug reports. Do not parse it for compatibility decisions.
 
 ## Knowing what changed between releases

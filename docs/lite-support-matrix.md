@@ -1,6 +1,6 @@
-# NodeDB Lite 0.1.0 Support Matrix
+# NodeDB Lite 0.2.0 Support Matrix
 
-What ships in `0.1.0` — bindings, engines, SQL surface, and Lite-to-Origin
+What Lite supports for `0.2.0` — bindings, engines, SQL surface, and Lite-to-Origin
 sync, with file and test evidence pinned to the current tree.
 
 ---
@@ -15,7 +15,7 @@ sync, with file and test evidence pinned to the current tree.
 | npm `@nodedb-lab/nodedb-lite`              | Published from the WASM crate on tag release (`release.yml` → `publish-npm`)      |
 | Android JNI                    | Rust cross-compiles for `aarch64-linux-android`; no automated Android packaging gate yet |
 
-iOS bindings require a macOS build environment and are not part of `0.1.0`.
+iOS bindings require a macOS build environment and are not part of `0.2.0`.
 See `docs/lite.md` for the current iOS status.
 
 ---
@@ -41,32 +41,32 @@ PQ, RaBitQ, Binary, BBQ, Ternary or OPQ. Lite keeps every vector as FP32 in
 memory and on disk, so quantization does not reduce memory. Distributed
 vector search is an Origin feature that Lite does not implement.
 HTAP materialized-view routing on top of the columnar engine is not
-exercised by the 0.1.0 gate tests.
+exercised by the `0.2.0` gate tests.
 
 ---
 
 ## SQL
 
-SQL parses via `nodedb-sql` and executes against the local engines through
-the same planner Origin uses. The `SqlPlan` variants executed in 0.1.0:
+SQL parses through `nodedb-sql` and executes locally across the embedded engines. Supported `SqlPlan` variants in `LiteVisitor`:
 
-- `ConstantResult`
-- `Scan` — schemaless, strict, columnar, timeseries (full row scan; no WHERE pushdown beyond id)
-- `PointGet` — single-key lookup
-- `Insert` — with duplicate-key check
-- `Upsert` — maps to the CRDT upsert path
-- `Update` — literal-value assignments by key list
-- `Delete` — by key list
-- `Truncate`
+| Family | Executed `SqlPlan` variants |
+| --- | --- |
+| Point & scan reads | `ConstantResult`, `Scan`, `PointGet`, `DocumentIndexLookup`, `RangeScan`, `SpatialScan`, `TimeseriesScan` |
+| Search reads | `VectorSearch`, `TextSearch`, `MultiVectorSearch`, `SparseSearch`, `HybridSearch`, `HybridSearchTriple` |
+| Joins, CTEs & recursion | `Join`, `Aggregate`, `Union`, `Intersect`, `Except`, `Cte`, `Subquery`, `RecursiveScan`, `RecursiveValue`, `LateralTopK`, `LateralLoop` |
+| Document, columnar & KV DML | `Insert`, `InsertSelect`, `Upsert`, `Update`, `UpdateFrom`, `Delete`, `Merge`, `Truncate`, `TimeseriesIngest`, `KvInsert` |
+| Vector-primary DML | `VectorPrimaryInsert`, `VectorPrimaryDelete`, `VectorPrimaryUpdate`, `VectorPrimaryTruncate` |
+| Indexes & Array SQL | `CreateIndex`, `DropIndex`, `CreateArray`, `DropArray`, `AlterArray`, `InsertArray`, `DeleteArray`, `ArraySlice`, `ArrayAgg`, `ArrayElementwise`, `ArrayFlush`, `ArrayCompact` |
 
-The regression gate is `tests/sql_matrix.rs`.
+The regression gates are `tests/sql_matrix.rs` and `tests/sql_parity.rs`.
 
-`SqlPlan` variants that the parser accepts but Lite does not execute
-return `LiteError::Unsupported`. They are listed in the per-variant
-matrix and include all Array DDL/DML variants, JOIN, aggregates, CTEs,
-recursive queries, hybrid / multivec / spatial search variants, and the
-specialized `TimeseriesScan` / `TimeseriesIngest` / `VectorSearch` /
-`TextSearch` plans. Run those queries against Origin directly.
+Documented local SQL limits return a query, parse, or `LiteError::Unsupported` error:
+
+- **SQL `MATCH` pattern syntax:** rejected at parse time (use `NodeDbGraph` or physical `GraphOp::Match`).
+- **Partial `WHERE` indexes:** `CREATE INDEX ... WHERE` is refused.
+- **Nested temporal cutoffs:** temporal qualifiers apply per statement. Independent cutoffs inside CTEs or subqueries are unsupported.
+- **Multi-row `UPSERT`:** single-row document or columnar `UPSERT` is supported. Multi-row `UPSERT` returns `LiteError::Unsupported`.
+- **Cluster-only physical plans:** `ClusterArrayOp` and distributed Calvin graph operations (`MatchContinuation`, `MatchVarLenResume`, `BspSuperstep`, `WccSuperstep`) return `LiteError::Unsupported`.
 
 ---
 
@@ -98,9 +98,8 @@ vector-clock encoding, frame catalogue) will land in `docs/` before 1.0.
 
 ## Notes on Origin parity
 
-Lite is the embedded surface of NodeDB. Where Origin offers more — quantized
-vector storage, distributed vector search, full SQL parity including JOIN
-and aggregates, Array DDL/DML, OGC `SpatialScan` over arbitrary shapes,
-or KV breadth like sorted-range with secondary predicates — Lite expects
-applications to issue those queries against Origin directly via the
-remote `NodeDb` client.
+Lite is the embedded surface of NodeDB. Where Origin offers distributed or
+cluster-wide capability — on-disk quantized vector storage, distributed vector search,
+cluster array execution, distributed graph BSP/pattern continuation, or
+distributed multi-node transactions — issue those workloads against Origin
+through the remote `NodeDb` client.
