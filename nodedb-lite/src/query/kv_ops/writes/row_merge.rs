@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 
-use nodedb_physical::physical_plan::TransferAmount;
+use nodedb_crs::CrsContext;
+use nodedb_physical::physical_plan::{TransferAmount, UpdateValue};
 use nodedb_query::msgpack_scan::KvBodyShape;
 use nodedb_types::value::Value;
 use rust_decimal::Decimal;
@@ -40,22 +41,51 @@ fn typed_columns(
 
 /// Merge `updates` into `current` (an absent key starts from no columns)
 /// and encode the merged row.
+///
+/// Each update is either a `Literal` MessagePack payload (empty sets `NULL`)
+/// or an `Expr` evaluated against the pre-update row snapshot (including
+/// `key` when absent).
 pub(crate) fn merge_field_updates(
     collection: &str,
+    key: &[u8],
     current: Option<&[u8]>,
-    updates: &[(String, Vec<u8>)],
+    updates: &[(String, UpdateValue)],
+    crs: &CrsContext<'_>,
 ) -> Result<Vec<u8>, LiteError> {
     let (mut row, shape) = match current {
         None => (HashMap::new(), KvBodyShape::Map),
         Some(body) => typed_columns(collection, body, "key")?,
     };
-    for (field, bytes) in updates {
-        let value = if bytes.is_empty() {
-            Value::Null
-        } else {
-            nodedb_types::value_from_msgpack(bytes).map_err(|e| LiteError::Serialization {
-                detail: format!("field set '{field}': msgpack decode: {e}"),
-            })?
+    let snapshot = updates
+        .iter()
+        .any(|(_, v)| matches!(v, UpdateValue::Expr(_)))
+        .then(|| {
+            let mut snap = row.clone();
+            snap.entry("key".to_string())
+                .or_insert_with(|| Value::String(String::from_utf8_lossy(key).into_owned()));
+            Value::Object(snap)
+        });
+    for (field, update_val) in updates {
+        let value = match update_val {
+            UpdateValue::Literal(bytes) => {
+                if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    nodedb_types::value_from_msgpack(bytes).map_err(|e| {
+                        LiteError::Serialization {
+                            detail: format!("field set '{field}': msgpack decode: {e}"),
+                        }
+                    })?
+                }
+            }
+            UpdateValue::Expr(expr) => {
+                let Some(snap) = snapshot.as_ref() else {
+                    return Err(LiteError::Internal {
+                        detail: format!("field set '{field}': missing expression snapshot"),
+                    });
+                };
+                expr.eval(snap, crs)?
+            }
         };
         row.insert(field.clone(), value);
     }
@@ -240,8 +270,12 @@ mod tests {
     use super::*;
     use crate::query::kv_ops::body::{decode_kv_map, encode_kv_map};
 
-    fn int(v: i64) -> Vec<u8> {
-        nodedb_types::value_to_msgpack(&Value::Integer(v)).expect("encode")
+    fn int(v: i64) -> UpdateValue {
+        UpdateValue::Literal(nodedb_types::value_to_msgpack(&Value::Integer(v)).expect("encode"))
+    }
+
+    fn crs() -> CrsContext<'static> {
+        CrsContext::builtin_only()
     }
 
     fn row(fields: &[(&str, i64)]) -> Vec<u8> {
@@ -264,8 +298,14 @@ mod tests {
 
     #[test]
     fn a_field_set_merges_into_a_typed_row() {
-        let merged = merge_field_updates("c", Some(&row(&[("a", 1)])), &[("b".into(), int(2))])
-            .expect("merge");
+        let merged = merge_field_updates(
+            "c",
+            b"k1",
+            Some(&row(&[("a", 1)])),
+            &[("b".into(), int(2))],
+            &crs(),
+        )
+        .expect("merge");
         assert_eq!(column(&merged, "a"), Some(Value::Integer(1)));
         assert_eq!(column(&merged, "b"), Some(Value::Integer(2)));
     }
@@ -273,7 +313,7 @@ mod tests {
     #[test]
     fn a_field_set_on_a_raw_body_is_a_type_mismatch() {
         for body in [b"first".as_slice(), b"1".as_slice()] {
-            let err = merge_field_updates("c", Some(body), &[("f".into(), int(1))])
+            let err = merge_field_updates("c", b"k1", Some(body), &[("f".into(), int(1))], &crs())
                 .expect_err("a raw body is not a hash");
             assert!(matches!(err, LiteError::TypeMismatch { .. }), "{err:?}");
         }
@@ -281,8 +321,49 @@ mod tests {
 
     #[test]
     fn empty_update_bytes_set_null() {
-        let merged = merge_field_updates("c", None, &[("f".into(), Vec::new())]).expect("merge");
+        let merged = merge_field_updates(
+            "c",
+            b"k1",
+            None,
+            &[("f".into(), UpdateValue::Literal(Vec::new()))],
+            &crs(),
+        )
+        .expect("merge");
         assert_eq!(column(&merged, "f"), Some(Value::Null));
+    }
+
+    #[test]
+    fn field_set_expressions_read_pre_image_and_key() {
+        use nodedb_query::expr::types::{BinaryOp, SqlExpr};
+        let updates = vec![
+            ("a".into(), UpdateValue::Expr(SqlExpr::Column("b".into()))),
+            (
+                "b".into(),
+                UpdateValue::Expr(SqlExpr::BinaryOp {
+                    left: Box::new(SqlExpr::Column("a".into())),
+                    op: BinaryOp::Add,
+                    right: Box::new(SqlExpr::Literal(Value::Integer(10))),
+                }),
+            ),
+            (
+                "key_copy".into(),
+                UpdateValue::Expr(SqlExpr::Column("key".into())),
+            ),
+        ];
+        let merged = merge_field_updates(
+            "c",
+            b"row-9",
+            Some(&row(&[("a", 1), ("b", 2)])),
+            &updates,
+            &crs(),
+        )
+        .expect("merge");
+        assert_eq!(column(&merged, "a"), Some(Value::Integer(2)));
+        assert_eq!(column(&merged, "b"), Some(Value::Integer(11)));
+        assert_eq!(
+            column(&merged, "key_copy"),
+            Some(Value::String("row-9".into()))
+        );
     }
 
     fn float(amount: f64) -> TransferAmount {

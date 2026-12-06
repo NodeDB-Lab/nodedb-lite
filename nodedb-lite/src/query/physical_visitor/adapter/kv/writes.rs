@@ -377,7 +377,7 @@ pub(super) fn get_set<'a, S: StorageEngine + 'a>(
 pub(super) struct FieldSetArgs<'a> {
     pub collection: &'a QualifiedCollection,
     pub key: &'a [u8],
-    pub updates: &'a [(String, Vec<u8>)],
+    pub updates: &'a [(String, UpdateValue)],
     /// SQL `UPDATE` semantics: an absent key writes nothing and counts 0.
     pub if_present: bool,
     pub rls_write_check: &'a RlsWriteCheck,

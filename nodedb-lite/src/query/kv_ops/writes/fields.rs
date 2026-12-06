@@ -2,7 +2,7 @@
 //! Field-level and cross-key writes for the KV engine: field_set, transfer,
 //! transfer_item.
 
-use nodedb_physical::physical_plan::TransferAmount;
+use nodedb_physical::physical_plan::{TransferAmount, UpdateValue};
 use nodedb_types::Namespace;
 use nodedb_types::result::QueryResult;
 
@@ -16,7 +16,8 @@ use super::row_merge::{TransferRows, compute_transfer, merge_field_updates};
 /// FieldSet: read-modify-write on named fields of a typed row.
 ///
 /// The merge follows Origin's field-set rules: a raw single-`value` body is
-/// a `TypeMismatch`, and update values are standard MessagePack.
+/// a `TypeMismatch`; literal updates carry standard MessagePack bytes and
+/// expression updates evaluate against the pre-update row snapshot.
 ///
 /// `if_present` is the SQL `UPDATE` contract: an absent or expired key is
 /// `UPDATE 0` and no row is created. `false` is the RESP hash-set contract,
@@ -25,7 +26,7 @@ pub async fn kv_field_set<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     key: &[u8],
-    field_updates: &[(String, Vec<u8>)],
+    field_updates: &[(String, UpdateValue)],
     if_present: bool,
 ) -> Result<QueryResult, LiteError> {
     crate::query::kv_ops::source::ordered(engine, async {
@@ -63,8 +64,10 @@ pub async fn kv_field_set<S: StorageEngine>(
         let old_deadline = live.as_ref().map_or(0, |(deadline, _)| *deadline);
         let new_user_bytes = merge_field_updates(
             collection,
+            key,
             live.as_ref().map(|(_, body)| body.as_slice()),
             field_updates,
+            &engine.crs_context(),
         )?;
         let encoded = encode_value(old_deadline, &new_user_bytes);
         crate::query::kv_ops::source::commit_engine(
@@ -248,10 +251,10 @@ mod tests {
     use crate::query::engine::test_engine;
     use crate::query::kv_ops::reads::kv_get;
 
-    fn update(field: &str, value: i64) -> (String, Vec<u8>) {
+    fn update(field: &str, value: i64) -> (String, UpdateValue) {
         let bytes = nodedb_types::value_to_msgpack(&nodedb_types::value::Value::Integer(value))
             .expect("encode field");
-        (field.to_string(), bytes)
+        (field.to_string(), UpdateValue::Literal(bytes))
     }
 
     #[tokio::test]

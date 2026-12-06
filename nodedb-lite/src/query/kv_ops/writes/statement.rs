@@ -13,7 +13,7 @@ use crate::query::kv_ops::{
 };
 use crate::query::txn::kv::StagedState;
 use crate::storage::engine::{StorageEngine, WriteOp};
-use nodedb_physical::physical_plan::KvBatchIntent;
+use nodedb_physical::physical_plan::{KvBatchIntent, UpdateValue};
 use nodedb_sql::types::filter::Filter;
 use nodedb_types::{Namespace, Value, result::QueryResult};
 use std::collections::HashMap;
@@ -276,7 +276,7 @@ pub(crate) async fn modify<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     targets: Targets,
-    updates: Option<&[(String, Vec<u8>)]>,
+    updates: Option<&[(String, UpdateValue)]>,
     if_present: bool,
     options: DocumentWriteOptions<'_>,
 ) -> Result<QueryResult, LiteError> {
@@ -324,8 +324,10 @@ pub(crate) async fn modify<S: StorageEngine>(
                     let expiry = current.as_ref().map_or(0, |(expiry, _)| *expiry);
                     let body = super::row_merge::merge_field_updates(
                         collection,
+                        &key,
                         current.as_ref().map(|(_, body)| body.as_slice()),
                         updates,
+                        &crs,
                     )?;
                     (
                         Value::Object(kv_read_row(&key, &body)?),
