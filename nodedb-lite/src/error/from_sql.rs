@@ -77,10 +77,15 @@ impl From<SqlError> for LiteError {
             SqlError::InvalidFromReference { table } => Self::InvalidFromReference { table },
             // A column no relation in scope has. `42703`.
             SqlError::UnknownColumn { column, .. } => Self::UndefinedColumn { column },
-            // Two typed operands with no comparison operator between them.
-            // `42883`, as PostgreSQL gives it.
-            operator @ SqlError::UndefinedOperator { .. } => Self::UndefinedOperator {
+            // Two typed operands with no comparison operator between them, or a
+            // function call with incompatible argument types. `42883`.
+            operator @ (SqlError::UndefinedOperator { .. }
+            | SqlError::UndefinedFunctionSignature { .. }) => Self::UndefinedOperator {
                 detail: operator.to_string(),
+            },
+            // A write attempted inside a read-only transaction. `25006`.
+            SqlError::ReadOnlyTransaction { statement } => Self::ReadOnly {
+                operation: statement,
             },
             retry @ SqlError::RetryableSchemaChanged { .. } => Self::RetryableRefusal {
                 detail: retry.to_string(),
