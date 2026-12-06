@@ -248,6 +248,7 @@ fn failing_plan() -> PhysicalPlan {
         src_id: String::new(),
         label: "LINK".into(),
         dst_id: "c".into(),
+        edge_id: String::new(),
         properties: Vec::new(),
         src_surrogate: Surrogate::ZERO,
         dst_surrogate: Surrogate::ZERO,

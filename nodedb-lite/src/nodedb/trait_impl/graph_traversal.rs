@@ -231,6 +231,7 @@ mod tests {
                     src_id: "a",
                     label: "LINK",
                     dst_id: dst,
+                    edge_id: "",
                     properties: &properties,
                     valid_from_ms: None,
                     valid_until_ms: None,
@@ -304,5 +305,60 @@ mod tests {
             .unwrap();
         assert_eq!(filtered.edges.len(), 1);
         assert_eq!(filtered.edges[0].to.as_str(), "b");
+    }
+
+    #[tokio::test]
+    async fn parallel_edges_insert_traverse_and_delete_independently() {
+        let db = NodeDbLite::open(PagedbStorageMem::open_in_memory().await.unwrap())
+            .await
+            .unwrap();
+        let e1 = db
+            .graph_insert_edge_with_id(
+                "graph",
+                &node("a"),
+                &node("b"),
+                "LINK",
+                "e1",
+                Some(props(6)),
+            )
+            .await
+            .unwrap();
+        let e2 = db
+            .graph_insert_edge_with_id(
+                "graph",
+                &node("a"),
+                &node("b"),
+                "LINK",
+                "e2",
+                Some(props(9)),
+            )
+            .await
+            .unwrap();
+        assert_ne!(e1, e2);
+
+        let all = db
+            .graph_traverse("graph", &node("a"), 1, Direction::Out, None)
+            .await
+            .unwrap();
+        assert_eq!(all.edges.len(), 2);
+
+        let filter = score_filter();
+        let high = db
+            .graph_traverse("graph", &node("a"), 1, Direction::Out, Some(&filter))
+            .await
+            .unwrap();
+        assert_eq!(high.edges.len(), 2);
+
+        db.graph_delete_edge("graph", &e1).await.unwrap();
+        let remaining = db
+            .graph_traverse("graph", &node("a"), 1, Direction::Out, None)
+            .await
+            .unwrap();
+        assert_eq!(remaining.edges.len(), 1);
+        assert_eq!(remaining.edges[0].id, e2);
+        assert_eq!(
+            remaining.edges[0].properties.get("score"),
+            Some(&Value::Integer(9))
+        );
     }
 }

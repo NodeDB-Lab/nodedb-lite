@@ -39,7 +39,10 @@ fn key(src: &str, dst: &str, label: &str) -> String {
 #[test]
 fn a_history_edge_key_parses_as_an_edge_id() {
     let parsed = parse_history_edge_key("social", &key("carol", "dave", "LIKES")).unwrap();
-    assert_eq!(parsed, ("carol".into(), "dave".into(), "LIKES".into()));
+    assert_eq!(
+        parsed,
+        ("carol".into(), "dave".into(), "LIKES".into(), String::new())
+    );
     assert!(matches!(
         parse_history_edge_key("social", "alice->bob:KNOWS"),
         Err(LiteError::Corrupted { .. })

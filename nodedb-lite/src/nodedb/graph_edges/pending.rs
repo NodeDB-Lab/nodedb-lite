@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use nodedb_mem::{ReservationToken, ScopedMemory};
 
 use crate::engine::fts::FtsState;
-use crate::engine::graph::csr_unit::{CsrPass, StagedPass, check_csr_growth};
+use crate::engine::graph::csr_unit::{CsrEdge, CsrPass, StagedPass, check_csr_growth};
 use crate::engine::graph::index::CsrIndex;
 use crate::engine::graph::node_labels::{MAX_NODE_LABEL_NAMES, NodeLabelRows};
 use crate::engine::graph::published::{CsrMap, CsrPublished, cow_csr_mut_replaced, with_csr_write};
@@ -68,10 +68,14 @@ impl PendingPasses {
     pub(super) fn stage(
         &mut self,
         collection: &str,
-        edges: &[(&str, &str, &str)],
+        edges: Vec<CsrEdge>,
         pass: CsrPass,
     ) -> Result<(), LiteError> {
-        self.stage_pass(StagedPass::owned(collection, edges, pass))
+        self.stage_pass(StagedPass {
+            collection: collection.to_owned(),
+            edges,
+            pass,
+        })
     }
 
     /// Stage `staged`, as [`Self::stage`] does.
@@ -79,17 +83,17 @@ impl PendingPasses {
         if staged.edges.is_empty() {
             return Ok(());
         }
-        let bytes =
-            staged
-                .edges
-                .iter()
-                .fold(staged.collection.len(), |bytes, (src, label, dst)| {
-                    bytes
-                        .saturating_add(src.len())
-                        .saturating_add(label.len())
-                        .saturating_add(dst.len())
-                        .saturating_add(std::mem::size_of::<(String, String, String)>())
-                });
+        let bytes = staged
+            .edges
+            .iter()
+            .fold(staged.collection.len(), |bytes, edge| {
+                bytes
+                    .saturating_add(edge.src.len())
+                    .saturating_add(edge.label.len())
+                    .saturating_add(edge.dst.len())
+                    .saturating_add(edge.edge_id.len())
+                    .saturating_add(std::mem::size_of::<CsrEdge>())
+            });
         let reservation = self.memory.reserve(bytes).map_err(|error| LiteError::Backpressure {
             detail: format!("staging graph edge identifiers needs {bytes} bytes: {error}. Increase the graph memory budget"),
         })?;

@@ -27,17 +27,41 @@ pub(crate) fn edge_crdt_collection(collection: &str) -> String {
     format!("{EDGE_CRDT_PREFIX}{collection}")
 }
 
-/// The `EdgeId` of a `(from, to, edge_type)` insert.
-///
-/// An edge is identified by `(from, to, edge_type)` alone, as on Origin. A
-/// second insert with the same triple writes a new version of the same edge
-/// and replaces its properties. It never adds a parallel edge. So `seq` is
-/// always `0`, and the single-edge and batch paths both use
-/// `EdgeId::try_first`.
+/// The `EdgeId` of a `(from, to, edge_type, "")` simple insert.
 pub(crate) fn edge_id_for(from: &NodeId, to: &NodeId, edge_type: &str) -> NodeDbResult<EdgeId> {
-    EdgeId::try_first(from.clone(), to.clone(), edge_type).map_err(|e| {
-        NodeDbError::storage(format!("edge_store: invalid edge label '{edge_type}': {e}"))
+    edge_id_with_id(from, to, edge_type, "")
+}
+
+/// The `EdgeId` of a `(from, to, edge_type, edge_id)` insert.
+///
+/// An edge is identified by `(from, to, edge_type, edge_id)`, as on Origin.
+/// When `edge_id` is empty (`""`), re-inserting the same triple updates that
+/// edge in place; distinct non-empty `edge_id` values create parallel edges.
+pub(crate) fn edge_id_with_id(
+    from: &NodeId,
+    to: &NodeId,
+    edge_type: &str,
+    edge_id: &str,
+) -> NodeDbResult<EdgeId> {
+    EdgeId::try_with_id(from.clone(), to.clone(), edge_type, edge_id).map_err(|e| {
+        if edge_id.is_empty() {
+            NodeDbError::storage(format!("edge_store: invalid edge label '{edge_type}': {e}"))
+        } else {
+            NodeDbError::storage(format!(
+                "edge_store: invalid edge '{edge_id}' with label '{edge_type}': {e}"
+            ))
+        }
     })
+}
+
+/// Numeric weight carried by `properties["weight"]`, or `1.0` when absent or
+/// non-numeric.
+pub(crate) fn edge_weight_of(properties: &Option<Document>) -> f64 {
+    properties
+        .as_ref()
+        .and_then(|doc| doc.fields.get("weight"))
+        .and_then(nodedb_graph::property_weight)
+        .unwrap_or(1.0)
 }
 
 /// Build the CRDT field list for an edge row: `src`, `dst`, `label`, plus

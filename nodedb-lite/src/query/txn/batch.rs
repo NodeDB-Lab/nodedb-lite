@@ -240,6 +240,7 @@ mod tests {
             src_id: src.into(),
             label: "LINK".into(),
             dst_id: dst.into(),
+            edge_id: String::new(),
             properties: Vec::new(),
             src_surrogate: Surrogate::ZERO,
             dst_surrogate: Surrogate::ZERO,

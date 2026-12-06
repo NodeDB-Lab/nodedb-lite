@@ -49,6 +49,19 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
             .await
     }
 
+    async fn graph_insert_edge_with_id(
+        &self,
+        collection: &str,
+        from: &NodeId,
+        to: &NodeId,
+        edge_type: &str,
+        edge_id: &str,
+        properties: Option<Document>,
+    ) -> NodeDbResult<EdgeId> {
+        self.graph_insert_edge_with_id_impl(collection, from, to, edge_type, edge_id, properties)
+            .await
+    }
+
     async fn graph_delete_edge(&self, collection: &str, edge_id: &EdgeId) -> NodeDbResult<()> {
         self.graph_delete_edge_impl(collection, edge_id).await
     }
@@ -101,6 +114,7 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
                 from: &e.src,
                 to: &e.dst,
                 label: e.label.as_str(),
+                edge_id: e.edge_id.as_str(),
                 properties: (!e.properties.is_empty()).then(|| {
                     let mut doc = Document::new("");
                     for (key, value) in &e.properties {

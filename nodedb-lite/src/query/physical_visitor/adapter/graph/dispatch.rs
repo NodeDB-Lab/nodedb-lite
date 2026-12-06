@@ -51,6 +51,7 @@ pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             src_id,
             label,
             dst_id,
+            edge_id,
             properties,
             src_surrogate: _,
             dst_surrogate: _,
@@ -64,6 +65,7 @@ pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
                 src_id,
                 label,
                 dst_id,
+                edge_id,
                 properties,
                 valid_from_ms: *valid_from_ms,
                 valid_until_ms: *valid_until_ms,
@@ -79,8 +81,10 @@ pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             src_id,
             label,
             dst_id,
+            edge_id,
+            src_surrogate: _,
+            dst_surrogate: _,
             rls_write_check,
-            ..
         } => edges::edge_delete(
             engine,
             permit,
@@ -88,6 +92,7 @@ pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             src_id,
             label,
             dst_id,
+            edge_id,
             rls_write_check,
         )?,
 
@@ -144,6 +149,7 @@ pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             rls_filters,
             edge_predicate,
             with_properties,
+            with_weights,
             scope,
         } => {
             traversal::check_neighbors_multi_supported(edge_predicate, *with_properties)?;
@@ -159,6 +165,7 @@ pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
                     edge_labels,
                     direction: *direction,
                     max_results: *max_results,
+                    with_weights: *with_weights,
                     rls_filters,
                 },
             )?

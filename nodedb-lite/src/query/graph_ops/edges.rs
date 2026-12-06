@@ -26,13 +26,14 @@ const INSERT_STATEMENT: &str = "GRAPH INSERT EDGE";
 /// The statement name an edge delete's refusals carry, as on Origin.
 const DELETE_STATEMENT: &str = "GRAPH DELETE EDGE";
 
-/// One edge of a put: its identity, its MessagePack properties, and the
-/// valid time it names.
+/// One edge of a put: its identity, optional parallel edge identifier, its
+/// MessagePack properties, and the valid time it names.
 pub struct EdgePutArgs<'a> {
     pub collection: &'a str,
     pub src_id: &'a str,
     pub label: &'a str,
     pub dst_id: &'a str,
+    pub edge_id: &'a str,
     pub properties: &'a [u8],
     /// Start of the valid time. `None` makes the edge valid from `i64::MIN`.
     pub valid_from_ms: Option<i64>,
@@ -40,8 +41,8 @@ pub struct EdgePutArgs<'a> {
     pub valid_until_ms: Option<i64>,
 }
 
-/// One edge of a delete: `(collection, src, label, dst)`.
-type EdgeTarget<'a> = (&'a str, &'a str, &'a str, &'a str);
+/// One edge of a delete: `(collection, src, label, dst, edge_id)`.
+type EdgeTarget<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// The edge unit handles of this engine. The owning `NodeDbLite` builds
@@ -85,6 +86,7 @@ pub(crate) async fn edge_put_batch<S: StorageEngine>(
             src_id: &e.src_id,
             label: &e.label,
             dst_id: &e.dst_id,
+            edge_id: &e.edge_id,
             properties: &e.properties,
             valid_from_ms: e.valid_from_ms,
             valid_until_ms: e.valid_until_ms,
@@ -119,6 +121,7 @@ pub(crate) async fn edge_delete_batch<S: StorageEngine>(
                 e.src_id.as_str(),
                 e.label.as_str(),
                 e.dst_id.as_str(),
+                e.edge_id.as_str(),
             )
         })
         .collect();
@@ -147,6 +150,7 @@ async fn put_edges<S: StorageEngine>(
             from,
             to,
             label: e.label,
+            edge_id: e.edge_id,
             properties: sql_properties(e)?,
             valid_from_ms: e.valid_from_ms,
             valid_until_ms: e.valid_until_ms,
@@ -169,17 +173,25 @@ async fn remove_edges<S: StorageEngine>(
 ) -> Result<u64, LiteError> {
     check_edge_count(DELETE_STATEMENT, edges.len())?;
     let mut groups: Vec<(&str, Vec<EdgeId>)> = Vec::new();
-    for &(collection, src, label, dst) in edges {
-        let id = EdgeId::try_first(
+    for &(collection, src, label, dst, edge_id) in edges {
+        let id = EdgeId::try_with_id(
             node(DELETE_STATEMENT, src)?,
             node(DELETE_STATEMENT, dst)?,
             label,
+            edge_id,
         )
         .map_err(|e| LiteError::BadRequest {
-            detail: format!(
-                "{DELETE_STATEMENT}: edge label '{}' is refused: {e}",
-                label.escape_debug()
-            ),
+            detail: if edge_id.is_empty() {
+                format!(
+                    "{DELETE_STATEMENT}: edge label '{}' is refused: {e}",
+                    label.escape_debug()
+                )
+            } else {
+                format!(
+                    "{DELETE_STATEMENT}: edge '{edge_id}' with label '{}' is refused: {e}",
+                    label.escape_debug()
+                )
+            },
         })?;
         group_of(&mut groups, collection).push(id);
     }

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use nodedb_types::value::Value;
 
-/// An edge's `(src, label, dst)`.
-pub(crate) type EdgeKey = (String, String, String);
+/// An edge's `(src, label, dst, edge_id)`.
+pub(crate) type EdgeKey = (String, String, String, String);
 
 /// An edge's properties, without its `src`, `dst` and `label`.
 pub(crate) type Properties = HashMap<String, Value>;

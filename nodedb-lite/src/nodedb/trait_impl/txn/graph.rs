@@ -64,6 +64,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 from: &edge.src,
                 to: &edge.dst,
                 label: edge.label.as_str(),
+                edge_id: edge.edge_id.as_str(),
                 properties: (!edge.properties.is_empty()).then(|| {
                     let mut doc = Document::new("");
                     for (key, value) in &edge.properties {

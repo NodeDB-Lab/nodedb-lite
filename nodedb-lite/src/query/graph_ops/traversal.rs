@@ -143,6 +143,7 @@ pub fn neighbors_multi(
     edge_labels: &[&str],
     direction: Direction,
     max_results: u32,
+    with_weights: bool,
 ) -> Result<QueryResult, LiteError> {
     let csr = csr_view_for_collection(csr_map, collection)?;
     neighbors_multi_on(
@@ -151,6 +152,7 @@ pub fn neighbors_multi(
         edge_labels,
         direction,
         max_results,
+        with_weights,
     )
 }
 
@@ -161,16 +163,20 @@ pub(crate) fn neighbors_multi_on(
     edge_labels: &[&str],
     direction: Direction,
     max_results: u32,
+    with_weights: bool,
 ) -> Result<QueryResult, LiteError> {
     let Some(csr) = csr else {
         return Ok(QueryResult::empty());
     };
 
-    let columns = vec![
+    let mut columns = vec![
         "src".to_string(),
         "label".to_string(),
         "neighbor".to_string(),
     ];
+    if with_weights {
+        columns.push("weight".to_string());
+    }
     let cap = if max_results == 0 {
         usize::MAX
     } else {
@@ -182,16 +188,21 @@ pub(crate) fn neighbors_multi_on(
         if rows.len() >= cap {
             break;
         }
-        let nbrs = csr.neighbors(node, edge_labels, direction);
-        for (lbl, nb) in nbrs {
+        for (lbl, nb, _eid, weight) in
+            csr.neighbor_rows_with_weights(node, edge_labels, direction, None, with_weights)
+        {
             if rows.len() >= cap {
                 break;
             }
-            rows.push(vec![
+            let mut row = vec![
                 Value::String(node.clone()),
                 Value::String(lbl),
                 Value::String(nb),
-            ]);
+            ];
+            if with_weights {
+                row.push(Value::Float(weight));
+            }
+            rows.push(row);
         }
     }
 
@@ -334,9 +345,38 @@ mod tests {
     fn test_neighbors_multi() {
         let m = make_csr_map_with_graph();
         let node_ids = vec!["a".to_string(), "b".to_string()];
-        let r = neighbors_multi(&m, "social", &node_ids, &[], Direction::Out, 0).unwrap();
+        let r = neighbors_multi(&m, "social", &node_ids, &[], Direction::Out, 0, false).unwrap();
         // a has 2 out edges (KNOWS->b, WORKS->d), b has 1 (KNOWS->c)
+        assert_eq!(r.columns, ["src", "label", "neighbor"]);
         assert_eq!(r.rows.len(), 3);
+    }
+
+    #[test]
+    fn test_neighbors_multi_with_weights_and_parallel_edges() {
+        let mut csr = CsrIndex::new(crate::query::graph_ops::test_memory());
+        csr.add_edge_weighted_with_id("a", "SHIP", "b", "fast", 2.5)
+            .unwrap();
+        csr.add_edge_weighted_with_id("a", "SHIP", "b", "slow", 9.0)
+            .unwrap();
+        csr.add_edge("a", "PING", "c").unwrap();
+        let mut map = HashMap::new();
+        map.insert("net".to_string(), Arc::new(csr));
+        let csr_map: CsrMap = Arc::new(Mutex::new(map));
+
+        let node_ids = vec!["a".to_string()];
+        let r = neighbors_multi(&csr_map, "net", &node_ids, &[], Direction::Out, 0, true).unwrap();
+        assert_eq!(r.columns, ["src", "label", "neighbor", "weight"]);
+        assert_eq!(r.rows.len(), 3);
+        let mut weights: Vec<(&str, f64)> = r
+            .rows
+            .iter()
+            .map(|row| match (&row[2], &row[3]) {
+                (Value::String(nb), Value::Float(w)) => (nb.as_str(), *w),
+                other => panic!("unexpected row shape: {other:?}"),
+            })
+            .collect();
+        weights.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(weights, vec![("b", 2.5), ("b", 9.0), ("c", 1.0)]);
     }
 
     #[test]

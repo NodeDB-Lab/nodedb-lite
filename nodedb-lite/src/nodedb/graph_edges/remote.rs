@@ -45,13 +45,33 @@ pub(crate) struct RemoteEdgeRefresh {
 
 /// The rows a refresh reads.
 enum RefreshScope {
-    /// The rows a write changed, and the edges they held before it.
+    /// The rows a write changed, and the `(src, label, dst, edge_id)` tuples
+    /// they held before it.
     Rows {
         rows: Vec<String>,
-        prior: Vec<(String, String, String)>,
+        prior: Vec<(String, String, String, String)>,
     },
     /// Every row of the collection.
     Whole,
+}
+
+/// Decoded edge fields from a CRDT edge row and its canonical `EdgeId` key.
+struct RemoteEdge {
+    src: String,
+    label: String,
+    dst: String,
+    edge_id: String,
+    weight: f64,
+}
+
+impl RemoteEdge {
+    fn key_triple(&self) -> (String, String, String) {
+        (self.src.clone(), self.label.clone(), self.dst.clone())
+    }
+
+    fn into_prior(self) -> (String, String, String, String) {
+        (self.src, self.label, self.dst, self.edge_id)
+    }
 }
 
 /// Why a refresh leaves the CSR short of the committed rows.
@@ -119,7 +139,7 @@ impl RemoteEdgeRefresh {
         &self,
         graph: &str,
         rows: &[String],
-        prior: &[(String, String, String)],
+        prior: &[(String, String, String, String)],
         notes: &mut PublishNotes,
     ) -> Result<(), RefreshError> {
         let collection = self.collection.as_str();
@@ -127,10 +147,13 @@ impl RemoteEdgeRefresh {
         let mut current = Vec::new();
         let mut refused = None;
         for id in rows {
-            let Some(edge) = crdt.read(collection, id).and_then(remote_edge_tuple) else {
+            let Some(edge) = crdt
+                .read(collection, id)
+                .and_then(|row| remote_edge_tuple(id, row))
+            else {
                 continue;
             };
-            match check_remote_edge_key(collection, id, &edge) {
+            match check_remote_edge_key(collection, id, &edge.key_triple()) {
                 Ok(()) => current.push(edge),
                 Err(error) => {
                     refused.get_or_insert(error);
@@ -153,14 +176,27 @@ impl RemoteEdgeRefresh {
                 if let Some(old) = replaced {
                     deferred.push(old);
                 }
-                for (src, label, dst) in prior {
-                    index.remove_edge(src, label, dst);
+                for (src, label, dst, edge_id) in prior {
+                    index.remove_edge_with_id_in_collection(src, label, dst, edge_id, "");
                 }
-                for (src, label, dst) in current {
-                    index.add_edge(&src, &label, &dst).map_err(|error| {
-                        let detail = format!("remote edge adjacency rejected '{collection}' ({src})-[{label}]->({dst}): {error}; correct the remote edge and retry");
-                        adjacency_error(error, detail)
-                    })?;
+                for edge in current {
+                    index
+                        .put_edge_with_id_in_collection(
+                            &edge.src,
+                            &edge.label,
+                            &edge.dst,
+                            &edge.edge_id,
+                            "",
+                            edge.weight,
+                        )
+                        .map(drop)
+                        .map_err(|error| {
+                            let detail = format!(
+                                "remote edge adjacency rejected '{collection}' ({})-[{}]->({}): {error}; correct the remote edge and retry",
+                                edge.src, edge.label, edge.dst
+                            );
+                            adjacency_error(error, detail)
+                        })?;
                 }
                 Ok(())
             },
@@ -179,18 +215,29 @@ impl RemoteEdgeRefresh {
             let Some(row) = crdt.read(collection, &id) else {
                 continue;
             };
-            let Some(edge) = remote_edge_tuple(row) else {
+            let Some(edge) = remote_edge_tuple(&id, row) else {
                 continue;
             };
-            if let Err(error) = check_remote_edge_key(collection, &id, &edge) {
+            if let Err(error) = check_remote_edge_key(collection, &id, &edge.key_triple()) {
                 refused.get_or_insert(error);
                 continue;
             }
-            let (src, label, dst) = edge;
-            index.add_edge(&src, &label, &dst).map_err(|error| {
-                let detail = format!("remote edge adjacency rejected '{collection}'/'{id}': {error}; correct the remote edge and retry");
-                adjacency_error(error, detail)
-            })?;
+            index
+                .put_edge_with_id_in_collection(
+                    &edge.src,
+                    &edge.label,
+                    &edge.dst,
+                    &edge.edge_id,
+                    "",
+                    edge.weight,
+                )
+                .map(drop)
+                .map_err(|error| {
+                    let detail = format!(
+                        "remote edge adjacency rejected '{collection}'/'{id}': {error}; correct the remote edge and retry"
+                    );
+                    adjacency_error(error, detail)
+                })?;
         }
         drop(crdt);
         let touched = [graph];
@@ -308,6 +355,7 @@ impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
                 edge.src.as_str().to_string(),
                 edge.label,
                 edge.dst.as_str().to_string(),
+                edge.edge_id,
             ));
         }
         let rows = changed.iter().cloned().collect();
@@ -320,7 +368,7 @@ impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
         &self,
         collection: &str,
         id: &str,
-        prior: Option<(String, String, String)>,
+        prior: Option<(String, String, String, String)>,
     ) -> Option<RemoteEdgeRefresh> {
         is_edge_collection(collection).then(|| {
             self.remote_edge_refresh(
@@ -380,27 +428,48 @@ pub(crate) fn check_remote_edge_key(
     Ok(())
 }
 
-/// The live edge of row `id`, read before a write changes it. `None` for a
-/// collection that holds no edges, or a row without an edge.
+/// The live `(src, label, dst, edge_id)` of row `id`, read before a write
+/// changes it. `None` for a collection that holds no edges, or a row without
+/// an edge.
 pub(crate) fn remote_edge_prior(
     crdt: &CrdtEngine,
     collection: &str,
     id: &str,
-) -> Option<(String, String, String)> {
+) -> Option<(String, String, String, String)> {
     if !is_edge_collection(collection) {
         return None;
     }
-    crdt.read(collection, id).and_then(remote_edge_tuple)
+    crdt.read(collection, id)
+        .and_then(|row| remote_edge_tuple(id, row))
+        .map(RemoteEdge::into_prior)
 }
 
-/// The `(src, label, dst)` of an edge row. `None` for a row without them.
-fn remote_edge_tuple(row: loro::LoroValue) -> Option<(String, String, String)> {
-    let loro::LoroValue::Map(fields) = row else {
+/// The `(src, label, dst, edge_id, weight)` of an edge row. `None` for a row
+/// without `src`, `label`, and `dst`.
+fn remote_edge_tuple(id: &str, row: loro::LoroValue) -> Option<RemoteEdge> {
+    let loro::LoroValue::Map(ref fields) = row else {
         return None;
     };
     let text = |name: &str| match fields.get(name) {
         Some(loro::LoroValue::String(value)) => Some(value.to_string()),
         _ => None,
     };
-    Some((text("src")?, text("label")?, text("dst")?))
+    let src = text("src")?;
+    let label = text("label")?;
+    let dst = text("dst")?;
+    let edge_id = id
+        .parse::<nodedb_types::id::EdgeId>()
+        .map(|parsed| parsed.edge_id)
+        .unwrap_or_default();
+    let weight = crate::nodedb::convert::loro_row_fields(&row)
+        .ok()
+        .and_then(|map| map.get("weight").and_then(nodedb_graph::property_weight))
+        .unwrap_or(1.0);
+    Some(RemoteEdge {
+        src,
+        label,
+        dst,
+        edge_id,
+        weight,
+    })
 }

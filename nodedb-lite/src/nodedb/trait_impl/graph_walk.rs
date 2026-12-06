@@ -31,7 +31,7 @@ pub(super) struct WalkResult {
     pub parents: HashMap<String, String>,
 }
 
-type RawEdgeKey = (u32, u32, u32);
+type RawEdgeKey = (u32, u32, u32, u32);
 
 struct CachedEdge {
     edge: SubGraphEdge,
@@ -99,6 +99,7 @@ pub(super) fn walk(
                     src.to_owned(),
                     csr.label_name(key.1).to_owned(),
                     dst.to_owned(),
+                    csr.edge_id_name(key.3).to_owned(),
                 );
                 let edge = materialize(crdt, &params, &identity, &mut budget)?;
                 entry.insert(edge);
@@ -151,14 +152,16 @@ fn oriented_neighbors<'a>(
     let mut result = Vec::new();
     let mut unique = HashSet::new();
     let out = csr
-        .iter_out_edges_raw(node_id)
+        .iter_out_edges_raw_with_collection_and_id(node_id)
+        .into_iter()
         .filter(|_| params.direction != Direction::In)
         .map(|edge| (Direction::Out, edge));
     let incoming = csr
-        .iter_in_edges_raw(node_id)
+        .iter_in_edges_raw_with_collection_and_id(node_id)
+        .into_iter()
         .filter(|_| params.direction != Direction::Out)
         .map(|edge| (Direction::In, edge));
-    for (orientation, (label_id, neighbor_id)) in out.chain(incoming) {
+    for (orientation, (label_id, neighbor_id, _coll_id, eid_id)) in out.chain(incoming) {
         let label = csr.label_name(label_id);
         if !labels.is_empty() && !labels.contains(&label) {
             continue;
@@ -172,9 +175,9 @@ fn oriented_neighbors<'a>(
             continue;
         }
         let key = if orientation == Direction::Out {
-            (node_id, label_id, neighbor_id)
+            (node_id, label_id, neighbor_id, eid_id)
         } else {
-            (neighbor_id, label_id, node_id)
+            (neighbor_id, label_id, node_id, eid_id)
         };
         if !unique.insert(key) {
             continue;
@@ -184,7 +187,8 @@ fn oriented_neighbors<'a>(
                 params.collection,
                 node.len()
                     .saturating_add(label.len())
-                    .saturating_add(neighbor.len()),
+                    .saturating_add(neighbor.len())
+                    .saturating_add(csr.edge_id_name(eid_id).len()),
             )?;
         }
         result.push((key, neighbor));
@@ -195,6 +199,7 @@ fn oriented_neighbors<'a>(
             .cmp(&csr.node_name_checked(b.0))
             .then_with(|| csr.label_name(a.1).cmp(csr.label_name(b.1)))
             .then_with(|| an.cmp(bn))
+            .then_with(|| csr.edge_id_name(a.3).cmp(csr.edge_id_name(b.3)))
     });
     Ok(result)
 }
@@ -217,8 +222,8 @@ fn materialize(
 ) -> NodeDbResult<CachedEdge> {
     let from = NodeId::try_new(key.0.clone()).map_err(invalid_adjacency)?;
     let to = NodeId::try_new(key.2.clone()).map_err(invalid_adjacency)?;
-    let id =
-        EdgeId::try_first(from.clone(), to.clone(), key.1.clone()).map_err(invalid_adjacency)?;
+    let id = EdgeId::try_with_id(from.clone(), to.clone(), key.1.clone(), key.3.clone())
+        .map_err(invalid_adjacency)?;
     let row_id = id.to_string();
     let row = match params.staged.and_then(|staged| staged.get(&row_id)) {
         Some(staged) => staged.clone(),

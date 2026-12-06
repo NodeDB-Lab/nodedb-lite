@@ -123,6 +123,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 from,
                 to,
                 label,
+                edge_id: "",
                 properties: properties.clone(),
                 valid_from_ms: None,
                 valid_until_ms: None,

@@ -102,12 +102,12 @@ fn decode_system_to(value: &[u8]) -> Option<i64> {
     Some(u64::from_be_bytes(bytes) as i64)
 }
 
-/// The `(src, dst, label)` of a history row's edge key. A key that is not
-/// an `EdgeId` display form is a corrupted row.
+/// The `(src, dst, label, edge_id)` of a history row's edge key. A key that
+/// is not an `EdgeId` display form is a corrupted row.
 fn parse_history_edge_key(
     collection: &str,
     edge_key: &str,
-) -> Result<(String, String, String), LiteError> {
+) -> Result<(String, String, String, String), LiteError> {
     let id = edge_key
         .parse::<EdgeId>()
         .map_err(|e| LiteError::Corrupted {
@@ -120,6 +120,7 @@ fn parse_history_edge_key(
         id.src.as_str().to_owned(),
         id.dst.as_str().to_owned(),
         id.label,
+        id.edge_id,
     ))
 }
 
@@ -147,6 +148,8 @@ async fn add_edges_at<S: StorageEngine>(
         src: String,
         dst: String,
         label: String,
+        edge_id: String,
+        weight: f64,
     }
 
     let mut edge_map: HashMap<String, EdgeVersion> = HashMap::new();
@@ -167,13 +170,15 @@ async fn add_edges_at<S: StorageEngine>(
             .get(&row.edge_key)
             .is_none_or(|ev| system_from > ev.system_from);
         if keep {
-            let (src, dst, label) = parse_history_edge_key(collection, &row.edge_key)?;
+            let (src, dst, label, edge_id) = parse_history_edge_key(collection, &row.edge_key)?;
             let ev = EdgeVersion {
                 system_from,
                 valid: decode_valid_time(&row.value),
                 src,
                 dst,
                 label,
+                edge_id,
+                weight: history::decode_weight(&row.value),
             };
             edge_map.insert(row.edge_key, ev);
         }
@@ -186,7 +191,7 @@ async fn add_edges_at<S: StorageEngine>(
             continue;
         }
         snapshot
-            .add_edge(&ev.src, &ev.label, &ev.dst)
+            .add_edge_weighted_with_id(&ev.src, &ev.label, &ev.dst, &ev.edge_id, ev.weight)
             .map_err(|e| LiteError::Storage {
                 detail: format!(
                     "graph temporal snapshot of '{collection}' refused edge ({})-[{}]->({}): {e}",
