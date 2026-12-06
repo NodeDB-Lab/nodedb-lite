@@ -49,9 +49,9 @@ fn reads_outer(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::Column(name) => lateral_outer_column(name).is_some(),
         SqlExpr::Literal(_) | SqlExpr::OldColumn(_) | SqlExpr::ExcludedColumn(_) => false,
-        SqlExpr::BinaryOp { left, right, .. } | SqlExpr::NullIf(left, right) => {
-            reads_outer(left) || reads_outer(right)
-        }
+        SqlExpr::BinaryOp { left, right, .. }
+        | SqlExpr::QuantifiedCompare { left, right, .. }
+        | SqlExpr::NullIf(left, right) => reads_outer(left) || reads_outer(right),
         SqlExpr::Negate(inner)
         | SqlExpr::Cast { expr: inner, .. }
         | SqlExpr::IsNull { expr: inner, .. } => reads_outer(inner),
@@ -115,6 +115,17 @@ pub(crate) fn bind_outer_columns(
         },
         SqlExpr::Coalesce(args) => SqlExpr::Coalesce(args.iter().map(bind).collect()),
         SqlExpr::NullIf(a, b) => SqlExpr::NullIf(bind_box(a), bind_box(b)),
+        SqlExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => SqlExpr::QuantifiedCompare {
+            left: bind_box(left),
+            op: *op,
+            all: *all,
+            right: bind_box(right),
+        },
         SqlExpr::IsNull {
             expr: inner,
             negated,
@@ -182,5 +193,26 @@ mod tests {
         assert!(!reads_outer(&column));
         let bound = bind_outer_columns(&column, &row(&[("target", 7)]), "u");
         assert_eq!(bound, column);
+    }
+
+    #[test]
+    fn quantified_compare_reads_and_binds_outer_columns() {
+        let expr = SqlExpr::QuantifiedCompare {
+            left: Box::new(SqlExpr::Column("amount".into())),
+            op: BinaryOp::Gt,
+            all: true,
+            right: Box::new(outer("u.bounds")),
+        };
+        assert!(reads_outer(&expr));
+        let bound = bind_outer_columns(&expr, &row(&[("bounds", 42)]), "u");
+        assert_eq!(
+            bound,
+            SqlExpr::QuantifiedCompare {
+                left: Box::new(SqlExpr::Column("amount".into())),
+                op: BinaryOp::Gt,
+                all: true,
+                right: Box::new(SqlExpr::Literal(Value::Integer(42))),
+            }
+        );
     }
 }
