@@ -71,8 +71,7 @@ js-sys = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # `rt` is sufficient — `spawn_blocking` works on `current_thread` and
 # `multi_thread` flavors alike. Library code no longer requires the
-# `rt-multi-thread` feature now that engines are interior-mutable
-# (Sections A-G of LITE_RUNTIME_REFACTOR_CHECKLIST). Tests that
+# `rt-multi-thread` feature now that engines are interior-mutable. Tests that
 # legitimately need a multi-thread runtime opt in via dev-dependencies.
 # tokio `net` is absent here: only the WebSocket transport needs it, and
 # `tokio-tungstenite` enables it when the `sync` feature pulls that crate in.

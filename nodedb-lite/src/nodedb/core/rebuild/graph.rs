@@ -39,8 +39,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// See the module-level doc for the two-pass strategy.
     pub(crate) async fn rebuild_graph_indices(&self) -> NodeDbResult<()> {
         // ── Pass 1: CRDT edge scan ────────────────────────────────────────────
-        // Track (collection, src, label, dst) tuples to deduplicate across passes.
-        let mut indexed: HashSet<(String, String, String, String)> = HashSet::new();
+        // Track (collection, src, label, dst, edge_id) tuples to deduplicate across passes.
+        let mut indexed: HashSet<(String, String, String, String, String)> = HashSet::new();
         let memory = self.memory_for(EngineId::Graph);
         let mut rebuilt: HashMap<String, Arc<CsrIndex>> = HashMap::new();
 
@@ -87,15 +87,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
                                     "graph rebuild: skipping an edge whose endpoints disagree with its canonical key");
                                 continue;
                             }
+                            let edge_id = id
+                                .parse::<EdgeId>()
+                                .map(|parsed| parsed.edge_id)
+                                .unwrap_or_default();
+                            let weight = doc
+                                .fields
+                                .get("weight")
+                                .and_then(nodedb_graph::property_weight)
+                                .unwrap_or(1.0);
                             let (src, label, dst) = edge;
-                            csr.add_edge(&src, &label, &dst).map_err(|error| {
-                                let message = format!("graph rebuild rejected edge '{crdt_coll}'/'{id}': {error}; inspect the graph data and memory limits");
-                                NodeDbError::from_wire(
-                                    NodeDbError::from(crate::error::LiteError::from(error)).code(),
-                                    message,
-                                )
-                            })?;
-                            indexed.insert((collection.to_string(), src, label, dst));
+                            csr.add_edge_weighted_with_id(&src, &label, &dst, &edge_id, weight)
+                                .map_err(|error| {
+                                    let message = format!("graph rebuild rejected edge '{crdt_coll}'/'{id}': {error}; inspect the graph data and memory limits");
+                                    NodeDbError::from_wire(
+                                        NodeDbError::from(crate::error::LiteError::from(error)).code(),
+                                        message,
+                                    )
+                                })?;
+                            indexed.insert((collection.to_string(), src, label, dst, edge_id));
                         }
                     }
                 }
@@ -108,9 +118,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         for collection in &bitemporal_collections {
             let rows = history::collection_rows(self.storage.as_ref(), collection).await?;
 
-            // The largest `system_to` of each edge. A current version holds
-            // `SYSTEM_TO_CURRENT`, the largest ordinal.
-            let mut edge_latest_system_to: HashMap<String, u64> = HashMap::new();
+            // The latest `(system_to, system_from)` of each edge. A current
+            // version holds `SYSTEM_TO_CURRENT`, the largest ordinal.
+            let mut edge_latest: HashMap<String, (u64, i64, Vec<u8>)> = HashMap::new();
 
             for row in rows {
                 let Some(trailer) = row.value.last_chunk::<GRAPH_HISTORY_TRAILER_LEN>().copied()
@@ -118,9 +128,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     continue;
                 };
                 let system_to = u64::from_be_bytes(trailer);
-                let entry = edge_latest_system_to.entry(row.edge_key).or_insert(0);
-                if system_to > *entry {
-                    *entry = system_to;
+                let replace =
+                    edge_latest
+                        .get(&row.edge_key)
+                        .is_none_or(|(prev_to, prev_from, _)| {
+                            (system_to, row.system_from) > (*prev_to, *prev_from)
+                        });
+                if replace {
+                    edge_latest.insert(row.edge_key, (system_to, row.system_from, row.value));
                 }
             }
 
@@ -130,7 +145,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .or_insert_with(|| Arc::new(CsrIndex::new(memory.clone())));
             let csr = cow_csr_mut(slot, &memory)?;
 
-            for (edge_key, system_to) in &edge_latest_system_to {
+            for (edge_key, (system_to, _, value)) in &edge_latest {
                 if *system_to != SYSTEM_TO_CURRENT {
                     continue;
                 }
@@ -152,17 +167,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     src.to_string(),
                     label.to_string(),
                     dst.to_string(),
+                    edge_id.edge_id.clone(),
                 );
                 if indexed.contains(&tuple) {
                     continue;
                 }
-                csr.add_edge(src, label, dst).map_err(|error| {
-                    let message = format!("graph rebuild rejected history edge '{collection}'/'{edge_key}': {error}; inspect the graph data and memory limits");
-                    NodeDbError::from_wire(
-                        NodeDbError::from(crate::error::LiteError::from(error)).code(),
-                        message,
-                    )
-                })?;
+                let weight = history::decode_weight(value);
+                csr.add_edge_weighted_with_id(src, label, dst, &edge_id.edge_id, weight)
+                    .map_err(|error| {
+                        let message = format!("graph rebuild rejected history edge '{collection}'/'{edge_key}': {error}; inspect the graph data and memory limits");
+                        NodeDbError::from_wire(
+                            NodeDbError::from(crate::error::LiteError::from(error)).code(),
+                            message,
+                        )
+                    })?;
                 indexed.insert(tuple);
             }
         }

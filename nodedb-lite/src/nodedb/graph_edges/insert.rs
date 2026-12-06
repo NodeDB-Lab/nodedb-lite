@@ -8,8 +8,10 @@ use nodedb_types::id::{EdgeId, NodeId};
 
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::graph::csr_unit::CsrPass;
-use crate::engine::graph::edge::{edge_crdt_collection, edge_crdt_fields, edge_history_value};
+use crate::engine::graph::csr_unit::{CsrEdge, CsrPass};
+use crate::engine::graph::edge::{
+    edge_crdt_collection, edge_crdt_fields, edge_history_value, edge_weight_of,
+};
 use crate::engine::graph::history::{self, EdgeValidTime};
 use crate::error::LiteError;
 use crate::nodedb::{LockExt, NodeDbLite};
@@ -25,6 +27,8 @@ pub(crate) struct EdgeInsert<'a> {
     pub from: &'a NodeId,
     pub to: &'a NodeId,
     pub label: &'a str,
+    /// Parallel edge identifier (`""` for the default simple edge).
+    pub edge_id: &'a str,
     pub properties: Option<Document>,
     /// Start of the valid time. `None` makes the edge valid from `i64::MIN`.
     pub valid_from_ms: Option<i64>,
@@ -99,7 +103,13 @@ async fn insert_edges_admitted<S: StorageEngine>(
     let mut edge_ids: Vec<EdgeId> = Vec::with_capacity(edge_count);
     let mut valid_times: Vec<EdgeValidTime> = Vec::with_capacity(edge_count);
     for edge in groups.iter().flat_map(|(_, edges)| edges.iter()) {
-        edge_ids.push(checked_edge_id(statement, edge.from, edge.to, edge.label)?);
+        edge_ids.push(checked_edge_id(
+            statement,
+            edge.from,
+            edge.to,
+            edge.label,
+            edge.edge_id,
+        )?);
         valid_times.push(EdgeValidTime::resolve(
             edge.valid_from_ms,
             edge.valid_until_ms,
@@ -142,11 +152,17 @@ async fn insert_edges_admitted<S: StorageEngine>(
         let keys = &edge_keys[at..at + edges.len()];
         at += edges.len();
 
-        let csr_edges: Vec<(&str, &str, &str)> = edges
+        let csr_edges: Vec<CsrEdge> = edges
             .iter()
-            .map(|e| (e.from.as_str(), e.label, e.to.as_str()))
+            .map(|e| CsrEdge {
+                src: e.from.as_str().to_owned(),
+                label: e.label.to_owned(),
+                dst: e.to.as_str().to_owned(),
+                edge_id: e.edge_id.to_owned(),
+                weight: edge_weight_of(&e.properties),
+            })
             .collect();
-        steps.stage(collection, &csr_edges, CsrPass::Add)?;
+        steps.stage(collection, csr_edges, CsrPass::Add)?;
 
         let edge_coll = edge_crdt_collection(collection);
         let field_lists = edges

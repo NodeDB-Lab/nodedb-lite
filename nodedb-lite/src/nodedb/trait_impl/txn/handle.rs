@@ -302,6 +302,21 @@ impl<S: StorageEngine> Transaction<'_, S> {
         edge_type: &str,
         properties: Option<Document>,
     ) -> NodeDbResult<EdgeId> {
+        self.graph_insert_edge_with_id(collection, from, to, edge_type, "", properties)
+            .await
+    }
+
+    /// Stage the insert of the parallel edge `from -[edge_type]-> to` with
+    /// explicit identifier `edge_id` into graph collection `collection`.
+    pub async fn graph_insert_edge_with_id(
+        &mut self,
+        collection: &str,
+        from: &NodeId,
+        to: &NodeId,
+        edge_type: &str,
+        edge_id: &str,
+        properties: Option<Document>,
+    ) -> NodeDbResult<EdgeId> {
         let db = self.session.db;
         let result = async {
             let call = BlockCall::write(self.session.stage_mut()?, &db.query_engine).await?;
@@ -309,6 +324,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
                 from,
                 to,
                 label: edge_type,
+                edge_id,
                 properties,
                 valid_from_ms: None,
                 valid_until_ms: None,

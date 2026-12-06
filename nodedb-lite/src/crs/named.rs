@@ -36,7 +36,9 @@ impl NamedSrids {
                     self.expr(arg);
                 }
             }
-            SqlExpr::BinaryOp { left, right, .. } | SqlExpr::NullIf(left, right) => {
+            SqlExpr::BinaryOp { left, right, .. }
+            | SqlExpr::QuantifiedCompare { left, right, .. }
+            | SqlExpr::NullIf(left, right) => {
                 self.expr(left);
                 self.expr(right);
             }
@@ -130,5 +132,17 @@ mod tests {
         named.expr(&parsed("amount < 910042"));
         named.expr(&parsed("ST_SRID(loc) = 910042"));
         assert!(named.codes().is_empty());
+    }
+
+    #[test]
+    fn quantified_compare_collects_both_sides() {
+        let mut named = NamedSrids::new();
+        named.expr(&SqlExpr::QuantifiedCompare {
+            left: Box::new(parsed("ST_Transform(loc, 910046)")),
+            op: nodedb_query::expr::BinaryOp::Eq,
+            all: false,
+            right: Box::new(parsed("ST_Transform(loc, 910047)")),
+        });
+        assert_eq!(named.codes(), &[910_046, 910_047]);
     }
 }

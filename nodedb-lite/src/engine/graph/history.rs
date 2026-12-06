@@ -291,6 +291,18 @@ pub(crate) fn decode_valid_time(value: &[u8]) -> Option<EdgeValidTime> {
     })
 }
 
+/// Numeric weight carried by a raw history value's `"weight"` property, or
+/// `1.0` when absent, non-numeric, or malformed.
+pub(crate) fn decode_weight(value: &[u8]) -> f64 {
+    let Some(props_end) = value
+        .len()
+        .checked_sub(HISTORY_TRAILER_LEN + VALID_TIME_LEN)
+    else {
+        return 1.0;
+    };
+    nodedb_graph::extract_weight_from_properties(&value[..props_end])
+}
+
 /// Decode one history row. `key_tail` is the 8-byte `system_from` that
 /// follows the edge's key prefix.
 fn decode_version(key_tail: &[u8], value: &[u8]) -> Result<EdgeVersion, LiteError> {

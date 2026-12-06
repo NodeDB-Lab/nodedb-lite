@@ -116,6 +116,7 @@ pub(super) struct NeighborsMultiArgs<'a> {
     pub edge_labels: &'a [String],
     pub direction: Direction,
     pub max_results: u32,
+    pub with_weights: bool,
     pub rls_filters: &'a [u8],
 }
 
@@ -128,6 +129,7 @@ pub(super) fn neighbors_multi<'a, S: StorageEngine + 'a>(
         edge_labels,
         direction,
         max_results,
+        with_weights,
         rls_filters,
     } = args;
     deny_policy(
@@ -141,7 +143,14 @@ pub(super) fn neighbors_multi<'a, S: StorageEngine + 'a>(
     Ok(Box::pin(async move {
         let (csr, _collection) = target.resolve(&node_ids).await?;
         let labels = label_refs(&edge_labels);
-        traversal::neighbors_multi_on(csr.as_deref(), &node_ids, &labels, direction, max_results)
+        traversal::neighbors_multi_on(
+            csr.as_deref(),
+            &node_ids,
+            &labels,
+            direction,
+            max_results,
+            with_weights,
+        )
     }))
 }
 

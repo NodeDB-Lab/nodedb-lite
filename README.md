@@ -7,9 +7,10 @@
 <h3>The embedded memory engine for AI agents and local-first apps.</h3>
 
 <p>
-  Durable, queryable memory that lives in your app — vector, graph, document, full-text, timeseries,
-  and key-value <a href="https://github.com/NodeDB-Lab/nodedb">NodeDB</a> engines in-process, offline by
-  default, syncing conflict-free to NodeDB Origin when connectivity returns. One API, no server required.
+  Durable, queryable memory that lives in your app — vector, graph, document, full-text,
+  columnar, timeseries, spatial, key-value, and array <a href="https://github.com/NodeDB-Lab/nodedb">NodeDB</a>
+  engines in-process, offline by default, syncing conflict-free to NodeDB Origin when connectivity
+  returns. One API, no server required.
 </p>
 
 <p>
@@ -51,37 +52,37 @@ It's the engine behind **ma8e**, an in-development memory-and-knowledge layer fo
 
 ## Release Status
 
-NodeDB Lite is in **public beta** as of **v0.1.0 (2026-10-16)**. All engines listed in [`docs/lite-support-matrix.md`](docs/lite-support-matrix.md) are feature-complete and covered by tests. The public surface — the `NodeDb` trait, the supported SQL plan variants, the C FFI ABI, and the WASM / npm bindings — is stable; clients written against 0.1.0 will keep working through 1.0.
+NodeDB Lite is in **public beta**, tracking upcoming **v0.2.0** on top of NodeDB `0.7.0` crates and `pagedb 0.2.0` (`v0.1.0` shipped `2026-10-16`). All engines listed in [`docs/lite-support-matrix.md`](docs/lite-support-matrix.md) are covered by tests. The public surface (`NodeDb` trait, supported SQL plans, C FFI ABI, and WASM bindings) stays backward-compatible through `1.0`.
 
-**v0.1.0 — Beta (today).** Use it for embedded workloads and for piloting Lite ↔ Origin sync. The public surface is stable; expect internal changes (pagedb layout, on-disk index format, sync-protocol internals) between minor releases. Patch and minor bumps will land as needed.
+**v0.2.0 — Beta track (in preparation).** Use it for embedded workloads and Lite-to-Origin sync pilots. Expect internal changes (`pagedb` layout, on-disk index format, sync-protocol internals) between pre-1.0 minor releases.
 
-**v1.0.0 — Production-ready.** What 1.0 guarantees:
+**v1.0.0 — Production-ready.** What `1.0` guarantees:
 
-- **API & SQL stability** — semver from 1.0 onward. No breaking changes to the `NodeDb` trait, the supported SQL plan variants, or the C FFI / WASM ABIs within a major.
-- **Sync protocol stability** — the Lite ↔ Origin WebSocket wire frames frozen at the version Origin ships in its 1.0.
-- **On-disk format stability** — no breaking migrations within 1.x. Forward-compatible upgrades only.
-- **Platform parity** — iOS FFI built and tested against a macOS environment; Android JNI packaging fully gated.
+- **API and SQL stability** — semver from `1.0` onward for `NodeDb`, supported SQL plan execution, and C FFI / WASM ABIs.
+- **Sync protocol stability** — WebSocket sync wire frames frozen at Origin `1.0`.
+- **On-disk format stability** — forward-compatible storage upgrades only within `1.x`.
+- **Platform parity** — iOS FFI built and tested on macOS, plus automated Android JNI packaging checks.
 - **Performance SLAs** — published p99 targets per engine, regression-gated in CI.
-- **Security audit** — third-party audit completed and findings remediated before 1.0 ships.
+- **Security audit** — third-party audit completed and findings remediated before `1.0`.
 
-Pre-1.0 versions may change internals between releases — that work is critical-path hardening (persistence layouts, sync coordination, platform packaging) that has to be exercised in real production conditions before we put a stability stamp on it. The public API, SQL surface, and sync wire frames won't break; everything underneath is fair game until 1.0.
+Pre-1.0 versions change storage internals when needed for persistence layout, sync coordination, and platform packaging.
 
-**Stores from earlier development builds:** history and index keys changed after 0.1.0 without a format version change. A store from an earlier development build stops with an error at open, before anything is written. No export or migration tool exists. Create the store again with the current build.
+**Stores from `0.1.x` and earlier builds:** `pagedb 0.2.0` enlarged page headers from 24 to 32 bytes (AAD 50 -> 58 bytes). Stores from `0.1.x` stop with an open error before any write. Create a fresh store because no in-place migration tool exists.
 
 > **Note:** This release track applies to **NodeDB Lite** only. [NodeDB Origin](https://github.com/NodeDB-Lab/nodedb), [`ndb` CLI](https://github.com/NodeDB-Lab/nodedb-cli), and [NodeDB Studio](https://github.com/NodeDB-Lab/nodedb-studio) are versioned independently on their own tracks.
 
 ## Why NodeDB Lite
 
-- **One embedded engine, not a stitched-together client stack.** Vectors, graph, documents, full-text, timeseries, key-value, and other NodeDB data models run in one runtime with shared storage and one query surface.
-- **Built for offline-first.** Every write is captured as a CRDT delta locally, then merged to Origin when the network comes back.
-- **Same API as Origin.** The `NodeDb` trait is identical across Lite and server deployments, so moving from on-device to remote is a connection decision, not an architecture rewrite.
-- **Edge-ready.** Linux, macOS, Windows, Android, and browser/WASM in `0.1.0`; iOS lands before `1.0`.
+- **One embedded engine, not a stitched-together client stack.** Vector, graph, document (schemaless and strict), full-text, columnar, timeseries, spatial, key-value, and array models share one storage core and query engine.
+- **Built for offline-first.** Local CRDT writes produce deltas that merge to Origin when connectivity returns.
+- **Same API as Origin.** The `NodeDb` trait is identical across Lite and server deployments, so moving from device to server changes the client backend rather than your application code.
+- **Edge-ready.** Supports Linux, macOS, Windows, Android, and browser/WASM in `0.2.0`. Support for iOS lands before `1.0`.
 
 ## When to Use
 
 - Mobile apps that need to work offline
 - AI agents that need local memory (vectors + graph + documents)
-- Browser-based apps (WASM, target: < 10 MB)
+- Browser-based apps (WASM with optional OPFS persistence)
 - Desktop applications with local-first data
 - IoT gateways with intermittent connectivity
 
@@ -93,7 +94,7 @@ Pre-1.0 versions may change internals between releases — that work is critical
 | macOS                                     | `nodedb-lite`      | pagedb (file-backed)        | Native                                                             |
 | Windows                                   | `nodedb-lite`      | pagedb (file-backed)        | Native                                                             |
 | Android                                   | `nodedb-lite-ffi`  | pagedb + C FFI + Kotlin/JNI | Native                                                             |
-| iOS _(in progress — not in 0.1.0)_ | `nodedb-lite-ffi`  | pagedb + C FFI (cbindgen)   | Native _(requires macOS build environment — not yet built/tested)_ |
+| iOS _(in progress — not in 0.2.0)_ | `nodedb-lite-ffi`  | pagedb + C FFI (cbindgen)   | Native _(requires macOS build environment — not yet built or tested)_ |
 | Browser                                   | `nodedb-lite-wasm` | pagedb (in-memory + OPFS)   | Target: < 10 MB                                                    |
 
 ## Packages
@@ -108,7 +109,7 @@ npm install @nodedb-lab/nodedb-lite
 
 ## Quick Start
 
-The Rust crate API in `0.1.0`:
+The Rust crate API (`0.2.0` target):
 
 ```rust
 use nodedb_lite::{NodeDbLite, PagedbStorageMem};
@@ -176,7 +177,7 @@ title after reopen: Some(String("Hello"))
 
 ## Same API, Any Runtime
 
-The `NodeDb` trait is identical across Lite and Origin. Application code doesn't change for the operations both implementations expose — Origin offers more (full SQL, Array DDL/DML, quantized vector storage, distributed search); see [`docs/lite-support-matrix.md`](docs/lite-support-matrix.md) for the exact Lite surface.
+The `NodeDb` trait is identical across Lite and Origin. Application code does not change for operations both runtimes expose. Origin adds distributed query execution, on-disk quantized vector storage, distributed search, and cluster graph supersteps. See [`docs/lite-support-matrix.md`](docs/lite-support-matrix.md) for the exact Lite surface.
 
 ```rust
 // Works with both NodeDbLite (in-process) and NodeDbRemote (over network)
@@ -209,7 +210,7 @@ Converged:  Device and cloud share identical Loro state hash
 The `sync` Cargo feature gates the WebSocket client and is on by default. Build with `--no-default-features` to ship a native binary with no network code. That build links no WebSocket client and has no `start_sync`. Local change capture still compiles.
 
 ```toml
-nodedb-lite = { version = "0.1", default-features = false }
+nodedb-lite = { version = "0.2", default-features = false }
 ```
 
 ## CRS Features
@@ -231,7 +232,7 @@ Cargo features are additive. Another dependency enabling `nodedb-crs/epsg` resto
 
 ## Key Features
 
-- **Multi-model locally** -- Vector, graph, document, full-text, timeseries, key-value, and more, all in-process with no network
+- **All engines locally** -- Vector, graph, document (schemaless and strict), full-text, columnar, timeseries, spatial, key-value, and array engines run in-process without a server.
 - **Sub-millisecond reads** -- Hot data lives in memory indexes (HNSW, CSR, Loro)
 - **SQL** -- Supports a documented subset of NodeDB's SQL surface; see [SQL support](#sql-support) below.
 - **Encryption at rest** -- AES-256-GCM + Argon2id key derivation
@@ -289,7 +290,7 @@ cargo build -p nodedb-lite-wasm --target wasm32-unknown-unknown --release
 cargo test
 ```
 
-For local development against the NodeDB workspace, create `.cargo/config.toml`:
+For local development against the NodeDB and `pagedb` workspaces, create `.cargo/config.toml`:
 
 ```toml
 [patch.crates-io]
@@ -307,6 +308,10 @@ nodedb-columnar = { path = "../nodedb/nodedb-columnar" }
 nodedb-array = { path = "../nodedb/nodedb-array" }
 nodedb-sql = { path = "../nodedb/nodedb-sql" }
 nodedb-physical = { path = "../nodedb/nodedb-physical" }
+nodedb-mem = { path = "../nodedb/nodedb-mem" }
+nodedb-crs = { path = "../nodedb/nodedb-crs" }
+nodedb-srid = { path = "../nodedb/nodedb-srid" }
+pagedb = { path = "../pagedb" }
 ```
 
 ## License

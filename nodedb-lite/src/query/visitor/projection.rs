@@ -352,6 +352,17 @@ fn resolve_accessors(
             Box::new(resolve_accessors(left, doc, sequences, crs)?),
             Box::new(resolve_accessors(right, doc, sequences, crs)?),
         )),
+        QExpr::QuantifiedCompare {
+            left,
+            op,
+            all,
+            right,
+        } => Ok(QExpr::QuantifiedCompare {
+            left: Box::new(resolve_accessors(left, doc, sequences, crs)?),
+            op: *op,
+            all: *all,
+            right: Box::new(resolve_accessors(right, doc, sequences, crs)?),
+        }),
         QExpr::IsNull { expr, negated } => Ok(QExpr::IsNull {
             expr: Box::new(resolve_accessors(expr, doc, sequences, crs)?),
             negated: *negated,

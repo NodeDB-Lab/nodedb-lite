@@ -6,7 +6,7 @@ WebAssembly bindings for **NodeDB-Lite**, the embedded variant of NodeDB. Runs i
 
 ## Status
 
-Ships as part of NodeDB Lite `0.1.0`. The WASM CI lane runs `cargo check --workspace --target wasm32-unknown-unknown`, `wasm-pack build`, `wasm-pack test --node`, and `wasm-pack test --headless --chrome` on every PR. The npm package is published as `@nodedb-lab/nodedb-lite` on tag release (see `release.yml`).
+Tracks NodeDB Lite `0.2.0` (`v0.1.0` shipped previously). The WASM CI lane runs `cargo check --workspace --target wasm32-unknown-unknown`, `wasm-pack build`, `wasm-pack test --node`, and `wasm-pack test --headless --chrome` on every PR. The npm package is published as `@nodedb-lab/nodedb-lite` on tag release (see `release.yml`).
 
 ## Install
 
@@ -37,8 +37,15 @@ import init, { NodeDbLiteWasm } from "nodedb-lite-wasm";
 
 await init();
 
-// In-memory (no persistence across page reloads):
-const db = await NodeDbLiteWasm.open(1n);
+// In-memory (volatile across page reloads):
+const db = await NodeDbLiteWasm.openInMemory();
+
+// Persistent in browsers with Origin Private File System (requires the `opfs` feature
+// and a served Web Worker script built from `pagedb::vfs::opfs::OPFS_WORKER_JS`).
+// Pass an explicit passphrase; an empty string opts out of encryption.
+// const db = await NodeDbLiteWasm.openPersistent("mydb.pagedb", "./opfs_worker.js", "my-passphrase");
+// Also available: openPersistentWithConfig, openPersistentExisting, openPersistentReadOnly,
+// openPersistentDiscardingCorruptState.
 
 // Insert a document (fields as a JSON string of nodedb_types::Value):
 await db.documentPut(
@@ -77,12 +84,11 @@ console.log(result); // { columns: [...], rows: [...], rows_affected: 0 }
 The WASM build exposes the same engines as native Lite via the typed
 `NodeDb` methods (`document_put`, `vector_insert`, `vector_search`,
 `graph_insert_edge`, `graph_traverse`, `text_search`, `kv_put`, etc.).
-SQL DDL coverage is bounded; see
+SQL coverage tracks native Lite. See
 [`docs/lite-support-matrix.md`](../docs/lite-support-matrix.md) for the
-exact list of executed plan variants. Examples below show the syntax
-each engine accepts when the corresponding DDL/DML variant is in scope —
-several are valid against Origin and return `LiteError::Unsupported`
-when executed against Lite (e.g. `CREATE ARRAY`).
+exact list of executed plan variants and documented local limits.
+Examples below show DDL syntax accepted locally (`GraphOp` / `MATCH`
+patterns and cluster-only statements remain Origin-only).
 
 | Engine          | DDL example                                                    |
 | --------------- | -------------------------------------------------------------- |
@@ -148,11 +154,11 @@ This command must be run from the `nodedb-lite/` workspace directory.
 
 ## Limitations
 
-- **In-memory only** — no native filesystem. Use IndexedDB/`localStorage` via a wrapper if persistence is needed across reloads.
-- **Single-threaded** — runs on the JS/WASM main thread; no thread-per-core, no parallelism.
-- **No io_uring, no native sockets** — storage and networking go through host APIs.
-- **No cluster role** — Lite-WASM cannot serve as a Raft member or vShard host. It is a client/edge node only.
-- **Bundle size** — measure your own build; gzip before serving.
+- **Browser persistence requires OPFS** — use `openPersistent` (or `openPersistentWithConfig`, `openPersistentExisting`, `openPersistentReadOnly`) with the `opfs` Cargo feature and a served `OPFS_WORKER_JS` Web Worker script. In-memory opens (`openInMemory`, `open`, `openWithConfig`) remain volatile. Node.js lacks OPFS and runs in-memory only.
+- **Single-threaded host context** — WASM runs in one JS execution context without native thread-per-core `io_uring`. OPFS sync I/O runs inside PageDB's dedicated Web Worker.
+- **No native sockets** — storage and networking use browser or Node.js host APIs.
+- **No cluster role** — Lite-WASM runs as an embedded client and edge sync node, never as a Raft or vShard member.
+- **Bundle size** — measure your own build and gzip before serving.
 
 ## Size Optimization
 

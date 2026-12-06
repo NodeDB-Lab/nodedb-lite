@@ -29,13 +29,23 @@ pub(super) fn checked_edge_id(
     from: &NodeId,
     to: &NodeId,
     label: &str,
+    edge_id: &str,
 ) -> Result<EdgeId, LiteError> {
     check_edge(statement, from, to, label)?;
-    EdgeId::try_first(from.clone(), to.clone(), label).map_err(|e| LiteError::BadRequest {
-        detail: format!(
-            "{statement}: edge label '{}' is refused: {e}",
-            label.escape_debug()
-        ),
+    EdgeId::try_with_id(from.clone(), to.clone(), label, edge_id).map_err(|e| {
+        LiteError::BadRequest {
+            detail: if edge_id.is_empty() {
+                format!(
+                    "{statement}: edge label '{}' is refused: {e}",
+                    label.escape_debug()
+                )
+            } else {
+                format!(
+                    "{statement}: edge '{edge_id}' with label '{}' is refused: {e}",
+                    label.escape_debug()
+                )
+            },
+        }
     })
 }
 

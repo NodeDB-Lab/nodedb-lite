@@ -6,6 +6,7 @@ use crate::query::document_ops::unit::DocumentWriteOptions;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::kv_ops::writes::statement::{self, Targets};
 use crate::storage::engine::StorageEngine;
+use nodedb_physical::physical_plan::UpdateValue;
 use nodedb_sql::types::filter::Filter;
 use nodedb_sql::types::{ResolvedReturning, SqlValue};
 use nodedb_sql::types_expr::SqlExpr;
@@ -59,22 +60,18 @@ pub(super) fn lower_kv_update<'a, S: StorageEngine + 'a>(
     let updates = assignments
         .iter()
         .map(|(field, expression)| {
-            let SqlExpr::Literal(value) = expression else {
-                return Err(LiteError::BadRequest {
-                    detail: format!(
-                        "UPDATE on KV collection '{collection}' requires a literal for '{field}'"
-                    ),
-                });
+            let value = match expression {
+                SqlExpr::Literal(literal) => {
+                    let value = crate::query::filter_convert::sql_value_to_value(literal)?;
+                    UpdateValue::Literal(nodedb_types::value_to_msgpack(&value).map_err(
+                        |error| LiteError::Serialization {
+                            detail: format!("encode UPDATE field '{field}': {error}"),
+                        },
+                    )?)
+                }
+                other => UpdateValue::Expr(crate::query::expr_convert::convert_sql_expr(other)?),
             };
-            let value = crate::query::filter_convert::sql_value_to_value(value)?;
-            Ok((
-                field.clone(),
-                nodedb_types::value_to_msgpack(&value).map_err(|error| {
-                    LiteError::Serialization {
-                        detail: format!("encode UPDATE field '{field}': {error}"),
-                    }
-                })?,
-            ))
+            Ok((field.clone(), value))
         })
         .collect::<Result<Vec<_>, LiteError>>()?;
     let collection = collection.to_owned();
@@ -201,5 +198,19 @@ mod tests {
             .expect("delete");
         assert_eq!(r.rows_affected, 0);
         assert_eq!(queued(&db).await.len(), before);
+    }
+
+    #[tokio::test]
+    async fn an_update_expression_evaluates_against_the_pre_image() {
+        let db = open_db().await;
+        let r = db
+            .execute_sql("UPDATE items SET n = n + 10 WHERE key = 'i1'", &[])
+            .await
+            .expect("update expression");
+        assert_eq!(r.rows_affected, 1);
+        assert_eq!(
+            rows(&db, "SELECT n FROM items WHERE key = 'i1'").await,
+            vec![vec![Value::Integer(11)]]
+        );
     }
 }

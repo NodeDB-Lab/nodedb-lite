@@ -122,7 +122,10 @@ async fn a_field_set_reorders_the_row() {
         engine,
         "players",
         b"a",
-        &[("score".to_string(), update)],
+        &[(
+            "score".to_string(),
+            nodedb_physical::physical_plan::UpdateValue::Literal(update),
+        )],
         true,
     )
     .await

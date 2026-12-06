@@ -276,9 +276,9 @@ mod tests {
         use nodedb_types::{Surrogate, SurrogateBitmap};
 
         let mut csr = make_csr();
-        csr.set_node_surrogate("alice", Surrogate::new(1));
-        csr.set_node_surrogate("bob", Surrogate::new(2));
-        csr.set_node_surrogate("carol", Surrogate::new(3));
+        csr.set_node_surrogate("", "alice", Surrogate::new(1));
+        csr.set_node_surrogate("", "bob", Surrogate::new(2));
+        csr.set_node_surrogate("", "carol", Surrogate::new(3));
         let csr_map = make_csr_map(csr);
 
         let bm = SurrogateBitmap::from_iter([Surrogate::new(1)]);

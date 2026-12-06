@@ -9,7 +9,7 @@ use nodedb_types::id::EdgeId;
 
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::fts::coordinator::TextMutationPermit;
-use crate::engine::graph::csr_unit::CsrPass;
+use crate::engine::graph::csr_unit::{CsrEdge, CsrPass};
 use crate::engine::graph::edge::edge_crdt_collection;
 use crate::engine::graph::history;
 use crate::error::LiteError;
@@ -44,8 +44,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
 /// Delete every `(collection, edges)` group as one unit. Returns the edges
 /// that were live and are now deleted.
 ///
-/// An edge is named by its endpoints and label: the `seq` of each id is
-/// ignored. An edge named twice in one collection counts once.
+/// An edge is named by its endpoints, label, and edge_id: the `seq` of each
+/// id is ignored. An edge named twice in one collection counts once.
 pub(crate) async fn delete_edges<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
     statement: &str,
@@ -74,7 +74,8 @@ async fn delete_edges_admitted<S: StorageEngine>(
     for &(collection, edges) in groups {
         let mut group: Vec<(&EdgeId, String)> = Vec::with_capacity(edges.len());
         for edge in edges {
-            let key = checked_edge_id(statement, &edge.src, &edge.dst, &edge.label)?.to_string();
+            let key = checked_edge_id(statement, &edge.src, &edge.dst, &edge.label, &edge.edge_id)?
+                .to_string();
             if seen.insert((collection, key.clone())) {
                 group.push((edge, key));
             }
@@ -118,11 +119,17 @@ async fn delete_edges_admitted<S: StorageEngine>(
     let mut units: Vec<PreparedCrdtUnit> = Vec::new();
     let mut live = 0u64;
     for &(collection, ref group) in &targets {
-        let csr_edges: Vec<(&str, &str, &str)> = group
+        let csr_edges: Vec<CsrEdge> = group
             .iter()
-            .map(|(e, _)| (e.src.as_str(), e.label.as_str(), e.dst.as_str()))
+            .map(|(e, _)| CsrEdge {
+                src: e.src.as_str().to_owned(),
+                label: e.label.clone(),
+                dst: e.dst.as_str().to_owned(),
+                edge_id: e.edge_id.clone(),
+                weight: 1.0,
+            })
             .collect();
-        steps.stage(collection, &csr_edges, CsrPass::Remove)?;
+        steps.stage(collection, csr_edges, CsrPass::Remove)?;
 
         let edge_coll = edge_crdt_collection(collection);
         let rows: Vec<(&str, CrdtUnitWrite<'_>)> = group

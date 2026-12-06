@@ -19,6 +19,7 @@ pub(super) struct EdgePutFields<'p> {
     pub src_id: &'p str,
     pub label: &'p str,
     pub dst_id: &'p str,
+    pub edge_id: &'p str,
     pub properties: &'p [u8],
     pub valid_from_ms: Option<i64>,
     pub valid_until_ms: Option<i64>,
@@ -34,6 +35,7 @@ pub(super) fn edge_put<'a, S: StorageEngine + 'a>(
         src_id,
         label,
         dst_id,
+        edge_id,
         properties,
         valid_from_ms,
         valid_until_ms,
@@ -46,6 +48,7 @@ pub(super) fn edge_put<'a, S: StorageEngine + 'a>(
     let src_id = src_id.to_owned();
     let label = label.to_owned();
     let dst_id = dst_id.to_owned();
+    let edge_id = edge_id.to_owned();
     let properties = properties.to_vec();
     Box::pin(async move {
         edges::edge_put(
@@ -55,6 +58,7 @@ pub(super) fn edge_put<'a, S: StorageEngine + 'a>(
                 src_id: &src_id,
                 label: &label,
                 dst_id: &dst_id,
+                edge_id: &edge_id,
                 properties: &properties,
                 valid_from_ms,
                 valid_until_ms,
@@ -77,6 +81,7 @@ pub(super) fn edge_put_batch<'a, S: StorageEngine + 'a>(
     Box::pin(async move { edges::edge_put_batch(handles, &batch_edges).await })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn edge_delete<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     permit: Option<&'a crate::engine::fts::coordinator::TextMutationPermit>,
@@ -84,6 +89,7 @@ pub(super) fn edge_delete<'a, S: StorageEngine + 'a>(
     src_id: &str,
     label: &str,
     dst_id: &str,
+    edge_id: &str,
     rls_write_check: &RlsWriteCheck,
 ) -> Result<GraphFut<'a>, LiteError> {
     deny_policy("GraphOp::EdgeDelete", None, &[], rls_write_check)?;
@@ -95,8 +101,13 @@ pub(super) fn edge_delete<'a, S: StorageEngine + 'a>(
     let src_id = src_id.to_owned();
     let label = label.to_owned();
     let dst_id = dst_id.to_owned();
+    let edge_id = edge_id.to_owned();
     Ok(Box::pin(async move {
-        edges::edge_delete(handles, (collection.as_str(), &src_id, &label, &dst_id)).await
+        edges::edge_delete(
+            handles,
+            (collection.as_str(), &src_id, &label, &dst_id, &edge_id),
+        )
+        .await
     }))
 }
 
@@ -155,6 +166,7 @@ mod tests {
             src_id: "a".into(),
             label: "E".into(),
             dst_id: "b".into(),
+            edge_id: String::new(),
             properties: Vec::new(),
             src_surrogate: Surrogate::ZERO,
             dst_surrogate: Surrogate::ZERO,

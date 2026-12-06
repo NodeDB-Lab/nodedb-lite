@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use nodedb_mem::ScopedMemory;
 
-use crate::engine::graph::csr_unit::{CsrPass, StagedPass};
+use crate::engine::graph::csr_unit::{CsrEdge, CsrPass, StagedPass};
 use crate::engine::graph::index::CsrIndex;
 pub(crate) use crate::engine::graph::published::CsrMap;
 use crate::engine::graph::published::{csr_collections_view, fork_csr};
@@ -64,12 +64,7 @@ impl StagedGraph {
     }
 
     /// Record the CSR pass of one staged edge write.
-    pub(crate) fn record_pass(
-        &mut self,
-        collection: &str,
-        edges: Vec<(String, String, String)>,
-        pass: CsrPass,
-    ) {
+    pub(crate) fn record_pass(&mut self, collection: &str, edges: Vec<CsrEdge>, pass: CsrPass) {
         if !edges.is_empty() {
             self.passes.push(StagedPass {
                 collection: collection.to_owned(),

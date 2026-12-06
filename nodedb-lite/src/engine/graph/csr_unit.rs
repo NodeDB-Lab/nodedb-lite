@@ -23,23 +23,41 @@ pub(crate) enum CsrPass {
     Remove,
 }
 
+/// One directed edge in a CSR pass.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CsrEdge {
+    pub(crate) src: String,
+    pub(crate) label: String,
+    pub(crate) dst: String,
+    pub(crate) edge_id: String,
+    pub(crate) weight: f64,
+}
+
 /// One CSR pass of an edge write, held until its commit applies it.
 #[derive(Clone, Debug)]
 pub(crate) struct StagedPass {
     pub(crate) collection: String,
-    /// Each `(src, label, dst)` edge of the pass.
-    pub(crate) edges: Vec<(String, String, String)>,
+    /// Each edge of the pass.
+    pub(crate) edges: Vec<CsrEdge>,
     pub(crate) pass: CsrPass,
 }
 
 impl StagedPass {
-    /// The pass over borrowed `(src, label, dst)` edges.
+    /// The pass over borrowed simple `(src, label, dst)` edges (`edge_id = ""`,
+    /// `weight = 1.0`).
+    #[cfg(test)]
     pub(crate) fn owned(collection: &str, edges: &[(&str, &str, &str)], pass: CsrPass) -> Self {
         Self {
             collection: collection.to_owned(),
             edges: edges
                 .iter()
-                .map(|&(src, label, dst)| (src.to_owned(), label.to_owned(), dst.to_owned()))
+                .map(|&(src, label, dst)| CsrEdge {
+                    src: src.to_owned(),
+                    label: label.to_owned(),
+                    dst: dst.to_owned(),
+                    edge_id: String::new(),
+                    weight: 1.0,
+                })
                 .collect(),
             pass,
         }
@@ -76,14 +94,31 @@ impl StagedPass {
     /// An add the CSR refuses stops the pass and returns the refusal. The
     /// edges before it keep the pass.
     pub(crate) fn apply_to_csr(&self, csr: &mut CsrIndex) -> Result<(), LiteError> {
-        for (src, label, dst) in &self.edges {
+        for edge in &self.edges {
             match self.pass {
                 CsrPass::Add => csr
-                    .add_edge(src, label, dst)
+                    .put_edge_with_id_in_collection(
+                        &edge.src,
+                        &edge.label,
+                        &edge.dst,
+                        &edge.edge_id,
+                        "",
+                        edge.weight,
+                    )
+                    .map(drop)
                     .map_err(|e| LiteError::Storage {
-                        detail: format!("graph CSR refused edge ({src})-[{label}]->({dst}): {e}"),
+                        detail: format!(
+                            "graph CSR refused edge ({})-[{}]->({}): {e}",
+                            edge.src, edge.label, edge.dst
+                        ),
                     })?,
-                CsrPass::Remove => csr.remove_edge(src, label, dst),
+                CsrPass::Remove => csr.remove_edge_with_id_in_collection(
+                    &edge.src,
+                    &edge.label,
+                    &edge.dst,
+                    &edge.edge_id,
+                    "",
+                ),
             }
         }
         Ok(())
@@ -114,14 +149,14 @@ pub(crate) fn check_csr_growth(
     for staged in passes.iter().filter(|staged| staged.pass == CsrPass::Add) {
         let csr = live.get(&staged.collection);
         let growth = grown.entry(staged.collection.as_str()).or_default();
-        for (src, label, dst) in &staged.edges {
-            for node in [src.as_str(), dst.as_str()] {
+        for edge in &staged.edges {
+            for node in [edge.src.as_str(), edge.dst.as_str()] {
                 if !csr.is_some_and(|csr| csr.contains_node(node)) {
                     growth.nodes.insert(node);
                 }
             }
-            if csr.and_then(|csr| csr.label_id(label)).is_none() {
-                growth.labels.insert(label.as_str());
+            if csr.and_then(|csr| csr.label_id(&edge.label)).is_none() {
+                growth.labels.insert(edge.label.as_str());
             }
         }
     }
@@ -201,5 +236,87 @@ mod tests {
             StagedPass::owned("h", &[("a", "E", "b")], CsrPass::Remove),
         ];
         check_csr_growth(&map, &passes, &[("g", "c")]).unwrap();
+    }
+
+    #[test]
+    fn parallel_edges_with_weights_add_update_and_remove_independently() {
+        let memory = memory();
+        let mut map = HashMap::new();
+        let mut deferred = Vec::new();
+        let add = StagedPass {
+            collection: "g".into(),
+            edges: vec![
+                CsrEdge {
+                    src: "a".into(),
+                    label: "E".into(),
+                    dst: "b".into(),
+                    edge_id: "e1".into(),
+                    weight: 2.5,
+                },
+                CsrEdge {
+                    src: "a".into(),
+                    label: "E".into(),
+                    dst: "b".into(),
+                    edge_id: "e2".into(),
+                    weight: 7.0,
+                },
+            ],
+            pass: CsrPass::Add,
+        };
+        add.apply_to(&mut map, &memory, &mut deferred).unwrap();
+        let rows = map["g"].neighbor_rows_with_weights(
+            "a",
+            &["E"],
+            nodedb_graph::Direction::Out,
+            None,
+            true,
+        );
+        assert_eq!(rows.len(), 2);
+
+        let update_e1 = StagedPass {
+            collection: "g".into(),
+            edges: vec![CsrEdge {
+                src: "a".into(),
+                label: "E".into(),
+                dst: "b".into(),
+                edge_id: "e1".into(),
+                weight: 1.5,
+            }],
+            pass: CsrPass::Add,
+        };
+        update_e1
+            .apply_to(&mut map, &memory, &mut deferred)
+            .unwrap();
+        assert_eq!(
+            map["g"].edge_weight_in_collection_with_id("a", "E", "b", "e1", ""),
+            Some(1.5)
+        );
+        assert_eq!(
+            map["g"].edge_weight_in_collection_with_id("a", "E", "b", "e2", ""),
+            Some(7.0)
+        );
+
+        let remove_e1 = StagedPass {
+            collection: "g".into(),
+            edges: vec![CsrEdge {
+                src: "a".into(),
+                label: "E".into(),
+                dst: "b".into(),
+                edge_id: "e1".into(),
+                weight: 1.0,
+            }],
+            pass: CsrPass::Remove,
+        };
+        remove_e1
+            .apply_to(&mut map, &memory, &mut deferred)
+            .unwrap();
+        assert_eq!(
+            map["g"].edge_weight_in_collection_with_id("a", "E", "b", "e1", ""),
+            None
+        );
+        assert_eq!(
+            map["g"].edge_weight_in_collection_with_id("a", "E", "b", "e2", ""),
+            Some(7.0)
+        );
     }
 }

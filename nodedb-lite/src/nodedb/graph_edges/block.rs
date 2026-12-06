@@ -12,8 +12,10 @@
 use nodedb_types::id::EdgeId;
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
-use crate::engine::graph::csr_unit::{CsrPass, StagedPass};
-use crate::engine::graph::edge::{edge_crdt_collection, edge_crdt_fields, edge_history_value};
+use crate::engine::graph::csr_unit::{CsrEdge, CsrPass, StagedPass};
+use crate::engine::graph::edge::{
+    edge_crdt_collection, edge_crdt_fields, edge_history_value, edge_weight_of,
+};
 use crate::engine::graph::history::{self, EdgeValidTime};
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
@@ -48,7 +50,7 @@ pub(super) async fn stage_inserts<S: StorageEngine>(
             refuse_valid_time_without_history(statement, collection, edges)?;
         }
         for edge in edges {
-            let id = checked_edge_id(statement, edge.from, edge.to, edge.label)?;
+            let id = checked_edge_id(statement, edge.from, edge.to, edge.label, edge.edge_id)?;
             let valid = EdgeValidTime::resolve(edge.valid_from_ms, edge.valid_until_ms)?;
             planned.push((collection, edge, id.to_string(), valid, bitemporal));
             edge_ids.push(id);
@@ -87,12 +89,12 @@ pub(super) async fn stage_inserts<S: StorageEngine>(
     for &(collection, edges) in groups {
         let pass = edges
             .iter()
-            .map(|edge| {
-                (
-                    edge.from.as_str().to_owned(),
-                    edge.label.to_owned(),
-                    edge.to.as_str().to_owned(),
-                )
+            .map(|edge| CsrEdge {
+                src: edge.from.as_str().to_owned(),
+                label: edge.label.to_owned(),
+                dst: edge.to.as_str().to_owned(),
+                edge_id: edge.edge_id.to_owned(),
+                weight: edge_weight_of(&edge.properties),
             })
             .collect();
         graph.record_pass(collection, pass, CsrPass::Add);
@@ -145,12 +147,12 @@ pub(super) async fn stage_deletes<S: StorageEngine>(
         }
         let pass = group
             .iter()
-            .map(|(edge, _)| {
-                (
-                    edge.src.as_str().to_owned(),
-                    edge.label.clone(),
-                    edge.dst.as_str().to_owned(),
-                )
+            .map(|(edge, _)| CsrEdge {
+                src: edge.src.as_str().to_owned(),
+                label: edge.label.clone(),
+                dst: edge.dst.as_str().to_owned(),
+                edge_id: edge.edge_id.clone(),
+                weight: 1.0,
             })
             .collect();
         graph.record_pass(collection, pass, CsrPass::Remove);

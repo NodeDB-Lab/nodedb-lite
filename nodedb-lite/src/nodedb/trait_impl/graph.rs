@@ -12,7 +12,7 @@ use nodedb_types::value::Value;
 
 use nodedb_graph::params::{AlgoParams, GraphAlgorithm};
 
-use crate::engine::graph::edge::{edge_crdt_collection, edge_id_for};
+use crate::engine::graph::edge::{edge_crdt_collection, edge_id_with_id};
 use crate::engine::graph::published::csr_view_for_collection;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_value_to_document;
@@ -32,18 +32,34 @@ impl<S: StorageEngine> NodeDbLite<S> {
         edge_type: &str,
         properties: Option<Document>,
     ) -> NodeDbResult<EdgeId> {
-        let edge_id = edge_id_for(from, to, edge_type)?;
+        self.graph_insert_edge_with_id_impl(collection, from, to, edge_type, "", properties)
+            .await
+    }
+
+    /// Insert one parallel edge with explicit `edge_id` through the edge
+    /// insert unit.
+    pub(super) async fn graph_insert_edge_with_id_impl(
+        &self,
+        collection: &str,
+        from: &NodeId,
+        to: &NodeId,
+        edge_type: &str,
+        edge_id: &str,
+        properties: Option<Document>,
+    ) -> NodeDbResult<EdgeId> {
+        let id = edge_id_with_id(from, to, edge_type, edge_id)?;
         let edge = EdgeInsert {
             from,
             to,
             label: edge_type,
+            edge_id,
             properties,
             valid_from_ms: None,
             valid_until_ms: None,
         };
         self.insert_edge_unit("graph_insert_edge", collection, &[edge])
             .await?;
-        Ok(edge_id)
+        Ok(id)
     }
 
     /// Delete one edge through the edge delete unit. An edge that is not
