@@ -19,7 +19,8 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::{
-    apply_filters, apply_projection, decode_filters, maps_to_result, scan_collection,
+    apply_filters, apply_projection, apply_rls_and_filters, decode_filters, maps_to_result,
+    scan_collection,
 };
 use crate::query::query_ops::lateral_columns::{
     InnerColumns, decode_inner_computed, extend_inner_row,
@@ -69,6 +70,7 @@ pub struct LateralLoopSpec<'a> {
     pub outer_alias: &'a str,
     pub inner_collection: &'a str,
     pub inner_filters: &'a [u8],
+    pub inner_rls_filters: &'a [u8],
     pub inner_order_by: &'a [SortKeySpec],
     pub inner_limit: usize,
     pub inner_computed: &'a [u8],
@@ -215,6 +217,7 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
         outer_alias,
         inner_collection,
         inner_filters,
+        inner_rls_filters,
         inner_order_by,
         inner_limit,
         inner_computed,
@@ -237,13 +240,15 @@ pub async fn execute_lateral_loop<S: StorageEngine>(
         });
     }
 
+    let rls_filters = decode_filters(inner_rls_filters)?;
     let base_inner_filters = decode_filters(inner_filters)?;
     let computed = decode_inner_computed(inner_computed)?;
     let on = decode_filters(join_filters)?;
     let crs = engine.crs_context();
     // The scan reads no outer value, so one scan serves every outer row. The
     // inner filters bind their outer columns per outer row.
-    let inner_all = scan_collection(engine, inner_collection, inner_scope).await?;
+    let raw_inner = scan_collection(engine, inner_collection, inner_scope).await?;
+    let inner_all = apply_rls_and_filters(raw_inner, &rls_filters, &[], &crs)?;
     let on_tests = physical_on_tests(engine, on_subqueries).await?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();

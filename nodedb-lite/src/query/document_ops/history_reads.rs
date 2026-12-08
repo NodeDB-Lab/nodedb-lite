@@ -82,12 +82,14 @@ pub(crate) async fn scan_at<S: StorageEngine>(
         scope,
         valid_at_ms,
         filters,
+        rls_filters,
         limit,
         offset,
     } = read;
     let filters = decode_filters(filters)?;
+    let rls = decode_filters(rls_filters)?;
     let history = history_cut(engine, collection, scope, valid_at_ms).await?;
-    let result = match (history, filters.is_empty()) {
+    let result = match (history, filters.is_empty() && rls.is_empty()) {
         (None, true) => return reads::scan(engine, collection, limit, offset).await,
         (None, false) => reads::scan(engine, collection, usize::MAX, 0).await?,
         (Some(cut), _) => match engine.strict.schema(collection) {
@@ -114,10 +116,11 @@ pub(crate) async fn scan_at<S: StorageEngine>(
     let QueryResult { columns, rows, .. } = result;
     let mut kept = Vec::new();
     for row in rows {
-        if filters.is_empty()
+        if (rls.is_empty() && filters.is_empty())
             || row_matches(
                 &columns,
                 &row,
+                &rls,
                 &filters,
                 engine.strict.schema(collection).is_none(),
                 engine,
@@ -139,6 +142,7 @@ pub(crate) struct ScanRead<'a> {
     pub scope: SystemTimeScope,
     pub valid_at_ms: Option<i64>,
     pub filters: &'a [u8],
+    pub rls_filters: &'a [u8],
     pub limit: usize,
     pub offset: usize,
 }
@@ -150,6 +154,7 @@ impl ScanRead<'_> {
             scope,
             valid_at_ms: None,
             filters: &[],
+            rls_filters: &[],
             limit: usize::MAX,
             offset: 0,
         }
@@ -374,13 +379,14 @@ fn data_result(rows: Vec<DocRow>, identity_column: &str) -> Result<QueryResult, 
     })
 }
 
-/// Whether one scan row passes `filters`.
+/// Whether one scan row passes `rls` (fail-closed) and `filters`.
 ///
 /// A schemaless row matches on its decoded `data` document plus its identity column. A
 /// strict row matches on its columns.
 fn row_matches<S: StorageEngine>(
     columns: &[String],
     row: &[Value],
+    rls: &[ScanFilter],
     filters: &[ScanFilter],
     schemaless: bool,
     engine: &LiteQueryEngine<S>,
@@ -399,7 +405,8 @@ fn row_matches<S: StorageEngine>(
             }
         }
     }
-    Ok(ScanFilter::all_match_value(
+    Ok(ScanFilter::rls_then_where_value(
+        rls,
         filters,
         &Value::Object(doc),
         &engine.crs_context(),

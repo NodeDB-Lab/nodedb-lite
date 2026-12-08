@@ -30,12 +30,18 @@ pub(super) async fn read_source<S: StorageEngine>(
     let (rows, column_map) = match source {
         RowSource::DocumentPages(page) => {
             let rows = read_documents(engine, page.collection.as_str(), page.system_time).await?;
+            let rls = decode_scan_filters(&page.rls_filters)?;
             let filters = decode_scan_filters(&page.filters)?;
             let crs = engine.crs_context();
             let mut selected = Vec::new();
             let mut skipped = 0;
             for (_, fields) in rows {
-                if !ScanFilter::all_match_value(&filters, &Value::Object(fields.clone()), &crs)? {
+                if !ScanFilter::rls_then_where_value(
+                    &rls,
+                    &filters,
+                    &Value::Object(fields.clone()),
+                    &crs,
+                )? {
                     continue;
                 }
                 if skipped < page.offset {
@@ -137,6 +143,7 @@ mod tests {
             collection: QualifiedCollection::from_stored(DatabaseId::DEFAULT, "source".into())
                 .expect("collection"),
             filters,
+            rls_filters: Vec::new(),
             system_time: SystemTimeScope::Current,
             offset: 1,
             limit: Some(1),

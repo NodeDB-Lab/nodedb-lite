@@ -51,6 +51,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             offset,
             sort_keys,
             filters,
+            rls_filters,
             distinct,
             projection,
             computed_columns,
@@ -79,6 +80,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             }
             let col = collection.clone();
             let filters = filters.clone();
+            let rls_filters = rls_filters.clone();
             let scope = *system_time;
             let valid_at_ms = *valid_at_ms;
             let limit = *limit;
@@ -91,6 +93,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
                         scope,
                         valid_at_ms,
                         filters: &filters,
+                        rls_filters: &rls_filters,
                         limit,
                         offset,
                     },
@@ -316,6 +319,7 @@ mod tests {
             offset: 0,
             sort_keys,
             filters: Vec::new(),
+            rls_filters: Vec::new(),
             distinct: false,
             projection: Vec::new(),
             computed_columns: Vec::new(),

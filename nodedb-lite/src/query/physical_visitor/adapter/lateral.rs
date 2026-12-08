@@ -22,6 +22,7 @@ pub(super) struct TopKOp<'b> {
     pub outer_alias: &'b str,
     pub inner_collection: &'b QualifiedCollection,
     pub inner_filters: &'b [u8],
+    pub inner_rls_filters: &'b [u8],
     pub inner_order_by: &'b [SortKeySpec],
     pub inner_limit: &'b usize,
     pub inner_computed: &'b [u8],
@@ -40,6 +41,7 @@ pub(super) struct LoopOp<'b> {
     pub outer_alias: &'b str,
     pub inner_collection: &'b QualifiedCollection,
     pub inner_filters: &'b [u8],
+    pub inner_rls_filters: &'b [u8],
     pub inner_order_by: &'b [SortKeySpec],
     pub inner_limit: &'b usize,
     pub inner_computed: &'b [u8],
@@ -62,6 +64,7 @@ pub(super) fn top_k<'a, S: StorageEngine + 'a>(
     let outer_alias = op.outer_alias.to_owned();
     let inner_collection = op.inner_collection.clone();
     let inner_filters = op.inner_filters.to_vec();
+    let inner_rls_filters = op.inner_rls_filters.to_vec();
     let inner_order_by = op.inner_order_by.to_vec();
     let inner_limit = *op.inner_limit;
     let inner_computed = op.inner_computed.to_vec();
@@ -80,6 +83,7 @@ pub(super) fn top_k<'a, S: StorageEngine + 'a>(
                 outer_alias: &outer_alias,
                 inner_collection: inner_collection.as_str(),
                 inner_filters: &inner_filters,
+                inner_rls_filters: &inner_rls_filters,
                 inner_order_by: &inner_order_by,
                 inner_limit,
                 inner_computed: &inner_computed,
@@ -105,6 +109,7 @@ pub(super) fn nested_loop<'a, S: StorageEngine + 'a>(
     let outer_alias = op.outer_alias.to_owned();
     let inner_collection = op.inner_collection.clone();
     let inner_filters = op.inner_filters.to_vec();
+    let inner_rls_filters = op.inner_rls_filters.to_vec();
     let inner_order_by = op.inner_order_by.to_vec();
     let inner_limit = *op.inner_limit;
     let inner_computed = op.inner_computed.to_vec();
@@ -124,6 +129,7 @@ pub(super) fn nested_loop<'a, S: StorageEngine + 'a>(
                 outer_alias: &outer_alias,
                 inner_collection: inner_collection.as_str(),
                 inner_filters: &inner_filters,
+                inner_rls_filters: &inner_rls_filters,
                 inner_order_by: &inner_order_by,
                 inner_limit,
                 inner_computed: &inner_computed,

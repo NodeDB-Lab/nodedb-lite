@@ -15,7 +15,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::{
-    apply_filters, decode_filters, maps_to_result, scan_collection,
+    apply_filters, apply_rls_and_filters, decode_filters, maps_to_result, scan_collection,
 };
 use crate::storage::engine::StorageEngine;
 
@@ -25,6 +25,7 @@ use crate::storage::engine::StorageEngine;
 /// slice means no filter.
 pub struct RecursiveScanSpec<'a> {
     pub collection: &'a str,
+    pub rls_filters: &'a [u8],
     pub base_filters: &'a [u8],
     pub recursive_filters: &'a [u8],
     pub join_link: Option<&'a (String, String)>,
@@ -46,6 +47,7 @@ pub async fn execute_recursive_scan<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     let RecursiveScanSpec {
         collection,
+        rls_filters,
         base_filters,
         recursive_filters,
         join_link,
@@ -54,11 +56,14 @@ pub async fn execute_recursive_scan<S: StorageEngine>(
         limit,
         scope,
     } = spec;
+    let rls_parsed = decode_filters(rls_filters)?;
     let base_parsed = decode_filters(base_filters)?;
     let rec_parsed = decode_filters(recursive_filters)?;
 
-    // All rows in the collection (scanned once; re-filtered each iteration).
-    let full_collection = scan_collection(engine, collection, scope).await?;
+    // All rows in the collection (scanned once; RLS fail-closed before anchor and steps).
+    let raw_collection = scan_collection(engine, collection, scope).await?;
+    let full_collection =
+        apply_rls_and_filters(raw_collection, &rls_parsed, &[], &engine.crs_context())?;
 
     // Anchor: base case rows.
     let anchor = apply_filters(full_collection.clone(), &base_parsed, &engine.crs_context())?;

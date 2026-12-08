@@ -40,6 +40,7 @@ pub(super) fn lower_recursive_scan<'a, S: StorageEngine + 'a>(
             nodedb_types::DatabaseId::DEFAULT,
             collection,
         ),
+        rls_filters: Vec::new(),
         base_filters: base_bytes,
         recursive_filters: rec_bytes,
         join_link: join_link.cloned(),

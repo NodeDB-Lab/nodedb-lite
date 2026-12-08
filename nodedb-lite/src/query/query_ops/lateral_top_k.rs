@@ -20,8 +20,8 @@ use crate::query::document_ops::is_strict;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::query::query_ops::joins::common::{
-    apply_filters, apply_projection, decode_filters, maps_to_result, merge_rows, rows_to_maps,
-    scan_collection_with_columns,
+    apply_filters, apply_projection, apply_rls_and_filters, decode_filters, maps_to_result,
+    merge_rows, rows_to_maps, scan_collection_with_columns,
 };
 use crate::query::query_ops::lateral_columns::{
     InnerColumns, decode_inner_computed, extend_inner_row,
@@ -43,6 +43,7 @@ pub struct LateralTopKSpec<'a> {
     pub outer_alias: &'a str,
     pub inner_collection: &'a str,
     pub inner_filters: &'a [u8],
+    pub inner_rls_filters: &'a [u8],
     pub inner_order_by: &'a [SortKeySpec],
     pub inner_limit: usize,
     pub inner_computed: &'a [u8],
@@ -235,6 +236,7 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
         outer_alias,
         inner_collection,
         inner_filters,
+        inner_rls_filters,
         inner_order_by,
         inner_limit,
         inner_computed,
@@ -246,6 +248,7 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
         left_join,
     } = spec;
     let outer_rows = execute_nested_plan(engine, outer_plan).await?;
+    let rls_filters = decode_filters(inner_rls_filters)?;
     // The inner rows key their fields bare, so each filter drops its
     // relation qualifier.
     let base_inner_filters = unqualify_inner_fields(decode_filters(inner_filters)?);
@@ -257,7 +260,8 @@ pub async fn execute_lateral_top_k<S: StorageEngine>(
     } else {
         inner_limit
     };
-    let (_, inner_all) = inner_rows_at(engine, inner_collection, inner_scope).await?;
+    let (_, raw_inner) = inner_rows_at(engine, inner_collection, inner_scope).await?;
+    let inner_all = apply_rls_and_filters(raw_inner, &rls_filters, &[], &crs)?;
     let on_tests = physical_on_tests(engine, on_subqueries).await?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();

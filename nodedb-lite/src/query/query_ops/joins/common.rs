@@ -75,13 +75,23 @@ pub fn apply_filters(
     filters: &[ScanFilter],
     crs: &CrsContext<'_>,
 ) -> Result<Vec<HashMap<String, Value>>, LiteError> {
-    if filters.is_empty() {
+    apply_rls_and_filters(rows, &[], filters, crs)
+}
+
+/// Filter `rows` by evaluating `rls` fail-closed before `filters`.
+pub fn apply_rls_and_filters(
+    rows: Vec<HashMap<String, Value>>,
+    rls: &[ScanFilter],
+    filters: &[ScanFilter],
+    crs: &CrsContext<'_>,
+) -> Result<Vec<HashMap<String, Value>>, LiteError> {
+    if rls.is_empty() && filters.is_empty() {
         return Ok(rows);
     }
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
         let doc = Value::Object(row);
-        if ScanFilter::all_match_value(filters, &doc, crs)?
+        if ScanFilter::rls_then_where_value(rls, filters, &doc, crs)?
             && let Value::Object(row) = doc
         {
             kept.push(row);

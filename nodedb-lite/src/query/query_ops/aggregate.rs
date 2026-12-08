@@ -33,6 +33,7 @@ pub struct AggregatePlan<'p> {
     pub group_by: &'p [GroupKeySpec],
     pub aggregates: &'p [AggregateSpec],
     pub filters: &'p [u8],
+    pub rls_filters: &'p [u8],
     pub having: &'p [u8],
     pub sort_keys: &'p [SortKeySpec],
     pub grouping_sets: &'p [Vec<u32>],
@@ -48,14 +49,16 @@ pub fn execute_aggregate(
         group_by,
         aggregates,
         filters,
+        rls_filters,
         having,
         sort_keys,
         grouping_sets,
     } = plan;
+    let rls = decode_filters(rls_filters)?;
     let scan_filters = decode_filters(filters)?;
     let having_filters = decode_filters(having)?;
 
-    let filtered = retain_matching(rows, &scan_filters, crs)?;
+    let filtered = retain_matching(rows, &rls, &scan_filters, crs)?;
 
     if grouping_sets.is_empty() {
         // Plain GROUP BY — single grouping set containing all group_by columns.
@@ -115,14 +118,16 @@ pub fn execute_partial_aggregate(
     group_by: &[String],
     aggregates: &[AggregateSpec],
     filters: &[u8],
+    rls_filters: &[u8],
     crs: &CrsContext<'_>,
 ) -> Result<QueryResult, LiteError> {
     // `QueryOp::PartialAggregate` groups by bare column names only, so the
     // column → spec lift is lossless here.
     let group_by: Vec<GroupKeySpec> = group_by.iter().map(GroupKeySpec::column).collect();
     let group_by = group_by.as_slice();
+    let rls = decode_filters(rls_filters)?;
     let scan_filters = decode_filters(filters)?;
-    let filtered = retain_matching(rows, &scan_filters, crs)?;
+    let filtered = retain_matching(rows, &rls, &scan_filters, crs)?;
 
     let grouped = group_rows(&filtered, group_by, crs)?;
     let result_rows = compute_aggregate_groups(grouped, aggregates, crs)?;
@@ -162,16 +167,17 @@ fn decode_filters(bytes: &[u8]) -> Result<Vec<ScanFilter>, LiteError> {
 /// so this replaces the `filter(..).collect()` form it grew out of.
 fn retain_matching(
     rows: Vec<HashMap<String, Value>>,
+    rls: &[ScanFilter],
     filters: &[ScanFilter],
     crs: &CrsContext<'_>,
 ) -> Result<Vec<HashMap<String, Value>>, LiteError> {
-    if filters.is_empty() {
+    if rls.is_empty() && filters.is_empty() {
         return Ok(rows);
     }
     let mut kept = Vec::with_capacity(rows.len());
     for row in rows {
         let doc = Value::Object(row);
-        if ScanFilter::all_match_value(filters, &doc, crs)?
+        if ScanFilter::rls_then_where_value(rls, filters, &doc, crs)?
             && let Value::Object(row) = doc
         {
             kept.push(row);

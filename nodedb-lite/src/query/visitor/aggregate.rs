@@ -203,6 +203,7 @@ pub(super) fn lower_aggregate<'a, S: StorageEngine + 'a>(
                 group_by: &group_cols,
                 aggregates: &agg_specs,
                 filters: &[],
+                rls_filters: &[],
                 having: &[],
                 sort_keys: &sort_pairs,
                 grouping_sets: &gs,

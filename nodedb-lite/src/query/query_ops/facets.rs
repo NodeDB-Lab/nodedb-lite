@@ -10,7 +10,7 @@ use nodedb_types::value::Value;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::{
-    apply_filters, decode_filters, maps_to_result, scan_collection,
+    apply_rls_and_filters, decode_filters, maps_to_result, scan_collection,
 };
 use crate::storage::engine::StorageEngine;
 
@@ -24,14 +24,21 @@ use crate::storage::engine::StorageEngine;
 pub async fn execute_facet_counts<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
+    rls_filters: &[u8],
     filters: &[u8],
     fields: &[String],
     limit_per_facet: usize,
     scope: SystemTimeScope,
 ) -> Result<QueryResult, LiteError> {
+    let parsed_rls = decode_filters(rls_filters)?;
     let parsed_filters = decode_filters(filters)?;
     let all_rows = scan_collection(engine, collection, scope).await?;
-    let rows = apply_filters(all_rows, &parsed_filters, &engine.crs_context())?;
+    let rows = apply_rls_and_filters(
+        all_rows,
+        &parsed_rls,
+        &parsed_filters,
+        &engine.crs_context(),
+    )?;
 
     let mut output: Vec<HashMap<String, Value>> = Vec::new();
 

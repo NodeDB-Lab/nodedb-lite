@@ -45,6 +45,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             group_by,
             aggregates,
             filters,
+            rls_filters,
             having,
             limit,
             sub_group_by,
@@ -73,6 +74,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             let group_by = group_by.clone();
             let aggregates = aggregates.clone();
             let filters = filters.clone();
+            let rls_filters = rls_filters.clone();
             let having = having.clone();
             let limit = *limit;
             let sort_keys = sort_keys.clone();
@@ -87,6 +89,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                         group_by: &group_by,
                         aggregates: &aggregates,
                         filters: &filters,
+                        rls_filters: &rls_filters,
                         having: &having,
                         sort_keys: &sort_keys,
                         grouping_sets: &grouping_sets,
@@ -104,12 +107,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             group_by,
             aggregates,
             filters,
+            rls_filters,
             system_time,
         } => {
             let collection = collection.clone();
             let group_by = group_by.clone();
             let aggregates = aggregates.clone();
             let filters = filters.clone();
+            let rls_filters = rls_filters.clone();
             let scope = *system_time;
             Ok(Box::pin(async move {
                 let rows = scan_collection(engine, collection.as_str(), scope).await?;
@@ -118,6 +123,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     &group_by,
                     &aggregates,
                     &filters,
+                    &rls_filters,
                     &engine.crs_context(),
                 )
             }))
@@ -322,22 +328,25 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
         QueryOp::FacetCounts {
             collection,
             filters,
+            rls_filters,
             fields,
             limit_per_facet,
             system_time,
         } => {
             let col = collection.clone();
             let filt = filters.clone();
+            let rls = rls_filters.clone();
             let fields = fields.clone();
             let lpf = *limit_per_facet;
             let scope = *system_time;
             Ok(Box::pin(async move {
-                execute_facet_counts(engine, col.as_str(), &filt, &fields, lpf, scope).await
+                execute_facet_counts(engine, col.as_str(), &rls, &filt, &fields, lpf, scope).await
             }))
         }
 
         QueryOp::RecursiveScan {
             collection,
+            rls_filters,
             base_filters,
             recursive_filters,
             join_link,
@@ -347,6 +356,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             system_time,
         } => {
             let col = collection.clone();
+            let rls = rls_filters.clone();
             let bf = base_filters.clone();
             let rf = recursive_filters.clone();
             let jl = join_link.clone();
@@ -359,6 +369,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     engine,
                     RecursiveScanSpec {
                         collection: col.as_str(),
+                        rls_filters: &rls,
                         base_filters: &bf,
                         recursive_filters: &rf,
                         join_link: jl.as_ref(),
@@ -407,6 +418,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             outer_alias,
             inner_collection,
             inner_filters,
+            inner_rls_filters,
             inner_order_by,
             inner_limit,
             inner_computed,
@@ -424,6 +436,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 outer_alias,
                 inner_collection,
                 inner_filters,
+                inner_rls_filters,
                 inner_order_by,
                 inner_limit,
                 inner_computed,
@@ -442,6 +455,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             outer_alias,
             inner_collection,
             inner_filters,
+            inner_rls_filters,
             inner_order_by,
             inner_limit,
             inner_computed,
@@ -460,6 +474,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 outer_alias,
                 inner_collection,
                 inner_filters,
+                inner_rls_filters,
                 inner_order_by,
                 inner_limit,
                 inner_computed,
