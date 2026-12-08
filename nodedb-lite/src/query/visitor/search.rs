@@ -56,6 +56,7 @@ pub(super) fn lower_multi_vector_search<'a, S: StorageEngine + 'a>(
         ef_search,
         filter_bitmap: None,
         rls_filters: Vec::new(),
+        filters: Vec::new(),
         system_time,
     };
     let mut phys = LiteDataPlaneVisitor::new(engine);
@@ -103,6 +104,7 @@ pub(super) fn lower_sparse_search<'a, S: StorageEngine + 'a>(
         query_entries: query_entries.to_vec(),
         top_k,
         filters: encode_scan_filters(filters)?,
+        rls_filters: Vec::new(),
         system_time,
     };
     let mut phys = LiteDataPlaneVisitor::new(engine);

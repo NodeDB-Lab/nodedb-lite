@@ -81,15 +81,3 @@ fn atom_to_metadata(atom: &PayloadAtom) -> Result<MetadataFilter, LiteError> {
         }),
     }
 }
-
-/// AND two optional filters.
-pub(crate) fn and_metadata(
-    a: Option<MetadataFilter>,
-    b: Option<MetadataFilter>,
-) -> Option<MetadataFilter> {
-    match (a, b) {
-        (None, None) => None,
-        (Some(f), None) | (None, Some(f)) => Some(f),
-        (Some(a), Some(b)) => Some(MetadataFilter::And(vec![a, b])),
-    }
-}

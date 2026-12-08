@@ -132,7 +132,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let filter = MetadataFilter::eq("tag", "keep");
+        let filter = vec![nodedb_query::scan_filter::ScanFilter {
+            field: "tag".into(),
+            op: nodedb_query::scan_filter::FilterOp::Eq,
+            value: Value::String("keep".into()),
+            clauses: Vec::new(),
+            expr: None,
+        }];
         let plan = PhysicalPlan::Vector(VectorOp::Search {
             collection: nodedb_types::QualifiedCollection::new(
                 nodedb_types::DatabaseId::DEFAULT,
@@ -144,7 +150,8 @@ mod tests {
             metric: nodedb_types::vector_distance::DistanceMetric::L2,
             filter_bitmap: None,
             field_name: "emb".into(),
-            rls_filters: zerompk::to_msgpack_vec(&filter).unwrap(),
+            rls_filters: Vec::new(),
+            filters: zerompk::to_msgpack_vec(&filter).unwrap(),
             inline_prefilter_plan: None,
             ann_options: nodedb_types::VectorAnnOptions::default(),
             skip_payload_fetch: false,

@@ -11,6 +11,7 @@ use crate::engine::vector::VectorIndexKey;
 use std::sync::Arc;
 
 use nodedb_physical::physical_plan::VectorOp;
+use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -19,7 +20,8 @@ use crate::engine::vector::search::{
 };
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::payload_filter::{and_metadata, payload_atoms_to_metadata};
+use crate::query::payload_filter::payload_atoms_to_metadata;
+use crate::query::scan_filter_convert::decode_scan_filters;
 use crate::query::search_cut::search_cut;
 use crate::storage::engine::StorageEngine;
 
@@ -58,6 +60,7 @@ where
             top_k,
             ef_search,
             rls_filters,
+            filters,
             metric,
             skip_payload_fetch,
             payload_filters,
@@ -71,21 +74,14 @@ where
             let k = *top_k;
             let ef = *ef_search;
             let metric = *metric;
-            let skip_payload_fetch = *skip_payload_fetch;
-            let rls_filter: Option<nodedb_types::filter::MetadataFilter> = if rls_filters.is_empty()
-            {
-                None
-            } else {
-                Some(
-                    zerompk::from_msgpack(rls_filters).map_err(|e| LiteError::Serialization {
-                        detail: format!("decode MetadataFilter: {e}"),
-                    })?,
-                )
-            };
+            let rls = decode_scan_filters(rls_filters)?;
+            let residual = decode_scan_filters(filters)?;
+            let has_scan_filters = !rls.is_empty() || !residual.is_empty();
+            // RLS and residual WHERE require payload rows regardless of projection.
+            let skip_payload_fetch = *skip_payload_fetch && !has_scan_filters;
             // Lite has no payload bitmap index: the atoms are evaluated
             // against each candidate's stored payload row instead.
-            let metadata_filter =
-                and_metadata(rls_filter, payload_atoms_to_metadata(payload_filters)?);
+            let metadata_filter = payload_atoms_to_metadata(payload_filters)?;
             let vector_state = Arc::clone(&engine.vector_state);
             let crdt = Arc::clone(&engine.crdt);
             Ok(Box::pin(async move {
@@ -93,8 +89,8 @@ where
                     search_cut(engine, "vector search", collection.as_str(), system_time).await?;
                 // A current filtered search judges a strict or columnar row by
                 // its stored fields. A search at a cut reads each body there.
-                let native = match (&metadata_filter, cut) {
-                    (Some(_), None) => {
+                let native = match (metadata_filter.is_some() || has_scan_filters, cut) {
+                    (true, None) => {
                         crate::query::text_index::native_index_fields(
                             engine,
                             &index_key,
@@ -104,28 +100,57 @@ where
                     }
                     _ => None,
                 };
-                let request = VectorSearchRequest {
-                    index_key: &index_key,
-                    collection: collection.as_str(),
-                    query: &query,
-                    k,
-                    filter: SearchFilter {
-                        metadata: metadata_filter.as_ref(),
-                        native_fields: native.as_ref(),
-                        ..SearchFilter::default()
-                    },
-                    tuning: AnnTuning {
-                        metric: Some(metric),
-                        ef_search: Some(ef),
-                        ..AnnTuning::default()
-                    },
-                    skip_payload_fetch,
+                let mut fetch_k = if has_scan_filters {
+                    k.saturating_mul(2).max(20)
+                } else {
+                    k
                 };
-                let results = match cut {
-                    Some(at) => run_vector_search_at(&vector_state, request, at).await?,
-                    None => run_vector_search(&vector_state, &crdt, request)
-                        .await
-                        .map_err(|e| LiteError::Query(e.to_string()))?,
+                let results = loop {
+                    let request = VectorSearchRequest {
+                        index_key: &index_key,
+                        collection: collection.as_str(),
+                        query: &query,
+                        k: fetch_k,
+                        filter: SearchFilter {
+                            metadata: metadata_filter.as_ref(),
+                            native_fields: native.as_ref(),
+                            ..SearchFilter::default()
+                        },
+                        tuning: AnnTuning {
+                            metric: Some(metric),
+                            ef_search: Some(ef),
+                            ..AnnTuning::default()
+                        },
+                        skip_payload_fetch,
+                    };
+                    let hits = match cut {
+                        Some(at) => run_vector_search_at(&vector_state, request, at).await?,
+                        None => run_vector_search(&vector_state, &crdt, request)
+                            .await
+                            .map_err(|e| LiteError::Query(e.to_string()))?,
+                    };
+                    if !has_scan_filters {
+                        break hits;
+                    }
+                    let exhausted = hits.len() < fetch_k || fetch_k == usize::MAX;
+                    let crs = engine.crs_context();
+                    let mut kept = Vec::with_capacity(k.min(hits.len()));
+                    for mut hit in hits {
+                        hit.metadata
+                            .entry("id".to_string())
+                            .or_insert_with(|| Value::String(hit.id.clone()));
+                        let doc = Value::Object(std::mem::take(&mut hit.metadata));
+                        if ScanFilter::rls_then_where_value(&rls, &residual, &doc, &crs)? {
+                            kept.push(hit);
+                            if kept.len() == k {
+                                break;
+                            }
+                        }
+                    }
+                    if kept.len() == k || exhausted {
+                        break kept;
+                    }
+                    fetch_k = fetch_k.saturating_mul(2);
                 };
 
                 // A strict or columnar row answers its primary-key id.

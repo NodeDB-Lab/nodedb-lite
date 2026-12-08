@@ -161,6 +161,7 @@ async fn nodedb_sparse_snapshot_isolates_api_and_physical_filtered_reads() {
                 query_entries: vec![(1, 1.0)],
                 top_k: 10,
                 filters: keep_filter.clone(),
+                rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,
             })
             .expect("build physical sparse search")

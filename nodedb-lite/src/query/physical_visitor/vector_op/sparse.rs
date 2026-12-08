@@ -35,6 +35,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             query_entries,
             top_k,
             filters,
+            rls_filters,
             system_time,
         } => sparse_search(
             engine,
@@ -44,6 +45,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 query_entries: query_entries.clone(),
                 top_k: *top_k,
                 filters: filters.clone(),
+                rls_filters: rls_filters.clone(),
                 system_time: *system_time,
             },
         ),
@@ -116,6 +118,7 @@ mod tests {
                 query_entries: vec![(1, 1.0)],
                 top_k: 10,
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
             },
         )
@@ -156,6 +159,7 @@ mod tests {
             query_entries: vec![(1, 1.0)],
             top_k: 1,
             filters,
+            rls_filters: Vec::new(),
             system_time,
         };
         let result = run_op(
@@ -205,6 +209,7 @@ mod tests {
                 query_entries: vec![(1, 1.0)],
                 top_k: 10,
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
             },
         )
@@ -223,6 +228,7 @@ mod tests {
                 query_entries: vec![(1, 1.0)],
                 top_k: 10,
                 filters: Vec::new(),
+                rls_filters: Vec::new(),
                 system_time: nodedb_types::SystemTimeScope::Current,
             },
         )

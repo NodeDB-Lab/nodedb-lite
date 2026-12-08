@@ -55,10 +55,12 @@ pub(super) struct SparseSearchParams {
     pub top_k: usize,
     /// The statement's residual `WHERE` as a zerompk `Vec<ScanFilter>`.
     pub filters: Vec<u8>,
+    /// RLS and permission-tree filters as a zerompk `Vec<ScanFilter>`.
+    pub rls_filters: Vec<u8>,
     pub system_time: SystemTimeScope,
 }
 
-/// Rank the `top_k` highest-scoring documents that pass the residual filter.
+/// Rank the `top_k` highest-scoring documents that pass RLS and the residual filter.
 ///
 /// With a filter the window doubles until `top_k` hits pass or the index
 /// holds no further candidate, as Origin's sparse search widens. The sparse
@@ -77,11 +79,13 @@ where
         query_entries,
         top_k,
         filters,
+        rls_filters,
         system_time,
     } = params;
     let query = SparseVector::from_entries(query_entries).map_err(|e| LiteError::BadRequest {
         detail: format!("SparseSearch: {e}"),
     })?;
+    let rls = decode_scan_filters(&rls_filters)?;
     let residual = decode_scan_filters(&filters)?;
     let sparse_state = Arc::clone(&engine.sparse_state);
     Ok(Box::pin(async move {
@@ -109,10 +113,10 @@ where
                 None => manager.search(&collection, &field_name, &query, k),
             }
         };
-        let hits = if residual.is_empty() {
+        let hits = if rls.is_empty() && residual.is_empty() {
             rank(top_k)
         } else {
-            filtered_window(engine, &collection, &residual, top_k, rank).await?
+            filtered_window(engine, &collection, &rls, &residual, top_k, rank).await?
         };
         // A strict or columnar row answers its primary-key id.
         let (mut ids, scores): (Vec<String>, Vec<f32>) =
@@ -132,8 +136,8 @@ where
     }))
 }
 
-/// The `top_k` highest-scoring hits whose rows pass `residual`. `rank(k)`
-/// returns the `k` best candidates, best first. The window starts at
+/// The `top_k` highest-scoring hits whose rows pass `rls` (fail-closed) then `residual`.
+/// `rank(k)` returns the `k` best candidates, best first. The window starts at
 /// `max(2 * top_k, 20)` and doubles until `top_k` pass or `rank` returns
 /// fewer candidates than asked for.
 ///
@@ -142,6 +146,7 @@ where
 async fn filtered_window<S, R>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
+    rls: &[ScanFilter],
     residual: &[ScanFilter],
     top_k: usize,
     rank: R,
@@ -161,7 +166,7 @@ where
             let Some(row) = row else {
                 continue;
             };
-            if ScanFilter::all_match_value(residual, &Value::Object(row), &crs)? {
+            if ScanFilter::rls_then_where_value(rls, residual, &Value::Object(row), &crs)? {
                 kept.push(hit);
                 if kept.len() == top_k {
                     break;
