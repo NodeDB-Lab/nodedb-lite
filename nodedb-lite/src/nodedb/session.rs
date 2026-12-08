@@ -144,6 +144,21 @@ impl<S: StorageEngine> LiteSession<'_, S> {
                     Ok(command_result("ROLLBACK"))
                 }
             },
+            TxnControl::CommitChain => {
+                match std::mem::replace(&mut self.state, SessionState::Idle) {
+                    SessionState::Idle => Ok(command_result("COMMIT")),
+                    SessionState::InBlock(stage) => {
+                        stage.commit(&db.query_engine).await?;
+                        self.state = SessionState::InBlock(TxnStage::begin(&db.query_engine));
+                        Ok(command_result("COMMIT"))
+                    }
+                    SessionState::Failed(stage) => {
+                        stage.rollback()?;
+                        self.state = SessionState::InBlock(TxnStage::begin(&db.query_engine));
+                        Ok(command_result("ROLLBACK"))
+                    }
+                }
+            }
             TxnControl::Rollback => match std::mem::replace(&mut self.state, SessionState::Idle) {
                 SessionState::Idle => Ok(command_result("ROLLBACK")),
                 SessionState::InBlock(stage) | SessionState::Failed(stage) => {
@@ -151,6 +166,16 @@ impl<S: StorageEngine> LiteSession<'_, S> {
                     Ok(command_result("ROLLBACK"))
                 }
             },
+            TxnControl::RollbackChain => {
+                match std::mem::replace(&mut self.state, SessionState::Idle) {
+                    SessionState::Idle => Ok(command_result("ROLLBACK")),
+                    SessionState::InBlock(stage) | SessionState::Failed(stage) => {
+                        stage.rollback()?;
+                        self.state = SessionState::InBlock(TxnStage::begin(&db.query_engine));
+                        Ok(command_result("ROLLBACK"))
+                    }
+                }
+            }
             TxnControl::Savepoint(name) => {
                 let result = match &mut self.state {
                     SessionState::Idle => {
@@ -279,8 +304,13 @@ impl<S: StorageEngine> Transaction<'_, S> {
     /// statement that opens or ends the block is refused: call
     /// [`Self::commit`] or [`Self::rollback`].
     pub async fn execute_sql(&mut self, sql: &str, params: &[Value]) -> NodeDbResult<QueryResult> {
-        if let Some(control @ (TxnControl::Begin(_) | TxnControl::Commit | TxnControl::Rollback)) =
-            classify(sql)
+        if let Some(
+            control @ (TxnControl::Begin(_)
+            | TxnControl::Commit
+            | TxnControl::CommitChain
+            | TxnControl::Rollback
+            | TxnControl::RollbackChain),
+        ) = classify(sql)
         {
             return Err(LiteError::from(TxnError::OwnedBlock {
                 statement: crate::query::txn::execute::command(&control).to_owned(),

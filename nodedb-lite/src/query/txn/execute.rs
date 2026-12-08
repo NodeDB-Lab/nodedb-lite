@@ -23,8 +23,8 @@ use super::stage::TxnStage;
 pub(crate) fn command(control: &TxnControl) -> &'static str {
     match control {
         TxnControl::Begin(_) => "BEGIN",
-        TxnControl::Commit => "COMMIT",
-        TxnControl::Rollback => "ROLLBACK",
+        TxnControl::Commit | TxnControl::CommitChain => "COMMIT",
+        TxnControl::Rollback | TxnControl::RollbackChain => "ROLLBACK",
         TxnControl::Savepoint(_) => "SAVEPOINT",
         TxnControl::Release(_) => "RELEASE SAVEPOINT",
         TxnControl::RollbackTo(_) => "ROLLBACK TO SAVEPOINT",
