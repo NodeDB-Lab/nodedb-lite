@@ -18,19 +18,35 @@ use crate::storage::engine::StorageEngine;
 use super::super::LitePhysicalFut;
 use super::super::policy::deny_policy;
 
+pub(super) struct SingleWriteArgs<'a> {
+    pub key: &'a [u8],
+    pub value: &'a [u8],
+    pub ttl_ms: u64,
+    pub rls_write_check: &'a RlsWriteCheck,
+    pub returning: &'a Option<ReturningSpec>,
+    pub rls_filters: &'a [u8],
+}
+
+pub(super) struct BatchWriteArgs<'a> {
+    pub entries: &'a [(Vec<u8>, Vec<u8>)],
+    pub ttl_ms: u64,
+    pub intent: &'a KvBatchIntent,
+    pub rls_write_check: &'a RlsWriteCheck,
+    pub returning: &'a Option<ReturningSpec>,
+    pub rls_filters: &'a [u8],
+}
+
 pub(super) fn put<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     collection: &QualifiedCollection,
-    key: &[u8],
-    value: &[u8],
-    ttl_ms: u64,
-    returning: &Option<ReturningSpec>,
-    rls_filters: &[u8],
+    args: SingleWriteArgs<'_>,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     let collection = collection.as_str().to_owned();
-    let entries = vec![(key.to_vec(), value.to_vec())];
-    let returning = returning.clone();
-    let filters = rls_filters.to_vec();
+    let entries = vec![(args.key.to_vec(), args.value.to_vec())];
+    let ttl_ms = args.ttl_ms;
+    let returning = args.returning.clone();
+    let filters = args.rls_filters.to_vec();
+    let write_check = args.rls_write_check.clone();
     Ok(Box::pin(async move {
         kv_ops::writes::statement::insert(
             engine,
@@ -42,7 +58,7 @@ pub(super) fn put<'a, S: StorageEngine + 'a>(
                 returning: returning.as_ref(),
                 sql_returning: None,
                 read_filters: &filters,
-                write_check: &RlsWriteCheck::NoPolicyApplies,
+                write_check: &write_check,
                 command: "UPSERT",
             },
         )
@@ -53,16 +69,14 @@ pub(super) fn put<'a, S: StorageEngine + 'a>(
 pub(super) fn insert<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     collection: &QualifiedCollection,
-    key: &[u8],
-    value: &[u8],
-    ttl_ms: u64,
-    returning: &Option<ReturningSpec>,
-    rls_filters: &[u8],
+    args: SingleWriteArgs<'_>,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     let collection = collection.as_str().to_owned();
-    let entries = vec![(key.to_vec(), value.to_vec())];
-    let returning = returning.clone();
-    let filters = rls_filters.to_vec();
+    let entries = vec![(args.key.to_vec(), args.value.to_vec())];
+    let ttl_ms = args.ttl_ms;
+    let returning = args.returning.clone();
+    let filters = args.rls_filters.to_vec();
+    let write_check = args.rls_write_check.clone();
     Ok(Box::pin(async move {
         kv_ops::writes::statement::insert(
             engine,
@@ -74,7 +88,7 @@ pub(super) fn insert<'a, S: StorageEngine + 'a>(
                 returning: returning.as_ref(),
                 sql_returning: None,
                 read_filters: &filters,
-                write_check: &RlsWriteCheck::NoPolicyApplies,
+                write_check: &write_check,
                 command: "INSERT",
             },
         )
@@ -195,17 +209,15 @@ pub(super) fn delete<'a, S: StorageEngine + 'a>(
 pub(super) fn batch_put<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     collection: &QualifiedCollection,
-    entries: &[(Vec<u8>, Vec<u8>)],
-    ttl_ms: u64,
-    intent: &KvBatchIntent,
-    returning: &Option<ReturningSpec>,
-    rls_filters: &[u8],
+    args: BatchWriteArgs<'_>,
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     let collection = collection.as_str().to_owned();
-    let entries = entries.to_vec();
-    let intent = intent.clone();
-    let returning = returning.clone();
-    let filters = rls_filters.to_vec();
+    let entries = args.entries.to_vec();
+    let ttl_ms = args.ttl_ms;
+    let intent = args.intent.clone();
+    let returning = args.returning.clone();
+    let filters = args.rls_filters.to_vec();
+    let op_write_check = args.rls_write_check.clone();
     Ok(Box::pin(async move {
         let command = if matches!(intent, KvBatchIntent::Put | KvBatchIntent::Upsert) {
             "UPSERT"
@@ -216,7 +228,7 @@ pub(super) fn batch_put<'a, S: StorageEngine + 'a>(
             KvBatchIntent::Merge {
                 rls_write_check, ..
             } => rls_write_check,
-            _ => &RlsWriteCheck::NoPolicyApplies,
+            _ => &op_write_check,
         };
         kv_ops::writes::statement::insert(
             engine,

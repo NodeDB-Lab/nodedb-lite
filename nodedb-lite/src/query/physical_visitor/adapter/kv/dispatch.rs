@@ -110,6 +110,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             value,
             ttl_ms,
             surrogate: _,
+            rls_write_check,
             returning,
             rls_filters,
             // Provenance marks a write pushed by a sync producer. Lite is
@@ -118,11 +119,14 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
         } => writes::put(
             engine,
             collection,
-            key,
-            value,
-            *ttl_ms,
-            returning,
-            rls_filters,
+            writes::SingleWriteArgs {
+                key,
+                value,
+                ttl_ms: *ttl_ms,
+                rls_write_check,
+                returning,
+                rls_filters,
+            },
         ),
 
         KvOp::Insert {
@@ -132,16 +136,20 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             value,
             ttl_ms,
             surrogate: _,
+            rls_write_check,
             returning,
             rls_filters,
         } => writes::insert(
             engine,
             collection,
-            key,
-            value,
-            *ttl_ms,
-            returning,
-            rls_filters,
+            writes::SingleWriteArgs {
+                key,
+                value,
+                ttl_ms: *ttl_ms,
+                rls_write_check,
+                returning,
+                rls_filters,
+            },
         ),
 
         KvOp::InsertIfAbsent {
@@ -211,16 +219,20 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             ttl_ms,
             intent,
             surrogates: _,
+            rls_write_check,
             returning,
             rls_filters,
         } => writes::batch_put(
             engine,
             collection,
-            entries,
-            *ttl_ms,
-            intent,
-            returning,
-            rls_filters,
+            writes::BatchWriteArgs {
+                entries,
+                ttl_ms: *ttl_ms,
+                intent,
+                rls_write_check,
+                returning,
+                rls_filters,
+            },
         ),
 
         KvOp::Expire {
