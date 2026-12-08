@@ -141,11 +141,18 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             system_from,
             rls_write_check,
             system_time,
+            returning,
+            rls_filters,
         } => {
             let Some(permit) = permit else {
                 return admitted(engine, op);
             };
-            deny_policy("ColumnarOp::Update", None, &[], rls_write_check)?;
+            deny_policy(
+                "ColumnarOp::Update",
+                returning.as_ref(),
+                &[rls_filters.as_slice()],
+                rls_write_check,
+            )?;
             dml_match_current("ColumnarOp::Update", collection.as_str(), system_time)?;
             let col = collection.clone();
             let filt = filters.clone();
@@ -163,11 +170,18 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             system_from,
             rls_write_check,
             system_time,
+            returning,
+            rls_filters,
         } => {
             let Some(permit) = permit else {
                 return admitted(engine, op);
             };
-            deny_policy("ColumnarOp::Delete", None, &[], rls_write_check)?;
+            deny_policy(
+                "ColumnarOp::Delete",
+                returning.as_ref(),
+                &[rls_filters.as_slice()],
+                rls_write_check,
+            )?;
             dml_match_current("ColumnarOp::Delete", collection.as_str(), system_time)?;
             let col = collection.clone();
             let filt = filters.clone();

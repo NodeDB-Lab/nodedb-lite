@@ -228,6 +228,8 @@ fn move_plan(id: i64, x: f64) -> PhysicalPlan {
         system_from: None,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         system_time: SystemTimeScope::Current,
+        returning: None,
+        rls_filters: Vec::new(),
     })
 }
 
@@ -238,6 +240,8 @@ fn delete_plan(id: i64) -> PhysicalPlan {
         system_from: None,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         system_time: SystemTimeScope::Current,
+        returning: None,
+        rls_filters: Vec::new(),
     })
 }
 
