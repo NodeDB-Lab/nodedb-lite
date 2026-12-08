@@ -2,6 +2,7 @@
 //! `KvOp` dispatch entry point for the Lite physical visitor.
 
 use nodedb_physical::physical_plan::KvOp;
+use nodedb_types::RlsWriteCheck;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -9,6 +10,7 @@ use crate::query::system_cut::kv_read_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::super::LitePhysicalFut;
+use super::super::policy::deny_policy;
 use super::{indexes, reads, unsupported, writes};
 
 pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
@@ -32,6 +34,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             cursor,
             count,
             filters,
+            rls_filters,
             projection,
             computed_columns,
             match_pattern,
@@ -41,6 +44,13 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             sync_envelopes,
         } => {
             kv_read_cut(collection.as_str(), *system_time)?;
+            // Scan carries no write-check slot: it never writes.
+            deny_policy(
+                "KvOp::Scan",
+                None,
+                &[rls_filters.as_slice()],
+                &RlsWriteCheck::NoPolicyApplies,
+            )?;
             // Lite's KV scan pages by cursor and key pattern only. Every other
             // stage changes the result, so a plan that carries one is refused.
             let unsupported = [
