@@ -74,7 +74,8 @@ impl From<CrdtError> for LiteError {
             // arrives, or once the dead-letter queue drains.
             retry @ (CrdtError::ImportPendingDependencies
             | CrdtError::PreviewPendingDependencies
-            | CrdtError::DlqFull { .. }) => Self::RetryableRefusal {
+            | CrdtError::DlqFull { .. }
+            | CrdtError::DeferredQueueFull { .. }) => Self::RetryableRefusal {
                 detail: retry.to_string(),
             },
             denied @ (CrdtError::AuthExpired { .. } | CrdtError::InvalidSignature { .. }) => {

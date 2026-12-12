@@ -48,6 +48,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 partition_strategy: nodedb_types::PartitionStrategy::default(),
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentStrict),
                 text_indexes: None,
+                vector_indexes: None,
             }));
         }
 
@@ -71,6 +72,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 partition_strategy: nodedb_types::PartitionStrategy::default(),
                 open_schema: CollectionInfo::open_schema_for(EngineType::Columnar),
                 text_indexes: None,
+                vector_indexes: None,
             }));
         }
 
@@ -106,6 +108,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
                 partition_strategy: nodedb_types::PartitionStrategy::default(),
                 open_schema: CollectionInfo::open_schema_for(EngineType::DocumentSchemaless),
                 text_indexes: None,
+                vector_indexes: None,
             }));
         }
 
@@ -210,6 +213,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
             partition_strategy: desc.partition_strategy.clone(),
             open_schema: CollectionInfo::open_schema_for(engine),
             text_indexes: None,
+            vector_indexes: None,
         })
     }
 
@@ -279,6 +283,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
             partition_strategy: nodedb_types::PartitionStrategy::default(),
             open_schema: CollectionInfo::open_schema_for(engine),
             text_indexes: None,
+            vector_indexes: None,
         })
     }
 }

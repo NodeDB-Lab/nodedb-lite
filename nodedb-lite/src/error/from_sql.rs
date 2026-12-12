@@ -44,6 +44,9 @@ impl From<SqlError> for LiteError {
             SqlError::UndefinedObject { kind, name } => Self::UndefinedObject {
                 object: format!("{kind} \"{name}\""),
             },
+            err @ SqlError::VectorIndexNotFound { .. } => Self::UndefinedObject {
+                object: err.to_string(),
+            },
             SqlError::ObjectNotInPrerequisiteState { object, detail } => {
                 Self::ObjectNotReady { object, detail }
             }
