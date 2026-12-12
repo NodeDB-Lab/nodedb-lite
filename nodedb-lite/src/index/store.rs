@@ -372,6 +372,11 @@ impl IndexCatalog {
         self.lock().stage_dirty(ops, |_| true)
     }
 
+    /// Whether any index key has uncommitted changes.
+    pub(crate) fn has_dirty(&self) -> bool {
+        !self.lock().dirty.is_empty()
+    }
+
     /// Forget the dirty marks a committed flush wrote. A key changed again
     /// since it was staged keeps its newer mark.
     pub(crate) fn mark_flushed(&self, flush: IndexFlush) {

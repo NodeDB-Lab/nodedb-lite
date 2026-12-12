@@ -45,14 +45,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // `crdt` guard but committed after it is released, so concurrent
         // flushes hand out the same numbers. See `flush_lock`.
         let _flush_guard = self.flush_lock.lock().await;
-        crate::engine::fts::checkpoint::persist_checkpoint_incomplete(self.storage.as_ref())
-            .await
-            .map_err(NodeDbError::from)?;
+        if !self.is_dirty() {
+            return Ok(());
+        }
 
         // Drain the buffered KV writes first — they have their own batch-commit
         // path. Without it, `flush()` and the auto-flush timer leave KV `put`s
         // unpersisted, against "persist all in-memory state".
         self.kv_flush_inner().await?;
+        // Capture `source_seq` after `kv_flush_inner()` because its
+        // `SourceHook::at_publish` bumps `source_seq`; capturing before would
+        // leave `last_flushed_source_seq` behind and `is_dirty()` true.
+        let source_seq = self.fts_state.commits.snapshots.source_seq();
 
         let vector_keys: Vec<_> = self
             .vector_state
@@ -283,6 +287,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await
             .map_err(NodeDbError::from)?;
         }
+        self.last_flushed_source_seq
+            .store(source_seq, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 }

@@ -213,4 +213,11 @@ impl<S: StorageEngine> ColumnarEngine<S> {
     pub(crate) fn collections_handle(&self) -> Arc<RwLock<CollectionMap>> {
         Arc::clone(&self.collections)
     }
+
+    /// Whether any columnar or timeseries collection has an uncommitted memtable.
+    pub(crate) fn has_dirty(&self) -> bool {
+        let map = self.collections.read().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .any(|slot| slot.state.lock_or_recover().is_dirty())
+    }
 }

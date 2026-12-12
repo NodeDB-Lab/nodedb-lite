@@ -332,6 +332,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         let sync_gate = Arc::clone(&query_engine.sync_gate);
         let csr_published = Arc::clone(&query_engine.csr_published);
+        let last_flushed_source_seq =
+            std::sync::atomic::AtomicU64::new(fts_state.commits.snapshots.source_seq());
         let db = Self {
             storage,
             vector_state,
@@ -378,6 +380,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             sync_gate,
             tasks: crate::tasks::TaskRegistry::default(),
             purge_handlers: std::sync::Mutex::new(Vec::new()),
+            last_flushed_source_seq,
+            pending_purge_horizon: std::sync::atomic::AtomicI64::new(i64::MAX),
         };
 
         // Remove index entries of the pre-catalog layout, load the secondary

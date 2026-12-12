@@ -354,6 +354,11 @@ impl RetainedIndex {
         self.kept_history = kept;
     }
 
+    /// Whether any transient ended versions remain held behind a snapshot pin.
+    pub(super) fn has_transient(&self) -> bool {
+        !self.transient.is_empty()
+    }
+
     /// Release all live and history memory held for `surrogate`.
     pub(super) fn purge_surrogate(
         &mut self,

@@ -167,6 +167,66 @@ pub struct NodeDbLite<S: StorageEngine> {
     /// local state of a collection Origin purged is gone.
     pub(crate) purge_handlers:
         std::sync::Mutex<Vec<nodedb_client::traits::document::CollectionPurgedHandler>>,
+    /// `fts_state.commits.snapshots.source_seq()` at the last completed flush
+    /// (or at open).
+    pub(crate) last_flushed_source_seq: std::sync::atomic::AtomicU64,
+    /// Snapshot horizon at which `purge_index_versions` left unpurged ended
+    /// versions (non-bitemporal index entries or transient FTS history), or
+    /// `i64::MAX` when no ended versions are waiting on a pin to drop.
+    pub(crate) pending_purge_horizon: std::sync::atomic::AtomicI64,
+}
+
+impl<S: StorageEngine> NodeDbLite<S> {
+    /// Whether any in-memory write buffer, CRDT state, index, columnar
+    /// memtable, FTS source sequence, or outbound staging buffer has
+    /// uncommitted changes that need flushing to storage.
+    pub fn is_dirty(&self) -> bool {
+        use crate::nodedb::lock_ext::LockExt;
+        use std::sync::atomic::Ordering;
+
+        if !self.kv_local.write_buf.lock_or_recover().ops.is_empty() {
+            return true;
+        }
+        if self.crdt.lock_or_recover().has_dirty_state() {
+            return true;
+        }
+        if self.query_engine.indexes.has_dirty() {
+            return true;
+        }
+        if self.columnar.has_dirty() {
+            return true;
+        }
+        if self.fts_state.commits.snapshots.source_seq()
+            != self.last_flushed_source_seq.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        if self.has_pending_version_purge() {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fts_outbound.as_ref().is_some_and(|q| q.has_staged()) {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .spatial_outbound
+            .as_ref()
+            .is_some_and(|q| q.has_staged())
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Whether a prior flush left ended index versions held behind a snapshot
+    /// pin that can now be purged because the snapshot horizon has advanced.
+    pub(crate) fn has_pending_version_purge(&self) -> bool {
+        let held_at = self
+            .pending_purge_horizon
+            .load(std::sync::atomic::Ordering::Acquire);
+        held_at != i64::MAX && self.fts_state.commits.snapshots.horizon() > held_at
+    }
 }
 
 /// Per-document policy deciding whether a write may leave this node via sync.

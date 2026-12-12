@@ -391,6 +391,31 @@ impl FtsCollectionManager {
         self.release_unheld(purged)?;
         Ok((dropped, changed))
     }
+
+    /// Whether any transient ended text or any ended history in a collection
+    /// matching `purges` remains held behind a snapshot pin.
+    pub(crate) fn has_pending_purge(&self, purges: &dyn Fn(&str) -> bool) -> bool {
+        if self.retained.values().any(|r| r.has_transient()) {
+            return true;
+        }
+        for (key, index) in &self.indices {
+            if !purges(key.collection()) {
+                continue;
+            }
+            let mut has_ended = false;
+            if index
+                .backend()
+                .scan_ended(&mut |_| {
+                    has_ended = true;
+                })
+                .is_err()
+                || has_ended
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]

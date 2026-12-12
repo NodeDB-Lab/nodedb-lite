@@ -451,3 +451,142 @@ async fn open_with_config_auto_flush_ms_zero_leaves_writes_unflushed() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// idle_auto_flush_does_not_grow_store
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn idle_auto_flush_does_not_grow_store() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("idle_auto_flush.pagedb");
+    let main_db = path.join("main.db");
+
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("open storage");
+    let config = LiteConfig {
+        auto_flush_ms: 50,
+        sync_enabled: false,
+        ..LiteConfig::default()
+    };
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .expect("open db");
+
+    db.kv_put("col", "k1", b"v1").await.expect("kv_put");
+    db.flush().await.expect("initial flush");
+    assert!(!db.is_dirty(), "db should be clean right after flush");
+
+    let size_after_flush = std::fs::metadata(&main_db).expect("stat main.db").len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let size_after_idle = std::fs::metadata(&main_db).expect("stat main.db").len();
+
+    assert_eq!(
+        size_after_idle, size_after_flush,
+        "idle auto-flush ticks must not grow main.db"
+    );
+
+    // Real write still flushes properly.
+    db.kv_put("col", "k2", b"v2").await.expect("kv_put k2");
+    assert!(db.is_dirty(), "db should be dirty after kv_put");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    db.shutdown().await;
+    drop(db);
+
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("reopen storage");
+    let db = NodeDbLite::open(storage).await.expect("reopen db");
+    assert_eq!(
+        db.kv_get("col", "k2").await.expect("kv_get k2").as_deref(),
+        Some(b"v2".as_slice())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// consecutive_flushes_without_writes_are_idempotent
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn consecutive_flushes_without_writes_are_idempotent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("consecutive_flushes.pagedb");
+    let main_db = path.join("main.db");
+
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("open storage");
+    let config = LiteConfig {
+        auto_flush_ms: 0,
+        sync_enabled: false,
+        ..LiteConfig::default()
+    };
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .expect("open db");
+
+    let mut doc = Document::new("d1");
+    doc.set("name", Value::String("one".into()));
+    db.document_put("items", doc).await.expect("document_put");
+    db.flush().await.expect("first flush");
+
+    let bytes_after_first = std::fs::read(&main_db).expect("read main.db");
+    for _ in 0..5 {
+        db.flush().await.expect("idle flush");
+    }
+    let bytes_after_idle = std::fs::read(&main_db).expect("read main.db after idle flushes");
+    assert_eq!(
+        bytes_after_idle, bytes_after_first,
+        "consecutive flushes without writes must not modify main.db"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// fts_checkpoint_is_not_rewritten_when_unchanged
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fts_checkpoint_is_not_rewritten_when_unchanged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("fts_idempotent.pagedb");
+    let main_db = path.join("main.db");
+
+    let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+        .await
+        .expect("open storage");
+    let config = LiteConfig {
+        auto_flush_ms: 0,
+        sync_enabled: false,
+        ..LiteConfig::default()
+    };
+    let db = NodeDbLite::open_with_config(storage, config)
+        .await
+        .expect("open db");
+
+    db.execute_sql(
+        "CREATE COLLECTION notes (id TEXT PRIMARY KEY, body TEXT)",
+        &[],
+    )
+    .await
+    .expect("create collection");
+    db.execute_sql("CREATE SEARCH INDEX ON notes(body)", &[])
+        .await
+        .expect("create fts index");
+    db.execute_sql(
+        "INSERT INTO notes (id, body) VALUES ('n1', 'hello world')",
+        &[],
+    )
+    .await
+    .expect("insert");
+    db.flush().await.expect("flush after fts write");
+
+    let bytes_after_first = std::fs::read(&main_db).expect("read main.db");
+    db.flush().await.expect("second flush");
+    db.flush().await.expect("third flush");
+    let bytes_after_idle = std::fs::read(&main_db).expect("read main.db after idle flushes");
+    assert_eq!(
+        bytes_after_idle, bytes_after_first,
+        "FTS checkpoint must not be rewritten when unchanged"
+    );
+}

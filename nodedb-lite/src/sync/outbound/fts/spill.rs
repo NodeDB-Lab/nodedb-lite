@@ -13,6 +13,11 @@ use std::sync::Arc;
 use tokio::sync::OwnedMutexGuard;
 
 impl<S: StorageEngine> FtsOutbound<S> {
+    /// Whether the in-memory staging buffer has entries waiting to spill.
+    pub fn has_staged(&self) -> bool {
+        !self.shared.state.lock_or_recover().staged.is_empty()
+    }
+
     pub async fn flush_staging(&self) -> Result<(), LiteError> {
         let lease = Arc::clone(&self.shared.io).lock_owned().await;
         self.spill_with_lease(lease).await

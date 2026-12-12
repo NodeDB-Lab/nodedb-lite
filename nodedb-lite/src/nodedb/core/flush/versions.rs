@@ -72,6 +72,32 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .manager
             .lock_or_recover()
             .purge_versions_below_collections(&|collection| purges(collection).then_some(horizon));
+        let has_remaining = {
+            let spans = self.vector_state.node_spans.lock_or_recover();
+            vector_keys
+                .iter()
+                .filter(|k| purges(k.collection()))
+                .any(|k| spans.index(k).is_some_and(|s| !s.is_empty()))
+        } || {
+            let spatial = self.spatial.lock_or_recover();
+            tree_keys
+                .iter()
+                .filter(|(c, _)| purges(c))
+                .any(|(c, f)| spatial.ended_len(c, f) > 0)
+        } || self
+            .fts_state
+            .manager
+            .lock_or_recover()
+            .has_pending_purge(&purges)
+            || self
+                .sparse_state
+                .manager
+                .lock_or_recover()
+                .has_ended_matching(&purges);
+        self.pending_purge_horizon.store(
+            if has_remaining { horizon } else { i64::MAX },
+            std::sync::atomic::Ordering::Release,
+        );
         if vector_purged > 0 || tree_purged > 0 || text_purged > 0 || sparse_purged > 0 {
             tracing::debug!(
                 vector_purged,

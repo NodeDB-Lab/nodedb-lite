@@ -62,6 +62,9 @@ impl CompleteState {
         &self,
         storage: &S,
     ) -> Result<(), LiteError> {
+        if self.is_complete(storage).await? {
+            return Ok(());
+        }
         storage.batch_write(&[self.complete_op()?]).await
     }
 

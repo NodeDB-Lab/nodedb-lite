@@ -211,6 +211,16 @@ impl CrdtEngine {
         Ok(out)
     }
 
+    /// Whether any collection frontier, pending delta, or retirement needs flushing.
+    pub fn has_dirty_state(&self) -> bool {
+        self.has_unpersisted_deltas()
+            || self.pending_retirements().next().is_some()
+            || self
+                .plan_persistence()
+                .map(|v| !v.is_empty())
+                .unwrap_or(true)
+    }
+
     /// Compaction epoch a collection is currently at. Absent means never
     /// compacted, which is epoch zero.
     pub(in crate::engine::crdt) fn state_epoch(&self, collection: &str) -> u64 {

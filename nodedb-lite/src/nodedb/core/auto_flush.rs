@@ -96,7 +96,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     None => break,
                 };
 
-                if let Err(e) = db.flush().await {
+                if db.is_dirty()
+                    && let Err(e) = db.flush().await
+                {
                     tracing::warn!(error = %e, "auto-flush failed");
                 }
 

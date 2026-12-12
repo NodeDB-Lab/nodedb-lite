@@ -64,6 +64,9 @@ pub(crate) async fn persist_checkpoint_complete<S: StorageEngine>(
     storage: &S,
     revisions: &BTreeMap<String, u64>,
 ) -> Result<(), LiteError> {
+    if checkpoint_compatible(storage, revisions).await? {
+        return Ok(());
+    }
     persist(
         storage,
         &CheckpointState {

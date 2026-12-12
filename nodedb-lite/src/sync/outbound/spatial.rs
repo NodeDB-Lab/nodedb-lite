@@ -216,6 +216,11 @@ impl<S: StorageEngine> SpatialOutbound<S> {
     /// Returns [`LiteError::Backpressure`] on the first entry that cannot be
     /// enqueued (durable queue at cap); remaining staged entries are re-queued
     /// at the head of the staging buffer.
+    /// Whether either in-memory staging buffer has entries waiting to spill.
+    pub fn has_staged(&self) -> bool {
+        !self.staging_inserts.is_empty() || !self.staging_deletes.is_empty()
+    }
+
     pub async fn flush_staging(&self) -> Result<(), LiteError> {
         // Spill insert staging.
         let staged_inserts = self.staging_inserts.drain();

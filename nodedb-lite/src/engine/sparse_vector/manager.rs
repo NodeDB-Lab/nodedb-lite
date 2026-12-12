@@ -230,6 +230,13 @@ impl SparseVectorManager {
             .map_or(0, SparseInvertedIndex::ended_len)
     }
 
+    /// Whether any index whose collection matches `purges` retains ended versions.
+    pub(crate) fn has_ended_matching(&self, purges: &dyn Fn(&str) -> bool) -> bool {
+        self.indices
+            .iter()
+            .any(|(key, index)| purges(key.collection()) && index.ended_len() > 0)
+    }
+
     /// Drop ended sparse versions below each collection's purge horizon.
     pub(crate) fn purge_versions_below_collections(
         &mut self,
