@@ -19,7 +19,7 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     collection: &str,
     entries: &[(SqlValue, Vec<(String, SqlValue)>)],
-    ttl_secs: u64,
+    ttl_secs: &[u64],
     intent: KvInsertIntent,
     on_conflict_updates: &[(String, SqlExpr)],
     returning: Option<&nodedb_sql::types::ResolvedReturning>,
@@ -47,6 +47,7 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
         nodedb_physical::physical_plan::KvBatchIntent::Merge { .. } => "UPDATE",
         _ => "INSERT",
     };
+    let entry_ttls_ms: Vec<u64> = ttl_secs.iter().map(|s| s.saturating_mul(1000)).collect();
     let collection = collection.to_owned();
     let returning = returning.cloned();
     Ok(Box::pin(async move {
@@ -54,7 +55,7 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
             engine,
             &collection,
             &entries,
-            ttl_secs.saturating_mul(1000),
+            &entry_ttls_ms,
             &intent,
             crate::query::document_ops::unit::DocumentWriteOptions::sql(
                 command,
@@ -140,9 +141,16 @@ mod tests {
             SqlValue::String("key1".to_string()),
             vec![("value".to_string(), SqlValue::String("hello".to_string()))],
         )];
-        let fut =
-            super::lower_kv_insert(&engine, "mykv", &entries, 0, KvInsertIntent::Put, &[], None)
-                .expect("lower");
+        let fut = super::lower_kv_insert(
+            &engine,
+            "mykv",
+            &entries,
+            &[0],
+            KvInsertIntent::Put,
+            &[],
+            None,
+        )
+        .expect("lower");
         let r = fut.await.expect("execute");
         assert_eq!(r.rows_affected, 1);
     }
@@ -158,7 +166,7 @@ mod tests {
             &engine,
             "mykv2",
             &entries,
-            0,
+            &[],
             KvInsertIntent::Put,
             &[],
             None,
@@ -171,7 +179,7 @@ mod tests {
             &engine,
             "mykv2",
             &entries,
-            0,
+            &[],
             KvInsertIntent::Insert,
             &[],
             None,
@@ -192,7 +200,7 @@ mod tests {
             &engine,
             "mykv3",
             &entries,
-            0,
+            &[],
             KvInsertIntent::Put,
             &[],
             None,
@@ -205,7 +213,7 @@ mod tests {
             &engine,
             "mykv3",
             &entries,
-            0,
+            &[],
             KvInsertIntent::InsertIfAbsent,
             &[],
             None,
@@ -230,7 +238,7 @@ mod tests {
             &engine,
             "mykv4",
             &entries,
-            0,
+            &[],
             KvInsertIntent::Put,
             &[],
             None,
@@ -255,10 +263,18 @@ mod tests {
                 ("label".to_string(), SqlValue::String("x".to_string())),
             ],
         )];
-        super::lower_kv_insert(&engine, "ctr", &entries, 0, KvInsertIntent::Put, &[], None)
-            .expect("lower insert")
-            .await
-            .expect("insert");
+        super::lower_kv_insert(
+            &engine,
+            "ctr",
+            &entries,
+            &[0],
+            KvInsertIntent::Put,
+            &[],
+            None,
+        )
+        .expect("lower insert")
+        .await
+        .expect("insert");
 
         crate::query::kv_ops::writes::kv_incr(&engine, "ctr", b"k", 3, 0, &KvCounterShape::Raw)
             .await
@@ -289,10 +305,18 @@ mod tests {
             SqlValue::String("k".to_string()),
             vec![("n".to_string(), SqlValue::Int(1))],
         )];
-        super::lower_kv_insert(&engine, "mykv5", &seed, 0, KvInsertIntent::Put, &[], None)
-            .expect("lower seed")
-            .await
-            .expect("seed");
+        super::lower_kv_insert(
+            &engine,
+            "mykv5",
+            &seed,
+            &[0],
+            KvInsertIntent::Put,
+            &[],
+            None,
+        )
+        .expect("lower seed")
+        .await
+        .expect("seed");
 
         let entries = vec![(
             SqlValue::String("k".to_string()),
@@ -313,7 +337,7 @@ mod tests {
             &engine,
             "mykv5",
             &entries,
-            0,
+            &[],
             KvInsertIntent::Put,
             &on_conflict,
             None,

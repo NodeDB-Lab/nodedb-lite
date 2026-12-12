@@ -17,7 +17,7 @@ pub(super) fn kv_insert<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     collection: &str,
     entries: &[(SqlValue, Vec<(String, SqlValue)>)],
-    ttl_secs: u64,
+    ttl_secs: &[u64],
     intent: KvInsertIntent,
     on_conflict_updates: &[(String, SqlExpr)],
     returning: Option<&nodedb_sql::types::ResolvedReturning>,

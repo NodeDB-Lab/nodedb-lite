@@ -226,7 +226,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             collection,
             declared_columns: _,
             entries,
-            ttl_ms,
+            entry_ttls_ms,
             intent,
             surrogates: _,
             rls_write_check,
@@ -237,7 +237,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             collection,
             writes::BatchWriteArgs {
                 entries,
-                ttl_ms: *ttl_ms,
+                entry_ttls_ms,
                 intent,
                 rls_write_check,
                 returning,

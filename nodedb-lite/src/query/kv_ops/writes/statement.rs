@@ -177,23 +177,25 @@ pub(crate) async fn insert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
     entries: &[(Vec<u8>, Vec<u8>)],
-    ttl_ms: u64,
+    entry_ttls_ms: &[u64],
     intent: &KvBatchIntent,
     options: DocumentWriteOptions<'_>,
 ) -> Result<QueryResult, LiteError> {
     source::ordered(engine, async {
         let policy = DocumentWritePolicy::compile(collection, options.write_check)?;
         let crs = engine.crs_context();
-        let deadline = if ttl_ms == 0 {
-            0
-        } else {
-            crate::runtime::now_millis().saturating_add(ttl_ms)
-        };
+        let now = crate::runtime::now_millis();
         let mut planned: Vec<(Vec<u8>, u64, Vec<u8>)> = Vec::new();
         let mut slots: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut images = Vec::new();
         let mut inserted = false;
-        for (key, incoming) in entries {
+        for (idx, (key, incoming)) in entries.iter().enumerate() {
+            let entry_ttl_ms = entry_ttls_ms.get(idx).copied().unwrap_or(0);
+            let deadline = if entry_ttl_ms == 0 {
+                0
+            } else {
+                now.saturating_add(entry_ttl_ms)
+            };
             let storage_key = kv_key(collection, key);
             let position = slots.get(&storage_key).copied();
             let current = match position.and_then(|position| planned.get(position)) {
@@ -220,7 +222,11 @@ pub(crate) async fn insert<S: StorageEngine>(
                     let (excluded, _) = kv_body_columns(incoming)?;
                     crate::query::on_conflict::apply_patch(&mut row, updates, &excluded, &crs)?;
                     (
-                        if ttl_ms == 0 { old_expiry } else { deadline },
+                        if entry_ttl_ms == 0 {
+                            old_expiry
+                        } else {
+                            deadline
+                        },
                         encode_kv_body(row, shape)?,
                     )
                 }

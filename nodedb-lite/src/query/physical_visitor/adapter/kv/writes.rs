@@ -29,7 +29,7 @@ pub(super) struct SingleWriteArgs<'a> {
 
 pub(super) struct BatchWriteArgs<'a> {
     pub entries: &'a [(Vec<u8>, Vec<u8>)],
-    pub ttl_ms: u64,
+    pub entry_ttls_ms: &'a [u64],
     pub intent: &'a KvBatchIntent,
     pub rls_write_check: &'a RlsWriteCheck,
     pub returning: &'a Option<ReturningSpec>,
@@ -52,7 +52,7 @@ pub(super) fn put<'a, S: StorageEngine + 'a>(
             engine,
             &collection,
             &entries,
-            ttl_ms,
+            &[ttl_ms],
             &nodedb_physical::physical_plan::KvBatchIntent::Put,
             crate::query::document_ops::unit::DocumentWriteOptions {
                 returning: returning.as_ref(),
@@ -82,7 +82,7 @@ pub(super) fn insert<'a, S: StorageEngine + 'a>(
             engine,
             &collection,
             &entries,
-            ttl_ms,
+            &[ttl_ms],
             &nodedb_physical::physical_plan::KvBatchIntent::Insert,
             crate::query::document_ops::unit::DocumentWriteOptions {
                 returning: returning.as_ref(),
@@ -114,7 +114,7 @@ pub(super) fn insert_if_absent<'a, S: StorageEngine + 'a>(
             engine,
             &collection,
             &entries,
-            ttl_ms,
+            &[ttl_ms],
             &nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent,
             crate::query::document_ops::unit::DocumentWriteOptions {
                 returning: returning.as_ref(),
@@ -160,7 +160,7 @@ pub(super) fn insert_on_conflict_update<'a, S: StorageEngine + 'a>(
             engine,
             &collection,
             &entries,
-            ttl_ms,
+            &[ttl_ms],
             &intent,
             crate::query::document_ops::unit::DocumentWriteOptions {
                 returning: returning.as_ref(),
@@ -213,7 +213,7 @@ pub(super) fn batch_put<'a, S: StorageEngine + 'a>(
 ) -> Result<LitePhysicalFut<'a>, LiteError> {
     let collection = collection.as_str().to_owned();
     let entries = args.entries.to_vec();
-    let ttl_ms = args.ttl_ms;
+    let entry_ttls_ms = args.entry_ttls_ms.to_vec();
     let intent = args.intent.clone();
     let returning = args.returning.clone();
     let filters = args.rls_filters.to_vec();
@@ -234,7 +234,7 @@ pub(super) fn batch_put<'a, S: StorageEngine + 'a>(
             engine,
             &collection,
             &entries,
-            ttl_ms,
+            &entry_ttls_ms,
             &intent,
             crate::query::document_ops::unit::DocumentWriteOptions {
                 returning: returning.as_ref(),

@@ -401,7 +401,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         &mut self,
         collection: &str,
         entries: &[(SqlValue, Vec<(String, SqlValue)>)],
-        ttl_secs: u64,
+        ttl_secs: &[u64],
         intent: nodedb_sql::types::plan::KvInsertIntent,
         on_conflict_updates: &[(String, SqlExpr)],
         returning: Option<&nodedb_sql::types::ResolvedReturning>,

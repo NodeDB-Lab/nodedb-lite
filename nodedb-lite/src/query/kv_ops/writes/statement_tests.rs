@@ -24,7 +24,7 @@ async fn repeated_puts_return_each_actual_image_and_store_the_last_image() {
             (b"a".to_vec(), b"first".to_vec()),
             (b"a".to_vec(), b"second".to_vec()),
         ],
-        0,
+        &[],
         &KvBatchIntent::Put,
         DocumentWriteOptions {
             returning: Some(&returning),
@@ -61,7 +61,7 @@ async fn a_late_duplicate_keeps_every_candidate_private() {
             (b"a".to_vec(), b"first".to_vec()),
             (b"a".to_vec(), b"second".to_vec()),
         ],
-        0,
+        &[],
         &KvBatchIntent::Insert,
         DocumentWriteOptions::local("INSERT"),
     )
@@ -93,7 +93,7 @@ async fn returning_decode_errors_keep_every_candidate_private() {
             (b"a".to_vec(), b"first".to_vec()),
             (b"b".to_vec(), b"second".to_vec()),
         ],
-        0,
+        &[],
         &KvBatchIntent::Put,
         DocumentWriteOptions {
             returning: Some(&returning),
@@ -124,7 +124,7 @@ async fn skipped_conflicts_return_no_fabricated_image() {
             (b"a".to_vec(), b"first".to_vec()),
             (b"a".to_vec(), b"second".to_vec()),
         ],
-        0,
+        &[],
         &KvBatchIntent::InsertIfAbsent,
         DocumentWriteOptions {
             returning: Some(&returning),
@@ -148,7 +148,7 @@ async fn delete_returns_prior_images_and_read_policy_preserves_affected_count() 
             (b"a".to_vec(), b"first".to_vec()),
             (b"b".to_vec(), b"second".to_vec()),
         ],
-        0,
+        &[],
         &KvBatchIntent::Put,
         DocumentWriteOptions::local("UPSERT"),
     )
@@ -188,7 +188,7 @@ async fn an_uninjected_write_policy_rejects_an_empty_statement() {
         &engine,
         "kv",
         &[],
-        0,
+        &[],
         &KvBatchIntent::Put,
         DocumentWriteOptions {
             write_check: &nodedb_types::RlsWriteCheck::PendingInjection,
