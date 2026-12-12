@@ -7,7 +7,7 @@ NodeDB Lite uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [0.2.0] - 2026-12-12
 
 Built on NodeDB 0.7.0 crates and `pagedb 0.2.0`. Adds SQL transactions with savepoints, snapshot reads, open modes, secure deletion, parallel graph edges, and memory-resilient full-text search.
 
@@ -42,5 +42,5 @@ First release. Embedded NodeDB for Linux, macOS, Windows, Android and the browse
 
 ---
 
-[Unreleased]: https://github.com/NodeDB-Lab/nodedb-lite/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/NodeDB-Lab/nodedb-lite/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NodeDB-Lab/nodedb-lite/releases/tag/v0.1.0
