@@ -244,14 +244,16 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
             Some(_) => None,
             None => staged_candidates(engine, txn, &index_key, &collection).await?,
         };
-        let wanted = staged
-            .as_ref()
-            .map_or(top_k, |staged| top_k.saturating_add(staged.len()));
+        let wanted = top_k.map(|k| {
+            staged
+                .as_ref()
+                .map_or(k, |staged| k.saturating_add(staged.len()))
+        });
         // A hit needs its fields when the WHERE judges it or its id is a key.
         let skip_payload = skip_payload_fetch && row_filter.is_empty() && !rows.keyed();
         // The window doubles until enough hits pass the WHERE or the index
         // holds no further candidate.
-        let mut k = wanted;
+        let mut k = wanted.unwrap_or(1024);
         let results = loop {
             let request = VectorSearchRequest {
                 index_key: &index_key,
@@ -267,7 +269,7 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
                 },
                 tuning: AnnTuning {
                     options: Some(&ann_options),
-                    metric: Some(metric),
+                    metric,
                     ef_search: Some(ef_search),
                 },
                 skip_payload_fetch: skip_payload,
@@ -289,8 +291,13 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
                     kept.push(hit);
                 }
             }
-            if row_filter.is_empty() || kept.len() >= wanted || exhausted {
-                kept.truncate(wanted);
+            if (row_filter.is_empty() && wanted.is_some())
+                || wanted.is_some_and(|w| kept.len() >= w)
+                || exhausted
+            {
+                if let Some(w) = wanted {
+                    kept.truncate(w);
+                }
                 break kept;
             }
             k = k.saturating_mul(2);
@@ -301,7 +308,7 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
         };
         let results = match &staged {
             Some(staged) => {
-                let metric = search_metric(&engine.vector_state, &index_key, Some(metric)).await?;
+                let metric = search_metric(&engine.vector_state, &index_key, metric).await?;
                 // Each staged row meets the predicates the live hits meet:
                 // - the index probe and the WHERE read its staged fields;
                 // - the array prefilter names its document's published node, so a
@@ -340,7 +347,7 @@ pub(super) fn lower_vector_search<'a, S: StorageEngine + 'a>(
                         staged,
                         query: &query_vector,
                         metric,
-                        k: top_k,
+                        k: top_k.unwrap_or(usize::MAX),
                     },
                     |id| admitted.contains(id),
                 )?

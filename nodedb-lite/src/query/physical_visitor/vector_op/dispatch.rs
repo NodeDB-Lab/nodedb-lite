@@ -100,10 +100,10 @@ where
                     }
                     _ => None,
                 };
-                let mut fetch_k = if has_scan_filters {
-                    k.saturating_mul(2).max(20)
-                } else {
-                    k
+                let mut fetch_k = match (k, has_scan_filters) {
+                    (Some(k), true) => k.saturating_mul(2).max(20),
+                    (Some(k), false) => k,
+                    (None, _) => 1024,
                 };
                 let results = loop {
                     let request = VectorSearchRequest {
@@ -117,7 +117,7 @@ where
                             ..SearchFilter::default()
                         },
                         tuning: AnnTuning {
-                            metric: Some(metric),
+                            metric,
                             ef_search: Some(ef),
                             ..AnnTuning::default()
                         },
@@ -129,12 +129,17 @@ where
                             .await
                             .map_err(|e| LiteError::Query(e.to_string()))?,
                     };
-                    if !has_scan_filters {
-                        break hits;
-                    }
                     let exhausted = hits.len() < fetch_k || fetch_k == usize::MAX;
+                    if !has_scan_filters {
+                        if k.is_some() || exhausted {
+                            break hits;
+                        }
+                        fetch_k = fetch_k.saturating_mul(2);
+                        continue;
+                    }
                     let crs = engine.crs_context();
-                    let mut kept = Vec::with_capacity(k.min(hits.len()));
+                    let mut kept =
+                        Vec::with_capacity(k.map_or(hits.len(), |limit| limit.min(hits.len())));
                     for mut hit in hits {
                         hit.metadata
                             .entry("id".to_string())
@@ -142,12 +147,12 @@ where
                         let doc = Value::Object(std::mem::take(&mut hit.metadata));
                         if ScanFilter::rls_then_where_value(&rls, &residual, &doc, &crs)? {
                             kept.push(hit);
-                            if kept.len() == k {
+                            if k.is_some_and(|limit| kept.len() == limit) {
                                 break;
                             }
                         }
                     }
-                    if kept.len() == k || exhausted {
+                    if k.is_some_and(|limit| kept.len() == limit) || exhausted {
                         break kept;
                     }
                     fetch_k = fetch_k.saturating_mul(2);
