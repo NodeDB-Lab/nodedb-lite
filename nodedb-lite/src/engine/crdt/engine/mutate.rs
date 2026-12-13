@@ -241,26 +241,34 @@ impl CrdtEngine {
             (Rollback::RowImage, AffectedRows::One(row)) => Some(*row),
             _ => None,
         };
-        let local_only = self.local_only;
-        let result: Result<_, LiteError> = match self.state_mut(collection, |state| {
-            let version_before = state.oplog_version_vector();
-            let counter_before = state.local_op_counter();
-            let outcome = run_with_rollback(state, collection, image_row, body);
-            // A body that authored nothing (deleting an absent row, clearing an
-            // empty collection, a write refused before its first operation)
-            // still exports a non-empty Loro header. Enqueuing that would send
-            // the receiver a delta carrying no operations. Local-only mode
-            // queues nothing, so it exports nothing.
-            if local_only || state.local_op_counter() == counter_before {
-                return Ok((outcome, Vec::new()));
+        let result: Result<(Result<T, LiteError>, Vec<u8>), LiteError> = if self.local_only {
+            self.state_mut(collection, |state| {
+                let outcome = run_with_rollback(state, collection, image_row, body);
+                Ok((outcome, Vec::new()))
+            })?
+        } else {
+            let inner = self.sync_state_mut(collection, |sync_state| {
+                let version_before = sync_state.oplog_version_vector();
+                let counter_before = sync_state.local_op_counter();
+                let outcome = run_with_rollback(sync_state, collection, image_row, body);
+                if sync_state.local_op_counter() == counter_before {
+                    return Ok((outcome, Vec::new()));
+                }
+                let delta_bytes = sync_state
+                    .export_updates_since(&version_before)
+                    .map_err(|e| LiteError::crdt(&format!("{op_name} delta export"), e))?;
+                Ok((outcome, delta_bytes))
+            })?;
+            match inner {
+                Ok((outcome, delta_bytes)) => {
+                    if !delta_bytes.is_empty() {
+                        self.state_mut(collection, |state| state.import_local(&delta_bytes))?
+                            .map_err(|e| LiteError::crdt(&format!("{op_name} view import"), e))?;
+                    }
+                    Ok((outcome, delta_bytes))
+                }
+                Err(err) => Err(err),
             }
-            let delta_bytes = state
-                .export_updates_since(&version_before)
-                .map_err(|e| LiteError::crdt(&format!("{op_name} delta export"), e))?;
-            Ok((outcome, delta_bytes))
-        }) {
-            Ok(inner) => inner,
-            Err(err) => Err(err),
         };
         // The authored delta is queued even when the index upkeep fails, so
         // the queue always matches the document. The upkeep error returns

@@ -48,6 +48,7 @@ impl CrdtEngine {
         }
 
         let mut rotated = std::collections::BTreeMap::new();
+        let mut rotated_sync = std::collections::BTreeMap::new();
         let mut pending = Vec::new();
         let mut live_ids = std::collections::BTreeMap::new();
         let mut live_id_bytes = 0usize;
@@ -66,62 +67,108 @@ impl CrdtEngine {
             .collect();
 
         for (collection, state) in &self.states {
-            let peer_id = Self::collection_peer_id(new_peer_id, collection);
-            let rekeyed = state
-                .rekey(collection, peer_id)
-                .map_err(|e| LiteError::crdt(&format!("peer-id rotation of '{collection}'"), e))?;
-
-            // Local-only mode queues nothing, so it exports no row.
-            let queued_rows = if self.local_only {
-                &[][..]
+            let sync_peer = Self::collection_peer_id(new_peer_id, collection);
+            let local_peer = if self.local_only {
+                sync_peer
             } else {
-                &rekeyed.rows[..]
+                Self::local_only_peer_id(new_peer_id, collection)
             };
-            for row in queued_rows {
-                let delta_bytes = rekeyed
-                    .state
-                    .export_local_range(row.from_counter, row.to_counter)
-                    .map_err(|e| {
-                        LiteError::crdt(
-                            &format!(
-                                "peer-id rotation of '{collection}' exporting row '{}'",
-                                row.row_id
-                            ),
-                            e,
-                        )
-                    })?;
-                if delta_bytes.is_empty() {
-                    continue;
-                }
-                let (valid_from_ms, valid_until_ms) = named_valid_time
-                    .get(&(collection.as_str(), row.row_id.as_str()))
-                    .copied()
-                    .unwrap_or((None, None));
-                pending.push(PendingDelta {
-                    mutation_id: next_mutation_id,
-                    collection: collection.clone(),
-                    document_id: row.row_id.clone(),
-                    delta_bytes,
-                    // A fresh stream seq: the old one identified this row in a
-                    // stream Origin can no longer follow.
-                    seq: 0,
-                    valid_from_ms,
-                    valid_until_ms,
-                    // The re-pushed row carries its operations, and the
-                    // latest named interval rides beside them.
-                    interval_only: false,
-                    // The rebuilt delta stands for every earlier write of the
-                    // row, so it names no single history version.
-                    history_ordinal: None,
-                });
-                next_mutation_id += 1;
-            }
 
-            let ids: std::collections::BTreeSet<String> = rekeyed
-                .rows
+            let view_state = if self.local_only {
+                state
+                    .rekey(collection, local_peer)
+                    .map_err(|e| {
+                        LiteError::crdt(&format!("peer-id rotation of '{collection}'"), e)
+                    })?
+                    .state
+            } else if let Some(sync_cell) = self.sync_states.get(collection) {
+                let rekeyed_sync = sync_cell.rekey(collection, sync_peer).map_err(|e| {
+                    LiteError::crdt(&format!("sync peer-id rotation of '{collection}'"), e)
+                })?;
+                for row in &rekeyed_sync.rows {
+                    let delta_bytes = rekeyed_sync
+                        .state
+                        .export_local_range(row.from_counter, row.to_counter)
+                        .map_err(|e| {
+                            LiteError::crdt(
+                                &format!(
+                                    "peer-id rotation of '{collection}' exporting row '{}'",
+                                    row.row_id
+                                ),
+                                e,
+                            )
+                        })?;
+                    if delta_bytes.is_empty() {
+                        continue;
+                    }
+                    let (valid_from_ms, valid_until_ms) = named_valid_time
+                        .get(&(collection.as_str(), row.row_id.as_str()))
+                        .copied()
+                        .unwrap_or((None, None));
+                    pending.push(PendingDelta {
+                        mutation_id: next_mutation_id,
+                        collection: collection.clone(),
+                        document_id: row.row_id.clone(),
+                        delta_bytes,
+                        seq: 0,
+                        valid_from_ms,
+                        valid_until_ms,
+                        interval_only: false,
+                        history_ordinal: None,
+                    });
+                    next_mutation_id += 1;
+                }
+                let sync_snapshot = rekeyed_sync.state.export_snapshot().map_err(|e| {
+                    LiteError::crdt(&format!("rotation sync snapshot of '{collection}'"), e)
+                })?;
+                let view_state =
+                    nodedb_crdt::CrdtState::from_local_snapshot(local_peer, &sync_snapshot)
+                        .map_err(|e| {
+                            LiteError::crdt(&format!("rotation view build of '{collection}'"), e)
+                        })?;
+                let rekeyed_local = state.rekey(collection, local_peer).map_err(|e| {
+                    LiteError::crdt(&format!("peer-id rotation of '{collection}'"), e)
+                })?;
+                for row in &rekeyed_local.rows {
+                    if rekeyed_sync.state.row_exists(collection, &row.row_id) {
+                        continue;
+                    }
+                    let delta = rekeyed_local
+                        .state
+                        .export_local_range(row.from_counter, row.to_counter)
+                        .map_err(|e| {
+                            LiteError::crdt(
+                                &format!(
+                                    "peer-id rotation local row '{}' of '{collection}'",
+                                    row.row_id
+                                ),
+                                e,
+                            )
+                        })?;
+                    if !delta.is_empty() {
+                        view_state.import_local(&delta).map_err(|e| {
+                            LiteError::crdt(&format!("rotation view import of '{collection}'"), e)
+                        })?;
+                    }
+                }
+                rotated_sync.insert(
+                    collection.clone(),
+                    Arc::new(CrdtCell::new(rekeyed_sync.state)),
+                );
+                view_state
+            } else {
+                state
+                    .rekey(collection, local_peer)
+                    .map_err(|e| {
+                        LiteError::crdt(&format!("peer-id rotation of '{collection}'"), e)
+                    })?
+                    .state
+            };
+
+            let ids: std::collections::BTreeSet<String> = view_state
+                .row_ids(collection)
                 .into_iter()
-                .map(|row| row.row_id)
-                .filter(|id| rekeyed.state.row_exists(collection, id))
+                .filter(|id| view_state.row_exists(collection, id))
                 .collect();
             if !ids.is_empty() {
                 let key = collection.clone();
@@ -137,13 +184,14 @@ impl CrdtEngine {
                 );
                 live_ids.insert(key, ids);
             }
-            rotated.insert(collection.clone(), Arc::new(CrdtCell::new(rekeyed.state)));
+            rotated.insert(collection.clone(), Arc::new(CrdtCell::new(view_state)));
         }
 
         drop(named_valid_time);
         // Native state and peer identity remain unchanged until every
         // collection rebuild succeeds.
         self.states = rotated;
+        self.sync_states = rotated_sync;
         self.live_ids = live_ids;
         self.live_id_bytes = live_id_bytes;
         self.clear_pending_deltas();
@@ -161,6 +209,7 @@ impl CrdtEngine {
         self.flushed_versions.clear();
         self.checkpoint_bytes.clear();
         self.delta_bytes.clear();
+        self.clear_sync_persistence_marks(None);
         let rotated: Vec<String> = self.states.keys().cloned().collect();
         for collection in &rotated {
             self.advance_state_epoch(collection);

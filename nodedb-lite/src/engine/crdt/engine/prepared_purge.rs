@@ -72,15 +72,51 @@ impl CrdtEngine {
         }
         let mut unit = self.prepare_unit(collection, &[], sync, memory)?;
         unit.valid = false;
-        let peer_id = Self::collection_peer_id(self.peer_id, collection);
-        if let Some(update) = purge_update(collection, doc_id, &unit.state, peer_id)? {
-            unit.reserve(update.len().saturating_mul(2).saturating_add(512))?;
-            let before = unit.state.local_op_counter();
-            unit.state
-                .import_local(&update)
-                .map_err(|error| LiteError::crdt("purge clear import", error))?;
-            let after = unit.state.local_op_counter();
-            self.stage_local_range(&mut unit, doc_id, before, after, "purge delta export")?;
+        if unit.sync {
+            let peer_id = Self::collection_peer_id(self.peer_id, collection);
+            let update = unit
+                .sync_state
+                .as_ref()
+                .map(|sync_state| purge_update(collection, doc_id, sync_state, peer_id))
+                .transpose()?
+                .flatten();
+            if let Some(update) = update {
+                unit.reserve(update.len().saturating_mul(2).saturating_add(512))?;
+                let (before, after) = {
+                    let sync_state =
+                        unit.sync_state
+                            .as_ref()
+                            .ok_or_else(|| LiteError::BadRequest {
+                                detail: format!(
+                                    "CRDT candidate '{}' is missing its sync-authoring state",
+                                    unit.collection
+                                ),
+                            })?;
+                    let before = sync_state.local_op_counter();
+                    sync_state
+                        .import_local(&update)
+                        .map_err(|error| LiteError::crdt("purge clear import", error))?;
+                    (before, sync_state.local_op_counter())
+                };
+                self.stage_local_range(&mut unit, doc_id, before, after, "purge delta export")?;
+            }
+            if unit.state.row_exists(collection, doc_id) {
+                let local_peer = Self::local_only_peer_id(self.peer_id, collection);
+                if let Some(update) = purge_update(collection, doc_id, &unit.state, local_peer)? {
+                    unit.reserve(update.len().saturating_add(256))?;
+                    unit.state
+                        .import_local(&update)
+                        .map_err(|error| LiteError::crdt("purge view clear import", error))?;
+                }
+            }
+        } else {
+            let local_peer = Self::local_only_peer_id(self.peer_id, collection);
+            if let Some(update) = purge_update(collection, doc_id, &unit.state, local_peer)? {
+                unit.reserve(update.len().saturating_mul(2).saturating_add(512))?;
+                unit.state
+                    .import_local(&update)
+                    .map_err(|error| LiteError::crdt("purge clear import", error))?;
+            }
         }
         unit.track_row(doc_id.to_owned())?;
         unit.valid = true;

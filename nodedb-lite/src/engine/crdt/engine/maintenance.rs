@@ -38,6 +38,16 @@ impl CrdtEngine {
             })?;
             next_states.insert(collection.clone(), Arc::new(CrdtCell::new(forked)));
         }
+        let mut next_sync_states = BTreeMap::new();
+        for (collection, cell) in &self.sync_states {
+            let mut forked = cell.fork_for_write().map_err(|e| {
+                LiteError::crdt(&format!("sync history compaction for '{collection}'"), e)
+            })?;
+            forked.compact_history().map_err(|e| {
+                LiteError::crdt(&format!("sync history compaction for '{collection}'"), e)
+            })?;
+            next_sync_states.insert(collection.clone(), Arc::new(CrdtCell::new(forked)));
+        }
         // Compaction rewrites the document without advancing its frontier, so
         // neither the persisted base nor the updates on top of it describe the
         // document any more, and the discarded history means an update export
@@ -51,9 +61,11 @@ impl CrdtEngine {
         // document this call just replaced.
         let compacted: Vec<String> = next_states.keys().cloned().collect();
         self.states = next_states;
+        self.sync_states = next_sync_states;
         self.flushed_versions.clear();
         self.checkpoint_bytes.clear();
         self.delta_bytes.clear();
+        self.clear_sync_persistence_marks(None);
         for collection in &compacted {
             self.advance_state_epoch(collection);
         }
@@ -69,10 +81,14 @@ impl CrdtEngine {
         let state_bytes: usize = self.states.values().fold(0usize, |bytes, state| {
             bytes.saturating_add(state.estimated_memory_bytes())
         });
+        let sync_bytes: usize = self.sync_states.values().fold(0usize, |bytes, state| {
+            bytes.saturating_add(state.estimated_memory_bytes())
+        });
         let delta_bytes: usize = self.pending_deltas.iter().fold(0usize, |bytes, delta| {
             bytes.saturating_add(delta.delta_bytes.len())
         });
         state_bytes
+            .saturating_add(sync_bytes)
             .saturating_add(delta_bytes)
             .saturating_add(self.live_id_bytes)
             .saturating_add(self.retired_deltas.capacity().saturating_mul(32))

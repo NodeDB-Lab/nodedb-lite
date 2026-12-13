@@ -50,7 +50,11 @@ impl CrdtEngine {
     /// still changed. The import error is the one the caller gets. An upkeep
     /// error here is a second fault on the same import, so it is logged with
     /// the collection it left stale.
-    fn upkeep_after_failed_import(&mut self, collection: &str, changed_rows: &BTreeSet<String>) {
+    pub(super) fn upkeep_after_failed_import(
+        &mut self,
+        collection: &str,
+        changed_rows: &BTreeSet<String>,
+    ) {
         let synced = self.sync_indexes(collection, changed_rows.iter().map(String::as_str));
         let reconciled = self.reconcile_live_collection(collection);
         if let Err(error) = synced.and(reconciled) {
@@ -70,6 +74,7 @@ impl CrdtEngine {
             preparation_leases: HashMap::new(),
             persistence_revisions: HashMap::new(),
             states: BTreeMap::new(),
+            sync_states: BTreeMap::new(),
             published: Arc::new(Mutex::new(Arc::new(CrdtPublished::default()))),
             snapshots: OnceLock::new(),
             live_ids: BTreeMap::new(),
@@ -87,6 +92,11 @@ impl CrdtEngine {
             checkpoint_bytes: HashMap::new(),
             delta_bytes: HashMap::new(),
             next_delta_seq: HashMap::new(),
+            sync_flushed_versions: HashMap::new(),
+            sync_checkpoint_bytes: HashMap::new(),
+            sync_delta_bytes: HashMap::new(),
+            sync_next_delta_seq: HashMap::new(),
+            sync_persistence_revisions: HashMap::new(),
             state_epochs: HashMap::new(),
             delta_writes: 0,
             snapshot_exports: AtomicU64::new(0),
@@ -164,7 +174,11 @@ impl CrdtEngine {
             }
             Some(cell) => cell.with_state(f),
             None => {
-                let peer_id = Self::collection_peer_id(self.peer_id, collection);
+                let peer_id = if self.local_only {
+                    Self::collection_peer_id(self.peer_id, collection)
+                } else {
+                    Self::local_only_peer_id(self.peer_id, collection)
+                };
                 let state = CrdtState::new(peer_id).map_err(|err| {
                     LiteError::crdt(&format!("creating CrdtState for '{collection}'"), err)
                 })?;
@@ -195,6 +209,16 @@ impl CrdtEngine {
         collection: &str,
         data: &[u8],
     ) -> Result<TrackedImport, LiteError> {
+        if !self.local_only {
+            let sync_tracked =
+                self.sync_state_mut(collection, |state| state.import_tracked(collection, data))?;
+            if let Err(e) = sync_tracked.outcome {
+                return Err(LiteError::crdt(
+                    &format!("remote delta import for '{collection}'"),
+                    e,
+                ));
+            }
+        }
         let tracked = self.state_mut(collection, |state| state.import_tracked(collection, data))?;
         let changed_rows = tracked.changed_rows;
         let admission = match tracked.outcome {
@@ -241,13 +265,10 @@ impl CrdtEngine {
         collection: &str,
         snapshot: &[u8],
     ) -> Result<ImportAdmission, LiteError> {
-        let result = self
-            .state_mut(collection, |state| state.import_local(snapshot))?
-            .map_err(|e| LiteError::crdt(&format!("snapshot import for '{collection}'"), e));
-        let reconciled = self.reconcile_live_collection(collection);
-        let admission = result?;
-        reconciled?;
-        warn_if_fully_trimmed(collection, "snapshot", &admission);
+        let admission = self.import_view_snapshot(collection, snapshot)?;
+        if !self.local_only {
+            self.import_sync_snapshot(collection, snapshot)?;
+        }
         Ok(admission)
     }
 
@@ -263,26 +284,11 @@ impl CrdtEngine {
         collection: &str,
         bytes: &[u8],
     ) -> Result<TrackedImport, LiteError> {
-        let tracked = self.state_mut(collection, |state| {
-            state.import_local_tracked(collection, bytes)
-        })?;
-        let changed_rows = tracked.changed_rows;
-        let admission = match tracked.outcome {
-            Ok(admission) => admission,
-            Err(e) => {
-                self.upkeep_after_failed_import(collection, &changed_rows);
-                return Err(LiteError::crdt(
-                    &format!("update import for '{collection}'"),
-                    e,
-                ));
-            }
-        };
-        warn_if_fully_trimmed(collection, "update", &admission);
-        self.sync_indexes(collection, changed_rows.iter().map(String::as_str))?;
-        Ok(TrackedImport {
-            admission,
-            changed_rows,
-        })
+        let tracked = self.import_view_local_tracked(collection, bytes)?;
+        if !self.local_only {
+            self.import_sync_local(collection, bytes)?;
+        }
+        Ok(tracked)
     }
 
     /// Export a full Loro state snapshot for one collection.
@@ -406,6 +412,17 @@ impl CrdtEngine {
         forked
             .compact_at_version(version)
             .map_err(|e| LiteError::crdt(&format!("compact_at_version '{collection}'"), e))?;
+        if let Some(sync_cell) = self.sync_states.get(collection) {
+            let mut sync_forked = sync_cell.fork_for_write().map_err(|e| {
+                LiteError::crdt(&format!("compact_at_version sync '{collection}'"), e)
+            })?;
+            sync_forked.compact_at_version(version).map_err(|e| {
+                LiteError::crdt(&format!("compact_at_version sync '{collection}'"), e)
+            })?;
+            self.sync_states
+                .insert(collection.to_string(), Arc::new(CrdtCell::new(sync_forked)));
+            self.clear_sync_persistence_marks(Some(collection));
+        }
         self.states
             .insert(collection.to_string(), Arc::new(CrdtCell::new(forked)));
         // See `compact_history`: the frontier is unchanged but the exported

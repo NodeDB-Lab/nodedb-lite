@@ -59,6 +59,18 @@ pub(in crate::sync::transport) async fn delta_push_loop<S>(
             super::control::ControlOutcome::PausePush => continue,
             super::control::ControlOutcome::Disconnect => return,
         }
+        if super::control::push_collection_schemas(client, delegate, sink)
+            .await
+            .is_break()
+        {
+            return;
+        }
+        if super::control::push_crdt_deltas(client, delegate, sink)
+            .await
+            .is_break()
+        {
+            return;
+        }
         if super::columnar::push(client, delegate, sink)
             .await
             .is_break()
@@ -87,18 +99,6 @@ pub(in crate::sync::transport) async fn delta_push_loop<S>(
             return;
         }
         if super::array::push(client, delegate, sink).await.is_break() {
-            return;
-        }
-        if super::control::push_collection_schemas(client, delegate, sink)
-            .await
-            .is_break()
-        {
-            return;
-        }
-        if super::control::push_crdt_deltas(client, delegate, sink)
-            .await
-            .is_break()
-        {
             return;
         }
     }

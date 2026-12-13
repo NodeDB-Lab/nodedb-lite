@@ -45,6 +45,12 @@ pub(super) const SNAPSHOT_KEY: &[u8] = b"loro_snapshot:";
 /// and deleted when the base snapshot that contains them is rewritten,
 /// whereas a sync delta is deleted when Origin acknowledges it.
 pub(super) const STATE_DELTA_KEY: &[u8] = b"loro_delta:";
+/// Key prefix for per-collection sync-authoring Loro snapshots in `LoroState`:
+/// `sync_snapshot:<collection>`.
+pub(super) const SYNC_SNAPSHOT_KEY: &[u8] = b"sync_snapshot:";
+/// Key prefix for incremental updates on top of a collection's sync-authoring
+/// snapshot in `LoroState`: `sync_delta:<collection>:<seq>`.
+pub(super) const SYNC_STATE_DELTA_KEY: &[u8] = b"sync_delta:";
 /// Key for the vector clock in the `Meta` namespace.
 pub(super) const VCLOCK_KEY: &[u8] = b"vector_clock";
 
@@ -105,6 +111,12 @@ pub struct CrdtEngine {
     /// deterministic across runs. Each collection wraps its `CrdtState` in an
     /// `Arc<CrdtCell>` so snapshots capture immutable collection states via CoW.
     pub(in crate::engine::crdt) states: std::collections::BTreeMap<String, Arc<CrdtCell>>,
+    /// Sync-authoring Loro document per collection. Holds only `sync = true`
+    /// mutations authored under `collection_peer_id(peer_id, collection)` and
+    /// Origin-synced remote CRDT deltas (`prepare_remote_import`). Isolated
+    /// from `sync = false` writes so unexported operations never enter the
+    /// causal dependency graph of outbound sync deltas.
+    pub(in crate::engine::crdt) sync_states: std::collections::BTreeMap<String, Arc<CrdtCell>>,
     /// Atomic publication slot updated after every committed/rebuilt state or
     /// catalog registration change so snapshot captures read without contending
     /// on the engine mutex.
@@ -149,6 +161,18 @@ pub struct CrdtEngine {
     /// Sequence the next update for each collection is stored under. Also the
     /// count of updates a checkpoint must delete.
     pub(in crate::engine::crdt) next_delta_seq: HashMap<String, u64>,
+    /// Oplog frontier each collection's sync-authoring document had when its
+    /// sync snapshot or delta was last written to storage.
+    pub(in crate::engine::crdt) sync_flushed_versions: HashMap<String, loro::VersionVector>,
+    /// Size of each collection's base sync snapshot as last written.
+    pub(in crate::engine::crdt) sync_checkpoint_bytes: HashMap<String, usize>,
+    /// Update bytes written on top of each collection's current sync base.
+    pub(in crate::engine::crdt) sync_delta_bytes: HashMap<String, usize>,
+    /// Sequence the next update for each collection's sync-authoring document
+    /// is stored under.
+    pub(in crate::engine::crdt) sync_next_delta_seq: HashMap<String, u64>,
+    /// Persistence revisions for each collection's sync-authoring document.
+    pub(super) sync_persistence_revisions: HashMap<String, u64>,
     /// How many times each collection's document has been structurally
     /// rewritten underneath its persisted form — that is, compacted.
     ///

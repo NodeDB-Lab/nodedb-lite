@@ -10,6 +10,7 @@
 
 mod crdt;
 mod crdt_mode;
+mod crdt_sync;
 mod csr;
 mod fts;
 mod hnsw;

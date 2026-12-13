@@ -116,16 +116,29 @@ impl CrdtEngine {
         unit.check_valid()?;
         unit.valid = false;
         unit.reserve(input_bytes.saturating_mul(4).saturating_add(512))?;
-        let before = unit.state.local_op_counter();
-        body(&unit.state)?;
-        let after = unit.state.local_op_counter();
-        self.stage_local_range(
-            unit,
-            document_id,
-            before,
-            after,
-            "prepared write delta export",
-        )?;
+        if unit.sync {
+            let sync_state = unit
+                .sync_state
+                .as_ref()
+                .ok_or_else(|| LiteError::BadRequest {
+                    detail: format!(
+                        "CRDT candidate '{}' is missing its sync-authoring state",
+                        unit.collection
+                    ),
+                })?;
+            let before = sync_state.local_op_counter();
+            body(sync_state)?;
+            let after = sync_state.local_op_counter();
+            self.stage_local_range(
+                unit,
+                document_id,
+                before,
+                after,
+                "prepared write delta export",
+            )?;
+        } else {
+            body(&unit.state)?;
+        }
         unit.track_row(document_id.to_owned())?;
         unit.valid = true;
         Ok(())

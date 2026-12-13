@@ -27,6 +27,7 @@ impl CrdtEngine {
         let PreparedCrdtUnit {
             collection,
             state,
+            sync_state,
             rows,
             pending,
             sync,
@@ -36,6 +37,10 @@ impl CrdtEngine {
         } = unit;
         self.states
             .insert(collection.clone(), Arc::new(CrdtCell::new(state)));
+        if let Some(sync_state) = sync_state {
+            self.sync_states
+                .insert(collection.clone(), Arc::new(CrdtCell::new(sync_state)));
+        }
         self.sync_published();
         if let Some(ops) = fresh_ops {
             self.local_rebuilt_ops.insert(collection.clone(), ops);

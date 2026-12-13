@@ -6,7 +6,7 @@ mod policy_decision;
 
 pub use engine::{
     CrdtBatchOp, CrdtEngine, CrdtField, CrdtPersisted, CrdtRowOp, CrdtRowWrite, CrdtWrite,
-    CrdtWriteKind,
+    CrdtWriteKind, SyncWriteKind,
 };
 pub(crate) use engine::{CrdtPublished, crdt_view, crdt_view_for_collection, crdt_view_with_pin};
 pub use policy_decision::{RejectDecision, RejectRowChange};

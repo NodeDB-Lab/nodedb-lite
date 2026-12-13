@@ -117,7 +117,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             match crate::storage::checksum::unwrap(envelope) {
                 Some(snapshot) => {
                     base_bytes.insert(collection.to_string(), snapshot.len());
-                    crdt.import_snapshot(collection, &snapshot)?;
+                    crdt.import_view_snapshot(collection, &snapshot)?;
                 }
                 None => {
                     // The collection's entire history is in this blob. Dropping
@@ -221,7 +221,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .and_modify(|n| *n += update.len())
                 .or_insert(update.len());
             next_delta_seq.insert(collection.to_string(), seq + 1);
-            let imported = crdt.import_local_tracked(collection, &update)?;
+            let imported = crdt.import_view_local_tracked(collection, &update)?;
             replayed
                 .entry(collection.to_string())
                 .or_default()
@@ -252,6 +252,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 delta_bytes.get(collection).copied().unwrap_or(0),
                 next_delta_seq.get(collection).copied().unwrap_or(0),
             );
+        }
+
+        if target.syncs() {
+            Self::restore_sync_states(storage, &mut crdt, &base_bytes, policy).await?;
         }
 
         // Rebuild the CRDT's registered-collection set from persisted bitemporal

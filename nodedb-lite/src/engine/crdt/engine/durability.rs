@@ -199,11 +199,25 @@ impl CrdtEngine {
             .states
             .iter()
             .filter(|(collection, cell)| {
-                !candidates.contains(collection.as_str())
-                    && cell.with_state(|state| self.collection_needs_write(collection, state))
+                if candidates.contains(collection.as_str()) {
+                    return false;
+                }
+                let sync_cell = self.sync_states.get(*collection);
+                cell.with_state(|state| match sync_cell {
+                    Some(sync) => sync.with_state(|sync_state| {
+                        self.collection_needs_write(collection, state, Some(sync_state))
+                    }),
+                    None => self.collection_needs_write(collection, state, None),
+                })
             })
-            .fold(0usize, |bytes, (_, cell)| {
-                bytes.saturating_add(cell.estimated_memory_bytes())
+            .fold(0usize, |bytes, (collection, cell)| {
+                let sync_bytes = self
+                    .sync_states
+                    .get(collection)
+                    .map_or(0, |s| s.estimated_memory_bytes());
+                bytes
+                    .saturating_add(cell.estimated_memory_bytes())
+                    .saturating_add(sync_bytes)
             });
         let retirement_bytes = self.retired_deltas.len().saturating_mul(128);
         let estimate = pending_bytes
@@ -217,10 +231,21 @@ impl CrdtEngine {
         })?;
         let mut state_writes = Vec::new();
         for (collection, cell) in &self.states {
-            if !candidates.contains(collection.as_str())
-                && let Some(write) =
-                    cell.with_state(|state| self.plan_collection_state(collection, state))?
-            {
+            if candidates.contains(collection.as_str()) {
+                continue;
+            }
+            let sync_cell = self.sync_states.get(collection);
+            let write = match sync_cell {
+                Some(sync) => cell.with_state(|state| {
+                    sync.with_state(|sync_state| {
+                        self.plan_collection_state(collection, state, Some(sync_state))
+                    })
+                })?,
+                None => {
+                    cell.with_state(|state| self.plan_collection_state(collection, state, None))?
+                }
+            };
+            if let Some(write) = write {
                 state_writes.push(write);
             }
         }

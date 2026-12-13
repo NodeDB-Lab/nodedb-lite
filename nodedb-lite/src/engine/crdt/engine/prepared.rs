@@ -33,6 +33,7 @@ fn next_touch() -> u64 {
 pub struct PreparedCrdtUnit {
     pub(super) collection: String,
     pub(super) state: CrdtState,
+    pub(super) sync_state: Option<CrdtState>,
     pub(super) lease: Arc<()>,
     pub(super) memory: ScopedMemory,
     pub(super) reservations: Vec<ReservationToken>,
@@ -199,11 +200,19 @@ impl CrdtEngine {
                     .into(),
             });
         }
-        let bytes = self
+        let effective_sync = sync && !self.local_only;
+        let view_bytes = self
             .states
             .get(collection)
-            .map_or(0, |cell| cell.estimated_memory_bytes())
-            .max(1024);
+            .map_or(0, |cell| cell.estimated_memory_bytes());
+        let sync_bytes = if effective_sync {
+            self.sync_states
+                .get(collection)
+                .map_or(0, |cell| cell.estimated_memory_bytes())
+        } else {
+            0
+        };
+        let bytes = view_bytes.saturating_add(sync_bytes).max(1024);
         let bytes = bytes.saturating_add(self.live_ids.get(collection).map_or(0, |ids| {
             ids.iter().fold(0usize, |bytes, id| {
                 bytes
@@ -218,16 +227,48 @@ impl CrdtEngine {
             ),
         })?;
         let state = match self.states.get(collection) {
-            Some(state) => state.fork_for_write(),
-            None => CrdtState::new(Self::collection_peer_id(self.peer_id, collection)),
-        }
-        .map_err(|error| LiteError::crdt("native write fork", error))?;
+            Some(state) => {
+                let mut forked = state
+                    .fork_for_write()
+                    .map_err(|error| LiteError::crdt("native write fork", error))?;
+                if !self.local_only {
+                    let local_peer = Self::local_only_peer_id(self.peer_id, collection);
+                    if forked.peer_id() != local_peer {
+                        forked
+                            .set_peer_id(local_peer)
+                            .map_err(|error| LiteError::crdt("native view peer_id", error))?;
+                    }
+                }
+                forked
+            }
+            None => {
+                let peer_id = if self.local_only {
+                    Self::collection_peer_id(self.peer_id, collection)
+                } else {
+                    Self::local_only_peer_id(self.peer_id, collection)
+                };
+                CrdtState::new(peer_id)
+                    .map_err(|error| LiteError::crdt("native write fork", error))?
+            }
+        };
+        let sync_state = if effective_sync {
+            Some(match self.sync_states.get(collection) {
+                Some(state) => state
+                    .fork_for_write()
+                    .map_err(|error| LiteError::crdt("native sync write fork", error))?,
+                None => CrdtState::new(Self::collection_peer_id(self.peer_id, collection))
+                    .map_err(|error| LiteError::crdt("native sync write fork", error))?,
+            })
+        } else {
+            None
+        };
         let lease = Arc::new(());
         self.preparation_leases
             .insert(collection.to_owned(), Arc::downgrade(&lease));
         let mut unit = PreparedCrdtUnit {
             collection: collection.to_owned(),
             state,
+            sync_state,
             lease,
             memory,
             reservations: vec![reservation],
@@ -235,7 +276,7 @@ impl CrdtEngine {
             touched_at: BTreeMap::new(),
             pending: Vec::new(),
             live_ids: self.live_ids.get(collection).cloned().unwrap_or_default(),
-            sync: sync && !self.local_only,
+            sync: effective_sync,
             valid: true,
             fresh_ops: None,
         };
@@ -278,21 +319,46 @@ impl CrdtEngine {
                 CrdtUnitWrite::Delete => 0,
             };
             unit.reserve(input_bytes.saturating_mul(4).saturating_add(512))?;
-            let before = unit.state.local_op_counter();
-            match write {
-                CrdtUnitWrite::Upsert(fields) => unit.state.upsert(&unit.collection, id, fields),
-                CrdtUnitWrite::SetFields(fields) => {
-                    unit.state.set_fields(&unit.collection, id, fields)
+            if unit.sync {
+                let target = unit
+                    .sync_state
+                    .as_ref()
+                    .ok_or_else(|| LiteError::BadRequest {
+                        detail: format!(
+                            "CRDT candidate '{}' is missing its sync-authoring state",
+                            unit.collection
+                        ),
+                    })?;
+                let before = target.local_op_counter();
+                match write {
+                    CrdtUnitWrite::Upsert(fields) => target.upsert(&unit.collection, id, fields),
+                    CrdtUnitWrite::SetFields(fields) => {
+                        target.set_fields(&unit.collection, id, fields)
+                    }
+                    CrdtUnitWrite::RemoveFields(fields) => target
+                        .remove_fields(&unit.collection, id, fields)
+                        .map(|_| ()),
+                    CrdtUnitWrite::Delete => target.delete(&unit.collection, id),
                 }
-                CrdtUnitWrite::RemoveFields(fields) => unit
-                    .state
-                    .remove_fields(&unit.collection, id, fields)
-                    .map(|_| ()),
-                CrdtUnitWrite::Delete => unit.state.delete(&unit.collection, id),
+                .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
+                let after = target.local_op_counter();
+                self.stage_local_range(unit, id, before, after, "prepared row delta export")?;
+            } else {
+                match write {
+                    CrdtUnitWrite::Upsert(fields) => {
+                        unit.state.upsert(&unit.collection, id, fields)
+                    }
+                    CrdtUnitWrite::SetFields(fields) => {
+                        unit.state.set_fields(&unit.collection, id, fields)
+                    }
+                    CrdtUnitWrite::RemoveFields(fields) => unit
+                        .state
+                        .remove_fields(&unit.collection, id, fields)
+                        .map(|_| ()),
+                    CrdtUnitWrite::Delete => unit.state.delete(&unit.collection, id),
+                }
+                .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
             }
-            .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
-            let after = unit.state.local_op_counter();
-            self.stage_local_range(unit, id, before, after, "prepared row delta export")?;
             unit.track_row(id.to_owned())?;
         }
         unit.valid = true;
@@ -313,11 +379,31 @@ impl CrdtEngine {
         if !unit.sync || after == before {
             return Ok(());
         }
-        let bytes = unit
-            .state
+        let sync_state = unit
+            .sync_state
+            .as_ref()
+            .ok_or_else(|| LiteError::BadRequest {
+                detail: format!(
+                    "CRDT candidate '{}' is missing its sync-authoring state",
+                    unit.collection
+                ),
+            })?;
+        let bytes = sync_state
             .export_local_range(before, after)
             .map_err(|error| LiteError::crdt(what, error))?;
-        unit.reserve(bytes.len().saturating_add(id.len()).saturating_add(128))?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        unit.reserve(
+            bytes
+                .len()
+                .saturating_mul(2)
+                .saturating_add(id.len())
+                .saturating_add(128),
+        )?;
+        unit.state
+            .import_local(&bytes)
+            .map_err(|error| LiteError::crdt("importing sync delta into local view", error))?;
         unit.pending.push(PendingDelta {
             mutation_id: self.next_mutation_id.fetch_add(1, Ordering::Relaxed),
             collection: unit.collection.clone(),

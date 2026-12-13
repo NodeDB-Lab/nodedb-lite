@@ -54,6 +54,9 @@ mod rotate;
 mod row_write;
 #[cfg(test)]
 mod snapshot_tests;
+mod sync_checkpoint;
+#[cfg(test)]
+mod sync_isolation_tests;
 #[cfg(test)]
 mod test_support;
 pub mod types;
@@ -69,4 +72,5 @@ pub(crate) use prepared::touch_mark;
 pub use prepared_native::CrdtListEdit;
 pub use prepared_persist::PreparedCrdtCommit;
 pub use row_write::CrdtUnitWrite;
+pub use sync_checkpoint::{SyncStatePersisted, SyncStateWrite, SyncWriteKind};
 pub use types::{CrdtBatchOp, CrdtEngine, CrdtField, CrdtRowOp, CrdtRowWrite, PendingDelta};

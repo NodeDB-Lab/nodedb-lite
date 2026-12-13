@@ -55,8 +55,34 @@ impl CrdtEngine {
         kind: ImportKind,
     ) -> Result<PreparedCrdtUnit, LiteError> {
         let mut unit = self.prepare_unit(collection, &[], false, memory)?;
-        unit.reserve(data.len().saturating_add(512))?;
+        let sync_bytes = if matches!(kind, ImportKind::Remote) && !self.local_only {
+            self.sync_states
+                .get(collection)
+                .map_or(0, |cell| cell.estimated_memory_bytes())
+        } else {
+            0
+        };
+        unit.reserve(
+            data.len()
+                .saturating_mul(2)
+                .saturating_add(sync_bytes)
+                .saturating_add(512),
+        )?;
         unit.valid = false;
+        if matches!(kind, ImportKind::Remote) && !self.local_only {
+            let sync_state = match self.sync_states.get(collection) {
+                Some(cell) => cell
+                    .fork_for_write()
+                    .map_err(|error| LiteError::crdt("native sync remote fork", error))?,
+                None => CrdtState::new(Self::collection_peer_id(self.peer_id, collection))
+                    .map_err(|error| LiteError::crdt("native sync remote fork", error))?,
+            };
+            let sync_tracked = kind.import(&sync_state, collection, data);
+            let _ = sync_tracked.outcome.map_err(|error| {
+                LiteError::crdt(&format!("{} import for '{collection}'", kind.name()), error)
+            })?;
+            unit.sync_state = Some(sync_state);
+        }
         let tracked = kind.import(&unit.state, collection, data);
         let admission = tracked.outcome.map_err(|error| {
             LiteError::crdt(&format!("{} import for '{collection}'", kind.name()), error)

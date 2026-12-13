@@ -17,6 +17,7 @@
 //! fraction, and amortises the O(document) export over the writes that made it
 //! necessary.
 
+use super::sync_checkpoint::{SyncStatePersisted, SyncStateWrite};
 use super::types::{CrdtEngine, DELTA_CHECKPOINT_MIN_BYTES, DELTA_CHECKPOINT_RATIO};
 use crate::error::LiteError;
 
@@ -41,6 +42,8 @@ pub struct CrdtWrite {
     pub epoch: u64,
     revision: u64,
     row_revisions: Vec<(String, u64)>,
+    /// Optional sync-authoring state write for this collection.
+    pub sync: Option<SyncStateWrite>,
 }
 
 /// One document row a local-only write stores or removes.
@@ -63,6 +66,8 @@ pub enum CrdtWriteKind {
     /// Local-only rows: each changed document's current value, or its
     /// removal. `marker` also stores the collection marker.
     Rows { marker: bool },
+    /// Only `sync` changed while the merged view's frontier stayed current.
+    SyncOnly,
 }
 
 /// A committed [`CrdtWrite`], reported back so the engine can advance its
@@ -80,6 +85,7 @@ pub struct CrdtPersisted {
     pub epoch: u64,
     revision: u64,
     row_revisions: Vec<(String, u64)>,
+    sync: Option<SyncStatePersisted>,
 }
 
 impl CrdtWrite {
@@ -93,6 +99,7 @@ impl CrdtWrite {
             epoch: self.epoch,
             revision: self.revision,
             row_revisions: self.row_revisions.clone(),
+            sync: self.sync.as_ref().map(SyncStateWrite::persisted),
         }
     }
 
@@ -114,25 +121,30 @@ impl CrdtWrite {
             epoch,
             revision,
             row_revisions,
+            sync: None,
         }
     }
 
     /// Bytes this write stores, its row payloads included.
     pub fn payload_len(&self) -> usize {
-        self.rows.iter().fold(self.bytes.len(), |bytes, row| {
-            bytes
-                .saturating_add(row.key.len())
-                .saturating_add(row.body.as_ref().map_or(0, Vec::len))
-        })
+        let sync_len = self.sync.as_ref().map_or(0, |s| s.bytes.len());
+        self.rows
+            .iter()
+            .fold(self.bytes.len().saturating_add(sync_len), |bytes, row| {
+                bytes
+                    .saturating_add(row.key.len())
+                    .saturating_add(row.body.as_ref().map_or(0, Vec::len))
+            })
     }
 }
 
 impl CrdtEngine {
-    /// Plan `collection`'s write from `state`. Local-only mode plans rows.
+    /// Plan `collection`'s write from `state` and optional `sync_state`. Local-only mode plans rows.
     pub(super) fn plan_collection_state(
         &self,
         collection: &str,
         state: &nodedb_crdt::CrdtState,
+        sync_state: Option<&nodedb_crdt::CrdtState>,
     ) -> Result<Option<CrdtWrite>, LiteError> {
         if self.local_only {
             // A prepared candidate stores this collection's dirty rows from
@@ -142,7 +154,33 @@ impl CrdtEngine {
             }
             return self.plan_collection_rows(collection, state, std::iter::empty());
         }
-        self.plan_loro_state(collection, state)
+        let view_write = self.plan_loro_state(collection, state)?;
+        let sync_write = match sync_state {
+            Some(sync) => self.plan_sync_loro_state(collection, sync)?,
+            None => None,
+        };
+        match (view_write, sync_write) {
+            (Some(mut write), sync) => {
+                write.sync = sync;
+                Ok(Some(write))
+            }
+            (None, Some(sync)) => Ok(Some(CrdtWrite {
+                collection: collection.to_owned(),
+                kind: CrdtWriteKind::SyncOnly,
+                bytes: Vec::new(),
+                rows: Vec::new(),
+                version: loro::VersionVector::default(),
+                epoch: sync.epoch,
+                revision: self
+                    .persistence_revisions
+                    .get(collection)
+                    .copied()
+                    .unwrap_or(0),
+                row_revisions: Vec::new(),
+                sync: Some(sync),
+            })),
+            (None, None) => Ok(None),
+        }
     }
 
     /// Plan a Loro checkpoint or update.
@@ -184,6 +222,7 @@ impl CrdtEngine {
                 .copied()
                 .unwrap_or(0),
             row_revisions: Vec::new(),
+            sync: None,
         }))
     }
 
@@ -202,9 +241,18 @@ impl CrdtEngine {
     pub fn plan_persistence(&self) -> Result<Vec<CrdtWrite>, LiteError> {
         let mut out = Vec::new();
         for (collection, cell) in &self.states {
-            if let Some(write) =
-                cell.with_state(|state| self.plan_collection_state(collection, state))?
-            {
+            let sync_cell = self.sync_states.get(collection);
+            let write = match sync_cell {
+                Some(sync) => cell.with_state(|state| {
+                    sync.with_state(|sync_state| {
+                        self.plan_collection_state(collection, state, Some(sync_state))
+                    })
+                })?,
+                None => {
+                    cell.with_state(|state| self.plan_collection_state(collection, state, None))?
+                }
+            };
+            if let Some(write) = write {
                 out.push(write);
             }
         }
@@ -244,6 +292,12 @@ impl CrdtEngine {
     /// Call only after the batch has committed — see [`Self::plan_persistence`].
     pub fn mark_persisted(&mut self, persisted: impl IntoIterator<Item = CrdtPersisted>) {
         for entry in persisted {
+            if let Some(sync_entry) = entry.sync {
+                self.mark_sync_persisted(&entry.collection, sync_entry);
+            }
+            if matches!(entry.kind, CrdtWriteKind::SyncOnly) {
+                continue;
+            }
             // Rows store values, not a document form, so a rebuild since the
             // plan leaves them valid.
             let form_changed = !matches!(entry.kind, CrdtWriteKind::Rows { .. })
@@ -284,6 +338,7 @@ impl CrdtEngine {
                         .or_default() += 1;
                     continue;
                 }
+                CrdtWriteKind::SyncOnly => unreachable!("handled above"),
             }
             *self
                 .persistence_revisions
