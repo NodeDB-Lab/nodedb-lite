@@ -7,7 +7,7 @@ use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::crdt::engine::local_rows::local_collection_key;
-use crate::engine::crdt::{CrdtEngine, CrdtWriteKind};
+use crate::engine::crdt::{CrdtEngine, CrdtWriteKind, SyncWriteKind};
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::lock_ext::LockExt;
 
@@ -339,6 +339,29 @@ pub(crate) fn append_crdt_state_write(
                     },
                 });
             }
+        }
+        CrdtWriteKind::SyncOnly => {}
+    }
+    if let Some(sync) = &write.sync {
+        match sync.kind {
+            SyncWriteKind::Checkpoint { superseded_deltas } => {
+                for seq in 0..superseded_deltas {
+                    ops.push(WriteOp::Delete {
+                        ns: Namespace::LoroState,
+                        key: CrdtEngine::sync_state_delta_key_for(&write.collection, seq),
+                    });
+                }
+                ops.push(WriteOp::Put {
+                    ns: Namespace::LoroState,
+                    key: CrdtEngine::sync_snapshot_key_for(&write.collection),
+                    value: crate::storage::checksum::wrap(&sync.bytes),
+                });
+            }
+            SyncWriteKind::Delta { seq } => ops.push(WriteOp::Put {
+                ns: Namespace::LoroState,
+                key: CrdtEngine::sync_state_delta_key_for(&write.collection, seq),
+                value: crate::storage::checksum::wrap(&sync.bytes),
+            }),
         }
     }
 }

@@ -5,7 +5,8 @@
 use std::sync::atomic::Ordering;
 
 use super::types::{
-    CrdtEngine, DELTA_KEY_PREFIX, PendingDelta, SNAPSHOT_KEY, STATE_DELTA_KEY, VCLOCK_KEY,
+    CrdtEngine, DELTA_KEY_PREFIX, PendingDelta, SNAPSHOT_KEY, STATE_DELTA_KEY, SYNC_SNAPSHOT_KEY,
+    SYNC_STATE_DELTA_KEY, VCLOCK_KEY,
 };
 
 impl CrdtEngine {
@@ -166,6 +167,51 @@ impl CrdtEngine {
     /// must skip it rather than guess a collection.
     pub fn collection_from_snapshot_key(key: &[u8]) -> Option<&str> {
         let suffix = key.strip_prefix(SNAPSHOT_KEY)?;
+        std::str::from_utf8(suffix).ok().filter(|s| !s.is_empty())
+    }
+
+    /// Key for storing one collection's sync-authoring Loro snapshot:
+    /// `sync_snapshot:<collection>`.
+    pub fn sync_snapshot_key_for(collection: &str) -> Vec<u8> {
+        let mut key = Vec::with_capacity(SYNC_SNAPSHOT_KEY.len() + collection.len());
+        key.extend_from_slice(SYNC_SNAPSHOT_KEY);
+        key.extend_from_slice(collection.as_bytes());
+        key
+    }
+
+    /// Prefix shared by every sync-authoring snapshot key.
+    pub fn sync_snapshot_key_prefix() -> &'static [u8] {
+        SYNC_SNAPSHOT_KEY
+    }
+
+    /// Key for one incremental update on top of a sync-authoring snapshot:
+    /// `sync_delta:<collection>:<seq:016x>`.
+    pub fn sync_state_delta_key_for(collection: &str, seq: u64) -> Vec<u8> {
+        let mut key = Vec::with_capacity(SYNC_STATE_DELTA_KEY.len() + collection.len() + 17);
+        key.extend_from_slice(SYNC_STATE_DELTA_KEY);
+        key.extend_from_slice(collection.as_bytes());
+        key.extend_from_slice(format!(":{seq:016x}").as_bytes());
+        key
+    }
+
+    /// Prefix shared by every sync-authoring state-update key.
+    pub fn sync_state_delta_key_prefix() -> &'static [u8] {
+        SYNC_STATE_DELTA_KEY
+    }
+
+    /// Recover `(collection, seq)` from [`Self::sync_state_delta_key_for`].
+    pub fn sync_state_delta_from_key(key: &[u8]) -> Option<(&str, u64)> {
+        let suffix = std::str::from_utf8(key.strip_prefix(SYNC_STATE_DELTA_KEY)?).ok()?;
+        let (collection, seq) = suffix.rsplit_once(':')?;
+        if collection.is_empty() {
+            return None;
+        }
+        Some((collection, u64::from_str_radix(seq, 16).ok()?))
+    }
+
+    /// Recover the collection name from [`Self::sync_snapshot_key_for`].
+    pub fn collection_from_sync_snapshot_key(key: &[u8]) -> Option<&str> {
+        let suffix = key.strip_prefix(SYNC_SNAPSHOT_KEY)?;
         std::str::from_utf8(suffix).ok().filter(|s| !s.is_empty())
     }
 

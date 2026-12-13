@@ -42,14 +42,8 @@ pub(super) async fn handle_array_reject(
         return;
     };
     client.array_push().lock().await.record_reject(&msg);
-    match msg.reason {
-        ArrayRejectReason::Unauthenticated => {
-            client.pause_if_auth_rejected("unauthenticated").await;
-        }
-        ArrayRejectReason::PermissionDenied => {
-            client.pause_if_auth_rejected("permission_denied").await;
-        }
-        _ => {}
+    if msg.reason == ArrayRejectReason::Unauthenticated {
+        client.pause_if_auth_rejected("unauthenticated").await;
     }
     if let Some(request) = delegate.handle_array_reject(&msg).await {
         client.queue_array_catchup(request).await;
@@ -390,7 +384,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn array_reject_unauthenticated_and_permission_denied_pause_for_auth() {
+    async fn array_reject_unauthenticated_pauses_but_permission_denied_does_not() {
         let (db, client, delegate) = fixture().await;
         let frame = SyncFrame::try_encode(
             SyncMessageType::ArrayReject,
@@ -421,7 +415,7 @@ mod tests {
         )
         .unwrap();
         handle_array_reject(&perm_client, &delegate, &perm_frame).await;
-        assert!(perm_client.is_push_paused_for_auth().await);
+        assert!(!perm_client.is_push_paused_for_auth().await);
 
         db.shutdown().await;
     }

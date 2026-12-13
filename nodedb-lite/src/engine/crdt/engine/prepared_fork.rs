@@ -32,7 +32,15 @@ impl PreparedCrdtUnit {
     /// Its memory is reserved before the native fork allocates.
     pub(crate) fn fork(&self) -> Result<Self, LiteError> {
         self.check_valid()?;
-        let bytes = self.state.estimated_memory_bytes().max(1024);
+        let sync_bytes = self
+            .sync_state
+            .as_ref()
+            .map_or(0, |s| s.estimated_memory_bytes());
+        let bytes = self
+            .state
+            .estimated_memory_bytes()
+            .saturating_add(sync_bytes)
+            .max(1024);
         let bytes = self.rows.keys().fold(bytes, |bytes, id| {
             bytes
                 .saturating_add(id.len())
@@ -54,9 +62,17 @@ impl PreparedCrdtUnit {
             .state
             .fork_for_write()
             .map_err(|error| LiteError::crdt("savepoint candidate fork", error))?;
+        let sync_state = match &self.sync_state {
+            Some(sync) => Some(
+                sync.fork_for_write()
+                    .map_err(|error| LiteError::crdt("savepoint sync candidate fork", error))?,
+            ),
+            None => None,
+        };
         Ok(Self {
             collection: self.collection.clone(),
             state,
+            sync_state,
             lease: Arc::clone(&self.lease),
             memory: self.memory.clone(),
             reservations: vec![reservation],

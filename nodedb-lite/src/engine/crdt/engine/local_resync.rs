@@ -19,6 +19,9 @@ use nodedb_crdt::CrdtState;
 
 use crate::error::LiteError;
 
+use std::sync::Arc;
+
+use super::cell::CrdtCell;
 use super::local_rows::{StoredNode, insert_into_map, loro_error, structural_copy};
 use super::types::{CrdtEngine, LAMPORT_PAD_KEY, PendingDelta};
 
@@ -126,7 +129,7 @@ impl CrdtEngine {
         floors: &BTreeMap<String, u32>,
     ) -> Result<(), LiteError> {
         self.check_all_preparation_leases()?;
-        if let Some(collection) = self.states.keys().next() {
+        if let Some(collection) = self.states.keys().chain(self.sync_states.keys()).next() {
             return Err(LiteError::Corrupted {
                 detail: format!(
                     "the store holds local-only rows and the Loro document '{collection}'. \
@@ -137,9 +140,15 @@ impl CrdtEngine {
         let mut built = Vec::with_capacity(rows.len());
         for (collection, documents) in rows {
             let peer_id = Self::collection_peer_id(new_peer_id, collection);
+            let local_peer = Self::local_only_peer_id(new_peer_id, collection);
             let floor = floors.get(collection).copied().unwrap_or(0);
             let SyncedState { state, ranges } =
                 build_synced_state(peer_id, collection, documents, floor)?;
+            let snapshot = state
+                .export_snapshot()
+                .map_err(|e| LiteError::crdt(&format!("rebuilt snapshot of '{collection}'"), e))?;
+            let view_state = CrdtState::from_local_snapshot(local_peer, &snapshot)
+                .map_err(|e| LiteError::crdt(&format!("rebuilt view of '{collection}'"), e))?;
             let mut deltas = Vec::with_capacity(ranges.len());
             for (doc_id, from, to) in ranges {
                 let bytes = state
@@ -147,12 +156,15 @@ impl CrdtEngine {
                     .map_err(|e| LiteError::crdt(&format!("rebuilt delta of '{collection}'"), e))?;
                 deltas.push((doc_id, bytes));
             }
-            built.push((collection.clone(), state, deltas));
+            built.push((collection.clone(), view_state, state, deltas));
         }
         self.peer_id = new_peer_id;
         self.acked_versions.clear();
-        for (collection, state, deltas) in built {
-            self.install_fresh(&collection, state);
+        for (collection, view_state, sync_state, deltas) in built {
+            self.install_fresh(&collection, view_state);
+            self.sync_states
+                .insert(collection.clone(), Arc::new(CrdtCell::new(sync_state)));
+            self.clear_sync_persistence_marks(Some(&collection));
             for (document_id, delta_bytes) in deltas {
                 if delta_bytes.is_empty() {
                     continue;

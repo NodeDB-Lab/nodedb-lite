@@ -23,6 +23,9 @@ const TOKEN_EXPIRED: &str = "token_expired";
 /// The violation text of an unauthenticated session refusal.
 const UNAUTHENTICATED: &str = "unauthenticated";
 
+/// The violation text of an expired authentication session.
+const AUTH_EXPIRED: &str = "auth_expired";
+
 /// The constraint a refusal names when its text has no `<kind>:` prefix.
 const REJECTED: &str = "rejected";
 
@@ -54,17 +57,14 @@ impl SyncClient {
         });
     }
 
-    /// Pause outbound push when Origin's refusal indicates an auth failure
-    /// (`token_expired`, `unauthenticated`, or `permission_denied` / `rls_policy:*`
-    /// when a `token_provider` is configured).
+    /// Pause outbound push only when Origin's refusal indicates an
+    /// authentication or token-expiry error (`token_expired`,
+    /// `unauthenticated`, or `auth_expired`).
+    ///
+    /// Permanent per-operation authorization and RLS refusals
+    /// (`permission_denied`, `rls_policy:*`) never pause outbound push.
     pub(crate) async fn pause_if_auth_rejected(&self, reason: &str) {
-        if reason == TOKEN_EXPIRED || reason == UNAUTHENTICATED {
-            self.pause_for_auth().await;
-            return;
-        }
-        if (reason == PERMISSION_DENIED || reason.starts_with(RLS_POLICY_PREFIX))
-            && self.config.token_provider.is_some()
-        {
+        if matches!(reason, TOKEN_EXPIRED | UNAUTHENTICATED | AUTH_EXPIRED) {
             self.pause_for_auth().await;
         }
     }
@@ -170,43 +170,71 @@ mod tests {
         no_provider
             .pause_if_auth_rejected("collection_not_found:orders")
             .await;
-        assert!(!no_provider.is_push_paused_for_auth().await);
-
-        // Per-resource permission_denied without token_provider does not freeze push.
         no_provider
             .pause_if_auth_rejected("permission_denied")
             .await;
+        no_provider
+            .pause_if_auth_rejected("rls_policy:own_rows")
+            .await;
         assert!(!no_provider.is_push_paused_for_auth().await);
 
-        // Session-level token_expired / unauthenticated always pauses.
-        no_provider.pause_if_auth_rejected("token_expired").await;
-        assert!(no_provider.is_push_paused_for_auth().await);
+        // Session-level auth/token-expiry reasons always pause.
+        for reason in ["token_expired", "unauthenticated", "auth_expired"] {
+            let client = SyncClient::new(SyncConfig::new("ws://unused", "jwt"));
+            client.pause_if_auth_rejected(reason).await;
+            assert!(
+                client.is_push_paused_for_auth().await,
+                "{reason} must pause push"
+            );
+        }
 
-        let unauth = SyncClient::new(SyncConfig::new("ws://unused", "jwt"));
-        unauth.pause_if_auth_rejected("unauthenticated").await;
-        assert!(unauth.is_push_paused_for_auth().await);
-
-        // With token_provider, permission_denied and rls_policy:* also pause.
+        // Even with a token_provider, permanent authorization/RLS refusals never pause push.
         let provider: crate::sync::client::config::TokenProvider =
             Arc::new(|| Box::pin(async { Some("fresh".into()) }));
         let with_provider = SyncClient::new(
             SyncConfig::new("ws://unused", "jwt").with_token_provider(provider, 3600),
         );
-        with_provider
-            .pause_if_auth_rejected("collection_not_found:orders")
-            .await;
-        assert!(!with_provider.is_push_paused_for_auth().await);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        with_provider.set_compensation_handler(Arc::new(move |event: CompensationEvent| {
+            sink.lock().expect("events").push(event);
+        }));
 
-        with_provider
-            .pause_if_auth_rejected("permission_denied")
-            .await;
-        assert!(with_provider.is_push_paused_for_auth().await);
+        for (batch_id, reason) in [
+            (1, "collection_not_found:orders"),
+            (2, "permission_denied"),
+            (3, "rls_policy:own_rows"),
+        ] {
+            with_provider.surface_engine_rejection(EngineRejection {
+                engine: EngineKind::Kv,
+                batch_id,
+                collection: "orders",
+                document_id: "k1",
+                reason,
+            });
+            with_provider.pause_if_auth_rejected(reason).await;
+            assert!(
+                !with_provider.is_push_paused_for_auth().await,
+                "{reason} must not pause push"
+            );
+        }
 
-        let rls = SyncClient::new(
-            SyncConfig::new("ws://unused", "jwt")
-                .with_token_provider(Arc::new(|| Box::pin(async { Some("fresh".into()) })), 3600),
-        );
-        rls.pause_if_auth_rejected("rls_policy:own_rows").await;
-        assert!(rls.is_push_paused_for_auth().await);
+        let seen = seen.lock().expect("events");
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].hint, CompensationHint::PermissionDenied);
+        assert_eq!(seen[2].hint, CompensationHint::PermissionDenied);
+
+        for reason in ["token_expired", "unauthenticated", "auth_expired"] {
+            let client =
+                SyncClient::new(SyncConfig::new("ws://unused", "jwt").with_token_provider(
+                    Arc::new(|| Box::pin(async { Some("fresh".into()) })),
+                    3600,
+                ));
+            client.pause_if_auth_rejected(reason).await;
+            assert!(
+                client.is_push_paused_for_auth().await,
+                "{reason} must pause push with token_provider"
+            );
+        }
     }
 }

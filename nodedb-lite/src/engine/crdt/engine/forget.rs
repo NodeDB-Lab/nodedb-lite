@@ -35,10 +35,23 @@ impl CrdtEngine {
     ) -> Result<ForgottenCollection, LiteError> {
         self.check_preparation_lease(collection)?;
         // Built first, so a failure leaves the engine unchanged.
-        let fresh = if self.states.contains_key(collection) {
+        let fresh =
+            if self.states.contains_key(collection) {
+                let peer_id = if self.local_only {
+                    Self::collection_peer_id(self.peer_id, collection)
+                } else {
+                    Self::local_only_peer_id(self.peer_id, collection)
+                };
+                Some(CrdtState::new(peer_id).map_err(|e| {
+                    LiteError::crdt(&format!("empty document for '{collection}'"), e)
+                })?)
+            } else {
+                None
+            };
+        let fresh_sync = if self.sync_states.contains_key(collection) {
             Some(
                 CrdtState::new(Self::collection_peer_id(self.peer_id, collection)).map_err(
-                    |e| LiteError::crdt(&format!("empty document for '{collection}'"), e),
+                    |e| LiteError::crdt(&format!("empty sync document for '{collection}'"), e),
                 )?,
             )
         } else {
@@ -57,6 +70,11 @@ impl CrdtEngine {
         self.mark_deltas_retired(forgotten.mutation_ids.iter().copied());
         self.acked_versions.remove(collection);
 
+        if let Some(fresh_sync) = fresh_sync {
+            self.sync_states
+                .insert(collection.to_string(), Arc::new(CrdtCell::new(fresh_sync)));
+            self.clear_sync_persistence_marks(Some(collection));
+        }
         if let Some(fresh) = fresh {
             if let Some(old) = self
                 .states

@@ -181,6 +181,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         for prefix in [
             CrdtEngine::snapshot_key_prefix(),
             CrdtEngine::state_delta_key_prefix(),
+            CrdtEngine::sync_snapshot_key_prefix(),
+            CrdtEngine::sync_state_delta_key_prefix(),
         ] {
             for (key, _) in storage.scan_prefix(Namespace::LoroState, prefix).await? {
                 ops.push(WriteOp::Delete {
@@ -292,16 +294,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 key,
             });
         }
-        for (key, _) in storage
-            .scan_prefix(Namespace::LoroState, CrdtEngine::state_delta_key_prefix())
-            .await?
-        {
-            ops.push(WriteOp::Delete {
-                ns: Namespace::LoroState,
-                key,
-            });
+        for prefix in [
+            CrdtEngine::state_delta_key_prefix(),
+            CrdtEngine::sync_state_delta_key_prefix(),
+        ] {
+            for (key, _) in storage.scan_prefix(Namespace::LoroState, prefix).await? {
+                ops.push(WriteOp::Delete {
+                    ns: Namespace::LoroState,
+                    key,
+                });
+            }
         }
         let mut bases = Vec::new();
+        let mut sync_bases = Vec::new();
         for collection in crdt.state_collections() {
             let snapshot = crdt
                 .export_snapshot(&collection)
@@ -312,6 +317,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 key: CrdtEngine::snapshot_key_for(&collection),
                 value: crate::storage::checksum::wrap(&snapshot),
             });
+            let sync_snapshot = crdt
+                .export_sync_snapshot(&collection)
+                .map_err(NodeDbError::from)?;
+            if !sync_snapshot.is_empty() {
+                sync_bases.push((collection.clone(), sync_snapshot.len()));
+                ops.push(WriteOp::Put {
+                    ns: Namespace::LoroState,
+                    key: CrdtEngine::sync_snapshot_key_for(&collection),
+                    value: crate::storage::checksum::wrap(&sync_snapshot),
+                });
+            }
         }
         let retired: Vec<(u64, u64)> = crdt.pending_retirements().collect();
         for (id, _) in &retired {
@@ -341,6 +357,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 continue;
             };
             crdt.adopt_persisted_state(&collection, version, base, 0, 0);
+        }
+        for (collection, base) in sync_bases {
+            let Some(version) = crdt
+                .sync_state(&collection)
+                .map(|s| s.oplog_version_vector())
+            else {
+                continue;
+            };
+            crdt.adopt_persisted_sync_state(&collection, version, base, 0, 0);
         }
         tracing::warn!(
             peer_id,

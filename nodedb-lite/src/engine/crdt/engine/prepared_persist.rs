@@ -49,7 +49,17 @@ impl CrdtEngine {
                 unit.rows.keys().map(String::as_str),
             )?
         } else {
-            self.plan_collection_state(&unit.collection, &unit.state)?
+            match unit.sync_state.as_ref() {
+                Some(sync) => {
+                    self.plan_collection_state(&unit.collection, &unit.state, Some(sync))?
+                }
+                None => match self.sync_states.get(&unit.collection) {
+                    Some(sync_cell) => sync_cell.with_state(|sync| {
+                        self.plan_collection_state(&unit.collection, &unit.state, Some(sync))
+                    })?,
+                    None => self.plan_collection_state(&unit.collection, &unit.state, None)?,
+                },
+            }
         };
         if let Some(write) = &state_write {
             unit.reserve(write.payload_len())?;
@@ -109,6 +119,7 @@ impl CrdtEngine {
         let PreparedCrdtUnit {
             collection,
             state,
+            sync_state,
             lease,
             memory,
             reservations,
@@ -125,6 +136,12 @@ impl CrdtEngine {
             self.states
                 .insert(collection.clone(), Arc::new(CrdtCell::new(state))),
         );
+        if let Some(sync_state) = sync_state {
+            notes.defer_drop(
+                self.sync_states
+                    .insert(collection.clone(), Arc::new(CrdtCell::new(sync_state))),
+            );
+        }
         if let Some(ops) = fresh_ops {
             self.local_rebuilt_ops.insert(collection.clone(), ops);
         }

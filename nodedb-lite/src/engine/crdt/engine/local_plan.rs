@@ -82,7 +82,12 @@ impl CrdtEngine {
     }
 
     /// Whether `collection` has anything a write must store.
-    pub(super) fn collection_needs_write(&self, collection: &str, state: &CrdtState) -> bool {
+    pub(super) fn collection_needs_write(
+        &self,
+        collection: &str,
+        state: &CrdtState,
+        sync_state: Option<&CrdtState>,
+    ) -> bool {
         if self.local_only {
             return !self.local_marked.contains(collection)
                 || self
@@ -90,7 +95,14 @@ impl CrdtEngine {
                     .get(collection)
                     .is_some_and(|dirty| !dirty.is_empty());
         }
-        self.flushed_versions.get(collection) != Some(&state.oplog_version_vector())
+        if self.flushed_versions.get(collection) != Some(&state.oplog_version_vector()) {
+            return true;
+        }
+        if let Some(sync) = sync_state {
+            return self.sync_flushed_versions.get(collection)
+                != Some(&sync.oplog_version_vector());
+        }
+        false
     }
 
     /// Clear the dirty marks a committed rows write stored. A mark whose

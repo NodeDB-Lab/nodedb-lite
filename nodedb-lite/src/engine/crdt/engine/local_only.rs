@@ -98,6 +98,8 @@ impl CrdtEngine {
         let ops = state.local_op_counter();
         self.states
             .insert(collection.to_owned(), Arc::new(CrdtCell::new(state)));
+        self.sync_states.remove(collection);
+        self.clear_sync_persistence_marks(Some(collection));
         self.local_rebuilt_ops.insert(collection.to_owned(), ops);
         // A write planned against the replaced document is stale.
         self.flushed_versions.remove(collection);
