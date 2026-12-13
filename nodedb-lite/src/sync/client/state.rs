@@ -57,6 +57,14 @@ pub struct SyncClient {
     pub(super) flow: Arc<Mutex<FlowController>>,
     /// Sync metrics: atomic counters for monitoring.
     pub(super) metrics: Arc<SyncMetrics>,
+    /// Active JWT token (initialized from `config.jwt_token`, updated by refresh).
+    pub(super) current_token: Arc<Mutex<String>>,
+    /// Token fetched by `initiate_token_refresh` awaiting `TokenRefreshAck`.
+    pub(super) pending_refresh_token: Arc<Mutex<Option<String>>>,
+    /// Token staged via `update_token`, awaiting `TokenRefresh` or next connect.
+    pub(super) pending_manual_token: Arc<Mutex<Option<String>>>,
+    /// Whether the last handshake failed for non-fork/non-version reasons (likely auth).
+    pub(super) handshake_auth_rejected: Arc<AtomicBool>,
     /// Timestamp (epoch ms) when the current JWT was set (for proactive refresh).
     pub(super) token_set_at_ms: Arc<Mutex<u64>>,
     /// Whether a token refresh is currently in-flight.
@@ -158,6 +166,10 @@ pub struct SyncClient {
     /// Whether the persisted shape set joined the shape manager in this
     /// process.
     pub(super) shapes_loaded: Arc<AtomicBool>,
+    /// Shape IDs unsubscribed locally whose `ShapeUnsubscribe` frame awaits push.
+    pub(super) pending_shape_unsubscribes: Arc<Mutex<Vec<String>>>,
+    /// Shared serialization lock with `NodeDbLite::shape_lock` (or local when standalone).
+    pub(super) shape_lock: Arc<Mutex<()>>,
 }
 
 impl SyncClient {
@@ -174,6 +186,7 @@ impl SyncClient {
 
     /// Create a new sync client with custom flow control config.
     pub fn with_flow_control(config: SyncConfig, flow_config: FlowControlConfig) -> Self {
+        let initial_token = config.jwt_token.clone();
         Self {
             config,
             state: Arc::new(Mutex::new(SyncState::Disconnected)),
@@ -185,6 +198,10 @@ impl SyncClient {
             resyncs: Arc::new(Mutex::new(super::resync_queue::ResyncQueue::default())),
             flow: Arc::new(Mutex::new(FlowController::new(flow_config))),
             metrics: Arc::new(SyncMetrics::new()),
+            current_token: Arc::new(Mutex::new(initial_token)),
+            pending_refresh_token: Arc::new(Mutex::new(None)),
+            pending_manual_token: Arc::new(Mutex::new(None)),
+            handshake_auth_rejected: Arc::new(AtomicBool::new(false)),
             token_set_at_ms: Arc::new(Mutex::new(crate::runtime::now_millis())),
             token_refresh_pending: Arc::new(Mutex::new(false)),
             push_paused_for_auth: Arc::new(Mutex::new(false)),
@@ -210,7 +227,16 @@ impl SyncClient {
                 super::shape_subscribe::ShapeSubscribeQueue::default(),
             )),
             shapes_loaded: Arc::new(AtomicBool::new(false)),
+            pending_shape_unsubscribes: Arc::new(Mutex::new(Vec::new())),
+            shape_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Share `NodeDbLite`'s shape-set serialization lock so connect/purge
+    /// reconciliation cannot interleave with `subscribe_shape`/`unsubscribe_shape`.
+    pub(crate) fn with_shared_shape_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
+        self.shape_lock = lock;
+        self
     }
 
     /// Current connection state.

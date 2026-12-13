@@ -42,6 +42,15 @@ pub(super) async fn handle_array_reject(
         return;
     };
     client.array_push().lock().await.record_reject(&msg);
+    match msg.reason {
+        ArrayRejectReason::Unauthenticated => {
+            client.pause_if_auth_rejected("unauthenticated").await;
+        }
+        ArrayRejectReason::PermissionDenied => {
+            client.pause_if_auth_rejected("permission_denied").await;
+        }
+        _ => {}
+    }
     if let Some(request) = delegate.handle_array_reject(&msg).await {
         client.queue_array_catchup(request).await;
     }
@@ -376,6 +385,43 @@ mod tests {
         handle_array_advisory_refused(&client, &delegate, &bad_frame).await;
         tracker.record("b", hlc(999)).await.unwrap();
         assert_eq!(tracker.last_seen("b"), hlc(400));
+
+        db.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn array_reject_unauthenticated_and_permission_denied_pause_for_auth() {
+        let (db, client, delegate) = fixture().await;
+        let frame = SyncFrame::try_encode(
+            SyncMessageType::ArrayReject,
+            &ArrayRejectMsg {
+                array: "a".into(),
+                op_hlc_bytes: hlc(1).to_bytes(),
+                reason: ArrayRejectReason::Unauthenticated,
+                detail: "expired".into(),
+            },
+        )
+        .unwrap();
+        handle_array_reject(&client, &delegate, &frame).await;
+        assert!(client.is_push_paused_for_auth().await);
+
+        let provider: crate::sync::client::TokenProvider =
+            Arc::new(|| Box::pin(async { Some("fresh".into()) }));
+        let perm_client = Arc::new(SyncClient::new(
+            SyncConfig::new("ws://unused", "unused").with_token_provider(provider, 0),
+        ));
+        let perm_frame = SyncFrame::try_encode(
+            SyncMessageType::ArrayReject,
+            &ArrayRejectMsg {
+                array: "a".into(),
+                op_hlc_bytes: hlc(2).to_bytes(),
+                reason: ArrayRejectReason::PermissionDenied,
+                detail: "denied".into(),
+            },
+        )
+        .unwrap();
+        handle_array_reject(&perm_client, &delegate, &perm_frame).await;
+        assert!(perm_client.is_push_paused_for_auth().await);
 
         db.shutdown().await;
     }

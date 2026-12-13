@@ -52,6 +52,20 @@ impl ShapeSubscribeQueue {
         self.awaiting.contains(shape_id)
     }
 
+    /// Owe the subscribe of `shape_id` immediately.
+    pub(super) fn owe_now(&mut self, shape_id: &str) {
+        self.attempts.remove(shape_id);
+        self.awaiting.remove(shape_id);
+        self.owed.insert(shape_id.to_string(), 0);
+    }
+
+    /// Remove `shape_id` from owed, attempts, and awaiting sets.
+    pub(super) fn remove(&mut self, shape_id: &str) {
+        self.owed.remove(shape_id);
+        self.attempts.remove(shape_id);
+        self.awaiting.remove(shape_id);
+    }
+
     /// Stop awaiting the subscribe of `shape_id`. An owed subscribe of it
     /// stays owed.
     pub(super) fn release(&mut self, shape_id: &str) {
@@ -79,6 +93,12 @@ pub(super) fn backoff_ms(attempts: u32) -> u64 {
 }
 
 impl SyncClient {
+    /// Acquire the shape-set serialization lock for multi-step load/adopt/persist
+    /// sequences.
+    pub(crate) async fn lock_shapes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.shape_lock.lock().await
+    }
+
     /// Add every persisted shape the shape manager lacks, once per process.
     /// A shape the application subscribed before the first connect stays.
     pub(crate) async fn adopt_persisted_shapes(&self, persisted: Vec<ShapeDefinition>) {
@@ -104,41 +124,83 @@ impl SyncClient {
             .collect()
     }
 
+    /// Subscribe to `shape` locally and queue `ShapeSubscribe` for Origin.
+    pub(crate) async fn subscribe_shape(&self, shape: ShapeDefinition) {
+        let shape_id = shape.shape_id.clone();
+        let mut shapes = self.shapes.lock().await;
+        let mut queue = self.shape_subscribes.lock().await;
+        let mut unsubs = self.pending_shape_unsubscribes.lock().await;
+        shapes.subscribe(shape);
+        unsubs.retain(|id| id != &shape_id);
+        queue.owe_now(&shape_id);
+    }
+
+    /// Unsubscribe `shape_id` locally and queue `ShapeUnsubscribe` if it was subscribed.
+    pub(crate) async fn unsubscribe_shape(&self, shape_id: &str) -> bool {
+        let removed = {
+            let mut shapes = self.shapes.lock().await;
+            let mut queue = self.shape_subscribes.lock().await;
+            let mut unsubs = self.pending_shape_unsubscribes.lock().await;
+            let removed = shapes.unsubscribe(shape_id);
+            queue.remove(shape_id);
+            if removed && !unsubs.iter().any(|id| id == shape_id) {
+                unsubs.push(shape_id.to_string());
+            }
+            removed
+        };
+        self.resyncs.lock().await.answered(shape_id);
+        self.last_seen_lsn.lock().await.remove(shape_id);
+        self.faults.lock().await.clear_shape(shape_id);
+        removed
+    }
+
+    /// Drain pending `ShapeUnsubscribe` shape IDs for transmission.
+    pub(crate) async fn drain_shape_unsubscribes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_shape_unsubscribes.lock().await)
+    }
+
+    /// Re-queue unsent `ShapeUnsubscribe` IDs unless re-subscribed since drain.
+    pub(crate) async fn requeue_shape_unsubscribes(&self, ids: &[String]) {
+        let shapes = self.shapes.lock().await;
+        let mut unsubs = self.pending_shape_unsubscribes.lock().await;
+        for id in ids {
+            if !shapes.is_subscribed(id) && !unsubs.iter().any(|existing| existing == id) {
+                unsubs.push(id.clone());
+            }
+        }
+    }
+
     /// Owe Origin a subscribe of every shape, due now. A new session holds
     /// no shape at Origin.
     pub(crate) async fn owe_every_shape_subscribe(&self) {
-        let ids: Vec<String> = self.shapes.lock().await.active_shape_ids();
+        let shapes = self.shapes.lock().await;
         let mut queue = self.shape_subscribes.lock().await;
+        let mut unsubs = self.pending_shape_unsubscribes.lock().await;
+        let ids: Vec<String> = shapes.active_shape_ids();
         queue.owed = ids.into_iter().map(|id| (id, 0)).collect();
         queue.attempts.clear();
         queue.awaiting.clear();
+        unsubs.clear();
     }
 
     /// Take the owed subscribes due at `now_ms` whose shape is still held.
     /// Each one returned awaits Origin's answer.
     pub(crate) async fn due_shape_subscribes(&self, now_ms: u64) -> Vec<ShapeDefinition> {
-        let due: Vec<String> = {
-            let mut queue = self.shape_subscribes.lock().await;
-            let due: Vec<String> = queue
-                .owed
-                .iter()
-                .filter(|(_, not_before)| **not_before <= now_ms)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in &due {
-                queue.owed.remove(id);
-            }
-            due
-        };
-        let held: Vec<ShapeDefinition> = {
-            let shapes = self.shapes.lock().await;
-            due.iter()
-                .filter_map(|id| shapes.get(id).map(|sub| sub.definition.clone()))
-                .collect()
-        };
+        let shapes = self.shapes.lock().await;
         let mut queue = self.shape_subscribes.lock().await;
-        for shape in &held {
-            queue.awaiting.insert(shape.shape_id.clone());
+        let due: Vec<String> = queue
+            .owed
+            .iter()
+            .filter(|(_, not_before)| **not_before <= now_ms)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut held = Vec::with_capacity(due.len());
+        for id in due {
+            queue.owed.remove(&id);
+            if let Some(sub) = shapes.get(&id) {
+                queue.awaiting.insert(id);
+                held.push(sub.definition.clone());
+            }
         }
         held
     }

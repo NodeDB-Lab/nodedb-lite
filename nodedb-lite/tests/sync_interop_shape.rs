@@ -92,7 +92,9 @@ async fn shape_snapshot_populates_sync_client_state() {
 
     // Create a Lite SyncClient tracking the subscription state (mirrors
     // what the transport layer maintains during run_sync_loop).
-    let client = Arc::new(SyncClient::new(SyncConfig::new(_server.ws_url, "")));
+    let client = Arc::new(SyncClient::new(
+        SyncConfig::new(_server.ws_url, "").with_trust_mode(true),
+    ));
 
     // Register the shape in the client's ShapeManager before subscribing.
     {
@@ -150,7 +152,9 @@ async fn shape_delta_advances_lsn_after_snapshot() {
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
 
-    let client = Arc::new(SyncClient::new(SyncConfig::new(_server.ws_url, "")));
+    let client = Arc::new(SyncClient::new(
+        SyncConfig::new(_server.ws_url, "").with_trust_mode(true),
+    ));
 
     // Subscribe + snapshot.
     {
@@ -220,7 +224,9 @@ async fn sequence_gap_detection_and_resync_on_real_connection() {
     };
     let mut ws = connect_and_handshake(_server.ws_url).await;
 
-    let client = Arc::new(SyncClient::new(SyncConfig::new(_server.ws_url, "")));
+    let client = Arc::new(SyncClient::new(
+        SyncConfig::new(_server.ws_url, "").with_trust_mode(true),
+    ));
 
     // Subscribe + snapshot so the client has a real baseline LSN from Origin.
     {
@@ -404,7 +410,9 @@ async fn an_invalid_collection_shape_is_refused_permanently() {
     };
     const SHAPE: &str = "foreign-database-shape";
 
-    let client = Arc::new(SyncClient::new(SyncConfig::new(server.ws_url, "")));
+    let client = Arc::new(SyncClient::new(
+        SyncConfig::new(server.ws_url, "").with_trust_mode(true),
+    ));
     // A database qualifier other than the session's own is not a valid
     // collection name in the session database.
     client.shapes().lock().await.subscribe(ShapeDefinition {

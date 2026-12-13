@@ -32,6 +32,7 @@ pub(in crate::sync::transport) async fn delta_push_loop<S>(
     S::Error: std::fmt::Display,
 {
     let mut interval = tokio::time::interval(Duration::from_millis(100));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         interval.tick().await;
@@ -53,11 +54,10 @@ pub(in crate::sync::transport) async fn delta_push_loop<S>(
             return;
         }
 
-        if super::control::push_control_messages(client, delegate, sink)
-            .await
-            .is_break()
-        {
-            return;
+        match super::control::push_control_messages(client, delegate, sink).await {
+            super::control::ControlOutcome::Continue => {}
+            super::control::ControlOutcome::PausePush => continue,
+            super::control::ControlOutcome::Disconnect => return,
         }
         if super::columnar::push(client, delegate, sink)
             .await
@@ -111,6 +111,7 @@ where
     S::Error: std::fmt::Display,
 {
     let mut interval = tokio::time::interval(client.config().ping_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         interval.tick().await;
@@ -128,7 +129,8 @@ where
         }
 
         // Proactive token refresh: check if the token is approaching expiry.
-        if client.should_refresh_token().await
+        if !client.is_push_paused_for_auth().await
+            && client.should_refresh_token().await
             && let Some(refresh_msg) = client.initiate_token_refresh().await
             && encode_and_send(
                 sink,

@@ -82,8 +82,9 @@ pub(super) async fn apply_database_resync(
 /// Persist the shape set after a change to it. A failed write keeps the
 /// earlier set, and the next connect re-subscribes it.
 pub(super) async fn persist_shape_set(client: &SyncClient, delegate: &Arc<dyn SyncDelegate>) {
+    let _shape_guard = client.lock_shapes().await;
     if let Err(error) = delegate
-        .persist_shapes(&client.shape_definitions().await)
+        .persist_shapes_unlocked(&client.shape_definitions().await)
         .await
     {
         tracing::error!(%error, "shape set not persisted after a change");

@@ -97,6 +97,9 @@ impl SyncFaults {
     pub(super) fn set_token(&mut self, expires_in_secs: u64) {
         self.token = Some(expires_in_secs);
     }
+    pub(super) fn clear_token(&mut self) {
+        self.token = None;
+    }
 
     pub(super) fn set_wire(&mut self, mismatch: SyncWireVersionMismatch) {
         self.wire = Some(mismatch);

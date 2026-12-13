@@ -50,6 +50,36 @@ async fn load_shapes_impl<S: StorageEngine>(db: &NodeDbLite<S>) -> Vec<ShapeDefi
         .collect()
 }
 
+/// Persist or update a single shape definition in `Namespace::Meta`.
+#[cfg(feature = "sync")]
+pub(in crate::nodedb) async fn persist_one_shape<S: StorageEngine>(
+    db: &NodeDbLite<S>,
+    shape: &ShapeDefinition,
+) -> NodeDbResult<()> {
+    let value = zerompk::to_msgpack_vec(shape).map_err(|e| {
+        NodeDbError::serialization("msgpack", format!("shape '{}' encode: {e}", shape.shape_id))
+    })?;
+    db.storage
+        .put(Namespace::Meta, &shape_key(&shape.shape_id), &value)
+        .await?;
+    Ok(())
+}
+
+/// Remove a single persisted shape definition from `Namespace::Meta`.
+/// Returns `true` if a persisted entry existed.
+#[cfg(feature = "sync")]
+pub(in crate::nodedb) async fn delete_one_shape<S: StorageEngine>(
+    db: &NodeDbLite<S>,
+    shape_id: &str,
+) -> NodeDbResult<bool> {
+    let key = shape_key(shape_id);
+    let existed = db.storage.get(Namespace::Meta, &key).await?.is_some();
+    if existed {
+        db.storage.delete(Namespace::Meta, &key).await?;
+    }
+    Ok(existed)
+}
+
 /// Replace the persisted shape set with `shapes` in one storage batch.
 async fn persist_shapes_impl<S: StorageEngine>(
     db: &NodeDbLite<S>,
@@ -101,10 +131,20 @@ impl<S: StorageEngine> crate::sync::SyncCatchUpDelegate for NodeDbLite<S> {
     }
 
     async fn load_shapes(&self) -> Vec<ShapeDefinition> {
+        let _guard = self.shape_lock.lock().await;
         load_shapes_impl(self).await
     }
 
     async fn persist_shapes(&self, shapes: &[ShapeDefinition]) -> Result<(), NodeDbError> {
+        let _guard = self.shape_lock.lock().await;
+        persist_shapes_impl(self, shapes).await
+    }
+
+    async fn load_shapes_unlocked(&self) -> Vec<ShapeDefinition> {
+        load_shapes_impl(self).await
+    }
+
+    async fn persist_shapes_unlocked(&self, shapes: &[ShapeDefinition]) -> Result<(), NodeDbError> {
         persist_shapes_impl(self, shapes).await
     }
 }

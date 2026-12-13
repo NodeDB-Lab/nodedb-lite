@@ -1,5 +1,7 @@
 //! Handshake: build outgoing `HandshakeMsg`, process incoming `HandshakeAckMsg`.
 
+use std::sync::atomic::Ordering;
+
 use nodedb_types::sync::wire::{
     HandshakeAckMsg, HandshakeMsg, SYNC_WIRE_VERSION, SyncWireVersionMismatch,
 };
@@ -36,8 +38,9 @@ impl SyncClient {
         // The peer clock travels under `_global`: `{ peer_hex: counter }`.
         vector_clock.insert("_global".to_string(), wire_clock);
 
+        let jwt_token = self.current_token().await;
         HandshakeMsg {
-            jwt_token: self.config.jwt_token.clone(),
+            jwt_token,
             vector_clock,
             subscribed_shapes: shapes.active_shape_ids(),
             client_version: self.config.client_version.clone(),
@@ -64,6 +67,9 @@ impl SyncClient {
             return false;
         }
         if !ack.success {
+            if !ack.fork_detected {
+                self.handshake_auth_rejected.store(true, Ordering::Release);
+            }
             tracing::warn!(
                 error = ack.error.as_deref().unwrap_or("unknown"),
                 "handshake rejected by Origin"
@@ -71,6 +77,13 @@ impl SyncClient {
             return false;
         }
 
+        self.handshake_auth_rejected.store(false, Ordering::Release);
+        *self.push_paused_for_auth.lock().await = false;
+        {
+            let mut pending = self.token_refresh_pending.lock().await;
+            *pending = false;
+            *self.pending_refresh_token.lock().await = None;
+        }
         *self.session_id.lock().await = Some(ack.session_id.clone());
         // New session — every collection must be re-announced before its
         // first delta so Origin materializes it and answers its incarnation,

@@ -39,9 +39,8 @@ struct EngineAck<'a> {
 }
 
 impl EngineAck<'_> {
-    /// Report a retired `Rejected` ack to the application. Any other status
-    /// reports nothing.
-    fn surface_rejection(&self, client: &SyncClient, engine: EngineKind) {
+    /// Report a retired `Rejected` ack to the application and pause push on auth refusal.
+    async fn surface_rejection(&self, client: &SyncClient, engine: EngineKind) {
         if let AckStatus::Rejected { reason } = self.status {
             client.surface_engine_rejection(EngineRejection {
                 engine,
@@ -50,6 +49,7 @@ impl EngineAck<'_> {
                 document_id: self.document_id,
                 reason,
             });
+            client.pause_if_auth_rejected(reason).await;
         }
     }
 }
@@ -139,7 +139,7 @@ async fn handle_columnar_ack(
                 .acknowledge_columnar_batch(batch_id, collection, applied_seq)
                 .await
             {
-                Ok(()) => ack.surface_rejection(client, EngineKind::Columnar),
+                Ok(()) => ack.surface_rejection(client, EngineKind::Columnar).await,
                 Err(error) => {
                     tracing::error!(collection, batch_id, %error,
                         "columnar ACK retirement failed; correlation retained and push halted");
@@ -243,7 +243,7 @@ async fn handle_vector_ack(
                 .acknowledge_vector_operation(namespace, batch_id, collection, applied_seq)
                 .await
             {
-                Ok(()) => ack.surface_rejection(client, EngineKind::Vector),
+                Ok(()) => ack.surface_rejection(client, EngineKind::Vector).await,
                 Err(error) => {
                     tracing::error!(collection, batch_id, applied_seq, %error,
                         "vector ACK retirement failed; pending bytes retained and push halted");
@@ -347,7 +347,7 @@ async fn handle_fts_ack(
                 .acknowledge_fts_operation(namespace, batch_id, collection, applied_seq)
                 .await
             {
-                Ok(()) => ack.surface_rejection(client, EngineKind::Fts),
+                Ok(()) => ack.surface_rejection(client, EngineKind::Fts).await,
                 Err(error) => {
                     tracing::error!(collection, batch_id, applied_seq, %error,
                         "fts ACK retirement failed; pending bytes retained and push halted");
@@ -405,7 +405,11 @@ pub(super) async fn handle_timeseries_ack(
                 .acknowledge_timeseries_batch(ack.batch_id, &ack.collection, ack.applied_seq)
                 .await
             {
-                Ok(()) => engine_ack.surface_rejection(client, EngineKind::Timeseries),
+                Ok(()) => {
+                    engine_ack
+                        .surface_rejection(client, EngineKind::Timeseries)
+                        .await;
+                }
                 Err(error) => {
                     tracing::error!(collection = %ack.collection, batch_id = ack.batch_id, %error,
                         "timeseries ACK retirement failed; correlation retained and push halted");
