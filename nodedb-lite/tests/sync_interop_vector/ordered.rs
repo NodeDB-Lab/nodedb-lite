@@ -222,7 +222,9 @@ struct RunningSync(Option<tokio::task::JoinHandle<()>>);
 
 impl RunningSync {
     fn start(lite: Arc<NodeDbLite<PagedbStorageMem>>) -> Self {
-        let client = Arc::new(SyncClient::new(SyncConfig::new(ORIGIN_WS, "")));
+        let client = Arc::new(SyncClient::new(
+            SyncConfig::new(ORIGIN_WS, "").with_trust_mode(true),
+        ));
         let delegate: Arc<dyn SyncDelegate> = lite;
         Self(Some(tokio::spawn(run_sync_loop(client, delegate))))
     }

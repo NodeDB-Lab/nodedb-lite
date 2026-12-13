@@ -350,3 +350,28 @@ async fn spatial_retirement_error_fences_without_advancing_frontier_or_firing_co
         db.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn consuming_spatial_token_expired_rejection_pauses_push_for_auth() {
+    let (db, client, delegate) = fixture(PagedbStorageMem::open_in_memory().await.unwrap()).await;
+    let (batch_id, seq) =
+        stage_and_mark_op(&db, &delegate, SpatialOp::Insert, "places", "p1").await;
+
+    dispatch_spatial_ack(
+        &client,
+        &delegate,
+        SpatialOp::Insert,
+        "places",
+        "p1",
+        batch_id,
+        seq,
+        AckStatus::Rejected {
+            reason: ViolationType::TokenExpired.to_string(),
+        },
+    )
+    .await;
+
+    assert!(!client.is_fenced());
+    assert!(client.is_push_paused_for_auth().await);
+    db.shutdown().await;
+}

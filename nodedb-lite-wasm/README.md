@@ -2,7 +2,7 @@
 
 WebAssembly bindings for **NodeDB-Lite**, the embedded variant of NodeDB. Runs in browsers and Node.js. Exposes all eight Lite engines (Vector, Graph, Document schemaless, Document strict, Columnar/Timeseries/Spatial, KV, FTS, Array) through a single `NodeDb` API.
 
-> **Lite only.** This crate is _not_ a WASM build of the Origin server. The distributed Origin engine (Tokio Control Plane, io_uring Data Plane, QUIC cluster transport) does not target WebAssembly. To talk to an Origin cluster from the browser, run Lite-WASM locally and sync via WebSocket. See the [WASM deployment guide](https://nodedb.dev/docs/wasm) for the full picture.
+> **Lite only.** This crate packages NodeDB-Lite for WebAssembly. It does not include the Origin server (Tokio, `io_uring`, QUIC). `nodedb-lite-wasm` provides local-first embedded storage, query, vector, graph, FTS, and array engines in the browser. Browser WebSocket sync to Origin is not yet shipped on `wasm32`. Browser apps talking to Origin use Origin's HTTP/WS API with `nodedb-auth` bearer tokens. See the [WASM deployment guide](https://nodedb.dev/docs/wasm).
 
 ## Status
 
@@ -104,20 +104,9 @@ patterns and cluster-only statements remain Origin-only).
 
 See the [query language reference](https://nodedb.dev/docs/query-language).
 
-## CRDT Sync to Origin
+## Origin Sync
 
-Writes are local-first. Configure sync to push deltas to an Origin cluster:
-
-```javascript
-await db.sync_config({
-  server_url: "wss://origin.example.com",
-  auth_token: "...",
-  auto_sync: true,
-  sync_interval_ms: 5000,
-});
-```
-
-Origin validates constraints and returns compensation hints on conflict. See [offline sync patterns](https://nodedb.dev/docs/offline-sync-patterns).
+`nodedb-lite-wasm` provides local-first embedded storage, query, vector, graph, FTS, and array engines in the browser. Browser WebSocket sync to Origin is not yet shipped on `wasm32`. Browser apps talking to Origin use Origin's HTTP/WS API with `nodedb-auth` bearer tokens.
 
 ## Build Targets
 
@@ -157,7 +146,8 @@ This command must be run from the `nodedb-lite/` workspace directory.
 - **Browser persistence requires OPFS** — use `openPersistent` (or `openPersistentWithConfig`, `openPersistentExisting`, `openPersistentReadOnly`) with the `opfs` Cargo feature and a served `OPFS_WORKER_JS` Web Worker script. In-memory opens (`openInMemory`, `open`, `openWithConfig`) remain volatile. Node.js lacks OPFS and runs in-memory only.
 - **Single-threaded host context** — WASM runs in one JS execution context without native thread-per-core `io_uring`. OPFS sync I/O runs inside PageDB's dedicated Web Worker.
 - **No native sockets** — storage and networking use browser or Node.js host APIs.
-- **No cluster role** — Lite-WASM runs as an embedded client and edge sync node, never as a Raft or vShard member.
+- **No Origin WebSocket sync on `wasm32`** — browser WebSocket sync to Origin is not yet shipped on `wasm32`. Browser apps talking to Origin use Origin's HTTP/WS API with `nodedb-auth` bearer tokens.
+- **No cluster role** — `nodedb-lite-wasm` runs as a local embedded database, never as a Raft or vShard member.
 - **Bundle size** — measure your own build and gzip before serving.
 
 ## Size Optimization

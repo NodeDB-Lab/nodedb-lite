@@ -382,6 +382,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             purge_handlers: std::sync::Mutex::new(Vec::new()),
             last_flushed_source_seq,
             pending_purge_horizon: std::sync::atomic::AtomicI64::new(i64::MAX),
+            #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
+            sync_client: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            shape_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
         // Remove index entries of the pre-catalog layout, load the secondary

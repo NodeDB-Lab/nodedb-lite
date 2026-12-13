@@ -613,6 +613,61 @@ int32_t nodedb_start_sync(struct NodeDbNodeDbHandle *handle,
 int32_t nodedb_stop_sync(struct NodeDbNodeDbHandle *handle);
 
 /**
+ * Stage a refreshed JWT token on an active sync session.
+ *
+ * Validates that `jwt_token` is non-empty UTF-8 and that background sync is
+ * active on `handle`.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `jwt_token` must be a valid null-terminated UTF-8 string.
+ */
+int32_t nodedb_update_sync_token(struct NodeDbNodeDbHandle *handle, const char *jwt_token);
+
+/**
+ * Read the current sync connection state (`0=Disconnected, 1=Connecting,
+ * 2=Connected, 3=Reconnecting`). Writes `0` when no sync client is active.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `out_state` must be a non-null aligned pointer to `i32`.
+ */
+int32_t nodedb_sync_state(struct NodeDbNodeDbHandle *handle, int32_t *out_state);
+
+/**
+ * Read recorded sync faults as a JSON array written to `*out_json`.
+ *
+ * Writes `"[]"` when no sync client is active. Caller frees `*out_json` via
+ * `nodedb_free_string`.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `out_json` must be a non-null pointer to `*mut c_char`.
+ */
+int32_t nodedb_sync_faults(struct NodeDbNodeDbHandle *handle, char **out_json);
+
+/**
+ * Subscribe to a sync shape defined by `shape_json` (`ShapeDefinition` JSON).
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `shape_json` must be a valid null-terminated UTF-8 JSON string.
+ */
+int32_t nodedb_sync_subscribe_shape(struct NodeDbNodeDbHandle *handle, const char *shape_json);
+
+/**
+ * Unsubscribe from a sync shape by `shape_id`.
+ *
+ * Returns `NODEDB_OK` if the shape was subscribed and removed, or
+ * `NODEDB_ERR_NOT_FOUND` if no such shape was subscribed.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `shape_id` must be a valid null-terminated UTF-8 string.
+ */
+int32_t nodedb_sync_unsubscribe_shape(struct NodeDbNodeDbHandle *handle, const char *shape_id);
+
+/**
  * Return the library version as a static string, e.g. `"0.1.0+ee9ccdd"`.
  *
  * Safe to call before any open; no allocation per call.

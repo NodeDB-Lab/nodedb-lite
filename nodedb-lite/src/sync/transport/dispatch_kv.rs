@@ -76,9 +76,10 @@ pub(super) async fn apply_kv_push_ack(
             delegate.clear_engine_in_flight().await;
         }
         AckStatus::Rejected { reason } => {
+            let key = String::from_utf8_lossy(&ack.key);
             tracing::error!(
                 collection = %ack.collection,
-                key = %String::from_utf8_lossy(&ack.key),
+                %key,
                 batch_id = ack.batch_id,
                 reason = %reason,
                 "Origin rejected KV write; retirement requires its consumed frontier"
@@ -88,9 +89,10 @@ pub(super) async fn apply_kv_push_ack(
                     engine: EngineKind::Kv,
                     batch_id: ack.batch_id,
                     collection: &ack.collection,
-                    document_id: &String::from_utf8_lossy(&ack.key),
+                    document_id: &key,
                     reason,
                 });
+                client.pause_if_auth_rejected(reason).await;
             }
         }
     }

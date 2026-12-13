@@ -310,8 +310,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
         config: crate::sync::SyncConfig,
     ) -> NodeDbResult<Option<Arc<crate::sync::SyncClient>>> {
         self.require_writable("start_sync")?;
+        if !config.allow_unauthenticated_trust_mode
+            && config.jwt_token.is_empty()
+            && config.token_provider.is_none()
+        {
+            return Err(NodeDbError::config(
+                "sync requires a non-empty JWT token or token_provider \
+                 (enable trust mode via SyncConfig::with_trust_mode(true))",
+            ));
+        }
 
-        let client = Arc::new(crate::sync::SyncClient::new(config));
+        let client = Arc::new(
+            crate::sync::SyncClient::new(config)
+                .with_shared_shape_lock(Arc::clone(&self.shape_lock)),
+        );
         let delegate: Arc<dyn crate::sync::SyncDelegate> = Arc::clone(self) as _;
         let client_clone = Arc::clone(&client);
         let started = self
@@ -329,7 +341,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     }
                 })
             });
-        Ok(started.then_some(client))
+        if started {
+            *self.sync_client.lock_or_recover() = Some(Arc::clone(&client));
+            Ok(Some(client))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Stop background sync, leaving the database open and usable.
@@ -341,6 +358,52 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Requires the `sync` feature.
     #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
     pub async fn stop_sync(&self) -> bool {
-        self.tasks.stop(crate::tasks::TaskKind::Sync).await
+        let stopped = self.tasks.stop(crate::tasks::TaskKind::Sync).await;
+        *self.sync_client.lock_or_recover() = None;
+        stopped
+    }
+
+    /// Return the active [`SyncClient`](crate::sync::SyncClient) if background sync is running.
+    ///
+    /// Requires the `sync` feature.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
+    pub fn sync_client(&self) -> Option<Arc<crate::sync::SyncClient>> {
+        self.sync_client.lock_or_recover().clone()
+    }
+
+    /// Subscribe to a sync shape, persisting its definition and queueing
+    /// `ShapeSubscribe` if sync is active.
+    ///
+    /// Requires the `sync` feature.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
+    pub async fn subscribe_shape(
+        &self,
+        shape: nodedb_types::sync::shape::ShapeDefinition,
+    ) -> NodeDbResult<()> {
+        self.require_writable("subscribe_shape")?;
+        let _guard = self.shape_lock.lock().await;
+        crate::nodedb::sync_delegate::catch_up_impl::persist_one_shape(self, &shape).await?;
+        if let Some(client) = self.sync_client() {
+            client.subscribe_shape(shape).await;
+        }
+        Ok(())
+    }
+
+    /// Unsubscribe from a sync shape, removing its persisted definition and
+    /// queueing `ShapeUnsubscribe` if sync is active. Returns whether the shape
+    /// was subscribed.
+    ///
+    /// Requires the `sync` feature.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
+    pub async fn unsubscribe_shape(&self, shape_id: &str) -> NodeDbResult<bool> {
+        self.require_writable("unsubscribe_shape")?;
+        let _guard = self.shape_lock.lock().await;
+        let removed_persisted =
+            crate::nodedb::sync_delegate::catch_up_impl::delete_one_shape(self, shape_id).await?;
+        let removed_live = match self.sync_client() {
+            Some(client) => client.unsubscribe_shape(shape_id).await,
+            None => false,
+        };
+        Ok(removed_persisted || removed_live)
     }
 }

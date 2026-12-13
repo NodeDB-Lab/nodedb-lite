@@ -174,6 +174,13 @@ pub struct NodeDbLite<S: StorageEngine> {
     /// versions (non-bitemporal index entries or transient FTS history), or
     /// `i64::MAX` when no ended versions are waiting on a pin to drop.
     pub(crate) pending_purge_horizon: std::sync::atomic::AtomicI64,
+    /// Active background sync client while `start_sync` is running.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
+    pub(crate) sync_client: Mutex<Option<Arc<crate::sync::SyncClient>>>,
+    /// Serializes shape-set storage writes with `SyncClient` shape updates
+    /// across `.await` boundaries.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) shape_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {

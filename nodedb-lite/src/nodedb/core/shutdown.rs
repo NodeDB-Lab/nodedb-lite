@@ -75,6 +75,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             self.stream_seq.seal_and_drain().await;
         }
         self.tasks.shutdown().await;
+        #[cfg(all(not(target_arch = "wasm32"), feature = "sync"))]
+        {
+            use crate::nodedb::lock_ext::LockExt;
+            *self.sync_client.lock_or_recover() = None;
+        }
         if let Err(error) = self.fts_state.admit_shutdown_exclusive().await {
             tracing::error!(%error, "source shutdown admission unavailable");
         }

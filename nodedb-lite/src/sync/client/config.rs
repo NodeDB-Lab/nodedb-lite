@@ -46,6 +46,9 @@ pub struct SyncConfig {
     /// Tenant the session authenticates as. Synthesized collection
     /// descriptors carry this tenant. Defaults to 1.
     pub tenant_id: u64,
+    /// Allow connecting with an empty JWT and no `token_provider`
+    /// (unauthenticated trust mode). Defaults to `false` (fail-closed).
+    pub allow_unauthenticated_trust_mode: bool,
 }
 
 impl std::fmt::Debug for SyncConfig {
@@ -61,6 +64,10 @@ impl std::fmt::Debug for SyncConfig {
             .field("token_provider", &self.token_provider.is_some())
             .field("token_lifetime_secs", &self.token_lifetime_secs)
             .field("tenant_id", &self.tenant_id)
+            .field(
+                "allow_unauthenticated_trust_mode",
+                &self.allow_unauthenticated_trust_mode,
+            )
             .finish()
     }
 }
@@ -78,6 +85,7 @@ impl SyncConfig {
             token_provider: None,
             token_lifetime_secs: 0,
             tenant_id: 1,
+            allow_unauthenticated_trust_mode: false,
         }
     }
 
@@ -91,6 +99,12 @@ impl SyncConfig {
     /// Set the tenant the session authenticates as.
     pub fn with_tenant_id(mut self, tenant_id: u64) -> Self {
         self.tenant_id = tenant_id;
+        self
+    }
+
+    /// Allow or forbid unauthenticated trust mode (empty JWT with no token provider).
+    pub fn with_trust_mode(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated_trust_mode = allow;
         self
     }
 }
@@ -109,6 +123,14 @@ mod tests {
     fn with_tenant_id_sets_tenant() {
         let config = SyncConfig::new("wss://localhost:9090/sync", "t").with_tenant_id(42);
         assert_eq!(config.tenant_id, 42);
+    }
+
+    #[test]
+    fn trust_mode_defaults_false_and_builder_sets_it() {
+        let config = SyncConfig::new("wss://localhost:9090/sync", "");
+        assert!(!config.allow_unauthenticated_trust_mode);
+        let config = config.with_trust_mode(true);
+        assert!(config.allow_unauthenticated_trust_mode);
     }
 }
 

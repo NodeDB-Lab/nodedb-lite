@@ -17,7 +17,7 @@ epsg = ["nodedb-crs/epsg"]
 # WebSocket client and leaves tokio's `net` feature off. Local change capture (outbound
 # queues, `SyncDelegate`) compiles either way. No effect on wasm32, where the
 # `sync` module is absent.
-sync = ["dep:tokio-tungstenite", "dep:futures"]
+sync = ["dep:tokio-tungstenite", "dep:futures", "dep:rustls"]
 
 [dependencies]
 nodedb-types = { workspace = true }
@@ -76,8 +76,9 @@ js-sys = { workspace = true }
 # tokio `net` is absent here: only the WebSocket transport needs it, and
 # `tokio-tungstenite` enables it when the `sync` feature pulls that crate in.
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
-tokio-tungstenite = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true, features = ["rustls-tls-webpki-roots"] }
 futures = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

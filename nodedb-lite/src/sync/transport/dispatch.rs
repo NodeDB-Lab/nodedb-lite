@@ -430,3 +430,7 @@ fn warn_unhandled(frame: &SyncFrame) {
         "unhandled sync message type from Origin; frame ignored"
     );
 }
+
+#[cfg(test)]
+#[path = "dispatch_auth_tests.rs"]
+mod auth_tests;

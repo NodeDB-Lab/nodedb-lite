@@ -348,6 +348,83 @@ class NodeDbLite private constructor(private var handle: Long) : Closeable {
         if (rc != 0) throw NodeDbException("arrayGdprEraseCell failed: error $rc${detail()}")
     }
 
+    // ── Sync Operations ─────
+
+    /**
+     * Start background CRDT sync to an Origin server.
+     *
+     * @param url WebSocket sync endpoint URL.
+     * @param jwtToken JWT bearer token for authentication.
+     */
+    fun startSync(url: String, jwtToken: String) {
+        checkOpen()
+        val rc = nativeStartSync(handle, url, jwtToken)
+        if (rc != 0) throw NodeDbException("startSync failed: error $rc${detail()}")
+    }
+
+    /**
+     * Stop background sync started by [startSync].
+     */
+    fun stopSync() {
+        checkOpen()
+        val rc = nativeStopSync(handle)
+        if (rc != 0) throw NodeDbException("stopSync failed: error $rc${detail()}")
+    }
+
+    /**
+     * Stage a refreshed JWT token on the active sync session.
+     *
+     * @param jwtToken Non-empty JWT bearer token.
+     */
+    fun updateSyncToken(jwtToken: String) {
+        checkOpen()
+        val rc = nativeUpdateSyncToken(handle, jwtToken)
+        if (rc != 0) throw NodeDbException("updateSyncToken failed: error $rc${detail()}")
+    }
+
+    /**
+     * Return the current sync connection state ([SyncState.DISCONNECTED] when sync is not active).
+     */
+    fun syncState(): SyncState {
+        checkOpen()
+        val code = nativeSyncState(handle)
+        if (code < 0) throw NodeDbException("syncState failed: error $code${detail()}")
+        return SyncState.fromCode(code)
+    }
+
+    /**
+     * Return recorded sync faults as a JSON array (`"[]"` when none or inactive).
+     */
+    fun syncFaults(): String {
+        checkOpen()
+        return nativeSyncFaults(handle)
+            ?: throw NodeDbException("syncFaults failed${detail()}")
+    }
+
+    /**
+     * Subscribe to a sync shape defined by [shapeJson] (`ShapeDefinition` JSON).
+     */
+    fun syncSubscribeShape(shapeJson: String) {
+        checkOpen()
+        val rc = nativeSyncSubscribeShape(handle, shapeJson)
+        if (rc != 0) throw NodeDbException("syncSubscribeShape failed: error $rc${detail()}")
+    }
+
+    /**
+     * Unsubscribe from a sync shape by [shapeId].
+     *
+     * @return `true` if the shape was subscribed and removed, `false` if it was not subscribed.
+     */
+    fun syncUnsubscribeShape(shapeId: String): Boolean {
+        checkOpen()
+        val rc = nativeSyncUnsubscribeShape(handle, shapeId)
+        return when (rc) {
+            0 -> true
+            -4 -> false
+            else -> throw NodeDbException("syncUnsubscribeShape failed: error $rc${detail()}")
+        }
+    }
+
     // ── Internal ────────────
 
     private fun checkOpen() {
@@ -403,6 +480,31 @@ class NodeDbLite private constructor(private var handle: Long) : Closeable {
     private external fun nativeArrayGdprEraseCell(
         handle: Long, name: String, coordMsgpack: ByteArray
     ): Int
+    private external fun nativeStartSync(
+        handle: Long, url: String, jwtToken: String
+    ): Int
+    private external fun nativeStopSync(handle: Long): Int
+    private external fun nativeUpdateSyncToken(handle: Long, jwtToken: String): Int
+    private external fun nativeSyncState(handle: Long): Int
+    private external fun nativeSyncFaults(handle: Long): String?
+    private external fun nativeSyncSubscribeShape(handle: Long, shapeJson: String): Int
+    private external fun nativeSyncUnsubscribeShape(handle: Long, shapeId: String): Int
+}
+
+/**
+ * Sync connection state reported by [NodeDbLite.syncState].
+ */
+enum class SyncState(val code: Int) {
+    DISCONNECTED(0),
+    CONNECTING(1),
+    CONNECTED(2),
+    RECONNECTING(3);
+
+    companion object {
+        internal fun fromCode(code: Int): SyncState =
+            values().firstOrNull { it.code == code }
+                ?: throw NodeDbException("Unknown sync state code: $code")
+    }
 }
 
 /**

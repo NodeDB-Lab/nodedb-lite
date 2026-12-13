@@ -51,7 +51,9 @@ fn create_kv(name: &str) -> String {
 
 /// Run the sync loop for `lite` and wait until it is connected.
 async fn start_sync(lite: Arc<NodeDbLite<PagedbStorageMem>>) -> Arc<SyncClient> {
-    let client = Arc::new(SyncClient::new(SyncConfig::new(ORIGIN_WS, "")));
+    let client = Arc::new(SyncClient::new(
+        SyncConfig::new(ORIGIN_WS, "").with_trust_mode(true),
+    ));
     let delegate = Arc::clone(&lite) as Arc<dyn nodedb_lite::sync::SyncDelegate>;
     let loop_client = Arc::clone(&client);
     tokio::spawn(async move {

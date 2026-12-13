@@ -59,7 +59,7 @@ const CREATE_PROBE: &str = "CREATE COLLECTION probe WITH (bitemporal=true)";
 
 /// Wire up the sync transport and wait until the connection is established.
 async fn start_sync(lite: Arc<NodeDbLite<PagedbStorageMem>>) -> Arc<SyncClient> {
-    let sync_config = SyncConfig::new(common::origin::ORIGIN_WS, "");
+    let sync_config = SyncConfig::new(common::origin::ORIGIN_WS, "").with_trust_mode(true);
     let sync_client = Arc::new(SyncClient::new(sync_config));
     let delegate = Arc::clone(&lite) as Arc<dyn nodedb_lite::sync::SyncDelegate>;
     let client_clone = Arc::clone(&sync_client);
@@ -217,7 +217,7 @@ async fn a_written_interval_reaches_a_second_device() {
         .execute_sql(CREATE_PROBE, &[])
         .await
         .expect("second device CREATE COLLECTION probe");
-    let sync_config = SyncConfig::new(common::origin::ORIGIN_WS, "");
+    let sync_config = SyncConfig::new(common::origin::ORIGIN_WS, "").with_trust_mode(true);
     let second_sync = Arc::new(SyncClient::new(sync_config));
     second_sync
         .shapes()

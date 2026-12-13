@@ -23,6 +23,17 @@ use crate::error::LiteError;
 use crate::sync::client::{SyncClient, SyncState};
 use crate::sync::delegate::SyncDelegate;
 
+static RUSTLS_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Install the ring crypto provider once per process for `wss://` connections.
+// `ring` is chosen over `aws-lc-rs` to avoid CMake/NASM cross-compilation friction on mobile FFI targets.
+#[allow(deprecated)]
+fn ensure_rustls_provider() {
+    RUSTLS_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// Single connection attempt: connect → handshake → message loop.
 ///
 /// Returns `Ok(())` on a clean server-initiated close and `Err` for any
@@ -32,6 +43,18 @@ pub(super) async fn connect_and_run(
     client: &Arc<SyncClient>,
     delegate: &Arc<dyn SyncDelegate>,
 ) -> Result<(), LiteError> {
+    if !client.config().allow_unauthenticated_trust_mode
+        && client.current_token().await.is_empty()
+        && client.config().token_provider.is_none()
+        && !client.has_pending_manual_token().await
+    {
+        return Err(LiteError::Sync {
+            detail: "sync requires a non-empty JWT token or token_provider \
+                     (enable trust mode via SyncConfig::with_trust_mode(true))"
+                .to_string(),
+        });
+    }
+
     // Reload durable producer identity so the outbound path has a valid
     // producer_id/accepted_epoch before the handshake is built. This is a
     // no-op on the very first connect (returns 0, 0) and a restore on
@@ -49,15 +72,20 @@ pub(super) async fn connect_and_run(
 
     // The persisted shape set joins the shape manager once per process, and
     // the set as it stands is persisted again: every connect re-subscribes
-    // it, so a restart loses no subscription.
-    client
-        .adopt_persisted_shapes(delegate.load_shapes().await)
-        .await;
-    if let Err(error) = delegate
-        .persist_shapes(&client.shape_definitions().await)
-        .await
+    // it, so a restart loses no subscription. Serialized with
+    // `subscribe_shape` / `unsubscribe_shape` so storage and live state
+    // cannot diverge across awaits.
     {
-        tracing::error!(%error, "shape set not persisted; a restart re-subscribes the earlier set");
+        let _shape_guard = client.lock_shapes().await;
+        client
+            .adopt_persisted_shapes(delegate.load_shapes_unlocked().await)
+            .await;
+        if let Err(error) = delegate
+            .persist_shapes_unlocked(&client.shape_definitions().await)
+            .await
+        {
+            tracing::error!(%error, "shape set not persisted; a restart re-subscribes the earlier set");
+        }
     }
 
     // The stored incarnations let this session tell a collection Origin
@@ -89,6 +117,17 @@ pub(super) async fn connect_and_run(
     // are still in storage; clearing in-flight makes them eligible for
     // re-drain → re-send → Origin deduplicates via its idempotent gate.
     delegate.clear_engine_in_flight().await;
+
+    client.refresh_token_before_connect().await;
+    if !client.config().allow_unauthenticated_trust_mode && client.current_token().await.is_empty()
+    {
+        return Err(LiteError::Sync {
+            detail: "sync token is empty; token_provider returned no token before connect"
+                .to_string(),
+        });
+    }
+
+    ensure_rustls_provider();
 
     // ── Connect ──
     let (ws_stream, _response) = tokio_tungstenite::connect_async(&client.config().url)
@@ -345,3 +384,7 @@ fn child_stopped(child: &str, result: Result<(), tokio::task::JoinError>) -> Lit
 #[cfg(test)]
 #[path = "connect_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "connect_auth_tests.rs"]
+mod auth_tests;

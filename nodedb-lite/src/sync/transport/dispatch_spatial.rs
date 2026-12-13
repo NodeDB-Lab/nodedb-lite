@@ -217,6 +217,7 @@ async fn apply_spatial_ack(
                     document_id: ack.doc_id,
                     reason,
                 });
+                client.pause_if_auth_rejected(reason).await;
             }
         }
         AckStatus::Accepted => {

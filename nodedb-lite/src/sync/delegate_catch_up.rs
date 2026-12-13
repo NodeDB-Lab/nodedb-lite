@@ -41,4 +41,18 @@ pub trait SyncCatchUpDelegate: Send + Sync + 'static {
     /// Replace the persisted shape set with `shapes`. Every connect
     /// re-subscribes the persisted set, so a restart loses no subscription.
     async fn persist_shapes(&self, shapes: &[ShapeDefinition]) -> Result<(), NodeDbError>;
+
+    /// Variant of [`Self::load_shapes`] for callers already holding the
+    /// shape-set serialization lock.
+    #[doc(hidden)]
+    async fn load_shapes_unlocked(&self) -> Vec<ShapeDefinition> {
+        self.load_shapes().await
+    }
+
+    /// Variant of [`Self::persist_shapes`] for callers already holding the
+    /// shape-set serialization lock.
+    #[doc(hidden)]
+    async fn persist_shapes_unlocked(&self, shapes: &[ShapeDefinition]) -> Result<(), NodeDbError> {
+        self.persist_shapes(shapes).await
+    }
 }

@@ -30,3 +30,5 @@ mod remote_import_tests;
 mod remote_valid_time_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod strict_derived_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "sync"))]
+mod sync_tests;

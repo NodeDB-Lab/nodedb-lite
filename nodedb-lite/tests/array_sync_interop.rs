@@ -106,7 +106,7 @@ async fn await_origin_op_log(ws: &mut OriginWs, expected: usize) {
 /// Run the sync loop for `lite` until it is connected. The returned guard
 /// aborts the loop, which closes the session.
 async fn start_sync(lite: &Arc<NodeDbLite<PagedbStorageMem>>) -> AbortOnDrop {
-    let mut config = SyncConfig::new(ORIGIN_WS, "");
+    let mut config = SyncConfig::new(ORIGIN_WS, "").with_trust_mode(true);
     config.min_backoff = Duration::from_millis(50);
     let client = Arc::new(SyncClient::new(config));
     let delegate: Arc<dyn SyncDelegate> = Arc::clone(lite) as _;

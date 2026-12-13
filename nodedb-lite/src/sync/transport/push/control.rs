@@ -20,45 +20,76 @@ use crate::sync::client::SyncClient;
 use crate::sync::collection_schema_builder::descriptor_from_meta;
 use crate::sync::delegate::SyncDelegate;
 
-/// Drain control messages: token refresh (when paused for auth), resync
-/// requests, row push refusals, array acks, and array catch-up requests.
-/// Returns `Break` if push must pause this tick
-/// (auth pause) or the connection is lost.
+/// Outcome of draining control messages on a push-loop tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlOutcome {
+    /// Control messages drained; continue pushing engine queues this tick.
+    Continue,
+    /// Push is paused for auth; skip engine queues this tick while keeping the WS alive.
+    PausePush,
+    /// Transport write failed; stop the push loop so the session reconnects.
+    Disconnect,
+}
+
+/// Drain control messages: manual/reactive/hinted token refresh, resync
+/// requests, shape unsubscribes/subscribes, row push refusals, array acks,
+/// and array catch-up requests.
 pub(super) async fn push_control_messages<S>(
     client: &Arc<SyncClient>,
     delegate: &Arc<dyn SyncDelegate>,
     sink: &Arc<Mutex<S>>,
-) -> ControlFlow<()>
+) -> ControlOutcome
 where
     S: SinkExt<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    if let Some(refresh_msg) = client.take_manual_token_refresh().await
+        && encode_and_send(
+            sink,
+            SyncMessageType::TokenRefresh,
+            &refresh_msg,
+            "TokenRefresh (manual)",
+        )
+        .await
+        .is_break()
+    {
+        client.requeue_manual_token(refresh_msg.new_token).await;
+        return ControlOutcome::Disconnect;
+    }
+
     if client.is_push_paused_for_auth().await {
-        // Only attempt a refresh if the backoff interval has elapsed.
-        if client.is_refresh_backoff_elapsed().await
+        // Attempt reactive refresh once any in-flight refresh settles and backoff elapses.
+        if !client.is_token_refresh_pending().await
+            && client.is_refresh_backoff_elapsed().await
             && let Some(refresh_msg) = client.initiate_token_refresh().await
-        {
-            encode_and_send(
+            && encode_and_send(
                 sink,
                 SyncMessageType::TokenRefresh,
                 &refresh_msg,
                 "TokenRefresh (reactive)",
             )
-            .await?;
+            .await
+            .is_break()
+        {
+            return ControlOutcome::Disconnect;
         }
-        // Paused — emit nothing else this tick.
-        return ControlFlow::Break(());
+        // Paused — keep WS alive for TokenRefreshAck; skip data push this tick.
+        return ControlOutcome::PausePush;
     }
 
     // Origin's `TokenRefreshRequired` hint: refresh before the token expires.
-    if let Some(refresh_msg) = client.take_requested_token_refresh().await {
-        encode_and_send(
+    if let Some(refresh_msg) = client.take_requested_token_refresh().await
+        && encode_and_send(
             sink,
             SyncMessageType::TokenRefresh,
             &refresh_msg,
             "TokenRefresh (hinted)",
         )
-        .await?;
+        .await
+        .is_break()
+    {
+        client.requeue_requested_token_refresh().await;
+        return ControlOutcome::Disconnect;
     }
 
     // Every resync the session owes Origin and that is due. A resync whose
@@ -74,7 +105,7 @@ where
         .await;
         if outcome.is_break() {
             client.reowe_resyncs(&resyncs[sent..]).await;
-            return ControlFlow::Break(());
+            return ControlOutcome::Disconnect;
         }
         tracing::info!(
             shape_id = %resync.shape_id,
@@ -82,6 +113,29 @@ where
             from_mutation_id = resync.from_mutation_id,
             "sent ResyncRequest to Origin"
         );
+    }
+
+    // Drain shape unsubscribes before subscribes so an unsubscribe + re-subscribe
+    // sequence preserves the final subscription on Origin.
+    let unsubscribes = client.drain_shape_unsubscribes().await;
+    for (sent, shape_id) in unsubscribes.iter().enumerate() {
+        let msg = nodedb_types::sync::wire::ShapeUnsubscribeMsg {
+            shape_id: shape_id.clone(),
+        };
+        let outcome = encode_and_send(
+            sink,
+            SyncMessageType::ShapeUnsubscribe,
+            &msg,
+            "ShapeUnsubscribe",
+        )
+        .await;
+        if outcome.is_break() {
+            client
+                .requeue_shape_unsubscribes(&unsubscribes[sent..])
+                .await;
+            return ControlOutcome::Disconnect;
+        }
+        tracing::debug!(shape_id = %shape_id, "unsubscribed shape");
     }
 
     // Subscribe every shape the session still owes Origin: each one at
@@ -103,7 +157,7 @@ where
         .await;
         if outcome.is_break() {
             client.reowe_shape_subscribes(&due[sent..]).await;
-            return ControlFlow::Break(());
+            return ControlOutcome::Disconnect;
         }
         tracing::debug!(shape_id = %shape.shape_id, "subscribed shape");
     }
@@ -128,7 +182,7 @@ where
             client
                 .requeue_row_push_rejects(std::iter::once(reject).chain(rejects).collect())
                 .await;
-            return ControlFlow::Break(());
+            return ControlOutcome::Disconnect;
         }
         tracing::debug!(
             collection = %reject.collection,
@@ -144,7 +198,7 @@ where
         };
         if let Err(e) = send_binary(sink, frame).await {
             tracing::warn!(array = %ack.array, error = %e, "ArrayAck send failed");
-            return ControlFlow::Break(());
+            return ControlOutcome::Disconnect;
         }
         tracing::debug!(array = %ack.array, "sent ArrayAck to Origin");
     }
@@ -170,7 +224,7 @@ where
                 error = %e,
                 "ArrayCatchupRequest send failed"
             );
-            return ControlFlow::Break(());
+            return ControlOutcome::Disconnect;
         }
         tracing::debug!(
             array = %request.array,
@@ -179,7 +233,7 @@ where
         );
     }
 
-    ControlFlow::Continue(())
+    ControlOutcome::Continue
 }
 
 /// Announce one collection's schema (`CollectionSchema`, opcode `0x13`) to
