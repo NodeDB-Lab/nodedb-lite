@@ -219,10 +219,12 @@ mod tests {
             );
         }
 
-        let seen = seen.lock().expect("events");
-        assert_eq!(seen.len(), 3);
-        assert_eq!(seen[1].hint, CompensationHint::PermissionDenied);
-        assert_eq!(seen[2].hint, CompensationHint::PermissionDenied);
+        {
+            let seen = seen.lock().expect("events");
+            assert_eq!(seen.len(), 3);
+            assert_eq!(seen[1].hint, CompensationHint::PermissionDenied);
+            assert_eq!(seen[2].hint, CompensationHint::PermissionDenied);
+        }
 
         for reason in ["token_expired", "unauthenticated", "auth_expired"] {
             let client =
