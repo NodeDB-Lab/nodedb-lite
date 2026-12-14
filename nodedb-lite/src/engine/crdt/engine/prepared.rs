@@ -2,7 +2,7 @@
 
 //! Private native candidates and collection content exclusion.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,7 +12,9 @@ use nodedb_mem::{EngineId, ReservationToken, ScopedMemory};
 
 use crate::error::LiteError;
 
-use super::row_write::CrdtUnitWrite;
+use super::local_prepared::PreparedLocalState;
+use super::local_store::LocalCollectionState;
+use super::row_write::{CrdtUnitWrite, encoded_value_estimate};
 use super::types::{CrdtEngine, PendingDelta};
 
 /// The order of every row touch of every candidate in this process.
@@ -28,12 +30,21 @@ fn next_touch() -> u64 {
     TOUCHES.fetch_add(1, Ordering::SeqCst).saturating_add(1)
 }
 
-/// An unpublished native collection fork. Dropping it releases content exclusion.
+pub(super) enum PreparedBacking {
+    Crdt {
+        state: CrdtState,
+        sync_state: Option<CrdtState>,
+        fresh_ops: Option<i32>,
+    },
+    Local(PreparedLocalState),
+}
+
+/// An unpublished native collection fork or local CoW overlay.
+/// Dropping it releases content exclusion.
 #[must_use]
 pub struct PreparedCrdtUnit {
     pub(super) collection: String,
-    pub(super) state: CrdtState,
-    pub(super) sync_state: Option<CrdtState>,
+    pub(super) backing: PreparedBacking,
     pub(super) lease: Arc<()>,
     pub(super) memory: ScopedMemory,
     pub(super) reservations: Vec<ReservationToken>,
@@ -41,11 +52,9 @@ pub struct PreparedCrdtUnit {
     /// The touch mark of the last staged write of each touched row.
     pub(super) touched_at: BTreeMap<String, u64>,
     pub(super) pending: Vec<PendingDelta>,
-    pub(super) live_ids: BTreeSet<String>,
+    pub(super) live_id_changes: BTreeMap<String, bool>,
     pub(super) sync: bool,
     pub(super) valid: bool,
-    /// Operation count of a fork rebuilt from current values.
-    pub(super) fresh_ops: Option<i32>,
 }
 
 impl PreparedCrdtUnit {
@@ -116,14 +125,24 @@ impl PreparedCrdtUnit {
 
     /// Record row `id` as touched, with its fork postimage and live-id membership.
     pub(super) fn track_row(&mut self, id: String) -> Result<(), LiteError> {
-        let body = self.state.read_row_deep(&self.collection, &id);
+        let body = match &self.backing {
+            PreparedBacking::Crdt { state, .. } => state.read_row_deep(&self.collection, &id),
+            PreparedBacking::Local(local) => local
+                .current_row(&id)
+                .map(|node| node.to_loro_deep())
+                .transpose()?,
+        };
+        self.record_touched_row(id, body)
+    }
+
+    pub(super) fn record_touched_row(
+        &mut self,
+        id: String,
+        body: Option<LoroValue>,
+    ) -> Result<(), LiteError> {
         let bytes = body.as_ref().map_or(0, encoded_value_estimate);
         self.reserve(bytes.saturating_add(id.len()).saturating_add(256))?;
-        if body.is_some() {
-            self.live_ids.insert(id.clone());
-        } else {
-            self.live_ids.remove(&id);
-        }
+        self.live_id_changes.insert(id.clone(), body.is_some());
         self.touched_at.insert(id.clone(), next_touch());
         self.rows.insert(id, body);
         Ok(())
@@ -191,9 +210,6 @@ impl CrdtEngine {
         self.preparation_leases
             .retain(|_, lease| lease.strong_count() != 0);
         self.check_preparation_lease(collection)?;
-        // A local-only document past its history bound is rebuilt before
-        // the fork, so the fork starts from current values.
-        self.bound_local_history(collection);
         if memory.engine() != EngineId::Crdt {
             return Err(LiteError::BadRequest {
                 detail: "CRDT preparation requires EngineId::Crdt memory. Pass CRDT-scoped memory"
@@ -201,84 +217,96 @@ impl CrdtEngine {
             });
         }
         let effective_sync = sync && !self.local_only;
-        let view_bytes = self
-            .states
-            .get(collection)
-            .map_or(0, |cell| cell.estimated_memory_bytes());
-        let sync_bytes = if effective_sync {
-            self.sync_states
-                .get(collection)
-                .map_or(0, |cell| cell.estimated_memory_bytes())
+        let (reservation, backing) = if self.local_only {
+            let base = match self.states.get(collection) {
+                Some(cell) => match cell.local() {
+                    Some(local) => Arc::clone(local),
+                    None => {
+                        let (extracted, _) = cell.extract_rows_and_lamport(collection)?;
+                        Arc::new(LocalCollectionState::from_rows(&extracted))
+                    }
+                },
+                None => Arc::new(LocalCollectionState::default()),
+            };
+            let reservation = memory.reserve(1024).map_err(|error| LiteError::Backpressure {
+                detail: format!(
+                    "preparing CRDT collection '{collection}' needs 1024 bytes: {error}. Increase the CRDT memory budget"
+                ),
+            })?;
+            (
+                reservation,
+                PreparedBacking::Local(PreparedLocalState::new(base)),
+            )
         } else {
-            0
-        };
-        let bytes = view_bytes.saturating_add(sync_bytes).max(1024);
-        let bytes = bytes.saturating_add(self.live_ids.get(collection).map_or(0, |ids| {
-            ids.iter().fold(0usize, |bytes, id| {
-                bytes
-                    .saturating_add(id.len())
-                    .saturating_add(super::live_ids::TREE_ENTRY_BYTES)
-            })
-        }));
-        // Reserve before the native fork allocates its private document.
-        let reservation = memory.reserve(bytes).map_err(|error| LiteError::Backpressure {
-            detail: format!(
-                "forking CRDT collection '{collection}' needs approximately {bytes} bytes: {error}. Increase the CRDT memory budget"
-            ),
-        })?;
-        let state = match self.states.get(collection) {
-            Some(state) => {
-                let mut forked = state
-                    .fork_for_write()
-                    .map_err(|error| LiteError::crdt("native write fork", error))?;
-                if !self.local_only {
+            let view_bytes = self
+                .states
+                .get(collection)
+                .map_or(0, |cell| cell.estimated_memory_bytes());
+            let sync_bytes = if effective_sync {
+                self.sync_states
+                    .get(collection)
+                    .map_or(0, |cell| cell.estimated_memory_bytes())
+            } else {
+                0
+            };
+            let bytes = view_bytes.saturating_add(sync_bytes).max(1024);
+            // Reserve before the native fork allocates its private document.
+            let reservation = memory.reserve(bytes).map_err(|error| LiteError::Backpressure {
+                detail: format!(
+                    "forking CRDT collection '{collection}' needs approximately {bytes} bytes: {error}. Increase the CRDT memory budget"
+                ),
+            })?;
+            let state = match self.states.get(collection) {
+                Some(state) => {
+                    let mut forked = state
+                        .fork_for_write()
+                        .map_err(|error| LiteError::crdt("native write fork", error))?;
                     let local_peer = Self::local_only_peer_id(self.peer_id, collection);
                     if forked.peer_id() != local_peer {
                         forked
                             .set_peer_id(local_peer)
                             .map_err(|error| LiteError::crdt("native view peer_id", error))?;
                     }
+                    forked
                 }
-                forked
-            }
-            None => {
-                let peer_id = if self.local_only {
-                    Self::collection_peer_id(self.peer_id, collection)
-                } else {
-                    Self::local_only_peer_id(self.peer_id, collection)
-                };
-                CrdtState::new(peer_id)
-                    .map_err(|error| LiteError::crdt("native write fork", error))?
-            }
-        };
-        let sync_state = if effective_sync {
-            Some(match self.sync_states.get(collection) {
-                Some(state) => state
-                    .fork_for_write()
-                    .map_err(|error| LiteError::crdt("native sync write fork", error))?,
-                None => CrdtState::new(Self::collection_peer_id(self.peer_id, collection))
-                    .map_err(|error| LiteError::crdt("native sync write fork", error))?,
-            })
-        } else {
-            None
+                None => CrdtState::new(Self::local_only_peer_id(self.peer_id, collection))
+                    .map_err(|error| LiteError::crdt("native write fork", error))?,
+            };
+            let sync_state = if effective_sync {
+                Some(match self.sync_states.get(collection) {
+                    Some(state) => state
+                        .fork_for_write()
+                        .map_err(|error| LiteError::crdt("native sync write fork", error))?,
+                    None => CrdtState::new(Self::collection_peer_id(self.peer_id, collection))
+                        .map_err(|error| LiteError::crdt("native sync write fork", error))?,
+                })
+            } else {
+                None
+            };
+            (
+                reservation,
+                PreparedBacking::Crdt {
+                    state,
+                    sync_state,
+                    fresh_ops: None,
+                },
+            )
         };
         let lease = Arc::new(());
         self.preparation_leases
             .insert(collection.to_owned(), Arc::downgrade(&lease));
         let mut unit = PreparedCrdtUnit {
             collection: collection.to_owned(),
-            state,
-            sync_state,
+            backing,
             lease,
             memory,
             reservations: vec![reservation],
             rows: BTreeMap::new(),
             touched_at: BTreeMap::new(),
             pending: Vec::new(),
-            live_ids: self.live_ids.get(collection).cloned().unwrap_or_default(),
+            live_id_changes: BTreeMap::new(),
             sync: effective_sync,
             valid: true,
-            fresh_ops: None,
         };
         self.extend_prepared_unit(&mut unit, rows)?;
         Ok(unit)
@@ -319,47 +347,57 @@ impl CrdtEngine {
                 CrdtUnitWrite::Delete => 0,
             };
             unit.reserve(input_bytes.saturating_mul(4).saturating_add(512))?;
-            if unit.sync {
-                let target = unit
-                    .sync_state
-                    .as_ref()
-                    .ok_or_else(|| LiteError::BadRequest {
-                        detail: format!(
-                            "CRDT candidate '{}' is missing its sync-authoring state",
-                            unit.collection
-                        ),
-                    })?;
-                let before = target.local_op_counter();
-                match write {
-                    CrdtUnitWrite::Upsert(fields) => target.upsert(&unit.collection, id, fields),
-                    CrdtUnitWrite::SetFields(fields) => {
-                        target.set_fields(&unit.collection, id, fields)
-                    }
-                    CrdtUnitWrite::RemoveFields(fields) => target
-                        .remove_fields(&unit.collection, id, fields)
-                        .map(|_| ()),
-                    CrdtUnitWrite::Delete => target.delete(&unit.collection, id),
+            let collection = unit.collection.clone();
+            match &mut unit.backing {
+                PreparedBacking::Local(local) => {
+                    let deep = local.apply_write(&collection, id, write)?;
+                    unit.record_touched_row(id.to_owned(), deep)?;
                 }
-                .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
-                let after = target.local_op_counter();
-                self.stage_local_range(unit, id, before, after, "prepared row delta export")?;
-            } else {
-                match write {
-                    CrdtUnitWrite::Upsert(fields) => {
-                        unit.state.upsert(&unit.collection, id, fields)
+                PreparedBacking::Crdt {
+                    state, sync_state, ..
+                } => {
+                    if unit.sync {
+                        let target = sync_state.as_ref().ok_or_else(|| LiteError::BadRequest {
+                            detail: format!(
+                                "CRDT candidate '{collection}' is missing its sync-authoring state"
+                            ),
+                        })?;
+                        let before = target.local_op_counter();
+                        match write {
+                            CrdtUnitWrite::Upsert(fields) => target.upsert(&collection, id, fields),
+                            CrdtUnitWrite::SetFields(fields) => {
+                                target.set_fields(&collection, id, fields)
+                            }
+                            CrdtUnitWrite::RemoveFields(fields) => {
+                                target.remove_fields(&collection, id, fields).map(|_| ())
+                            }
+                            CrdtUnitWrite::Delete => target.delete(&collection, id),
+                        }
+                        .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
+                        let after = target.local_op_counter();
+                        self.stage_local_range(
+                            unit,
+                            id,
+                            before,
+                            after,
+                            "prepared row delta export",
+                        )?;
+                    } else {
+                        match write {
+                            CrdtUnitWrite::Upsert(fields) => state.upsert(&collection, id, fields),
+                            CrdtUnitWrite::SetFields(fields) => {
+                                state.set_fields(&collection, id, fields)
+                            }
+                            CrdtUnitWrite::RemoveFields(fields) => {
+                                state.remove_fields(&collection, id, fields).map(|_| ())
+                            }
+                            CrdtUnitWrite::Delete => state.delete(&collection, id),
+                        }
+                        .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
                     }
-                    CrdtUnitWrite::SetFields(fields) => {
-                        unit.state.set_fields(&unit.collection, id, fields)
-                    }
-                    CrdtUnitWrite::RemoveFields(fields) => unit
-                        .state
-                        .remove_fields(&unit.collection, id, fields)
-                        .map(|_| ()),
-                    CrdtUnitWrite::Delete => unit.state.delete(&unit.collection, id),
+                    unit.track_row(id.to_owned())?;
                 }
-                .map_err(|error| LiteError::crdt("prepared row mutation", error))?;
             }
-            unit.track_row(id.to_owned())?;
         }
         unit.valid = true;
         Ok(())
@@ -379,31 +417,36 @@ impl CrdtEngine {
         if !unit.sync || after == before {
             return Ok(());
         }
-        let sync_state = unit
-            .sync_state
-            .as_ref()
-            .ok_or_else(|| LiteError::BadRequest {
-                detail: format!(
-                    "CRDT candidate '{}' is missing its sync-authoring state",
-                    unit.collection
-                ),
-            })?;
+        let (state, sync_state) = match &unit.backing {
+            PreparedBacking::Crdt {
+                state,
+                sync_state: Some(sync_state),
+                ..
+            } => (state, sync_state),
+            _ => {
+                return Err(LiteError::BadRequest {
+                    detail: format!(
+                        "CRDT candidate '{}' is missing its sync-authoring state",
+                        unit.collection
+                    ),
+                });
+            }
+        };
         let bytes = sync_state
             .export_local_range(before, after)
             .map_err(|error| LiteError::crdt(what, error))?;
         if bytes.is_empty() {
             return Ok(());
         }
-        unit.reserve(
-            bytes
-                .len()
-                .saturating_mul(2)
-                .saturating_add(id.len())
-                .saturating_add(128),
-        )?;
-        unit.state
+        let delta_mem = bytes
+            .len()
+            .saturating_mul(2)
+            .saturating_add(id.len())
+            .saturating_add(128);
+        state
             .import_local(&bytes)
             .map_err(|error| LiteError::crdt("importing sync delta into local view", error))?;
+        unit.reserve(delta_mem)?;
         unit.pending.push(PendingDelta {
             mutation_id: self.next_mutation_id.fetch_add(1, Ordering::Relaxed),
             collection: unit.collection.clone(),
@@ -432,26 +475,6 @@ impl CrdtEngine {
                 unit.collection
             ),
         })
-    }
-}
-
-// Encoded-size proxy. Container identity stays native and requires no JSON conversion.
-pub(super) fn encoded_value_estimate(value: &LoroValue) -> usize {
-    match value {
-        LoroValue::Null | LoroValue::Bool(_) => 1,
-        LoroValue::I64(_) | LoroValue::Double(_) => 9,
-        LoroValue::String(value) => value.len().saturating_add(5),
-        LoroValue::Binary(value) => value.len().saturating_add(5),
-        LoroValue::Container(_) => 32,
-        LoroValue::List(values) => values.iter().fold(5usize, |bytes, value| {
-            bytes.saturating_add(encoded_value_estimate(value))
-        }),
-        LoroValue::Map(values) => values.iter().fold(5usize, |bytes, (key, value)| {
-            bytes
-                .saturating_add(key.len())
-                .saturating_add(5)
-                .saturating_add(encoded_value_estimate(value))
-        }),
     }
 }
 

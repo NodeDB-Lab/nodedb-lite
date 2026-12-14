@@ -11,7 +11,8 @@ use std::sync::Arc;
 use crate::error::LiteError;
 
 use super::cell::{CrdtCell, history_unavailable_error};
-use super::local_rows::{StoredNode, build_state};
+use super::local_rows::StoredNode;
+use super::local_store::LocalCollectionState;
 use super::types::{CrdtEngine, LOCAL_REBUILD_MIN_OPS};
 
 impl CrdtEngine {
@@ -65,33 +66,52 @@ impl CrdtEngine {
         self.local_marked.insert(collection.to_owned());
     }
 
-    /// Replace `collection`'s document with one rebuilt from its current
-    /// values. The rebuilt document has no history and no deleted keys.
-    ///
-    /// The rebuild reads the rows as they are stored, so the document in
-    /// memory and the document a reopen loads are the same.
+    /// Mutate `collection`'s `LocalCollectionState` via O(1) persistent CoW.
+    #[cfg(test)]
+    pub(in crate::engine::crdt) fn local_state_mut<R>(
+        &mut self,
+        collection: &str,
+        f: impl FnOnce(&mut LocalCollectionState) -> R,
+    ) -> Result<R, LiteError> {
+        self.check_preparation_lease(collection)?;
+        let mut next = match self.states.get(collection) {
+            Some(cell) => match cell.local() {
+                Some(local) => (**local).clone(),
+                None => {
+                    let (rows, _) = cell.extract_rows_and_lamport(collection)?;
+                    LocalCollectionState::from_rows(&rows)
+                }
+            },
+            None => LocalCollectionState::default(),
+        };
+        let out = f(&mut next);
+        self.states.insert(
+            collection.to_owned(),
+            Arc::new(CrdtCell::new_local(Arc::new(next))),
+        );
+        self.sync_published();
+        Ok(out)
+    }
+
+    /// Replace `collection`'s document with a history-free `LocalCollectionState`
+    /// built from its current values.
     pub(crate) fn rebuild_fresh(&mut self, collection: &str) -> Result<(), LiteError> {
         self.check_preparation_lease(collection)?;
         let Some(cell) = self.states.get(collection) else {
             return Ok(());
         };
-        let rows = cell.with_state(|state| Self::stored_rows(collection, state))?;
-        let rebuilt = self.fresh_state(collection, &rows)?;
-        self.install_fresh(collection, rebuilt);
+        if cell.local().is_some() {
+            self.sync_states.remove(collection);
+            self.clear_sync_persistence_marks(Some(collection));
+            self.flushed_versions.remove(collection);
+            self.advance_state_epoch(collection);
+            self.sync_published();
+            return Ok(());
+        }
+        let (rows, _) = cell.extract_rows_and_lamport(collection)?;
+        let local = Arc::new(LocalCollectionState::from_rows(&rows));
+        self.install_local(collection, local);
         Ok(())
-    }
-
-    /// A document for `collection` built from `rows` under its peer id.
-    pub(in crate::engine::crdt) fn fresh_state(
-        &self,
-        collection: &str,
-        rows: &[(String, StoredNode)],
-    ) -> Result<nodedb_crdt::CrdtState, LiteError> {
-        build_state(
-            Self::collection_peer_id(self.peer_id, collection),
-            collection,
-            rows,
-        )
     }
 
     pub(super) fn install_fresh(&mut self, collection: &str, state: nodedb_crdt::CrdtState) {
@@ -107,11 +127,19 @@ impl CrdtEngine {
         self.sync_published();
     }
 
-    /// Rebuild `collection` once its operations since the last rebuild reach
-    /// the count that rebuild left. This keeps memory near the current value.
-    ///
-    /// The write that grew the history has already applied. A failed rebuild
-    /// keeps the current document and is logged, so the write still stands.
+    pub(super) fn install_local(&mut self, collection: &str, local: Arc<LocalCollectionState>) {
+        self.states
+            .insert(collection.to_owned(), Arc::new(CrdtCell::new_local(local)));
+        self.sync_states.remove(collection);
+        self.clear_sync_persistence_marks(Some(collection));
+        self.local_rebuilt_ops.remove(collection);
+        self.flushed_versions.remove(collection);
+        self.advance_state_epoch(collection);
+        self.sync_published();
+    }
+
+    /// Rebuild `collection` if it still holds a `CrdtState` past its history bound.
+    /// `LocalCollectionState` keeps zero history, so this is O(1) in local-only mode.
     pub(in crate::engine::crdt) fn bound_local_history(&mut self, collection: &str) {
         if !self.local_only || self.collection_is_prepared(collection) {
             return;
@@ -119,6 +147,9 @@ impl CrdtEngine {
         let Some(state) = self.states.get(collection) else {
             return;
         };
+        if state.local().is_some() {
+            return;
+        }
         let base = self.local_rebuilt_ops.get(collection).copied().unwrap_or(0);
         let grown = state.local_op_counter().saturating_sub(base);
         if grown < base.max(LOCAL_REBUILD_MIN_OPS) {
@@ -133,7 +164,7 @@ impl CrdtEngine {
         }
     }
 
-    /// Install `collection`'s document built from its stored `rows`, at open.
+    /// Install `collection`'s `LocalCollectionState` built from its stored `rows`, at open.
     ///
     /// The stored rows match the document, so no row is dirty after this.
     pub(crate) fn adopt_stored_rows(
@@ -141,8 +172,8 @@ impl CrdtEngine {
         collection: &str,
         rows: &[(String, StoredNode)],
     ) -> Result<(), LiteError> {
-        let state = self.fresh_state(collection, rows)?;
-        self.install_fresh(collection, state);
+        let local = Arc::new(LocalCollectionState::from_rows(rows));
+        self.install_local(collection, local);
         let reconciled = self.reconcile_live_collection(collection);
         self.clear_dirty_rows(collection);
         reconciled
@@ -239,10 +270,10 @@ mod tests {
             .upsert("docs", "gone", &[("v", LoroValue::I64(0))])
             .unwrap();
         engine.delete("docs", "gone").unwrap();
-        let before = engine.state("docs").unwrap().local_op_counter();
         engine.rebuild_fresh("docs").unwrap();
         let state = engine.state("docs").unwrap();
-        assert!(state.local_op_counter() < before);
+        assert!(state.local().is_some());
+        assert_eq!(state.local_op_counter(), 1);
         assert_eq!(state.row_ids("docs"), vec!["a".to_string()]);
         assert_eq!(engine.read_field("docs", "a", "v"), Some(LoroValue::I64(9)));
     }

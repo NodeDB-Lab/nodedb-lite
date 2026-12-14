@@ -2,7 +2,7 @@
 
 //! Ordered applied-row enumeration and retained-memory accounting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use super::types::CrdtEngine;
@@ -54,53 +54,97 @@ impl CrdtEngine {
         Ok(page)
     }
 
+    /// Apply O(K log N) incremental live-ID changes and update byte counters in O(K).
+    pub(super) fn apply_live_id_changes(
+        &mut self,
+        collection: &str,
+        changes: BTreeMap<String, bool>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        for (id, present) in changes {
+            if present {
+                self.insert_live_id(collection, id);
+            } else {
+                self.delete_live_id(collection, &id);
+            }
+        }
+    }
+
+    fn insert_live_id(&mut self, collection: &str, id: String) {
+        if !self.live_ids.contains_key(collection) {
+            let key = collection.to_owned();
+            let header = key.capacity().saturating_add(TREE_ENTRY_BYTES);
+            self.live_id_bytes = self.live_id_bytes.saturating_add(header);
+            self.live_id_collection_bytes
+                .insert(collection.to_owned(), header);
+            self.live_ids.insert(key, BTreeSet::new());
+        }
+        let Some(ids) = self.live_ids.get_mut(collection) else {
+            return;
+        };
+        if !ids.contains(&id) {
+            let delta = id.capacity().saturating_add(TREE_ENTRY_BYTES);
+            self.live_id_bytes = self.live_id_bytes.saturating_add(delta);
+            let entry = self
+                .live_id_collection_bytes
+                .entry(collection.to_owned())
+                .or_insert(0);
+            *entry = entry.saturating_add(delta);
+            ids.insert(id);
+        }
+    }
+
+    fn delete_live_id(&mut self, collection: &str, id: &str) {
+        let Some(ids) = self.live_ids.get_mut(collection) else {
+            return;
+        };
+        if let Some(removed) = ids.take(id) {
+            let delta = removed.capacity().saturating_add(TREE_ENTRY_BYTES);
+            self.live_id_bytes = self.live_id_bytes.saturating_sub(delta);
+            if let Some(coll_bytes) = self.live_id_collection_bytes.get_mut(collection) {
+                *coll_bytes = coll_bytes.saturating_sub(delta);
+            }
+        }
+        if ids.is_empty() {
+            drop(self.remove_live_collection(collection));
+        }
+    }
+
     pub(super) fn reconcile_live_id(&mut self, collection: &str, id: &str) {
         let exists = self
             .states
             .get(collection)
             .is_some_and(|state| state.row_exists(collection, id));
         if exists {
-            if !self.live_ids.contains_key(collection) {
-                let key = collection.to_owned();
-                self.live_id_bytes = self
-                    .live_id_bytes
-                    .saturating_add(key.capacity())
-                    .saturating_add(TREE_ENTRY_BYTES);
-                self.live_ids.insert(key, BTreeSet::new());
+            let already = self
+                .live_ids
+                .get(collection)
+                .is_some_and(|ids| ids.contains(id));
+            if !already {
+                self.insert_live_id(collection, id.to_owned());
             }
-            let Some(ids) = self.live_ids.get_mut(collection) else {
-                return;
-            };
-            if !ids.contains(id) {
-                let owned = id.to_owned();
-                self.live_id_bytes = self
-                    .live_id_bytes
-                    .saturating_add(owned.capacity())
-                    .saturating_add(TREE_ENTRY_BYTES);
-                ids.insert(owned);
-            }
-        } else if let Some(ids) = self.live_ids.get_mut(collection) {
-            if let Some(removed) = ids.take(id) {
-                self.live_id_bytes = self
-                    .live_id_bytes
-                    .saturating_sub(removed.capacity().saturating_add(TREE_ENTRY_BYTES));
-            }
-            if ids.is_empty() {
-                drop(self.remove_live_collection(collection));
-            }
+        } else {
+            self.delete_live_id(collection, id);
         }
     }
 
     fn remove_live_collection(&mut self, collection: &str) -> Option<BTreeSet<String>> {
         if let Some((key, ids)) = self.live_ids.remove_entry(collection) {
-            let bytes = ids.iter().fold(
-                key.capacity().saturating_add(TREE_ENTRY_BYTES),
-                |bytes, id| {
-                    bytes
-                        .saturating_add(id.capacity())
-                        .saturating_add(TREE_ENTRY_BYTES)
-                },
-            );
+            let bytes = self
+                .live_id_collection_bytes
+                .remove(collection)
+                .unwrap_or_else(|| {
+                    ids.iter().fold(
+                        key.capacity().saturating_add(TREE_ENTRY_BYTES),
+                        |bytes, id| {
+                            bytes
+                                .saturating_add(id.capacity())
+                                .saturating_add(TREE_ENTRY_BYTES)
+                        },
+                    )
+                });
             self.live_id_bytes = self.live_id_bytes.saturating_sub(bytes);
             Some(ids)
         } else {
@@ -147,21 +191,7 @@ impl CrdtEngine {
                 .get(collection)
                 .is_some_and(|state| state.row_exists(collection, &id))
             {
-                if !self.live_ids.contains_key(collection) {
-                    let key = collection.to_owned();
-                    self.live_id_bytes = self
-                        .live_id_bytes
-                        .saturating_add(key.capacity())
-                        .saturating_add(TREE_ENTRY_BYTES);
-                    self.live_ids.insert(key, BTreeSet::new());
-                }
-                if let Some(retained) = self.live_ids.get_mut(collection) {
-                    self.live_id_bytes = self
-                        .live_id_bytes
-                        .saturating_add(id.capacity())
-                        .saturating_add(TREE_ENTRY_BYTES);
-                    retained.insert(id);
-                }
+                self.insert_live_id(collection, id);
             }
         }
         indexed

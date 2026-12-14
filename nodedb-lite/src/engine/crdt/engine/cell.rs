@@ -13,35 +13,68 @@ use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::storage::pinned_read::PinnedRead;
 
+use super::local_resync::next_lamport;
+use super::local_rows::{StoredNode, build_state};
+use super::local_store::LocalCollectionState;
 use super::types::CrdtEngine;
 
-/// Single-writer / immutable-snapshot wrapper around one collection's `CrdtState`.
+/// Single-writer / immutable-snapshot wrapper around one collection's state.
 ///
 /// `CrdtState` is `Send + !Sync` due to `LoroDoc`'s internal `PhantomData<Cell<()>>`
-/// and calibration `RefCell`. Wrapping each committed state in `CrdtCell` makes it
-/// `Send + Sync`. Published cells are never mutated in place; writers fork a new
-/// `CrdtState` before publishing a replacement `Arc<CrdtCell>`, so concurrent
-/// snapshot readers only ever synchronize against other readers using that same
-/// frozen snapshot state.
-pub(crate) struct CrdtCell {
-    state: Mutex<CrdtState>,
+/// and calibration `RefCell`. Wrapping committed states in `CrdtCell` makes them
+/// `Send + Sync`. `LocalCollectionState` uses persistent structural sharing via
+/// `imbl::OrdMap` and is directly `Send + Sync` with O(1) snapshots.
+pub(crate) enum CrdtCell {
+    Crdt(Mutex<CrdtState>),
+    Local(Arc<LocalCollectionState>),
 }
 
 impl CrdtCell {
     /// Wrap an owned `CrdtState` in a thread-safe CoW cell.
     pub(crate) fn new(state: CrdtState) -> Self {
-        Self {
-            state: Mutex::new(state),
+        Self::Crdt(Mutex::new(state))
+    }
+
+    /// Wrap an immutable `LocalCollectionState` in a thread-safe CoW cell.
+    pub(crate) fn new_local(state: Arc<LocalCollectionState>) -> Self {
+        Self::Local(state)
+    }
+
+    /// Borrow the inner `LocalCollectionState` when this cell is local-only.
+    pub(crate) fn local(&self) -> Option<&Arc<LocalCollectionState>> {
+        match self {
+            Self::Local(state) => Some(state),
+            Self::Crdt(_) => None,
         }
     }
 
     /// Run a closure with shared access to the inner `CrdtState`.
     ///
-    /// Callers must only perform reads, exports, or forks inside `f`; any content
-    /// mutation on a cell published via `Arc` violates snapshot isolation.
+    /// Returns an error if called on a local-only cell.
+    pub(crate) fn try_with_state<R>(
+        &self,
+        op: &str,
+        f: impl FnOnce(&CrdtState) -> R,
+    ) -> Result<R, LiteError> {
+        match self {
+            Self::Crdt(state) => {
+                let guard = state.lock_or_recover();
+                Ok(f(&guard))
+            }
+            Self::Local(_) => Err(history_unavailable_error(op)),
+        }
+    }
+
+    /// Test helper: run a closure against a CRDT-backed cell.
+    #[cfg(test)]
     pub(crate) fn with_state<R>(&self, f: impl FnOnce(&CrdtState) -> R) -> R {
-        let state = self.state.lock_or_recover();
-        f(&state)
+        match self {
+            Self::Crdt(state) => {
+                let guard = state.lock_or_recover();
+                f(&guard)
+            }
+            Self::Local(_) => panic!("with_state called on a local-only CrdtCell"),
+        }
     }
 
     /// Read a single scalar or container field from a row.
@@ -51,41 +84,75 @@ impl CrdtCell {
         doc_id: &str,
         field: &str,
     ) -> Option<LoroValue> {
-        self.state
-            .lock_or_recover()
-            .read_field(collection, doc_id, field)
+        match self {
+            Self::Crdt(state) => state
+                .lock_or_recover()
+                .read_field(collection, doc_id, field),
+            Self::Local(local) => local.read_field(doc_id, field),
+        }
     }
 
     /// Read a row's shallow value.
     pub(crate) fn read_row(&self, collection: &str, doc_id: &str) -> Option<LoroValue> {
-        self.state.lock_or_recover().read_row(collection, doc_id)
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().read_row(collection, doc_id),
+            Self::Local(local) => local.read_row(doc_id),
+        }
     }
 
     /// Read a row with nested containers materialized.
     pub(crate) fn read_row_deep(&self, collection: &str, doc_id: &str) -> Option<LoroValue> {
-        self.state
-            .lock_or_recover()
-            .read_row_deep(collection, doc_id)
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().read_row_deep(collection, doc_id),
+            Self::Local(local) => local.read_row_deep(doc_id),
+        }
     }
 
     /// Read all documents in `collection` with nested containers materialized.
     pub(crate) fn scan_documents(&self, collection: &str) -> Vec<(String, LoroValue)> {
-        let state = self.state.lock_or_recover();
-        state
-            .row_ids(collection)
-            .into_iter()
-            .filter_map(|id| state.read_row_deep(collection, &id).map(|row| (id, row)))
-            .collect()
+        match self {
+            Self::Crdt(state) => {
+                let state = state.lock_or_recover();
+                state
+                    .row_ids(collection)
+                    .into_iter()
+                    .filter_map(|id| state.read_row_deep(collection, &id).map(|row| (id, row)))
+                    .collect()
+            }
+            Self::Local(local) => local.scan_documents(),
+        }
     }
 
     /// Return whether `doc_id` exists in `collection`.
     pub(crate) fn row_exists(&self, collection: &str, doc_id: &str) -> bool {
-        self.state.lock_or_recover().row_exists(collection, doc_id)
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().row_exists(collection, doc_id),
+            Self::Local(local) => local.row_exists(doc_id),
+        }
     }
 
     /// Return all document IDs currently in `collection`.
     pub(crate) fn row_ids(&self, collection: &str) -> Vec<String> {
-        self.state.lock_or_recover().row_ids(collection)
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().row_ids(collection),
+            Self::Local(local) => local.row_ids(),
+        }
+    }
+
+    /// Extract stored rows and the next Lamport floor for mode conversion.
+    pub(crate) fn extract_rows_and_lamport(
+        &self,
+        collection: &str,
+    ) -> Result<(Vec<(String, StoredNode)>, u32), LiteError> {
+        match self {
+            Self::Crdt(state) => {
+                let guard = state.lock_or_recover();
+                let stored = CrdtEngine::stored_rows(collection, &guard)?;
+                let floor = next_lamport(collection, &guard)?;
+                Ok((stored, floor))
+            }
+            Self::Local(local) => Ok((local.stored_rows(), 0)),
+        }
     }
 
     /// Read one document at a historical Loro `VersionVector`.
@@ -95,9 +162,14 @@ impl CrdtCell {
         doc_id: &str,
         version: &VersionVector,
     ) -> Result<Option<LoroValue>, CrdtError> {
-        self.state
-            .lock_or_recover()
-            .read_at_version(collection, doc_id, version)
+        match self {
+            Self::Crdt(state) => state
+                .lock_or_recover()
+                .read_at_version(collection, doc_id, version),
+            Self::Local(_) => Err(CrdtError::Loro(
+                "version history unavailable in local-only mode".into(),
+            )),
+        }
     }
 
     /// Export incremental Loro updates since `from_version`.
@@ -105,45 +177,85 @@ impl CrdtCell {
         &self,
         from_version: &VersionVector,
     ) -> Result<Vec<u8>, CrdtError> {
-        self.state
-            .lock_or_recover()
-            .export_updates_since(from_version)
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().export_updates_since(from_version),
+            Self::Local(_) => Err(CrdtError::Loro(
+                "version history unavailable in local-only mode".into(),
+            )),
+        }
     }
 
     /// Export a full Loro snapshot of this collection.
-    #[cfg(test)]
-    pub(crate) fn export_snapshot(&self) -> Result<Vec<u8>, CrdtError> {
-        self.state.lock_or_recover().export_snapshot()
+    pub(crate) fn export_snapshot_for(
+        &self,
+        collection: &str,
+        peer_id: u64,
+    ) -> Result<Vec<u8>, LiteError> {
+        match self {
+            Self::Crdt(state) => state
+                .lock_or_recover()
+                .export_snapshot()
+                .map_err(|e| LiteError::crdt(&format!("snapshot export for '{collection}'"), e)),
+            Self::Local(local) => {
+                let rows = local.stored_rows();
+                let state = build_state(peer_id, collection, &rows)?;
+                state
+                    .export_snapshot()
+                    .map_err(|e| LiteError::crdt(&format!("snapshot export for '{collection}'"), e))
+            }
+        }
     }
 
     /// Current oplog version vector of this collection's state.
     pub(crate) fn oplog_version_vector(&self) -> VersionVector {
-        self.state.lock_or_recover().oplog_version_vector()
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().oplog_version_vector(),
+            Self::Local(_) => VersionVector::default(),
+        }
     }
 
     /// Next operation counter this collection's local peer will author.
     pub(crate) fn local_op_counter(&self) -> i32 {
-        self.state.lock_or_recover().local_op_counter()
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().local_op_counter(),
+            Self::Local(local) => i32::try_from(local.len()).unwrap_or(i32::MAX),
+        }
     }
 
-    /// Estimated heap usage of the underlying `LoroDoc` and oplog.
+    /// Estimated heap usage of this collection's state.
     pub(crate) fn estimated_memory_bytes(&self) -> usize {
-        self.state.lock_or_recover().estimated_memory_bytes()
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().estimated_memory_bytes(),
+            Self::Local(local) => local.byte_size(),
+        }
     }
 
     /// Derived Loro peer ID of this collection's document.
     pub(crate) fn peer_id(&self) -> u64 {
-        self.state.lock_or_recover().peer_id()
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().peer_id(),
+            Self::Local(_) => 0,
+        }
     }
 
     /// Re-author this collection's contents into a fresh state under `new_peer_id`.
     pub(crate) fn rekey(&self, collection: &str, new_peer_id: u64) -> Result<Rekeyed, CrdtError> {
-        self.state.lock_or_recover().rekey(collection, new_peer_id)
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().rekey(collection, new_peer_id),
+            Self::Local(_) => Err(CrdtError::Loro(
+                "cannot rekey local-only state as Loro".into(),
+            )),
+        }
     }
 
     /// Fork an isolated `CrdtState` suitable for copy-on-write mutation.
     pub(crate) fn fork_for_write(&self) -> Result<CrdtState, CrdtError> {
-        self.state.lock_or_recover().fork_for_write()
+        match self {
+            Self::Crdt(state) => state.lock_or_recover().fork_for_write(),
+            Self::Local(_) => Err(CrdtError::Loro(
+                "cannot fork local-only state as Loro".into(),
+            )),
+        }
     }
 }
 
@@ -248,8 +360,7 @@ impl CrdtPublished {
         let Some(cell) = self.states.get(collection) else {
             return Ok(Vec::new());
         };
-        cell.export_snapshot()
-            .map_err(|e| LiteError::crdt(&format!("snapshot export for '{collection}'"), e))
+        cell.export_snapshot_for(collection, 0)
     }
 
     /// Export incremental updates since `from_version`, or empty when absent.
@@ -304,6 +415,9 @@ pub(super) fn export_vector_clock_from_states(
 ) -> HashMap<String, u64> {
     let mut clock = HashMap::new();
     for cell in states.values() {
+        if cell.local().is_some() {
+            continue;
+        }
         for (peer, counter) in cell.oplog_version_vector().iter() {
             let entry = clock.entry(format!("{peer:016x}")).or_insert(0);
             *entry = (*entry).max(*counter as u64);

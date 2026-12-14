@@ -6,7 +6,7 @@ use nodedb_mem::ScopedMemory;
 
 use crate::error::LiteError;
 
-use super::prepared::PreparedCrdtUnit;
+use super::prepared::{PreparedBacking, PreparedCrdtUnit};
 use super::purge_clear::purge_update;
 use super::row_write::CrdtUnitWrite;
 use super::types::CrdtEngine;
@@ -60,38 +60,36 @@ impl CrdtEngine {
             )));
         }
         if self.local_only {
-            let mut unit =
-                self.prepare_unit(collection, &[(doc_id, CrdtUnitWrite::Delete)], sync, memory)?;
-            unit.valid = false;
-            let rows = Self::stored_rows(collection, &unit.state)?;
-            let rebuilt = self.fresh_state(collection, &rows)?;
-            unit.fresh_ops = Some(rebuilt.local_op_counter());
-            unit.state = rebuilt;
-            unit.valid = true;
-            return Ok(unit);
+            return self.prepare_unit(collection, &[(doc_id, CrdtUnitWrite::Delete)], sync, memory);
         }
         let mut unit = self.prepare_unit(collection, &[], sync, memory)?;
         unit.valid = false;
         if unit.sync {
             let peer_id = Self::collection_peer_id(self.peer_id, collection);
-            let update = unit
-                .sync_state
-                .as_ref()
-                .map(|sync_state| purge_update(collection, doc_id, sync_state, peer_id))
-                .transpose()?
-                .flatten();
+            let update = match &unit.backing {
+                PreparedBacking::Crdt {
+                    sync_state: Some(sync_state),
+                    ..
+                } => purge_update(collection, doc_id, sync_state, peer_id)?,
+                _ => None,
+            };
             if let Some(update) = update {
                 unit.reserve(update.len().saturating_mul(2).saturating_add(512))?;
                 let (before, after) = {
-                    let sync_state =
-                        unit.sync_state
-                            .as_ref()
-                            .ok_or_else(|| LiteError::BadRequest {
+                    let sync_state = match &unit.backing {
+                        PreparedBacking::Crdt {
+                            sync_state: Some(sync_state),
+                            ..
+                        } => sync_state,
+                        _ => {
+                            return Err(LiteError::BadRequest {
                                 detail: format!(
                                     "CRDT candidate '{}' is missing its sync-authoring state",
                                     unit.collection
                                 ),
-                            })?;
+                            });
+                        }
+                    };
                     let before = sync_state.local_op_counter();
                     sync_state
                         .import_local(&update)
@@ -100,22 +98,36 @@ impl CrdtEngine {
                 };
                 self.stage_local_range(&mut unit, doc_id, before, after, "purge delta export")?;
             }
-            if unit.state.row_exists(collection, doc_id) {
-                let local_peer = Self::local_only_peer_id(self.peer_id, collection);
-                if let Some(update) = purge_update(collection, doc_id, &unit.state, local_peer)? {
-                    unit.reserve(update.len().saturating_add(256))?;
-                    unit.state
+            let view_update = match &unit.backing {
+                PreparedBacking::Crdt { state, .. } if state.row_exists(collection, doc_id) => {
+                    let local_peer = Self::local_only_peer_id(self.peer_id, collection);
+                    purge_update(collection, doc_id, state, local_peer)?
+                }
+                _ => None,
+            };
+            if let Some(update) = view_update {
+                unit.reserve(update.len().saturating_add(256))?;
+                if let PreparedBacking::Crdt { state, .. } = &unit.backing {
+                    state
                         .import_local(&update)
                         .map_err(|error| LiteError::crdt("purge view clear import", error))?;
                 }
             }
         } else {
             let local_peer = Self::local_only_peer_id(self.peer_id, collection);
-            if let Some(update) = purge_update(collection, doc_id, &unit.state, local_peer)? {
+            let update = match &unit.backing {
+                PreparedBacking::Crdt { state, .. } => {
+                    purge_update(collection, doc_id, state, local_peer)?
+                }
+                PreparedBacking::Local(_) => None,
+            };
+            if let Some(update) = update {
                 unit.reserve(update.len().saturating_mul(2).saturating_add(512))?;
-                unit.state
-                    .import_local(&update)
-                    .map_err(|error| LiteError::crdt("purge clear import", error))?;
+                if let PreparedBacking::Crdt { state, .. } = &unit.backing {
+                    state
+                        .import_local(&update)
+                        .map_err(|error| LiteError::crdt("purge clear import", error))?;
+                }
             }
         }
         unit.track_row(doc_id.to_owned())?;
@@ -163,7 +175,7 @@ mod tests {
 
         let state = engine.state("docs").unwrap();
         assert_eq!(state.row_ids("docs"), vec!["b".to_string()]);
-        let snapshot = state.export_snapshot().unwrap();
+        let snapshot = engine.export_snapshot("docs").unwrap();
         assert!(
             !snapshot
                 .windows(b"purged-secret".len())

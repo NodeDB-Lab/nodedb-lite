@@ -79,6 +79,7 @@ impl CrdtEngine {
             snapshots: OnceLock::new(),
             live_ids: BTreeMap::new(),
             live_id_bytes: 0,
+            live_id_collection_bytes: HashMap::new(),
             next_mutation_id: AtomicU64::new(1),
             pending_deltas: Vec::new(),
             acked_versions: HashMap::new(),
@@ -163,6 +164,9 @@ impl CrdtEngine {
     ) -> Result<R, LiteError> {
         self.check_preparation_lease(collection)?;
         let out = match self.states.get(collection) {
+            Some(cell) if cell.local().is_some() => {
+                return Err(super::cell::history_unavailable_error("CrdtState"));
+            }
             Some(cell) if Arc::strong_count(cell) > 1 => {
                 let forked = cell
                     .fork_for_write()
@@ -172,7 +176,7 @@ impl CrdtEngine {
                     .insert(collection.to_string(), Arc::new(CrdtCell::new(forked)));
                 out
             }
-            Some(cell) => cell.with_state(f),
+            Some(cell) => cell.try_with_state("CrdtState", f)?,
             None => {
                 let peer_id = if self.local_only {
                     Self::collection_peer_id(self.peer_id, collection)
@@ -298,7 +302,7 @@ impl CrdtEngine {
         let Some(cell) = self.states.get(collection) else {
             return Ok(Vec::new());
         };
-        cell.with_state(|state| self.export_one(collection, state))
+        self.export_cell_snapshot(collection, cell)
     }
 
     /// Export every collection's snapshot as `(collection, snapshot_bytes)`,
@@ -306,10 +310,23 @@ impl CrdtEngine {
     pub fn export_all_snapshots(&self) -> Result<Vec<(String, Vec<u8>)>, LiteError> {
         let mut out = Vec::with_capacity(self.states.len());
         for (collection, cell) in &self.states {
-            let bytes = cell.with_state(|state| self.export_one(collection, state))?;
+            let bytes = self.export_cell_snapshot(collection, cell)?;
             out.push((collection.clone(), bytes));
         }
         Ok(out)
+    }
+
+    fn export_cell_snapshot(
+        &self,
+        collection: &str,
+        cell: &CrdtCell,
+    ) -> Result<Vec<u8>, LiteError> {
+        self.snapshot_exports
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cell.export_snapshot_for(
+            collection,
+            Self::collection_peer_id(self.peer_id, collection),
+        )
     }
 
     /// Number of full snapshot exports performed since this engine was created.

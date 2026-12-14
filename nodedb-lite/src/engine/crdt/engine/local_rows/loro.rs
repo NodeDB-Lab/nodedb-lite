@@ -1,136 +1,18 @@
 // SPDX-License-Identifier: BUSL-1.1
 
-//! The stored form of a local-only document: one row per document.
-//!
-//! A row holds the document's current value and nothing else. Scalars keep
-//! their `nodedb_types::Value` form. Nested containers keep their kind, so a
-//! block list reloads as a movable list and list edits keep working.
+//! Conversion between Loro documents and `StoredNode` rows.
 
 use loro::{Container, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroText, ValueOrContainer};
 use nodedb_crdt::CrdtState;
 use nodedb_crdt::state::RowImage;
-use nodedb_types::value::Value;
 
 use crate::error::LiteError;
 
-use super::types::{CrdtEngine, LOCAL_COLLECTION_KEY, LOCAL_LAMPORT_KEY, LOCAL_ROW_KEY};
-
-/// One stored node of a document: a scalar or a nested container.
-#[derive(Debug, Clone, PartialEq, zerompk::ToMessagePack, zerompk::FromMessagePack)]
-pub(crate) enum StoredNode {
-    /// A scalar value.
-    Scalar { value: Value },
-    /// A map container, in key order.
-    Map { entries: Vec<(String, StoredNode)> },
-    /// A list container.
-    List { items: Vec<StoredNode> },
-    /// A movable list container.
-    MovableList { items: Vec<StoredNode> },
-    /// A text container's string.
-    Text { text: String },
-    /// A counter container's value.
-    Counter { value: f64 },
-}
-
-/// Encode one stored node.
-pub(crate) fn encode_node(node: &StoredNode) -> Result<Vec<u8>, LiteError> {
-    zerompk::to_msgpack_vec(node).map_err(|error| LiteError::Serialization {
-        detail: format!("local-only document row: {error}"),
-    })
-}
-
-/// Decode one stored node. `key` names the row in the error.
-pub(crate) fn decode_node(key: &[u8], bytes: &[u8]) -> Result<StoredNode, LiteError> {
-    zerompk::from_msgpack(bytes).map_err(|error| LiteError::Corrupted {
-        detail: format!(
-            "local-only document row '{}' failed to decode: {error}. \
-             It has been left in place",
-            String::from_utf8_lossy(key)
-        ),
-    })
-}
-
-/// Storage key of the marker of `collection`.
-pub(crate) fn local_collection_key(collection: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(LOCAL_COLLECTION_KEY.len() + collection.len());
-    key.extend_from_slice(LOCAL_COLLECTION_KEY);
-    key.extend_from_slice(collection.as_bytes());
-    key
-}
-
-/// Prefix shared by every collection marker.
-pub(crate) fn local_collection_prefix() -> &'static [u8] {
-    LOCAL_COLLECTION_KEY
-}
-
-/// The collection a marker key names. `None` for a key without the prefix
-/// or with a name that is not UTF-8. An empty name is a valid collection.
-pub(crate) fn collection_from_marker(key: &[u8]) -> Option<&str> {
-    std::str::from_utf8(key.strip_prefix(LOCAL_COLLECTION_KEY)?).ok()
-}
-
-/// Storage key of the Lamport floor of `collection`.
-pub(crate) fn local_lamport_key(collection: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(LOCAL_LAMPORT_KEY.len() + collection.len());
-    key.extend_from_slice(LOCAL_LAMPORT_KEY);
-    key.extend_from_slice(collection.as_bytes());
-    key
-}
-
-/// Prefix shared by every Lamport floor.
-pub(crate) fn local_lamport_prefix() -> &'static [u8] {
-    LOCAL_LAMPORT_KEY
-}
-
-/// The collection a Lamport floor key names. `None` for a malformed key.
-pub(crate) fn collection_from_lamport_key(key: &[u8]) -> Option<&str> {
-    std::str::from_utf8(key.strip_prefix(LOCAL_LAMPORT_KEY)?).ok()
-}
-
-/// Storage key of row `doc_id` of `collection`.
-pub(crate) fn local_row_key(collection: &str, doc_id: &str) -> Result<Vec<u8>, LiteError> {
-    let mut key = local_row_prefix_for(collection)?;
-    key.extend_from_slice(doc_id.as_bytes());
-    Ok(key)
-}
-
-/// Prefix shared by every row of `collection`.
-pub(crate) fn local_row_prefix_for(collection: &str) -> Result<Vec<u8>, LiteError> {
-    let length = u32::try_from(collection.len()).map_err(|_| LiteError::BadRequest {
-        detail: format!(
-            "collection name of {} bytes exceeds the local-only row key limit. Use a shorter name",
-            collection.len()
-        ),
-    })?;
-    let mut key = Vec::with_capacity(LOCAL_ROW_KEY.len() + 4 + collection.len());
-    key.extend_from_slice(LOCAL_ROW_KEY);
-    key.extend_from_slice(&length.to_be_bytes());
-    key.extend_from_slice(collection.as_bytes());
-    Ok(key)
-}
-
-/// Prefix shared by every row of every collection.
-pub(crate) fn local_row_prefix() -> &'static [u8] {
-    LOCAL_ROW_KEY
-}
-
-/// The `(collection, doc_id)` a row key names. `None` for a malformed key.
-pub(crate) fn row_from_key(key: &[u8]) -> Option<(&str, &str)> {
-    let rest = key.strip_prefix(LOCAL_ROW_KEY)?;
-    let (length, rest) = rest.split_first_chunk::<4>()?;
-    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-    if rest.len() < length {
-        return None;
-    }
-    let (collection, doc_id) = rest.split_at(length);
-    Some((
-        std::str::from_utf8(collection).ok()?,
-        std::str::from_utf8(doc_id).ok()?,
-    ))
-}
+use super::super::types::CrdtEngine;
+use super::node::{StoredNode, loro_to_value, normalize_sorted_maps, value_to_loro};
 
 /// How one row of a live document reads for storage.
-pub(super) enum RowShape {
+pub(in crate::engine::crdt::engine) enum RowShape {
     /// The row is absent.
     Absent,
     /// The row reads as a node without nested containers.
@@ -140,7 +22,7 @@ pub(super) enum RowShape {
 }
 
 /// Read row `doc_id` of `collection` from `state` without a structural copy.
-pub(super) fn flat_row(
+pub(in crate::engine::crdt::engine) fn flat_row(
     state: &CrdtState,
     collection: &str,
     doc_id: &str,
@@ -169,7 +51,9 @@ pub(super) fn flat_row(
                     },
                 ));
             }
-            Ok(RowShape::Flat(StoredNode::Map { entries }))
+            let mut node = StoredNode::Map { entries };
+            normalize_sorted_maps(&mut node);
+            Ok(RowShape::Flat(node))
         }
         Err(nodedb_crdt::CrdtError::NonMapRowValue { .. }) => Ok(RowShape::Nested),
         Err(error) => Err(LiteError::crdt("local-only row read", error)),
@@ -177,7 +61,10 @@ pub(super) fn flat_row(
 }
 
 /// A structural copy of `state` for reading nested rows.
-pub(super) fn structural_copy(collection: &str, state: &CrdtState) -> Result<LoroDoc, LiteError> {
+pub(in crate::engine::crdt::engine) fn structural_copy(
+    collection: &str,
+    state: &CrdtState,
+) -> Result<LoroDoc, LiteError> {
     let snapshot = state
         .export_snapshot()
         .map_err(|e| LiteError::crdt(&format!("local-only copy of '{collection}'"), e))?;
@@ -189,7 +76,7 @@ pub(super) fn structural_copy(collection: &str, state: &CrdtState) -> Result<Lor
 }
 
 /// Read row `doc_id` of `collection` from a structural copy.
-pub(super) fn nested_row(
+pub(in crate::engine::crdt::engine) fn nested_row(
     doc: &LoroDoc,
     collection: &str,
     doc_id: &str,
@@ -270,13 +157,16 @@ pub(crate) fn build_state(
         .map_err(|e| LiteError::crdt(&format!("local-only document '{collection}'"), e))
 }
 
-pub(super) fn loro_error(collection: &str, error: loro::LoroError) -> LiteError {
+pub(in crate::engine::crdt::engine) fn loro_error(
+    collection: &str,
+    error: loro::LoroError,
+) -> LiteError {
     LiteError::Storage {
         detail: format!("local-only document '{collection}' failed to build: {error}"),
     }
 }
 
-pub(super) fn insert_into_map(
+pub(in crate::engine::crdt::engine) fn insert_into_map(
     collection: &str,
     map: &LoroMap,
     key: &str,
@@ -382,14 +272,6 @@ fn fill_list(
     Ok(())
 }
 
-fn loro_to_value(value: &loro::LoroValue) -> Result<Value, LiteError> {
-    nodedb_crdt::loro_value::loro_to_value(value).map_err(LiteError::from)
-}
-
-fn value_to_loro(value: &Value) -> Result<loro::LoroValue, LiteError> {
-    nodedb_crdt::loro_value::value_to_loro(value).map_err(LiteError::from)
-}
-
 impl CrdtEngine {
     /// Every row of `collection` in `state` as a stored node, in id order.
     pub(crate) fn stored_rows(
@@ -424,33 +306,9 @@ impl CrdtEngine {
 
 #[cfg(test)]
 mod tests {
+    use super::super::node::{decode_node, encode_node};
     use super::*;
     use loro::LoroValue;
-
-    #[test]
-    fn row_keys_round_trip() {
-        let key = local_row_key("my:coll", "doc:1").unwrap();
-        assert_eq!(row_from_key(&key), Some(("my:coll", "doc:1")));
-        assert!(key.starts_with(&local_row_prefix_for("my:coll").unwrap()));
-        assert!(!key.starts_with(&local_row_prefix_for("my").unwrap()));
-        let marker = local_collection_key("my:coll");
-        assert_eq!(collection_from_marker(&marker), Some("my:coll"));
-        assert_eq!(row_from_key(b"local_row:\x00"), None);
-    }
-
-    /// An empty collection name and an empty document id are valid names.
-    #[test]
-    fn empty_names_round_trip() {
-        let key = local_row_key("", "doc6").unwrap();
-        assert_eq!(row_from_key(&key), Some(("", "doc6")));
-        let key = local_row_key("c", "").unwrap();
-        assert_eq!(row_from_key(&key), Some(("c", "")));
-        assert_eq!(collection_from_marker(&local_collection_key("")), Some(""));
-        assert_eq!(
-            collection_from_lamport_key(&local_lamport_key("")),
-            Some("")
-        );
-    }
 
     #[test]
     fn rows_rebuild_into_an_equal_document() {

@@ -212,17 +212,22 @@ impl CrdtEngine {
         let Some(view_cell) = self.states.get(collection) else {
             return Ok(false);
         };
+        if view_cell.local().is_some() {
+            return Ok(false);
+        }
         let sync_peer = Self::collection_peer_id(self.peer_id, collection);
-        let has_sync_ops = view_cell.with_state(|state| {
+        let has_sync_ops = view_cell.try_with_state("legacy_sync_state", |state| {
             state
                 .oplog_version_vector()
                 .get(&sync_peer)
                 .is_some_and(|&counter| counter > 0)
-        });
+        })?;
         if !has_sync_ops {
             return Ok(false);
         }
-        let snapshot = view_cell.with_state(|state| self.export_one(collection, state))?;
+        self.snapshot_exports
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let snapshot = view_cell.export_snapshot_for(collection, sync_peer)?;
         let state = CrdtState::from_local_snapshot(sync_peer, &snapshot)
             .map_err(|e| LiteError::crdt(&format!("legacy sync state '{collection}'"), e))?;
         self.sync_states
@@ -277,7 +282,7 @@ impl CrdtEngine {
                     .insert(collection.to_owned(), Arc::new(CrdtCell::new(forked)));
                 out
             }
-            Some(cell) => cell.with_state(f),
+            Some(cell) => cell.try_with_state("sync_state", f)?,
             None => {
                 let peer_id = Self::collection_peer_id(self.peer_id, collection);
                 let state = CrdtState::new(peer_id).map_err(|err| {
@@ -303,7 +308,12 @@ impl CrdtEngine {
         let Some(cell) = self.sync_states.get(collection) else {
             return Ok(Vec::new());
         };
-        cell.with_state(|state| self.export_one(collection, state))
+        self.snapshot_exports
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        cell.export_snapshot_for(
+            collection,
+            Self::collection_peer_id(self.peer_id, collection),
+        )
     }
 
     /// Restore a collection's merged view snapshot at open without touching `sync_states`.

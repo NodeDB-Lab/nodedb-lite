@@ -7,7 +7,7 @@ use nodedb_crdt::CrdtState;
 
 use crate::error::LiteError;
 
-use super::prepared::PreparedCrdtUnit;
+use super::prepared::{PreparedBacking, PreparedCrdtUnit};
 use super::types::CrdtEngine;
 
 /// One edit of a row's movable list.
@@ -49,12 +49,27 @@ impl CrdtEngine {
             } => fields.iter().fold(list_path.len(), |bytes, (name, value)| {
                 bytes
                     .saturating_add(name.len())
-                    .saturating_add(super::prepared::encoded_value_estimate(value))
+                    .saturating_add(super::row_write::encoded_value_estimate(value))
             }),
             CrdtListEdit::Delete { list_path, .. } | CrdtListEdit::Move { list_path, .. } => {
                 list_path.len()
             }
         };
+        if matches!(unit.backing, PreparedBacking::Local(_)) {
+            self.check_unit_owner(unit)?;
+            unit.check_valid()?;
+            unit.valid = false;
+            unit.reserve(input_bytes.saturating_mul(4).saturating_add(512))?;
+            let deep = match &mut unit.backing {
+                PreparedBacking::Local(local) => {
+                    local.apply_list_edit(&collection, document_id, edit)?
+                }
+                PreparedBacking::Crdt { .. } => unreachable!(),
+            };
+            unit.record_touched_row(document_id.to_owned(), deep)?;
+            unit.valid = true;
+            return Ok(());
+        }
         self.apply_to_unit(unit, document_id, input_bytes, |state| match edit {
             CrdtListEdit::Insert {
                 list_path,
@@ -117,15 +132,20 @@ impl CrdtEngine {
         unit.valid = false;
         unit.reserve(input_bytes.saturating_mul(4).saturating_add(512))?;
         if unit.sync {
-            let sync_state = unit
-                .sync_state
-                .as_ref()
-                .ok_or_else(|| LiteError::BadRequest {
-                    detail: format!(
-                        "CRDT candidate '{}' is missing its sync-authoring state",
-                        unit.collection
-                    ),
-                })?;
+            let sync_state = match &unit.backing {
+                PreparedBacking::Crdt {
+                    sync_state: Some(sync_state),
+                    ..
+                } => sync_state,
+                _ => {
+                    return Err(LiteError::BadRequest {
+                        detail: format!(
+                            "CRDT candidate '{}' is missing its sync-authoring state",
+                            unit.collection
+                        ),
+                    });
+                }
+            };
             let before = sync_state.local_op_counter();
             body(sync_state)?;
             let after = sync_state.local_op_counter();
@@ -137,7 +157,13 @@ impl CrdtEngine {
                 "prepared write delta export",
             )?;
         } else {
-            body(&unit.state)?;
+            let state = match &unit.backing {
+                PreparedBacking::Crdt { state, .. } => state,
+                PreparedBacking::Local(_) => {
+                    return Err(super::cell::history_unavailable_error("PreparedMutation"));
+                }
+            };
+            body(state)?;
         }
         unit.track_row(document_id.to_owned())?;
         unit.valid = true;

@@ -128,6 +128,8 @@ pub struct CrdtEngine {
     pub(super) live_ids: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Retained ID capacities and conservative tree-node overhead.
     pub(super) live_id_bytes: usize,
+    /// Per-collection share of `live_id_bytes` for O(1) lookup.
+    pub(super) live_id_collection_bytes: HashMap<String, usize>,
     /// Monotonically increasing mutation ID. Used as delta ordering key.
     pub(super) next_mutation_id: AtomicU64,
     /// Unsent deltas accumulated since last sync ACK.

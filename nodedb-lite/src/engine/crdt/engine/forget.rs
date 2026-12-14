@@ -7,6 +7,7 @@ use std::sync::Arc;
 use nodedb_crdt::CrdtState;
 
 use super::cell::CrdtCell;
+use super::local_store::LocalCollectionState;
 use super::types::CrdtEngine;
 use crate::error::LiteError;
 
@@ -36,12 +37,8 @@ impl CrdtEngine {
         self.check_preparation_lease(collection)?;
         // Built first, so a failure leaves the engine unchanged.
         let fresh =
-            if self.states.contains_key(collection) {
-                let peer_id = if self.local_only {
-                    Self::collection_peer_id(self.peer_id, collection)
-                } else {
-                    Self::local_only_peer_id(self.peer_id, collection)
-                };
+            if self.states.contains_key(collection) && !self.local_only {
+                let peer_id = Self::local_only_peer_id(self.peer_id, collection);
                 Some(CrdtState::new(peer_id).map_err(|e| {
                     LiteError::crdt(&format!("empty document for '{collection}'"), e)
                 })?)
@@ -86,6 +83,21 @@ impl CrdtEngine {
             // deletes the updates of the old one.
             self.flushed_versions.remove(collection);
             // A write planned against the old document is stale.
+            self.advance_state_epoch(collection);
+            let reconciled = self.reconcile_live_collection(collection);
+            self.sync_published();
+            self.bump_structural_epoch(collection);
+            reconciled?;
+        } else if self.local_only && self.states.contains_key(collection) {
+            if let Some(old) = self.states.insert(
+                collection.to_string(),
+                Arc::new(CrdtCell::new_local(Arc::new(
+                    LocalCollectionState::default(),
+                ))),
+            ) {
+                forgotten.doc_ids = old.row_ids(collection);
+            }
+            self.flushed_versions.remove(collection);
             self.advance_state_epoch(collection);
             let reconciled = self.reconcile_live_collection(collection);
             self.sync_published();

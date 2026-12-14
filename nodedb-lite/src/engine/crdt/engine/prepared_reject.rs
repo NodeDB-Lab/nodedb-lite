@@ -6,7 +6,7 @@ use nodedb_mem::ScopedMemory;
 
 use crate::error::LiteError;
 
-use super::prepared::PreparedCrdtUnit;
+use super::prepared::{PreparedBacking, PreparedCrdtUnit};
 use super::types::CrdtEngine;
 
 impl CrdtEngine {
@@ -52,24 +52,26 @@ impl CrdtEngine {
             .partial_start_vv;
         let mut unit = self.prepare_unit(&collection, &[], false, memory)?;
         unit.valid = false;
+        let PreparedBacking::Crdt { state, .. } = &unit.backing else {
+            return Err(super::cell::history_unavailable_error("RejectRollback"));
+        };
         // The delta's blob names only the peers it carries. Every other peer
         // keeps its whole history, so accepted remote changes stay.
-        let mut before = unit.state.oplog_version_vector();
+        let mut before = state.oplog_version_vector();
         for (peer, counter) in start.iter() {
             before.set_end(loro::ID::new(*peer, *counter));
         }
-        let prior = unit
-            .state
+        let prior = state
             .read_at_version(&collection, &document_id, &before)
             .map_err(|error| LiteError::crdt("rejected delta prior row", error))?;
         match prior {
             Some(_) => {
-                unit.state
+                state
                     .restore_to_version(&collection, &document_id, &before)
                     .map_err(|error| LiteError::crdt("rejected delta rollback", error))?;
             }
             None => {
-                unit.state
+                state
                     .delete(&collection, &document_id)
                     .map_err(|error| LiteError::crdt("rejected delta rollback", error))?;
             }
