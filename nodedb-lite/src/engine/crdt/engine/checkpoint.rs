@@ -17,9 +17,11 @@
 //! fraction, and amortises the O(document) export over the writes that made it
 //! necessary.
 
+use super::cell::CrdtCell;
 use super::sync_checkpoint::{SyncStatePersisted, SyncStateWrite};
 use super::types::{CrdtEngine, DELTA_CHECKPOINT_MIN_BYTES, DELTA_CHECKPOINT_RATIO};
 use crate::error::LiteError;
+use crate::nodedb::LockExt;
 
 /// One CRDT write a flush must perform, with the frontier it covers.
 pub struct CrdtWrite {
@@ -241,15 +243,22 @@ impl CrdtEngine {
     pub fn plan_persistence(&self) -> Result<Vec<CrdtWrite>, LiteError> {
         let mut out = Vec::new();
         for (collection, cell) in &self.states {
-            let sync_cell = self.sync_states.get(collection);
-            let write = match sync_cell {
-                Some(sync) => cell.with_state(|state| {
-                    sync.with_state(|sync_state| {
-                        self.plan_collection_state(collection, state, Some(sync_state))
-                    })
-                })?,
-                None => {
-                    cell.with_state(|state| self.plan_collection_state(collection, state, None))?
+            let write = match cell.as_ref() {
+                CrdtCell::Local(local) => {
+                    if self.collection_is_prepared(collection) {
+                        None
+                    } else {
+                        self.plan_local_rows_from_state(collection, local)?
+                    }
+                }
+                CrdtCell::Crdt(state_mutex) => {
+                    let state = state_mutex.lock_or_recover();
+                    match self.sync_states.get(collection) {
+                        Some(sync) => sync.try_with_state("plan_persistence", |sync_state| {
+                            self.plan_collection_state(collection, &state, Some(sync_state))
+                        })??,
+                        None => self.plan_collection_state(collection, &state, None)?,
+                    }
                 }
             };
             if let Some(write) = write {
@@ -261,12 +270,22 @@ impl CrdtEngine {
 
     /// Whether any collection frontier, pending delta, or retirement needs flushing.
     pub fn has_dirty_state(&self) -> bool {
-        self.has_unpersisted_deltas()
-            || self.pending_retirements().next().is_some()
-            || self
-                .plan_persistence()
-                .map(|v| !v.is_empty())
-                .unwrap_or(true)
+        if self.has_unpersisted_deltas() || self.pending_retirements().next().is_some() {
+            return true;
+        }
+        if self.local_only {
+            return self.states.keys().any(|collection| {
+                !self.collection_is_prepared(collection)
+                    && (!self.local_marked.contains(collection)
+                        || self
+                            .local_dirty
+                            .get(collection)
+                            .is_some_and(|dirty| !dirty.is_empty()))
+            });
+        }
+        self.plan_persistence()
+            .map(|v| !v.is_empty())
+            .unwrap_or(true)
     }
 
     /// Compaction epoch a collection is currently at. Absent means never

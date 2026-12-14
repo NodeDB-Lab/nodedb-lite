@@ -13,6 +13,7 @@ use crate::error::LiteError;
 use crate::nodedb::convert::owned_loro_fields;
 use crate::query::document_ops::field_rules::PreparedFields;
 
+use super::prepared_native::CrdtListEdit;
 use super::rollback::Rollback;
 use super::types::CrdtEngine;
 
@@ -39,6 +40,17 @@ impl CrdtEngine {
         // The raw LoroDoc handle stays encapsulated inside CrdtState.
         // A list block is nested inside a row, not a row's declared fields.
         let field_values = owned_loro_fields(&PreparedFields::derived_ref(fields))?;
+        if self.local_only {
+            return self.apply_local_list_edit(
+                collection,
+                document_id,
+                CrdtListEdit::Insert {
+                    list_path,
+                    index,
+                    fields: &field_values,
+                },
+            );
+        }
 
         self.with_delta_capture(
             collection,
@@ -62,6 +74,13 @@ impl CrdtEngine {
         list_path: &str,
         index: usize,
     ) -> Result<(), LiteError> {
+        if self.local_only {
+            return self.apply_local_list_edit(
+                collection,
+                document_id,
+                CrdtListEdit::Delete { list_path, index },
+            );
+        }
         self.with_delta_capture(
             collection,
             document_id,
@@ -85,6 +104,17 @@ impl CrdtEngine {
         from_index: usize,
         to_index: usize,
     ) -> Result<(), LiteError> {
+        if self.local_only {
+            return self.apply_local_list_edit(
+                collection,
+                document_id,
+                CrdtListEdit::Move {
+                    list_path,
+                    from_index,
+                    to_index,
+                },
+            );
+        }
         self.with_delta_capture(
             collection,
             document_id,
@@ -97,6 +127,18 @@ impl CrdtEngine {
             },
         )
         .map(|_| ())
+    }
+
+    fn apply_local_list_edit(
+        &mut self,
+        collection: &str,
+        document_id: &str,
+        edit: CrdtListEdit<'_>,
+    ) -> Result<(), LiteError> {
+        self.local_state_mut(collection, |local| {
+            local.apply_list_edit(collection, document_id, edit)
+        })??;
+        self.sync_indexes(collection, [document_id])
     }
 }
 

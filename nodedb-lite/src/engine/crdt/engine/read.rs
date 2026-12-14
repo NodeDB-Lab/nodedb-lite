@@ -64,10 +64,16 @@ impl CrdtEngine {
     /// rotation — exposed so callers can assert the rotation actually reached
     /// the documents rather than only the engine's own field.
     pub fn state_peer_id(&self, collection: &str) -> Option<u64> {
-        self.sync_states
-            .get(collection)
-            .or_else(|| self.states.get(collection))
-            .map(|s| s.peer_id())
+        if let Some(sync) = self.sync_states.get(collection) {
+            return Some(sync.peer_id());
+        }
+        self.states.get(collection).map(|cell| {
+            if cell.local().is_some() {
+                Self::collection_peer_id(self.peer_id, collection)
+            } else {
+                cell.peer_id()
+            }
+        })
     }
 
     /// Register a collection name so it appears in `collection_names()` even

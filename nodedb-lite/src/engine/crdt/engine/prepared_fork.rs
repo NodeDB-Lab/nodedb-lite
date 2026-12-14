@@ -8,7 +8,7 @@ use loro::LoroValue;
 
 use crate::error::LiteError;
 
-use super::prepared::PreparedCrdtUnit;
+use super::prepared::{PreparedBacking, PreparedCrdtUnit};
 
 impl PreparedCrdtUnit {
     /// The candidate image of row `id`. `None` when the candidate never
@@ -32,16 +32,21 @@ impl PreparedCrdtUnit {
     /// Its memory is reserved before the native fork allocates.
     pub(crate) fn fork(&self) -> Result<Self, LiteError> {
         self.check_valid()?;
-        let sync_bytes = self
-            .sync_state
-            .as_ref()
-            .map_or(0, |s| s.estimated_memory_bytes());
-        let bytes = self
-            .state
-            .estimated_memory_bytes()
-            .saturating_add(sync_bytes)
-            .max(1024);
-        let bytes = self.rows.keys().fold(bytes, |bytes, id| {
+        let backing_bytes = match &self.backing {
+            PreparedBacking::Crdt {
+                state, sync_state, ..
+            } => {
+                let sync_bytes = sync_state
+                    .as_ref()
+                    .map_or(0, |s| s.estimated_memory_bytes());
+                state
+                    .estimated_memory_bytes()
+                    .saturating_add(sync_bytes)
+                    .max(1024)
+            }
+            PreparedBacking::Local(local) => local.staged_overhead_bytes().max(512),
+        };
+        let bytes = self.rows.keys().fold(backing_bytes, |bytes, id| {
             bytes
                 .saturating_add(id.len())
                 .saturating_add(super::live_ids::TREE_ENTRY_BYTES)
@@ -58,31 +63,41 @@ impl PreparedCrdtUnit {
                 self.collection
             ),
         })?;
-        let state = self
-            .state
-            .fork_for_write()
-            .map_err(|error| LiteError::crdt("savepoint candidate fork", error))?;
-        let sync_state = match &self.sync_state {
-            Some(sync) => Some(
-                sync.fork_for_write()
-                    .map_err(|error| LiteError::crdt("savepoint sync candidate fork", error))?,
-            ),
-            None => None,
+        let backing = match &self.backing {
+            PreparedBacking::Crdt {
+                state,
+                sync_state,
+                fresh_ops,
+            } => {
+                let state = state
+                    .fork_for_write()
+                    .map_err(|error| LiteError::crdt("savepoint candidate fork", error))?;
+                let sync_state = match sync_state {
+                    Some(sync) => Some(sync.fork_for_write().map_err(|error| {
+                        LiteError::crdt("savepoint sync candidate fork", error)
+                    })?),
+                    None => None,
+                };
+                PreparedBacking::Crdt {
+                    state,
+                    sync_state,
+                    fresh_ops: *fresh_ops,
+                }
+            }
+            PreparedBacking::Local(local) => PreparedBacking::Local(local.fork()),
         };
         Ok(Self {
             collection: self.collection.clone(),
-            state,
-            sync_state,
+            backing,
             lease: Arc::clone(&self.lease),
             memory: self.memory.clone(),
             reservations: vec![reservation],
             rows: self.rows.clone(),
             touched_at: self.touched_at.clone(),
             pending: self.pending.clone(),
-            live_ids: self.live_ids.clone(),
+            live_id_changes: self.live_id_changes.clone(),
             sync: self.sync,
             valid: true,
-            fresh_ops: self.fresh_ops,
         })
     }
 }

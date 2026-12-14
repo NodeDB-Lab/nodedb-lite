@@ -45,6 +45,7 @@ zerompk = { workspace = true }
 serde_json = { workspace = true }
 sonic-rs = { workspace = true }
 loro = { workspace = true }
+imbl = { workspace = true }
 pagedb = { workspace = true }
 bytes = { workspace = true }
 nodedb-sql = { workspace = true }

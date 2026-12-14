@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use nodedb_mem::{EngineId, ReservationToken, ScopedMemory};
 
 use super::bound::BoundPreparedCrdtCommit;
+use super::cell::CrdtCell;
 use super::checkpoint::CrdtWrite;
 use super::types::CrdtEngine;
 use crate::error::LiteError;
@@ -198,27 +199,49 @@ impl CrdtEngine {
         let native_bytes = self
             .states
             .iter()
-            .filter(|(collection, cell)| {
+            .filter_map(|(collection, cell)| {
                 if candidates.contains(collection.as_str()) {
-                    return false;
+                    return None;
                 }
-                let sync_cell = self.sync_states.get(*collection);
-                cell.with_state(|state| match sync_cell {
-                    Some(sync) => sync.with_state(|sync_state| {
-                        self.collection_needs_write(collection, state, Some(sync_state))
-                    }),
-                    None => self.collection_needs_write(collection, state, None),
-                })
+                match cell.as_ref() {
+                    CrdtCell::Local(local) => {
+                        let dirty = self.local_dirty.get(collection);
+                        let needs = !self.local_marked.contains(collection)
+                            || dirty.is_some_and(|d| !d.is_empty());
+                        if !needs {
+                            return None;
+                        }
+                        let row_bytes = dirty.map_or(0, |d| {
+                            local.rows_byte_estimate(d.keys().map(String::as_str))
+                        });
+                        Some(row_bytes.saturating_add(256))
+                    }
+                    CrdtCell::Crdt(state_mutex) => {
+                        let state = state_mutex.lock_or_recover();
+                        let needs = match self.sync_states.get(collection) {
+                            Some(sync) => sync
+                                .try_with_state("plan_durability", |sync_state| {
+                                    self.collection_needs_write(
+                                        collection,
+                                        &state,
+                                        Some(sync_state),
+                                    )
+                                })
+                                .unwrap_or(false),
+                            None => self.collection_needs_write(collection, &state, None),
+                        };
+                        if !needs {
+                            return None;
+                        }
+                        let sync_bytes = self
+                            .sync_states
+                            .get(collection)
+                            .map_or(0, |s| s.estimated_memory_bytes());
+                        Some(state.estimated_memory_bytes().saturating_add(sync_bytes))
+                    }
+                }
             })
-            .fold(0usize, |bytes, (collection, cell)| {
-                let sync_bytes = self
-                    .sync_states
-                    .get(collection)
-                    .map_or(0, |s| s.estimated_memory_bytes());
-                bytes
-                    .saturating_add(cell.estimated_memory_bytes())
-                    .saturating_add(sync_bytes)
-            });
+            .fold(0usize, usize::saturating_add);
         let retirement_bytes = self.retired_deltas.len().saturating_mul(128);
         let estimate = pending_bytes
             .saturating_mul(2)
@@ -234,15 +257,16 @@ impl CrdtEngine {
             if candidates.contains(collection.as_str()) {
                 continue;
             }
-            let sync_cell = self.sync_states.get(collection);
-            let write = match sync_cell {
-                Some(sync) => cell.with_state(|state| {
-                    sync.with_state(|sync_state| {
-                        self.plan_collection_state(collection, state, Some(sync_state))
-                    })
-                })?,
-                None => {
-                    cell.with_state(|state| self.plan_collection_state(collection, state, None))?
+            let write = match cell.as_ref() {
+                CrdtCell::Local(local) => self.plan_local_rows_from_state(collection, local)?,
+                CrdtCell::Crdt(state_mutex) => {
+                    let state = state_mutex.lock_or_recover();
+                    match self.sync_states.get(collection) {
+                        Some(sync) => sync.try_with_state("plan_durability", |sync_state| {
+                            self.plan_collection_state(collection, &state, Some(sync_state))
+                        })??,
+                        None => self.plan_collection_state(collection, &state, None)?,
+                    }
                 }
             };
             if let Some(write) = write {

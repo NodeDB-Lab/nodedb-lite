@@ -14,6 +14,7 @@ use crate::error::LiteError;
 
 use super::live_ids::AffectedRows;
 use super::rollback::{Rollback, run_with_rollback};
+use super::row_write::CrdtUnitWrite;
 use super::types::{CrdtBatchOp, CrdtEngine, CrdtRowOp, CrdtRowWrite, PendingDelta};
 
 impl CrdtEngine {
@@ -29,6 +30,10 @@ impl CrdtEngine {
         fields: &[(&str, LoroValue)],
     ) -> Result<u64, LiteError> {
         self.check_unique_writes(&[(CrdtRowWrite::Upsert, collection, doc_id, fields)])?;
+        if self.local_only {
+            self.apply_local_row_write(collection, doc_id, CrdtUnitWrite::Upsert(fields))?;
+            return Ok(0);
+        }
         let (_, mutation_id) =
             self.with_delta_capture(collection, doc_id, "upsert", Rollback::RowImage, |state| {
                 state
@@ -51,6 +56,10 @@ impl CrdtEngine {
         fields: &[(&str, LoroValue)],
     ) -> Result<u64, LiteError> {
         self.check_unique_writes(&[(CrdtRowWrite::SetFields, collection, doc_id, fields)])?;
+        if self.local_only {
+            self.apply_local_row_write(collection, doc_id, CrdtUnitWrite::SetFields(fields))?;
+            return Ok(0);
+        }
         let (_, mutation_id) = self.with_delta_capture(
             collection,
             doc_id,
@@ -76,6 +85,14 @@ impl CrdtEngine {
         doc_id: &str,
         fields: &[&str],
     ) -> Result<(usize, u64), LiteError> {
+        if self.local_only {
+            let removed = self.apply_local_row_write(
+                collection,
+                doc_id,
+                CrdtUnitWrite::RemoveFields(fields),
+            )?;
+            return Ok((removed, 0));
+        }
         self.with_delta_capture(
             collection,
             doc_id,
@@ -91,6 +108,10 @@ impl CrdtEngine {
 
     /// Delete a document/row.
     pub fn delete(&mut self, collection: &str, doc_id: &str) -> Result<u64, LiteError> {
+        if self.local_only {
+            self.apply_local_row_write(collection, doc_id, CrdtUnitWrite::Delete)?;
+            return Ok(0);
+        }
         let (_, mutation_id) =
             self.with_delta_capture(collection, doc_id, "delete", Rollback::Keep, |state| {
                 state
@@ -98,6 +119,19 @@ impl CrdtEngine {
                     .map_err(|e| LiteError::crdt("CRDT delete", e))
             })?;
         Ok(mutation_id)
+    }
+
+    fn apply_local_row_write(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        write: CrdtUnitWrite<'_>,
+    ) -> Result<usize, LiteError> {
+        let removed = self.local_state_mut(collection, |local| {
+            local.apply_write(collection, doc_id, write)
+        })??;
+        self.sync_indexes(collection, [doc_id])?;
+        Ok(removed)
     }
 
     /// Batch upsert: apply N mutations, emitting one delta per row.
@@ -117,6 +151,10 @@ impl CrdtEngine {
         self.check_unique_writes(&rows)?;
         let mut last_mutation_id = 0;
         for &(collection, doc_id, fields) in ops {
+            if self.local_only {
+                self.apply_local_row_write(collection, doc_id, CrdtUnitWrite::Upsert(fields))?;
+                continue;
+            }
             let (_, mutation_id) = self.with_delta_capture(
                 collection,
                 doc_id,
@@ -145,6 +183,14 @@ impl CrdtEngine {
         self.check_unique_writes(ops)?;
         let mut mutation_ids = Vec::with_capacity(ops.len());
         for &(mode, collection, doc_id, fields) in ops {
+            if self.local_only {
+                let write = match mode {
+                    CrdtRowWrite::Upsert => CrdtUnitWrite::Upsert(fields),
+                    CrdtRowWrite::SetFields => CrdtUnitWrite::SetFields(fields),
+                };
+                self.apply_local_row_write(collection, doc_id, write)?;
+                continue;
+            }
             let (_, mutation_id) = self.with_delta_capture(
                 collection,
                 doc_id,
@@ -170,6 +216,12 @@ impl CrdtEngine {
     pub fn clear_collection(&mut self, collection: &str) -> Result<usize, LiteError> {
         if !self.states.contains_key(collection) {
             return Ok(0);
+        }
+        if self.local_only {
+            let count = self.local_state_mut(collection, |local| local.clear())?;
+            self.reconcile_live_collection(collection)?;
+            self.clear_index_entries(collection);
+            return Ok(count);
         }
         let (count, _) = self.capture_affected(
             collection,

@@ -14,7 +14,6 @@ use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::crdt::CrdtEngine;
-use crate::engine::crdt::engine::local_resync::next_lamport;
 use crate::engine::crdt::engine::local_rows::{
     StoredNode, collection_from_lamport_key, collection_from_marker, decode_node, encode_node,
     local_collection_key, local_collection_prefix, local_lamport_key, local_lamport_prefix,
@@ -198,13 +197,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let Some(cell) = crdt.state(&collection) else {
                 continue;
             };
-            let (stored, floor) = cell.with_state(|state| -> NodeDbResult<_> {
-                let stored =
-                    CrdtEngine::stored_rows(&collection, state).map_err(NodeDbError::from)?;
-                // Documents rebuilt for sync later author above this floor.
-                let floor = next_lamport(&collection, state).map_err(NodeDbError::from)?;
-                Ok((stored, floor))
-            })?;
+            let (stored, floor) = cell
+                .extract_rows_and_lamport(&collection)
+                .map_err(NodeDbError::from)?;
             ops.push(WriteOp::Put {
                 ns: Namespace::LoroState,
                 key: local_lamport_key(&collection),

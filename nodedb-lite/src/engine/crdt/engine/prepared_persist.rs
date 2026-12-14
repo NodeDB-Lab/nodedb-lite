@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::bound::PublishedCrdtLease;
 use super::cell::CrdtCell;
 use super::checkpoint::CrdtWrite;
-use super::prepared::PreparedCrdtUnit;
+use super::prepared::{PreparedBacking, PreparedCrdtUnit};
 use super::types::CrdtEngine;
 use crate::error::LiteError;
 use crate::storage::publish_notes::PublishNotes;
@@ -18,7 +18,6 @@ pub struct PreparedCrdtCommit {
     unit: PreparedCrdtUnit,
     state_write: Option<CrdtWrite>,
     new_revisions: Vec<(u64, u64)>,
-    live_id_bytes: usize,
 }
 
 impl PreparedCrdtCommit {
@@ -42,23 +41,34 @@ impl CrdtEngine {
     ) -> Result<PreparedCrdtCommit, LiteError> {
         self.check_unit_owner(&unit)?;
         unit.check_valid()?;
-        let state_write = if self.local_only {
-            self.plan_collection_rows(
-                &unit.collection,
-                &unit.state,
-                unit.rows.keys().map(String::as_str),
-            )?
-        } else {
-            match unit.sync_state.as_ref() {
-                Some(sync) => {
-                    self.plan_collection_state(&unit.collection, &unit.state, Some(sync))?
+        let state_write = match &unit.backing {
+            PreparedBacking::Local(local) => {
+                self.plan_local_prepared_rows(&unit.collection, local)?
+            }
+            PreparedBacking::Crdt {
+                state, sync_state, ..
+            } => {
+                if self.local_only {
+                    self.plan_collection_rows(
+                        &unit.collection,
+                        state,
+                        unit.rows.keys().map(String::as_str),
+                    )?
+                } else {
+                    match sync_state.as_ref() {
+                        Some(sync) => {
+                            self.plan_collection_state(&unit.collection, state, Some(sync))?
+                        }
+                        None => match self.sync_states.get(&unit.collection) {
+                            Some(sync_cell) => {
+                                sync_cell.try_with_state("plan_persistence", |sync| {
+                                    self.plan_collection_state(&unit.collection, state, Some(sync))
+                                })??
+                            }
+                            None => self.plan_collection_state(&unit.collection, state, None)?,
+                        },
+                    }
                 }
-                None => match self.sync_states.get(&unit.collection) {
-                    Some(sync_cell) => sync_cell.with_state(|sync| {
-                        self.plan_collection_state(&unit.collection, &unit.state, Some(sync))
-                    })?,
-                    None => self.plan_collection_state(&unit.collection, &unit.state, None)?,
-                },
             }
         };
         if let Some(write) = &state_write {
@@ -71,25 +81,10 @@ impl CrdtEngine {
                 new_revisions.push((delta.mutation_id, self.delta_revision));
             }
         }
-        let live_id_bytes = if unit.live_ids.is_empty() {
-            0
-        } else {
-            unit.live_ids.iter().fold(
-                unit.collection
-                    .capacity()
-                    .saturating_add(super::live_ids::TREE_ENTRY_BYTES),
-                |bytes, id| {
-                    bytes
-                        .saturating_add(id.capacity())
-                        .saturating_add(super::live_ids::TREE_ENTRY_BYTES)
-                },
-            )
-        };
         Ok(PreparedCrdtCommit {
             unit,
             state_write,
             new_revisions,
-            live_id_bytes,
         })
     }
 
@@ -114,59 +109,52 @@ impl CrdtEngine {
             unit,
             state_write,
             new_revisions,
-            live_id_bytes,
         } = commit;
         let PreparedCrdtUnit {
             collection,
-            state,
-            sync_state,
+            backing,
             lease,
             memory,
             reservations,
             rows,
             touched_at,
             pending,
-            live_ids,
+            live_id_changes,
             sync,
             valid: _,
-            fresh_ops,
         } = unit;
         notes.defer_drop((memory, reservations, rows, touched_at));
-        notes.defer_drop(
-            self.states
-                .insert(collection.clone(), Arc::new(CrdtCell::new(state))),
-        );
-        if let Some(sync_state) = sync_state {
-            notes.defer_drop(
-                self.sync_states
-                    .insert(collection.clone(), Arc::new(CrdtCell::new(sync_state))),
-            );
+        match backing {
+            PreparedBacking::Local(local) => {
+                let next_local = local.materialize();
+                notes.defer_drop(self.states.insert(
+                    collection.clone(),
+                    Arc::new(CrdtCell::new_local(next_local)),
+                ));
+                notes.defer_drop(self.sync_states.remove(&collection));
+                self.local_rebuilt_ops.remove(&collection);
+            }
+            PreparedBacking::Crdt {
+                state,
+                sync_state,
+                fresh_ops,
+            } => {
+                notes.defer_drop(
+                    self.states
+                        .insert(collection.clone(), Arc::new(CrdtCell::new(state))),
+                );
+                if let Some(sync_state) = sync_state {
+                    notes.defer_drop(
+                        self.sync_states
+                            .insert(collection.clone(), Arc::new(CrdtCell::new(sync_state))),
+                    );
+                }
+                if let Some(ops) = fresh_ops {
+                    self.local_rebuilt_ops.insert(collection.clone(), ops);
+                }
+            }
         }
-        if let Some(ops) = fresh_ops {
-            self.local_rebuilt_ops.insert(collection.clone(), ops);
-        }
-        let old_bytes = self.live_ids.get(&collection).map_or(0, |ids| {
-            ids.iter().fold(
-                collection
-                    .capacity()
-                    .saturating_add(super::live_ids::TREE_ENTRY_BYTES),
-                |bytes, id| {
-                    bytes
-                        .saturating_add(id.capacity())
-                        .saturating_add(super::live_ids::TREE_ENTRY_BYTES)
-                },
-            )
-        });
-        self.live_id_bytes = self
-            .live_id_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(live_id_bytes);
-        let replaced_ids = if live_ids.is_empty() {
-            self.live_ids.remove(&collection)
-        } else {
-            self.live_ids.insert(collection, live_ids)
-        };
-        notes.defer_drop(replaced_ids);
+        self.apply_live_id_changes(&collection, live_id_changes);
         if sync {
             self.pending_max_mutation_id = new_revisions
                 .iter()

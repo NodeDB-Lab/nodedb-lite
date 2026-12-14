@@ -28,8 +28,10 @@ mod list_ops;
 mod live_ids;
 mod local_only;
 mod local_plan;
+mod local_prepared;
 pub(crate) mod local_resync;
 pub(crate) mod local_rows;
+mod local_store;
 mod maintenance;
 #[cfg(test)]
 mod mutate;

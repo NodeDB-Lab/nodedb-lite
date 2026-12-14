@@ -52,6 +52,7 @@ impl CrdtEngine {
         let mut pending = Vec::new();
         let mut live_ids = std::collections::BTreeMap::new();
         let mut live_id_bytes = 0usize;
+        let mut live_id_collection_bytes = std::collections::HashMap::new();
         let mut next_mutation_id = self.next_mutation_id.load(Ordering::Relaxed);
         // The re-pushed delta of a row carries the interval its latest queued
         // write named. The queue is in write order, so a later entry wins.
@@ -67,6 +68,26 @@ impl CrdtEngine {
             .collect();
 
         for (collection, state) in &self.states {
+            if let Some(local) = state.local() {
+                let ids: std::collections::BTreeSet<String> = local.row_ids().into_iter().collect();
+                if !ids.is_empty() {
+                    let key = collection.clone();
+                    let coll_bytes = ids.iter().fold(
+                        key.capacity()
+                            .saturating_add(super::live_ids::TREE_ENTRY_BYTES),
+                        |bytes, id| {
+                            bytes
+                                .saturating_add(id.capacity())
+                                .saturating_add(super::live_ids::TREE_ENTRY_BYTES)
+                        },
+                    );
+                    live_id_bytes = live_id_bytes.saturating_add(coll_bytes);
+                    live_id_collection_bytes.insert(collection.clone(), coll_bytes);
+                    live_ids.insert(key, ids);
+                }
+                rotated.insert(collection.clone(), Arc::clone(state));
+                continue;
+            }
             let sync_peer = Self::collection_peer_id(new_peer_id, collection);
             let local_peer = if self.local_only {
                 sync_peer
@@ -172,9 +193,8 @@ impl CrdtEngine {
                 .collect();
             if !ids.is_empty() {
                 let key = collection.clone();
-                live_id_bytes = ids.iter().fold(
-                    live_id_bytes
-                        .saturating_add(key.capacity())
+                let coll_bytes = ids.iter().fold(
+                    key.capacity()
                         .saturating_add(super::live_ids::TREE_ENTRY_BYTES),
                     |bytes, id| {
                         bytes
@@ -182,6 +202,8 @@ impl CrdtEngine {
                             .saturating_add(super::live_ids::TREE_ENTRY_BYTES)
                     },
                 );
+                live_id_bytes = live_id_bytes.saturating_add(coll_bytes);
+                live_id_collection_bytes.insert(collection.clone(), coll_bytes);
                 live_ids.insert(key, ids);
             }
             rotated.insert(collection.clone(), Arc::new(CrdtCell::new(view_state)));
@@ -194,6 +216,7 @@ impl CrdtEngine {
         self.sync_states = rotated_sync;
         self.live_ids = live_ids;
         self.live_id_bytes = live_id_bytes;
+        self.live_id_collection_bytes = live_id_collection_bytes;
         self.clear_pending_deltas();
         for delta in &pending {
             self.mark_delta_unpersisted(delta.mutation_id);

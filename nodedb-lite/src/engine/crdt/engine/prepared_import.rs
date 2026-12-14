@@ -8,7 +8,8 @@ use nodedb_mem::ScopedMemory;
 use crate::error::LiteError;
 
 use super::lifecycle::warn_if_fully_trimmed;
-use super::prepared::PreparedCrdtUnit;
+use super::local_rows::{RowShape, build_state, flat_row, nested_row, structural_copy};
+use super::prepared::{PreparedBacking, PreparedCrdtUnit};
 use super::types::CrdtEngine;
 
 impl CrdtEngine {
@@ -69,27 +70,73 @@ impl CrdtEngine {
                 .saturating_add(512),
         )?;
         unit.valid = false;
-        if matches!(kind, ImportKind::Remote) && !self.local_only {
-            let sync_state = match self.sync_states.get(collection) {
-                Some(cell) => cell
-                    .fork_for_write()
-                    .map_err(|error| LiteError::crdt("native sync remote fork", error))?,
-                None => CrdtState::new(Self::collection_peer_id(self.peer_id, collection))
-                    .map_err(|error| LiteError::crdt("native sync remote fork", error))?,
-            };
-            let sync_tracked = kind.import(&sync_state, collection, data);
-            let _ = sync_tracked.outcome.map_err(|error| {
-                LiteError::crdt(&format!("{} import for '{collection}'", kind.name()), error)
-            })?;
-            unit.sync_state = Some(sync_state);
-        }
-        let tracked = kind.import(&unit.state, collection, data);
-        let admission = tracked.outcome.map_err(|error| {
-            LiteError::crdt(&format!("{} import for '{collection}'", kind.name()), error)
-        })?;
-        warn_if_fully_trimmed(collection, kind.name(), &admission);
-        for id in tracked.changed_rows {
-            unit.track_row(id)?;
+        let peer_id = Self::collection_peer_id(self.peer_id, collection);
+        let changed_local = match &mut unit.backing {
+            PreparedBacking::Crdt {
+                state, sync_state, ..
+            } => {
+                if matches!(kind, ImportKind::Remote) && !self.local_only {
+                    let next_sync = match self.sync_states.get(collection) {
+                        Some(cell) => cell
+                            .fork_for_write()
+                            .map_err(|error| LiteError::crdt("native sync remote fork", error))?,
+                        None => CrdtState::new(peer_id)
+                            .map_err(|error| LiteError::crdt("native sync remote fork", error))?,
+                    };
+                    let sync_tracked = kind.import(&next_sync, collection, data);
+                    let _ = sync_tracked.outcome.map_err(|error| {
+                        LiteError::crdt(
+                            &format!("{} import for '{collection}'", kind.name()),
+                            error,
+                        )
+                    })?;
+                    *sync_state = Some(next_sync);
+                }
+                let tracked = kind.import(state, collection, data);
+                let admission = tracked.outcome.map_err(|error| {
+                    LiteError::crdt(&format!("{} import for '{collection}'", kind.name()), error)
+                })?;
+                warn_if_fully_trimmed(collection, kind.name(), &admission);
+                Some((tracked.changed_rows, None))
+            }
+            PreparedBacking::Local(local) => {
+                let temp = build_state(peer_id, collection, &local.base.stored_rows())?;
+                let tracked = kind.import(&temp, collection, data);
+                let admission = tracked.outcome.map_err(|error| {
+                    LiteError::crdt(&format!("{} import for '{collection}'", kind.name()), error)
+                })?;
+                warn_if_fully_trimmed(collection, kind.name(), &admission);
+                let mut copy = None;
+                let mut staged_rows = Vec::with_capacity(tracked.changed_rows.len());
+                for id in tracked.changed_rows {
+                    let node = match flat_row(&temp, collection, &id)? {
+                        RowShape::Absent => None,
+                        RowShape::Flat(node) => Some(node),
+                        RowShape::Nested => {
+                            let doc = match copy.take() {
+                                Some(doc) => doc,
+                                None => structural_copy(collection, &temp)?,
+                            };
+                            let node = nested_row(&doc, collection, &id)?;
+                            copy = Some(doc);
+                            node
+                        }
+                    };
+                    let deep = local.stage_node(id.clone(), node)?;
+                    staged_rows.push((id, deep));
+                }
+                Some((Default::default(), Some(staged_rows)))
+            }
+        };
+        if let Some((changed_rows, staged_rows)) = changed_local {
+            for id in changed_rows {
+                unit.track_row(id)?;
+            }
+            if let Some(staged_rows) = staged_rows {
+                for (id, deep) in staged_rows {
+                    unit.record_touched_row(id, deep)?;
+                }
+            }
         }
         unit.valid = true;
         Ok(unit)

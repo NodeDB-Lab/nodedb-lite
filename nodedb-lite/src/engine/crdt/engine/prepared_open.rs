@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::error::LiteError;
 
 use super::cell::CrdtCell;
-use super::prepared::PreparedCrdtUnit;
+use super::prepared::{PreparedBacking, PreparedCrdtUnit};
 use super::types::CrdtEngine;
 
 impl CrdtEngine {
@@ -26,25 +26,38 @@ impl CrdtEngine {
         unit.check_valid()?;
         let PreparedCrdtUnit {
             collection,
-            state,
-            sync_state,
+            backing,
             rows,
             pending,
             sync,
-            fresh_ops,
             lease,
             ..
         } = unit;
-        self.states
-            .insert(collection.clone(), Arc::new(CrdtCell::new(state)));
-        if let Some(sync_state) = sync_state {
-            self.sync_states
-                .insert(collection.clone(), Arc::new(CrdtCell::new(sync_state)));
+        match backing {
+            PreparedBacking::Local(local) => {
+                let next_local = local.materialize();
+                self.states.insert(
+                    collection.clone(),
+                    Arc::new(CrdtCell::new_local(next_local)),
+                );
+            }
+            PreparedBacking::Crdt {
+                state,
+                sync_state,
+                fresh_ops,
+            } => {
+                self.states
+                    .insert(collection.clone(), Arc::new(CrdtCell::new(state)));
+                if let Some(sync_state) = sync_state {
+                    self.sync_states
+                        .insert(collection.clone(), Arc::new(CrdtCell::new(sync_state)));
+                }
+                if let Some(ops) = fresh_ops {
+                    self.local_rebuilt_ops.insert(collection.clone(), ops);
+                }
+            }
         }
         self.sync_published();
-        if let Some(ops) = fresh_ops {
-            self.local_rebuilt_ops.insert(collection.clone(), ops);
-        }
         if sync {
             for delta in pending {
                 let mutation_id = delta.mutation_id;
