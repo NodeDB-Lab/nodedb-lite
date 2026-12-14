@@ -7,6 +7,21 @@ NodeDB Lite uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.2.1] - 2026-12-14
+
+Sync TLS/auth lifecycle, CRDT state isolation, and local-only write scaling release.
+
+### Added
+
+- **Sync TLS & auth lifecycle:** `wss://` rustls TLS transport, persisted JWT credentials with `push_paused_for_auth` pause/resume on `AuthExpired`, `NodeDbLite` sync handle & shape APIs, and C FFI / JNI / Kotlin sync bindings.
+
+### Fixed
+
+- **CRDT sync isolation:** isolated `sync_states` authoring `LoroDoc` from local `ShapeSnapshot` view imports to eliminate `DeltaAck::Gap` loops after reconnect, and restricted sync push pause to auth-expiry errors rather than per-operation RLS rejections.
+- **Local-only write scaling:** replaced whole-collection `LoroDoc` forks on `sync_enabled: false` collections with copy-on-write `imbl::OrdMap` snapshots and `O(K)` incremental `live_ids` updates, eliminating quadratic write slowdown on large local stores.
+
+---
+
 ## [0.2.0] - 2026-12-12
 
 Built on NodeDB 0.7.0 crates and `pagedb 0.2.0`. Adds SQL transactions with savepoints, snapshot reads, open modes, secure deletion, parallel graph edges, and memory-resilient full-text search.
@@ -42,5 +57,6 @@ First release. Embedded NodeDB for Linux, macOS, Windows, Android and the browse
 
 ---
 
+[0.2.1]: https://github.com/NodeDB-Lab/nodedb-lite/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/NodeDB-Lab/nodedb-lite/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NodeDB-Lab/nodedb-lite/releases/tag/v0.1.0

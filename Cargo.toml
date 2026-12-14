@@ -4,7 +4,7 @@ exclude = [".ci-sources"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -14,7 +14,7 @@ homepage = "https://nodedb.dev"
 
 [workspace.dependencies]
 # Internal
-nodedb-lite = { path = "nodedb-lite", version = "0.2.0", default-features = false }
+nodedb-lite = { path = "nodedb-lite", version = "0.2.1", default-features = false }
 nodedb-types = { version = "0.7" }
 nodedb-client = { version = "0.7" }
 nodedb-codec = { version = "0.7" }
