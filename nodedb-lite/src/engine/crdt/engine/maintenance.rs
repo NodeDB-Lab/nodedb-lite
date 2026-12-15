@@ -84,12 +84,9 @@ impl CrdtEngine {
         let sync_bytes: usize = self.sync_states.values().fold(0usize, |bytes, state| {
             bytes.saturating_add(state.estimated_memory_bytes())
         });
-        let delta_bytes: usize = self.pending_deltas.iter().fold(0usize, |bytes, delta| {
-            bytes.saturating_add(delta.delta_bytes.len())
-        });
         state_bytes
             .saturating_add(sync_bytes)
-            .saturating_add(delta_bytes)
+            .saturating_add(self.pending_delta_bytes)
             .saturating_add(self.live_id_bytes)
             .saturating_add(self.retired_deltas.capacity().saturating_mul(32))
     }
@@ -148,5 +145,67 @@ mod tests {
 
         let after = engine.estimated_memory_bytes();
         assert!(after > before);
+    }
+
+    #[test]
+    fn pending_delta_bytes_matches_queue_sum_across_mutations_and_retirements() {
+        let mut engine = CrdtEngine::new(1).unwrap();
+        let exact_sum = |eng: &CrdtEngine| -> usize {
+            eng.pending_deltas()
+                .iter()
+                .fold(0usize, |acc, d| acc.saturating_add(d.delta_bytes.len()))
+        };
+
+        let mid1 = engine
+            .upsert("alpha", "a1", &[("x", LoroValue::I64(1))])
+            .unwrap();
+        let mid2 = engine
+            .upsert("alpha", "a2", &[("x", LoroValue::I64(2))])
+            .unwrap();
+        let mid3 = engine
+            .upsert("beta", "b1", &[("y", LoroValue::String("hello".into()))])
+            .unwrap();
+        assert_eq!(engine.pending_delta_bytes, exact_sum(&engine));
+        assert!(engine.pending_delta_bytes > 0);
+
+        engine.acknowledge(mid1);
+        assert_eq!(engine.pending_delta_bytes, exact_sum(&engine));
+
+        engine.drop_pending(mid2);
+        assert_eq!(engine.pending_delta_bytes, exact_sum(&engine));
+
+        let mid4 = engine
+            .upsert("alpha", "a3", &[("x", LoroValue::I64(4))])
+            .unwrap();
+        assert_eq!(engine.pending_delta_bytes, exact_sum(&engine));
+
+        let serialized = engine.serialize_pending_deltas().unwrap();
+        let _ = (mid3, mid4);
+
+        engine.forget_collection("alpha").unwrap();
+        assert_eq!(engine.pending_delta_bytes, exact_sum(&engine));
+
+        engine.clear_pending_deltas();
+        assert_eq!(engine.pending_delta_bytes, 0);
+
+        let mut restored = CrdtEngine::new(2).unwrap();
+        restored.restore_pending_deltas(&serialized).unwrap();
+        assert_eq!(restored.pending_delta_bytes, exact_sum(&restored));
+
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = restored
+            .pending_deltas()
+            .iter()
+            .map(|d| {
+                (
+                    CrdtEngine::delta_storage_key(d.mutation_id),
+                    CrdtEngine::serialize_delta(d).unwrap(),
+                )
+            })
+            .collect();
+        let mut restored_inc = CrdtEngine::new(3).unwrap();
+        restored_inc
+            .restore_pending_deltas_incremental(&entries, false)
+            .unwrap();
+        assert_eq!(restored_inc.pending_delta_bytes, exact_sum(&restored_inc));
     }
 }

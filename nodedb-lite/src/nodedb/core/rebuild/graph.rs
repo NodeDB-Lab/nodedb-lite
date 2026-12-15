@@ -194,6 +194,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let new_cols: Vec<String> = rebuilt.keys().cloned().collect();
             let old_map = std::mem::replace(&mut *csr_map, rebuilt);
             let old_pub = publish_csr_map(&self.csr_published, &csr_map);
+            self.csr_state.lock_or_recover().replace_all(&csr_map);
             (old_map, old_pub, old_cols, new_cols)
         };
         drop(old_map);

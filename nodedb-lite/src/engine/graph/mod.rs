@@ -12,6 +12,7 @@ pub(crate) mod properties;
 pub(crate) mod published;
 #[cfg(test)]
 mod snapshot_tests;
+pub(crate) mod tracker;
 
 pub use nodedb_graph::csr as index;
 pub use nodedb_graph::traversal;

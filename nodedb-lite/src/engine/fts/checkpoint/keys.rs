@@ -64,6 +64,10 @@ pub(crate) fn meta_key(key: &FtsIndexKey, subkey: &str) -> NodeDbResult<Vec<u8>>
     Ok(out)
 }
 
+pub(crate) fn posting_prefix(key: &FtsIndexKey) -> NodeDbResult<Vec<u8>> {
+    record(0x12, key)
+}
+
 pub(crate) fn posting_key(key: &FtsIndexKey, term: &str) -> NodeDbResult<Vec<u8>> {
     let mut out = record(0x12, key)?;
     component(&mut out, term)?;

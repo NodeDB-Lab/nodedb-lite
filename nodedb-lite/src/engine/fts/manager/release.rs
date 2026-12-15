@@ -44,6 +44,7 @@ impl FtsCollectionManager {
         if !released.is_empty() {
             self.origin_surrogate_to_doc_id
                 .retain(|_, id| !released.contains(id));
+            self.mark_surrogates_dirty();
         }
         Ok(())
     }

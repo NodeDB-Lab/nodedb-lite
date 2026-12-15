@@ -46,6 +46,9 @@ impl CrdtEngine {
         for delta in &deltas {
             self.mark_delta_unpersisted(delta.mutation_id);
         }
+        self.pending_delta_bytes = deltas.iter().fold(0usize, |bytes, delta| {
+            bytes.saturating_add(delta.delta_bytes.len())
+        });
         self.pending_deltas = deltas;
         Ok(())
     }
@@ -108,7 +111,11 @@ impl CrdtEngine {
         // Every one of these was just read from its own key, so the stored
         // form matches by construction.
         self.unpersisted_deltas.clear();
+        self.pending_delta_bytes = deltas.iter().fold(0usize, |bytes, delta| {
+            bytes.saturating_add(delta.delta_bytes.len())
+        });
         self.pending_deltas = deltas;
+        self.delta_storage_reconciled = true;
         Ok(())
     }
 

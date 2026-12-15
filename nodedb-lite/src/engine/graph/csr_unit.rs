@@ -10,9 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nodedb_graph::{GraphError, MAX_EDGE_LABELS, MAX_NODES_PER_CSR};
+#[cfg(test)]
 use nodedb_mem::ScopedMemory;
 
 use crate::engine::graph::index::CsrIndex;
+#[cfg(test)]
 use crate::engine::graph::published::cow_csr_mut_replaced;
 use crate::error::LiteError;
 
@@ -67,6 +69,7 @@ impl StagedPass {
     /// CoW when pinned and queuing any replaced shared `Arc` into `deferred`.
     /// An add pass creates that CSR when absent; a remove pass on an absent
     /// CSR changes nothing.
+    #[cfg(test)]
     pub(crate) fn apply_to(
         &self,
         map: &mut HashMap<String, Arc<CsrIndex>>,

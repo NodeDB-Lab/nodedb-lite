@@ -161,6 +161,7 @@ pub(crate) fn mark_graph_changed<S: StorageEngine>(state: &VectorState<S>, key: 
             .graph_revisions
             .lock_or_recover()
             .insert(key.clone(), config.stamp());
+        state.mark_key_mutated(key);
     }
 }
 

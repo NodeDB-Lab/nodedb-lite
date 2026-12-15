@@ -47,7 +47,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<Vec<EdgeId>> {
         let edge_ids =
             insert_edges(self.edge_unit_handles(), statement, &[(collection, edges)]).await?;
-        self.update_memory_stats();
+        self.update_memory_stats_for(&[nodedb_mem::EngineId::Graph, nodedb_mem::EngineId::Crdt]);
         Ok(edge_ids)
     }
 }
@@ -142,6 +142,7 @@ async fn insert_edges_admitted<S: StorageEngine>(
     let mut steps = PendingPasses::new(
         handles.csr.clone(),
         handles.csr_published.clone(),
+        handles.csr_state.clone(),
         handles.admission.clone(),
         gates,
         handles.graph_memory(),

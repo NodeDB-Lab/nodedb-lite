@@ -36,7 +36,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<u64> {
         let live =
             delete_edges(self.edge_unit_handles(), statement, &[(collection, edges)]).await?;
-        self.update_memory_stats();
+        self.update_memory_stats_for(&[nodedb_mem::EngineId::Graph, nodedb_mem::EngineId::Crdt]);
         Ok(live)
     }
 }
@@ -112,6 +112,7 @@ async fn delete_edges_admitted<S: StorageEngine>(
     let mut steps = PendingPasses::new(
         handles.csr.clone(),
         handles.csr_published.clone(),
+        handles.csr_state.clone(),
         handles.admission.clone(),
         gates,
         handles.graph_memory(),

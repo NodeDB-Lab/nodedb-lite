@@ -4,5 +4,8 @@
 
 pub(crate) mod execute;
 mod indexes;
+mod phase1;
+mod phase2;
+mod phase3;
 mod segments;
 mod versions;

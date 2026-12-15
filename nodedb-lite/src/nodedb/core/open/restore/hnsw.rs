@@ -26,14 +26,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
         VectorIdMap,
         VectorSpans,
         HashMap<VectorIndexKey, StoredVectorConfig>,
+        HashMap<VectorIndexKey, crate::engine::vector::checkpoint::GraphStamp>,
+        bool,
     )> {
         let configs =
             crate::engine::vector::durable::validate::read_configs(storage.as_ref()).await?;
-        validate_global_metadata(storage.as_ref()).await?;
+        let has_global_meta = validate_global_metadata(storage.as_ref()).await?;
         let mut indices = HashMap::new();
         let mut ids = VectorIdMap::new();
         let mut spans = VectorSpans::default();
         let mut restored_configs = HashMap::with_capacity(configs.len());
+        let mut flushed_stamps = HashMap::new();
+        let mut any_rebuilt = false;
         for (key, config) in configs {
             match crate::engine::vector::load::restore_index(
                 storage.as_ref(),
@@ -46,6 +50,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 Some(loaded) => {
                     ids.replace_index(&key, loaded.ids);
                     spans.replace_index(&key, loaded.spans);
+                    if loaded.from_checkpoint {
+                        flushed_stamps.insert(key.clone(), loaded.config.stamp());
+                    } else {
+                        any_rebuilt = true;
+                    }
                     restored_configs.insert(key.clone(), loaded.config);
                     indices.insert(key, loaded.index);
                 }
@@ -54,11 +63,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
         }
-        Ok((indices, ids, spans, restored_configs))
+        let metadata_dirty = any_rebuilt || (!indices.is_empty() && !has_global_meta);
+        Ok((
+            indices,
+            ids,
+            spans,
+            restored_configs,
+            flushed_stamps,
+            metadata_dirty,
+        ))
     }
 }
 
-async fn validate_global_metadata<S: StorageEngine>(storage: &S) -> NodeDbResult<()> {
+async fn validate_global_metadata<S: StorageEngine>(storage: &S) -> NodeDbResult<bool> {
+    let mut present = true;
     if let Some(bytes) = storage.get(Namespace::Meta, META_HNSW_COLLECTIONS).await? {
         let keys: Vec<VectorIndexKey> = decode_saved(META_HNSW_COLLECTIONS, &bytes)?;
         let mut seen = HashSet::new();
@@ -70,6 +88,8 @@ async fn validate_global_metadata<S: StorageEngine>(storage: &S) -> NodeDbResult
                 );
             }
         }
+    } else {
+        present = false;
     }
     if let Some(envelope) = storage.get(Namespace::Vector, b"hnsw_id_map").await? {
         let bytes = crate::storage::checksum::unwrap(&envelope)
@@ -85,6 +105,8 @@ async fn validate_global_metadata<S: StorageEngine>(storage: &S) -> NodeDbResult
                 );
             }
         }
+    } else {
+        present = false;
     }
     if let Some(envelope) = storage.get(Namespace::Vector, VECTOR_SPANS_KEY).await? {
         let bytes = crate::storage::checksum::unwrap(&envelope)
@@ -107,6 +129,8 @@ async fn validate_global_metadata<S: StorageEngine>(storage: &S) -> NodeDbResult
                 }
             }
         }
+    } else {
+        present = false;
     }
-    Ok(())
+    Ok(present)
 }

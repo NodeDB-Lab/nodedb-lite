@@ -20,6 +20,8 @@ use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::CsrIndex;
 use super::published::{CsrMap, CsrPublished, cow_csr_mut_replaced, with_csr_write};
+use super::tracker::CsrTrackerHandle;
+use crate::nodedb::LockExt;
 
 /// The writes that remove every node label source row of `collection`, with
 /// the incomplete CSR checkpoint state when there is one.
@@ -44,6 +46,7 @@ pub(crate) async fn collection_deletes<S: StorageEngine>(
 pub(crate) struct ClearLabels {
     csr: CsrMap,
     csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+    csr_state: CsrTrackerHandle,
     snapshots: Arc<SnapshotCore>,
     memory: ScopedMemory,
     collection: String,
@@ -53,6 +56,7 @@ impl ClearLabels {
     pub(crate) fn new(
         csr: CsrMap,
         csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+        csr_state: CsrTrackerHandle,
         snapshots: Arc<SnapshotCore>,
         memory: ScopedMemory,
         collection: &str,
@@ -60,6 +64,7 @@ impl ClearLabels {
         Self {
             csr,
             csr_published,
+            csr_state,
             snapshots,
             memory,
             collection: collection.to_owned(),
@@ -86,6 +91,9 @@ impl PreparedSourcePublication for ClearLabels {
                             deferred.push(old);
                         }
                         remove_all(csr);
+                        self.csr_state
+                            .lock_or_recover()
+                            .mark_dirty_unchanged_bytes(&self.collection);
                         true
                     }
                     Err(error) => {
@@ -114,6 +122,7 @@ impl PreparedSourcePublication for ClearLabels {
 pub(crate) struct DropCsr {
     csr: CsrMap,
     csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+    csr_state: CsrTrackerHandle,
     snapshots: Arc<SnapshotCore>,
     collection: String,
 }
@@ -122,12 +131,14 @@ impl DropCsr {
     pub(crate) fn new(
         csr: CsrMap,
         csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+        csr_state: CsrTrackerHandle,
         snapshots: Arc<SnapshotCore>,
         collection: &str,
     ) -> Self {
         Self {
             csr,
             csr_published,
+            csr_state,
             snapshots,
             collection: collection.to_owned(),
         }
@@ -147,6 +158,9 @@ impl PreparedSourcePublication for DropCsr {
             |map, deferred| {
                 if let Some(old) = map.remove(&self.collection) {
                     deferred.push(old);
+                    self.csr_state
+                        .lock_or_recover()
+                        .record_dropped(&self.collection);
                     true
                 } else {
                     false

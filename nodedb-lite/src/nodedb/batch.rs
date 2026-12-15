@@ -163,6 +163,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     }
                     compacted.push(name.clone());
                 }
+                self.csr_state
+                    .lock_or_recover()
+                    .record_compacted(csr_map, &compacted);
                 (compacted, None)
             },
         );
@@ -243,6 +246,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     prepared.ops.push(op);
                 }
             }
+            let key_ep = self.vector_state.key_epoch(&key);
+            let stamp = prepared.stamp.clone();
             self.storage.batch_write(&prepared.ops).await?;
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(segments) = segment_store {
@@ -260,6 +265,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     )));
                 }
                 prepared.publish(&self.vector_state, &key);
+                self.vector_state
+                    .record_flushed_if_epoch(&key, stamp, key_ep);
                 if let Some(index) = indices.get(&key) {
                     crate::engine::vector::compact::record_eviction(
                         &self.vector_state,

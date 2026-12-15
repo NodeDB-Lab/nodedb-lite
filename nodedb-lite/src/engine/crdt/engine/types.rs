@@ -135,6 +135,10 @@ pub struct CrdtEngine {
     /// Unsent deltas accumulated since last sync ACK.
     /// Each entry: `(mutation_id, collection, doc_id, delta_bytes)`.
     pub(in crate::engine::crdt) pending_deltas: Vec<PendingDelta>,
+    /// Cached sum of `delta_bytes.len()` across `pending_deltas` for O(1) memory reporting.
+    pub(super) pending_delta_bytes: usize,
+    /// Whether `Namespace::Crdt` `delta:` keys on disk have been reconciled against `pending_deltas`.
+    pub(crate) delta_storage_reconciled: bool,
     /// Per-collection version: highest mutation_id that's been ACK'd by Origin.
     pub(super) acked_versions: HashMap<String, u64>,
     /// Conflict resolution policies per collection.

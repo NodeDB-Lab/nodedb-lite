@@ -156,6 +156,12 @@ pub struct FtsCollectionManager {
     ///
     /// The collection's replacement releases each one no index holds.
     pub(super) orphaned: HashMap<String, HashSet<u32>>,
+    pub(super) dirty_indexes: HashSet<FtsIndexKey>,
+    pub(super) removed_indexes: HashSet<FtsIndexKey>,
+    pub(super) surrogates_dirty: bool,
+    pub(super) catalog_dirty: bool,
+    pub(super) epoch: u64,
+    pub(super) needs_complete: bool,
 }
 
 impl FtsCollectionManager {
@@ -179,6 +185,12 @@ impl FtsCollectionManager {
             staged: Vec::new(),
             reserved: HashMap::new(),
             orphaned: HashMap::new(),
+            dirty_indexes: HashSet::new(),
+            removed_indexes: HashSet::new(),
+            surrogates_dirty: false,
+            catalog_dirty: false,
+            epoch: 0,
+            needs_complete: false,
         }
     }
 
@@ -206,6 +218,7 @@ impl FtsCollectionManager {
         })?;
         self.id_to_surrogate.insert(doc_id.to_owned(), s);
         self.surrogate_to_id.insert(s, doc_id.to_owned());
+        self.mark_surrogates_dirty();
         Ok(Surrogate(s))
     }
 
@@ -326,10 +339,19 @@ impl FtsCollectionManager {
             candidates.extend(reserved);
         }
         self.stale.remove(collection);
+        let removed_keys: Vec<_> = self
+            .indices
+            .keys()
+            .filter(|key| key_of_collection(key, collection))
+            .cloned()
+            .collect();
         self.indices
             .retain(|key, _| !key_of_collection(key, collection));
         self.retained
             .retain(|key, _| !key_of_collection(key, collection));
+        for key in removed_keys {
+            self.mark_index_removed(key);
+        }
         self.suspended.insert(collection.to_owned(), reason.into());
         self.release_unheld(candidates)
     }
@@ -363,6 +385,7 @@ impl FtsCollectionManager {
 
     /// Borrow the index map, surrogate map, and next-surrogate counter for
     /// serialization.  Called by `checkpoint::serialize_fts`.
+    #[cfg(test)]
     pub(crate) fn checkpoint_data(
         &self,
     ) -> (
@@ -398,6 +421,7 @@ impl FtsCollectionManager {
         self.next_surrogate = next_surrogate;
         self.stale.clear();
         self.suspended.clear();
+        self.clear_dirty_after_restore();
         // origin_surrogate_to_doc_id is not persisted across restarts because
         // origin surrogates are only relevant for the lifetime of a sync session;
         // FtsIndexDoc frames re-register the mapping on re-sync.

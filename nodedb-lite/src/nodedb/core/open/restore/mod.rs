@@ -17,4 +17,4 @@ mod hnsw;
 mod sparse;
 mod spatial;
 
-pub(in crate::nodedb::core::open) use crdt::CrdtTarget;
+pub(in crate::nodedb::core::open) use crdt::{CrdtTarget, ReplayedRows};

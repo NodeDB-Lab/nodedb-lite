@@ -23,6 +23,10 @@ pub struct SparseVectorManager {
     /// The collections a prepared clear empties, with the number of
     /// prepared clears of each.
     pub(super) clearing: HashMap<String, usize>,
+    pub(super) dirty_indexes: HashSet<SparseIndexKey>,
+    pub(super) removed_indexes: HashSet<SparseIndexKey>,
+    pub(super) epoch: u64,
+    pub(super) needs_complete: bool,
 }
 
 impl Default for SparseVectorManager {
@@ -38,6 +42,10 @@ impl SparseVectorManager {
             indices: HashMap::new(),
             sources: SourceRows::default(),
             clearing: HashMap::new(),
+            dirty_indexes: HashSet::new(),
+            removed_indexes: HashSet::new(),
+            epoch: 0,
+            needs_complete: false,
         }
     }
 
@@ -78,9 +86,10 @@ impl SparseVectorManager {
     ) {
         let key = Self::index_key(collection, field);
         self.indices
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .insert_at(doc_id, vector, ordinal);
+        self.mark_dirty(key);
     }
 
     /// Remove `doc_id` from one `(collection, field)` index.
@@ -99,10 +108,14 @@ impl SparseVectorManager {
         ordinal: i64,
     ) -> bool {
         let key = Self::index_key(collection, field);
-        match self.indices.get_mut(&key) {
+        let deleted = match self.indices.get_mut(&key) {
             Some(index) => index.delete_at(doc_id, ordinal),
             None => false,
+        };
+        if deleted {
+            self.mark_dirty(key);
         }
+        deleted
     }
 
     /// Remove `doc_id` from every sparse index belonging to `collection`.
@@ -111,10 +124,15 @@ impl SparseVectorManager {
     /// document ID but not which fields carried sparse vectors.
     pub fn remove_document_all_fields(&mut self, collection: &str, doc_id: &str) -> usize {
         let mut removed = 0usize;
+        let mut dirty = Vec::new();
         for (key, index) in self.indices.iter_mut() {
             if key.collection() == collection && index.delete(doc_id) {
                 removed += 1;
+                dirty.push(key.clone());
             }
+        }
+        for key in dirty {
+            self.mark_dirty(key);
         }
         removed
     }
@@ -123,9 +141,18 @@ impl SparseVectorManager {
     /// Returns the number of indexes removed. A collection with none
     /// changes nothing.
     pub fn drop_collection(&mut self, collection: &str) -> usize {
-        let before = self.indices.len();
+        let removed_keys: Vec<_> = self
+            .indices
+            .keys()
+            .filter(|key| key.collection() == collection)
+            .cloned()
+            .collect();
+        let count = removed_keys.len();
         self.indices.retain(|key, _| key.collection() != collection);
-        before - self.indices.len()
+        for key in removed_keys {
+            self.mark_removed(key);
+        }
+        count
     }
 
     /// Reconcile every sparse index of `collection` against a document's fields.
@@ -161,17 +188,39 @@ impl SparseVectorManager {
         fields: &[(SparseIndexKey, SparseVector)],
         ordinal: i64,
     ) {
+        self.reconcile_document_fields_tracked(collection, doc_id, fields, ordinal, true);
+    }
+
+    pub(super) fn reconcile_document_fields_tracked(
+        &mut self,
+        collection: &str,
+        doc_id: &str,
+        fields: &[(SparseIndexKey, SparseVector)],
+        ordinal: i64,
+        mark_dirty: bool,
+    ) {
         let indexed_fields: HashSet<_> = fields.iter().map(|(key, _)| key).collect();
+        let mut dirty = Vec::new();
         for (key, vector) in fields {
             self.indices
                 .entry(key.clone())
                 .or_default()
                 .insert_at(doc_id, vector, ordinal);
+            if mark_dirty {
+                dirty.push(key.clone());
+            }
         }
         for (key, index) in self.indices.iter_mut() {
-            if key.collection() == collection && !indexed_fields.contains(key) {
-                index.delete_at(doc_id, ordinal);
+            if key.collection() == collection
+                && !indexed_fields.contains(key)
+                && index.delete_at(doc_id, ordinal)
+                && mark_dirty
+            {
+                dirty.push(key.clone());
             }
+        }
+        for key in dirty {
+            self.mark_dirty(key);
         }
     }
 
@@ -244,6 +293,7 @@ impl SparseVectorManager {
     ) -> (usize, HashSet<String>) {
         let mut dropped = 0;
         let mut changed = HashSet::new();
+        let mut dirty = Vec::new();
         for (key, index) in self.indices.iter_mut() {
             let collection = key.collection();
             if let Some(horizon) = horizon_of(collection) {
@@ -251,8 +301,12 @@ impl SparseVectorManager {
                 if count > 0 {
                     dropped += count;
                     changed.insert(collection.to_owned());
+                    dirty.push(key.clone());
                 }
             }
+        }
+        for key in dirty {
+            self.mark_dirty(key);
         }
         (dropped, changed)
     }
@@ -265,6 +319,7 @@ impl SparseVectorManager {
     /// Install indexes restored from a checkpoint, replacing current state.
     pub fn load_checkpoint(&mut self, indices: HashMap<SparseIndexKey, SparseInvertedIndex>) {
         self.indices = indices;
+        self.clear_dirty_after_restore();
     }
 }
 

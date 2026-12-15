@@ -170,6 +170,8 @@ impl CrdtEngine {
                     continue;
                 }
                 let mutation_id = self.next_mutation_id.fetch_add(1, Ordering::Relaxed);
+                self.pending_delta_bytes =
+                    self.pending_delta_bytes.saturating_add(delta_bytes.len());
                 self.pending_deltas.push(PendingDelta {
                     mutation_id,
                     collection: collection.clone(),

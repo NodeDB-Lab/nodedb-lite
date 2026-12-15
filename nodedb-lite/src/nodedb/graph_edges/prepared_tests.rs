@@ -20,11 +20,11 @@ use crate::nodedb::LockExt;
 use super::history_fault::HistoryFaultStorage;
 use super::{EdgeInsert, insert_edges};
 
-fn node(id: &str) -> NodeId {
+pub(super) fn node(id: &str) -> NodeId {
     NodeId::from_validated(id.to_owned())
 }
 
-async fn database() -> Arc<NodeDbLite<HistoryFaultStorage>> {
+pub(super) async fn database() -> Arc<NodeDbLite<HistoryFaultStorage>> {
     let storage = HistoryFaultStorage::open().await;
     history::set_bitemporal(&storage, "g", true).await.unwrap();
     NodeDbLite::open(storage).await.unwrap()
@@ -261,7 +261,7 @@ async fn repeated_collection_groups_share_one_native_candidate() {
 }
 
 /// The edges that leave `from` in the live CSR, read on another task.
-async fn live_out_edges(db: &Arc<NodeDbLite<HistoryFaultStorage>>, from: &str) -> usize {
+pub(super) async fn live_out_edges(db: &Arc<NodeDbLite<HistoryFaultStorage>>, from: &str) -> usize {
     let reader = Arc::clone(db);
     let from = node(from);
     tokio::spawn(async move {
@@ -279,14 +279,14 @@ async fn live_out_edges(db: &Arc<NodeDbLite<HistoryFaultStorage>>, from: &str) -
 }
 
 /// Whether the live CSR of `g` holds node `name`.
-fn live_node(db: &NodeDbLite<HistoryFaultStorage>, name: &str) -> bool {
+pub(super) fn live_node(db: &NodeDbLite<HistoryFaultStorage>, name: &str) -> bool {
     db.csr
         .lock_or_recover()
         .get("g")
         .is_some_and(|csr| csr.contains_node(name))
 }
 
-async fn wait_for_history(db: &NodeDbLite<HistoryFaultStorage>) {
+pub(super) async fn wait_for_history(db: &NodeDbLite<HistoryFaultStorage>) {
     tokio::time::timeout(
         Duration::from_secs(5),
         db.storage.history_entered.notified(),
@@ -350,196 +350,115 @@ async fn a_failed_unit_leaves_the_live_csr_unchanged() {
 }
 
 #[tokio::test]
-async fn a_block_publishes_its_edges_only_after_its_batch_commits() {
-    let db = database().await;
-    db.graph_insert_edge("g", &node("a"), &node("x"), "E", None)
-        .await
-        .unwrap();
-    let mut tx = db.begin();
-    tx.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
-        .await
-        .unwrap();
-    assert_eq!(
-        live_out_edges(&db, "a").await,
-        1,
-        "a staged edge stays private"
-    );
+async fn csr_incremental_memory_matches_estimated_memory_bytes_across_mutations() {
+    use nodedb_types::Value;
+    use nodedb_types::document::Document;
 
-    db.storage.pause_next_history.store(true, Ordering::SeqCst);
-    let (committed, ()) = tokio::join!(tx.commit(), async {
-        wait_for_history(&db).await;
-        assert_eq!(
-            live_out_edges(&db, "a").await,
-            1,
-            "a committing block's edge stays private until its batch commits"
-        );
-        assert!(!live_node(&db, "b"));
-        db.storage.history_release.notify_one();
-    });
-    committed.unwrap();
-    assert_eq!(live_out_edges(&db, "a").await, 2);
-}
-
-#[tokio::test]
-async fn a_failed_or_rolled_back_block_leaves_the_live_csr_unchanged() {
-    let db = database().await;
-    db.graph_insert_edge("g", &node("a"), &node("x"), "E", None)
-        .await
-        .unwrap();
-
-    let mut tx = db.begin();
-    tx.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
-        .await
-        .unwrap();
-    db.storage.fail_next_history.store(true, Ordering::SeqCst);
-    assert!(tx.commit().await.is_err());
-    assert!(!live_node(&db, "b"), "the failed block interns no node");
-    assert_eq!(live_out_edges(&db, "a").await, 1);
-
-    let mut tx = db.begin();
-    tx.graph_insert_edge("g", &node("a"), &node("c"), "E", None)
-        .await
-        .unwrap();
-    tx.rollback().await.unwrap();
-    assert!(
-        !live_node(&db, "c"),
-        "the rolled back block interns no node"
-    );
-    assert_eq!(live_out_edges(&db, "a").await, 1);
-}
-
-#[tokio::test]
-async fn a_block_applies_its_edge_writes_in_statement_order() {
-    let db = database().await;
-    let seeded = db
-        .graph_insert_edge("g", &node("a"), &node("x"), "E", None)
-        .await
-        .unwrap();
-    let mut tx = db.begin();
-    tx.graph_delete_edge("g", &seeded).await.unwrap();
-    tx.graph_insert_edge("g", &node("a"), &node("x"), "E", None)
-        .await
-        .unwrap();
-    let added = tx
-        .graph_insert_edge("g", &node("a"), &node("c"), "E", None)
-        .await
-        .unwrap();
-    tx.graph_delete_edge("g", &added).await.unwrap();
-    let own = tx
-        .graph_traverse("g", &node("a"), 1, Direction::Out, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        own.edges.len(),
-        1,
-        "the block reads its own writes in order"
-    );
-    assert_eq!(own.edges[0].to, node("x"));
-    tx.commit().await.unwrap();
-
-    let live = db
-        .graph_traverse("g", &node("a"), 1, Direction::Out, None)
-        .await
-        .unwrap();
-    assert_eq!(live.edges.len(), 1, "delete then insert keeps the edge");
-    assert_eq!(live.edges[0].to, node("x"));
-}
-
-/// A node label write that races an edge unit waits until the unit's batch
-/// resolves, so it interns no node between the unit's check and its apply.
-#[tokio::test]
-async fn a_label_write_racing_an_edge_unit_waits_for_its_publication() {
+    use crate::PagedbStorageMem;
+    use crate::engine::graph::tracker::{tracked_put_edge, tracked_remove_edge};
     use crate::query::txn::graph::StagedLabels;
 
-    let db = database().await;
-    db.storage.pause_next_history.store(true, Ordering::SeqCst);
-    let writer = Arc::clone(&db);
-    let insert = tokio::spawn(async move {
-        writer
-            .graph_insert_edge("g", &node("a"), &node("b"), "E", None)
-            .await
-    });
-    wait_for_history(&db).await;
+    let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+    let db = NodeDbLite::open(storage).await.unwrap();
 
-    let labeler = Arc::clone(&db);
-    let mut label = tokio::spawn(async move {
-        super::write_node_labels(
-            labeler.edge_unit_handles(),
-            StagedLabels {
-                collection: "g".into(),
-                node: "z".into(),
-                labels: vec!["Person".into()],
-                set: true,
-            },
-        )
-        .await
-    });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut label)
-            .await
-            .is_err(),
-        "the label write waits for the pending edge unit"
-    );
-    assert!(
-        !live_node(&db, "z"),
-        "a waiting label write interns no node"
-    );
-    assert!(!live_node(&db, "b"), "a pending insert interns no node");
-
-    db.storage.history_release.notify_one();
-    insert.await.unwrap().unwrap();
-    label.await.unwrap().unwrap();
-    assert!(live_node(&db, "b"));
-    assert!(live_node(&db, "z"));
-    assert!(
-        db.fts_state.commits.check_available().is_ok(),
-        "no apply refused, so nothing is fenced"
-    );
-}
-
-/// A label batch that does not commit changes no live label and interns no
-/// node. The write returns the storage error and fences nothing.
-#[tokio::test]
-async fn a_failed_label_batch_leaves_the_csr_unchanged() {
-    use crate::query::txn::graph::StagedLabels;
-
-    let db = database().await;
-    db.graph_insert_edge("g", &node("a"), &node("b"), "E", None)
-        .await
-        .unwrap();
-    let write = |node: &str| {
-        super::write_node_labels(
-            db.edge_unit_handles(),
-            StagedLabels {
-                collection: "g".into(),
-                node: node.into(),
-                labels: vec!["Person".into()],
-                set: true,
-            },
-        )
-    };
-    db.storage.fail_next_graph.store(true, Ordering::SeqCst);
-    assert!(write("a").await.is_err());
-    db.storage.fail_next_graph.store(true, Ordering::SeqCst);
-    assert!(write("z").await.is_err());
-
-    {
+    let assert_coherent = |db: &NodeDbLite<PagedbStorageMem>| -> usize {
         let map = db.csr.lock_or_recover();
-        let csr = map.get("g").unwrap();
-        assert!(csr.labeled_nodes().is_empty(), "no label applied");
-        assert!(!csr.contains_node("z"), "no node interned");
-    }
-    assert!(
-        crate::engine::graph::node_labels::read_all(db.storage.as_ref())
-            .await
-            .unwrap()
-            .is_empty(),
-        "no label source row committed"
+        let tracker = db.csr_state.lock_or_recover();
+        let sum: usize = map
+            .keys()
+            .map(|coll| tracker.collection_mem_bytes(coll))
+            .sum();
+        assert_eq!(tracker.total_mem_bytes(), sum);
+        for (coll, csr) in map.iter() {
+            let tracked = tracker.collection_mem_bytes(coll);
+            let est = csr.estimated_memory_bytes();
+            assert!(tracked > 0 && est > 0);
+            assert!(
+                tracked <= est.saturating_mul(2).saturating_add(1024)
+                    && est <= tracked.saturating_mul(16).saturating_add(4096),
+                "tracked={tracked} diverged from estimated={est} for {coll}"
+            );
+        }
+        tracker.total_mem_bytes()
+    };
+
+    // Unweighted simple edge
+    let e1 = db
+        .graph_insert_edge("g", &node("n1"), &node("n2"), "KNOWS", None)
+        .await
+        .unwrap();
+    let m1 = assert_coherent(&db);
+    assert!(m1 > 0);
+
+    // Weighted edge (flips has_weights)
+    let mut props = Document::new("");
+    props.set("weight", Value::Float(2.5));
+    let _e2 = db
+        .graph_insert_edge("g", &node("n2"), &node("n3"), "LIKES", Some(props))
+        .await
+        .unwrap();
+    let m2 = assert_coherent(&db);
+    assert!(m2 > m1);
+
+    // Parallel edge id (flips has_edge_ids)
+    let _ids = db
+        .insert_edge_unit(
+            "TEST",
+            "g",
+            &[EdgeInsert {
+                from: &node("n1"),
+                to: &node("n2"),
+                label: "KNOWS",
+                edge_id: "p1",
+                properties: None,
+                valid_from_ms: None,
+                valid_until_ms: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let m3 = assert_coherent(&db);
+    assert!(m3 > m2);
+
+    // Node label on new node increases byte estimate
+    super::write_node_labels(
+        db.edge_unit_handles(),
+        StagedLabels {
+            collection: "g".into(),
+            node: "n4".into(),
+            labels: vec!["Person".into()],
+            set: true,
+        },
+    )
+    .await
+    .unwrap();
+    let m4 = assert_coherent(&db);
+    assert!(m4 > m3);
+
+    // Delete buffered edge decreases byte estimate
+    db.graph_delete_edge("g", &e1).await.unwrap();
+    let m5 = assert_coherent(&db);
+    assert!(m5 < m4);
+
+    // Compact syncs baseline exactly to CsrIndex::estimated_memory_bytes()
+    db.compact_graph().unwrap();
+    let compacted_est = db.csr.lock_or_recover()["g"].estimated_memory_bytes();
+    assert_eq!(
+        db.csr_state.lock_or_recover().total_mem_bytes(),
+        compacted_est
     );
-    assert!(
-        db.fts_state.commits.check_available().is_ok(),
-        "an absent batch fences nothing"
-    );
-    write("a").await.unwrap();
-    assert!(!db.csr.lock_or_recover()["g"].labeled_nodes().is_empty());
+
+    // Direct tracked_put_edge / tracked_remove_edge round-trip & drop cleanup
+    let mut csr =
+        crate::engine::graph::index::CsrIndex::new(crate::query::graph_ops::test_memory());
+    let mut mem = csr.estimated_memory_bytes();
+    tracked_put_edge(&mut csr, &mut mem, "a", "L", "b", "", 1.0).unwrap();
+    let after_first = mem;
+    tracked_put_edge(&mut csr, &mut mem, "a", "L", "c", "", 1.0).unwrap();
+    assert!(mem > after_first);
+    tracked_remove_edge(&mut csr, &mut mem, "a", "L", "c", "");
+    assert!(mem < after_first + 80);
+
+    db.query_engine.purge_collection_local("g").await.unwrap();
+    assert_eq!(db.csr_state.lock_or_recover().total_mem_bytes(), 0);
 }

@@ -11,6 +11,7 @@ use crate::engine::columnar::ColumnarEngine;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
 use crate::engine::graph::published::{CsrMap, CsrPublished};
+use crate::engine::graph::tracker::CsrTrackerHandle;
 use crate::engine::htap::HtapBridge;
 use crate::engine::sparse_vector::SparseVectorState;
 use crate::engine::strict::StrictEngine;
@@ -41,6 +42,8 @@ pub struct NodeDbLite<S: StorageEngine> {
     pub(crate) csr: CsrMap,
     /// Immutable published CSR directory captured at snapshot cuts.
     pub(crate) csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+    /// Incremental CSR memory accounting and dirty-flush state.
+    pub(crate) csr_state: CsrTrackerHandle,
     /// CRDT engine for delta generation and sync.
     /// Arc-wrapped for sharing with the query engine's TableProvider.
     pub(crate) crdt: Arc<Mutex<CrdtEngine>>,
@@ -209,6 +212,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
             return true;
         }
         if self.has_pending_version_purge() {
+            return true;
+        }
+        if self.csr_state.lock_or_recover().is_dirty() {
+            return true;
+        }
+        if self.vector_state.has_dirty() {
+            return true;
+        }
+        if self.spatial.lock_or_recover().is_dirty() {
+            return true;
+        }
+        if self.fts_state.manager.lock_or_recover().is_dirty() {
+            return true;
+        }
+        if self.sparse_state.manager.lock_or_recover().is_dirty() {
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]

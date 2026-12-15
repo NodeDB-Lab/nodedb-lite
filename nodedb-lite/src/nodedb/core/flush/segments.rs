@@ -2,41 +2,58 @@
 
 //! Persist vector payloads and graph adjacency segments.
 
-use super::indexes::IndexJobs;
+use super::indexes::{VectorFlushCapture, VectorFlushKind};
+use crate::engine::vector::VectorState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::vector::segment::segment_payload;
-use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::engine::StorageEngine;
 #[cfg(not(target_arch = "wasm32"))]
 use nodedb_types::error::NodeDbError;
 use nodedb_types::error::NodeDbResult;
 
-/// Backings become durable before any graph head can reference them.
-///
-/// Each segment write stages its ledger op in `ops`, the batch that commits its head.
-/// [`retire_vector_backings`] then deletes the segments no head references.
+/// Write stamp-addressed vector segments during Phase 2 (no `admit_exclusive`).
+/// Any item whose `key_epoch` advances during Phase 2 is marked `invalidated` so
+/// Phase 3 leaves its newer config/head intact and drains the unused segment.
 pub(super) async fn write_vector_backings<S: StorageEngine>(
     storage: &S,
-    jobs: &mut IndexJobs,
-    ops: &mut Vec<WriteOp>,
+    state: &VectorState<S>,
+    capture: &mut VectorFlushCapture,
 ) -> NodeDbResult<()> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(ext) = storage.as_vector_segment_ext() {
-        for (key, prepared) in &mut jobs.vectors {
-            let Some(name) = &prepared.backing_name else {
+        for item in &mut capture.items {
+            let VectorFlushKind::Checkpoint { prepared, .. } = &mut item.kind else {
+                continue;
+            };
+            let Some(name) = prepared.backing_name.clone() else {
                 continue;
             };
             let sources = std::mem::take(&mut prepared.sources);
-            let payload = segment_payload(storage, key, sources).await?;
-            if let Some(op) =
-                crate::engine::vector::segment_retire::write(storage, ext, key, name, payload)
-                    .await?
+            let payload = match segment_payload(storage, &item.key, sources).await {
+                Ok(payload) => payload,
+                Err(error) => {
+                    if state.key_epoch(&item.key) != item.epoch {
+                        item.invalidated = true;
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+            };
+            if state.key_epoch(&item.key) != item.epoch {
+                item.invalidated = true;
+                continue;
+            }
+            if let Some(op) = crate::engine::vector::segment_retire::write(
+                storage, ext, &item.key, &name, payload,
+            )
+            .await?
             {
-                ops.push(op);
+                prepared.ops.push(op);
             }
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (storage, jobs, ops);
+    let _ = (storage, state, capture);
     Ok(())
 }
 
@@ -47,33 +64,33 @@ pub(super) async fn write_vector_backings<S: StorageEngine>(
 pub(super) async fn retire_vector_backings<S: StorageEngine>(
     storage: &S,
     keys: &[crate::engine::vector::VectorIndexKey],
+    drain_dropped: bool,
 ) -> NodeDbResult<()> {
     if let Some(ext) = storage.as_vector_segment_ext() {
         for key in keys {
             crate::engine::vector::segment_retire::drain(storage, ext, key).await?;
         }
-        crate::engine::vector::segment_retire::drain_dropped(storage, ext).await?;
+        if drain_dropped {
+            crate::engine::vector::segment_retire::drain_dropped(storage, ext).await?;
+        }
     }
     Ok(())
 }
 
-pub(super) fn publish_vectors<S: StorageEngine>(
-    state: &crate::engine::vector::VectorState<S>,
-    jobs: &mut IndexJobs,
-) {
-    for (key, prepared) in std::mem::take(&mut jobs.vectors) {
-        prepared.publish(state, &key);
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) async fn write_segments<S: StorageEngine>(
+pub(super) async fn write_csr_segments<S: StorageEngine>(
     storage: &S,
-    jobs: IndexJobs,
+    dirty: &[(String, Vec<u8>, u64)],
+    removed: &[(String, u64)],
 ) -> NodeDbResult<()> {
     if let Some(ext) = storage.as_graph_segment_ext() {
-        for (name, checkpoint) in jobs.csr {
-            ext.write_graph_segment(&name, &checkpoint)
+        for (name, checkpoint, _) in dirty {
+            ext.write_graph_segment(name, checkpoint)
+                .await
+                .map_err(NodeDbError::from)?;
+        }
+        for (name, _) in removed {
+            ext.delete_graph_segment(name)
                 .await
                 .map_err(NodeDbError::from)?;
         }

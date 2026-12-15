@@ -211,6 +211,7 @@ impl FtsCollectionManager {
             if let Some(lease) = self.retained.get_mut(&key) {
                 lease.clear_live();
             }
+            self.mark_index_dirty(key, false);
         }
         // A versioned end leaves history that holds each id until the purge.
         if stamp.is_versioned() {
@@ -258,7 +259,8 @@ impl FtsCollectionManager {
             return self.retract(collection, key, doc_id, stamp).map(|_| ());
         }
         let surrogate = self.surrogate_for(collection, doc_id)?;
-        if !self.indices.contains_key(key) {
+        let is_new = !self.indices.contains_key(key);
+        if is_new {
             let mut retained = super::retained::RetainedIndex::default();
             retained.reserve_base(Arc::clone(&self.governor), key)?;
             let fresh = self.new_index_for(key)?;
@@ -306,7 +308,9 @@ impl FtsCollectionManager {
             .get_mut(key)
             .ok_or_else(|| fts_err(collection, format!("index '{key}' vanished mid-write")))?;
         super::versioned::retract_at(collection, idx, key, surrogate, stamp.ordinal)?;
-        super::versioned::index_at(collection, idx, key, surrogate, &tokens, stamp.ordinal)
+        super::versioned::index_at(collection, idx, key, surrogate, &tokens, stamp.ordinal)?;
+        self.mark_index_dirty(key.clone(), is_new);
+        Ok(())
     }
 
     /// Remove `doc_id` from the index under `key`, if the index holds it,
@@ -346,6 +350,7 @@ impl FtsCollectionManager {
         if let Some(lease) = self.retained.get_mut(key) {
             lease.release_live(Arc::clone(&self.governor), key, surrogate);
         }
+        self.mark_index_dirty(key.clone(), false);
         Ok(true)
     }
 

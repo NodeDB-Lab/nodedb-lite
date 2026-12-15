@@ -18,6 +18,7 @@ use crate::engine::columnar::ColumnarEngine;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
 use crate::engine::graph::published::{CsrMap, CsrPublished};
+use crate::engine::graph::tracker::{CsrTracker, CsrTrackerHandle};
 use crate::engine::htap::HtapBridge;
 use crate::engine::sparse_vector::SparseVectorState;
 use crate::engine::spatial::SpatialIndexManager;
@@ -52,6 +53,8 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     pub(crate) csr: CsrMap,
     /// Published directory of frozen per-collection CSR snapshots.
     pub(crate) csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+    /// Incremental CSR memory accounting and dirty-flush state.
+    pub(crate) csr_state: CsrTrackerHandle,
     /// The edge write gates of `csr`. The owning `NodeDbLite` graph API
     /// takes these gates too, so an API edge unit and a SQL edge unit on
     /// one collection never interleave.
@@ -152,9 +155,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             crdt.set_snapshots(snapshots);
             snapshots.set_crdt_published(&crdt.published_handle());
         }
-        let csr_published = Arc::new(Mutex::new(Arc::new(CsrPublished::from_map(
-            &params.csr.lock_or_recover(),
-        ))));
+        let (csr_published, csr_state) = {
+            let map = params.csr.lock_or_recover();
+            (
+                Arc::new(Mutex::new(Arc::new(CsrPublished::from_map(&map)))),
+                Arc::new(Mutex::new(CsrTracker::from_map(&map))),
+            )
+        };
         snapshots.set_csr_published(&csr_published);
         if let Ok(mut array) = params.array_state.try_lock() {
             array.set_snapshots(snapshots);
@@ -176,6 +183,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             cancellation: CancellationRegistry::new(),
             csr: params.csr,
             csr_published,
+            csr_state,
             edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates::default(),
             governor: params.governor,
             sequences: Arc::new(LiteSequenceRegistry::new()),

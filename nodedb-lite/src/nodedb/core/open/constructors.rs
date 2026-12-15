@@ -28,7 +28,6 @@ use crate::engine::htap::HtapBridge;
 use crate::engine::sparse_vector::SparseVectorState;
 use crate::engine::strict::StrictEngine;
 use crate::engine::vector::{RestoredVectorState, VectorState};
-use crate::nodedb::lock_ext::LockExt;
 use crate::storage::access::StoreAccess;
 use crate::storage::engine::StorageEngine;
 
@@ -164,8 +163,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .commits
             .snapshots
             .set_limits(config.snapshot_limits);
-        let (hnsw_map, hnsw_id_map, hnsw_spans, hnsw_configs) =
-            Self::restore_hnsw_indices(&storage).await?;
+        let (
+            hnsw_map,
+            hnsw_id_map,
+            hnsw_spans,
+            hnsw_configs,
+            hnsw_flushed_stamps,
+            hnsw_metadata_dirty,
+        ) = Self::restore_hnsw_indices(&storage).await?;
         let spatial_memory = nodedb_mem::ScopedMemory::new(
             Arc::clone(&governor),
             nodedb_types::DatabaseId::DEFAULT,
@@ -257,6 +262,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             id_map: hnsw_id_map,
             spans: hnsw_spans,
             configs: hnsw_configs,
+            flushed_stamps: hnsw_flushed_stamps,
+            metadata_dirty: hnsw_metadata_dirty,
             memory: vector_memory,
         }));
         let sparse_state = Arc::new(SparseVectorState::from_restored(sparse_manager));
@@ -332,6 +339,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         let sync_gate = Arc::clone(&query_engine.sync_gate);
         let csr_published = Arc::clone(&query_engine.csr_published);
+        let csr_state = Arc::clone(&query_engine.csr_state);
         let last_flushed_source_seq =
             std::sync::atomic::AtomicU64::new(fts_state.commits.snapshots.source_seq());
         let db = Self {
@@ -339,6 +347,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             vector_state,
             csr: csr_arc,
             csr_published,
+            csr_state,
             crdt,
             governor,
             vector_mem_token: Mutex::new(None),
@@ -388,102 +397,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
             shape_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
-        // Remove index entries of the pre-catalog layout, load the secondary
-        // indexes, then rebuild those whose stored entries may not match their
-        // rows (see `index::legacy` and `index::rebuild`).
-        {
-            let mut known: std::collections::BTreeSet<String> = db
-                .crdt
-                .lock_or_recover()
-                .collection_names()
-                .into_iter()
-                .collect();
-            known.extend(db.strict.collection_names());
-            known.extend(db.columnar.collection_names()?);
-            let persisted_metas =
-                crate::nodedb::collection::ddl::load_persisted_collection_metas(&*db.storage)
-                    .await?;
-            for (name, meta) in &persisted_metas {
-                db.query_engine
-                    .set_schema_version(name, meta.descriptor_version);
-            }
-            known.extend(persisted_metas.into_keys());
-            // Nothing reads the old entries, so a read-only open keeps them.
-            if access.persists() {
-                crate::index::legacy::clear_legacy_entries(&*db.storage, &known).await?;
-            }
-            let indexes = &db.query_engine.indexes;
-            let loaded = indexes.load(&*db.storage, access).await?;
-            crate::index::rebuild::rebuild_at_open(
-                indexes,
-                &*db.storage,
-                &db.fts_state.commits,
-                &db.crdt,
-                &db.strict,
-                loaded.rebuild_all,
-                access,
-            )
-            .await?;
-        }
-
-        // Ordinary CRDT postings can reuse compatible checkpoints. Durable strict
-        // and valid-time sources replace their postings on every open.
-        {
-            let fts_empty = db.fts_state.manager.lock_or_recover().is_empty();
-            if fts_empty || !fts_checkpoint_complete {
-                db.rebuild_text_indices().await?;
-            }
-            if !sparse_checkpoint_present {
-                db.rebuild_sparse_checkpoint(access).await?;
-            }
-            db.rebuild_authoritative_text_indices().await?;
-            for (collection, rows) in &replayed_rows {
-                if db.strict.schema(collection).is_some()
-                    || crate::engine::document::history::ops::is_bitemporal(
-                        db.storage.as_ref(),
-                        collection,
-                    )
-                    .await?
-                {
-                    continue;
-                }
-                // The replay runs at open, before any reader exists.
-                let ts = crate::engine::fts::manager::TextStamp::UNVERSIONED;
-                db.reindex_documents_local(collection, rows.iter().map(String::as_str), ts)?;
-            }
-            db.mark_fts_trusted_if_clean();
-        }
-
-        // Rebuild every R-tree when no checkpoint exists, or when the stored
-        // checkpoint is behind the committed spatial source rows: a crash or
-        // a fence after a spatial commit leaves it so.
-        let spatial_current = spatial_checkpoint_present
-            && crate::engine::spatial::trust::is_complete(db.storage.as_ref()).await?;
-        if !spatial_current {
-            db.rebuild_spatial_indices().await?;
-        }
-
-        // Rewrite any edges left over from the legacy pre-EdgeId batch-insert
-        // key format to the EdgeId-keyed form, once. Guarded by a Meta
-        // marker; a no-op scan after the first successful run. Failing this
-        // fails the open, the same way the other restore steps above do.
-        db.migrate_legacy_edge_keys(access).await?;
-
-        // Rebuild CSR graph indices when no checkpoint exists, when one the
-        // catalog names did not restore, or when the stored checkpoints are
-        // behind the committed edge rows: a crash or a fence after an edge
-        // commit leaves them so. Pass 1 reads CRDT edge documents. Pass 2
-        // reads Namespace::GraphHistory for bitemporal collections. The
-        // rebuild installs the node labels from their source rows.
-        // The guard is a statement temporary, so it is released before the
-        // rebuild awaits. `db` is not shared yet, so the check cannot go
-        // stale before the rebuild runs.
-        let csr_empty = db.csr.lock_or_recover().is_empty();
-        let csr_current = csr_restored
-            && crate::engine::graph::checkpoint::is_complete(db.storage.as_ref()).await?;
-        if csr_empty || !csr_current {
-            db.rebuild_graph_indices().await?;
-        }
+        db.run_post_open_rebuilds(
+            &replayed_rows,
+            super::post_open::PostOpenFlags {
+                sparse_checkpoint_present,
+                fts_checkpoint_complete,
+                spatial_checkpoint_present,
+                csr_restored,
+            },
+            access,
+        )
+        .await?;
 
         // ── Spawn the background maintenance tasks the config asked for ──
         // Both hold a `Weak` handle, so they stop when the last `Arc` returned

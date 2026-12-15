@@ -8,6 +8,7 @@ use nodedb_vector::rerank::CodecSidecar;
 
 use crate::engine::vector::checkpoint::PreparedGraphCheckpoint;
 use crate::engine::vector::durable::StoredVectorConfig;
+use crate::engine::vector::prepared_source::RetainedVectorMemory;
 use crate::engine::vector::{HnswIndex, IndexIdMap, IndexSpans, VectorIndexKey, VectorState};
 use crate::nodedb::LockExt;
 use crate::storage::engine::StorageEngine;
@@ -62,7 +63,11 @@ impl<S: StorageEngine> PublishHook for SetRebuiltParamsHook<S> {
         ) {
             {
                 let mut indices = self.state.hnsw_indices.lock_or_recover();
+                let stamp = prepared.stamp.clone();
                 prepared.publish(&self.state, &self.key);
+                self.state.mark_key_mutated(&self.key);
+                let ep = self.state.key_epoch(&self.key);
+                self.state.record_flushed_if_epoch(&self.key, stamp, ep);
                 self.state
                     .vector_id_map
                     .lock_or_recover()
@@ -127,6 +132,7 @@ impl<S: StorageEngine> PublishHook for SetEmptyParamsHook<S> {
     fn at_publish(&mut self, _commit: CommitId) {
         if let Some(config) = self.config.take() {
             config.publish(&self.state, &self.key);
+            self.state.mark_key_mutated(&self.key);
         }
         self.replaced_sidecar = self
             .state
@@ -154,6 +160,7 @@ pub(super) struct DropIndexHook<S: StorageEngine> {
     key: VectorIndexKey,
     replaced_index: Option<HnswIndex>,
     replaced_sidecar: Option<CodecSidecar>,
+    replaced_memory: Option<RetainedVectorMemory>,
     existed: bool,
     ran: bool,
 }
@@ -165,64 +172,28 @@ impl<S: StorageEngine> DropIndexHook<S> {
             key,
             replaced_index: None,
             replaced_sidecar: None,
+            replaced_memory: None,
             existed: false,
             ran: false,
         }
     }
     pub(super) fn into_existed(self) -> bool {
-        drop((self.replaced_index, self.replaced_sidecar));
+        drop((
+            self.replaced_index,
+            self.replaced_sidecar,
+            self.replaced_memory,
+        ));
         self.existed
     }
 }
 
 impl<S: StorageEngine> PublishHook for DropIndexHook<S> {
     fn at_publish(&mut self, _commit: CommitId) {
-        let existed = {
-            let mut indices = self.state.hnsw_indices.lock_or_recover();
-            self.replaced_index = indices.remove(&self.key);
-            let was_resident = self.replaced_index.is_some();
-            let was_evicted = self.state.evicted.lock_or_recover().remove(&self.key);
-            self.state
-                .cold_tombstones
-                .lock_or_recover()
-                .remove(&self.key);
-            self.state.unloadable.lock_or_recover().remove(&self.key);
-            self.state
-                .vector_id_map
-                .lock_or_recover()
-                .remove_index(&self.key);
-            self.state
-                .node_spans
-                .lock_or_recover()
-                .forget_index(&self.key);
-            let had_config = self
-                .state
-                .index_configs
-                .lock_or_recover()
-                .remove(&self.key)
-                .is_some();
-            self.state
-                .graph_revisions
-                .lock_or_recover()
-                .remove(&self.key);
-            self.state
-                .per_index_config
-                .lock_or_recover()
-                .remove(&self.key);
-            self.replaced_sidecar = self
-                .state
-                .codec_sidecars
-                .lock_or_recover()
-                .remove(&self.key);
-            self.state
-                .sidecar_revisions
-                .lock_or_recover()
-                .remove(&self.key);
-            was_resident || was_evicted || had_config
-        };
-        if existed && let Some(snapshots) = self.state.snapshots.get() {
-            snapshots.bump_structural(self.key.collection());
-        }
+        let (existed, replaced_index, replaced_sidecar, replaced_memory) =
+            self.state.drop_index_in_memory(&self.key);
+        self.replaced_index = replaced_index;
+        self.replaced_sidecar = replaced_sidecar;
+        self.replaced_memory = replaced_memory;
         self.existed = existed;
         self.ran = true;
     }

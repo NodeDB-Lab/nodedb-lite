@@ -9,6 +9,10 @@ impl CrdtEngine {
         self.pending_max_mutation_id
     }
 
+    pub(crate) fn has_pending_retirements(&self) -> bool {
+        !self.retired_deltas.is_empty()
+    }
+
     pub(crate) fn pending_retirements(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.retired_deltas
             .iter()
@@ -28,6 +32,9 @@ impl CrdtEngine {
 
     pub(in crate::engine::crdt) fn remove_pending_at(&mut self, position: usize) -> PendingDelta {
         let delta = self.pending_deltas.remove(position);
+        self.pending_delta_bytes = self
+            .pending_delta_bytes
+            .saturating_sub(delta.delta_bytes.len());
         self.mark_deltas_retired([delta.mutation_id]);
         delta
     }

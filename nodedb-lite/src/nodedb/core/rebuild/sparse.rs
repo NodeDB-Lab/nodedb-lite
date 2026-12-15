@@ -70,7 +70,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         )
         .await?;
         if retire {
-            self.sparse_state.manager.lock_or_recover().clear_sources();
+            let mut manager = self.sparse_state.manager.lock_or_recover();
+            manager.clear_sources();
+            manager.clear_dirty_after_restore();
         }
         Ok(())
     }

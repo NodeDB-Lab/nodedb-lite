@@ -10,6 +10,7 @@ pub use nodedb_vector::{DistanceMetric, HnswIndex, HnswParams, SearchResult};
 
 pub(crate) mod checkpoint;
 pub(crate) mod compact;
+mod dirty;
 pub mod durable;
 pub mod id_map;
 pub mod key;

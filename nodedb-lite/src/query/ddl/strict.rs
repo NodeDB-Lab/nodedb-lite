@@ -6,10 +6,9 @@ use nodedb_types::value::Value;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
-use crate::engine::vector::prepared_source::PreparedVectorGroup;
+use crate::engine::vector::prepared_source::PreparedVectorDrop;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::physical_visitor::stage_collection_clear;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
@@ -82,22 +81,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             PreparedSparseClear::prepare(&self.sparse_state, self.storage.as_ref(), &[name])
                 .await?;
         let sparse_writes = sparse.take_writes();
-        let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
-        stage_collection_clear(
-            &mut vectors,
-            permit.ordinal_admission(),
-            &self.vector_state,
-            name,
-        )
-        .await?;
+        let vectors = PreparedVectorDrop::prepare(&self.vector_state, name).await?;
+        let has_vector_keys = vectors.has_keys();
+        let (vector_writes, vector_pub, vector_lease) = vectors.into_parts();
         let mut spatial = PreparedSpatialMutation::new(
             self.spatial_handles(),
             next_system_ordinal(permit.ordinal_admission()),
         );
         // The removed entries queue no delete: the drop queues nothing.
-        drop(spatial.clear(self.storage.as_ref(), name).await?);
+        drop(spatial.drop_collection(self.storage.as_ref(), name).await?);
         let retirement = StrictRetirement {
-            vectors,
+            vector_writes,
+            vector_pub,
+            vector_lease,
             spatial,
             sparse,
             sparse_writes,
@@ -105,6 +101,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         };
         self.commit_strict_retirement(permit, name, retirement)
             .await?;
+        if has_vector_keys {
+            PreparedVectorDrop::drain_dropped(&self.vector_state).await?;
+        }
         self.fts_state
             .manager
             .lock()

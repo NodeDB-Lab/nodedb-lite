@@ -30,7 +30,23 @@ impl<S: StorageEngine> VectorCompaction<S> {
             ops.append(&mut job.prepared.ops);
             ops.push(job.sidecar.clone());
         }
+        let meta_epoch = self.state.metadata_epoch();
+        let job_epochs: Vec<_> = self
+            .jobs
+            .iter()
+            .map(|job| {
+                (
+                    job.key.clone(),
+                    job.prepared.stamp.clone(),
+                    self.state.key_epoch(&job.key),
+                )
+            })
+            .collect();
         storage.batch_write(&ops).await?;
+        for (key, stamp, ep) in job_epochs {
+            self.state.record_flushed_if_epoch(&key, stamp, ep);
+        }
+        self.state.clear_metadata_dirty_if_epoch(meta_epoch);
         if let Some(snapshots) = self.state.snapshots.get() {
             for job in &self.jobs {
                 snapshots.bump_structural(job.key.collection());

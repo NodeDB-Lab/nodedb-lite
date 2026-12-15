@@ -121,16 +121,44 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             self.fts_state
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())
                 .await?;
+            let prepared = self.columnar.prepare_drop(name).await?;
             let mut sparse = crate::engine::sparse_vector::clear::PreparedSparseClear::prepare(
                 &self.sparse_state,
                 self.storage.as_ref(),
                 &[name],
             )
             .await?;
-            let writes = sparse.take_writes();
-            self.columnar
-                .drop_collection_with(name, writes, sparse, Some(guard.permit()))
+            let vectors = crate::engine::vector::prepared_source::PreparedVectorDrop::prepare(
+                &self.vector_state,
+                name,
+            )
+            .await?;
+            let has_vector_keys = vectors.has_keys();
+            let (mut writes, vector_pub, vector_lease) = vectors.into_parts();
+            let mut spatial = crate::engine::spatial::prepared::PreparedSpatialMutation::new(
+                self.spatial_handles(),
+                crate::runtime::next_system_ordinal(guard.permit().ordinal_admission()),
+            );
+            drop(spatial.drop_collection(self.storage.as_ref(), name).await?);
+            writes.extend(spatial.take_writes()?);
+            writes.extend(sparse.take_writes());
+            let commit = self
+                .columnar
+                .commit_drop_with(
+                    prepared,
+                    writes,
+                    (vector_pub, (spatial, sparse)),
+                    Some(guard.permit()),
+                )
+                .await;
+            drop(vector_lease);
+            commit?;
+            if has_vector_keys {
+                crate::engine::vector::prepared_source::PreparedVectorDrop::drain_dropped(
+                    &self.vector_state,
+                )
                 .await?;
+            }
             self.remove_engine_collection_meta(name).await?;
             self.fts_state
                 .manager

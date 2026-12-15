@@ -2,8 +2,12 @@
 
 //! Serialize graph and vector index persistence jobs.
 
-use super::super::types::{META_CSR_COLLECTIONS, META_HNSW_COLLECTIONS, VECTOR_SPANS_KEY};
+use std::sync::atomic::Ordering;
+
+use super::super::types::{META_HNSW_COLLECTIONS, VECTOR_SPANS_KEY};
 use crate::{
+    engine::vector::VectorIndexKey,
+    engine::vector::checkpoint::PreparedGraphCheckpoint,
     nodedb::{LockExt, NodeDbLite},
     storage::engine::{StorageEngine, WriteOp},
 };
@@ -12,16 +16,26 @@ use nodedb_types::{
     error::{NodeDbError, NodeDbResult},
 };
 
-pub(super) struct IndexJobs {
-    /// Whether the flush stores any CSR checkpoint. The batch then marks
-    /// the stored checkpoints incomplete until they are all written.
-    pub csr_present: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub csr: Vec<(String, Vec<u8>)>,
-    pub vectors: Vec<(
-        crate::engine::vector::VectorIndexKey,
-        crate::engine::vector::checkpoint::PreparedGraphCheckpoint,
-    )>,
+pub(super) enum VectorFlushKind {
+    Checkpoint {
+        prepared: Box<PreparedGraphCheckpoint>,
+        sidecar_op: Option<WriteOp>,
+    },
+    ConfigOnly(WriteOp),
+}
+
+pub(super) struct VectorFlushItem {
+    pub(super) key: VectorIndexKey,
+    pub(super) epoch: u64,
+    pub(super) kind: VectorFlushKind,
+    pub(super) invalidated: bool,
+}
+
+pub(super) struct VectorFlushCapture {
+    pub(super) items: Vec<VectorFlushItem>,
+    pub(super) removed: Vec<(VectorIndexKey, u64)>,
+    pub(super) meta_dirty: bool,
+    pub(super) meta_epoch: u64,
 }
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -54,138 +68,109 @@ impl<S: StorageEngine> NodeDbLite<S> {
         ])
     }
 
-    pub(super) fn stage_indexes(&self, ops: &mut Vec<WriteOp>) -> NodeDbResult<IndexJobs> {
-        // ── Persist per-collection CSR indices ──
-        // When the pagedb segment extension is available (native PagedbStorage):
-        //   - CSR blob → pagedb segment (written after batch_write)
-        //   - B+ tree receives only the collection-name index (META_CSR_COLLECTIONS)
-        // Otherwise (WASM or non-pagedb native backends):
-        //   - CSR blob → B+ tree (Namespace::Graph, CRC32C wrapped)
-        #[cfg(not(target_arch = "wasm32"))]
-        let graph_seg_ext = self.storage.as_graph_segment_ext();
-        #[cfg(not(target_arch = "wasm32"))]
-        let csr_segment_data;
-        let csr_present;
-        {
-            let csr_map = self.csr.lock_or_recover();
-            // The checkpoints stay untrusted until the flush stores every one
-            // of them. With no CSR, an open rebuilds from the edge rows anyway.
-            csr_present = !csr_map.is_empty();
-            if csr_present {
-                ops.push(crate::engine::graph::checkpoint::incomplete_op()?);
-            }
-            let names: Vec<String> = csr_map.keys().cloned().collect();
-            let names_bytes = zerompk::to_msgpack_vec(&names)
-                .map_err(|e| NodeDbError::serialization("msgpack", e))?;
-            ops.push(WriteOp::Put {
-                ns: Namespace::Meta,
-                key: META_CSR_COLLECTIONS.to_vec(),
-                value: names_bytes,
-            });
+    /// Build `META_HNSW_COLLECTIONS`, `hnsw_id_map`, and `VECTOR_SPANS_KEY` write ops.
+    pub(super) fn vector_catalog_and_metadata_ops(&self) -> NodeDbResult<Vec<WriteOp>> {
+        let names: Vec<_> = self
+            .vector_state
+            .hnsw_indices
+            .lock_or_recover()
+            .keys()
+            .cloned()
+            .collect();
+        let names_bytes = zerompk::to_msgpack_vec(&names)
+            .map_err(|error| NodeDbError::serialization("vector index catalog", error))?;
+        let mut ops = Vec::with_capacity(3);
+        ops.push(WriteOp::Put {
+            ns: Namespace::Meta,
+            key: META_HNSW_COLLECTIONS.to_vec(),
+            value: names_bytes,
+        });
+        ops.extend(self.vector_metadata_ops()?);
+        Ok(ops)
+    }
 
-            // Mutated only via the native segment-ext path, compiled out on wasm32.
-            #[cfg(not(target_arch = "wasm32"))]
-            let mut segment_data: Vec<(String, Vec<u8>)> = Vec::new();
-            for (name, index) in csr_map.iter() {
-                let checkpoint = index
-                    .checkpoint_to_bytes()
-                    .map_err(|e| NodeDbError::serialization("csr-checkpoint", e))?;
-                #[cfg(not(target_arch = "wasm32"))]
-                if graph_seg_ext.is_some() {
-                    segment_data.push((name.clone(), checkpoint));
-                } else {
-                    ops.push(WriteOp::Put {
-                        ns: Namespace::Graph,
-                        key: format!("csr:{name}").into_bytes(),
-                        value: crate::storage::checksum::wrap(&checkpoint),
-                    });
-                }
-                #[cfg(target_arch = "wasm32")]
-                ops.push(WriteOp::Put {
-                    ns: Namespace::Graph,
-                    key: format!("csr:{name}").into_bytes(),
-                    value: crate::storage::checksum::wrap(&checkpoint),
-                });
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                csr_segment_data = segment_data;
-            }
+    /// Capture only dirty/removed vector indexes in Phase 1 (runs `check_source_authority`
+    /// only for dirty keys, skipping clean keys completely).
+    pub(super) async fn capture_vector_flush(&self) -> NodeDbResult<Option<VectorFlushCapture>> {
+        let dirty_keys = self.vector_state.dirty_keys();
+        let removed: Vec<(VectorIndexKey, u64)> = {
+            let removed_set = self.vector_state.removed_vectors.lock_or_recover();
+            removed_set
+                .iter()
+                .map(|k| (k.clone(), self.vector_state.key_epoch(k)))
+                .collect()
+        };
+        let meta_dirty = self.vector_state.metadata_dirty.load(Ordering::Acquire);
+        let meta_epoch = self.vector_state.metadata_epoch();
+        if dirty_keys.is_empty() && removed.is_empty() && !meta_dirty {
+            return Ok(None);
         }
 
-        // Capture graph heads and backing inputs from the same resident snapshot.
+        for (key, _) in &dirty_keys {
+            crate::engine::vector::durable::check_source_authority(&self.vector_state, key).await?;
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         let segmented = self.storage.as_vector_segment_ext().is_some();
         #[cfg(target_arch = "wasm32")]
         let segmented = false;
-        let mut segment_jobs = Vec::new();
+
+        let mut items = Vec::with_capacity(dirty_keys.len());
         {
             let indices = self.vector_state.hnsw_indices.lock_or_recover();
-            let names: Vec<_> = indices.keys().cloned().collect();
-            let names_bytes = zerompk::to_msgpack_vec(&names)
-                .map_err(|error| NodeDbError::serialization("vector index catalog", error))?;
-            ops.push(WriteOp::Put {
-                ns: Namespace::Meta,
-                key: META_HNSW_COLLECTIONS.to_vec(),
-                value: names_bytes,
-            });
-            // Durable rows persist on insertion. The derived ID map and spans persist here.
-            ops.extend(self.vector_metadata_ops()?);
-            {
-                let configs = self.vector_state.index_configs.lock_or_recover();
-                for (key, config) in configs.iter() {
-                    if !indices.contains_key(key) {
-                        ops.push(config.put_op(key)?);
+            for (key, epoch) in dirty_keys {
+                let Some(index) = indices.get(&key) else {
+                    continue;
+                };
+                let stale_config_op = {
+                    let configs = self.vector_state.index_configs.lock_or_recover();
+                    let revisions = self.vector_state.graph_revisions.lock_or_recover();
+                    match (configs.get(&key), revisions.get(&key)) {
+                        (Some(config), actual) if actual != Some(&config.stamp()) => {
+                            Some(config.put_op(&key)?)
+                        }
+                        _ => None,
                     }
-                }
-            }
-            for (key, index) in indices.iter() {
-                let config = self
-                    .vector_state
-                    .index_configs
-                    .lock_or_recover()
-                    .get(key)
-                    .cloned();
-                let actual = self
-                    .vector_state
-                    .graph_revisions
-                    .lock_or_recover()
-                    .get(key)
-                    .cloned();
-                if let Some(config) = &config
-                    && actual.as_ref() != Some(&config.stamp())
-                {
-                    // A failed graph publication cannot bless a stale cache with a newer source revision.
-                    ops.push(config.put_op(key)?);
+                };
+                if let Some(op) = stale_config_op {
+                    items.push(VectorFlushItem {
+                        key,
+                        epoch,
+                        kind: VectorFlushKind::ConfigOnly(op),
+                        invalidated: false,
+                    });
                     continue;
                 }
                 let prepared = crate::engine::vector::checkpoint::prepare_checkpoint(
                     &self.vector_state,
-                    key,
+                    &key,
                     index,
                     segmented,
                 )?;
-                ops.extend(prepared.ops.iter().cloned());
-                // Source writes never persist the sidecar. The checkpoint carries it at the graph's stamp.
-                if let Some(op) =
+                let sidecar_op =
                     crate::engine::vector::sidecar::persist::prepare_current_sidecar_write(
                         &self.vector_state,
-                        key,
+                        &key,
                         &prepared.stamp,
-                    )?
-                {
-                    ops.push(op);
-                }
-                segment_jobs.push((key.clone(), prepared));
+                    )?;
+                items.push(VectorFlushItem {
+                    key,
+                    epoch,
+                    kind: VectorFlushKind::Checkpoint {
+                        prepared: Box::new(prepared),
+                        sidecar_op,
+                    },
+                    invalidated: false,
+                });
             }
         }
 
-        Ok(IndexJobs {
-            csr_present,
-            #[cfg(not(target_arch = "wasm32"))]
-            csr: csr_segment_data,
-            vectors: segment_jobs,
-        })
+        Ok(Some(VectorFlushCapture {
+            items,
+            removed,
+            meta_dirty,
+            meta_epoch,
+        }))
     }
 }
 

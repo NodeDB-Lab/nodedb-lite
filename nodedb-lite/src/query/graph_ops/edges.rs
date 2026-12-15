@@ -55,6 +55,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             crdt: &self.crdt,
             csr: &self.csr,
             csr_published: &self.csr_published,
+            csr_state: &self.csr_state,
             engine: self,
             gates: &self.edge_write_gates,
             governor: &self.governor,

@@ -24,7 +24,7 @@ use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
 use crate::engine::strict::forget::ForgetStrictCollection;
 use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
-use crate::engine::vector::prepared_source::PreparedVectorGroup;
+use crate::engine::vector::prepared_source::PreparedVectorDrop;
 use crate::error::LiteError;
 use crate::nodedb::KvLocalState;
 use crate::query::engine::LiteQueryEngine;
@@ -73,7 +73,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             Some(_) => Some(self.columnar.prepare_drop(name).await?),
             None => None,
         };
-        let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
+        let vectors = PreparedVectorDrop::prepare(&self.vector_state, name).await?;
+        let has_vector_keys = vectors.has_keys();
         let metric = self.prepare_metric_clear(name).await?;
         let ddl = self.indexes.admit_ddl(&self.fts_state.commits).await?;
         // The edge gate keeps every label write of the collection out until
@@ -116,14 +117,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .await?;
         writes.extend(sparse.take_writes());
 
-        // The ordinals of the vector reset and of the R-tree clear.
-        crate::query::physical_visitor::stage_collection_clear(
-            &mut vectors,
-            permit.ordinal_admission(),
-            &self.vector_state,
-            name,
-        )
-        .await?;
         let (vector_writes, vector_sources, lease) = vectors.into_parts();
         writes.extend(vector_writes);
         let mut spatial = PreparedSpatialMutation::new(
@@ -131,7 +124,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             crate::runtime::next_system_ordinal(permit.ordinal_admission()),
         );
         // A purge queues no spatial delete for Origin.
-        drop(spatial.clear(self.storage.as_ref(), name).await?);
+        drop(spatial.drop_collection(self.storage.as_ref(), name).await?);
         writes.extend(spatial.take_writes()?);
         writes.extend(collection_meta_deletes(name));
 
@@ -152,6 +145,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                                     DropCsr::new(
                                         Arc::clone(&self.csr),
                                         Arc::clone(&self.csr_published),
+                                        Arc::clone(&self.csr_state),
                                         Arc::clone(&self.fts_state.commits.snapshots),
                                         name,
                                     ),
@@ -190,6 +184,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         .execute_admitted(permit)
         .await?;
+        if has_vector_keys {
+            PreparedVectorDrop::drain_dropped(&self.vector_state).await?;
+        }
         self.remove_schema_version(name);
         self.forget_field_rules(name)?;
         match segments {

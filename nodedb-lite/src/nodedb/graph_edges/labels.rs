@@ -54,6 +54,7 @@ async fn write_admitted<S: StorageEngine>(
     let mut steps = PendingPasses::new(
         handles.csr.clone(),
         handles.csr_published.clone(),
+        handles.csr_state.clone(),
         handles.admission.clone(),
         gates,
         handles.graph_memory(),
