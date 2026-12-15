@@ -40,8 +40,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// 1. Brief `admit_exclusive`: drain KV, purge expired index versions, maintain
     ///    columnar, and capture snapshots + epochs for dirty artifacts only.
     /// 2. No `admit_exclusive`: serialize dirty CSRs and execute heavy segment/storage I/O.
-    /// 3. Brief `admit_exclusive`: verify per-subsystem epochs and commit metadata,
-    ///    completeness markers, and clean flags only for unchanged subsystems.
+    /// 3. Non-blocking `try_admit_exclusive`: verify per-subsystem epochs and commit
+    ///    metadata, completeness markers, and clean flags only for unchanged subsystems;
+    ///    skip commit cleanly if a writer or queued DDL holds admission so dirty flags
+    ///    remain intact for the next flush.
     pub async fn flush(&self) -> NodeDbResult<()> {
         let _flush_guard = self.flush_lock.lock().await;
         let mut plan = {
@@ -52,7 +54,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         };
         self.execute_flush_io(&mut plan).await?;
-        let permit = self.fts_state.admit_exclusive().await?;
+        let Some(permit) = self.fts_state.try_admit_exclusive()? else {
+            return Ok(());
+        };
         self.commit_flush_plan(plan, &permit).await
     }
 

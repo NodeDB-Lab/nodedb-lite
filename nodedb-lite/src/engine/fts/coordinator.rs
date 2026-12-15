@@ -110,6 +110,21 @@ impl FtsState {
         Ok(self.hold_admission(permit))
     }
 
+    /// Try to admit one exclusive write without waiting on an active or queued holder.
+    ///
+    /// Returns `Ok(None)` when another writer holds or claims `mutation_gate`.
+    pub(crate) fn try_admit_exclusive(
+        self: &Arc<Self>,
+    ) -> Result<Option<TextMutationPermit>, LiteError> {
+        self.refuse_own_block()?;
+        self.commits.check_writable("write")?;
+        let Ok(permit) = self.mutation_gate.clone().try_lock_owned() else {
+            return Ok(None);
+        };
+        self.commits.check_available()?;
+        Ok(Some(self.hold_admission(permit)))
+    }
+
     pub(crate) async fn admit_shutdown_exclusive(
         self: &Arc<Self>,
     ) -> Result<TextMutationPermit, LiteError> {
@@ -409,5 +424,33 @@ mod tests {
         drop(permit);
         assert_eq!(one.commits.snapshots.horizon(), drawn);
         assert_eq!(other.commits.snapshots.horizon(), other_start);
+    }
+
+    #[tokio::test]
+    async fn try_admit_exclusive_yields_to_held_or_queued_admission() {
+        use std::task::Poll;
+
+        let state = state();
+        let permit = state.try_admit_exclusive().unwrap().unwrap();
+        assert!(state.try_admit_exclusive().unwrap().is_none());
+
+        let mut queued = Box::pin(state.admit_exclusive());
+        std::future::poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        drop(permit);
+        assert!(state.try_admit_exclusive().unwrap().is_none());
+
+        drop(queued.await.unwrap());
+        assert!(state.try_admit_exclusive().unwrap().is_some());
+
+        state.commits.fence("fenced".into());
+        assert!(matches!(
+            state.try_admit_exclusive(),
+            Err(LiteError::Storage { .. })
+        ));
     }
 }
