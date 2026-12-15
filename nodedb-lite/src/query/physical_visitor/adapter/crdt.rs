@@ -428,6 +428,14 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                      which Lite does not implement locally"
                 .into(),
         }),
+
+        // Server-side admission leg for `CRDT MERGE` on Origin; Lite does not
+        // run the Origin two-phase CRDT admission pipeline locally.
+        CrdtOp::BuildMergeDelta { .. } => Err(LiteError::Unsupported {
+            detail: "BuildMergeDelta is an Origin CRDT admission leg, \
+                     which Lite does not implement locally"
+                .into(),
+        }),
     }
 }
 
