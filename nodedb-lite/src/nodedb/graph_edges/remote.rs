@@ -22,6 +22,7 @@ use crate::engine::graph::checkpoint::is_edge_collection;
 use crate::engine::graph::edge::EDGE_CRDT_PREFIX;
 use crate::engine::graph::index::CsrIndex;
 use crate::engine::graph::published::{CsrMap, CsrPublished, cow_csr_mut_replaced, with_csr_write};
+use crate::engine::graph::tracker::{CsrTrackerHandle, tracked_put_edge, tracked_remove_edge};
 use crate::error::LiteError;
 use crate::nodedb::{LockExt, NodeDbLite};
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
@@ -37,6 +38,7 @@ pub(crate) struct RemoteEdgeRefresh {
     crdt: Arc<Mutex<CrdtEngine>>,
     csr: CsrMap,
     csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+    csr_state: CsrTrackerHandle,
     memory: ScopedMemory,
     /// The `__edges__` CRDT collection.
     collection: String,
@@ -168,6 +170,15 @@ impl RemoteEdgeRefresh {
             notes,
             Some(&touched),
             |indices, deferred| -> Result<(), RefreshError> {
+                let mut tracker = self.csr_state.lock_or_recover();
+                let mut mem = match indices.get(graph) {
+                    Some(idx) if tracker.has_collection(graph) => {
+                        let _ = idx;
+                        tracker.collection_mem_bytes(graph)
+                    }
+                    Some(idx) => idx.estimated_memory_bytes(),
+                    None => 8,
+                };
                 let slot = indices
                     .entry(graph.to_string())
                     .or_insert_with(|| Arc::new(CsrIndex::new(self.memory.clone())));
@@ -177,26 +188,30 @@ impl RemoteEdgeRefresh {
                     deferred.push(old);
                 }
                 for (src, label, dst, edge_id) in prior {
-                    index.remove_edge_with_id_in_collection(src, label, dst, edge_id, "");
+                    tracked_remove_edge(index, &mut mem, src, label, dst, edge_id);
                 }
+                let mut put_err: Option<RefreshError> = None;
                 for edge in current {
-                    index
-                        .put_edge_with_id_in_collection(
-                            &edge.src,
-                            &edge.label,
-                            &edge.dst,
-                            &edge.edge_id,
-                            "",
-                            edge.weight,
-                        )
-                        .map(drop)
-                        .map_err(|error| {
-                            let detail = format!(
-                                "remote edge adjacency rejected '{collection}' ({})-[{}]->({}): {error}; correct the remote edge and retry",
-                                edge.src, edge.label, edge.dst
-                            );
-                            adjacency_error(error, detail)
-                        })?;
+                    if let Err(error) = tracked_put_edge(
+                        index,
+                        &mut mem,
+                        &edge.src,
+                        &edge.label,
+                        &edge.dst,
+                        &edge.edge_id,
+                        edge.weight,
+                    ) {
+                        let detail = format!(
+                            "remote edge adjacency rejected '{collection}' ({})-[{}]->({}): {error}; correct the remote edge and retry",
+                            edge.src, edge.label, edge.dst
+                        );
+                        put_err = Some(adjacency_error(error, detail));
+                        break;
+                    }
+                }
+                tracker.record_mutation(graph, mem);
+                if let Some(err) = put_err {
+                    return Err(err);
                 }
                 Ok(())
             },
@@ -257,7 +272,11 @@ impl RemoteEdgeRefresh {
                         }
                     }
                 }
-                if let Some(old) = indices.insert(graph.to_string(), Arc::new(index)) {
+                let inserted = Arc::new(index);
+                self.csr_state
+                    .lock_or_recover()
+                    .record_recomputed(graph, &inserted);
+                if let Some(old) = indices.insert(graph.to_string(), inserted) {
                     deferred.push(old);
                 }
                 Ok(())
@@ -317,6 +336,7 @@ impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
             crdt: Arc::clone(self.crdt),
             csr: Arc::clone(self.csr),
             csr_published: Arc::clone(self.csr_published),
+            csr_state: Arc::clone(self.csr_state),
             memory: self.graph_memory(),
             collection: collection.to_owned(),
             scope,

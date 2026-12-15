@@ -66,7 +66,6 @@ impl SourceRows {
     }
 
     /// Whether no source row is recorded.
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }

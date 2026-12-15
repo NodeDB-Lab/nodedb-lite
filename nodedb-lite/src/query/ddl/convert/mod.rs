@@ -10,5 +10,4 @@ mod targets;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_support;
 
-pub(in crate::query::ddl) use retire::Landing;
 pub(in crate::query) use schema::default_convert_schema;

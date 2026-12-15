@@ -292,13 +292,18 @@ impl FtsCollectionManager {
         if prepared.installed {
             return Ok(());
         }
-        for (id, &surrogate) in &prepared.surrogates.forward {
-            self.id_to_surrogate.insert(id.clone(), surrogate);
-            self.surrogate_to_id.insert(surrogate, id.clone());
+        if !prepared.surrogates.forward.is_empty() {
+            for (id, &surrogate) in &prepared.surrogates.forward {
+                self.id_to_surrogate.insert(id.clone(), surrogate);
+                self.surrogate_to_id.insert(surrogate, id.clone());
+            }
+            self.mark_surrogates_dirty();
         }
         self.next_surrogate = self.next_surrogate.max(prepared.surrogates.next_surrogate);
         for (key, index) in prepared.created.drain() {
-            self.indices.entry(key).or_insert(index);
+            let is_new = !self.indices.contains_key(&key);
+            self.indices.entry(key.clone()).or_insert(index);
+            self.mark_index_dirty(key, is_new);
         }
         for (key, growth) in prepared.growth.drain() {
             match self.retained.get_mut(&key) {
@@ -404,7 +409,7 @@ impl FtsCollectionManager {
                 format!("index '{}' is absent at publication", step.key),
             )
         })?;
-        match &step.change {
+        let res = match &step.change {
             StepChange::Purge => {
                 super::versioned::purge_at(collection, index, &step.key, step.surrogate)?;
                 if let Some(lease) = self.retained.get_mut(&step.key) {
@@ -421,18 +426,23 @@ impl FtsCollectionManager {
                     *ordinal,
                 )?;
                 if tokens.is_empty() {
-                    return Ok(());
+                    Ok(())
+                } else {
+                    super::versioned::index_at(
+                        collection,
+                        index,
+                        &step.key,
+                        step.surrogate,
+                        tokens,
+                        *ordinal,
+                    )
                 }
-                super::versioned::index_at(
-                    collection,
-                    index,
-                    &step.key,
-                    step.surrogate,
-                    tokens,
-                    *ordinal,
-                )
             }
+        };
+        if res.is_ok() {
+            self.mark_index_dirty(step.key.clone(), false);
         }
+        res
     }
 
     /// Refuse `collection` while its live text lacks a committed write.

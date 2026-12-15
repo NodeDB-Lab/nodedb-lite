@@ -192,11 +192,12 @@ impl SparseVectorManager {
             let Some(row) = prepared.rows.pop_front() else {
                 break;
             };
-            self.reconcile_document_fields_at(
+            self.reconcile_document_fields_tracked(
                 &prepared.collection,
                 &row.id,
                 &row.fields,
                 row.ordinal,
+                false,
             );
             self.sources.remove_document(&prepared.collection, &row.id);
         }
@@ -206,11 +207,12 @@ impl SparseVectorManager {
     /// Apply remaining touched documents under the gate, and forget their removed source rows.
     pub(crate) fn publish_document_changes(&mut self, prepared: PreparedSparseDocuments) {
         for row in prepared.rows {
-            self.reconcile_document_fields_at(
+            self.reconcile_document_fields_tracked(
                 &prepared.collection,
                 &row.id,
                 &row.fields,
                 row.ordinal,
+                false,
             );
             self.sources.remove_document(&prepared.collection, &row.id);
         }

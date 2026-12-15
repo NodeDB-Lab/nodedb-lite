@@ -61,6 +61,9 @@ impl CrdtEngine {
         if sync {
             for delta in pending {
                 let mutation_id = delta.mutation_id;
+                self.pending_delta_bytes = self
+                    .pending_delta_bytes
+                    .saturating_add(delta.delta_bytes.len());
                 self.pending_deltas.push(delta);
                 self.mark_delta_unpersisted(mutation_id);
             }

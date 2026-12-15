@@ -2,15 +2,107 @@
 
 //! Publish exact tree reachability with its catalog and document maps.
 
+#[cfg(test)]
 use std::collections::{HashMap, HashSet};
 
 use nodedb_types::Namespace;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+use crate::engine::spatial::dirty::SpatialFlushCapture;
 use crate::engine::spatial::identity::{self, CATALOG_KEY, NEXT_ID_KEY};
+#[cfg(test)]
 use crate::engine::spatial::index::DocKey;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
+/// Selectively write only dirty spatial trees, delete removed trees, and update
+/// catalog/next_id only when changed. Never sweeps unrelated clean trees.
+pub(crate) async fn flush_spatial_selective<S: StorageEngine>(
+    storage: &S,
+    capture: &SpatialFlushCapture,
+) -> NodeDbResult<()> {
+    if capture.dirty_checkpoints.is_empty()
+        && capture.removed_trees.is_empty()
+        && capture.catalog.is_none()
+        && capture.next_id.is_none()
+    {
+        return Ok(());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let segments = storage.as_spatial_segment_ext();
+    #[cfg(not(target_arch = "wasm32"))]
+    let native = segments.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let native = false;
+
+    let mut ops = Vec::new();
+    ops.push(crate::engine::spatial::trust::incomplete_op().map_err(NodeDbError::from)?);
+    if let Some(keys) = &capture.catalog {
+        let refs: Vec<(&str, &str)> = keys.iter().map(|(c, f)| (c.as_str(), f.as_str())).collect();
+        ops.push(put(CATALOG_KEY.to_vec(), encode(&refs)?));
+    }
+    if let Some(next_id) = capture.next_id {
+        ops.push(put(NEXT_ID_KEY.to_vec(), encode(&next_id)?));
+    }
+    for (collection, field) in &capture.removed_trees {
+        ops.push(WriteOp::Delete {
+            ns: Namespace::Spatial,
+            key: identity::docmap_key(collection, field)?,
+        });
+        ops.push(WriteOp::Delete {
+            ns: Namespace::Spatial,
+            key: identity::tree_key(collection, field)?,
+        });
+    }
+    let envelopes: Vec<_> = capture
+        .dirty_checkpoints
+        .iter()
+        .map(|(_, _, tree)| crate::storage::checksum::wrap(tree))
+        .collect();
+    for ((collection, field, _), envelope) in capture.dirty_checkpoints.iter().zip(&envelopes) {
+        let pairs = capture
+            .docmaps
+            .get(&(collection.clone(), field.clone()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        ops.push(put(
+            identity::docmap_key(collection, field)?,
+            encode(&pairs)?,
+        ));
+        let pointer = if native {
+            encode(&(0u8, &[] as &[u8]))?
+        } else {
+            encode(&(1u8, envelope))?
+        };
+        ops.push(put(identity::tree_key(collection, field)?, pointer));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(segments) = segments {
+        use crate::storage::spatial_segment_ext::SpatialSegmentWrite;
+        for (collection, field) in &capture.removed_trees {
+            segments
+                .delete_spatial_segment(collection, field)
+                .await
+                .map_err(NodeDbError::from)?;
+        }
+        let trees: Vec<_> = capture
+            .dirty_checkpoints
+            .iter()
+            .zip(&envelopes)
+            .map(|((collection, field, _), bytes)| SpatialSegmentWrite {
+                collection,
+                field,
+                bytes,
+            })
+            .collect();
+        return segments
+            .write_spatial_checkpoint(&trees, &ops)
+            .await
+            .map_err(NodeDbError::from);
+    }
+    storage.batch_write(&ops).await.map_err(NodeDbError::from)
+}
+
+#[cfg(test)]
 pub(crate) async fn flush_spatial<S: StorageEngine>(
     storage: &S,
     checkpoints: &[(String, String, Vec<u8>)],
@@ -108,6 +200,7 @@ fn put(key: Vec<u8>, value: Vec<u8>) -> WriteOp {
     }
 }
 
+#[cfg(test)]
 async fn sweep_stale<S: StorageEngine>(storage: &S, ops: &mut Vec<WriteOp>) -> NodeDbResult<()> {
     let written: HashSet<_> = ops
         .iter()

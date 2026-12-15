@@ -34,6 +34,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             mgr.apply_sources(
                 crate::engine::sparse_vector::source::read_all(storage.as_ref()).await?,
             );
+            if present {
+                mgr.set_needs_complete(true);
+            }
         }
         Ok((mgr, present))
     }

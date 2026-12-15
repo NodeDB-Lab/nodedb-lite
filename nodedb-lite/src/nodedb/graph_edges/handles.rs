@@ -15,6 +15,7 @@ use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::graph::published::{CsrMap, CsrPublished};
+use crate::engine::graph::tracker::CsrTrackerHandle;
 use crate::nodedb::NodeDbLite;
 use crate::storage::engine::StorageEngine;
 
@@ -28,6 +29,7 @@ pub(crate) struct EdgeUnitHandles<'h, S: StorageEngine> {
     pub crdt: &'h Arc<Mutex<CrdtEngine>>,
     pub csr: &'h CsrMap,
     pub csr_published: &'h Arc<Mutex<Arc<CsrPublished>>>,
+    pub csr_state: &'h CsrTrackerHandle,
     pub engine: &'h crate::query::engine::LiteQueryEngine<S>,
     pub gates: &'h EdgeWriteGates,
     pub governor: &'h Arc<MemoryGovernor>,
@@ -74,6 +76,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             crdt: &self.crdt,
             csr: &self.csr,
             csr_published: &self.csr_published,
+            csr_state: &self.csr_state,
             engine: &self.query_engine,
             gates: &self.query_engine.edge_write_gates,
             governor: &self.governor,

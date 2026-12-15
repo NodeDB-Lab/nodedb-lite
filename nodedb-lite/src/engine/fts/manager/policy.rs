@@ -121,6 +121,7 @@ impl FtsCollectionManager {
                 let index = self.new_index_for(&key)?;
                 self.indices.insert(key.clone(), index);
                 self.retained.insert(key.clone(), retained);
+                self.mark_index_dirty(key.clone(), true);
             }
             let index = self.indices.get(&key).ok_or_else(|| {
                 super::registry::fts_err(collection, format!("declared index '{key}' is absent"))
@@ -144,10 +145,19 @@ impl FtsCollectionManager {
             self.surrogates_of_indexes(|key| super::registry::key_of_collection(key, collection));
         self.stale.remove(collection);
         self.clear_suspended(collection);
+        let removed_keys: Vec<_> = self
+            .indices
+            .keys()
+            .filter(|key| super::registry::key_of_collection(key, collection))
+            .cloned()
+            .collect();
         self.indices
             .retain(|key, _| !super::registry::key_of_collection(key, collection));
         self.retained
             .retain(|key, _| !super::registry::key_of_collection(key, collection));
+        for key in removed_keys {
+            self.mark_index_removed(key);
+        }
         self.release_unheld(dropped?)
     }
 

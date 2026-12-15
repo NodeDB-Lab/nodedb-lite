@@ -37,6 +37,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let collections = crdt.collection_names();
         let mut rebuilt = std::collections::HashSet::new();
         let mut spatial = self.spatial.lock_or_recover();
+        let prior_keys: std::collections::HashSet<(String, String)> =
+            spatial.tree_keys().into_iter().collect();
         spatial.clear_all();
         for row in &rows {
             spatial.index_document(
@@ -95,6 +97,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 rebuilt.insert(collection.clone());
             }
         }
+        spatial.finish_open_rebuild(prior_keys);
         drop(spatial);
         for collection in rebuilt {
             self.fts_state

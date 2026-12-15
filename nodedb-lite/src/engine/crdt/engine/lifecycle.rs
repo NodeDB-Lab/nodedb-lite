@@ -82,6 +82,8 @@ impl CrdtEngine {
             live_id_collection_bytes: HashMap::new(),
             next_mutation_id: AtomicU64::new(1),
             pending_deltas: Vec::new(),
+            pending_delta_bytes: 0,
+            delta_storage_reconciled: false,
             acked_versions: HashMap::new(),
             policies: nodedb_crdt::PolicyRegistry::new(),
             registered_collections: std::collections::HashSet::new(),

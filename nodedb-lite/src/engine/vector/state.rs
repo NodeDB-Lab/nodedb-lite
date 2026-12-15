@@ -8,6 +8,7 @@
 //! engine boundary.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nodedb_mem::ScopedMemory;
@@ -40,6 +41,16 @@ pub struct VectorState<S: StorageEngine> {
             crate::engine::vector::checkpoint::GraphStamp,
         >,
     >,
+    pub(crate) flushed_stamps: Mutex<
+        HashMap<
+            crate::engine::vector::VectorIndexKey,
+            crate::engine::vector::checkpoint::GraphStamp,
+        >,
+    >,
+    pub(crate) removed_vectors: Mutex<HashSet<crate::engine::vector::VectorIndexKey>>,
+    pub(crate) epochs: Mutex<HashMap<crate::engine::vector::VectorIndexKey, u64>>,
+    pub(crate) metadata_dirty: AtomicBool,
+    pub(crate) metadata_epoch: AtomicU64,
     pub(crate) index_configs: Mutex<
         HashMap<
             crate::engine::vector::VectorIndexKey,
@@ -116,6 +127,11 @@ pub struct RestoredVectorState<S: StorageEngine> {
     >,
     pub id_map: VectorIdMap,
     pub spans: VectorSpans,
+    pub flushed_stamps: HashMap<
+        crate::engine::vector::VectorIndexKey,
+        crate::engine::vector::checkpoint::GraphStamp,
+    >,
+    pub metadata_dirty: bool,
     pub memory: ScopedMemory,
 }
 
@@ -126,6 +142,11 @@ impl<S: StorageEngine> VectorState<S> {
             prepared_memory: Mutex::new(HashMap::new()),
             sidecar_revisions: Mutex::new(HashMap::new()),
             graph_revisions: Mutex::new(HashMap::new()),
+            flushed_stamps: Mutex::new(HashMap::new()),
+            removed_vectors: Mutex::new(HashSet::new()),
+            epochs: Mutex::new(HashMap::new()),
+            metadata_dirty: AtomicBool::new(false),
+            metadata_epoch: AtomicU64::new(0),
             index_configs: Mutex::new(HashMap::new()),
             hnsw_indices: Mutex::new(HashMap::new()),
             vector_id_map: Mutex::new(VectorIdMap::new()),
@@ -177,6 +198,11 @@ impl<S: StorageEngine> VectorState<S> {
             prepared_memory: Mutex::new(HashMap::new()),
             sidecar_revisions: Mutex::new(HashMap::new()),
             graph_revisions: Mutex::new(graph_revisions),
+            flushed_stamps: Mutex::new(restored.flushed_stamps),
+            removed_vectors: Mutex::new(HashSet::new()),
+            epochs: Mutex::new(HashMap::new()),
+            metadata_dirty: AtomicBool::new(restored.metadata_dirty),
+            metadata_epoch: AtomicU64::new(0),
             index_configs: Mutex::new(restored.configs),
             hnsw_indices: Mutex::new(restored.indices),
             vector_id_map: Mutex::new(restored.id_map),

@@ -2,8 +2,6 @@
 
 //! DDL handler for bitemporal schemaless document collections.
 
-use std::collections::HashSet;
-
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -13,7 +11,6 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
-use super::convert::Landing;
 use super::engine_meta::collection_meta_deletes;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
@@ -147,12 +144,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .lock()
             .map_err(|_| LiteError::LockPoisoned)?
             .list_ids(name);
-        let landing = Landing {
-            ids: HashSet::new(),
-            sparse_rows: &[],
-            metadata,
-        };
-        self.retire_schemaless_source(permit, name, &ids, landing)
+        self.drop_schemaless_source(permit, name, &ids, metadata)
             .await?;
         self.fts_state
             .manager

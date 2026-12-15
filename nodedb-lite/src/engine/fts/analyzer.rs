@@ -36,6 +36,7 @@ impl FtsCollectionManager {
             if let Some(idx) = self.indices.get(&key) {
                 idx.set_collection_analyzer(0, 0, collection, analyzer_name)
                     .map_err(|e| fts_err(collection, e))?;
+                self.mark_index_dirty(key, false);
             }
         }
         Ok(())
@@ -51,6 +52,7 @@ impl FtsCollectionManager {
             if let Some(idx) = self.indices.get(&key) {
                 idx.set_collection_fuzzy(0, 0, collection, fuzzy)
                     .map_err(|e| fts_err(collection, e))?;
+                self.mark_index_dirty(key, false);
             }
         }
         Ok(())

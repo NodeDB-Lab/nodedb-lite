@@ -7,6 +7,7 @@
 mod block;
 mod block_reads;
 mod cut;
+mod dirty;
 mod fields;
 #[cfg(test)]
 mod identity_tests;

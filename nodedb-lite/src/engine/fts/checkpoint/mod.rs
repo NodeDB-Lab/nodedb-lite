@@ -19,9 +19,13 @@ mod trust;
 mod write;
 
 pub(crate) use restore::{restore_fts, restore_fts_with_mode};
+#[cfg(test)]
 pub(crate) use serialize::serialize_fts;
+pub(crate) use serialize::{FtsFlushCapture, serialize_fts_selective};
 pub(crate) use trust::{
     checkpoint_compatible, checkpoint_incomplete_op, persist_checkpoint_complete,
     persist_checkpoint_incomplete,
 };
+#[cfg(test)]
 pub(crate) use write::write_serialized_fts;
+pub(crate) use write::write_serialized_fts_selective;

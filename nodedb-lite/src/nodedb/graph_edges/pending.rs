@@ -19,10 +19,11 @@ use crate::engine::graph::csr_unit::{CsrEdge, CsrPass, StagedPass, check_csr_gro
 use crate::engine::graph::index::CsrIndex;
 use crate::engine::graph::node_labels::{MAX_NODE_LABEL_NAMES, NodeLabelRows};
 use crate::engine::graph::published::{CsrMap, CsrPublished, cow_csr_mut_replaced, with_csr_write};
+use crate::engine::graph::tracker::{CsrTrackerHandle, tracked_apply_labels, tracked_apply_pass};
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
-use crate::query::txn::graph::{StagedLabels, apply_labels};
+use crate::query::txn::graph::StagedLabels;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
@@ -35,6 +36,7 @@ use super::gate::EdgeWriteGuard;
 pub(super) struct PendingPasses {
     csr: CsrMap,
     csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+    csr_state: CsrTrackerHandle,
     fts: Arc<FtsState>,
     _gates: Vec<EdgeWriteGuard>,
     memory: ScopedMemory,
@@ -47,6 +49,7 @@ impl PendingPasses {
     pub(super) fn new(
         csr: CsrMap,
         csr_published: Arc<Mutex<Arc<CsrPublished>>>,
+        csr_state: CsrTrackerHandle,
         fts: Arc<FtsState>,
         gates: Vec<EdgeWriteGuard>,
         memory: ScopedMemory,
@@ -54,6 +57,7 @@ impl PendingPasses {
         Self {
             csr,
             csr_published,
+            csr_state,
             fts,
             _gates: gates,
             memory,
@@ -160,16 +164,52 @@ impl PendingPasses {
             notes,
             Some(&touched),
             |map, deferred| {
+                let mut tracker = self.csr_state.lock_or_recover();
                 let mut first_error: Option<LiteError> = None;
                 for staged in &self.passes {
-                    if let Err(error) = staged.apply_to(map, &self.memory, deferred) {
-                        first_error.get_or_insert(error);
+                    let existing = map.get(&staged.collection);
+                    if staged.pass == CsrPass::Remove && existing.is_none() {
+                        continue;
+                    }
+                    let mut mem = match existing {
+                        Some(idx) if tracker.has_collection(&staged.collection) => {
+                            let _ = idx;
+                            tracker.collection_mem_bytes(&staged.collection)
+                        }
+                        Some(idx) => idx.estimated_memory_bytes(),
+                        None => 8,
+                    };
+                    let slot = map
+                        .entry(staged.collection.clone())
+                        .or_insert_with(|| Arc::new(CsrIndex::new(self.memory.clone())));
+                    match cow_csr_mut_replaced(slot, &self.memory) {
+                        Ok((csr, replaced)) => {
+                            if let Some(old) = replaced {
+                                deferred.push(old);
+                            }
+                            if let Err(error) = tracked_apply_pass(csr, &mut mem, staged) {
+                                first_error.get_or_insert(error);
+                            }
+                            tracker.record_mutation(&staged.collection, mem);
+                        }
+                        Err(error) => {
+                            first_error.get_or_insert(error);
+                        }
                     }
                 }
                 for change in &self.labels {
                     if !change.set && !map.contains_key(&change.collection) {
                         continue;
                     }
+                    let existing = map.get(&change.collection);
+                    let mut mem = match existing {
+                        Some(idx) if tracker.has_collection(&change.collection) => {
+                            let _ = idx;
+                            tracker.collection_mem_bytes(&change.collection)
+                        }
+                        Some(idx) => idx.estimated_memory_bytes(),
+                        None => 8,
+                    };
                     let slot = map
                         .entry(change.collection.clone())
                         .or_insert_with(|| Arc::new(CsrIndex::new(self.memory.clone())));
@@ -178,9 +218,10 @@ impl PendingPasses {
                             if let Some(old) = replaced {
                                 deferred.push(old);
                             }
-                            if let Err(error) = apply_labels(csr, change) {
+                            if let Err(error) = tracked_apply_labels(csr, &mut mem, change) {
                                 first_error.get_or_insert(error);
                             }
+                            tracker.record_mutation(&change.collection, mem);
                         }
                         Err(error) => {
                             first_error.get_or_insert(error);

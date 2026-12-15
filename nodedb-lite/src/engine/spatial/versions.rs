@@ -124,9 +124,15 @@ impl SpatialIndexManager {
     /// Drop every ended entry of `collection.field` no cut at or above
     /// `horizon` reads. Returns the number of entries dropped.
     pub fn purge_versions_below(&mut self, collection: &str, field: &str, horizon: i64) -> usize {
-        self.indices
-            .get_mut(&(collection.to_string(), field.to_string()))
-            .map_or(0, |tree| tree.purge_versions_below(horizon))
+        let key = (collection.to_string(), field.to_string());
+        let purged = self
+            .indices
+            .get_mut(&key)
+            .map_or(0, |tree| tree.purge_versions_below(horizon));
+        if purged > 0 {
+            self.mark_tree_dirty(key, false, false);
+        }
+        purged
     }
 
     /// The number of ended entries `collection.field` holds.

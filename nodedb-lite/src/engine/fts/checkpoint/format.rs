@@ -7,7 +7,8 @@ use nodedb_types::Surrogate;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use super::keys::{
-    COLLECTIONS_KEY, LAYOUT_KEY, SURROGATES_KEY, doclens_key, meta_key, posting_key, segment_name,
+    COLLECTIONS_KEY, LAYOUT_KEY, SURROGATES_KEY, doclens_key, meta_key, posting_key,
+    posting_prefix, segment_name,
 };
 
 /// Existing per-field layout value. Identity encoding does not change its version.

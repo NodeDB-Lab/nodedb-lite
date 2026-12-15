@@ -155,6 +155,7 @@ impl<S: StorageEngine> PreparedSourcePublication for PreparedVectorSource<S> {
             .lock_or_recover()
             .insert(key.clone(), stamp.clone());
         state.evicted.lock_or_recover().remove(&key);
+        state.mark_key_mutated(&key);
         let sidecar = SidecarUpdate {
             codec,
             rebuild: codec_changed || reset,
@@ -275,7 +276,9 @@ fn discard<S: StorageEngine>(
     notes.defer_drop(state.codec_sidecars.lock_or_recover().remove(key));
     state.sidecar_revisions.lock_or_recover().remove(key);
     state.graph_revisions.lock_or_recover().remove(key);
+    state.flushed_stamps.lock_or_recover().remove(key);
     state.prepared_memory.lock_or_recover().remove(key);
+    state.mark_key_mutated(key);
 }
 
 /// The sidecar side of one committed write.

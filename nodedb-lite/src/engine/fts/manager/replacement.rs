@@ -88,10 +88,19 @@ impl FtsCollectionManager {
             .entry(collection.to_owned())
             .or_default()
             .extend(dropped);
+        let dropped_keys: Vec<_> = self
+            .indices
+            .keys()
+            .filter(|key| key_of_collection(key, collection) && *key != &system)
+            .cloned()
+            .collect();
         self.indices
             .retain(|key, _| !key_of_collection(key, collection) || key == &system);
         self.retained
             .retain(|key, _| !key_of_collection(key, collection) || key == &system);
+        for key in dropped_keys {
+            self.mark_index_removed(key);
+        }
         Ok(())
     }
 
@@ -113,14 +122,31 @@ impl FtsCollectionManager {
         let system = index_key(&collection, "_geohash");
         let replaced =
             self.surrogates_of_indexes(|key| key_of_collection(key, &collection) && key != &system);
+        let replaced_keys: Vec<_> = self
+            .indices
+            .keys()
+            .filter(|key| key_of_collection(key, &collection) && *key != &system)
+            .cloned()
+            .collect();
         self.indices
             .retain(|key, _| !key_of_collection(key, &collection) || key == &system);
         self.retained
             .retain(|key, _| !key_of_collection(key, &collection) || key == &system);
         let mut candidates = self.reserved.remove(&collection).unwrap_or_default();
         candidates.extend(self.orphaned.remove(&collection).unwrap_or_default());
+        let new_keys: Vec<_> = indices.keys().cloned().collect();
         self.indices.extend(indices);
         self.retained.extend(retained);
+        for key in replaced_keys {
+            if !self.indices.contains_key(&key) {
+                self.mark_index_removed(key);
+            }
+        }
+        for key in new_keys {
+            self.mark_index_dirty(key, true);
+        }
+        self.mark_surrogates_dirty();
+        self.needs_complete = true;
         self.stale.remove(&collection);
         self.clear_suspended(&collection);
         self.remove_declaration_policy(&collection);

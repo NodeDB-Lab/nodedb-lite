@@ -9,7 +9,9 @@ mod write;
 
 pub(super) use restore::validate_mappings;
 pub(crate) use restore::{RestoredSpatial, restore_spatial};
+#[cfg(test)]
 pub(crate) use write::flush_spatial;
+pub(crate) use write::flush_spatial_selective;
 
 #[cfg(test)]
 #[path = "checkpoint_tests.rs"]

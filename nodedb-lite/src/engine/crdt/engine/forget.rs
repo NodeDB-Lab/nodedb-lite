@@ -56,14 +56,17 @@ impl CrdtEngine {
         };
 
         let mut forgotten = ForgottenCollection::default();
+        let mut removed_bytes = 0usize;
         self.pending_deltas.retain(|delta| {
             if delta.collection == collection {
                 forgotten.mutation_ids.push(delta.mutation_id);
+                removed_bytes = removed_bytes.saturating_add(delta.delta_bytes.len());
                 false
             } else {
                 true
             }
         });
+        self.pending_delta_bytes = self.pending_delta_bytes.saturating_sub(removed_bytes);
         self.mark_deltas_retired(forgotten.mutation_ids.iter().copied());
         self.acked_versions.remove(collection);
 

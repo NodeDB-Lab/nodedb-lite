@@ -3,7 +3,7 @@
 //! Serialize [`FtsCollectionManager`](crate::engine::fts::FtsCollectionManager)
 //! state into write ops, without I/O.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_fts::backend::FtsBackend;
 use nodedb_fts::backend::memory::MemoryBackend;
@@ -121,10 +121,102 @@ fn metadata_ops_for_index(
 /// `(index_key, blob)` posting segments of one checkpoint.
 pub(crate) type SegmentWrites = Vec<(FtsIndexKey, Vec<u8>)>;
 
+/// Captured dirty FTS checkpoint ops, segment writes, and keys whose postings must be cleared.
+pub(crate) struct FtsFlushCapture {
+    pub(crate) ops: Vec<WriteOp>,
+    pub(crate) segment_writes: SegmentWrites,
+    pub(crate) clear_postings: Vec<FtsIndexKey>,
+    pub(crate) epoch: u64,
+    pub(crate) needs_complete: bool,
+}
+
+/// Serialize only dirty/removed FTS indexes and dirty metadata (no I/O).
+pub(crate) fn serialize_fts_selective(
+    indices: &HashMap<FtsIndexKey, FtsIndex<MemoryBackend>>,
+    dirty_indexes: &HashSet<FtsIndexKey>,
+    removed_indexes: &HashSet<FtsIndexKey>,
+    surrogates: Option<(&HashMap<String, u32>, u32)>,
+    catalog_dirty: bool,
+) -> NodeDbResult<FtsFlushCapture> {
+    let mut ops: Vec<WriteOp> = Vec::new();
+    let mut segment_writes: SegmentWrites = Vec::new();
+    let mut clear_postings: Vec<FtsIndexKey> = Vec::new();
+
+    if !dirty_indexes.is_empty()
+        || !removed_indexes.is_empty()
+        || surrogates.is_some()
+        || catalog_dirty
+    {
+        ops.push(
+            super::trust::checkpoint_incomplete_op()
+                .map_err(|e| NodeDbError::storage(e.to_string()))?,
+        );
+    }
+
+    if catalog_dirty {
+        let mut index_keys: Vec<_> = indices
+            .keys()
+            .map(|key| (key.collection(), key.field()))
+            .collect();
+        index_keys.sort_unstable();
+        ops.push(put(COLLECTIONS_KEY.to_vec(), to_msgpack(&index_keys)?));
+        ops.push(put(LAYOUT_KEY.to_vec(), vec![LAYOUT_PER_FIELD]));
+    }
+
+    if let Some((id_to_surrogate, next_surrogate)) = surrogates {
+        let surrogate_state = FtsSurrogateState {
+            id_to_surrogate: id_to_surrogate
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            next_surrogate,
+        };
+        ops.push(put(SURROGATES_KEY.to_vec(), to_msgpack(&surrogate_state)?));
+    }
+
+    for key in removed_indexes {
+        if indices.contains_key(key) {
+            continue;
+        }
+        ops.push(WriteOp::Delete {
+            ns: Namespace::Fts,
+            key: doclens_key(key)?,
+        });
+        for &subkey in META_SUBKEYS {
+            ops.push(WriteOp::Delete {
+                ns: Namespace::Fts,
+                key: meta_key(key, subkey)?,
+            });
+        }
+        clear_postings.push(key.clone());
+    }
+
+    for key in dirty_indexes {
+        let Some(idx) = indices.get(key) else {
+            continue;
+        };
+        metadata_ops_for_index(key, idx, &mut ops)?;
+        if let Some(blob) = serialize_postings_blob(key, idx)? {
+            segment_writes.push((key.clone(), blob));
+        } else {
+            clear_postings.push(key.clone());
+        }
+    }
+
+    Ok(FtsFlushCapture {
+        ops,
+        segment_writes,
+        clear_postings,
+        epoch: 0,
+        needs_complete: false,
+    })
+}
+
 /// Serialize FTS state into write ops (no I/O, safe to call while holding a
 /// mutex guard). Returns `(kv_ops, segment_writes)`. The caller writes
 /// `segment_writes` through `FtsSegmentExt::write_fts_segment` when the
 /// backend has one.
+#[cfg(test)]
 pub(crate) fn serialize_fts(
     indices: &HashMap<FtsIndexKey, FtsIndex<MemoryBackend>>,
     id_to_surrogate: &HashMap<String, u32>,

@@ -25,4 +25,6 @@ pub(crate) use labels::write_node_labels;
 pub(crate) use remote::{check_remote_edge_key, remote_edge_prior};
 
 #[cfg(test)]
+mod prepared_block_tests;
+#[cfg(test)]
 mod prepared_tests;

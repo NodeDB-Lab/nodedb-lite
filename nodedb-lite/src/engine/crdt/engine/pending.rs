@@ -24,6 +24,7 @@ impl CrdtEngine {
     /// The CRDT state is authoritative — pending deltas are regenerated on next mutation.
     pub fn clear_pending_deltas(&mut self) {
         let removed = std::mem::take(&mut self.pending_deltas);
+        self.pending_delta_bytes = 0;
         self.mark_deltas_retired(removed.iter().map(|delta| delta.mutation_id));
         self.pending_max_mutation_id = 0;
     }

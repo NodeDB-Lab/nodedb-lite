@@ -37,6 +37,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Every row is queued for re-push: the rebuilt documents share no history
     /// with what Origin holds, so the rotation is a resync, not a resume.
     pub async fn rotate_peer_id(&self) -> NodeDbResult<u64> {
+        let _flush_guard = self.flush_lock.lock().await;
         let guard = self.fts_state.admit_mutation().await?;
         let result = self.rotate_peer_id_admitted(guard.permit()).await;
         guard.finish(result)
@@ -78,6 +79,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// collide with the history the fork was detected against, which is the
     /// same refusal one step later.
     pub async fn regenerate_identity(&self) -> NodeDbResult<()> {
+        let _flush_guard = self.flush_lock.lock().await;
         let guard = self.fts_state.admit_mutation().await?;
         let result = self.regenerate_identity_admitted(guard.permit()).await;
         guard.finish(result)

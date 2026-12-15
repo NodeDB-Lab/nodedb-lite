@@ -16,6 +16,7 @@ pub(crate) struct LoadedVectorIndex {
     pub ids: IndexIdMap,
     pub spans: IndexSpans,
     pub config: StoredVectorConfig,
+    pub from_checkpoint: bool,
 }
 
 pub(crate) async fn restore_index<S: StorageEngine>(
@@ -101,7 +102,8 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
                         }
                     }
                     if ready {
-                        let index = if index.dtype() != config.params.dtype {
+                        let from_checkpoint = index.dtype() == config.params.dtype;
+                        let index = if !from_checkpoint {
                             crate::engine::vector::reconfigure::rebuild(
                                 &index,
                                 key,
@@ -116,6 +118,7 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
                             ids,
                             spans,
                             config,
+                            from_checkpoint,
                         }));
                     }
                 }
@@ -166,6 +169,7 @@ pub(crate) async fn restore_index_with_budget<S: StorageEngine>(
         ids,
         spans: IndexSpans::default(),
         config,
+        from_checkpoint: false,
     }))
 }
 

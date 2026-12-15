@@ -45,18 +45,23 @@ impl SparseVectorManager {
         vector: Option<&SparseVector>,
         ordinal: i64,
     ) {
-        match vector {
-            Some(vector) => self
-                .indices
-                .entry(key.clone())
-                .or_default()
-                .insert_at(doc_id, vector, ordinal),
-            None => {
-                if let Some(index) = self.indices.get_mut(key) {
-                    index.delete_at(doc_id, ordinal);
-                }
+        let changed = match vector {
+            Some(vector) => {
+                self.indices
+                    .entry(key.clone())
+                    .or_default()
+                    .insert_at(doc_id, vector, ordinal);
+                true
             }
+            None => match self.indices.get_mut(key) {
+                Some(index) => index.delete_at(doc_id, ordinal),
+                None => false,
+            },
+        };
+        if changed {
+            self.mark_dirty(key.clone());
         }
+        self.set_needs_complete(true);
         self.sources.insert(key, doc_id);
     }
 
@@ -111,12 +116,27 @@ impl SparseVectorManager {
     /// Remove every index of `collection` and forget its source rows.
     /// Returns what it removes, so the caller picks where it drops.
     pub(super) fn clear_collection(&mut self, collection: &str) -> ClearedSparse {
-        let indices = self
+        let indices: Vec<_> = self
             .indices
             .extract_if(|key, _| key.collection() == collection)
             .map(|(_, index)| index)
             .collect();
         let sources = self.sources.remove_collection(collection);
+        let had_dirty = self
+            .dirty_indexes
+            .iter()
+            .any(|k| k.collection() == collection);
+        let had_removed = self
+            .removed_indexes
+            .iter()
+            .any(|k| k.collection() == collection);
+        self.dirty_indexes
+            .retain(|key| key.collection() != collection);
+        self.removed_indexes
+            .retain(|key| key.collection() != collection);
+        if !indices.is_empty() || sources.is_some() || had_dirty || had_removed {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         ClearedSparse {
             _indices: indices,
             _sources: sources,

@@ -79,32 +79,52 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Update memory governor with current engine usage.
     pub fn update_memory_stats(&self) {
-        if let Ok(indices) = self.vector_state.hnsw_indices.lock() {
-            let prepared = self.vector_state.prepared_memory.lock_or_recover();
-            let hnsw_bytes: usize = indices
-                .iter()
-                .filter(|(key, _)| {
-                    !prepared
-                        .get(*key)
-                        .is_some_and(|memory| memory.graph.is_some())
-                })
-                .map(|(_, idx)| idx.len() * (idx.dim() * 4 + 128))
-                .sum();
-            self.charge_engine_usage(&self.vector_mem_token, EngineId::Vector, hnsw_bytes);
-        }
-        if let Ok(csr_map) = self.csr.lock() {
-            let total: usize = csr_map
-                .values()
-                .map(|idx| idx.estimated_memory_bytes())
-                .sum();
-            self.charge_engine_usage(&self.graph_mem_token, EngineId::Graph, total);
-        }
-        if let Ok(crdt) = self.crdt.lock() {
-            self.charge_engine_usage(
-                &self.crdt_mem_token,
-                EngineId::Crdt,
-                crdt.estimated_memory_bytes(),
-            );
+        self.update_memory_stats_for(&[EngineId::Vector, EngineId::Graph, EngineId::Crdt]);
+    }
+
+    /// Update memory governor for the specified `engines` in O(1) per collection.
+    pub(crate) fn update_memory_stats_for(&self, engines: &[EngineId]) {
+        for &engine in engines {
+            match engine {
+                EngineId::Vector => {
+                    if let Ok(indices) = self.vector_state.hnsw_indices.lock() {
+                        let prepared = self.vector_state.prepared_memory.lock_or_recover();
+                        let hnsw_bytes: usize = indices
+                            .iter()
+                            .filter(|(key, _)| {
+                                !prepared
+                                    .get(*key)
+                                    .is_some_and(|memory| memory.graph.is_some())
+                            })
+                            .map(|(_, idx)| idx.len() * (idx.dim() * 4 + 128))
+                            .sum();
+                        self.charge_engine_usage(
+                            &self.vector_mem_token,
+                            EngineId::Vector,
+                            hnsw_bytes,
+                        );
+                    }
+                }
+                EngineId::Graph => {
+                    if let Ok(csr_state) = self.csr_state.lock() {
+                        self.charge_engine_usage(
+                            &self.graph_mem_token,
+                            EngineId::Graph,
+                            csr_state.total_mem_bytes(),
+                        );
+                    }
+                }
+                EngineId::Crdt => {
+                    if let Ok(crdt) = self.crdt.lock() {
+                        self.charge_engine_usage(
+                            &self.crdt_mem_token,
+                            EngineId::Crdt,
+                            crdt.estimated_memory_bytes(),
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
     }
 

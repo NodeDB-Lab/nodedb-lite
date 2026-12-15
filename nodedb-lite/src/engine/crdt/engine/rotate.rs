@@ -218,9 +218,12 @@ impl CrdtEngine {
         self.live_id_bytes = live_id_bytes;
         self.live_id_collection_bytes = live_id_collection_bytes;
         self.clear_pending_deltas();
+        let mut rotated_bytes = 0usize;
         for delta in &pending {
+            rotated_bytes = rotated_bytes.saturating_add(delta.delta_bytes.len());
             self.mark_delta_unpersisted(delta.mutation_id);
         }
+        self.pending_delta_bytes = rotated_bytes;
         self.pending_deltas = pending;
         self.acked_versions.clear();
         self.next_mutation_id

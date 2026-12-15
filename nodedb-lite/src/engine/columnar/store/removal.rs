@@ -68,16 +68,31 @@ impl<S: StorageEngine> ColumnarEngine<S> {
         publication: P,
         permit: Option<&TextMutationPermit>,
     ) -> Result<(), LiteError> {
+        let prepared = self.prepare_drop(name).await?;
+        self.commit_drop_with(prepared, extra_writes, publication, permit)
+            .await
+    }
+
+    /// Commit a pre-prepared columnar drop alongside `extra_writes` and
+    /// `publication` in one batch under `permit`.
+    pub(crate) async fn commit_drop_with<P: PreparedSourcePublication>(
+        &self,
+        prepared: PreparedColumnarDrop,
+        extra_writes: Vec<WriteOp>,
+        publication: P,
+        permit: Option<&TextMutationPermit>,
+    ) -> Result<(), LiteError> {
+        let name = prepared.segments.collection.clone();
         let PreparedColumnarDrop {
             mut writes,
             catalog,
             segments,
-        } = self.prepare_drop(name).await?;
+        } = prepared;
         writes.extend(extra_writes);
         // The collection's queued columnar entries leave in the same batch.
         // The queue lease follows the catalog and preparation leases.
         #[cfg(not(target_arch = "wasm32"))]
-        let queues = self.prepare_outbound_discard(name).await?;
+        let queues = self.prepare_outbound_discard(&name).await?;
         OwnedPreparedSource {
             storage: Arc::clone(&self.storage),
             registry: Arc::clone(&self.commits),

@@ -95,6 +95,8 @@ pub(crate) struct PreparedSpatialMutation {
     ordinal: i64,
     /// The collections whose every entry leaves first, in staging order.
     clears: Vec<String>,
+    /// The collections whose R-trees leave completely, in staging order.
+    drops: Vec<String>,
     /// The collections the unit clears, and the collections another part of
     /// the same batch clears before this unit applies. The checks treat
     /// their trees as empty.
@@ -118,6 +120,7 @@ impl PreparedSpatialMutation {
             handles,
             ordinal,
             clears: Vec::new(),
+            drops: Vec::new(),
             cleared: HashSet::new(),
             bound: HashMap::new(),
             entries: 0,
@@ -130,7 +133,7 @@ impl PreparedSpatialMutation {
 
     /// Whether the unit changes nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.clears.is_empty() && self.steps.is_empty()
+        self.clears.is_empty() && self.drops.is_empty() && self.steps.is_empty()
     }
 
     /// The CRS context used to validate and project geometries.
@@ -202,6 +205,24 @@ impl PreparedSpatialMutation {
         storage: &S,
         collection: &str,
     ) -> Result<Vec<SpatialStep>, LiteError> {
+        self.retire_collection(storage, collection, false).await
+    }
+
+    /// Stage the complete removal of every R-tree and source row of `collection`.
+    pub(crate) async fn drop_collection<S: StorageEngine>(
+        &mut self,
+        storage: &S,
+        collection: &str,
+    ) -> Result<Vec<SpatialStep>, LiteError> {
+        self.retire_collection(storage, collection, true).await
+    }
+
+    async fn retire_collection<S: StorageEngine>(
+        &mut self,
+        storage: &S,
+        collection: &str,
+        drop_trees: bool,
+    ) -> Result<Vec<SpatialStep>, LiteError> {
         if self.steps.iter().any(|step| step.collection == collection) {
             return Err(LiteError::BadRequest {
                 detail: format!(
@@ -210,7 +231,6 @@ impl PreparedSpatialMutation {
             });
         }
         let deletes = source::collection_deletes(storage, collection).await?;
-        // A collection with no tree and no source row has nothing to clear.
         if deletes.is_empty()
             && !self
                 .handles
@@ -221,7 +241,11 @@ impl PreparedSpatialMutation {
             return Ok(Vec::new());
         }
         let removed = removals(&deletes);
-        self.clears.push(collection.to_owned());
+        if drop_trees {
+            self.drops.push(collection.to_owned());
+        } else {
+            self.clears.push(collection.to_owned());
+        }
         self.cleared.insert(collection.to_owned());
         self.writes.extend(deletes);
         Ok(removed)
@@ -310,7 +334,7 @@ impl PreparedSpatialMutation {
     }
 
     fn apply_chunks(&mut self) {
-        if !self.clears.is_empty() || !self.cleared.is_empty() {
+        if !self.clears.is_empty() || !self.drops.is_empty() || !self.cleared.is_empty() {
             return;
         }
         while self.apply_chunk(SPATIAL_APPLY_CHUNK) {}
@@ -348,6 +372,10 @@ impl PreparedSpatialMutation {
             let mut live = self.handles.spatial.lock_or_recover();
             for collection in &self.clears {
                 notes.defer_drop(live.clear_collection(collection));
+                self.handles.commits.snapshots.bump_structural(collection);
+            }
+            for collection in &self.drops {
+                notes.defer_drop(live.drop_collection(collection));
                 self.handles.commits.snapshots.bump_structural(collection);
             }
             while let Some(step) = self.steps.pop_front() {

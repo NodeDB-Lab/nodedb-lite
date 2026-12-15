@@ -161,6 +161,11 @@ impl CrdtEngine {
                 .fold(self.pending_max_mutation_id, |maximum, (id, _)| {
                     maximum.max(*id)
                 });
+            for delta in &pending {
+                self.pending_delta_bytes = self
+                    .pending_delta_bytes
+                    .saturating_add(delta.delta_bytes.len());
+            }
             self.pending_deltas.extend(pending);
             self.unpersisted_deltas
                 .extend(new_revisions.iter().copied());

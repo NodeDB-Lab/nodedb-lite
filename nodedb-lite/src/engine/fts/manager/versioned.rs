@@ -366,6 +366,7 @@ impl FtsCollectionManager {
         let mut dropped = 0;
         let mut purged = HashSet::new();
         let mut changed = HashSet::new();
+        let mut dirty_keys = Vec::new();
         for (key, index) in self.indices.iter_mut() {
             let collection = key.collection();
             let horizon = horizon_of(collection);
@@ -386,7 +387,11 @@ impl FtsCollectionManager {
             if key_dropped > 0 {
                 changed.insert(collection.to_owned());
                 dropped += key_dropped;
+                dirty_keys.push(key.clone());
             }
+        }
+        for key in dirty_keys {
+            self.mark_index_dirty(key, false);
         }
         self.release_unheld(purged)?;
         Ok((dropped, changed))

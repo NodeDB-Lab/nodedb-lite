@@ -6,7 +6,7 @@
 //! - Checkpoint/restore via MessagePack + CRC32C (same pattern as HNSW/CSR)
 //! - Spatial query execution (range search, nearest neighbor)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nodedb_crs::CrsContext;
 use nodedb_mem::ScopedMemory;
@@ -38,6 +38,12 @@ pub struct SpatialIndexManager {
     /// Governor handle bound to the spatial engine budget. Cloned into every
     /// R-tree this manager creates.
     pub(super) memory: ScopedMemory,
+    pub(super) dirty_trees: HashSet<(String, String)>,
+    pub(super) removed_trees: HashSet<(String, String)>,
+    pub(super) catalog_dirty: bool,
+    pub(super) next_id_dirty: bool,
+    pub(super) epoch: u64,
+    pub(super) needs_complete: bool,
 }
 
 impl SpatialIndexManager {
@@ -48,6 +54,12 @@ impl SpatialIndexManager {
             entry_to_doc: HashMap::new(),
             next_id: 1,
             memory,
+            dirty_trees: HashSet::new(),
+            removed_trees: HashSet::new(),
+            catalog_dirty: false,
+            next_id_dirty: false,
+            epoch: 0,
+            needs_complete: false,
         }
     }
 
@@ -114,9 +126,10 @@ impl SpatialIndexManager {
 
         let bbox = geometry_bbox_in(geometry.geometry(), tree_srid.space);
         let memory = self.memory.clone();
+        let is_new = !self.indices.contains_key(&key);
         let tree = self
             .indices
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| RTree::new(memory, tree_srid));
         // The check above admitted this SRID. The removal can only empty the
         // tree, so binding cannot refuse here.
@@ -135,6 +148,7 @@ impl SpatialIndexManager {
         );
         self.entry_to_doc
             .insert(entry_id, (collection.to_string(), doc_id.to_string()));
+        self.mark_tree_dirty(key, is_new, true);
         Ok(())
     }
 
@@ -195,6 +209,17 @@ impl SpatialIndexManager {
                 });
             }
         }
+        if erased > 0 {
+            for (coll, fld) in self
+                .indices
+                .keys()
+                .filter(|(c, _)| c == collection)
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                self.mark_tree_dirty((coll, fld), false, false);
+            }
+        }
         erased
     }
 
@@ -210,6 +235,7 @@ impl SpatialIndexManager {
             let key = (doc_key.0, doc_key.1);
             if let Some(tree) = self.indices.get_mut(&key) {
                 tree.end_at(entry_id, doc_id, sys_to);
+                self.mark_tree_dirty(key, false, false);
             }
         }
     }
@@ -246,6 +272,38 @@ impl SpatialIndexManager {
         self.remove_collection_entries(collection, |_, _| {})
     }
 
+    /// Remove every R-tree `collection` owns and every document binding of it.
+    /// Marks the removed trees and catalog dirty for the next selective flush.
+    /// Returns the removed trees so the caller picks where they drop.
+    pub fn drop_collection(&mut self, collection: &str) -> Vec<RTree> {
+        let keys: Vec<_> = self
+            .indices
+            .keys()
+            .filter(|(coll, _)| coll == collection)
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(tree) = self.indices.remove(&key) {
+                removed.push(tree);
+            }
+            self.dirty_trees.remove(&key);
+            self.removed_trees.insert(key);
+        }
+        self.doc_to_entry.retain(|(coll, _, _), entry_id| {
+            if coll != collection {
+                return true;
+            }
+            self.entry_to_doc.remove(entry_id);
+            false
+        });
+        if !removed.is_empty() {
+            self.catalog_dirty = true;
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        removed
+    }
+
     /// Empty every tree of `collection` and drop its document bindings.
     /// `removed` sees the `(field, doc_id)` of each entry removed.
     /// Returns the replaced trees.
@@ -255,11 +313,16 @@ impl SpatialIndexManager {
         mut removed: impl FnMut(&str, &str),
     ) -> Vec<RTree> {
         let mut replaced = Vec::new();
-        for ((coll, _), tree) in self.indices.iter_mut() {
+        let mut cleared_keys = Vec::new();
+        for ((coll, fld), tree) in self.indices.iter_mut() {
             if coll == collection {
                 let empty = RTree::new(self.memory.clone(), tree.tree_srid());
                 replaced.push(std::mem::replace(tree, empty));
+                cleared_keys.push((coll.clone(), fld.clone()));
             }
+        }
+        for key in cleared_keys {
+            self.mark_tree_dirty(key, false, false);
         }
         self.doc_to_entry.retain(|(coll, field, doc_id), entry_id| {
             if coll != collection {
@@ -386,87 +449,17 @@ impl SpatialIndexManager {
         self.indices = indices;
         self.doc_to_entry = doc_to_entry;
         self.next_id = next_id;
-    }
-
-    /// Replace the tree of `collection.field` with one bulk-loaded from
-    /// `documents`. EMPTY geometries index nothing.
-    ///
-    /// Fails with `DataException` for an SRID `crs` does not define, and
-    /// with `MixedSrid` when two geometries differ in SRID. A refused call
-    /// changes no index.
-    pub fn rebuild_from_documents(
-        &mut self,
-        collection: &str,
-        field: &str,
-        documents: &[(String, SridGeometry)],
-        crs: &CrsContext<'_>,
-    ) -> Result<(), LiteError> {
-        let mut tree_srid: Option<TreeSrid> = None;
-        let mut boxes: Vec<(&str, BoundingBox)> = Vec::with_capacity(documents.len());
-        for (doc_id, geom) in documents {
-            let resolved = TreeSrid::resolve(geom.srid, crs)?;
-            if geom.is_empty() {
-                continue;
-            }
-            match tree_srid {
-                Some(fixed) if fixed.srid != resolved.srid => {
-                    return Err(mixed_srid(collection, field, fixed.srid, resolved.srid));
-                }
-                Some(_) => {}
-                None => tree_srid = Some(resolved),
-            }
-            boxes.push((
-                doc_id.as_str(),
-                geometry_bbox_in(geom.geometry(), resolved.space),
-            ));
-        }
-
-        let count = u64::try_from(boxes.len()).map_err(|_| LiteError::ProgramLimitExceeded {
-            detail: "Spatial rebuild has more entries than u64 can address. Reduce its input"
-                .to_owned(),
-        })?;
-        let next_id =
-            self.next_id
-                .checked_add(count)
-                .ok_or_else(|| LiteError::ProgramLimitExceeded {
-                    detail: "Spatial entry ID space is exhausted. Create a new spatial index"
-                        .to_owned(),
-                })?;
-        self.doc_to_entry.retain(|(coll, fld, _), entry_id| {
-            let replaced = coll == collection && fld == field;
-            if replaced {
-                self.entry_to_doc.remove(entry_id);
-            }
-            !replaced
-        });
-        let mut entries = Vec::with_capacity(boxes.len());
-        for (doc_id, bbox) in boxes {
-            let id = self.next_id;
-            self.next_id += 1;
-            self.doc_to_entry.insert(
-                (
-                    collection.to_string(),
-                    field.to_string(),
-                    doc_id.to_string(),
-                ),
-                id,
-            );
-            self.entry_to_doc
-                .insert(id, (collection.to_string(), doc_id.to_string()));
-            entries.push(RTreeEntry { id, bbox });
-        }
-
-        self.next_id = next_id;
-        let tree = RTree::bulk_load(entries, self.memory.clone(), tree_srid.unwrap_or_default());
-        self.indices
-            .insert((collection.to_string(), field.to_string()), tree);
-        Ok(())
+        self.dirty_trees.clear();
+        self.removed_trees.clear();
+        self.catalog_dirty = false;
+        self.next_id_dirty = false;
+        self.needs_complete = false;
     }
 }
 
 /// The `MixedSrid` refusal for a geometry in `entry` offered to the tree of
 /// `collection.field`, which holds `index`.
-fn mixed_srid(collection: &str, field: &str, index: Srid, entry: Srid) -> LiteError {
+pub(super) fn mixed_srid(collection: &str, field: &str, index: Srid, entry: Srid) -> LiteError {
     LiteError::MixedSrid {
         collection: collection.to_string(),
         field: field.to_string(),

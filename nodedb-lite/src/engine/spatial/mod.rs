@@ -1,5 +1,6 @@
 pub mod checkpoint;
 mod checkpoint_payload;
+pub(crate) mod dirty;
 pub(crate) mod identity;
 pub mod index;
 mod live;
