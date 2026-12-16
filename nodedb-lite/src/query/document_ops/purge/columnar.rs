@@ -11,7 +11,7 @@ use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::derived::PurgeDerived;
-use super::vectors::stage_vector_removal;
+use super::vectors::stage_vector_purge;
 
 /// Remove every entry columnar row `doc_id` of `collection` derived, its
 /// ended history included: its R-tree entries and spatial source rows, its
@@ -28,7 +28,7 @@ pub(crate) async fn purge_columnar_derived<S: StorageEngine>(
 ) -> Result<(), LiteError> {
     engine.fts_state.commits.check_available()?;
     let mut vectors = PreparedVectorGroup::begin(&engine.vector_state).await;
-    let purged = stage_vector_removal(
+    let purged = stage_vector_purge(
         engine,
         &mut vectors,
         collection,

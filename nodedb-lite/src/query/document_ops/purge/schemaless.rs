@@ -13,7 +13,7 @@ use crate::storage::engine::StorageEngine;
 use super::derived::PurgeDerived;
 use super::history::document_history_deletes;
 use super::outcome::PurgeOutcome;
-use super::vectors::stage_vector_removal;
+use super::vectors::stage_vector_purge;
 
 /// Purge document `id` of schemaless collection `collection` in one storage commit.
 ///
@@ -42,7 +42,7 @@ pub(crate) async fn purge_schemaless<S: StorageEngine>(
         history.stage_purge(&mut crdt, collection, id, sync)?
     };
     let ordinal = next_system_ordinal(permit.ordinal_admission());
-    let purged = stage_vector_removal(engine, &mut vectors, collection, id, ordinal).await?;
+    let purged = stage_vector_purge(engine, &mut vectors, collection, id, ordinal).await?;
     let (history_writes, history_versions) =
         document_history_deletes(&*engine.storage, collection, id).await?;
     let spatial_sources =

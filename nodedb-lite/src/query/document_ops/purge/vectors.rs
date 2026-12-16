@@ -5,6 +5,7 @@ use nodedb_types::Namespace;
 
 use crate::engine::vector::VectorIndexKey;
 use crate::engine::vector::prepared_source::{PreparedVectorGroup, VectorSourceMutation};
+use crate::engine::vector::resident::lock_resident;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
 use crate::query::engine::LiteQueryEngine;
@@ -62,6 +63,30 @@ pub(crate) async fn stage_vector_removal<S: StorageEngine>(
         held.push(key.clone());
     }
     Ok(RemovedVectors { configured, held })
+}
+
+/// [`stage_vector_removal`] for a purge, with every configured graph in memory.
+///
+/// Publication drops the document's spans in memory only. When the document left the index
+/// before the purge, the stored checkpoint of an evicted graph still holds its node, and
+/// nothing after the commit replaces that checkpoint. Either a load puts the spans back and
+/// compaction keeps the node, or compaction rebuilds the graph from its rows, finds no node
+/// to remove, and evicts it without a write.
+///
+/// The caller holds text mutation admission until the commit published, so no eviction runs
+/// after the loads.
+pub(super) async fn stage_vector_purge<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    group: &mut PreparedVectorGroup<S>,
+    collection: &str,
+    doc_id: &str,
+    ordinal: i64,
+) -> Result<RemovedVectors, LiteError> {
+    let removed = stage_vector_removal(engine, group, collection, doc_id, ordinal).await?;
+    for key in &removed.configured {
+        drop(lock_resident(&engine.vector_state, key).await?);
+    }
+    Ok(removed)
 }
 
 /// The outbound deletes that tell Origin to drop the document's vectors.
