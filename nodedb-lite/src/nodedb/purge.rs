@@ -71,32 +71,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = self.purge_admitted(guard.permit(), collection, id).await;
         let mut outcome = guard.finish(result)?;
-        self.reload_evicted_graphs(collection).await?;
         self.flush().await?;
         outcome.compaction = self.compact().await?;
         Ok(outcome)
-    }
-
-    /// Load each evicted vector graph of `collection`.
-    ///
-    /// A graph evicted before the purge commit published keeps a stored
-    /// checkpoint that holds the purged vector. That checkpoint trails the
-    /// committed source, so the load rebuilds the graph from the source rows,
-    /// which hold no purged vector. The flush that follows stores the
-    /// rebuilt checkpoint in place of the old one.
-    async fn reload_evicted_graphs(&self, collection: &str) -> NodeDbResult<()> {
-        let evicted: Vec<crate::engine::vector::VectorIndexKey> = self
-            .vector_state
-            .evicted
-            .lock_or_recover()
-            .iter()
-            .filter(|key| key.collection() == collection)
-            .cloned()
-            .collect();
-        for key in evicted {
-            drop(crate::engine::vector::resident::lock_resident(&self.vector_state, &key).await?);
-        }
-        Ok(())
     }
 
     /// The purge commit of [`Self::document_purge`], under its admission.
@@ -340,6 +317,155 @@ mod tests {
             !holds_vector(&after, &PURGED),
             "a store file keeps the purged vector"
         );
+    }
+
+    /// What runs between the delete of a document and its purge.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Debug)]
+    enum Step {
+        Flush,
+        Evict,
+    }
+
+    /// The stored graph of `collection`: the vector of every node, its bindings and its spans.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn stored_graph(
+        db: &NodeDbLite<crate::PagedbStorageDefault>,
+        collection: &str,
+    ) -> (Vec<Vec<f32>>, usize, usize) {
+        use crate::engine::vector::checkpoint::{backing_name, decode_checkpoint};
+        use crate::storage::{engine::StorageEngine, vector_segment_ext::VectorSegmentExt};
+        use nodedb_vector::segment_backing::VectorSegmentBacking;
+
+        let key = crate::engine::vector::VectorIndexKey::new(collection, "emb");
+        let raw = key.checkpoint_key().unwrap();
+        let envelope = db.storage.get(nodedb_types::Namespace::Vector, &raw).await;
+        let graph = decode_checkpoint(&raw, &envelope.unwrap().unwrap()).unwrap();
+        let name = backing_name(&key, &graph.stamp).unwrap();
+        let segment = db.storage.open_vector_segment(&name).await;
+        let segment = segment.unwrap().unwrap();
+        let vectors = (0..u32::try_from(segment.len()).unwrap())
+            .map(|node| segment.get_vector(node).unwrap().to_vec())
+            .collect();
+        (vectors, graph.bindings.len(), graph.spans.len())
+    }
+
+    /// Delete documents `1` and `2` of `docs`, run `steps`, then purge `1`.
+    ///
+    /// The stored graph of `graph` loses the vector and the span of `1`. `graph`
+    /// is `docs` or its materialized view `docs_view`. A bitemporal collection
+    /// keeps those of `2`, which a search at a past cut reads. A view has no history.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn purge_after_delete(create: &str, graph: &str, steps: &[Step]) {
+        const PURGED: [f32; 4] = [4321.125, -1234.875, 77.0625, -0.5];
+        const DELETED: [f32; 4] = [5.0, 6.0, 7.0, 8.0];
+        const KEPT: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+        let files_hold_it = |path: &std::path::Path| {
+            let purged: Vec<u8> = PURGED.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let files = tree_bytes(path);
+            files.windows(purged.len()).any(|window| window == purged)
+        };
+        let case = format!("{create}, {graph}, {steps:?}");
+        let strict = create.contains("strict");
+        let bitemporal = create.contains("bitemporal");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deleted.pagedb");
+        let config = LiteConfig {
+            auto_flush_ms: 0,
+            sync_enabled: false,
+            secure_delete: true,
+            ..LiteConfig::default()
+        };
+        let db = NodeDbLite::open_with_config(unencrypted_store(&path).await, config)
+            .await
+            .unwrap();
+        db.execute_sql(create, &[]).await.unwrap();
+        if graph != "docs" {
+            let view = format!("CREATE MATERIALIZED VIEW {graph} FROM docs");
+            db.execute_sql(&view, &[]).await.unwrap();
+        }
+        for (id, vector) in [("1", PURGED), ("2", DELETED), ("3", KEPT)] {
+            if strict {
+                // A bitemporal row starts with its system time and its valid time.
+                let times = [0, 0, i64::MAX].map(Value::Integer).to_vec();
+                let mut row = if bitemporal { times } else { Vec::new() };
+                let vector = vector.map(|x| Value::Float(x.into())).to_vec();
+                row.extend([Value::String(id.into()), Value::Array(vector)]);
+                db.strict_insert("docs", &row).await.unwrap();
+            } else {
+                let inserted = db.vector_insert_field("docs", "emb", id, &vector, None);
+                inserted.await.unwrap();
+            }
+        }
+        for id in ["1", "2"] {
+            if strict {
+                let id = Value::String(id.into());
+                assert!(db.strict_delete("docs", &id).await.unwrap());
+            } else {
+                db.document_delete("docs", id).await.unwrap();
+            }
+        }
+        for step in steps {
+            match step {
+                Step::Flush => db.flush().await.unwrap(),
+                Step::Evict => assert!(db.evict_collections(usize::MAX).await.unwrap() >= 1),
+            }
+        }
+        let (vectors, bindings, _) = stored_graph(&db, graph).await;
+        assert_eq!(vectors, [PURGED, DELETED, KEPT], "before: {case}");
+        assert_eq!(bindings, 1, "the deletes unbound `1` and `2`: {case}");
+        assert!(files_hold_it(&path), "the scan reads vectors: {case}");
+
+        let outcome = db.document_purge("docs", "1").await.unwrap();
+        assert_eq!(outcome.vector_indexes, 0, "{case}: {outcome:?}");
+        let expected = if graph == "docs" && bitemporal {
+            (vec![DELETED.to_vec(), KEPT.to_vec()], 1, 2)
+        } else {
+            (vec![KEPT.to_vec()], 1, 0)
+        };
+        assert_eq!(stored_graph(&db, graph).await, expected, "after: {case}");
+        db.shutdown().await;
+        drop(db);
+        assert!(
+            !files_hold_it(&path),
+            "a store file keeps the purged vector: {case}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    const HISTORY: &str = "CREATE COLLECTION docs WITH (bitemporal=true)";
+    #[cfg(not(target_arch = "wasm32"))]
+    const STRICT_HISTORY: &str = "CREATE COLLECTION docs \
+        (id TEXT NOT NULL PRIMARY KEY, emb VECTOR(4)) WITH storage = 'strict', bitemporal = true";
+
+    /// A delete took the document out of the index before the eviction stored
+    /// its graph. The purge still erases the vector from that graph.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_purge_after_a_delete_leaves_no_vector_in_an_evicted_graph() {
+        for create in [HISTORY, STRICT_HISTORY] {
+            purge_after_delete(create, "docs", &[Step::Evict]).await;
+            purge_after_delete(create, "docs", &[Step::Flush, Step::Evict]).await;
+        }
+    }
+
+    /// The same purge erases the vector from the evicted graph of a materialized view.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_purge_after_a_delete_leaves_no_vector_in_an_evicted_view_graph() {
+        purge_after_delete(STRICT_HISTORY, "docs_view", &[Step::Evict]).await;
+    }
+
+    /// The same purge with the graph in memory, and in a collection without history.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_purge_after_a_delete_leaves_no_vector_in_other_graphs() {
+        purge_after_delete(HISTORY, "docs", &[Step::Flush]).await;
+        let plain = "CREATE COLLECTION docs";
+        purge_after_delete(plain, "docs", &[Step::Flush, Step::Evict]).await;
+        // This flush drops the ended spans in memory, so the stored graph trails.
+        // The purge has to load the graph, or the old one stays stored.
+        purge_after_delete(plain, "docs", &[Step::Evict, Step::Flush]).await;
     }
 
     #[tokio::test]

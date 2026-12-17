@@ -20,7 +20,7 @@ use crate::storage::engine::StorageEngine;
 use super::super::source_commit::{OwnedSourceCommit, SourceCommitFinalizer};
 use super::derived::PurgeDerived;
 use super::outcome::PurgeOutcome;
-use super::vectors::stage_vector_removal;
+use super::vectors::stage_vector_purge;
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
 
@@ -107,7 +107,7 @@ pub(crate) async fn purge_strict<S: StorageEngine>(
             },
         )
         .await?;
-    let purged = stage_vector_removal(
+    let purged = stage_vector_purge(
         engine,
         &mut vectors,
         collection,
