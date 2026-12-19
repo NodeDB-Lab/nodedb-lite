@@ -83,9 +83,10 @@ pub(crate) async fn staged_scan<S: StorageEngine>(
                 .map(Some),
             None => Ok(None),
         },
-        EngineType::DocumentSchemaless | EngineType::Array | EngineType::ContinuousAggregate => {
-            Ok(None)
-        }
+        EngineType::DocumentSchemaless
+        | EngineType::Array
+        | EngineType::ContinuousAggregate
+        | EngineType::StreamingMaterializedView => Ok(None),
     }
 }
 

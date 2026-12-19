@@ -49,29 +49,71 @@ pub async fn kv_batch_put<S: StorageEngine>(
     ttl_ms: u64,
 ) -> Result<QueryResult, LiteError> {
     crate::query::kv_ops::source::ordered(engine, async {
-        let deadline = if ttl_ms > 0 {
-            crate::runtime::now_millis().saturating_add(ttl_ms)
-        } else {
-            0
-        };
-        let ops: Vec<WriteOp> = entries
-            .iter()
-            .map(|(k, v)| WriteOp::Put {
-                ns: Namespace::Kv,
-                key: kv_key(collection, k),
-                value: encode_value(deadline, v),
-            })
-            .collect();
-        let count = ops.len() as u64;
-        crate::query::kv_ops::source::commit_engine(engine, ops, None).await?;
-        Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: count,
-            command: Some("UPSERT".into()),
-        })
+        let write_check = engine.rls_write_check(collection, crate::auth::RlsOp::Insert)?;
+        kv_batch_put_checked_in_order(engine, collection, entries, ttl_ms, &write_check).await
     })
     .await
+}
+
+/// Caller must already hold `kv_ops::source::ordered(engine, ...)`.
+pub(super) async fn kv_batch_put_checked_in_order<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    ttl_ms: u64,
+    rls_write_check: &nodedb_types::RlsWriteCheck,
+) -> Result<QueryResult, LiteError> {
+    let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+        collection,
+        rls_write_check,
+    )?;
+    let enforced = !matches!(
+        rls_write_check,
+        nodedb_types::RlsWriteCheck::NoPolicyApplies
+    );
+    let crs = engine.crs_context();
+    let deadline = if ttl_ms > 0 {
+        crate::runtime::now_millis().saturating_add(ttl_ms)
+    } else {
+        0
+    };
+    let mut ops: Vec<WriteOp> = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let rkey = kv_key(collection, k);
+        if enforced {
+            if let Some(raw) = engine
+                .storage
+                .get(Namespace::Kv, &rkey)
+                .await
+                .map_err(|e| LiteError::Storage {
+                    detail: e.to_string(),
+                })?
+                && let Some((existing_deadline, existing_body)) =
+                    super::super::reads::decode_value(&raw)
+                && !super::super::reads::is_expired(existing_deadline)
+            {
+                let existing = nodedb_types::Value::Object(
+                    crate::query::kv_ops::body::kv_read_row(k, existing_body)?,
+                );
+                policy.admit(&existing, &crs)?;
+            }
+            let image = nodedb_types::Value::Object(crate::query::kv_ops::body::kv_read_row(k, v)?);
+            policy.admit(&image, &crs)?;
+        }
+        ops.push(WriteOp::Put {
+            ns: Namespace::Kv,
+            key: rkey,
+            value: encode_value(deadline, v),
+        });
+    }
+    let count = ops.len() as u64;
+    crate::query::kv_ops::source::commit_engine(engine, ops, None).await?;
+    Ok(QueryResult {
+        columns: vec![],
+        rows: vec![],
+        rows_affected: count,
+        command: Some("UPSERT".into()),
+    })
 }
 
 /// Truncate: delete ALL entries in a KV collection and every secondary

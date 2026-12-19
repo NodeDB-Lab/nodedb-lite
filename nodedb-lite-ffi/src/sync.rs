@@ -190,6 +190,23 @@ pub(crate) fn unsubscribe_shape_impl(h: &NodeDbHandle, shape_id: &str) -> i32 {
     }
 }
 
+pub(crate) fn set_auth_context_impl(h: &NodeDbHandle, auth_json: &str) -> i32 {
+    let ctx: nodedb_lite::AuthContext = match sonic_rs::from_str(auth_json) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            record_error(e);
+            return NODEDB_ERR_FAILED;
+        }
+    };
+    h.db.set_auth_context(ctx);
+    NODEDB_OK
+}
+
+pub(crate) fn clear_auth_context_impl(h: &NodeDbHandle) -> i32 {
+    h.db.clear_auth_context();
+    NODEDB_OK
+}
+
 /// Start background CRDT sync to an Origin server.
 ///
 /// Connects via WebSocket to the given URL, authenticates with the JWT token,
@@ -372,5 +389,44 @@ pub unsafe extern "C" fn nodedb_sync_unsubscribe_shape(
             Err(rc) => return rc,
         };
         unsubscribe_shape_impl(&h, shape_id_str)
+    })
+}
+
+/// Install the local `AuthContext` used by offline `$auth.*` RLS policies.
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `nodedb_open`.
+/// `auth_json` must be a valid null-terminated UTF-8 JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nodedb_set_auth_context(
+    handle: *mut NodeDbHandle,
+    auth_json: *const c_char,
+) -> i32 {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = handle_ref(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        let auth_str = match c_str_arg(auth_json, "auth_json") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        set_auth_context_impl(&h, auth_str)
+    })
+}
+
+/// Clear the local `AuthContext`. Collections with RLS policies fail closed
+/// until a new context is installed.
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `nodedb_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nodedb_clear_auth_context(handle: *mut NodeDbHandle) -> i32 {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = handle_ref(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        clear_auth_context_impl(&h)
     })
 }

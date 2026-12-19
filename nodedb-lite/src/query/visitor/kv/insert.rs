@@ -29,37 +29,39 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
         .map(|(key, columns)| Ok((sql_value_raw_bytes(key)?, encode_kv_value(columns)?)))
         .collect::<Result<Vec<_>, LiteError>>()?;
     let updates = convert_assignments(on_conflict_updates)?;
-    let intent = match intent {
-        KvInsertIntent::Insert => nodedb_physical::physical_plan::KvBatchIntent::Insert,
-        KvInsertIntent::InsertIfAbsent => {
-            nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent
-        }
-        KvInsertIntent::Put if !updates.is_empty() => {
-            nodedb_physical::physical_plan::KvBatchIntent::Merge {
-                updates,
-                rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
-            }
-        }
-        KvInsertIntent::Put => nodedb_physical::physical_plan::KvBatchIntent::Upsert,
-    };
-    let command = match &intent {
-        nodedb_physical::physical_plan::KvBatchIntent::Upsert => "UPSERT",
-        nodedb_physical::physical_plan::KvBatchIntent::Merge { .. } => "UPDATE",
-        _ => "INSERT",
-    };
-    let entry_ttls_ms: Vec<u64> = ttl_secs.iter().map(|s| s.saturating_mul(1000)).collect();
     let collection = collection.to_owned();
     let returning = returning.cloned();
+    let entry_ttls_ms: Vec<u64> = ttl_secs.iter().map(|s| s.saturating_mul(1000)).collect();
     Ok(Box::pin(async move {
+        let write_check = engine.rls_write_check(&collection, crate::auth::RlsOp::Insert)?;
+        let intent = match intent {
+            KvInsertIntent::Insert => nodedb_physical::physical_plan::KvBatchIntent::Insert,
+            KvInsertIntent::InsertIfAbsent => {
+                nodedb_physical::physical_plan::KvBatchIntent::InsertIfAbsent
+            }
+            KvInsertIntent::Put if !updates.is_empty() => {
+                nodedb_physical::physical_plan::KvBatchIntent::Merge {
+                    updates,
+                    rls_write_check: write_check.clone(),
+                }
+            }
+            KvInsertIntent::Put => nodedb_physical::physical_plan::KvBatchIntent::Upsert,
+        };
+        let command = match &intent {
+            nodedb_physical::physical_plan::KvBatchIntent::Upsert => "UPSERT",
+            nodedb_physical::physical_plan::KvBatchIntent::Merge { .. } => "UPDATE",
+            _ => "INSERT",
+        };
         crate::query::kv_ops::writes::statement::insert(
             engine,
             &collection,
             &entries,
             &entry_ttls_ms,
             &intent,
-            crate::query::document_ops::unit::DocumentWriteOptions::sql(
+            crate::query::document_ops::unit::DocumentWriteOptions::sql_with_rls(
                 command,
                 returning.as_ref(),
+                &write_check,
             ),
         )
         .await

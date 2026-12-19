@@ -98,7 +98,8 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
             | EngineType::Timeseries
             | EngineType::Spatial
             | EngineType::Array
-            | EngineType::ContinuousAggregate => (
+            | EngineType::ContinuousAggregate
+            | EngineType::StreamingMaterializedView => (
                 nodedb_sql::valid_time::assignments_with_valid_time(assignments, &valid_time),
                 nodedb_physical::physical_plan::ValidTimeChange::default(),
             ),
@@ -125,6 +126,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         filters: &[Filter],
         target_keys: &[SqlValue],
         returning: Option<&nodedb_sql::types::ResolvedReturning>,
+        _limit: Option<usize>,
     ) -> Result<LiteFut<'a>, LiteError> {
         dml::delete(
             self.engine,

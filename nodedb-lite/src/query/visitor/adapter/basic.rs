@@ -62,6 +62,8 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
     let range =
         index_engine.and_then(|kind| index_range(&engine.indexes, &collection, kind, &filters));
     Ok(Box::pin(async move {
+        // Compile local RLS before touching storage so missing auth/claims fail closed.
+        let rls = engine.rls_read_filters(&collection)?;
         // A bounded indexed field lets the index list the candidate rows;
         // every filter below still applies to them.
         let vector_primary =
@@ -98,7 +100,7 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
                     .await?
             }
         };
-        let raw = match &own_writes {
+        let mut raw = match &own_writes {
             Some(rows) => {
                 let identity_col =
                     crate::query::document_rows::identity_column(&*engine.storage, &collection)
@@ -108,6 +110,8 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
             None => raw,
         };
         let crs = engine.crs_context();
+        let schemaless = engine_type == EngineType::DocumentSchemaless && !vector_primary;
+        crate::auth::policy::filter_query_result(&mut raw, &rls, schemaless, &crs)?;
         apply_scan_post_processing_shaped(
             raw,
             ScanPostArgs {
@@ -142,6 +146,8 @@ pub(super) fn lower_point_get<'a, S: StorageEngine + 'a>(
     let key_column = key_column.to_string();
     let key_value = key_value.clone();
     Ok(Box::pin(async move {
+        let rls = engine.rls_read_filters(&collection)?;
+        let schemaless = engine_type == EngineType::DocumentSchemaless;
         // A row the block wrote answers from its candidate image. A NULL
         // key names no row, so the engine read answers it.
         if engine_type == EngineType::DocumentSchemaless
@@ -150,18 +156,24 @@ pub(super) fn lower_point_get<'a, S: StorageEngine + 'a>(
         {
             let identity_col =
                 crate::query::document_rows::identity_column(&*engine.storage, &collection).await?;
-            if let Some(result) = staged_point(
+            if let Some(mut result) = staged_point(
                 txn,
                 &collection,
                 &crate::query::coerce::sql_value_to_string(&key_value),
                 &identity_col,
             )? {
+                crate::auth::policy::filter_query_result(
+                    &mut result,
+                    &rls,
+                    schemaless,
+                    &engine.crs_context(),
+                )?;
                 return Ok(result);
             }
         }
         // A strict or columnar row reads the block's candidate when the block
         // wrote its collection.
-        if let Some(result) = crate::query::txn::typed_view::staged_point(
+        if let Some(mut result) = crate::query::txn::typed_view::staged_point(
             engine,
             txn,
             &collection,
@@ -171,11 +183,24 @@ pub(super) fn lower_point_get<'a, S: StorageEngine + 'a>(
         )
         .await?
         {
+            crate::auth::policy::filter_query_result(
+                &mut result,
+                &rls,
+                schemaless,
+                &engine.crs_context(),
+            )?;
             return Ok(result);
         }
-        engine
+        let mut result = engine
             .execute_point_get(&collection, &engine_type, &key_column, &key_value)
-            .await
+            .await?;
+        crate::auth::policy::filter_query_result(
+            &mut result,
+            &rls,
+            schemaless,
+            &engine.crs_context(),
+        )?;
+        Ok(result)
     }))
 }
 

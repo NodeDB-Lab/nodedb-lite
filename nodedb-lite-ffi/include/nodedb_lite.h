@@ -668,6 +668,24 @@ int32_t nodedb_sync_subscribe_shape(struct NodeDbNodeDbHandle *handle, const cha
 int32_t nodedb_sync_unsubscribe_shape(struct NodeDbNodeDbHandle *handle, const char *shape_id);
 
 /**
+ * Install the local `AuthContext` used by offline `$auth.*` RLS policies.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `auth_json` must be a valid null-terminated UTF-8 JSON string.
+ */
+int32_t nodedb_set_auth_context(struct NodeDbNodeDbHandle *handle, const char *auth_json);
+
+/**
+ * Clear the local `AuthContext`. Collections with RLS policies fail closed
+ * until a new context is installed.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ */
+int32_t nodedb_clear_auth_context(struct NodeDbNodeDbHandle *handle);
+
+/**
  * Return the library version as a static string, e.g. `"0.1.0+ee9ccdd"`.
  *
  * Safe to call before any open; no allocation per call.

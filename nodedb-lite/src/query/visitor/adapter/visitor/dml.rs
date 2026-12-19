@@ -92,7 +92,9 @@ pub(super) fn update<'a, S: StorageEngine + 'a>(
                 returning,
             },
         ),
-        EngineType::ContinuousAggregate => Err(continuous_aggregate_refusal("UPDATE")),
+        EngineType::ContinuousAggregate | EngineType::StreamingMaterializedView => {
+            Err(continuous_aggregate_refusal("UPDATE"))
+        }
     }
 }
 
@@ -123,7 +125,9 @@ pub(super) fn delete<'a, S: StorageEngine + 'a>(
             target_keys,
             returning,
         ),
-        EngineType::ContinuousAggregate => Err(continuous_aggregate_refusal("DELETE")),
+        EngineType::ContinuousAggregate | EngineType::StreamingMaterializedView => {
+            Err(continuous_aggregate_refusal("DELETE"))
+        }
     }
 }
 

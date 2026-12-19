@@ -93,6 +93,7 @@
 //!
 //! [`NodeDb`]: nodedb_client::NodeDb
 
+pub mod auth;
 pub mod config;
 pub mod crs;
 pub mod engine;
@@ -109,6 +110,7 @@ pub mod storage;
 pub mod sync;
 pub mod tasks;
 
+pub use auth::{AuthContext, RlsOp, RlsPolicy};
 pub use config::{LiteConfig, OpenMode};
 pub use error::{LiteError, TxnError};
 pub use nodedb::{

@@ -347,3 +347,48 @@ fn sync_subscribe_and_unsubscribe_shape() {
         nodedb_close(handle);
     }
 }
+
+#[test]
+fn set_and_clear_auth_context_validate_inputs() {
+    let path = CString::new(":memory:").unwrap();
+    let valid_auth = CString::new(
+        r#"{"sub":"u1","org_id":"org-a","roles":["editor"],"permissions":["read"],"act":"bot","impersonated_by":"admin","custom":{"region":"eu-west"}}"#,
+    )
+    .unwrap();
+    let bad_json = CString::new("{invalid json").unwrap();
+    let invalid_utf8 = [0xff_u8, 0x00];
+
+    unsafe {
+        assert_eq!(
+            nodedb_set_auth_context(std::ptr::null_mut(), valid_auth.as_ptr()),
+            NODEDB_ERR_NULL
+        );
+        assert_eq!(
+            nodedb_clear_auth_context(std::ptr::null_mut()),
+            NODEDB_ERR_NULL
+        );
+
+        let handle = nodedb_open(path.as_ptr(), std::ptr::null());
+        assert!(!handle.is_null());
+
+        assert_eq!(
+            nodedb_set_auth_context(handle, std::ptr::null()),
+            NODEDB_ERR_NULL
+        );
+        assert_eq!(
+            nodedb_set_auth_context(handle, invalid_utf8.as_ptr().cast()),
+            NODEDB_ERR_UTF8
+        );
+        assert_eq!(
+            nodedb_set_auth_context(handle, bad_json.as_ptr()),
+            NODEDB_ERR_FAILED
+        );
+        assert_eq!(
+            nodedb_set_auth_context(handle, valid_auth.as_ptr()),
+            NODEDB_OK
+        );
+        assert_eq!(nodedb_clear_auth_context(handle), NODEDB_OK);
+
+        nodedb_close(handle);
+    }
+}

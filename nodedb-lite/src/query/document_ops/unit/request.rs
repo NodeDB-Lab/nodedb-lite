@@ -110,11 +110,19 @@ impl DocumentWriteOptions<'static> {
 
 impl<'a> DocumentWriteOptions<'a> {
     pub(crate) fn sql(command: &'static str, returning: Option<&'a ResolvedReturning>) -> Self {
+        Self::sql_with_rls(command, returning, &RlsWriteCheck::NoPolicyApplies)
+    }
+
+    pub(crate) fn sql_with_rls(
+        command: &'static str,
+        returning: Option<&'a ResolvedReturning>,
+        write_check: &'a RlsWriteCheck,
+    ) -> Self {
         Self {
             returning: returning.map(|clause| &clause.spec),
             sql_returning: returning,
             read_filters: &[],
-            write_check: &RlsWriteCheck::NoPolicyApplies,
+            write_check,
             command,
         }
     }

@@ -9,8 +9,9 @@ use jni::sys::{jint, jlong, jstring};
 use super::core::get_handle;
 use crate::error::record_error;
 use crate::sync::{
-    start_sync_impl, stop_sync_impl, subscribe_shape_impl, sync_faults_json, sync_state_code,
-    unsubscribe_shape_impl, update_sync_token_impl,
+    clear_auth_context_impl, set_auth_context_impl, start_sync_impl, stop_sync_impl,
+    subscribe_shape_impl, sync_faults_json, sync_state_code, unsubscribe_shape_impl,
+    update_sync_token_impl,
 };
 use crate::{NODEDB_ERR_FAILED, NODEDB_ERR_NULL, ffi_guard};
 
@@ -167,5 +168,40 @@ pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeSyncUnsubscribeShap
             Err(rc) => return rc,
         };
         unsubscribe_shape_impl(&h, &shape_id_str)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeSetAuthContext(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    auth_json: JString,
+) -> jint {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = get_handle(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        let auth_str = match read_jstring(&mut env, &auth_json, "auth_json") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        set_auth_context_impl(&h, &auth_str)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeClearAuthContext(
+    _env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+) -> jint {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = get_handle(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        clear_auth_context_impl(&h)
     })
 }

@@ -51,19 +51,30 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
             pin.check_collection(collection)?;
         }
-        if is_bitemporal(&*self.storage, collection).await? {
+        let rls = self
+            .query_engine
+            .rls_read_filters(collection)
+            .map_err(NodeDbError::from)?;
+        let doc = if is_bitemporal(&*self.storage, collection).await? {
             let version = versioned_get_current(&*self.storage, collection, id).await?;
-            return version
+            version
                 .map(|v| decoded_version_to_document(id, &v))
                 .transpose()
-                .map_err(NodeDbError::from);
-        }
-
-        let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
-        let Some(value) = crdt.read_document(collection, id) else {
+                .map_err(NodeDbError::from)?
+        } else {
+            let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
+            crdt.read_document(collection, id)
+                .map(|value| loro_value_to_document(id, &value))
+                .transpose()
+                .map_err(NodeDbError::from)?
+        };
+        let Some(doc) = doc else {
             return Ok(None);
         };
-        Ok(Some(loro_value_to_document(id, &value)?))
+        if !rls_admits_doc(&doc, &rls, &self.query_engine.crs_context()) {
+            return Ok(None);
+        }
+        Ok(Some(doc))
     }
 
     /// Upsert native state, history, text, and secondary indexes in one durable batch.
@@ -89,6 +100,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let (prepared, inferred) = self
                 .query_engine
                 .prepare_document(collection, fields)
+                .await?;
+            self.admit_document_put(collection, &doc_id, prepared.fields())
                 .await?;
             let fields = loro_fields(&prepared)?;
             {
@@ -124,6 +137,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<()> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
+            let write_check = self
+                .query_engine
+                .rls_write_check(collection, crate::auth::RlsOp::Delete)?;
+            let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+                collection,
+                &write_check,
+            )?;
+            if !matches!(write_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
+                && let Some(existing) = self.read_existing_doc_fields(collection, id).await?
+            {
+                policy.admit(
+                    &nodedb_types::Value::Object(existing),
+                    &self.query_engine.crs_context(),
+                )?;
+            }
             // The vector lease comes first, as every vector source takes it.
             let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
             let mut history =
@@ -205,6 +233,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 "document_get_as_of requires a collection created WITH (bitemporal=true)",
             ));
         }
+        let rls = self
+            .query_engine
+            .rls_read_filters(collection)
+            .map_err(NodeDbError::from)?;
 
         // A millisecond cut reads at the last ordinal of that millisecond.
         // No cut reads at i64::MAX, the most-recent version, and still
@@ -213,10 +245,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let version =
             versioned_get_as_of(&*self.storage, collection, id, sys_as_of, valid_time_ms).await?;
 
-        version
+        let Some(doc) = version
             .map(|v| decoded_version_to_document(id, &v))
             .transpose()
-            .map_err(NodeDbError::from)
+            .map_err(NodeDbError::from)?
+        else {
+            return Ok(None);
+        };
+        if !rls_admits_doc(&doc, &rls, &self.query_engine.crs_context()) {
+            return Ok(None);
+        }
+        Ok(Some(doc))
     }
 
     /// Put a document valid over `[valid_from_ms, valid_until_ms)`.
@@ -262,6 +301,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .query_engine
                 .prepare_document(collection, fields)
                 .await?;
+            self.admit_document_put(collection, &doc_id, prepared.fields())
+                .await?;
             let fields = loro_fields(&prepared)?;
             {
                 // The outbound delta carries the interval, since a CRDT row
@@ -290,6 +331,102 @@ impl<S: StorageEngine> NodeDbLite<S> {
         .await;
         guard.finish(result)
     }
+
+    /// Read the current stored fields of `id` (with `id` populated), if present.
+    async fn read_existing_doc_fields(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> Result<
+        Option<std::collections::HashMap<String, nodedb_types::Value>>,
+        crate::error::LiteError,
+    > {
+        let doc = if is_bitemporal(&*self.storage, collection).await? {
+            versioned_get_current(&*self.storage, collection, id)
+                .await?
+                .map(|v| decoded_version_to_document(id, &v))
+                .transpose()?
+        } else {
+            let crdt = crate::engine::crdt::crdt_view_for_collection(&self.crdt, collection)?;
+            crdt.read_document(collection, id)
+                .map(|value| loro_value_to_document(id, &value))
+                .transpose()?
+        };
+        Ok(doc.map(|doc| {
+            let mut fields = doc.fields;
+            fields
+                .entry("id".to_owned())
+                .or_insert_with(|| nodedb_types::Value::String(doc.id));
+            fields
+        }))
+    }
+
+    /// Enforce `RlsOp::Update` on both existing and incoming images when
+    /// overwriting an existing document, or `RlsOp::Insert` for new documents.
+    async fn admit_document_put(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        incoming: &std::collections::HashMap<String, nodedb_types::Value>,
+    ) -> Result<(), crate::error::LiteError> {
+        let mut incoming_row = incoming.clone();
+        incoming_row
+            .entry("id".to_owned())
+            .or_insert_with(|| nodedb_types::Value::String(doc_id.to_owned()));
+        let crs = self.query_engine.crs_context();
+        let incoming_val = nodedb_types::Value::Object(incoming_row);
+
+        let update_check = self
+            .query_engine
+            .rls_write_check(collection, crate::auth::RlsOp::Update)?;
+        let insert_check = self
+            .query_engine
+            .rls_write_check(collection, crate::auth::RlsOp::Insert)?;
+        let existing = if !matches!(update_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
+            || !matches!(insert_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
+        {
+            self.read_existing_doc_fields(collection, doc_id).await?
+        } else {
+            None
+        };
+        match existing {
+            Some(old_fields) => {
+                let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+                    collection,
+                    &update_check,
+                )?;
+                policy.admit(&nodedb_types::Value::Object(old_fields), &crs)?;
+                policy.admit(&incoming_val, &crs)?;
+            }
+            None => {
+                let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+                    collection,
+                    &insert_check,
+                )?;
+                policy.admit(&incoming_val, &crs)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn rls_admits_doc(
+    doc: &Document,
+    rls: &[nodedb_query::scan_filter::ScanFilter],
+    crs: &nodedb_crs::CrsContext<'_>,
+) -> bool {
+    if rls.is_empty() {
+        return true;
+    }
+    let mut fields = doc.fields.clone();
+    fields
+        .entry("id".to_owned())
+        .or_insert_with(|| nodedb_types::Value::String(doc.id.clone()));
+    nodedb_query::scan_filter::ScanFilter::rls_admits_value(
+        rls,
+        &nodedb_types::Value::Object(fields),
+        crs,
+    )
 }
 
 // ---------------------------------------------------------------------------

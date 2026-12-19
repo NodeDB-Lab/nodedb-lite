@@ -36,13 +36,14 @@ pub(super) fn lower_kv_delete<'a, S: StorageEngine + 'a>(
     let collection = collection.to_owned();
     let returning = returning.cloned();
     Ok(Box::pin(async move {
+        let write_check = engine.rls_write_check(&collection, crate::auth::RlsOp::Delete)?;
         statement::modify(
             engine,
             &collection,
             targets,
             None,
             true,
-            DocumentWriteOptions::sql("DELETE", returning.as_ref()),
+            DocumentWriteOptions::sql_with_rls("DELETE", returning.as_ref(), &write_check),
         )
         .await
     }))
@@ -77,13 +78,14 @@ pub(super) fn lower_kv_update<'a, S: StorageEngine + 'a>(
     let collection = collection.to_owned();
     let returning = returning.cloned();
     Ok(Box::pin(async move {
+        let write_check = engine.rls_write_check(&collection, crate::auth::RlsOp::Update)?;
         statement::modify(
             engine,
             &collection,
             targets,
             Some(&updates),
             true,
-            DocumentWriteOptions::sql("UPDATE", returning.as_ref()),
+            DocumentWriteOptions::sql_with_rls("UPDATE", returning.as_ref(), &write_check),
         )
         .await
     }))

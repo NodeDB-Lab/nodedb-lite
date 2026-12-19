@@ -172,6 +172,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             system_time,
             returning,
             rls_filters,
+            limit: _,
         } => {
             let Some(permit) = permit else {
                 return admitted(engine, op);

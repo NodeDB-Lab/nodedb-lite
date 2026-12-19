@@ -233,7 +233,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             }
             EngineType::KeyValue => kv_select_all(self, collection).await,
             EngineType::Array => Err(array_refusal("scan")),
-            EngineType::ContinuousAggregate => Err(continuous_aggregate_refusal("scan")),
+            EngineType::ContinuousAggregate | EngineType::StreamingMaterializedView => {
+                Err(continuous_aggregate_refusal("scan"))
+            }
         }
     }
 
@@ -395,7 +397,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 Ok(result)
             }
             EngineType::Array => Err(array_refusal("point lookup")),
-            EngineType::ContinuousAggregate => Err(continuous_aggregate_refusal("point lookup")),
+            EngineType::ContinuousAggregate | EngineType::StreamingMaterializedView => {
+                Err(continuous_aggregate_refusal("point lookup"))
+            }
         }
     }
 }

@@ -254,6 +254,7 @@ mod tests {
             rls_write_check: nodedb_types::RlsWriteCheck::NoPolicyApplies,
             resolved_sum_targets: Vec::new(),
             valid_time: nodedb_physical::physical_plan::ValidTimeChange::default(),
+            expected_version: None,
         })
     }
 

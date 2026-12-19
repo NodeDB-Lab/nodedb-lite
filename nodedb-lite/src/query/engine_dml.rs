@@ -51,12 +51,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 })
             })
             .collect::<Result<Vec<_>, LiteError>>()?;
+        let write_check = self.rls_write_check(args.collection, crate::auth::RlsOp::Insert)?;
         unit::execute_admitted(
             self,
             permit,
             args.collection,
             mutations,
-            DocumentWriteOptions::sql("INSERT", args.returning),
+            DocumentWriteOptions::sql_with_rls("INSERT", args.returning, &write_check),
         )
         .await
     }

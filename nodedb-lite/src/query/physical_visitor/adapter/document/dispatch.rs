@@ -28,6 +28,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             rls_filters,
             system_time,
             valid_at_ms,
+            include_version: _,
         } => {
             // PointGet carries no write-check slot: it never writes.
             deny_policy(

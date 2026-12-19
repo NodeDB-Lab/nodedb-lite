@@ -84,7 +84,9 @@ async fn stage<S: StorageEngine>(
             engines::columnar(engine, permit, block, collection, mode).await?
         }
         EngineType::Timeseries => engines::timeseries(engine, permit, block, collection).await?,
-        EngineType::Array | EngineType::ContinuousAggregate => {
+        EngineType::Array
+        | EngineType::ContinuousAggregate
+        | EngineType::StreamingMaterializedView => {
             return Err(TxnError::NotInTransactionBlock {
                 statement: format!("TRUNCATE of '{collection}'"),
             }

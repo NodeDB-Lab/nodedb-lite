@@ -242,6 +242,7 @@ fn delete_plan(id: i64) -> PhysicalPlan {
         system_time: SystemTimeScope::Current,
         returning: None,
         rls_filters: Vec::new(),
+        limit: None,
     })
 }
 

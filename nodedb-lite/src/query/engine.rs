@@ -88,6 +88,10 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>>,
     pub(crate) sync_gate: Arc<std::sync::RwLock<Option<Arc<dyn crate::nodedb::SyncGate>>>>,
+    /// Shared local authentication context for offline `$auth.*` RLS evaluation.
+    pub(crate) auth_context: crate::auth::AuthContextSlot,
+    /// Shared local RLS policy registry.
+    pub(crate) rls_policies: crate::auth::RlsPolicyRegistry,
     /// Durable outbound queue for spatial sync — `None` when sync is disabled.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) spatial_outbound: Option<Arc<crate::sync::SpatialOutbound<S>>>,
@@ -199,6 +203,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             #[cfg(not(target_arch = "wasm32"))]
             vector_outbound: None,
             sync_gate: Arc::new(std::sync::RwLock::new(None)),
+            auth_context: crate::auth::AuthContextSlot::new(),
+            rls_policies: crate::auth::RlsPolicyRegistry::new(),
             #[cfg(not(target_arch = "wasm32"))]
             spatial_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]

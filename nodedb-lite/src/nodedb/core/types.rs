@@ -159,6 +159,11 @@ pub struct NodeDbLite<S: StorageEngine> {
     /// hosts (e.g. ma8e) to keep confidential entries from leaving the machine.
     /// Set-once-at-startup; read on every write, so `RwLock` keeps reads cheap.
     pub(crate) sync_gate: Arc<std::sync::RwLock<Option<Arc<dyn SyncGate>>>>,
+    /// Active local authentication context for offline `$auth.*` RLS evaluation.
+    /// Shared with `query_engine` so SQL and direct API calls observe updates immediately.
+    pub(crate) auth_context: crate::auth::AuthContextSlot,
+    /// Registered local RLS policies evaluated against `auth_context`.
+    pub(crate) rls_policies: crate::auth::RlsPolicyRegistry,
     /// Background tasks started by this database: auto-flush, auto-compact,
     /// and the sync loop.
     ///

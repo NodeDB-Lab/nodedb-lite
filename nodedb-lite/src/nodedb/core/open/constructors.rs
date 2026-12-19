@@ -338,6 +338,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
 
         let sync_gate = Arc::clone(&query_engine.sync_gate);
+        let auth_context = query_engine.auth_context.clone();
+        let rls_policies = query_engine.rls_policies.clone();
         let csr_published = Arc::clone(&query_engine.csr_published);
         let csr_state = Arc::clone(&query_engine.csr_state);
         let last_flushed_source_seq =
@@ -387,6 +389,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             flush_lock: tokio::sync::Mutex::new(()),
             kv_local,
             sync_gate,
+            auth_context,
+            rls_policies,
             tasks: crate::tasks::TaskRegistry::default(),
             purge_handlers: std::sync::Mutex::new(Vec::new()),
             last_flushed_source_seq,

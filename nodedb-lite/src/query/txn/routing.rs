@@ -168,6 +168,7 @@ fn engine_name(engine: EngineType) -> &'static str {
         EngineType::Spatial => "spatial",
         EngineType::Array => "array",
         EngineType::ContinuousAggregate => "continuous aggregate",
+        EngineType::StreamingMaterializedView => "streaming materialized view",
     }
 }
 

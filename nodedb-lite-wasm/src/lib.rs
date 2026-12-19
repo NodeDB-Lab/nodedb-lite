@@ -46,6 +46,7 @@
 //! OPFS provides no rename primitive, so this constructor cannot replace an unreadable store wholesale.
 
 pub mod array;
+pub mod auth;
 pub mod document;
 pub mod graph;
 pub mod maintenance;

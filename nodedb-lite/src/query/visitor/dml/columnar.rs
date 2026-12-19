@@ -55,6 +55,23 @@ pub(crate) async fn insert<S: StorageEngine>(
     let priors = prepared
         .current_images(engine.storage.as_ref(), args.collection, &rows)
         .await?;
+    if !priors.is_empty() {
+        let prior_rows: Vec<Vec<Value>> = priors.values().cloned().collect();
+        admit_columnar_rows(
+            engine,
+            args.collection,
+            crate::auth::RlsOp::Update,
+            &schema,
+            &prior_rows,
+        )?;
+    }
+    admit_columnar_rows(
+        engine,
+        args.collection,
+        crate::auth::RlsOp::Insert,
+        &schema,
+        &rows,
+    )?;
     let mark = write.mark();
     let written = write.prepared().insert_rows(
         args.collection,
@@ -99,22 +116,32 @@ pub(crate) async fn update<S: StorageEngine>(
         .current_rows(engine.storage.as_ref(), request.collection)
         .await?;
     let targets = select_rows(engine, &schema, rows, request.filters, request.keys)?;
+    admit_columnar_rows(
+        engine,
+        request.collection,
+        crate::auth::RlsOp::Update,
+        &schema,
+        &targets,
+    )?;
     let stamps = prepared.reserve_fresh_stamps(permit.ordinal_admission(), targets.len())?;
     let materializer = DeclaredRowMaterializer::new(engine, &schema.columns)?;
     let updates = convert_typed_assignments(request.assignments, &schema.columns)?;
     let priors = images_by_id(prepared, request.collection, &targets)?;
     let mark = prepared.effects().len();
+    let update_check = engine.rls_write_check(request.collection, crate::auth::RlsOp::Update)?;
+    let update_policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+        request.collection,
+        &update_check,
+    )?;
+    let crs = engine.crs_context();
     let mut written = Vec::with_capacity(targets.len());
     for (row, stamp) in targets.iter().zip(stamps) {
-        let mut assigned = resolve_updates(
-            &updates,
-            &row_object(&schema.columns, row),
-            &engine.crs_context(),
-        )?;
+        let mut assigned = resolve_updates(&updates, &row_object(&schema.columns, row), &crs)?;
         if let Some(index) = schema.ts_system_idx() {
             assigned.insert(schema.columns[index].name.clone(), Value::Integer(stamp));
         }
-        let values = materializer.update(row, assigned, &engine.crs_context())?;
+        let values = materializer.update(row, assigned, &crs)?;
+        update_policy.admit(&row_object(&schema.columns, &values), &crs)?;
         written.push(prepared.replace_row(request.collection, row, values, stamp)?);
     }
     // The rows' R-tree entries and vector nodes move in the rows' batch.
@@ -151,6 +178,13 @@ pub(crate) async fn delete<S: StorageEngine>(
         .current_rows(engine.storage.as_ref(), collection)
         .await?;
     let removed = select_rows(engine, &schema, rows, filters, keys)?;
+    admit_columnar_rows(
+        engine,
+        collection,
+        crate::auth::RlsOp::Delete,
+        &schema,
+        &removed,
+    )?;
     let stamps = prepared.reserve_fresh_stamps(permit.ordinal_admission(), removed.len())?;
     let priors = images_by_id(prepared, collection, &removed)?;
     let mark = prepared.effects().len();
@@ -175,6 +209,23 @@ pub(crate) async fn delete<S: StorageEngine>(
         },
     )
     .await
+}
+
+fn admit_columnar_rows<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    op: crate::auth::RlsOp,
+    schema: &ColumnarSchema,
+    rows: &[Vec<Value>],
+) -> Result<(), LiteError> {
+    let check = engine.rls_write_check(collection, op)?;
+    let policy =
+        crate::query::document_ops::policy::DocumentWritePolicy::compile(collection, &check)?;
+    let crs = engine.crs_context();
+    for row in rows {
+        policy.admit(&row_object(&schema.columns, row), &crs)?;
+    }
+    Ok(())
 }
 
 /// Each of `rows`, current rows of `collection` in `prepared`, by storage id.

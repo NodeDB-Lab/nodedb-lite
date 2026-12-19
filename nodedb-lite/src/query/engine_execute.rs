@@ -11,6 +11,25 @@ use super::engine::{LiteQueryEngine, plan_mutates_source};
 use super::statement_rows::{ExecutionContext, RowShape, StatementResult};
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
+    /// Compile local read RLS predicates for `collection`.
+    pub(crate) fn rls_read_filters(
+        &self,
+        collection: &str,
+    ) -> Result<Vec<nodedb_query::scan_filter::ScanFilter>, LiteError> {
+        self.rls_policies
+            .compile_read_filters(collection, &self.auth_context)
+    }
+
+    /// Compile local write RLS check for `(collection, op)`.
+    pub(crate) fn rls_write_check(
+        &self,
+        collection: &str,
+        op: crate::auth::RlsOp,
+    ) -> Result<nodedb_types::RlsWriteCheck, LiteError> {
+        self.rls_policies
+            .compile_write_check(collection, op, &self.auth_context)
+    }
+
     pub(in crate::query) async fn execute_plan(
         &self,
         plan: &SqlPlan,

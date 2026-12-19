@@ -112,12 +112,13 @@ pub(crate) async fn update<S: StorageEngine>(
         valid_time: request.valid_time,
     })
     .collect();
+    let write_check = engine.rls_write_check(request.collection, crate::auth::RlsOp::Update)?;
     unit::execute_admitted(
         engine,
         permit,
         request.collection,
         mutations,
-        DocumentWriteOptions::sql("UPDATE", request.returning),
+        DocumentWriteOptions::sql_with_rls("UPDATE", request.returning, &write_check),
     )
     .await
 }
@@ -135,12 +136,13 @@ pub(crate) async fn delete<S: StorageEngine>(
         .into_iter()
         .map(|id| DocumentMutation::Delete { id })
         .collect();
+    let write_check = engine.rls_write_check(collection, crate::auth::RlsOp::Delete)?;
     unit::execute_admitted(
         engine,
         permit,
         collection,
         mutations,
-        DocumentWriteOptions::sql("DELETE", returning),
+        DocumentWriteOptions::sql_with_rls("DELETE", returning, &write_check),
     )
     .await
 }
