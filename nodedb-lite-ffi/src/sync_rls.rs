@@ -9,8 +9,10 @@ use nodedb_lite::{RlsOp, RlsPolicy};
 use super::c_str_arg;
 use crate::error::record_error;
 use crate::handle::NodeDbHandle;
-use crate::status::{NODEDB_ERR_FAILED, NODEDB_ERR_NOT_FOUND, NODEDB_ERR_NULL, NODEDB_OK};
-use crate::util::{ffi_guard, handle_ref};
+use crate::status::{
+    NODEDB_ERR_FAILED, NODEDB_ERR_NOT_FOUND, NODEDB_ERR_NULL, NODEDB_ERR_UTF8, NODEDB_OK,
+};
+use crate::util::{ffi_guard, handle_ref, ptr_to_str};
 
 #[derive(serde::Deserialize)]
 struct FfiRlsPolicyInput {
@@ -146,5 +148,172 @@ pub unsafe extern "C" fn nodedb_remove_rls_policy(
             Err(rc) => return rc,
         };
         remove_rls_policy_impl(&h, collection_str)
+    })
+}
+
+fn opt_c_str_arg<'a>(ptr: *const c_char, name: &str) -> Result<Option<&'a str>, i32> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    ptr_to_str(ptr).map(Some).ok_or_else(|| {
+        record_error(format!("{name} is not valid UTF-8"));
+        NODEDB_ERR_UTF8
+    })
+}
+
+pub(crate) fn refresh_jwks_json_impl(h: &NodeDbHandle, jwks_json: &str, now_unix: i64) -> i32 {
+    match h.db.refresh_jwks_json(jwks_json, now_unix) {
+        Ok(()) => NODEDB_OK,
+        Err(e) => {
+            record_error(e);
+            NODEDB_ERR_FAILED
+        }
+    }
+}
+
+pub(crate) fn set_auth_token_with_jwks_impl(
+    h: &NodeDbHandle,
+    jwt: &str,
+    jwks_json: &str,
+    expected_issuer: Option<&str>,
+    expected_audience: Option<&str>,
+    now_unix: i64,
+) -> i32 {
+    match h.db.set_auth_token_with_jwks(
+        jwt,
+        jwks_json,
+        expected_issuer,
+        expected_audience,
+        now_unix,
+    ) {
+        Ok(_) => NODEDB_OK,
+        Err(e) => {
+            record_error(e);
+            NODEDB_ERR_FAILED
+        }
+    }
+}
+
+pub(crate) fn set_auth_token_from_cached_jwks_impl(
+    h: &NodeDbHandle,
+    jwt: &str,
+    expected_issuer: Option<&str>,
+    expected_audience: Option<&str>,
+    now_unix: i64,
+) -> i32 {
+    match h
+        .db
+        .set_auth_token_from_cached_jwks(jwt, expected_issuer, expected_audience, now_unix)
+    {
+        Ok(_) => NODEDB_OK,
+        Err(e) => {
+            record_error(e);
+            NODEDB_ERR_FAILED
+        }
+    }
+}
+
+/// Validate and atomically replace cached offline JWKS keys from `jwks_json`.
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `nodedb_open`.
+/// `jwks_json` must be a valid null-terminated UTF-8 JSON string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nodedb_refresh_jwks_json(
+    handle: *mut NodeDbHandle,
+    jwks_json: *const c_char,
+    now_unix: i64,
+) -> i32 {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = handle_ref(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        let jwks_str = match c_str_arg(jwks_json, "jwks_json") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        refresh_jwks_json_impl(&h, jwks_str, now_unix)
+    })
+}
+
+/// Verify `jwt` offline against `jwks_json` (`RS256` or `ES256`) and install
+/// the extracted `AuthContext` as the active session context.
+///
+/// `expected_issuer` and `expected_audience` may be NULL to skip those checks.
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `nodedb_open`.
+/// `jwt` and `jwks_json` must be valid null-terminated UTF-8 strings.
+/// `expected_issuer` and `expected_audience` must be NULL or valid null-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nodedb_set_auth_token_with_jwks(
+    handle: *mut NodeDbHandle,
+    jwt: *const c_char,
+    jwks_json: *const c_char,
+    expected_issuer: *const c_char,
+    expected_audience: *const c_char,
+    now_unix: i64,
+) -> i32 {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = handle_ref(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        let jwt_str = match c_str_arg(jwt, "jwt") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let jwks_str = match c_str_arg(jwks_json, "jwks_json") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let issuer = match opt_c_str_arg(expected_issuer, "expected_issuer") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let audience = match opt_c_str_arg(expected_audience, "expected_audience") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        set_auth_token_with_jwks_impl(&h, jwt_str, jwks_str, issuer, audience, now_unix)
+    })
+}
+
+/// Verify `jwt` against cached JWKS keys and install the extracted
+/// `AuthContext` as the active session context.
+///
+/// `expected_issuer` and `expected_audience` may be NULL to skip those checks.
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `nodedb_open`.
+/// `jwt` must be a valid null-terminated UTF-8 string.
+/// `expected_issuer` and `expected_audience` must be NULL or valid null-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nodedb_set_auth_token_from_cached_jwks(
+    handle: *mut NodeDbHandle,
+    jwt: *const c_char,
+    expected_issuer: *const c_char,
+    expected_audience: *const c_char,
+    now_unix: i64,
+) -> i32 {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = handle_ref(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        let jwt_str = match c_str_arg(jwt, "jwt") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let issuer = match opt_c_str_arg(expected_issuer, "expected_issuer") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let audience = match opt_c_str_arg(expected_audience, "expected_audience") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        set_auth_token_from_cached_jwks_impl(&h, jwt_str, issuer, audience, now_unix)
     })
 }

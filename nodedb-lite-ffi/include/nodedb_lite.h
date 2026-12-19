@@ -714,6 +714,52 @@ int32_t nodedb_set_rls_policy(struct NodeDbNodeDbHandle *handle,
 int32_t nodedb_remove_rls_policy(struct NodeDbNodeDbHandle *handle, const char *collection);
 
 /**
+ * Validate and atomically replace cached offline JWKS keys from `jwks_json`.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `jwks_json` must be a valid null-terminated UTF-8 JSON string.
+ */
+int32_t nodedb_refresh_jwks_json(struct NodeDbNodeDbHandle *handle,
+                                 const char *jwks_json,
+                                 int64_t now_unix);
+
+/**
+ * Verify `jwt` offline against `jwks_json` (`RS256` or `ES256`) and install
+ * the extracted `AuthContext` as the active session context.
+ *
+ * `expected_issuer` and `expected_audience` may be NULL to skip those checks.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `jwt` and `jwks_json` must be valid null-terminated UTF-8 strings.
+ * `expected_issuer` and `expected_audience` must be NULL or valid null-terminated UTF-8 strings.
+ */
+int32_t nodedb_set_auth_token_with_jwks(struct NodeDbNodeDbHandle *handle,
+                                        const char *jwt,
+                                        const char *jwks_json,
+                                        const char *expected_issuer,
+                                        const char *expected_audience,
+                                        int64_t now_unix);
+
+/**
+ * Verify `jwt` against cached JWKS keys and install the extracted
+ * `AuthContext` as the active session context.
+ *
+ * `expected_issuer` and `expected_audience` may be NULL to skip those checks.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `jwt` must be a valid null-terminated UTF-8 string.
+ * `expected_issuer` and `expected_audience` must be NULL or valid null-terminated UTF-8 strings.
+ */
+int32_t nodedb_set_auth_token_from_cached_jwks(struct NodeDbNodeDbHandle *handle,
+                                               const char *jwt,
+                                               const char *expected_issuer,
+                                               const char *expected_audience,
+                                               int64_t now_unix);
+
+/**
  * Return the library version as a static string, e.g. `"0.1.0+ee9ccdd"`.
  *
  * Safe to call before any open; no allocation per call.

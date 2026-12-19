@@ -394,6 +394,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             sync_gate,
             auth_context,
             rls_policies,
+            #[cfg(not(target_arch = "wasm32"))]
+            jwks_cache: Mutex::new(crate::auth::JwksCache::default()),
             tasks: crate::tasks::TaskRegistry::default(),
             purge_handlers: std::sync::Mutex::new(Vec::new()),
             last_flushed_source_seq,

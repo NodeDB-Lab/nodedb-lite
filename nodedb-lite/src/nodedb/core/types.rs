@@ -164,6 +164,9 @@ pub struct NodeDbLite<S: StorageEngine> {
     pub(crate) auth_context: crate::auth::AuthContextSlot,
     /// Registered local RLS policies evaluated against `auth_context`.
     pub(crate) rls_policies: crate::auth::RlsPolicyRegistry,
+    /// Cached offline JWKS verifier with TTL and stale-grace fallback.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) jwks_cache: Mutex<crate::auth::JwksCache>,
     /// Background tasks started by this database: auto-flush, auto-compact,
     /// and the sync loop.
     ///
