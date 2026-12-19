@@ -9,9 +9,9 @@ use jni::sys::{jint, jlong, jstring};
 use super::core::get_handle;
 use crate::error::record_error;
 use crate::sync::{
-    clear_auth_context_impl, set_auth_context_impl, start_sync_impl, stop_sync_impl,
-    subscribe_shape_impl, sync_faults_json, sync_state_code, unsubscribe_shape_impl,
-    update_sync_token_impl,
+    clear_auth_context_impl, remove_rls_policy_impl, set_auth_context_impl, set_rls_policy_impl,
+    start_sync_impl, stop_sync_impl, subscribe_shape_impl, sync_faults_json, sync_state_code,
+    unsubscribe_shape_impl, update_sync_token_impl,
 };
 use crate::{NODEDB_ERR_FAILED, NODEDB_ERR_NULL, ffi_guard};
 
@@ -203,5 +203,50 @@ pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeClearAuthContext(
             return NODEDB_ERR_NULL;
         };
         clear_auth_context_impl(&h)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeSetRlsPolicy(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    collection: JString,
+    policy_json: JString,
+) -> jint {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = get_handle(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        let collection_str = match read_jstring(&mut env, &collection, "collection") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        let policy_str = match read_jstring(&mut env, &policy_json, "policy_json") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        set_rls_policy_impl(&h, &collection_str, &policy_str)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nodedb_lite_NodeDbLite_nativeRemoveRlsPolicy(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    collection: JString,
+) -> jint {
+    ffi_guard(NODEDB_ERR_FAILED, || {
+        let Some(h) = get_handle(handle) else {
+            record_error("handle is NULL or closed");
+            return NODEDB_ERR_NULL;
+        };
+        let collection_str = match read_jstring(&mut env, &collection, "collection") {
+            Ok(s) => s,
+            Err(rc) => return rc,
+        };
+        remove_rls_policy_impl(&h, &collection_str)
     })
 }

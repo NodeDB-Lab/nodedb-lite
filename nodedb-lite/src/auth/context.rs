@@ -35,7 +35,7 @@ impl AuthContext {
     /// compilation fails closed.
     pub fn resolve_auth_ref(&self, path: &str) -> Option<Value> {
         match path {
-            "sub" => self.sub.as_ref().map(|s| Value::String(s.clone())),
+            "sub" | "id" => self.sub.as_ref().map(|s| Value::String(s.clone())),
             "org_id" => self.org_id.as_ref().map(|s| Value::String(s.clone())),
             "roles" => Some(Value::Array(
                 self.roles
@@ -63,9 +63,9 @@ impl AuthContext {
 
     /// Resolve a `jwt_claim('<path>')` reference to a typed [`Value`].
     ///
-    /// Checks top-level standard claims (`sub`, `org_id`, `roles`,
-    /// `permissions`, `act`, `impersonated_by`), `custom.<path>`, and finally
-    /// `<path>` inside `custom`.
+    /// Checks top-level standard claims (`sub`, `id` alias for `sub`, `org_id`,
+    /// `roles`, `permissions`, `act`, `impersonated_by`), `custom.<path>`, and
+    /// finally `<path>` inside `custom`.
     pub fn jwt_claim(&self, path: &str) -> Option<Value> {
         if let Some(value) = self.resolve_auth_ref(path) {
             return Some(value);

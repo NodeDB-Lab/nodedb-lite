@@ -19,8 +19,9 @@ use super::value_cmp::{eval_cmp_values, swap_cmp_op, values_eq};
 /// Compile a local RLS predicate expression against `auth`.
 ///
 /// Supported constructs:
-/// - `$auth.sub`, `$auth.org_id`, `$auth.roles`, `$auth.permissions`,
-///   `$auth.act`, `$auth.impersonated_by`, `$auth.custom.<key>`
+/// - `$auth.sub` (alias `$auth.id`), `$auth.org_id`, `$auth.roles`,
+///   `$auth.permissions`, `$auth.act`, `$auth.impersonated_by`,
+///   `$auth.custom.<key>`
 /// - `jwt_claim('<path>')`
 /// - `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`
 /// - `IN`, `NOT IN`, `CONTAINS`, `= ANY(...)`

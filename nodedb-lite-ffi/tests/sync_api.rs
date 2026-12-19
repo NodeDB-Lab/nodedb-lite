@@ -392,3 +392,104 @@ fn set_and_clear_auth_context_validate_inputs() {
         nodedb_close(handle);
     }
 }
+
+#[test]
+fn set_and_remove_rls_policy_with_auth_context() {
+    let path = CString::new(":memory:").unwrap();
+    let collection = CString::new("notes").unwrap();
+    let empty = CString::new("").unwrap();
+    let valid_auth = CString::new(r#"{"sub":"u1","org_id":"org-a"}"#).unwrap();
+    let valid_policy = CString::new(
+        r#"{"id":"notes_rls","collection":"notes","using_expr":"org_id = $auth.org_id AND owner_id = $auth.id"}"#,
+    )
+    .unwrap();
+    let policy_id = CString::new("notes_rls").unwrap();
+    let default_policy = CString::new(r#"{"using_expr":"org_id = $auth.org_id"}"#).unwrap();
+    let mismatched = CString::new(
+        r#"{"id":"other_rls","collection":"other","using_expr":"org_id = $auth.org_id"}"#,
+    )
+    .unwrap();
+    let bad_json = CString::new("{invalid json").unwrap();
+    let invalid_utf8 = [0xff_u8, 0x00];
+
+    unsafe {
+        assert_eq!(
+            nodedb_set_rls_policy(
+                std::ptr::null_mut(),
+                collection.as_ptr(),
+                valid_policy.as_ptr()
+            ),
+            NODEDB_ERR_NULL
+        );
+        assert_eq!(
+            nodedb_remove_rls_policy(std::ptr::null_mut(), collection.as_ptr()),
+            NODEDB_ERR_NULL
+        );
+
+        let handle = nodedb_open(path.as_ptr(), std::ptr::null());
+        assert!(!handle.is_null());
+
+        assert_eq!(
+            nodedb_set_rls_policy(handle, std::ptr::null(), valid_policy.as_ptr()),
+            NODEDB_ERR_NULL
+        );
+        assert_eq!(
+            nodedb_set_rls_policy(handle, collection.as_ptr(), std::ptr::null()),
+            NODEDB_ERR_NULL
+        );
+        assert_eq!(
+            nodedb_set_rls_policy(handle, invalid_utf8.as_ptr().cast(), valid_policy.as_ptr()),
+            NODEDB_ERR_UTF8
+        );
+        assert_eq!(
+            nodedb_set_rls_policy(handle, empty.as_ptr(), valid_policy.as_ptr()),
+            NODEDB_ERR_FAILED
+        );
+        assert_eq!(
+            nodedb_set_rls_policy(handle, collection.as_ptr(), bad_json.as_ptr()),
+            NODEDB_ERR_FAILED
+        );
+        assert_eq!(
+            nodedb_set_rls_policy(handle, collection.as_ptr(), mismatched.as_ptr()),
+            NODEDB_ERR_FAILED
+        );
+
+        assert_eq!(
+            nodedb_set_auth_context(handle, valid_auth.as_ptr()),
+            NODEDB_OK
+        );
+        assert_eq!(
+            nodedb_set_rls_policy(handle, collection.as_ptr(), valid_policy.as_ptr()),
+            NODEDB_OK
+        );
+        assert_eq!(
+            nodedb_remove_rls_policy(handle, collection.as_ptr()),
+            NODEDB_OK
+        );
+        assert_eq!(
+            nodedb_remove_rls_policy(handle, collection.as_ptr()),
+            NODEDB_ERR_NOT_FOUND
+        );
+
+        // Policy ID removal and omitted id/collection/ops defaults.
+        assert_eq!(
+            nodedb_set_rls_policy(handle, collection.as_ptr(), valid_policy.as_ptr()),
+            NODEDB_OK
+        );
+        assert_eq!(
+            nodedb_remove_rls_policy(handle, policy_id.as_ptr()),
+            NODEDB_OK
+        );
+        assert_eq!(
+            nodedb_set_rls_policy(handle, collection.as_ptr(), default_policy.as_ptr()),
+            NODEDB_OK
+        );
+        assert_eq!(
+            nodedb_remove_rls_policy(handle, collection.as_ptr()),
+            NODEDB_OK
+        );
+        assert_eq!(nodedb_clear_auth_context(handle), NODEDB_OK);
+
+        nodedb_close(handle);
+    }
+}

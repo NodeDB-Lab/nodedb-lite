@@ -84,6 +84,30 @@ fn predicate_handles_act_impersonated_by_and_custom_jwt_claim() {
 }
 
 #[test]
+fn auth_id_aliases_auth_sub() {
+    let crs = CrsContext::builtin_only();
+    let ctx = tenant_ctx("user-alias", "org-a");
+
+    assert_eq!(ctx.resolve_auth_ref("id"), ctx.resolve_auth_ref("sub"));
+    assert_eq!(
+        ctx.jwt_claim("id"),
+        Some(Value::String("user-alias".into()))
+    );
+
+    let filters = compile_predicate("owner_id = $auth.id", Some(&ctx)).expect("compile $auth.id");
+    let mine = Value::Object(HashMap::from([(
+        "owner_id".into(),
+        Value::String("user-alias".into()),
+    )]));
+    let other = Value::Object(HashMap::from([(
+        "owner_id".into(),
+        Value::String("user-other".into()),
+    )]));
+    assert!(ScanFilter::rls_admits_value(&filters, &mine, &crs));
+    assert!(!ScanFilter::rls_admits_value(&filters, &other, &crs));
+}
+
+#[test]
 fn auth_context_json_round_trip_via_sonic_rs() {
     let json = r#"{
         "sub": "u1",

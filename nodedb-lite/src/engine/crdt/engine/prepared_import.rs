@@ -5,6 +5,7 @@
 use nodedb_crdt::{CrdtState, TrackedImport};
 use nodedb_mem::ScopedMemory;
 
+use crate::auth::RlsOp;
 use crate::error::LiteError;
 
 use super::lifecycle::warn_if_fully_trimmed;
@@ -55,6 +56,20 @@ impl CrdtEngine {
         memory: ScopedMemory,
         kind: ImportKind,
     ) -> Result<PreparedCrdtUnit, LiteError> {
+        let rls_auth = if matches!(kind, ImportKind::Remote)
+            && self.rls_policies.has_write_policy(collection)
+        {
+            let Some(auth) = self.auth_context.get() else {
+                return Err(LiteError::AuthorizationDenied {
+                    resource: format!(
+                        "RLS policy on '{collection}' requires an authenticated context for remote CRDT import"
+                    ),
+                });
+            };
+            Some(auth)
+        } else {
+            None
+        };
         let mut unit = self.prepare_unit(collection, &[], false, memory)?;
         let sync_bytes = if matches!(kind, ImportKind::Remote) && !self.local_only {
             self.sync_states
@@ -136,6 +151,27 @@ impl CrdtEngine {
                 for (id, deep) in staged_rows {
                     unit.record_touched_row(id, deep)?;
                 }
+            }
+        }
+        if let Some(auth) = rls_auth {
+            for (id, body) in &unit.rows {
+                let prior = match &unit.backing {
+                    PreparedBacking::Crdt { .. } => self
+                        .states
+                        .get(collection)
+                        .and_then(|cell| cell.read_row_deep(collection, id)),
+                    PreparedBacking::Local(local) => local.base.read_row_deep(id),
+                };
+                let (op, candidate) = match (body.as_ref(), prior.as_ref()) {
+                    (Some(after), Some(_)) => (RlsOp::Update, after),
+                    (Some(after), None) => (RlsOp::Insert, after),
+                    (None, Some(before)) => (RlsOp::Delete, before),
+                    (None, None) => continue,
+                };
+                let row =
+                    crate::query::document_ops::policy::native_public_row(id, candidate, "id")?;
+                self.rls_policies
+                    .admit_write(collection, op, Some(&auth), &row)?;
             }
         }
         unit.valid = true;

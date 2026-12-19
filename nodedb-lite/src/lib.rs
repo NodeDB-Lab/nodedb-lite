@@ -110,6 +110,8 @@ pub mod storage;
 pub mod sync;
 pub mod tasks;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use auth::OfflineJwksVerifier;
 pub use auth::{AuthContext, RlsOp, RlsPolicy};
 pub use config::{LiteConfig, OpenMode};
 pub use error::{LiteError, TxnError};

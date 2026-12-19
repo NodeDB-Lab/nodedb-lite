@@ -35,6 +35,7 @@ use super::restore::CrdtTarget;
 
 use crate::nodedb::core::kv_local::KvLocalState;
 use crate::nodedb::core::types::NodeDbLite;
+use crate::nodedb::lock_ext::LockExt;
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Open or create a Lite database backed by the given storage engine.
@@ -340,6 +341,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let sync_gate = Arc::clone(&query_engine.sync_gate);
         let auth_context = query_engine.auth_context.clone();
         let rls_policies = query_engine.rls_policies.clone();
+        crdt.lock_or_recover()
+            .set_rls(auth_context.clone(), rls_policies.clone());
         let csr_published = Arc::clone(&query_engine.csr_published);
         let csr_state = Arc::clone(&query_engine.csr_state);
         let last_flushed_source_seq =

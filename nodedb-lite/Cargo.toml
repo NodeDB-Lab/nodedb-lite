@@ -80,6 +80,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-tungstenite = { workspace = true, optional = true, features = ["rustls-tls-webpki-roots"] }
 futures = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+ring = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

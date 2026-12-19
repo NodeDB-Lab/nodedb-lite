@@ -246,6 +246,10 @@ pub struct CrdtEngine {
     pub(in crate::engine::crdt) local_marked: std::collections::HashSet<String>,
     /// Local operation count of each collection right after its last rebuild.
     pub(in crate::engine::crdt) local_rebuilt_ops: HashMap<String, i32>,
+    /// Shared session auth context for fail-closed RLS admission on remote imports.
+    pub(in crate::engine::crdt) auth_context: crate::auth::AuthContextSlot,
+    /// Shared RLS policy registry for fail-closed write admission on remote imports.
+    pub(in crate::engine::crdt) rls_policies: crate::auth::RlsPolicyRegistry,
 }
 
 /// A pending (unsent) delta waiting to be synced to Origin.

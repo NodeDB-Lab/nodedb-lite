@@ -109,7 +109,20 @@ impl CrdtEngine {
             local_revision: 0,
             local_marked: std::collections::HashSet::new(),
             local_rebuilt_ops: HashMap::new(),
+            auth_context: crate::auth::AuthContextSlot::new(),
+            rls_policies: crate::auth::RlsPolicyRegistry::new(),
         })
+    }
+
+    /// Attach the shared session auth context and RLS policy registry evaluated
+    /// during remote CRDT imports.
+    pub(crate) fn set_rls(
+        &mut self,
+        auth_context: crate::auth::AuthContextSlot,
+        rls_policies: crate::auth::RlsPolicyRegistry,
+    ) {
+        self.auth_context = auth_context;
+        self.rls_policies = rls_policies;
     }
 
     /// Restore a single collection from a Loro snapshot (cold start).

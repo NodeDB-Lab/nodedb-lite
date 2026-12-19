@@ -14,6 +14,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
         self.auth_context.set(ctx);
     }
 
+    /// Verify `jwt` offline against `jwks_json` (`RS256` or `ES256`) and install
+    /// the extracted [`AuthContext`] as the active session context.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_auth_token_with_jwks(
+        &self,
+        jwt: &str,
+        jwks_json: &str,
+        expected_issuer: Option<&str>,
+        expected_audience: Option<&str>,
+        now_unix: i64,
+    ) -> Result<AuthContext, crate::error::LiteError> {
+        let verifier = crate::auth::OfflineJwksVerifier::from_jwks_json(jwks_json)?;
+        let ctx = verifier.verify_token_to_auth_context(
+            jwt,
+            expected_issuer,
+            expected_audience,
+            now_unix,
+        )?;
+        self.auth_context.set(ctx.clone());
+        Ok(ctx)
+    }
+
     /// Clear the active local [`AuthContext`]. Any collection with a
     /// registered RLS policy fails closed until a new context is set.
     pub fn clear_auth_context(&self) {

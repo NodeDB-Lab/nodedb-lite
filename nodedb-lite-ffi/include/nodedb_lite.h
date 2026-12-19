@@ -686,6 +686,34 @@ int32_t nodedb_set_auth_context(struct NodeDbNodeDbHandle *handle, const char *a
 int32_t nodedb_clear_auth_context(struct NodeDbNodeDbHandle *handle);
 
 /**
+ * Register or replace a local `RlsPolicy` on `collection` from JSON.
+ *
+ * Matches `nodedb-lite-wasm`'s `setRlsPolicy`: accepts full `RlsPolicy` JSON
+ * (or a policy JSON omitting `id`/`collection`/`ops`, which default to
+ * `collection`, `collection`, and `["all"]`). Rejects a non-empty JSON
+ * `collection` that disagrees with `collection`.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `collection` and `policy_json` must be valid null-terminated UTF-8 strings.
+ */
+int32_t nodedb_set_rls_policy(struct NodeDbNodeDbHandle *handle,
+                              const char *collection,
+                              const char *policy_json);
+
+/**
+ * Remove local `RlsPolicy` entries matching `collection` (or policy ID).
+ *
+ * Returns `NODEDB_OK` if at least one policy was removed, or
+ * `NODEDB_ERR_NOT_FOUND` if none matched.
+ *
+ * # Safety
+ * `handle` must be a valid handle returned by `nodedb_open`.
+ * `collection` must be a valid null-terminated UTF-8 string.
+ */
+int32_t nodedb_remove_rls_policy(struct NodeDbNodeDbHandle *handle, const char *collection);
+
+/**
  * Return the library version as a static string, e.g. `"0.1.0+ee9ccdd"`.
  *
  * Safe to call before any open; no allocation per call.

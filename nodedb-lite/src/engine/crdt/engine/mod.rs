@@ -40,6 +40,8 @@ mod persist;
 mod prepared;
 mod prepared_fork;
 mod prepared_import;
+#[cfg(test)]
+mod prepared_import_rls_tests;
 mod prepared_interval;
 mod prepared_native;
 mod prepared_open;

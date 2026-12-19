@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::LiteError;
 
 use super::compile::compile_predicate;
-use super::context::AuthContextSlot;
+use super::context::{AuthContext, AuthContextSlot};
 
 /// Statement operation governed by an [`RlsPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -147,6 +147,58 @@ impl RlsPolicyRegistry {
             .collect()
     }
 
+    /// Return `true` if any registered policy governs a write operation
+    /// (`Insert`, `Update`, `Delete`, or `All`) on `collection`.
+    pub fn has_write_policy(&self, collection: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|p| {
+                p.collection == collection
+                    && p.ops.iter().any(|o| {
+                        matches!(
+                            o,
+                            RlsOp::Insert | RlsOp::Update | RlsOp::Delete | RlsOp::All
+                        )
+                    })
+            })
+    }
+
+    /// Evaluate applicable write RLS policies for `(collection, op)` on `row`
+    /// against `auth`.
+    ///
+    /// Returns `Ok(())` when no policy governs `(collection, op)`. Fails closed
+    /// with [`LiteError::AuthorizationDenied`] when a policy applies and `auth`
+    /// is `None`, a referenced claim is missing, or the predicate denies `row`.
+    pub fn admit_write(
+        &self,
+        collection: &str,
+        op: RlsOp,
+        auth: Option<&AuthContext>,
+        row: &Value,
+    ) -> Result<(), LiteError> {
+        let filters = self.compile_with_auth(collection, op, auth)?;
+        if filters.is_empty() {
+            return Ok(());
+        }
+        let crs = CrsContext::builtin_only();
+        let accepted = ScanFilter::all_match_value(&filters, row, &crs).map_err(|error| {
+            LiteError::AuthorizationDenied {
+                resource: format!(
+                    "RLS write policy on '{collection}' cannot evaluate the row: {error}"
+                ),
+            }
+        })?;
+        if accepted {
+            Ok(())
+        } else {
+            Err(LiteError::AuthorizationDenied {
+                resource: format!("RLS write policy on '{collection}' rejected the row"),
+            })
+        }
+    }
+
     /// Compile all applicable read policies into `ScanFilter`s.
     ///
     /// Empty output means no policy governs `(collection, Select)`. Fails closed
@@ -202,6 +254,16 @@ impl RlsPolicyRegistry {
         op: RlsOp,
         auth_slot: &AuthContextSlot,
     ) -> Result<Vec<ScanFilter>, LiteError> {
+        let auth = auth_slot.get();
+        self.compile_with_auth(collection, op, auth.as_ref())
+    }
+
+    fn compile_with_auth(
+        &self,
+        collection: &str,
+        op: RlsOp,
+        auth: Option<&AuthContext>,
+    ) -> Result<Vec<ScanFilter>, LiteError> {
         let applicable: Vec<String> = {
             let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
             let mut exprs = Vec::new();
@@ -224,8 +286,7 @@ impl RlsPolicyRegistry {
         if applicable.is_empty() {
             return Ok(Vec::new());
         }
-        let auth = auth_slot.get();
-        let Some(auth) = auth.as_ref() else {
+        let Some(auth) = auth else {
             return Err(LiteError::AuthorizationDenied {
                 resource: format!("RLS policy on '{collection}' requires an authenticated context"),
             });

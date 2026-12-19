@@ -2,6 +2,10 @@
 
 //! CRDT sync to an Origin server.
 
+#[path = "sync_rls.rs"]
+mod sync_rls;
+pub use sync_rls::*;
+
 use std::os::raw::c_char;
 
 use nodedb_lite::sync::{SyncConfig, SyncFault, SyncState};
@@ -73,7 +77,7 @@ impl<'a> From<&'a SyncFault> for SyncFaultJson<'a> {
     }
 }
 
-fn c_str_arg<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, i32> {
+pub(super) fn c_str_arg<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, i32> {
     if ptr.is_null() {
         record_error(format!("{name} is NULL"));
         return Err(NODEDB_ERR_NULL);

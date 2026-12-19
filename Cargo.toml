@@ -69,6 +69,7 @@ imbl = "7"
 # Crypto
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+ring = "0.17"
 argon2 = "0.5"
 zeroize = { version = "1", features = ["derive"] }
 getrandom = { version = "0.4", features = ["std"] }
