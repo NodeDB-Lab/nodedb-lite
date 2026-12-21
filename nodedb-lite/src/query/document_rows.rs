@@ -48,11 +48,12 @@ pub(crate) fn crdt_row(id: &str, doc: &loro::LoroValue) -> Result<Vec<Value>, Li
 
 /// One document value in the native envelope.
 pub(crate) fn value_row(id: &str, doc: Value) -> Result<Vec<Value>, LiteError> {
-    let Value::Object(fields) = doc else {
+    let Value::Object(mut fields) = doc else {
         return Err(LiteError::Serialization {
             detail: format!("document '{id}' is {}, expected an object", doc.type_name()),
         });
     };
+    fields.remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD);
     Ok(vec![
         Value::String(id.to_string()),
         Value::Bytes(encode_document_fields(&fields)?),
@@ -63,9 +64,13 @@ pub(crate) fn value_row(id: &str, doc: Value) -> Result<Vec<Value>, LiteError> {
 /// stored. A native tagged body, as Origin syncs a typed row, enters the
 /// envelope as the plain map every envelope reader scans.
 pub(crate) fn body_row(id: &str, body: &[u8]) -> Result<Vec<Value>, LiteError> {
-    let fields = decode_document_fields(body)?;
+    let mut fields = decode_document_fields(body)?;
+    let removed = fields
+        .remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD)
+        .is_some();
     let body = match nodedb_types::ObjectView::new(body).map(nodedb_types::ObjectView::format) {
         Ok(nodedb_types::ObjectFormat::Native) => encode_document_fields(&fields)?,
+        _ if removed => encode_document_fields(&fields)?,
         _ => body.to_vec(),
     };
     Ok(vec![Value::String(id.to_string()), Value::Bytes(body)])

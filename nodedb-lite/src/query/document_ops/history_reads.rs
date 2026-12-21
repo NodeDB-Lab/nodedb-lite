@@ -359,9 +359,13 @@ pub(crate) fn body_object(
     collection: &str,
     body: &[u8],
 ) -> Result<HashMap<String, Value>, LiteError> {
-    crate::nodedb::convert::decode_document_fields(body).map_err(|error| LiteError::Serialization {
-        detail: format!("document history body of '{collection}': {error}"),
-    })
+    let mut fields = crate::nodedb::convert::decode_document_fields(body).map_err(|error| {
+        LiteError::Serialization {
+            detail: format!("document history body of '{collection}': {error}"),
+        }
+    })?;
+    fields.remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD);
+    Ok(fields)
 }
 
 /// History rows in the `<identity>` / `data` shape, `data` the zerompk document.

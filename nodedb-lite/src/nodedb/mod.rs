@@ -16,7 +16,7 @@ mod remote_row;
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
 mod sync_delegate;
-mod trait_impl;
+pub(crate) mod trait_impl;
 
 pub use crate::query::document_ops::purge::PurgeOutcome;
 pub use collection::{CollectionMeta, TransactionOp};

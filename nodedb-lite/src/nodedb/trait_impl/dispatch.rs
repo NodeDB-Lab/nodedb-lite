@@ -215,6 +215,28 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
             .await
     }
 
+    async fn document_get_with_version(
+        &self,
+        collection: &str,
+        id: &str,
+    ) -> NodeDbResult<Option<(Document, u64)>> {
+        check_user_collection(collection)?;
+        self.fts_state.commits.check_readable()?;
+
+        self.document_get_with_version_impl(collection, id).await
+    }
+
+    async fn document_put_if_version(
+        &self,
+        collection: &str,
+        doc: Document,
+        expected_version: u64,
+    ) -> NodeDbResult<bool> {
+        check_user_collection(collection)?;
+        self.document_put_if_version_impl(collection, doc, expected_version)
+            .await
+    }
+
     // ─── SQL and Text Search ─────────────────────────────────────────
 
     async fn execute_sql(&self, query: &str, params: &[Value]) -> NodeDbResult<QueryResult> {

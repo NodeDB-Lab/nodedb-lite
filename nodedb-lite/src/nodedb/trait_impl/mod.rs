@@ -11,6 +11,7 @@ mod crdt_list;
 mod dispatch;
 mod document;
 mod document_batch;
+mod document_cas;
 mod document_vector;
 mod graph;
 mod graph_dispatch;
@@ -22,3 +23,4 @@ mod vector;
 mod vector_ids;
 
 pub use document_batch::BatchItem;
+pub(crate) use document_cas::DOC_CAS_VERSION_FIELD;

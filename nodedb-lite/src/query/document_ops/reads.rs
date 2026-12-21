@@ -376,10 +376,11 @@ fn strict_columns<S: StorageEngine>(engine: &LiteQueryEngine<S>, collection: &st
 
 pub(super) fn crdt_value_to_msgpack(val: &loro::LoroValue) -> Result<Vec<u8>, LiteError> {
     let ndb_val = loro_value_to_value(val)?;
-    let Value::Object(fields) = ndb_val else {
+    let Value::Object(mut fields) = ndb_val else {
         return Err(LiteError::Serialization {
             detail: "materialized document must contain an object".into(),
         });
     };
+    fields.remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD);
     crate::nodedb::convert::encode_document_fields(&fields)
 }

@@ -201,6 +201,20 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             }))
         }
 
+        DocumentOp::RegisterBatch(specs) => {
+            let entries: Vec<_> = specs
+                .iter()
+                .map(|spec| (spec.collection.clone(), spec.storage_mode.clone()))
+                .collect();
+            Ok(Box::pin(async move {
+                let mut result = nodedb_types::result::QueryResult::empty();
+                for (col, mode) in &entries {
+                    result = document_ops::indexes::register(engine, col.as_str(), mode).await?;
+                }
+                Ok(result)
+            }))
+        }
+
         DocumentOp::DropIndex {
             collection,
             field,

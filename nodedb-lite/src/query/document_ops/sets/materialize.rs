@@ -100,7 +100,10 @@ pub async fn materialize_scan<S: StorageEngine>(
                 break;
             }
             if let Some(val) = crdt.read(collection, &id) {
-                let ndb_val = loro_value_to_value(&val)?;
+                let mut ndb_val = loro_value_to_value(&val)?;
+                if let Value::Object(fields) = &mut ndb_val {
+                    fields.remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD);
+                }
                 let bytes =
                     zerompk::to_msgpack_vec(&ndb_val).map_err(|e| LiteError::Serialization {
                         detail: format!("materialize_scan serialize crdt row: {e}"),

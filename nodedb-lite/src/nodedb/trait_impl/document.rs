@@ -68,9 +68,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .transpose()
                 .map_err(NodeDbError::from)?
         };
-        let Some(doc) = doc else {
+        let Some(mut doc) = doc else {
             return Ok(None);
         };
+        super::document_cas::strip_cas_version(&mut doc);
         if !rls_admits_doc(&doc, &rls, &self.query_engine.crs_context()) {
             return Ok(None);
         }
@@ -84,44 +85,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         doc: Document,
     ) -> NodeDbResult<()> {
-        self.check_document_put_pressure(false, "document put")?;
-        let guard = self.fts_state.admit_mutation().await?;
-        let result = async {
-            let (doc_id, fields) =
-                crate::query::document_ops::unit::resolve_owned_document_identity(
-                    &*self.storage,
-                    collection,
-                    doc,
-                )
-                .await?;
-
-            let mut history =
-                HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
-            let (prepared, inferred) = self
-                .query_engine
-                .prepare_document(collection, fields)
-                .await?;
-            self.admit_document_put(collection, &doc_id, prepared.fields())
-                .await?;
-            let fields = loro_fields(&prepared)?;
-            {
-                let mut crdt = self.crdt.lock_or_recover();
-                history.apply_with_sync(
-                    &mut crdt,
-                    collection,
-                    &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
-                    self.should_sync_doc(collection, prepared.fields()),
-                )?;
-            }
-            // The put replaces the whole document, so the row is valid for all time.
-            history
-                .record_with_inferred(&self.query_engine, collection, inferred)
-                .await?;
-
-            Ok(())
-        }
-        .await;
-        guard.finish(result)
+        self.document_put_versioned_impl(collection, doc, None)
+            .await
+            .map(|_| ())
     }
 
     /// Delete a document and its vector in every vector index of the collection.
@@ -245,13 +211,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let version =
             versioned_get_as_of(&*self.storage, collection, id, sys_as_of, valid_time_ms).await?;
 
-        let Some(doc) = version
+        let Some(mut doc) = version
             .map(|v| decoded_version_to_document(id, &v))
             .transpose()
             .map_err(NodeDbError::from)?
         else {
             return Ok(None);
         };
+        super::document_cas::strip_cas_version(&mut doc);
         if !rls_admits_doc(&doc, &rls, &self.query_engine.crs_context()) {
             return Ok(None);
         }
@@ -288,13 +255,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }));
             }
 
-            let (doc_id, fields) =
+            let (doc_id, mut fields) =
                 crate::query::document_ops::unit::resolve_owned_document_identity(
                     &*self.storage,
                     collection,
                     doc,
                 )
                 .await?;
+            fields.remove(super::document_cas::DOC_CAS_VERSION_FIELD);
+            let current_version = self.read_current_cas_version(collection, &doc_id).await?;
+            let next_version = current_version
+                .saturating_add(1)
+                .max(1)
+                .min(i64::MAX as u64);
+            fields.insert(
+                super::document_cas::DOC_CAS_VERSION_FIELD.to_owned(),
+                nodedb_types::value::Value::Integer(next_version as i64),
+            );
             let mut history =
                 HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
             let (prepared, inferred) = self
@@ -363,7 +340,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Enforce `RlsOp::Update` on both existing and incoming images when
     /// overwriting an existing document, or `RlsOp::Insert` for new documents.
-    async fn admit_document_put(
+    pub(super) async fn admit_document_put(
         &self,
         collection: &str,
         doc_id: &str,
@@ -410,7 +387,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-fn rls_admits_doc(
+pub(super) fn rls_admits_doc(
     doc: &Document,
     rls: &[nodedb_query::scan_filter::ScanFilter],
     crs: &nodedb_crs::CrsContext<'_>,
@@ -442,7 +419,7 @@ fn valid_time_refusal(fault: ValidTimeWriteError) -> NodeDbError {
 }
 
 /// Decode the fields of a live document version without changing native types.
-fn decoded_version_to_document(
+pub(super) fn decoded_version_to_document(
     id: &str,
     version: &DecodedVersion,
 ) -> Result<Document, crate::error::LiteError> {

@@ -302,12 +302,13 @@ async fn stage<S: StorageEngine>(
                             .entry(primary_key.to_owned())
                             .or_insert_with(|| Value::String(id.clone()));
                         let current = native_public_row(&id, previous, primary_key)?;
-                        let resolved = resolve_updates_with_excluded(
+                        let mut resolved = resolve_updates_with_excluded(
                             &on_conflict_updates,
                             &current,
                             &Value::Object(incoming),
                             &crs,
                         )?;
+                        resolved.remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD);
                         protect_assigned_key(
                             collection,
                             primary_key,
@@ -345,7 +346,8 @@ async fn stage<S: StorageEngine>(
                     continue;
                 };
                 let current = native_public_row(&id, previous, primary_key)?;
-                let resolved = resolve_updates(&updates, &current, &crs)?;
+                let mut resolved = resolve_updates(&updates, &current, &crs)?;
+                resolved.remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD);
                 protect_assigned_key(
                     collection,
                     primary_key,
@@ -382,7 +384,34 @@ async fn stage<S: StorageEngine>(
         let named = valid_times
             .resolve(&*engine.storage, &id, valid_change)
             .await?;
-        let refs = crate::nodedb::convert::loro_fields(&fields)?;
+        let mut refs = crate::nodedb::convert::loro_fields(&fields)?;
+        let bumped_cas = if let Some(prev) = &previous {
+            let mut prev_doc = crate::nodedb::convert::loro_value_to_document(&id, prev)?;
+            let cur = prev_doc
+                .fields
+                .remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD)
+                .and_then(|v| match v {
+                    Value::Integer(n) if n > 0 => Some(n as u64),
+                    _ => None,
+                });
+            match cur {
+                Some(v) => {
+                    let next = v.saturating_add(1).max(1).min(i64::MAX as u64);
+                    Some(crate::nodedb::convert::value_to_loro(&Value::Integer(
+                        next as i64,
+                    ))?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(cas_val) = &bumped_cas {
+            refs.push((
+                crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD,
+                cas_val.clone(),
+            ));
+        }
         {
             let mut native = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
             let write = if replace {

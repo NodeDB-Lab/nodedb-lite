@@ -24,7 +24,10 @@ pub(super) fn decode_fields(bytes: &[u8]) -> Result<HashMap<String, Value>, Lite
     match nodedb_types::decode_object(bytes).map_err(|error| LiteError::Serialization {
         detail: format!("decode document fields: {error}"),
     })? {
-        Value::Object(fields) => Ok(fields),
+        Value::Object(mut fields) => {
+            fields.remove(crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD);
+            Ok(fields)
+        }
         _ => Err(LiteError::BadRequest {
             detail: "document body must be an object".into(),
         }),
