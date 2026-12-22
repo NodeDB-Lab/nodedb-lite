@@ -263,11 +263,24 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )
                 .await?;
             fields.remove(super::document_cas::DOC_CAS_VERSION_FIELD);
-            let current_version = self.read_current_cas_version(collection, &doc_id).await?;
-            let next_version = current_version
-                .saturating_add(1)
-                .max(1)
-                .min(i64::MAX as u64);
+            let (current_version, body_unchanged) =
+                match versioned_get_current(&*self.storage, collection, &doc_id).await? {
+                    Some(v) => {
+                        let mut existing =
+                            decoded_version_to_document(&doc_id, &v).map_err(NodeDbError::from)?;
+                        let ver = super::document_cas::extract_cas_version(&mut existing);
+                        (ver, existing.fields == fields)
+                    }
+                    None => (0, false),
+                };
+            let next_version = if body_unchanged {
+                current_version.max(1)
+            } else {
+                current_version
+                    .saturating_add(1)
+                    .max(1)
+                    .min(i64::MAX as u64)
+            };
             fields.insert(
                 super::document_cas::DOC_CAS_VERSION_FIELD.to_owned(),
                 nodedb_types::value::Value::Integer(next_version as i64),

@@ -489,6 +489,12 @@ class NodeDbLite private constructor(private var handle: Long) : Closeable {
     private external fun nativeSyncFaults(handle: Long): String?
     private external fun nativeSyncSubscribeShape(handle: Long, shapeJson: String): Int
     private external fun nativeSyncUnsubscribeShape(handle: Long, shapeId: String): Int
+    private external fun nativeSetAuthContext(handle: Long, authJson: String): Int
+    private external fun nativeClearAuthContext(handle: Long): Int
+    private external fun nativeSetRlsPolicy(
+        handle: Long, collection: String, policyJson: String
+    ): Int
+    private external fun nativeRemoveRlsPolicy(handle: Long, collection: String): Int
 }
 
 /**

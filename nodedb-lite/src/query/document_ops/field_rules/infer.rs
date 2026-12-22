@@ -57,6 +57,7 @@ pub(crate) fn new_inferred_names(
 
 fn is_inferable_field(name: &str, primary_key: &str, is_known: impl FnOnce(&str) -> bool) -> bool {
     name != DOCUMENT_KEY
+        && name != crate::nodedb::trait_impl::DOC_CAS_VERSION_FIELD
         && (primary_key.is_empty() || name != primary_key)
         && name != TS_SYSTEM
         && name != TS_VALID_FROM

@@ -17,6 +17,7 @@ int32_t nodedb_array_gdpr_erase_cell(struct NodeDbNodeDbHandle *handle, const ch
 int32_t nodedb_array_put_cell(struct NodeDbNodeDbHandle *handle, const char *name, const uint8_t *coord_msgpack, uintptr_t coord_len, const uint8_t *payload_msgpack, uintptr_t payload_len, int64_t valid_from_ms, int64_t valid_until_ms)
 int32_t nodedb_array_read_coord(struct NodeDbNodeDbHandle *handle, const char *name, const uint8_t *coord_msgpack, uintptr_t coord_len, int64_t as_of_system_ms, uint8_t has_as_of, uint8_t **out_buf, uintptr_t *out_len)
 int32_t nodedb_array_slice(struct NodeDbNodeDbHandle *handle, const char *name, const uint8_t *ranges_msgpack, uintptr_t ranges_len, int64_t as_of_system_ms, uint8_t has_as_of, uint8_t **out_buf, uintptr_t *out_len)
+int32_t nodedb_clear_auth_context(struct NodeDbNodeDbHandle *handle)
 int32_t nodedb_compact(struct NodeDbNodeDbHandle *handle, uint64_t *out_reclaimed_pages, uint32_t *out_segments_repacked, uint64_t *out_file_bytes_freed)
 int32_t nodedb_document_delete(struct NodeDbNodeDbHandle *handle, const char *collection, const char *id)
 int32_t nodedb_document_get(struct NodeDbNodeDbHandle *handle, const char *collection, const char *id, char **out_json)
@@ -31,6 +32,12 @@ int32_t nodedb_graph_rag_search(struct NodeDbNodeDbHandle *handle, const char *p
 int32_t nodedb_graph_shortest_path(struct NodeDbNodeDbHandle *handle, const char *collection, const char *from, const char *to, uint8_t max_depth, char **out_json)
 int32_t nodedb_graph_traverse(struct NodeDbNodeDbHandle *handle, const char *collection, const char *start, uint8_t depth, char **out_json)
 int32_t nodedb_hybrid_search(struct NodeDbNodeDbHandle *handle, const char *params_json, char **out_json)
+int32_t nodedb_refresh_jwks_json(struct NodeDbNodeDbHandle *handle, const char *jwks_json, int64_t now_unix)
+int32_t nodedb_remove_rls_policy(struct NodeDbNodeDbHandle *handle, const char *collection)
+int32_t nodedb_set_auth_context(struct NodeDbNodeDbHandle *handle, const char *auth_json)
+int32_t nodedb_set_auth_token_from_cached_jwks(struct NodeDbNodeDbHandle *handle, const char *jwt, const char *expected_issuer, const char *expected_audience, int64_t now_unix)
+int32_t nodedb_set_auth_token_with_jwks(struct NodeDbNodeDbHandle *handle, const char *jwt, const char *jwks_json, const char *expected_issuer, const char *expected_audience, int64_t now_unix)
+int32_t nodedb_set_rls_policy(struct NodeDbNodeDbHandle *handle, const char *collection, const char *policy_json)
 int32_t nodedb_snapshot_to(struct NodeDbNodeDbHandle *handle, const char *destination)
 int32_t nodedb_start_sync(struct NodeDbNodeDbHandle *handle, const char *url, const char *jwt_token)
 int32_t nodedb_stop_sync(struct NodeDbNodeDbHandle *handle)
@@ -67,6 +74,7 @@ Java_com_nodedb_lite_NodeDbLite_nativeArrayGdprEraseCell(jlong, JString, JByteAr
 Java_com_nodedb_lite_NodeDbLite_nativeArrayPutCell(jlong, JString, JByteArray, JByteArray, jlong, jlong) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeArrayReadCoord(jlong, JString, JByteArray, jlong) -> jbyteArray
 Java_com_nodedb_lite_NodeDbLite_nativeArraySlice(jlong, JString, JByteArray, jlong) -> jbyteArray
+Java_com_nodedb_lite_NodeDbLite_nativeClearAuthContext(jlong) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeClose(jlong) -> void
 Java_com_nodedb_lite_NodeDbLite_nativeCompact(jlong) -> jlong
 Java_com_nodedb_lite_NodeDbLite_nativeDocumentDelete(jlong, JString, JString) -> jint
@@ -76,6 +84,9 @@ Java_com_nodedb_lite_NodeDbLite_nativeFlush(jlong) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeGraphDeleteEdge(jlong, JString, JString) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeGraphInsertEdge(jlong, JString, JString, JString, JString) -> jstring
 Java_com_nodedb_lite_NodeDbLite_nativeGraphTraverse(jlong, JString, JString, jint) -> jstring
+Java_com_nodedb_lite_NodeDbLite_nativeRemoveRlsPolicy(jlong, JString) -> jint
+Java_com_nodedb_lite_NodeDbLite_nativeSetAuthContext(jlong, JString) -> jint
+Java_com_nodedb_lite_NodeDbLite_nativeSetRlsPolicy(jlong, JString, JString) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeStartSync(jlong, JString, JString) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeStopSync(jlong) -> jint
 Java_com_nodedb_lite_NodeDbLite_nativeSyncFaults(jlong) -> jstring
