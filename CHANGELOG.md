@@ -7,6 +7,27 @@ NodeDB Lite uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.2.2] - 2026-12-22
+
+Offline row-level security, JWKS token verification, atomic versioned document updates, and NodeDB 0.7.2 compatibility.
+
+### Added
+
+- **Offline row-level security:** enforce per-user access policies directly on the embedded store across Rust, C/mobile FFI, and WebAssembly.
+- **JWKS authentication and caching:** verify signed JSON Web Tokens locally with automatic key caching, TTL refresh, and stale-grace fallback, and enforce access policies on synced updates.
+- **Atomic versioned document updates:** read documents with their version token and apply conditional compare-and-swap updates atomically, alongside batched collection registration.
+
+### Improved
+
+- **Faster local flushes and lower overhead:** flush only dirty collections with incremental memory accounting and non-blocking write coordination.
+
+### Fixed
+
+- **Complete vector erasure on purge:** ensure evicted vector indexes are reloaded before committing a document purge so deleted entries never linger on disk.
+- **NodeDB 0.7.2 compatibility:** aligned all shared engine and client dependencies to NodeDB 0.7.2.
+
+---
+
 ## [0.2.1] - 2026-12-14
 
 Sync TLS/auth lifecycle, CRDT state isolation, and local-only write scaling release.
@@ -57,6 +78,7 @@ First release. Embedded NodeDB for Linux, macOS, Windows, Android and the browse
 
 ---
 
+[0.2.2]: https://github.com/NodeDB-Lab/nodedb-lite/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/NodeDB-Lab/nodedb-lite/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/NodeDB-Lab/nodedb-lite/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NodeDB-Lab/nodedb-lite/releases/tag/v0.1.0
