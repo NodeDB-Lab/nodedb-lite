@@ -31,6 +31,7 @@ pub(super) struct OutboundQueues<S: StorageEngine> {
 pub(super) struct ArraySyncState<S: StorageEngine> {
     pub(super) array_schemas: Arc<crate::sync::array::SchemaRegistry<S>>,
     pub(super) array_outbound: Arc<crate::sync::array::ArrayOutbound<S>>,
+    pub(super) array_outbound_writer: Option<Arc<crate::sync::array::ArrayOutbound<S>>>,
     pub(super) array_inbound: Arc<crate::sync::array::ArrayInbound<S>>,
 }
 
@@ -89,6 +90,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         storage: &Arc<S>,
         array_state: &Arc<tokio::sync::Mutex<crate::engine::array::engine::ArrayEngineState>>,
         access: crate::storage::access::StoreAccess,
+        sync_enabled: bool,
     ) -> NodeDbResult<ArraySyncState<S>> {
         // ── Array CRDT sync state (non-wasm only) ─────────────────────────────
         let array_replica = Arc::new(
@@ -133,9 +135,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
             array_catchup,
         ));
 
+        let array_outbound_writer = sync_enabled.then(|| Arc::clone(&array_outbound));
         Ok(ArraySyncState {
             array_schemas,
             array_outbound,
+            array_outbound_writer,
             array_inbound,
         })
     }

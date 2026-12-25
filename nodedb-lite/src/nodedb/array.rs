@@ -20,14 +20,14 @@ use super::core::NodeDbLite;
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// The writer every array write of this API goes through. It records
-    /// each write for sync, as a SQL array write does.
+    /// each write for sync when `sync_enabled` is true, as a SQL array write does.
     pub(crate) fn array_writer(&self) -> LocalArrayWriter<'_, S> {
         LocalArrayWriter {
             state: &self.array_state,
             storage: &self.storage,
             commits: &self.fts_state.commits,
             #[cfg(not(target_arch = "wasm32"))]
-            outbound: Some(self.array_outbound.as_ref()),
+            outbound: self.query_engine.array_outbound.as_deref(),
         }
     }
 
@@ -172,5 +172,55 @@ impl<S: StorageEngine> NodeDbLite<S> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn array_schema_hlc(&self, name: &str) -> Option<nodedb_array::sync::hlc::Hlc> {
         self.array_schemas.schema_hlc(name)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use nodedb_array::types::cell_value::value::CellValue;
+    use nodedb_array::types::coord::value::CoordValue;
+    use nodedb_client::NodeDb;
+
+    use crate::config::LiteConfig;
+    use crate::nodedb::NodeDbLite;
+    use crate::storage::pagedb_storage::PagedbStorageMem;
+    use crate::sync::SyncDelegate;
+
+    #[tokio::test]
+    async fn array_writes_do_not_queue_when_sync_disabled() {
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        let db = NodeDbLite::open_with_config(
+            storage,
+            LiteConfig {
+                sync_enabled: false,
+                ..LiteConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        db.execute_sql(
+            "CREATE ARRAY grid DIMS (x INT64 [0..100]) ATTRS (v INT64) TILE_EXTENTS (10)",
+            &[],
+        )
+        .await
+        .unwrap();
+        db.execute_sql("INSERT INTO ARRAY grid COORDS (1) VALUES (10)", &[])
+            .await
+            .unwrap();
+        db.array_put_cell(
+            "grid",
+            vec![CoordValue::Int64(2)],
+            vec![CellValue::Int64(20)],
+            1,
+            0,
+            nodedb_types::OPEN_UPPER,
+        )
+        .await
+        .unwrap();
+        db.execute_sql("DELETE FROM ARRAY grid WHERE COORDS IN ((1))", &[])
+            .await
+            .unwrap();
+        assert!(db.pending_array_ops(None, 1_000).await.unwrap().is_empty());
+        assert!(db.array_schema_hlc("grid").is_none());
     }
 }

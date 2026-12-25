@@ -275,11 +275,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // ── Array CRDT sync state (send path and receive path) — native only ──
         #[cfg(not(target_arch = "wasm32"))]
-        let array_sync = Self::build_array_sync_state(&storage, &array_state, access).await?;
+        let array_sync =
+            Self::build_array_sync_state(&storage, &array_state, access, config.sync_enabled)
+                .await?;
         #[cfg(not(target_arch = "wasm32"))]
         let array_schemas = array_sync.array_schemas;
         #[cfg(not(target_arch = "wasm32"))]
         let array_outbound = array_sync.array_outbound;
+        #[cfg(not(target_arch = "wasm32"))]
+        let array_outbound_writer = array_sync.array_outbound_writer;
         #[cfg(not(target_arch = "wasm32"))]
         let array_inbound = array_sync.array_inbound;
 
@@ -332,9 +336,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             if let Some(ref q) = kv_outbound {
                 query_engine.set_kv_outbound(Arc::clone(q));
             }
-            // SQL array writes record through the same emitter as the
-            // `NodeDbLite` array API.
-            query_engine.set_array_outbound(Arc::clone(&array_outbound));
+            // SQL and API array writes record through the same emitter when sync is enabled.
+            if let Some(ref q) = array_outbound_writer {
+                query_engine.set_array_outbound(Arc::clone(q));
+            }
             query_engine
         };
 
