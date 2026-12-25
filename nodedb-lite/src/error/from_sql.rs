@@ -117,7 +117,8 @@ impl From<SqlError> for LiteError {
             | SqlError::RecursiveColumnMismatch { .. }
             | SqlError::DuplicateRecursiveColumn { .. }
             | SqlError::RecursionDepthExceeded { .. }
-            | SqlError::CollectionDeactivated { .. }) => Self::Query(plan.to_string()),
+            | SqlError::CollectionDeactivated { .. }
+            | SqlError::WindowingError { .. }) => Self::Query(plan.to_string()),
         }
     }
 }
