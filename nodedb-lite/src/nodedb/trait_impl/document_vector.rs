@@ -20,6 +20,8 @@ use crate::nodedb::convert::loro_fields;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
+use super::document_cas::apply_next_cas_version;
+
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Upsert a document and insert its embedding vector in one durable batch.
     ///
@@ -50,13 +52,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
             let vector_key = VectorIndexKey::new(vector_collection, "");
-            let (doc_id, fields) =
+            let (doc_id, mut fields) =
                 crate::query::document_ops::unit::resolve_owned_document_identity(
                     &*self.storage,
                     doc_collection,
                     doc,
                 )
                 .await?;
+            let current_version = self
+                .read_current_cas_version(doc_collection, &doc_id)
+                .await?;
+            apply_next_cas_version(&mut fields, current_version);
             let (prepared, inferred) = self
                 .query_engine
                 .prepare_document(doc_collection, fields)

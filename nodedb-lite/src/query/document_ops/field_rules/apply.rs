@@ -129,24 +129,6 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let inferred = super::infer::new_inferred_names(&rules, &prepared);
         Ok((prepared, inferred))
     }
-
-    /// [`Self::prepare_document`] for a borrowed field set.
-    pub(crate) async fn prepare_document_ref<'a>(
-        &self,
-        collection: &str,
-        fields: &'a HashMap<String, Value>,
-    ) -> Result<(PreparedFields<'a>, Vec<String>), LiteError> {
-        let rules = self.field_rules(collection).await?;
-        let prepared = apply_field_rules_ref(
-            &rules,
-            None,
-            fields,
-            FieldScope::Document,
-            &self.crs_context(),
-        )?;
-        let inferred = super::infer::new_inferred_names(&rules, &prepared);
-        Ok((prepared, inferred))
-    }
 }
 
 fn judge<'a>(

@@ -39,6 +39,8 @@ use crate::nodedb::convert::loro_fields;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
+use super::document_cas::apply_next_cas_version;
+
 /// One item in a batch ingest call.
 pub struct BatchItem<'a> {
     pub doc_collection: &'a str,
@@ -92,6 +94,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
 
             let mut declared_pks: HashMap<&str, Option<String>> = HashMap::new();
+            let mut cas_versions: HashMap<(&str, String), u64> = HashMap::new();
             let mut doc_ids = Vec::with_capacity(items.len());
             let mut prepared = Vec::with_capacity(items.len());
             let mut inferred_by_collection: std::collections::BTreeMap<
@@ -120,17 +123,24 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         &item.doc.id,
                         &item.doc.fields,
                     )?;
-                let (fields, inferred) = if let Some(pk) = insert_pk {
-                    let mut owned = item.doc.fields.clone();
-                    owned.insert(pk, nodedb_types::Value::String(doc_id.clone()));
-                    self.query_engine
-                        .prepare_document(item.doc_collection, owned)
-                        .await?
-                } else {
-                    self.query_engine
-                        .prepare_document_ref(item.doc_collection, &item.doc.fields)
-                        .await?
+                let cas_key = (item.doc_collection, doc_id.clone());
+                let current_version = match cas_versions.get(&cas_key) {
+                    Some(version) => *version,
+                    None => {
+                        self.read_current_cas_version(item.doc_collection, &doc_id)
+                            .await?
+                    }
                 };
+                let mut owned = item.doc.fields.clone();
+                if let Some(pk) = insert_pk {
+                    owned.insert(pk, nodedb_types::Value::String(doc_id.clone()));
+                }
+                let next_version = apply_next_cas_version(&mut owned, current_version);
+                cas_versions.insert(cas_key, next_version);
+                let (fields, inferred) = self
+                    .query_engine
+                    .prepare_document(item.doc_collection, owned)
+                    .await?;
                 if !inferred.is_empty() {
                     inferred_by_collection
                         .entry(item.doc_collection)
