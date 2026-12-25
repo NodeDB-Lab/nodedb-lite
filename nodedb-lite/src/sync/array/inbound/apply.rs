@@ -143,9 +143,9 @@ impl<S: StorageEngine> LiteApplyEngine<S> {
 /// trait requires `&mut self` (`E = &LiteApplyEngine<S>`), and `&mut E` is
 /// merely a rebindable outer reference that we never actually need to mutate.
 ///
-/// `apply_put` and `apply_erase` call async `ArrayEngineState` methods via
-/// `block_in_place` + `blocking_lock`, which is safe inside a `multi_thread`
-/// Tokio runtime.
+/// `apply_put`, `apply_delete`, and `apply_erase` run async `ArrayEngineState`
+/// methods via `block` (`block_in_place`) + `.lock().await`, which is safe
+/// inside a `multi_thread` Tokio runtime.
 impl<S: StorageEngine> ApplyEngine for &LiteApplyEngine<S> {
     fn schema_hlc(&self, array: &str) -> nodedb_array::error::ArrayResult<Option<Hlc>> {
         Ok(self.schemas.schema_hlc(array))
@@ -206,14 +206,18 @@ impl<S: StorageEngine> ApplyEngine for &LiteApplyEngine<S> {
     }
 
     fn apply_delete(&mut self, op: &ArrayOp) -> nodedb_array::error::ArrayResult<()> {
-        {
-            let mut state = self.array_state.blocking_lock();
+        let array_state = Arc::clone(&self.array_state);
+        let array = op.header.array.clone();
+        let coord = op.coord.clone();
+        let system_from_ms = op.header.system_from_ms;
+        block(async move {
+            let mut state = array_state.lock().await;
             state
-                .delete_cell(&op.header.array, op.coord.clone(), op.header.system_from_ms)
+                .delete_cell(&array, coord, system_from_ms)
                 .map_err(|e| ArrayError::SegmentCorruption {
                     detail: format!("apply_delete: {e}"),
-                })?;
-        }
+                })
+        })?;
         self.op_log.append(op)?;
         self.record_applied_hlc(&op.header.array, op.header.hlc);
         Ok(())
@@ -249,5 +253,75 @@ impl<S: StorageEngine> ApplyEngine for &LiteApplyEngine<S> {
         _coord: &[CoordValue],
     ) -> nodedb_array::error::ArrayResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nodedb_array::schema::{ArraySchemaBuilder, AttrSpec, AttrType, DimSpec, DimType};
+    use nodedb_array::sync::hlc::Hlc;
+    use nodedb_array::sync::op::{ArrayOp, ArrayOpHeader, ArrayOpKind};
+    use nodedb_array::sync::op_codec;
+    use nodedb_array::sync::replica_id::ReplicaId;
+    use nodedb_array::types::cell_value::value::CellValue;
+    use nodedb_array::types::coord::value::CoordValue;
+    use nodedb_array::types::domain::{Domain, DomainBound};
+    use nodedb_types::sync::wire::ArrayDeltaMsg;
+
+    use crate::nodedb::NodeDbLite;
+    use crate::storage::pagedb_storage::PagedbStorageMem;
+    use crate::sync::SyncDelegate;
+
+    fn delta(kind: ArrayOpKind, ms: u64, schema_hlc: Hlc) -> ArrayDeltaMsg {
+        let attrs = (kind == ArrayOpKind::Put).then(|| vec![CellValue::Float64(1.0)]);
+        let op = ArrayOp {
+            header: ArrayOpHeader {
+                array: "a".into(),
+                hlc: Hlc::new(ms, 0, ReplicaId::new(99)).unwrap(),
+                schema_hlc,
+                valid_from_ms: 0,
+                valid_until_ms: -1,
+                system_from_ms: ms as i64,
+            },
+            kind,
+            coord: vec![CoordValue::Int64(1)],
+            attrs,
+        };
+        ArrayDeltaMsg {
+            array: "a".into(),
+            op_payload: op_codec::encode_op(&op).unwrap(),
+            producer_id: 0,
+            epoch: 0,
+            seq: 0,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handle_array_delta_applies_delete_without_blocking_lock_panic() {
+        let db = NodeDbLite::open(PagedbStorageMem::open_in_memory().await.unwrap())
+            .await
+            .unwrap();
+        let schema = ArraySchemaBuilder::new("a")
+            .dim(DimSpec::new(
+                "x",
+                DimType::Int64,
+                Domain::new(DomainBound::Int64(0), DomainBound::Int64(99)),
+            ))
+            .attr(AttrSpec::new("v", AttrType::Float64, true))
+            .tile_extents(vec![10])
+            .build()
+            .unwrap();
+        db.create_array("a", schema).await.unwrap();
+        let schema_hlc = db.array_schema_hlc("a").unwrap();
+
+        for (kind, ms) in [
+            (ArrayOpKind::Put, 1_000),
+            (ArrayOpKind::Erase, 2_000),
+            (ArrayOpKind::Put, 3_000),
+            (ArrayOpKind::Delete, 4_000),
+        ] {
+            let ack = db.handle_array_delta(&delta(kind, ms, schema_hlc)).await;
+            assert!(ack.is_some(), "{kind:?} should be acknowledged");
+        }
     }
 }
