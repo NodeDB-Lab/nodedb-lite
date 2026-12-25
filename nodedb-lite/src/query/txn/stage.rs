@@ -44,6 +44,22 @@ pub(crate) struct TxnStage {
     savepoints: Vec<Savepoint>,
 }
 
+/// Forgets the driver of a block when dropped.
+///
+/// Drop it while the block still holds its admission. A later release could
+/// forget the driver of the next block.
+struct DriverRelease<'a> {
+    fts: &'a FtsState,
+    kv: &'a KvLocalState,
+}
+
+impl Drop for DriverRelease<'_> {
+    fn drop(&mut self) {
+        self.kv.block_driver.release();
+        self.fts.block_owner.release();
+    }
+}
+
 impl TxnStage {
     /// An open block of `engine` with nothing staged and no admission.
     pub(crate) fn begin<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> Self {
@@ -135,6 +151,13 @@ impl TxnStage {
         self.kv.block_driver.claim();
     }
 
+    fn driver_release(&self) -> DriverRelease<'_> {
+        DriverRelease {
+            fts: &self.fts,
+            kv: &self.kv,
+        }
+    }
+
     /// Release the admission `guard` with `result`. The driver is forgotten
     /// first, while the block still holds the gate.
     fn end_admission<T>(
@@ -142,8 +165,7 @@ impl TxnStage {
         guard: TextMutationGuard,
         result: Result<T, LiteError>,
     ) -> Result<T, LiteError> {
-        self.kv.block_driver.release();
-        self.fts.block_owner.release();
+        drop(self.driver_release());
         guard.finish(result)
     }
 
@@ -173,6 +195,9 @@ impl TxnStage {
     /// Schemaless, strict, columnar-family, KV and vector candidates all
     /// join the batch.
     /// A block that staged nothing publishes nothing.
+    ///
+    /// A caller can drop this future while the batch commits. The driver is
+    /// then forgotten too, so the caller's later writes run.
     pub(crate) async fn commit<S: StorageEngine>(
         mut self,
         engine: &LiteQueryEngine<S>,
@@ -181,12 +206,15 @@ impl TxnStage {
         let Some(guard) = self.admission.take() else {
             return Ok(());
         };
+        // Declared after `guard`, so a dropped future releases the driver first.
+        let release = self.driver_release();
         let result: Result<(), LiteError> = async {
             let staged = std::mem::take(&mut *self.block.state()?);
             super::commit::publish(engine, guard.permit(), staged).await
         }
         .await;
-        self.end_admission(guard, result)
+        drop(release);
+        guard.finish(result)
     }
 
     /// Drop every staged write. Nothing reached storage, so the text
