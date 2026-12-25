@@ -225,6 +225,7 @@ fn move_plan(id: i64, x: f64) -> PhysicalPlan {
         collection: spots(),
         filters: id_filter(id),
         updates: vec![("loc".to_string(), UpdateValue::Literal(loc))],
+        assigns_key: false,
         system_from: None,
         rls_write_check: RlsWriteCheck::NoPolicyApplies,
         system_time: SystemTimeScope::Current,
