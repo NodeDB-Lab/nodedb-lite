@@ -407,3 +407,69 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(removed_persisted || removed_live)
     }
 }
+
+#[cfg(test)]
+mod remote_row_tests {
+    use std::collections::HashMap;
+
+    use nodedb_client::NodeDb;
+    use nodedb_types::document::Document;
+    use nodedb_types::value::Value;
+
+    use crate::NodeDbLite;
+    use crate::storage::pagedb_storage::PagedbStorageMem;
+    use crate::sync::RemoteRow;
+
+    fn image(id: &str, title: &str, note: &str) -> Vec<u8> {
+        let row: HashMap<String, Value> = [("id", id), ("title", title), ("note", note)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect();
+        nodedb_types::value_to_msgpack(&Value::Object(row)).unwrap()
+    }
+
+    async fn check_local_writes_on_synced_row(ddl: &str) {
+        let db = NodeDbLite::open(PagedbStorageMem::open_in_memory().await.unwrap())
+            .await
+            .unwrap();
+        db.execute_sql(ddl, &[]).await.unwrap();
+        for i in 1..4 {
+            let id = format!("other{i}");
+            db.apply_remote_row("c", &id, RemoteRow::all_time(&image(&id, "v0", "n0")))
+                .await
+                .unwrap();
+        }
+        db.apply_remote_row("c", "x", RemoteRow::all_time(&image("x", "v1", "n1")))
+            .await
+            .unwrap();
+        assert_eq!(db.health().engines.pending_deltas, 0);
+
+        db.execute_sql("UPDATE c SET note = 'n2' WHERE id = 'x'", &[])
+            .await
+            .unwrap();
+        let doc = db.document_get("c", "x").await.unwrap().unwrap();
+        assert_eq!(doc.fields.get("title"), Some(&Value::String("v1".into())));
+        assert_eq!(doc.fields.get("note"), Some(&Value::String("n2".into())));
+
+        let mut replacement = Document::new("x");
+        replacement.set("title", Value::String("v2".into()));
+        replacement.set("note", Value::String("n3".into()));
+        db.document_put("c", replacement).await.unwrap();
+        let doc = db.document_get("c", "x").await.unwrap().unwrap();
+        assert_eq!(doc.fields.get("title"), Some(&Value::String("v2".into())));
+        assert_eq!(doc.fields.get("note"), Some(&Value::String("n3".into())));
+
+        db.document_delete("c", "x").await.unwrap();
+        assert!(db.document_get("c", "x").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn local_writes_survive_on_remote_row_plain() {
+        check_local_writes_on_synced_row("CREATE COLLECTION c").await;
+    }
+
+    #[tokio::test]
+    async fn local_writes_survive_on_remote_row_bitemporal() {
+        check_local_writes_on_synced_row("CREATE COLLECTION c WITH (bitemporal = true)").await;
+    }
+}
