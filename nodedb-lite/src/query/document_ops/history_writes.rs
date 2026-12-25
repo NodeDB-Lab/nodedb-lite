@@ -178,7 +178,8 @@ impl HistoryWrite {
         Ok(true)
     }
 
-    /// Stage a remote row post-image. Nothing is queued for Origin.
+    /// Stage a remote row post-image. Writes `sync_states` (when not
+    /// local-only) and mirrors into `states` without queueing for Origin.
     pub(crate) fn apply_remote(
         &mut self,
         crdt: &mut CrdtEngine,
@@ -186,7 +187,28 @@ impl HistoryWrite {
         rows: &[(&str, CrdtUnitWrite<'_>)],
     ) -> Result<(), LiteError> {
         self.authoritative = true;
-        self.apply_with_sync(crdt, collection, rows, false)
+        self.written.extend(
+            rows.iter()
+                .map(|&(id, _)| (collection.to_owned(), id.to_owned())),
+        );
+        if let Some(unit) = self
+            .units
+            .iter_mut()
+            .find(|unit| unit.collection() == collection)
+        {
+            if unit.sync_enabled() {
+                return Err(LiteError::BadRequest {
+                    detail: format!(
+                        "cannot mix remote no-echo write with outbound write on CRDT candidate '{collection}'"
+                    ),
+                });
+            }
+            crdt.extend_prepared_unit(unit, rows)
+        } else {
+            let unit = crdt.prepare_remote_unit(collection, rows, self.memory.clone())?;
+            self.units.push(unit);
+            Ok(())
+        }
     }
 
     /// Apply assignments to private native state, preserving authoritative container identities.

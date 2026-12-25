@@ -348,3 +348,71 @@ fn prepare_reject_rollback_does_not_mutate_sync_state() {
     assert_eq!(before_frontiers, after_frontiers);
     assert!(!lite.exists("crm_deals", "deal-1"));
 }
+
+#[test]
+fn remote_row_no_echo_shares_container_with_subsequent_local_writes() {
+    let mut lite = CrdtEngine::new(42).unwrap();
+
+    // Deliver three unrelated rows and the target row without echoing outbound.
+    for (id, title, note) in [
+        ("other1", "v0", "n0"),
+        ("other2", "v0", "n0"),
+        ("other3", "v0", "n0"),
+        ("x", "v1", "n1"),
+    ] {
+        let unit = lite
+            .prepare_remote_unit(
+                "c",
+                &[(
+                    id,
+                    CrdtUnitWrite::Upsert(&[
+                        ("id", LoroValue::String(id.into())),
+                        ("title", LoroValue::String(title.into())),
+                        ("note", LoroValue::String(note.into())),
+                    ]),
+                )],
+                crdt_memory(),
+            )
+            .unwrap();
+        assert!(unit.pending_deltas().is_empty());
+        assert!(!unit.sync_enabled());
+        publish(&mut lite, unit);
+    }
+    assert!(lite.pending_deltas().is_empty());
+
+    // Local partial update must preserve `title` and apply `note = "n2"`.
+    let delta = publish_sync_write_with(
+        &mut lite,
+        "c",
+        "x",
+        CrdtUnitWrite::SetFields(&[("note", LoroValue::String("n2".into()))]),
+    );
+    assert!(!delta.is_empty());
+    let LoroValue::Map(map) = lite.read_document("c", "x").unwrap() else {
+        panic!("expected map row");
+    };
+    assert_eq!(map.get("title"), Some(&LoroValue::String("v1".into())));
+    assert_eq!(map.get("note"), Some(&LoroValue::String("n2".into())));
+
+    // Local delete must remove the synced row.
+    let del_unit = lite
+        .prepare_unit("c", &[("x", CrdtUnitWrite::Delete)], true, crdt_memory())
+        .unwrap();
+    assert_eq!(del_unit.pending_deltas().len(), 1);
+    publish(&mut lite, del_unit);
+    assert!(!lite.exists("c", "x"));
+}
+
+fn publish_sync_write_with(
+    engine: &mut CrdtEngine,
+    collection: &str,
+    doc_id: &str,
+    write: CrdtUnitWrite<'_>,
+) -> Vec<u8> {
+    let unit = engine
+        .prepare_unit(collection, &[(doc_id, write)], true, crdt_memory())
+        .expect("prepare_unit");
+    let delta = unit.pending_deltas()[0].delta_bytes.clone();
+    publish(engine, unit);
+    delta
+}

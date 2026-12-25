@@ -33,6 +33,22 @@ impl PreparedCrdtCommit {
 }
 
 impl CrdtEngine {
+    pub(super) fn check_unit_owner(&self, unit: &PreparedCrdtUnit) -> Result<(), LiteError> {
+        if self
+            .preparation_leases
+            .get(&unit.collection)
+            .is_some_and(|lease| lease.ptr_eq(&Arc::downgrade(&unit.lease)))
+        {
+            return Ok(());
+        }
+        Err(LiteError::BadRequest {
+            detail: format!(
+                "CRDT candidate '{}' belongs to another engine. Use its preparing engine",
+                unit.collection
+            ),
+        })
+    }
+
     /// Freeze a candidate using current native persistence bookkeeping.
     /// The caller holds storage admission through durable storage and publication.
     pub fn plan_prepared_persistence(
@@ -75,7 +91,7 @@ impl CrdtEngine {
             unit.reserve(write.payload_len())?;
         }
         let mut new_revisions = Vec::new();
-        if unit.sync {
+        if unit.sync_enabled() {
             for delta in &unit.pending {
                 self.delta_revision += 1;
                 new_revisions.push((delta.mutation_id, self.delta_revision));
@@ -121,6 +137,7 @@ impl CrdtEngine {
             pending,
             live_id_changes,
             sync,
+            emit_deltas,
             valid: _,
         } = unit;
         notes.defer_drop((memory, reservations, rows, touched_at));
@@ -155,7 +172,7 @@ impl CrdtEngine {
             }
         }
         self.apply_live_id_changes(&collection, live_id_changes);
-        if sync {
+        if sync && emit_deltas {
             self.pending_max_mutation_id = new_revisions
                 .iter()
                 .fold(self.pending_max_mutation_id, |maximum, (id, _)| {

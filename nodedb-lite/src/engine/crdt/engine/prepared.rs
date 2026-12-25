@@ -54,6 +54,7 @@ pub struct PreparedCrdtUnit {
     pub(super) pending: Vec<PendingDelta>,
     pub(super) live_id_changes: BTreeMap<String, bool>,
     pub(super) sync: bool,
+    pub(super) emit_deltas: bool,
     pub(super) valid: bool,
 }
 
@@ -66,7 +67,7 @@ impl PreparedCrdtUnit {
     /// Whether this candidate publishes new records to outbound channels.
     /// Always false in local-only mode.
     pub(crate) fn sync_enabled(&self) -> bool {
-        self.sync
+        self.sync && self.emit_deltas
     }
 
     /// IDs touched by preparation, including deleted rows.
@@ -81,7 +82,11 @@ impl PreparedCrdtUnit {
 
     /// Private outbound deltas, in native operation order.
     pub fn pending_deltas(&self) -> &[PendingDelta] {
-        if self.sync { &self.pending } else { &[] }
+        if self.sync && self.emit_deltas {
+            &self.pending
+        } else {
+            &[]
+        }
     }
 
     /// Number of private outbound deltas staged so far.
@@ -207,6 +212,28 @@ impl CrdtEngine {
         sync: bool,
         memory: ScopedMemory,
     ) -> Result<PreparedCrdtUnit, LiteError> {
+        self.prepare_unit_with_emit(collection, rows, sync, sync, memory)
+    }
+
+    /// Prepare a remote row post-image: writes `sync_states` (when not
+    /// local-only) and mirrors into `states` without queueing outbound deltas.
+    pub fn prepare_remote_unit(
+        &mut self,
+        collection: &str,
+        rows: &[(&str, CrdtUnitWrite<'_>)],
+        memory: ScopedMemory,
+    ) -> Result<PreparedCrdtUnit, LiteError> {
+        self.prepare_unit_with_emit(collection, rows, true, false, memory)
+    }
+
+    fn prepare_unit_with_emit(
+        &mut self,
+        collection: &str,
+        rows: &[(&str, CrdtUnitWrite<'_>)],
+        sync: bool,
+        emit_deltas: bool,
+        memory: ScopedMemory,
+    ) -> Result<PreparedCrdtUnit, LiteError> {
         self.preparation_leases
             .retain(|_, lease| lease.strong_count() != 0);
         self.check_preparation_lease(collection)?;
@@ -306,6 +333,7 @@ impl CrdtEngine {
             pending: Vec::new(),
             live_id_changes: BTreeMap::new(),
             sync: effective_sync,
+            emit_deltas: emit_deltas && effective_sync,
             valid: true,
         };
         self.extend_prepared_unit(&mut unit, rows)?;
@@ -446,6 +474,9 @@ impl CrdtEngine {
         state
             .import_local(&bytes)
             .map_err(|error| LiteError::crdt("importing sync delta into local view", error))?;
+        if !unit.emit_deltas {
+            return Ok(());
+        }
         unit.reserve(delta_mem)?;
         unit.pending.push(PendingDelta {
             mutation_id: self.next_mutation_id.fetch_add(1, Ordering::Relaxed),
@@ -459,22 +490,6 @@ impl CrdtEngine {
             history_ordinal: None,
         });
         Ok(())
-    }
-
-    pub(super) fn check_unit_owner(&self, unit: &PreparedCrdtUnit) -> Result<(), LiteError> {
-        if self
-            .preparation_leases
-            .get(&unit.collection)
-            .is_some_and(|lease| lease.ptr_eq(&Arc::downgrade(&unit.lease)))
-        {
-            return Ok(());
-        }
-        Err(LiteError::BadRequest {
-            detail: format!(
-                "CRDT candidate '{}' belongs to another engine. Use its preparing engine",
-                unit.collection
-            ),
-        })
     }
 }
 
