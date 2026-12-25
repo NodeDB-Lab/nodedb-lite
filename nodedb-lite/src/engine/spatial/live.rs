@@ -19,7 +19,7 @@ impl SpatialIndexManager {
     pub(crate) fn bound_srid(&self, collection: &str, field: &str) -> Option<Srid> {
         self.indices
             .get(&(collection.to_string(), field.to_string()))
-            .filter(|tree| !tree.holds_nothing())
+            .filter(|tree| !tree.is_empty())
             .map(|tree| tree.srid())
     }
 
