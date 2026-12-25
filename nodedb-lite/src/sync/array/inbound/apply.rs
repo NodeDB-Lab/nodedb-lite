@@ -207,7 +207,7 @@ impl<S: StorageEngine> ApplyEngine for &LiteApplyEngine<S> {
 
     fn apply_delete(&mut self, op: &ArrayOp) -> nodedb_array::error::ArrayResult<()> {
         {
-            let mut state = self.array_state.blocking_lock();
+            let mut state = block(self.array_state.lock());
             state
                 .delete_cell(&op.header.array, op.coord.clone(), op.header.system_from_ms)
                 .map_err(|e| ArrayError::SegmentCorruption {

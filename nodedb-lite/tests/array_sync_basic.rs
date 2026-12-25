@@ -116,3 +116,33 @@ async fn basic_outbound_feeds_inbound() {
     assert!(val.is_some(), "receiver must see the value after apply");
     assert_eq!(val.unwrap(), CellValue::Float64(99.0));
 }
+
+/// A Delete op received from sync tombstones its cell from inside the async
+/// runtime. A second delivery of the same op is idempotent.
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_delete_removes_cell() {
+    let harness = common::SyncHarness::new_in_memory().await;
+    harness.create_array("del").await;
+    let schema_hlc = harness.schema_hlc("del");
+    let rep = common::replica(1);
+
+    let put = common::put_op("del", 4, 8.0, 100, schema_hlc, rep);
+    assert_eq!(harness.deliver(&put), InboundOutcome::Applied);
+    assert_eq!(
+        harness.read_coord("del", 4, i64::MAX).await,
+        Some(CellValue::Float64(8.0)),
+        "cell must be visible before the delete"
+    );
+
+    let delete = common::delete_op("del", 4, 200, schema_hlc, rep);
+    assert_eq!(harness.deliver(&delete), InboundOutcome::Applied);
+    harness.flush("del").await;
+
+    assert_eq!(harness.read_coord("del", 4, i64::MAX).await, None);
+    assert_eq!(
+        harness.read_coord("del", 4, 150).await,
+        Some(CellValue::Float64(8.0)),
+        "a read before the delete still sees the cell"
+    );
+    assert_eq!(harness.deliver(&delete), InboundOutcome::Idempotent);
+}
