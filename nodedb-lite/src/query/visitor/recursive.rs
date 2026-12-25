@@ -3,8 +3,9 @@
 //! RecursiveScan, RecursiveValue.
 
 use nodedb_physical::PhysicalTaskVisitor;
-use nodedb_physical::physical_plan::QueryOp;
-use nodedb_sql::{RecursiveScanVisitArgs, RecursiveValueVisitArgs};
+use nodedb_physical::physical_plan::{QueryOp, RecursiveStep};
+use nodedb_sql::RecursiveValueVisitArgs;
+use nodedb_sql::types::RecursiveScanPlan;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -19,34 +20,27 @@ use super::adapter::LiteFut;
 /// Lower `SqlPlan::RecursiveScan` to `QueryOp::RecursiveScan`.
 pub(super) fn lower_recursive_scan<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    args: RecursiveScanVisitArgs<'_>,
+    plan: &RecursiveScanPlan,
 ) -> Result<LiteFut<'a>, LiteError> {
-    let RecursiveScanVisitArgs {
-        collection,
-        base_filters,
-        recursive_filters,
-        join_link,
-        max_iterations,
-        distinct,
-        limit,
-    } = args;
     // The scan evaluates every predicate as a `ScanFilter` over each row.
-    let base_bytes = encode_scan_filters(base_filters)?;
-    let rec_bytes = encode_scan_filters(recursive_filters)?;
+    let base_bytes = encode_scan_filters(&plan.base_filters)?;
+    let rec_bytes = encode_scan_filters(&plan.recursive_filters)?;
 
     let op = QueryOp::RecursiveScan {
         // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
         collection: nodedb_types::QualifiedCollection::new(
             nodedb_types::DatabaseId::DEFAULT,
-            collection,
+            &plan.collection,
         ),
         rls_filters: Vec::new(),
         base_filters: base_bytes,
         recursive_filters: rec_bytes,
-        join_link: join_link.cloned(),
-        max_iterations,
-        distinct,
-        limit,
+        join_link: plan.join_link.clone(),
+        max_iterations: plan.max_iterations,
+        distinct: plan.distinct,
+        limit: plan.limit,
+        step: RecursiveStep::default(),
+        input: None,
         // `SqlPlan::RecursiveScan` names no system time: a recursive CTE
         // reads current rows.
         system_time: nodedb_types::SystemTimeScope::Current,
@@ -92,7 +86,8 @@ pub(super) fn lower_recursive_value<'a, S: StorageEngine + 'a>(
 mod tests {
     use std::sync::Arc;
 
-    use nodedb_sql::{RecursiveScanVisitArgs, RecursiveValueVisitArgs};
+    use nodedb_sql::RecursiveValueVisitArgs;
+    use nodedb_sql::types::{RecursiveScanPlan, RecursiveStep};
 
     use crate::PagedbStorageMem;
     use crate::query::engine::{LiteQueryEngine, LiteQueryEngineParams};
@@ -181,14 +176,17 @@ mod tests {
         let engine = make_engine().await;
         let result = super::lower_recursive_scan(
             &engine,
-            RecursiveScanVisitArgs {
-                collection: "nodes",
-                base_filters: &[],
-                recursive_filters: &[],
-                join_link: Some(&("parent_id".to_string(), "id".to_string())),
+            &RecursiveScanPlan {
+                collection: "nodes".to_string(),
+                base_filters: Vec::new(),
+                recursive_filters: Vec::new(),
+                join_link: Some(("parent_id".to_string(), "id".to_string())),
                 max_iterations: 100,
                 distinct: true,
                 limit: 500,
+                projection: Vec::new(),
+                step: RecursiveStep::default(),
+                temporal: nodedb_sql::temporal::TemporalScope::default(),
             },
         );
         assert!(result.is_ok());

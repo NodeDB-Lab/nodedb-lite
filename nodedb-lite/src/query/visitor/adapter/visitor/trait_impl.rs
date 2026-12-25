@@ -15,11 +15,11 @@ use nodedb_sql::types_expr::SqlExpr;
 use nodedb_sql::{
     AggregateVisitArgs, CreateArrayVisitArgs, DocumentIndexLookupVisitArgs,
     HybridSearchTripleVisitArgs, HybridSearchVisitArgs, InsertVisitArgs, JoinVisitArgs,
-    LateralLoopVisitArgs, LateralTopKVisitArgs, MergeVisitArgs, RecursiveScanVisitArgs,
-    RecursiveValueVisitArgs, ScanVisitArgs, SpatialScanVisitArgs, SubqueryVisitArgs,
-    TextSearchVisitArgs, TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpdateVisitArgs,
-    UpsertVisitArgs, VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs,
-    VectorPrimaryUpdateVisitArgs, VectorSearchVisitArgs,
+    LateralLoopVisitArgs, LateralTopKVisitArgs, MergeVisitArgs, RecursiveValueVisitArgs,
+    ScanVisitArgs, SpatialScanVisitArgs, SubqueryVisitArgs, TextSearchVisitArgs,
+    TimeseriesScanVisitArgs, UpdateFromVisitArgs, UpdateVisitArgs, UpsertVisitArgs,
+    VectorPrimaryDeleteVisitArgs, VectorPrimaryInsertVisitArgs, VectorPrimaryUpdateVisitArgs,
+    VectorSearchVisitArgs,
 };
 
 use crate::error::LiteError;
@@ -379,9 +379,9 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
 
     fn recursive_scan(
         &mut self,
-        args: RecursiveScanVisitArgs<'_>,
+        plan: &nodedb_sql::types::RecursiveScanPlan,
     ) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::recursive_scan(self.engine, args)
+        reads_scan::recursive_scan(self.engine, plan)
     }
 
     fn recursive_value(
@@ -403,7 +403,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         &mut self,
         collection: &str,
         entries: &[(SqlValue, Vec<(String, SqlValue)>)],
-        ttl_secs: &[u64],
+        ttl_secs: &[Option<u64>],
         intent: nodedb_sql::types::plan::KvInsertIntent,
         on_conflict_updates: &[(String, SqlExpr)],
         returning: Option<&nodedb_sql::types::ResolvedReturning>,

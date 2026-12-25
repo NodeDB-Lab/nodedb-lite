@@ -8,8 +8,7 @@ use nodedb_sql::types::SqlValue;
 use nodedb_sql::types::query::EngineType;
 use nodedb_sql::{
     DocumentIndexLookupVisitArgs, LateralLoopVisitArgs, LateralTopKVisitArgs,
-    RecursiveScanVisitArgs, RecursiveValueVisitArgs, ScanVisitArgs, SpatialScanVisitArgs,
-    TimeseriesScanVisitArgs,
+    RecursiveValueVisitArgs, ScanVisitArgs, SpatialScanVisitArgs, TimeseriesScanVisitArgs,
 };
 
 use crate::error::LiteError;
@@ -90,9 +89,9 @@ pub(super) fn timeseries_scan<'a, S: StorageEngine + 'a>(
 
 pub(super) fn recursive_scan<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
-    args: RecursiveScanVisitArgs<'_>,
+    plan: &nodedb_sql::types::RecursiveScanPlan,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_recursive_scan(engine, args)
+    lower_recursive_scan(engine, plan)
 }
 
 pub(super) fn recursive_value<'a, S: StorageEngine + 'a>(
