@@ -29,6 +29,7 @@ use crate::query::txn::vector::StagedVectors;
 use crate::query::vector_source::outbound_insert;
 use crate::storage::engine::StorageEngine;
 
+use super::super::document_cas::{apply_next_cas_version, extract_cas_version, strip_cas_version};
 use super::scoped::BlockCall;
 
 /// One staged document put, with an optional embedding.
@@ -90,7 +91,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         id: &str,
     ) -> NodeDbResult<Option<Document>> {
         match block.touched(collection, id)? {
-            Some(Some(row)) => Ok(Some(loro_value_to_document(id, &row)?)),
+            Some(Some(row)) => {
+                let mut doc = loro_value_to_document(id, &row)?;
+                strip_cas_version(&mut doc);
+                Ok(Some(doc))
+            }
             Some(None) => Ok(None),
             None => self.document_get_impl(collection, id).await,
         }
@@ -114,12 +119,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
         self.check_document_put_pressure(with_vector, "document put")?;
         let engine = &self.query_engine;
         let vector_key = VectorIndexKey::new(vector_collection, "");
-        let (doc_id, fields) = crate::query::document_ops::unit::resolve_owned_document_identity(
-            &*self.storage,
-            doc_collection,
-            doc,
-        )
-        .await?;
+        let (doc_id, mut fields) =
+            crate::query::document_ops::unit::resolve_owned_document_identity(
+                &*self.storage,
+                doc_collection,
+                doc,
+            )
+            .await?;
+        let current_version = match call.block.touched(doc_collection, &doc_id)? {
+            Some(Some(row)) => {
+                let mut staged_doc = loro_value_to_document(&doc_id, &row)?;
+                extract_cas_version(&mut staged_doc)
+            }
+            Some(None) => 0,
+            None => {
+                self.read_current_cas_version(doc_collection, &doc_id)
+                    .await?
+            }
+        };
+        apply_next_cas_version(&mut fields, current_version);
         let (prepared, inferred) = engine.prepare_document(doc_collection, fields).await?;
         let doc_fields = loro_fields(&prepared)?;
         let dim = i64::try_from(embedding.len()).map_err(|_| {
