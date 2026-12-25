@@ -52,7 +52,7 @@ pub(super) struct HybridArgs<'o> {
     pub top_k: usize,
     pub mode: QueryMode,
     pub fuzzy: bool,
-    pub vector_weight: f32,
+    pub rrf_k: (f64, f64),
     pub rls_filters: &'o [u8],
     pub score_alias: Option<&'o str>,
     /// The system time every leg reads at.
@@ -325,7 +325,7 @@ pub(super) fn hybrid_search<'a, S: StorageEngine + 'a>(
         },
     };
     let top_k = args.top_k;
-    let vector_weight = args.vector_weight;
+    let rrf_k = args.rrf_k;
     let score_alias = args.score_alias.map(str::to_owned);
     let system_time = args.system_time;
     Ok(Box::pin(async move {
@@ -339,14 +339,12 @@ pub(super) fn hybrid_search<'a, S: StorageEngine + 'a>(
         .await?;
         let (text_results, vector_results) = legs.run(engine, &admission).await?;
 
-        let text_k = 60.0 * (1.0 - vector_weight as f64);
-        let vector_k = 60.0 * vector_weight as f64;
         let fused = reciprocal_rank_fusion_weighted(
             &[
                 ranked(&vector_results, "vector"),
                 ranked(&text_results, "text"),
             ],
-            &[vector_k, text_k],
+            &[rrf_k.0, rrf_k.1],
             top_k,
         );
         PublicIds::of(engine, &legs.collection, admission.at())
