@@ -256,7 +256,7 @@ mod tests {
             name,
             slice,
             attr_projection,
-            limit: 0,
+            limit: Some(0),
             zone,
             temporal,
             physical: false,
@@ -347,7 +347,7 @@ mod tests {
         let temporal = TemporalScope::default();
         let projection = ["w".to_string()];
         let mut args = slice_args("proj", &whole, &projection, None, &temporal);
-        args.limit = 2;
+        args.limit = Some(2);
         let r = lower_array_slice(&engine, args).unwrap().await.unwrap();
         assert_eq!(r.columns, vec!["x".to_string(), "w".to_string()]);
         assert_eq!(r.rows.len(), 2);

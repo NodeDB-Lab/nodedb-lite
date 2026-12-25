@@ -186,7 +186,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                 name: array_id.name.clone(),
                 region: ArrayRegion::new(slice, zone),
                 attr_projection: attr_projection.clone(),
-                limit: *limit,
+                limit: limit.unwrap_or(0),
                 cell_filter: cell_filter.clone(),
                 at: ReadAt::from_scope(OP, system_time, *valid_at_ms)?,
                 physical: *physical,
