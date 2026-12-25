@@ -353,6 +353,8 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             max_iterations,
             distinct,
             limit,
+            step: _,
+            input: _,
             system_time,
         } => {
             let col = collection.clone();
