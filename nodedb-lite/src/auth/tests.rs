@@ -272,6 +272,7 @@ async fn kv_batch_write_enforces_rls_write_check_fail_closed() {
         &KvBatchIntent::Merge {
             updates: Vec::new(),
             rls_write_check: RlsWriteCheck::PendingInjection,
+            zero_ttls: Vec::new(),
         },
     )
     .await;
@@ -297,6 +298,7 @@ async fn kv_batch_write_enforces_rls_write_check_fail_closed() {
         &KvBatchIntent::Merge {
             updates: Vec::new(),
             rls_write_check: RlsWriteCheck::Predicate(org_a_filter.clone()),
+            zero_ttls: Vec::new(),
         },
     )
     .await;
@@ -322,6 +324,7 @@ async fn kv_batch_write_enforces_rls_write_check_fail_closed() {
         &KvBatchIntent::Merge {
             updates: Vec::new(),
             rls_write_check: RlsWriteCheck::Predicate(org_a_filter),
+            zero_ttls: Vec::new(),
         },
     )
     .await

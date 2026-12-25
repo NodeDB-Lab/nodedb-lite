@@ -133,6 +133,7 @@ pub(super) fn insert_if_absent<'a, S: StorageEngine + 'a>(
 pub(super) struct ConflictUpdateArgs<'a> {
     pub value: &'a [u8],
     pub ttl_ms: u64,
+    pub zero_ttl: nodedb_physical::physical_plan::KvZeroTtl,
     pub updates: &'a [(String, UpdateValue)],
     pub rls_write_check: &'a RlsWriteCheck,
     pub returning: &'a Option<ReturningSpec>,
@@ -150,6 +151,7 @@ pub(super) fn insert_on_conflict_update<'a, S: StorageEngine + 'a>(
     let intent = nodedb_physical::physical_plan::KvBatchIntent::Merge {
         updates: args.updates.to_vec(),
         rls_write_check: args.rls_write_check.clone(),
+        zero_ttls: vec![args.zero_ttl],
     };
     let check = args.rls_write_check.clone();
     let returning = args.returning.clone();
