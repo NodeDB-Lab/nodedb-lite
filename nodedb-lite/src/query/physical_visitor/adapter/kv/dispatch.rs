@@ -187,6 +187,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             key,
             value,
             ttl_ms,
+            zero_ttl,
             updates,
             surrogate: _,
             rls_write_check,
@@ -199,6 +200,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             writes::ConflictUpdateArgs {
                 value,
                 ttl_ms: *ttl_ms,
+                zero_ttl: *zero_ttl,
                 updates,
                 rls_write_check,
                 returning,
@@ -269,6 +271,7 @@ pub(crate) fn dispatch<'a, S: StorageEngine + 'a>(
             key,
             delta,
             ttl_ms,
+            ttl_mode: _,
             surrogate: _,
             rls_write_check,
             shape,

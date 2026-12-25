@@ -19,7 +19,7 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     collection: &str,
     entries: &[(SqlValue, Vec<(String, SqlValue)>)],
-    ttl_secs: &[u64],
+    ttl_secs: &[Option<u64>],
     intent: KvInsertIntent,
     on_conflict_updates: &[(String, SqlExpr)],
     returning: Option<&nodedb_sql::types::ResolvedReturning>,
@@ -31,7 +31,20 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
     let updates = convert_assignments(on_conflict_updates)?;
     let collection = collection.to_owned();
     let returning = returning.cloned();
-    let entry_ttls_ms: Vec<u64> = ttl_secs.iter().map(|s| s.saturating_mul(1000)).collect();
+    let entry_ttls_ms: Vec<u64> = ttl_secs
+        .iter()
+        .map(|s| s.map_or(0, |v| v.saturating_mul(1000)))
+        .collect();
+    let zero_ttls: Vec<nodedb_physical::physical_plan::KvZeroTtl> = ttl_secs
+        .iter()
+        .map(|s| {
+            if *s == Some(0) {
+                nodedb_physical::physical_plan::KvZeroTtl::Clear
+            } else {
+                nodedb_physical::physical_plan::KvZeroTtl::Preserve
+            }
+        })
+        .collect();
     Ok(Box::pin(async move {
         let write_check = engine.rls_write_check(&collection, crate::auth::RlsOp::Insert)?;
         let intent = match intent {
@@ -43,6 +56,7 @@ pub(in crate::query::visitor) fn lower_kv_insert<'a, S: StorageEngine + 'a>(
                 nodedb_physical::physical_plan::KvBatchIntent::Merge {
                     updates,
                     rls_write_check: write_check.clone(),
+                    zero_ttls,
                 }
             }
             KvInsertIntent::Put => nodedb_physical::physical_plan::KvBatchIntent::Upsert,
@@ -147,7 +161,7 @@ mod tests {
             &engine,
             "mykv",
             &entries,
-            &[0],
+            &[None],
             KvInsertIntent::Put,
             &[],
             None,
@@ -269,7 +283,7 @@ mod tests {
             &engine,
             "ctr",
             &entries,
-            &[0],
+            &[None],
             KvInsertIntent::Put,
             &[],
             None,
@@ -311,7 +325,7 @@ mod tests {
             &engine,
             "mykv5",
             &seed,
-            &[0],
+            &[None],
             KvInsertIntent::Put,
             &[],
             None,
