@@ -59,11 +59,11 @@ impl Clone for Accumulator {
             max: self.max,
             first: self.first,
             last: self.last,
-            hll: self.hll.as_ref().map(|hll| {
+            hll: self.hll.as_ref().and_then(|hll| {
                 zerompk::to_msgpack_vec(hll)
                     .ok()
                     .and_then(|bytes| zerompk::from_msgpack(&bytes).ok())
-                    .unwrap_or_else(|| HyperLogLog::from_registers(hll.registers()))
+                    .or_else(|| HyperLogLog::from_registers(hll.registers()))
             }),
             tdigest: self.tdigest.as_ref().map(|td| {
                 zerompk::to_msgpack_vec(td)

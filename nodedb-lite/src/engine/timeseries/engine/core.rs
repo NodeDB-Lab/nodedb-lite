@@ -222,13 +222,17 @@ impl TimeseriesEngine {
 
     /// Decode a flushed timestamp block (Gorilla-encoded).
     pub fn decode_timestamps(block: &[u8]) -> Vec<i64> {
-        let mut dec = GorillaDecoder::new(block);
+        let Ok(mut dec) = GorillaDecoder::new(block) else {
+            return Vec::new();
+        };
         dec.decode_all().into_iter().map(|(ts, _)| ts).collect()
     }
 
     /// Decode a flushed value block (Gorilla-encoded).
     pub fn decode_values(block: &[u8]) -> Vec<f64> {
-        let mut dec = GorillaDecoder::new(block);
+        let Ok(mut dec) = GorillaDecoder::new(block) else {
+            return Vec::new();
+        };
         dec.decode_all().into_iter().map(|(_, v)| v).collect()
     }
 
