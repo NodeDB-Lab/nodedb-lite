@@ -100,6 +100,13 @@ pub struct FtsOutbound<S: StorageEngine> {
     pub(super) shared: Arc<Shared>,
 }
 impl<S: StorageEngine> FtsOutbound<S> {
+    pub fn is_full(&self) -> bool {
+        self.shared.state.try_lock().is_ok_and(|s| {
+            s.durable[0].saturating_add(s.volatile[0]) >= s.cap as u64
+                || s.durable[1].saturating_add(s.volatile[1]) >= s.cap as u64
+        })
+    }
+
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
         Self::open_with_cap(
             storage,

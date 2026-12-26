@@ -15,6 +15,10 @@ pub(crate) struct PayloadQueue<S: StorageEngine, T: PendingPayload> {
     in_flight: Arc<Mutex<HashMap<u64, T>>>,
 }
 impl<S: StorageEngine, T: PendingPayload> PayloadQueue<S, T> {
+    pub fn is_full(&self) -> bool {
+        self.queue.is_full()
+    }
+
     pub async fn open(
         storage: Arc<S>,
         namespace: Namespace,

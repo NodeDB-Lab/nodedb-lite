@@ -178,6 +178,10 @@ pub struct ColumnarOutbound<S: StorageEngine> {
     queue: PayloadQueue<S, PendingColumnarEntry>,
 }
 impl<S: StorageEngine> ColumnarOutbound<S> {
+    pub fn is_full(&self) -> bool {
+        self.queue.is_full()
+    }
+
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
         Self::open_with_cap(storage, DurableOutboundQueue::<S>::DEFAULT_CAP).await
     }

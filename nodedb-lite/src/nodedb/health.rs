@@ -48,6 +48,8 @@ pub struct HealthStatus {
 pub struct StorageHealth {
     /// Whether the storage backend is accessible (can read/write).
     pub accessible: bool,
+    /// Last active storage write error, cleared on the next successful write.
+    pub last_write_error: Option<String>,
 }
 
 /// Memory governor health.
@@ -106,6 +108,8 @@ pub struct EnginesHealth {
     pub fts_degraded_collections: Vec<String>,
     /// Total pending CRDT deltas awaiting sync.
     pub pending_deltas: usize,
+    /// Outbound sync queues currently at or above capacity.
+    pub outbound_full_queues: Vec<String>,
 }
 
 const PRIMARY_ENGINES: &[EngineId] = &[
@@ -321,6 +325,34 @@ impl<S: StorageEngine> NodeDbLite<S> {
             )
         };
 
+        let mut outbound_full_queues = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.columnar_outbound.as_ref().is_some_and(|q| q.is_full()) {
+                outbound_full_queues.push("columnar".to_owned());
+            }
+            if self.vector_outbound.as_ref().is_some_and(|q| q.is_full()) {
+                outbound_full_queues.push("vector".to_owned());
+            }
+            if self.fts_outbound.as_ref().is_some_and(|q| q.is_full()) {
+                outbound_full_queues.push("fts".to_owned());
+            }
+            if self.spatial_outbound.as_ref().is_some_and(|q| q.is_full()) {
+                outbound_full_queues.push("spatial".to_owned());
+            }
+            if self
+                .timeseries_outbound
+                .as_ref()
+                .is_some_and(|q| q.is_full())
+            {
+                outbound_full_queues.push("timeseries".to_owned());
+            }
+            if self.kv_outbound.as_ref().is_some_and(|q| q.is_full()) {
+                outbound_full_queues.push("kv".to_owned());
+            }
+        }
+        let outbound_full = !outbound_full_queues.is_empty();
+
         let engines = EnginesHealth {
             hnsw_collection_count: hnsw_count,
             hnsw_total_vectors: hnsw_vectors,
@@ -332,17 +364,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
             text_stale_count,
             fts_degraded_collections,
             pending_deltas,
+            outbound_full_queues,
         };
+
+        let last_write_error = self.storage.last_write_error();
+        let storage_accessible = last_write_error.is_none();
 
         let any_primary_emergency = PRIMARY_ENGINES
             .iter()
             .any(|engine| gov.engine_pressure(*engine) == PressureLevel::Emergency);
-        let overall = if gov.global_pressure() == PressureLevel::Emergency
+        let overall = if !storage_accessible
+            || gov.global_pressure() == PressureLevel::Emergency
             || self.fts_state.commits.is_fenced()
             || any_primary_emergency
         {
             OverallStatus::Unhealthy
-        } else if gov.global_pressure() == PressureLevel::Critical
+        } else if outbound_full
+            || gov.global_pressure() == PressureLevel::Critical
             || gov.worst_engine_pressure() >= PressureLevel::Critical
             || text_suspended_count > 0
             || text_stale_count > 0
@@ -354,7 +392,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         HealthStatus {
             status: overall,
-            storage: StorageHealth { accessible: true },
+            storage: StorageHealth {
+                accessible: storage_accessible,
+                last_write_error,
+            },
             memory,
             engines,
         }
@@ -434,3 +475,7 @@ mod tests {
         assert!(h.engines.pending_deltas > 0);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "health_tests.rs"]
+mod write_health_tests;

@@ -111,6 +111,10 @@ pub struct SpatialOutbound<S: StorageEngine> {
 }
 
 impl<S: StorageEngine> SpatialOutbound<S> {
+    pub fn is_full(&self) -> bool {
+        self.durable_inserts.is_full() || self.durable_deletes.is_full()
+    }
+
     /// Open durable queues backed by [`Namespace::SpatialInsertPending`] and
     /// [`Namespace::SpatialDeletePending`].
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
