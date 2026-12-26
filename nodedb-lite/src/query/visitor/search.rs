@@ -71,7 +71,7 @@ pub(super) struct SparseSearch<'a> {
     pub collection: &'a str,
     pub field: &'a str,
     pub query_entries: &'a [(u32, f32)],
-    pub top_k: usize,
+    pub top_k: Option<usize>,
     /// The statement's residual `WHERE`, applied before the `top_k` cut.
     pub filters: &'a [Filter],
     pub temporal: &'a TemporalScope,
