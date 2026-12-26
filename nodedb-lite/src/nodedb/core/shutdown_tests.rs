@@ -63,3 +63,56 @@ async fn shutdown_skips_new_buffer_flush_when_source_receipt_is_unknown() {
             .is_none()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopen_right_after_shutdown_succeeds_across_cycles() {
+    use crate::{Encryption, PagedbStorageDefault};
+    use nodedb_client::NodeDb;
+    use nodedb_types::value::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..25 {
+        let path = dir.path().join(format!("c{i}"));
+        {
+            let storage = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+                .await
+                .unwrap();
+            let db = NodeDbLite::open_with_config(
+                storage,
+                LiteConfig {
+                    sync_enabled: false,
+                    auto_compact_ms: 0,
+                    ..LiteConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            db.execute_sql(
+                "CREATE COLLECTION ledger (request_id BIGINT NOT NULL PRIMARY KEY, state BIGINT NOT NULL) WITH (engine = 'document_strict')",
+                &[],
+            )
+            .await
+            .unwrap();
+            for id in 1..=20i64 {
+                db.strict_insert("ledger", &[Value::Integer(id), Value::Integer(1)])
+                    .await
+                    .unwrap();
+            }
+            db.shutdown().await;
+        }
+        let reopened = PagedbStorageDefault::open(&path, Encryption::Plaintext)
+            .await
+            .expect("immediate reopen after shutdown must not fail with AlreadyOpen");
+        let db = NodeDbLite::open_with_config(
+            reopened,
+            LiteConfig {
+                sync_enabled: false,
+                auto_compact_ms: 0,
+                ..LiteConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        db.shutdown().await;
+    }
+}
