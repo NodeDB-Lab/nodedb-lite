@@ -166,6 +166,10 @@ impl<S: StorageEngine> DurableOutboundQueue<S> {
     pub async fn is_empty(&self) -> Result<bool, LiteError> {
         Ok(self.len().await? == 0)
     }
+    /// Whether the cached queue count has reached or exceeded capacity (non-blocking).
+    pub fn is_full(&self) -> bool {
+        self.shared.state.lock_or_recover().count >= self.cap as u64
+    }
     pub async fn ensure_room(&self, count: usize) -> Result<(), LiteError> {
         let _lease = self.enter().await?;
         self.room(count)

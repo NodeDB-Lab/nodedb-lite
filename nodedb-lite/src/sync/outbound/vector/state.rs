@@ -48,6 +48,12 @@ pub struct VectorOutbound<S: StorageEngine> {
 }
 
 impl<S: StorageEngine> VectorOutbound<S> {
+    pub fn is_full(&self) -> bool {
+        self.admission.try_lock().is_ok_and(|a| {
+            a.insert_count.value >= self.cap as u64 || a.delete_count.value >= self.cap as u64
+        })
+    }
+
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
         Self::open_with_cap(
             storage,

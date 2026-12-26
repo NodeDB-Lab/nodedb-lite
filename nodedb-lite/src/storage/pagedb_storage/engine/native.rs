@@ -281,4 +281,8 @@ where
     ) -> Option<&dyn crate::storage::spatial_segment_ext::SpatialSegmentExt> {
         Some(self)
     }
+
+    fn last_write_error(&self) -> Option<String> {
+        self.last_write_error_text()
+    }
 }
