@@ -109,6 +109,19 @@ impl SyncConfig {
     }
 }
 
+/// Connection state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncState {
+    /// Not connected, not trying.
+    Disconnected,
+    /// Attempting to connect.
+    Connecting,
+    /// Connected and authenticated.
+    Connected,
+    /// Connection lost, backing off before retry.
+    Reconnecting,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,17 +145,4 @@ mod tests {
         let config = config.with_trust_mode(true);
         assert!(config.allow_unauthenticated_trust_mode);
     }
-}
-
-/// Connection state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncState {
-    /// Not connected, not trying.
-    Disconnected,
-    /// Attempting to connect.
-    Connecting,
-    /// Connected and authenticated.
-    Connected,
-    /// Connection lost, backing off before retry.
-    Reconnecting,
 }
