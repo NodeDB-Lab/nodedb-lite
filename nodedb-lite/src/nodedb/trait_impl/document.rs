@@ -400,7 +400,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-pub(super) fn rls_admits_doc(
+pub(in crate::nodedb) fn rls_admits_doc(
     doc: &Document,
     rls: &[nodedb_query::scan_filter::ScanFilter],
     crs: &nodedb_crs::CrsContext<'_>,
