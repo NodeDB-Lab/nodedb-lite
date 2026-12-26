@@ -31,6 +31,14 @@ pub(crate) struct PreparedSparseDocuments {
 }
 
 impl PreparedSparseDocuments {
+    pub(crate) fn empty(collection: &str) -> Self {
+        Self {
+            collection: collection.to_owned(),
+            rows: VecDeque::new(),
+            writes: Vec::new(),
+        }
+    }
+
     pub(crate) fn take_writes(&mut self) -> Vec<WriteOp> {
         std::mem::take(&mut self.writes)
     }

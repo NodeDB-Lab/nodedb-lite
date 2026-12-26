@@ -22,6 +22,8 @@ use crate::storage::source_commit::PreparedSourcePublication;
 mod columnar;
 #[path = "text_index_hydration.rs"]
 mod hydration;
+#[path = "text_index_strict.rs"]
+mod strict;
 pub(crate) use columnar::{
     ColumnarDerivedContext, prepare_columnar_derived_publication, prepare_columnar_derived_with,
 };
@@ -29,6 +31,7 @@ pub(crate) use hydration::{
     NativeRow, hydrate_native_text_hits, native_index_fields, native_rows, native_text_allowed_ids,
     publish_native_ids,
 };
+pub(crate) use strict::prepare_strict_derived_publication;
 
 pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
@@ -48,6 +51,26 @@ pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
 const DERIVED_APPLY_CHUNK_SIZE: usize = 64;
 
 impl<S: StorageEngine> PreparedDerivedPublication<S> {
+    pub(super) fn empty(
+        engine: &LiteQueryEngine<S>,
+        sparse: crate::engine::sparse_vector::prepared::PreparedSparseDocuments,
+    ) -> Self {
+        Self {
+            fts: std::sync::Arc::clone(&engine.fts_state),
+            indexes: std::sync::Arc::clone(&engine.indexes),
+            text: None,
+            text_error: None,
+            document: None,
+            sparse_state: std::sync::Arc::clone(&engine.sparse_state),
+            sparse,
+            #[cfg(not(target_arch = "wasm32"))]
+            outbound: None,
+            #[cfg(target_arch = "wasm32")]
+            storage_type: std::marker::PhantomData,
+            writes: Vec::new(),
+        }
+    }
+
     pub(crate) fn take_writes(&mut self) -> Vec<crate::storage::engine::WriteOp> {
         std::mem::take(&mut self.writes)
     }
@@ -360,16 +383,6 @@ pub(crate) async fn prepare_authoritative_derived_publication<S: StorageEngine>(
 }
 
 /// Prepare strict source overlays while its scalar candidate owns strict indexes.
-pub(crate) async fn prepare_strict_derived_publication<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    collection: &str,
-    rows: &[(&str, Option<Value>)],
-    stamp: TextStamp,
-    sync_enabled: bool,
-) -> Result<PreparedDerivedPublication<S>, LiteError> {
-    prepare_strict_derived_with_removals(engine, collection, rows, stamp, sync_enabled, &[]).await
-}
-
 /// [`prepare_strict_derived_publication`] with additional collection text removals.
 pub(crate) async fn prepare_strict_derived_with_removals<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
