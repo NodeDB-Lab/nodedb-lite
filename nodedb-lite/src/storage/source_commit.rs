@@ -252,11 +252,14 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedPreparedSource<S, P> {
         }
         self.writes.push(receipt.write());
         let (send, receive) = tokio::sync::oneshot::channel();
-        crate::runtime::spawn(async move {
+        #[cfg(not(target_arch = "wasm32"))]
+        let registry_for_track = Arc::clone(&self.registry);
+        let handle = crate::runtime::spawn(async move {
             let _registration = registration;
             let _guards = self.guards;
             let draws = permit.as_ref().map(|permit| Arc::clone(permit.draws()));
             let _admission = permit;
+            let storage = self.storage;
             #[cfg(not(target_arch = "wasm32"))]
             for queue in &mut self.queues {
                 queue.before_io();
@@ -267,7 +270,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedPreparedSource<S, P> {
                 Arc::clone(&self.registry.snapshots),
             );
             let outcome = receipt
-                .persist_published(&*self.storage, &self.writes, &mut hook)
+                .persist_published(&*storage, &self.writes, &mut hook)
                 .await;
             match outcome {
                 SourceOutcome::Committed => {
@@ -305,6 +308,10 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedPreparedSource<S, P> {
                 }
             }
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        registry_for_track.track_task(handle);
+        #[cfg(target_arch = "wasm32")]
+        let _ = handle;
         receive.await.map_err(|error| LiteError::JoinError { detail: format!("source commit task ended without its result: {error}: close and reopen before writing") })?
     }
 }

@@ -44,6 +44,8 @@ pub(crate) fn lite_open_options(secure_delete: bool) -> OpenOptions {
 /// async mutex (single-writer serialization is enforced by pagedb itself).
 pub struct PagedbStorage<V: Vfs + Clone> {
     pub(crate) db: Arc<Db<V>>,
+    pub(crate) write_failed: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) last_write_error: Arc<std::sync::Mutex<Option<String>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) snapshot_descriptor: Option<super::snapshot::metadata::SnapshotDescriptor>,
 }
@@ -53,6 +55,8 @@ impl<V: Vfs + Clone> Clone for PagedbStorage<V> {
     fn clone(&self) -> Self {
         Self {
             db: Arc::clone(&self.db),
+            write_failed: Arc::clone(&self.write_failed),
+            last_write_error: Arc::clone(&self.last_write_error),
             #[cfg(not(target_arch = "wasm32"))]
             snapshot_descriptor: self.snapshot_descriptor.clone(),
         }
@@ -75,9 +79,43 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         db.set_reader_stall_policy(ReaderStallPolicy::Unbounded);
         Self {
             db: Arc::new(db),
+            write_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            last_write_error: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
             snapshot_descriptor,
         }
+    }
+
+    pub(crate) fn record_write_result<T>(
+        &self,
+        result: Result<T, crate::error::LiteError>,
+    ) -> Result<T, crate::error::LiteError> {
+        use std::sync::atomic::Ordering;
+        match &result {
+            Ok(_) => {
+                if self.write_failed.load(Ordering::Relaxed) {
+                    if let Ok(mut slot) = self.last_write_error.lock() {
+                        *slot = None;
+                    }
+                    self.write_failed.store(false, Ordering::Release);
+                }
+            }
+            Err(error) => {
+                if let Ok(mut slot) = self.last_write_error.lock() {
+                    *slot = Some(error.to_string());
+                }
+                self.write_failed.store(true, Ordering::Release);
+            }
+        }
+        result
+    }
+
+    pub(crate) fn last_write_error_text(&self) -> Option<String> {
+        use std::sync::atomic::Ordering;
+        if !self.write_failed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.last_write_error.lock().ok().and_then(|s| s.clone())
     }
 
     /// The write authority of the pagedb handle. Only a writer handle takes

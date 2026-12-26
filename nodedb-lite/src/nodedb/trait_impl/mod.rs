@@ -22,5 +22,6 @@ mod txn;
 mod vector;
 mod vector_ids;
 
+pub(in crate::nodedb) use document::rls_admits_doc;
 pub use document_batch::BatchItem;
 pub(crate) use document_cas::DOC_CAS_VERSION_FIELD;

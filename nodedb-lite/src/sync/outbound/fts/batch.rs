@@ -256,6 +256,7 @@ impl<S: StorageEngine> FtsPreparedBatch<S> {
                 }
             }
         }
+        self.shared.sync_full(&state);
         drop(state);
         for contribution in &mut self.contributions {
             contribution.release();

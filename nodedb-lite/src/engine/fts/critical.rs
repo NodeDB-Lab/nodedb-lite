@@ -17,6 +17,10 @@ struct State {
     publication_epoch: u64,
     /// Set once a read-only open completes. Every write admission refuses.
     read_only: bool,
+    /// Spawned commit task handles joined during `drain()` so captured
+    /// `Arc<S>` handles drop before `shutdown()` returns.
+    #[cfg(not(target_arch = "wasm32"))]
+    tasks: Vec<crate::runtime::TaskHandle>,
 }
 
 pub(crate) struct CriticalCommits {
@@ -267,15 +271,31 @@ impl CriticalCommits {
         self.changed.send_replace(state.active);
     }
 
+    /// Record a spawned commit task so `drain()` waits for it to exit and
+    /// release any captured `Arc<S>` before `shutdown()` returns.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn track_task(&self, handle: crate::runtime::TaskHandle) {
+        let mut state = self.state.lock_or_recover();
+        state.tasks.retain(|task| !task.is_finished());
+        state.tasks.push(handle);
+    }
+
     pub(crate) async fn drain(&self) {
         let mut changes = self.changed.subscribe();
         self.signal_close();
         loop {
             if self.state.lock_or_recover().active == 0 {
-                return;
+                break;
             }
             if changes.changed().await.is_err() {
-                return;
+                break;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tasks = std::mem::take(&mut self.state.lock_or_recover().tasks);
+            for mut task in tasks {
+                let _ = task.join_within(crate::tasks::TASK_STOP_TIMEOUT).await;
             }
         }
     }

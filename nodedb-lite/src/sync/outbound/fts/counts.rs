@@ -45,6 +45,7 @@ impl<S: StorageEngine> FtsOutbound<S> {
             let mut state = self.shared.state.lock_or_recover();
             state.durable[kind] = count;
             state.dirty[kind] = false;
+            self.shared.sync_full(&state);
         }
         Ok(())
     }

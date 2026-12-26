@@ -35,29 +35,38 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), LiteError> {
-        let composite = prefix_key(ns, key);
-        let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
-        txn.put(&composite, value).await.map_err(LiteError::from)?;
-        txn.commit().await.map(|_| ()).map_err(LiteError::from)
+        let res = async {
+            let composite = prefix_key(ns, key);
+            let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
+            txn.put(&composite, value).await.map_err(LiteError::from)?;
+            txn.commit().await.map(|_| ()).map_err(LiteError::from)
+        }
+        .await;
+        self.record_write_result(res)
     }
 
     pub(super) async fn delete_rows(&self, ns: Namespace, key: &[u8]) -> Result<(), LiteError> {
-        let composite = prefix_key(ns, key);
-        let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
-        txn.delete(&composite).await.map_err(LiteError::from)?;
-        txn.commit().await.map(|_| ()).map_err(LiteError::from)
+        let res = async {
+            let composite = prefix_key(ns, key);
+            let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
+            txn.delete(&composite).await.map_err(LiteError::from)?;
+            txn.commit().await.map(|_| ()).map_err(LiteError::from)
+        }
+        .await;
+        self.record_write_result(res)
     }
 
     pub(super) async fn batch_write_rows(&self, ops: &[WriteOp]) -> Result<(), LiteError> {
         if ops.is_empty() {
             return Ok(());
         }
-
-        let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
-
-        apply_write_ops(&mut txn, ops).await?;
-
-        txn.commit().await.map(|_| ()).map_err(LiteError::from)
+        let res = async {
+            let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
+            apply_write_ops(&mut txn, ops).await?;
+            txn.commit().await.map(|_| ()).map_err(LiteError::from)
+        }
+        .await;
+        self.record_write_result(res)
     }
 
     /// Commit `ops` with `hook` running at pagedb's publication points.
@@ -68,16 +77,18 @@ impl<V: Vfs + Clone> PagedbStorage<V> {
         ops: &[WriteOp],
         hook: &mut dyn PublishHook,
     ) -> Result<Option<CommitId>, LiteError> {
-        let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
-
-        apply_write_ops(&mut txn, ops).await?;
-
-        let mut bridge = Bridge(hook);
-        let commit = txn
-            .commit_with(&mut bridge)
-            .await
-            .map_err(LiteError::from)?;
-        Ok(Some(commit))
+        let res = async {
+            let mut txn = self.db.begin_write().await.map_err(LiteError::from)?;
+            apply_write_ops(&mut txn, ops).await?;
+            let mut bridge = Bridge(hook);
+            let commit = txn
+                .commit_with(&mut bridge)
+                .await
+                .map_err(LiteError::from)?;
+            Ok(Some(commit))
+        }
+        .await;
+        self.record_write_result(res)
     }
 
     pub(super) async fn compact_rows(&self) -> Result<CompactionOutcome, LiteError> {

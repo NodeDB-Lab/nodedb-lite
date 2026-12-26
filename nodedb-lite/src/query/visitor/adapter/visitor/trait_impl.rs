@@ -284,7 +284,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         collection: &str,
         field: &str,
         query_entries: &[(u32, f32)],
-        top_k: usize,
+        top_k: Option<usize>,
         filters: &[Filter],
         temporal: &TemporalScope,
     ) -> Result<LiteFut<'a>, LiteError> {

@@ -155,6 +155,10 @@ pub struct KvOutbound<S: StorageEngine> {
     durable: PayloadQueue<S, PendingKvWrite>,
 }
 impl<S: StorageEngine> KvOutbound<S> {
+    pub fn is_full(&self) -> bool {
+        self.durable.is_full()
+    }
+
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
         Self::open_with_cap(storage, DurableOutboundQueue::<S>::DEFAULT_CAP).await
     }

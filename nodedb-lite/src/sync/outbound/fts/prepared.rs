@@ -30,6 +30,7 @@ impl<S: StorageEngine> PreparedFtsEntries<S> {
                 state.volatile[kind] -= 1;
             }
         }
+        self.shared.sync_full(&state);
         self.released = true;
         drop(state);
         self.shared.changed.notify_waiters();
@@ -96,6 +97,7 @@ impl<S: StorageEngine> FtsOutbound<S> {
             state.private.insert(operation.batch_id());
             operations.push(operation);
         }
+        self.shared.sync_full(&state);
         Ok(PreparedFtsEntries {
             storage: Arc::clone(&self.storage),
             shared: Arc::clone(&self.shared),

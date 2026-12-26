@@ -159,7 +159,7 @@ async fn nodedb_sparse_snapshot_isolates_api_and_physical_filtered_reads() {
                 collection: QualifiedCollection::new(DatabaseId::DEFAULT, "sdocs"),
                 field_name: "emb".into(),
                 query_entries: vec![(1, 1.0)],
-                top_k: 10,
+                top_k: Some(10),
                 filters: keep_filter.clone(),
                 rls_filters: Vec::new(),
                 system_time: SystemTimeScope::Current,

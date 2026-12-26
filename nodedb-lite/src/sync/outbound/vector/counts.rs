@@ -78,6 +78,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
             }
         }
         *count = QueueCount::recovered(value);
+        admission.sync_full();
         Ok(value)
     }
 

@@ -440,6 +440,13 @@ pub trait StorageEngine: Send + Sync + 'static {
     ) -> Option<&dyn crate::storage::spatial_segment_ext::SpatialSegmentExt> {
         None
     }
+
+    /// Return the last active storage write error, if the most recent write failed.
+    ///
+    /// Cleared on the next successful write. Cheap and non-blocking for `health()`.
+    fn last_write_error(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]
