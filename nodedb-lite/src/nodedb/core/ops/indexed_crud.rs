@@ -51,15 +51,15 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 collection,
             )?;
 
-            // An entry staged for a stored key replaces that row's
-            // entry, so the duplicate refusal comes first.
-            let key = source.key_from_row(values)?;
-            if source.read(&key).await?.is_some() {
-                return Err(NodeDbError::from(duplicate_primary_key(collection)));
-            }
             source
                 .put(values, StrictPutMode::Insert { if_absent: false })
-                .await?;
+                .await
+                .map_err(|error| match error {
+                    crate::error::LiteError::UniqueViolation { .. } => {
+                        duplicate_primary_key(collection)
+                    }
+                    other => other,
+                })?;
             commit_strict_unit(
                 engine,
                 guard.permit(),
@@ -154,7 +154,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let collection = collection.to_string();
         let values = values.to_vec();
         let (send, receive) = tokio::sync::oneshot::channel();
-        crate::runtime::spawn(async move {
+        #[cfg(not(target_arch = "wasm32"))]
+        let commits_for_track = std::sync::Arc::clone(&self.fts_state.commits);
+        let handle = crate::runtime::spawn(async move {
             let _registration = registration;
             // The batch publishes the row's ordinal under the admission the task carries.
             let permit = guard.permit().clone();
@@ -215,6 +217,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await;
             let _ = send.send(guard.finish(result));
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        commits_for_track.track_task(handle);
+        #[cfg(target_arch = "wasm32")]
+        let _ = handle;
         receive.await.map_err(|error| NodeDbError::storage(format!("columnar indexed write task ended without its result: {error}. Close and reopen before writing")))?
     }
 
