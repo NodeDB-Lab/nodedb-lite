@@ -152,6 +152,13 @@ pub(crate) fn project_scan_result_shaped(
         shape = RowShape::Relational;
     }
     let merged = shape == RowShape::Relational && super::scan_post::is_merged_rows(&result.columns);
+    // A qualified star over merged rows (`nodedb-sql` expands `SELECT *` over
+    // an open outer LATERAL into `outer.*, inner.col`) emits qualified keys, so
+    // named columns in the same tail must keep their qualifier too.
+    let keep_qualified = merged
+        && projection
+            .iter()
+            .any(|p| matches!(p, Projection::QualifiedStar(_)));
     let items = convert_items(projection, window_specs, merged)?;
     let scan_columns = std::mem::take(&mut result.columns);
     let star_reads = |prefix: &Option<String>, column: &str| {
@@ -163,7 +170,13 @@ pub(crate) fn project_scan_result_shaped(
     let mut out_columns = Vec::with_capacity(items.len());
     for item in &items {
         match item {
-            Item::Column { bare, .. } => out_columns.push(bare.clone()),
+            Item::Column { name, bare } => {
+                out_columns.push(if keep_qualified {
+                    name.clone()
+                } else {
+                    bare.clone()
+                });
+            }
             Item::Star { prefix } => out_columns.extend(
                 scan_columns
                     .iter()
