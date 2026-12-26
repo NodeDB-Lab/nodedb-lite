@@ -6,6 +6,7 @@ pub(crate) mod convert;
 mod core;
 pub mod definitions;
 mod diagnostic;
+mod document_ids;
 pub(crate) mod graph_edges;
 pub mod graph_rag;
 mod health;
