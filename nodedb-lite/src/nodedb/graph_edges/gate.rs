@@ -129,7 +129,7 @@ mod tests {
     async fn a_second_unit_waits_for_the_first() {
         let gates = EdgeWriteGates::default();
         let first = gates.lock("g").await;
-        let mut second = Box::pin(gates.lock("g"));
+        let mut second = std::pin::pin!(gates.lock("g"));
         assert!(
             futures_poll_once(second.as_mut()).is_none(),
             "the gate is held"
@@ -148,7 +148,7 @@ mod tests {
         let gates = EdgeWriteGates::default();
         let held = gates.lock_all(&["h", "g", "h"]).await;
         assert_eq!(held.len(), 2);
-        let mut waiting = Box::pin(gates.lock("h"));
+        let mut waiting = std::pin::pin!(gates.lock("h"));
         assert!(futures_poll_once(waiting.as_mut()).is_none());
         drop(held);
         assert!(futures_poll_once(waiting.as_mut()).is_some());
