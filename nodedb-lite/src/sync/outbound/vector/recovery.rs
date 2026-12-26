@@ -152,6 +152,8 @@ pub(super) async fn recover<S: StorageEngine>(storage: &S) -> Result<Admission, 
         high_water,
         insert_count: QueueCount::recovered(inserts.count),
         delete_count: QueueCount::recovered(deletes.count),
+        cap: 0,
+        full: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fence: None,
     })
 }

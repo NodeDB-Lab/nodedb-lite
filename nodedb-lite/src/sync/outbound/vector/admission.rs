@@ -151,6 +151,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
                     }
                     _ => {}
                 }
+                admission.sync_full();
                 admission.high_water = Some(expected_high_water);
             }
             let _ = send.send(outcome);

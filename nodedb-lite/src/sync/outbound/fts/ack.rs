@@ -93,6 +93,7 @@ impl<S: StorageEngine> FtsOutbound<S> {
             if retired == PendingRetirement::Removed {
                 state.durable[kind] = next_count;
                 state.dirty[kind] = false;
+                self.shared.sync_full(&state);
             }
             if state
                 .in_flight

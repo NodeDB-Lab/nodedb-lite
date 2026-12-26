@@ -236,6 +236,7 @@ impl PreparedVectorBatch {
         self.admission.insert_count.dirty = false;
         self.admission.delete_count.value = self.next_counts[1];
         self.admission.delete_count.dirty = false;
+        self.admission.sync_full();
         self.admission.high_water = self.high_water.take();
         self.armed = false;
     }

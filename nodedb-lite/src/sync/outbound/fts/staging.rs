@@ -82,6 +82,7 @@ impl<S: StorageEngine> FtsOutbound<S> {
         let op = state.allocate(op)?;
         state.volatile[index(op.namespace())?] += 1;
         state.staged.push_back(op);
+        self.shared.sync_full(&state);
         Ok(())
     }
 }

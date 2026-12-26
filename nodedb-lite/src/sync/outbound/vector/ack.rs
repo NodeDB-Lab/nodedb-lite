@@ -69,6 +69,7 @@ impl<S: StorageEngine> VectorOutbound<S> {
                 let count = admission.count_mut(namespace)?;
                 count.value = next_count;
                 count.dirty = false;
+                admission.sync_full();
             }
             self.complete_in_flight(batch_id, namespace, &key).await
         }

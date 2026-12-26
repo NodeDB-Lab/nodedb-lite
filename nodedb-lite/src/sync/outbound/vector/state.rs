@@ -21,10 +21,18 @@ pub(super) struct Admission {
     pub high_water: Option<Vec<u8>>,
     pub insert_count: QueueCount,
     pub delete_count: QueueCount,
+    pub cap: usize,
+    pub full: Arc<AtomicBool>,
     pub fence: Option<String>,
 }
 
 impl Admission {
+    pub fn sync_full(&self) {
+        let saturated = self.insert_count.value >= self.cap as u64
+            || self.delete_count.value >= self.cap as u64;
+        self.full.store(saturated, Ordering::Release);
+    }
+
     pub fn check(&self) -> Result<(), LiteError> {
         match &self.fence {
             Some(detail) => Err(LiteError::Storage {
@@ -39,6 +47,7 @@ impl Admission {
 pub struct VectorOutbound<S: StorageEngine> {
     pub(super) storage: Arc<S>,
     pub(super) cap: usize,
+    pub(super) full: Arc<AtomicBool>,
     pub(super) sealed: AtomicBool,
     pub(super) admission: Arc<Mutex<Admission>>,
     pub(super) source_fence: watch::Sender<Option<String>>,
@@ -49,9 +58,7 @@ pub struct VectorOutbound<S: StorageEngine> {
 
 impl<S: StorageEngine> VectorOutbound<S> {
     pub fn is_full(&self) -> bool {
-        self.admission.try_lock().is_ok_and(|a| {
-            a.insert_count.value >= self.cap as u64 || a.delete_count.value >= self.cap as u64
-        })
+        self.full.load(Ordering::Acquire)
     }
 
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
@@ -63,10 +70,15 @@ impl<S: StorageEngine> VectorOutbound<S> {
     }
 
     pub async fn open_with_cap(storage: Arc<S>, cap: usize) -> Result<Self, LiteError> {
-        let admission = recovery::recover(storage.as_ref()).await?;
+        let mut admission = recovery::recover(storage.as_ref()).await?;
+        let full = Arc::new(AtomicBool::new(false));
+        admission.cap = cap;
+        admission.full = Arc::clone(&full);
+        admission.sync_full();
         Ok(Self {
             storage,
             cap,
+            full,
             sealed: AtomicBool::new(false),
             admission: Arc::new(Mutex::new(admission)),
             source_fence: watch::channel(None).0,

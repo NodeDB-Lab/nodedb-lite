@@ -27,6 +27,11 @@ pub(super) struct Admission {
     pub fence: Option<String>,
 }
 impl Admission {
+    pub fn is_saturated(&self) -> bool {
+        self.durable[0].saturating_add(self.volatile[0]) >= self.cap as u64
+            || self.durable[1].saturating_add(self.volatile[1]) >= self.cap as u64
+    }
+
     pub fn check(&self) -> Result<(), LiteError> {
         if let Some(detail) = &self.fence {
             return Err(LiteError::Storage {
@@ -85,13 +90,22 @@ impl Admission {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub(super) struct Shared {
     pub state: Mutex<Admission>,
+    pub full: AtomicBool,
     pub io: Arc<AsyncMutex<()>>,
     pub changed: Notify,
     pub lifecycle: Arc<RwLock<()>>,
     #[cfg(test)]
     pub publication_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Shared {
+    pub fn sync_full(&self, state: &Admission) {
+        self.full.store(state.is_saturated(), Ordering::Release);
+    }
 }
 
 /// FTS admission preserves one index/delete order while source writes await IO.
@@ -101,10 +115,7 @@ pub struct FtsOutbound<S: StorageEngine> {
 }
 impl<S: StorageEngine> FtsOutbound<S> {
     pub fn is_full(&self) -> bool {
-        self.shared.state.try_lock().is_ok_and(|s| {
-            s.durable[0].saturating_add(s.volatile[0]) >= s.cap as u64
-                || s.durable[1].saturating_add(s.volatile[1]) >= s.cap as u64
-        })
+        self.shared.full.load(Ordering::Acquire)
     }
 
     pub async fn open(storage: Arc<S>) -> Result<Self, LiteError> {
@@ -117,10 +128,12 @@ impl<S: StorageEngine> FtsOutbound<S> {
     pub async fn open_with_cap(storage: Arc<S>, cap: usize) -> Result<Self, LiteError> {
         let mut admission = super::recovery::recover(storage.as_ref()).await?;
         admission.cap = cap;
+        let full = AtomicBool::new(admission.is_saturated());
         Ok(Self {
             storage,
             shared: Arc::new(Shared {
                 state: Mutex::new(admission),
+                full,
                 io: Arc::new(AsyncMutex::new(())),
                 changed: Notify::new(),
                 lifecycle: Arc::new(RwLock::new(())),
