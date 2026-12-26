@@ -51,15 +51,39 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Strict and valid-time text replaces checkpoint postings on every open.
+    /// Strict collections with no `String` column and no declared text index
+    /// are skipped so open stays O(1) for non-text tables.
     pub(crate) async fn rebuild_authoritative_text_indices(&self) -> Result<(), LiteError> {
         let permit = self.fts_state.admit_exclusive().await?;
         let mut collections: BTreeSet<String> =
             self.strict.collection_names().into_iter().collect();
         collections.extend(self.list_bitemporal_collections().await?);
         for collection in collections {
+            if !self.strict_collection_needs_text_rebuild(&collection) {
+                continue;
+            }
             self.rebuild_collection_text(&collection, &permit).await?;
         }
         Ok(())
+    }
+
+    fn strict_collection_needs_text_rebuild(&self, collection: &str) -> bool {
+        let Some(schema) = self.strict.schema(collection) else {
+            return true;
+        };
+        if schema
+            .columns
+            .iter()
+            .any(|column| column.column_type == nodedb_types::columnar::ColumnType::String)
+        {
+            return true;
+        }
+        self.fts_state
+            .manager
+            .lock_or_recover()
+            .current_declaration_record(collection)
+            .declaration
+            .is_some()
     }
 
     async fn rebuild_collection_text(
@@ -210,5 +234,21 @@ mod tests {
             let actual: HashSet<String> = results.into_iter().map(|result| result.doc_id).collect();
             assert_eq!(actual, expected, "field '{field}' omits rebuilt documents");
         }
+    }
+
+    #[tokio::test]
+    async fn authoritative_text_rebuild_skips_strict_collection_without_text_columns() {
+        use nodedb_client::NodeDb;
+        let storage = PagedbStorageMem::open_in_memory().await.unwrap();
+        let db = NodeDbLite::open(storage).await.unwrap();
+        db.execute_sql(
+            "CREATE COLLECTION ledger (request_id BIGINT NOT NULL PRIMARY KEY, state BIGINT NOT NULL, payload BYTES NOT NULL) WITH (engine = 'document_strict')",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!db.strict_collection_needs_text_rebuild("ledger"));
+        db.rebuild_authoritative_text_indices().await.unwrap();
+        assert!(db.fts_state.manager.lock_or_recover().is_empty());
     }
 }
