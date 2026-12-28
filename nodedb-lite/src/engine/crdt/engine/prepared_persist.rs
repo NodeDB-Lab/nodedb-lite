@@ -91,7 +91,7 @@ impl CrdtEngine {
             unit.reserve(write.payload_len())?;
         }
         let mut new_revisions = Vec::new();
-        if unit.sync_enabled() {
+        if unit.sync {
             for delta in &unit.pending {
                 self.delta_revision += 1;
                 new_revisions.push((delta.mutation_id, self.delta_revision));
@@ -137,7 +137,6 @@ impl CrdtEngine {
             pending,
             live_id_changes,
             sync,
-            emit_deltas,
             valid: _,
         } = unit;
         notes.defer_drop((memory, reservations, rows, touched_at));
@@ -172,7 +171,7 @@ impl CrdtEngine {
             }
         }
         self.apply_live_id_changes(&collection, live_id_changes);
-        if sync && emit_deltas {
+        if sync {
             self.pending_max_mutation_id = new_revisions
                 .iter()
                 .fold(self.pending_max_mutation_id, |maximum, (id, _)| {
