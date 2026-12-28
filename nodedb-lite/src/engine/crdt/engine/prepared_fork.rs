@@ -97,7 +97,6 @@ impl PreparedCrdtUnit {
             pending: self.pending.clone(),
             live_id_changes: self.live_id_changes.clone(),
             sync: self.sync,
-            emit_deltas: self.emit_deltas,
             valid: true,
         })
     }

@@ -350,10 +350,10 @@ fn prepare_reject_rollback_does_not_mutate_sync_state() {
 }
 
 #[test]
-fn remote_row_no_echo_shares_container_with_subsequent_local_writes() {
+fn remote_row_no_echo_preserves_local_edits_without_frontier_gap() {
     let mut lite = CrdtEngine::new(42).unwrap();
 
-    // Deliver three unrelated rows and the target row without echoing outbound.
+    // Deliver three unrelated rows and the target row into `states` only.
     for (id, title, note) in [
         ("other1", "v0", "n0"),
         ("other2", "v0", "n0"),
@@ -361,7 +361,7 @@ fn remote_row_no_echo_shares_container_with_subsequent_local_writes() {
         ("x", "v1", "n1"),
     ] {
         let unit = lite
-            .prepare_remote_unit(
+            .prepare_unit(
                 "c",
                 &[(
                     id,
@@ -371,6 +371,7 @@ fn remote_row_no_echo_shares_container_with_subsequent_local_writes() {
                         ("note", LoroValue::String(note.into())),
                     ]),
                 )],
+                false,
                 crdt_memory(),
             )
             .unwrap();
@@ -380,26 +381,44 @@ fn remote_row_no_echo_shares_container_with_subsequent_local_writes() {
     }
     assert!(lite.pending_deltas().is_empty());
 
+    // An unrelated local row must produce a self-contained delta with no gap.
+    let origin = loro::LoroDoc::new();
+    let delta_y = publish_sync_write_with(
+        &mut lite,
+        "c",
+        "y",
+        CrdtUnitWrite::Upsert(&[("note", LoroValue::String("local".into()))]),
+    );
+    assert!(
+        origin.import(&delta_y).unwrap().pending.is_none(),
+        "delta for unrelated row y must not depend on unsent remote rows"
+    );
+
     // Local partial update must preserve `title` and apply `note = "n2"`.
-    let delta = publish_sync_write_with(
+    let delta_x = publish_sync_write_with(
         &mut lite,
         "c",
         "x",
         CrdtUnitWrite::SetFields(&[("note", LoroValue::String("n2".into()))]),
     );
-    assert!(!delta.is_empty());
+    assert!(
+        origin.import(&delta_x).unwrap().pending.is_none(),
+        "delta for x must not depend on unsent remote rows"
+    );
     let LoroValue::Map(map) = lite.read_document("c", "x").unwrap() else {
         panic!("expected map row");
     };
     assert_eq!(map.get("title"), Some(&LoroValue::String("v1".into())));
     assert_eq!(map.get("note"), Some(&LoroValue::String("n2".into())));
 
-    // Local delete must remove the synced row.
+    // Local delete must remove the synced row without leaving a gap.
     let del_unit = lite
         .prepare_unit("c", &[("x", CrdtUnitWrite::Delete)], true, crdt_memory())
         .unwrap();
     assert_eq!(del_unit.pending_deltas().len(), 1);
+    let del_delta = del_unit.pending_deltas()[0].delta_bytes.clone();
     publish(&mut lite, del_unit);
+    assert!(origin.import(&del_delta).unwrap().pending.is_none());
     assert!(!lite.exists("c", "x"));
 }
 

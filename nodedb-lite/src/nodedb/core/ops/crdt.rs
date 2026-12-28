@@ -461,6 +461,21 @@ mod remote_row_tests {
 
         db.document_delete("c", "x").await.unwrap();
         assert!(db.document_get("c", "x").await.unwrap().is_none());
+
+        let mut y = Document::new("y");
+        y.set("note", Value::String("local".into()));
+        db.document_put("c", y).await.unwrap();
+
+        let origin = loro::LoroDoc::new();
+        for delta in db.pending_crdt_deltas().unwrap() {
+            let status = origin.import(&delta.delta_bytes).unwrap();
+            assert!(
+                status.pending.is_none(),
+                "delta for {} has missing ops: {:?}",
+                delta.document_id,
+                status.pending
+            );
+        }
     }
 
     #[tokio::test]
