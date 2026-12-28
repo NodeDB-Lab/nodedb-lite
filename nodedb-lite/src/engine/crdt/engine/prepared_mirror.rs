@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BUSL-1.1
+// SPDX-License-Identifier: Apache-2.0
 
 //! Keep `states` and `sync_states` aligned when a local write touches a row
 //! that previously arrived via `apply_remote_row` / `ShapeSnapshot` (`states`
