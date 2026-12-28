@@ -435,3 +435,39 @@ fn publish_sync_write_with(
     publish(engine, unit);
     delta
 }
+
+#[test]
+fn direct_delete_of_remote_row_clears_view_and_has_no_gap() {
+    let mut lite = CrdtEngine::new(42).unwrap();
+
+    // Deliver remote row `x` into `states` only (no prior local write in `sync_states`).
+    let unit = lite
+        .prepare_unit(
+            "c",
+            &[(
+                "x",
+                CrdtUnitWrite::Upsert(&[
+                    ("id", LoroValue::String("x".into())),
+                    ("title", LoroValue::String("v1".into())),
+                ]),
+            )],
+            false,
+            crdt_memory(),
+        )
+        .unwrap();
+    assert!(unit.pending_deltas().is_empty());
+    publish(&mut lite, unit);
+    assert!(lite.exists("c", "x"));
+
+    // Immediate delete must clear local view and emit a self-contained delta.
+    let del_unit = lite
+        .prepare_unit("c", &[("x", CrdtUnitWrite::Delete)], true, crdt_memory())
+        .unwrap();
+    assert_eq!(del_unit.pending_deltas().len(), 1);
+    let del_delta = del_unit.pending_deltas()[0].delta_bytes.clone();
+    publish(&mut lite, del_unit);
+    assert!(!lite.exists("c", "x"));
+
+    let origin = loro::LoroDoc::new();
+    assert!(origin.import(&del_delta).unwrap().pending.is_none());
+}
