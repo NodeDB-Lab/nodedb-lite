@@ -372,12 +372,21 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         {
             self.array_put_cells_impl(array, cells).await
         }
-        #[cfg(not(all(feature = "array", feature = "sql")))]
+        #[cfg(not(feature = "array"))]
         {
             let _ = (array, cells);
             Err(crate::error::LiteError::EngineNotCompiled {
                 engine: "array",
                 feature: "array",
+            }
+            .into())
+        }
+        #[cfg(all(feature = "array", not(feature = "sql")))]
+        {
+            let _ = (array, cells);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
             }
             .into())
         }

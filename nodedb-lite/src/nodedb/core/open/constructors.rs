@@ -111,7 +111,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let storage = Arc::new(storage);
         let checked_strict = StrictEngine::check_stored_keys(Arc::clone(&storage)).await?;
         super::engine_gate::check_compiled_engines(storage.as_ref()).await?;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "vector"))]
         let vector_outbound = {
             let queue = Arc::new(
                 crate::sync::VectorOutbound::open_with_cap(
@@ -122,7 +122,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             );
             sync_enabled.then_some(queue)
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "vector")))]
+        let vector_outbound = None;
+        #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
         let fts_outbound = {
             let queue = Arc::new(
                 crate::sync::FtsOutbound::open_with_cap(Arc::clone(&storage), outbound_queue_cap)
@@ -130,6 +132,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             );
             sync_enabled.then_some(queue)
         };
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "fts")))]
+        let fts_outbound = None;
         // Wire per-engine sync outbound queues when sync is enabled (native only).
         #[cfg(not(target_arch = "wasm32"))]
         let outbound_queues = Self::build_outbound_queues(

@@ -46,7 +46,18 @@ pub(super) fn text_search<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     args: TextSearchVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_text_search(engine, args)
+    #[cfg(feature = "fts")]
+    {
+        lower_text_search(engine, args)
+    }
+    #[cfg(not(feature = "fts"))]
+    {
+        let _ = (engine, args);
+        Err(LiteError::EngineNotCompiled {
+            engine: "fts",
+            feature: "fts",
+        })
+    }
 }
 
 pub(super) fn multi_vector_search<'a, S: StorageEngine + 'a>(
