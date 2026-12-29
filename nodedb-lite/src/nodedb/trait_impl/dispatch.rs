@@ -10,6 +10,7 @@
 //! Every method that names a collection refuses a reserved one first, with
 //! [`check_user_collection`]. The helpers below it serve internal callers.
 
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
 use std::collections::HashSet;
 
@@ -28,6 +29,7 @@ use crate::nodedb::NodeDbLite;
 use crate::nodedb::collection::check_user_collection;
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "vector")]
 use super::vector::{INTERNAL_FIELDS_BASE, INTERNAL_FIELDS_NAMED, TraitVectorSearch};
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -43,22 +45,34 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         filter: Option<&MetadataFilter>,
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
-        check_user_collection(collection)?;
-        let index_key = VectorIndexKey::new(collection, "");
-        let indexed = self.index_allowed_ids(collection, allowed_ids).await?;
-        let mut hits = self
-            .vector_search_internal(TraitVectorSearch {
-                index_key: &index_key,
-                collection,
-                query,
-                k,
-                filter,
-                exclude_fields: INTERNAL_FIELDS_BASE,
-                allowed_ids: indexed.as_ref().or(allowed_ids),
-            })
-            .await?;
-        self.publish_hit_ids(collection, &mut hits).await?;
-        Ok(hits)
+        #[cfg(feature = "vector")]
+        {
+            check_user_collection(collection)?;
+            let index_key = VectorIndexKey::new(collection, "");
+            let indexed = self.index_allowed_ids(collection, allowed_ids).await?;
+            let mut hits = self
+                .vector_search_internal(TraitVectorSearch {
+                    index_key: &index_key,
+                    collection,
+                    query,
+                    k,
+                    filter,
+                    exclude_fields: INTERNAL_FIELDS_BASE,
+                    allowed_ids: indexed.as_ref().or(allowed_ids),
+                })
+                .await?;
+            self.publish_hit_ids(collection, &mut hits).await?;
+            Ok(hits)
+        }
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = (collection, query, k, filter, allowed_ids);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "vector",
+                feature: "vector",
+            }
+            .into())
+        }
     }
 
     async fn vector_insert(
@@ -68,14 +82,38 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         embedding: &[f32],
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
-        check_user_collection(collection)?;
-        self.vector_insert_impl(collection, id, embedding, metadata)
-            .await
+        #[cfg(feature = "vector")]
+        {
+            check_user_collection(collection)?;
+            self.vector_insert_impl(collection, id, embedding, metadata)
+                .await
+        }
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = (collection, id, embedding, metadata);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "vector",
+                feature: "vector",
+            }
+            .into())
+        }
     }
 
     async fn vector_delete(&self, collection: &str, id: &str) -> NodeDbResult<()> {
-        check_user_collection(collection)?;
-        self.vector_delete_impl(collection, id).await
+        #[cfg(feature = "vector")]
+        {
+            check_user_collection(collection)?;
+            self.vector_delete_impl(collection, id).await
+        }
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = (collection, id);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "vector",
+                feature: "vector",
+            }
+            .into())
+        }
     }
 
     async fn vector_insert_field(
@@ -86,9 +124,21 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         embedding: &[f32],
         metadata: Option<Document>,
     ) -> NodeDbResult<()> {
-        check_user_collection(collection)?;
-        self.vector_insert_field_impl(collection, field_name, id, embedding, metadata)
-            .await
+        #[cfg(feature = "vector")]
+        {
+            check_user_collection(collection)?;
+            self.vector_insert_field_impl(collection, field_name, id, embedding, metadata)
+                .await
+        }
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = (collection, field_name, id, embedding, metadata);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "vector",
+                feature: "vector",
+            }
+            .into())
+        }
     }
 
     async fn vector_search_field(
@@ -99,21 +149,33 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         k: usize,
         filter: Option<&MetadataFilter>,
     ) -> NodeDbResult<Vec<SearchResult>> {
-        check_user_collection(collection)?;
-        let index_key = VectorIndexKey::new(collection, field_name);
-        let mut hits = self
-            .vector_search_internal(TraitVectorSearch {
-                index_key: &index_key,
-                collection,
-                query,
-                k,
-                filter,
-                exclude_fields: INTERNAL_FIELDS_NAMED,
-                allowed_ids: None,
-            })
-            .await?;
-        self.publish_hit_ids(collection, &mut hits).await?;
-        Ok(hits)
+        #[cfg(feature = "vector")]
+        {
+            check_user_collection(collection)?;
+            let index_key = VectorIndexKey::new(collection, field_name);
+            let mut hits = self
+                .vector_search_internal(TraitVectorSearch {
+                    index_key: &index_key,
+                    collection,
+                    query,
+                    k,
+                    filter,
+                    exclude_fields: INTERNAL_FIELDS_NAMED,
+                    allowed_ids: None,
+                })
+                .await?;
+            self.publish_hit_ids(collection, &mut hits).await?;
+            Ok(hits)
+        }
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = (collection, field_name, query, k, filter);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "vector",
+                feature: "vector",
+            }
+            .into())
+        }
     }
 
     // ─── CRDT List Operations (Movable List) ───────────────────────────
@@ -183,10 +245,28 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         id: &str,
         embedding: &[f32],
     ) -> NodeDbResult<()> {
-        check_user_collection(doc_collection)?;
-        check_user_collection(vector_collection)?;
-        self.document_put_with_vector_impl(doc_collection, doc, vector_collection, id, embedding)
+        #[cfg(feature = "vector")]
+        {
+            check_user_collection(doc_collection)?;
+            check_user_collection(vector_collection)?;
+            self.document_put_with_vector_impl(
+                doc_collection,
+                doc,
+                vector_collection,
+                id,
+                embedding,
+            )
             .await
+        }
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = (doc_collection, doc, vector_collection, id, embedding);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "vector",
+                feature: "vector",
+            }
+            .into())
+        }
     }
 
     async fn document_get_as_of(
@@ -243,6 +323,10 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         self.execute_sql_impl(query, params).await
     }
 
+    async fn begin<'a>(&'a self) -> NodeDbResult<Box<dyn nodedb_client::NodeDbTransaction + 'a>> {
+        self.begin_impl().await
+    }
+
     async fn text_search(
         &self,
         collection: &str,
@@ -284,6 +368,18 @@ impl<S: StorageEngine> NodeDb for NodeDbLite<S> {
         array: &str,
         cells: Vec<nodedb_types::protocol::ArrayCellWrite>,
     ) -> NodeDbResult<u64> {
-        self.array_put_cells_impl(array, cells).await
+        #[cfg(all(feature = "array", feature = "sql"))]
+        {
+            self.array_put_cells_impl(array, cells).await
+        }
+        #[cfg(not(all(feature = "array", feature = "sql")))]
+        {
+            let _ = (array, cells);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "array",
+                feature: "array",
+            }
+            .into())
+        }
     }
 }
