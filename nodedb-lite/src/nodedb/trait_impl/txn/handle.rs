@@ -24,17 +24,23 @@ use nodedb_types::protocol::EdgeWrite;
 use nodedb_types::result::{SearchResult, SubGraph};
 use nodedb_types::text_search::TextSearchParams;
 
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
 use crate::nodedb::Transaction;
 use crate::nodedb::collection::check_user_collection;
+#[cfg(feature = "graph")]
 use crate::nodedb::graph_edges::EdgeInsert;
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "vector")]
 use super::super::vector::{INTERNAL_FIELDS_BASE, INTERNAL_FIELDS_NAMED, TraitVectorSearch};
 use super::document::StagedPut;
+#[cfg(feature = "graph")]
 use super::graph::BlockTraverse;
 use super::scoped::BlockCall;
+#[cfg(feature = "fts")]
 use super::search::BlockTextSearch;
+#[cfg(feature = "vector")]
 use super::vector::StagedAttach;
 
 impl<S: StorageEngine> Transaction<'_, S> {
@@ -115,6 +121,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Stage the insert of `embedding` into the base vector index of
     /// `collection` for row `id`, merging `metadata` into the row.
+    #[cfg(feature = "vector")]
     pub async fn vector_insert(
         &mut self,
         collection: &str,
@@ -135,6 +142,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Stage the insert of `embedding` into the named vector field
     /// `field_name` of `collection` for row `id`.
+    #[cfg(feature = "vector")]
     pub async fn vector_insert_field(
         &mut self,
         collection: &str,
@@ -154,6 +162,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
         .await
     }
 
+    #[cfg(feature = "vector")]
     async fn attach(&mut self, attach: StagedAttach<'_>) -> NodeDbResult<()> {
         let db = self.session.db;
         let result = async {
@@ -166,12 +175,14 @@ impl<S: StorageEngine> Transaction<'_, S> {
     }
 
     /// Stage the delete of the base vector of row `id` of `collection`.
+    #[cfg(feature = "vector")]
     pub async fn vector_delete(&mut self, collection: &str, id: &str) -> NodeDbResult<()> {
         self.vector_delete_field(collection, "", id).await
     }
 
     /// Stage the delete of the named vector `field_name` of row `id` of
     /// `collection`. An empty `field_name` names the base vector.
+    #[cfg(feature = "vector")]
     pub async fn vector_delete_field(
         &mut self,
         collection: &str,
@@ -191,6 +202,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Search the base vector index of `collection`, with the block's own
     /// vectors and rows.
+    #[cfg(feature = "vector")]
     pub async fn vector_search(
         &mut self,
         collection: &str,
@@ -214,6 +226,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Search the named vector field `field_name` of `collection`, with the
     /// block's own vectors and rows.
+    #[cfg(feature = "vector")]
     pub async fn vector_search_field(
         &mut self,
         collection: &str,
@@ -237,6 +250,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// A strict or columnar row answers its primary-key id, and `allowed_ids`
     /// names rows by that id, as outside the block.
+    #[cfg(feature = "vector")]
     async fn search(&mut self, search: TraitVectorSearch<'_>) -> NodeDbResult<Vec<SearchResult>> {
         let db = self.session.db;
         let result = async {
@@ -262,6 +276,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Full-text BM25 search of the indexed `field` of `collection`, with
     /// the block's own text.
+    #[cfg(feature = "fts")]
     pub async fn text_search(
         &mut self,
         collection: &str,
@@ -294,6 +309,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Stage the insert of the edge `from -[edge_type]-> to` into graph
     /// collection `collection`.
+    #[cfg(feature = "graph")]
     pub async fn graph_insert_edge(
         &mut self,
         collection: &str,
@@ -308,6 +324,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Stage the insert of the parallel edge `from -[edge_type]-> to` with
     /// explicit identifier `edge_id` into graph collection `collection`.
+    #[cfg(feature = "graph")]
     pub async fn graph_insert_edge_with_id(
         &mut self,
         collection: &str,
@@ -338,6 +355,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Stage the insert of every edge of `edges` into `collection`. Returns
     /// the number of edges written.
+    #[cfg(feature = "graph")]
     pub async fn graph_insert_edges(
         &mut self,
         collection: &str,
@@ -356,6 +374,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
     }
 
     /// Stage the delete of edge `edge_id` of `collection`.
+    #[cfg(feature = "graph")]
     pub async fn graph_delete_edge(
         &mut self,
         collection: &str,
@@ -368,6 +387,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Stage the delete of every edge of `edges` from `collection`. Returns
     /// the number of edges that were live in the block's view.
+    #[cfg(feature = "graph")]
     pub async fn graph_delete_edges(
         &mut self,
         collection: &str,
@@ -385,6 +405,7 @@ impl<S: StorageEngine> Transaction<'_, S> {
 
     /// Traverse graph collection `collection` from `start`, with the
     /// block's own edges.
+    #[cfg(feature = "graph")]
     pub async fn graph_traverse(
         &mut self,
         collection: &str,

@@ -59,14 +59,26 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Commit `steps` as one spatial write under a new write admission.
     async fn write_spatial_steps(&self, steps: Vec<SpatialStep>) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await?;
-        let result = crate::query::spatial_ops::writes::write_spatial(
-            &self.query_engine,
-            guard.permit(),
-            steps,
-        )
-        .await;
-        guard.finish(result).map_err(Into::into)
+        #[cfg(feature = "sql")]
+        {
+            let guard = self.fts_state.admit_mutation().await?;
+            let result = crate::query::spatial_ops::writes::write_spatial(
+                &self.query_engine,
+                guard.permit(),
+                steps,
+            )
+            .await;
+            guard.finish(result).map_err(Into::into)
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = steps;
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Bounding-box range search: returns all doc entry IDs whose bbox

@@ -184,6 +184,14 @@ pub(super) fn lower_range_scan<'a, S: StorageEngine + 'a>(
         rls_filters: Vec::new(),
         // A SQL range read answers row bodies, never their stored intervals.
         with_valid_time: false,
+        lower_inclusive: true,
+        upper_inclusive: false,
+        ascending: true,
+        codec_encoded: false,
+        filters: Vec::new(),
+        offset: 0,
+        sys_cutoff: None,
+        projection: Vec::new(),
     };
 
     let mut phys = LiteDataPlaneVisitor::new(engine);

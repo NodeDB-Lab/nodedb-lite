@@ -5,9 +5,11 @@ use super::super::unit::{StrictCommitLocks, StrictVectorWrites, commit_strict_un
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
 use crate::engine::strict::prepared::PreparedStrictUnit;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "spatial")]
 use crate::query::spatial_ops::writes::prepare_clear;
 use crate::query::truncate::truncated;
 use crate::storage::engine::StorageEngine;
@@ -44,6 +46,7 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
     permit: &crate::engine::fts::coordinator::TextMutationPermit,
     collection: &str,
 ) -> Result<QueryResult, LiteError> {
+    #[cfg(feature = "fts")]
     crate::engine::fts::checkpoint::persist_checkpoint_incomplete(engine.storage.as_ref()).await?;
     if is_strict(engine, collection) {
         // Each deleted row takes its index entries, its derived text and, on a
@@ -59,6 +62,7 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
         source.delete_all().await?;
         // The R-tree entries, the sparse entries and their source rows clear
         // in the same batch.
+        #[cfg(feature = "spatial")]
         let spatial = prepare_clear(engine, permit, collection).await?;
         let sparse = PreparedSparseClear::prepare(
             &engine.sparse_state,
@@ -66,14 +70,14 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
             &[collection],
         )
         .await?;
+        #[cfg(feature = "spatial")]
+        let locks = locks.with_spatial_clear(spatial.mutation, spatial.queues);
         commit_strict_unit(
             engine,
             permit,
             collection,
             source,
-            locks
-                .with_spatial_clear(spatial.mutation, spatial.queues)
-                .with_sparse_clear(sparse),
+            locks.with_sparse_clear(sparse),
             StrictVectorWrites::Clear,
         )
         .await?;
@@ -86,6 +90,7 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
             .await?;
     // The rows and every vector bucket of the collection commit in one batch.
     // The vector lease comes before the native candidate, as every vector source takes it.
+    #[cfg(feature = "vector")]
     let mut vectors = PreparedVectorGroup::begin(&engine.vector_state).await;
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     {
@@ -97,6 +102,7 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
             .collect();
         history.apply(&mut crdt, collection, &rows)?;
     }
+    #[cfg(feature = "vector")]
     crate::query::physical_visitor::stage_collection_clear(
         &mut vectors,
         permit.ordinal_admission(),
@@ -109,34 +115,45 @@ pub(crate) async fn truncate_admitted<S: StorageEngine>(
             detail: format!("truncate of '{collection}' lost its native candidate"),
         });
     };
+    #[cfg(feature = "vector")]
     let (writes, publications, lease) = vectors.into_parts();
-    source.writes.extend(writes);
-    source.retained_guards.push(Box::new(lease));
+    #[cfg(feature = "vector")]
+    {
+        source.writes.extend(writes);
+        source.retained_guards.push(Box::new(lease));
+    }
     // The R-tree entries and their source rows clear in the same batch.
-    let spatial = prepare_clear(engine, permit, collection).await?;
-    let mut mutation = spatial.mutation;
-    source.writes.extend(mutation.take_writes()?);
-    source.chain_finalizer(Box::new(mutation));
+    #[cfg(feature = "spatial")]
+    {
+        let spatial = prepare_clear(engine, permit, collection).await?;
+        let mut mutation = spatial.mutation;
+        source.writes.extend(mutation.take_writes()?);
+        source.chain_finalizer(Box::new(mutation));
+        #[cfg(not(target_arch = "wasm32"))]
+        source.native_queues.extend(
+            spatial
+                .queues
+                .into_iter()
+                .map(crate::storage::prepared_outbound::PreparedOutboundBatch::Native),
+        );
+        // Lite on wasm keeps no spatial outbound queue.
+        #[cfg(target_arch = "wasm32")]
+        drop(spatial.queues);
+    }
     source.writes.extend(sparse.take_writes());
-    #[cfg(not(target_arch = "wasm32"))]
-    source.native_queues.extend(
-        spatial
-            .queues
-            .into_iter()
-            .map(crate::storage::prepared_outbound::PreparedOutboundBatch::Native),
-    );
-    // Lite on wasm keeps no spatial outbound queue.
-    #[cfg(target_arch = "wasm32")]
-    drop(spatial.queues);
+    #[cfg(feature = "fts")]
     source.chain_finalizer(Box::new(crate::query::text_index::ClearTextSuspended::new(
         Arc::clone(&engine.fts_state),
         collection,
         true,
     )));
+    #[cfg(feature = "vector")]
     source
         .with_publication((publications, sparse))
         .execute()
         .await?;
+    #[cfg(not(feature = "vector"))]
+    source.with_publication(sparse).execute().await?;
     Ok(truncated())
 }
 

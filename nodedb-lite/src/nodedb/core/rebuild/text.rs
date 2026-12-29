@@ -35,17 +35,26 @@ impl<S: StorageEngine> NodeDbLite<S> {
         );
         for collection in collections {
             if crate::nodedb::collection::is_reserved_collection(&collection)
-                || self
-                    .columnar
-                    .schema(&collection)
-                    .expect("columnar metadata")
-                    .is_some()
+                || {
+                    #[cfg(feature = "columnar")]
+                    {
+                        self.columnar
+                            .schema(&collection)
+                            .expect("columnar metadata")
+                            .is_some()
+                    }
+                    #[cfg(not(feature = "columnar"))]
+                    {
+                        false
+                    }
+                }
                 || self.is_authoritative_text_collection(&collection).await?
             {
                 continue;
             }
             self.rebuild_collection_text(&collection, &permit).await?;
         }
+        #[cfg(feature = "columnar")]
         self.rebuild_columnar_text().await?;
         Ok(())
     }

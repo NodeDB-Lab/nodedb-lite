@@ -79,10 +79,13 @@ pub(crate) async fn handle_unregister_collection_admitted<S: StorageEngine>(
     name: &str,
     _purge_lsn: u64,
 ) -> Result<QueryResult, LiteError> {
+    #[cfg(feature = "fts")]
     engine
         .fts_state
         .persist_collection_tombstone(&*engine.storage, name, permit)
         .await?;
+    #[cfg(not(feature = "fts"))]
+    let _ = permit;
     let prefix = format!("collection/{name}");
     let metadata: Vec<WriteOp> = engine
         .storage
@@ -186,6 +189,7 @@ pub(crate) async fn handle_convert_collection_admitted<S: StorageEngine>(
     schema_json: &str,
 ) -> Result<QueryResult, LiteError> {
     let _permit = permit;
+    #[cfg(feature = "fts")]
     crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*engine.storage).await?;
     let target_schema = if schema_json.is_empty() {
         default_convert_schema()
@@ -213,9 +217,20 @@ pub(crate) async fn handle_convert_collection_admitted<S: StorageEngine>(
                 .await
         }
         "columnar" => {
-            engine
-                .convert_to_columnar_admitted(permit, collection, target_schema)
-                .await
+            #[cfg(feature = "columnar")]
+            {
+                engine
+                    .convert_to_columnar_admitted(permit, collection, target_schema)
+                    .await
+            }
+            #[cfg(not(feature = "columnar"))]
+            {
+                let _ = target_schema;
+                Err(LiteError::EngineNotCompiled {
+                    engine: "columnar",
+                    feature: "columnar",
+                })
+            }
         }
         other => Err(LiteError::BadRequest {
             detail: format!(

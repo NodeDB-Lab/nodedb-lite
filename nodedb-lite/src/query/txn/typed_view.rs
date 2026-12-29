@@ -49,6 +49,7 @@ pub(crate) async fn staged_scan<S: StorageEngine>(
                 command: None,
             }))
         }
+        #[cfg(feature = "columnar")]
         EngineType::Columnar | EngineType::Timeseries | EngineType::Spatial => {
             let Some(rows) = block
                 .columnar_rows(engine.storage.as_ref(), collection)
@@ -74,6 +75,8 @@ pub(crate) async fn staged_scan<S: StorageEngine>(
             .await
             .map(Some)
         }
+        #[cfg(not(feature = "columnar"))]
+        EngineType::Columnar | EngineType::Timeseries | EngineType::Spatial => Ok(None),
         // The block's statements run with the block in scope, so the KV
         // read merges the staged entries itself. A scan of a written
         // collection reads them in place of the published secondary index.
@@ -119,10 +122,13 @@ pub(crate) async fn staged_point<S: StorageEngine>(
             .strict
             .schema(collection)
             .map(|schema| schema.columns),
+        #[cfg(feature = "columnar")]
         _ => engine
             .columnar
             .schema(collection)?
             .map(|schema| schema.columns),
+        #[cfg(not(feature = "columnar"))]
+        _ => None,
     }
     .and_then(|columns| {
         columns

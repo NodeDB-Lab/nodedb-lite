@@ -18,8 +18,11 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
+#[cfg(feature = "array")]
 use nodedb_array::query::slice::DimRange;
+#[cfg(feature = "array")]
 use nodedb_array::tile::cell_payload::CellPayload;
+#[cfg(feature = "array")]
 use nodedb_array::types::coord::value::CoordValue;
 use nodedb_client::{NodeDb, NodeDbGraph};
 use nodedb_types::document::Document;
@@ -32,6 +35,7 @@ use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
 use super::core::NodeDbLite;
+#[cfg(all(feature = "vector", feature = "fts", feature = "graph"))]
 use super::graph_rag::{GraphRagParams, HybridSearchParams};
 use crate::storage::engine::StorageEngine;
 use crate::storage::pinned_read::{SharedPin, SnapshotCut};
@@ -242,6 +246,7 @@ impl<S: StorageEngine> ReadSnapshot<'_, S> {
     }
 
     /// Fuse vector similarity and BM25 text search via RRF at this snapshot cut.
+    #[cfg(all(feature = "vector", feature = "fts", feature = "graph"))]
     pub async fn hybrid_search(
         &self,
         params: &HybridSearchParams<'_>,
@@ -250,6 +255,7 @@ impl<S: StorageEngine> ReadSnapshot<'_, S> {
     }
 
     /// Fuse vector retrieval and bounded CSR graph expansion at this snapshot cut.
+    #[cfg(all(feature = "vector", feature = "fts", feature = "graph"))]
     pub async fn graph_rag_search(
         &self,
         params: &GraphRagParams<'_>,
@@ -258,6 +264,7 @@ impl<S: StorageEngine> ReadSnapshot<'_, S> {
     }
 
     /// Slice live array cells inside `ranges` at this snapshot cut.
+    #[cfg(feature = "array")]
     pub async fn array_slice(
         &self,
         name: &str,
@@ -269,6 +276,7 @@ impl<S: StorageEngine> ReadSnapshot<'_, S> {
     }
 
     /// Read one array coordinate payload at this snapshot cut.
+    #[cfg(feature = "array")]
     pub async fn array_read_coord(
         &self,
         name: &str,

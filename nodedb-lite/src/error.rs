@@ -3,6 +3,7 @@
 mod from_crdt;
 mod from_crs;
 mod from_engines;
+#[cfg(feature = "sql")]
 mod from_sql;
 mod to_wire;
 mod txn;
@@ -26,6 +27,14 @@ pub enum LiteError {
 
     #[error("namespace {ns} not recognized")]
     InvalidNamespace { ns: u8 },
+
+    /// An operation or existing store requires an optional engine or SQL
+    /// feature that this build compiled out. Maps to SQLSTATE `0A000`.
+    #[error("engine '{engine}' requires cargo feature '{feature}' (not enabled in this build)")]
+    EngineNotCompiled {
+        engine: &'static str,
+        feature: &'static str,
+    },
 
     #[error("bad request: {detail}")]
     BadRequest { detail: String },
@@ -167,6 +176,7 @@ pub enum LiteError {
     /// A KV counter atomic read a stored value it cannot parse as a number,
     /// or computed a result out of range. Maps to SQLSTATE `22P02` or `22003`
     /// at the SQL boundary, the same as Origin.
+    #[cfg(feature = "sql")]
     #[error("{fault} on {collection}")]
     CounterFault {
         collection: String,
@@ -392,6 +402,7 @@ impl LiteError {
 /// vector of the wrong dimension, or index input the engine cannot use, is
 /// the caller's data error; a memory budget refusal is backpressure; a
 /// stored-data or checkpoint failure is corruption.
+#[cfg(feature = "vector")]
 impl From<nodedb_vector::error::VectorError> for LiteError {
     fn from(e: nodedb_vector::error::VectorError) -> Self {
         use nodedb_vector::error::VectorError as Ve;

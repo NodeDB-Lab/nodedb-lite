@@ -2,9 +2,11 @@
 
 //! Persist vector payloads and graph adjacency segments.
 
+#[cfg(feature = "vector")]
 use super::indexes::{VectorFlushCapture, VectorFlushKind};
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorState;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "vector"))]
 use crate::engine::vector::segment::segment_payload;
 use crate::storage::engine::StorageEngine;
 #[cfg(not(target_arch = "wasm32"))]
@@ -14,6 +16,7 @@ use nodedb_types::error::NodeDbResult;
 /// Write stamp-addressed vector segments during Phase 2 (no `admit_exclusive`).
 /// Any item whose `key_epoch` advances during Phase 2 is marked `invalidated` so
 /// Phase 3 leaves its newer config/head intact and drains the unused segment.
+#[cfg(feature = "vector")]
 pub(super) async fn write_vector_backings<S: StorageEngine>(
     storage: &S,
     state: &VectorState<S>,
@@ -60,7 +63,7 @@ pub(super) async fn write_vector_backings<S: StorageEngine>(
 /// Delete the segments of `keys` that no committed head references, and the segments of dropped indexes.
 ///
 /// Call it after the batch that carries the ledger ops of [`write_vector_backings`].
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "vector"))]
 pub(super) async fn retire_vector_backings<S: StorageEngine>(
     storage: &S,
     keys: &[crate::engine::vector::VectorIndexKey],

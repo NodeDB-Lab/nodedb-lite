@@ -11,10 +11,14 @@
 mod crdt;
 mod crdt_mode;
 mod crdt_sync;
+#[cfg(feature = "graph")]
 mod csr;
+#[cfg(feature = "fts")]
 mod fts;
+#[cfg(feature = "vector")]
 mod hnsw;
 mod sparse;
+#[cfg(feature = "spatial")]
 mod spatial;
 
 pub(in crate::nodedb::core::open) use crdt::{CrdtTarget, ReplayedRows};

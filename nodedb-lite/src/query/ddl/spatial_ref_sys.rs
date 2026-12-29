@@ -114,6 +114,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 scan.columns(&name, &schema.columns);
             }
         }
+        #[cfg(feature = "columnar")]
         for name in self.columnar.collection_names()? {
             if let Some(schema) = self.columnar.schema(&name)? {
                 scan.columns(&name, &schema.columns);
@@ -126,6 +127,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             }
         }
 
+        #[cfg(feature = "array")]
         for (name, array) in crate::engine::array::published::arrays_view(&self.array_state).await?
         {
             scan.array_georef(&name, array.schema.georef.as_ref().map(|g| g.srid));

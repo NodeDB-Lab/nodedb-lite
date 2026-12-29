@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "array")]
 use nodedb_array::schema::ArraySchema;
 use nodedb_crs::CrsContext;
 use nodedb_mem::MemoryGovernor;
@@ -14,15 +15,20 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::crs::CrsCatalog;
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::ColumnarEngine;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
+#[cfg(feature = "graph")]
 use crate::engine::graph::published::{CsrMap, CsrPublished};
+#[cfg(feature = "graph")]
 use crate::engine::graph::tracker::{CsrTracker, CsrTrackerHandle};
 use crate::engine::htap::HtapBridge;
 use crate::engine::sparse_vector::SparseVectorState;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::SpatialIndexManager;
 use crate::engine::strict::StrictEngine;
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorState;
 use crate::error::LiteError;
 use crate::nodedb::{KvLocalState, LockExt};
@@ -37,27 +43,35 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     _source_owner: Arc<crate::engine::fts::critical::SourceCommitOwner>,
     pub(in crate::query) crdt: Arc<Mutex<CrdtEngine>>,
     pub(in crate::query) strict: Arc<StrictEngine<S>>,
+    #[cfg(feature = "columnar")]
     pub(in crate::query) columnar: Arc<ColumnarEngine<S>>,
     pub(in crate::query) htap: Arc<HtapBridge>,
     pub(in crate::query) storage: Arc<S>,
     pub(in crate::query) timeseries:
         Arc<Mutex<crate::engine::timeseries::engine::TimeseriesEngine>>,
+    #[cfg(feature = "vector")]
     pub(crate) vector_state: Arc<VectorState<S>>,
+    #[cfg(feature = "array")]
     pub(crate) array_state: Arc<tokio::sync::Mutex<crate::engine::array::engine::ArrayEngineState>>,
     pub(crate) fts_state: Arc<FtsState>,
     /// Sparse-vector inverted index state, shared with the owning `NodeDbLite`.
     pub(crate) sparse_state: Arc<SparseVectorState>,
+    #[cfg(feature = "spatial")]
     pub(in crate::query) spatial: Arc<Mutex<SpatialIndexManager>>,
     pub(crate) cancellation: CancellationRegistry,
     /// Per-collection CSR graph indices shared with the owning NodeDbLite.
+    #[cfg(feature = "graph")]
     pub(crate) csr: CsrMap,
     /// Published directory of frozen per-collection CSR snapshots.
+    #[cfg(feature = "graph")]
     pub(crate) csr_published: Arc<Mutex<Arc<CsrPublished>>>,
     /// Incremental CSR memory accounting and dirty-flush state.
+    #[cfg(feature = "graph")]
     pub(crate) csr_state: CsrTrackerHandle,
     /// The edge write gates of `csr`. The owning `NodeDbLite` graph API
     /// takes these gates too, so an API edge unit and a SQL edge unit on
     /// one collection never interleave.
+    #[cfg(feature = "graph")]
     pub(crate) edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates,
     /// Memory budget governor, shared with the owning NodeDbLite.
     pub(crate) governor: Arc<MemoryGovernor>,
@@ -103,7 +117,7 @@ pub struct LiteQueryEngine<S: StorageEngine> {
     pub(in crate::query) timeseries_outbound: Option<Arc<crate::sync::TimeseriesOutbound<S>>>,
     /// The array sync emitter the owning `NodeDbLite` writes through. `None`
     /// in an engine built without a `NodeDbLite`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
     pub(crate) array_outbound: Option<Arc<crate::sync::array::ArrayOutbound<S>>>,
 }
 
@@ -111,15 +125,20 @@ pub struct LiteQueryEngine<S: StorageEngine> {
 pub struct LiteQueryEngineParams<S: StorageEngine> {
     pub crdt: Arc<Mutex<CrdtEngine>>,
     pub strict: Arc<StrictEngine<S>>,
+    #[cfg(feature = "columnar")]
     pub columnar: Arc<ColumnarEngine<S>>,
     pub htap: Arc<HtapBridge>,
     pub storage: Arc<S>,
     pub timeseries: Arc<Mutex<crate::engine::timeseries::engine::TimeseriesEngine>>,
+    #[cfg(feature = "vector")]
     pub vector_state: Arc<VectorState<S>>,
+    #[cfg(feature = "array")]
     pub array_state: Arc<tokio::sync::Mutex<crate::engine::array::engine::ArrayEngineState>>,
     pub fts_state: Arc<FtsState>,
     pub sparse_state: Arc<SparseVectorState>,
+    #[cfg(feature = "spatial")]
     pub spatial: Arc<Mutex<SpatialIndexManager>>,
+    #[cfg(feature = "graph")]
     pub csr: CsrMap,
     pub governor: Arc<MemoryGovernor>,
     pub kv_local: Arc<KvLocalState>,
@@ -144,14 +163,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         params.strict.set_index_catalog(Arc::clone(&indexes));
         params.strict.set_text_state(Arc::clone(&params.fts_state));
         params.kv_local.set_index_catalog(Arc::clone(&indexes));
+        #[cfg(feature = "vector")]
         params
             .vector_state
             .set_strict_engine(Arc::clone(&params.strict));
+        #[cfg(feature = "vector")]
         params
             .vector_state
             .set_snapshots(Arc::clone(&params.fts_state.commits.snapshots));
         let snapshots = &params.fts_state.commits.snapshots;
         snapshots.set_kv_local(&params.kv_local);
+        #[cfg(feature = "columnar")]
         snapshots.set_columnar_collections(&params.columnar.collections_handle());
         snapshots.set_timeseries_published(&params.timeseries.lock_or_recover().published_handle());
         {
@@ -159,6 +181,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             crdt.set_snapshots(snapshots);
             snapshots.set_crdt_published(&crdt.published_handle());
         }
+        #[cfg(feature = "graph")]
         let (csr_published, csr_state) = {
             let map = params.csr.lock_or_recover();
             (
@@ -166,7 +189,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 Arc::new(Mutex::new(CsrTracker::from_map(&map))),
             )
         };
+        #[cfg(feature = "graph")]
         snapshots.set_csr_published(&csr_published);
+        #[cfg(feature = "array")]
         if let Ok(mut array) = params.array_state.try_lock() {
             array.set_snapshots(snapshots);
             snapshots.set_array_published(&array.published_handle());
@@ -175,19 +200,27 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             _source_owner: params.fts_state.commits.owner(),
             crdt: params.crdt,
             strict: params.strict,
+            #[cfg(feature = "columnar")]
             columnar: params.columnar,
             htap: params.htap,
             storage: params.storage,
             timeseries: params.timeseries,
+            #[cfg(feature = "vector")]
             vector_state: params.vector_state,
+            #[cfg(feature = "array")]
             array_state: params.array_state,
             fts_state: params.fts_state,
             sparse_state: params.sparse_state,
+            #[cfg(feature = "spatial")]
             spatial: params.spatial,
             cancellation: CancellationRegistry::new(),
+            #[cfg(feature = "graph")]
             csr: params.csr,
+            #[cfg(feature = "graph")]
             csr_published,
+            #[cfg(feature = "graph")]
             csr_state,
+            #[cfg(feature = "graph")]
             edge_write_gates: crate::nodedb::graph_edges::EdgeWriteGates::default(),
             governor: params.governor,
             sequences: Arc::new(LiteSequenceRegistry::new()),
@@ -211,7 +244,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             kv_outbound: None,
             #[cfg(not(target_arch = "wasm32"))]
             timeseries_outbound: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
             array_outbound: None,
         }
     }
@@ -240,7 +273,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     /// Wire the array sync emitter so SQL-path array writes are sync-tracked.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
     pub fn set_array_outbound(&mut self, q: Arc<crate::sync::array::ArrayOutbound<S>>) {
         self.array_outbound = Some(q);
     }
@@ -270,6 +303,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     pub fn register_columnar_collection(&self, _name: &str) {}
 
     /// The columnar engine this query engine writes through.
+    #[cfg(feature = "columnar")]
     pub(crate) fn columnar_engine(&self) -> &ColumnarEngine<S> {
         &self.columnar
     }
@@ -369,6 +403,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             Err(error) if pin.is_some() => return Err(error),
             Err(_) => HashMap::new(),
         };
+        #[cfg(feature = "array")]
         let arrays: HashMap<String, ArraySchema> = match pin.as_deref().and_then(|p| p.array()) {
             Some(published) => published.schemas(),
             None => self
@@ -383,14 +418,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let catalog = LiteCatalog::new(
             Arc::clone(&self.crdt),
             Arc::clone(&self.strict),
+            #[cfg(feature = "columnar")]
             Arc::clone(&self.columnar),
             metas,
-        )
-        .with_arrays(arrays)
-        .with_indexes(Arc::clone(&self.indexes))
-        .with_crs(self.crs.snapshot())
-        .with_sequences(Arc::clone(&self.sequences))
-        .with_pin(pin.clone());
+        );
+        #[cfg(feature = "array")]
+        let catalog = catalog.with_arrays(arrays);
+        let catalog = catalog
+            .with_indexes(Arc::clone(&self.indexes))
+            .with_crs(self.crs.snapshot())
+            .with_sequences(Arc::clone(&self.sequences))
+            .with_pin(pin.clone());
 
         let sql_params = params
             .iter()

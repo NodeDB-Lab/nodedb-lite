@@ -20,10 +20,14 @@ use std::sync::Mutex;
 
 use nodedb_types::value::Value;
 
+#[cfg(all(feature = "sql", feature = "columnar"))]
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
+#[cfg(all(feature = "sql", feature = "columnar"))]
 use crate::query::LiteQueryEngine;
+#[cfg(all(feature = "sql", feature = "columnar"))]
 use crate::query::columnar_ops::writes::{delete_rows, insert_row};
+#[cfg(all(feature = "sql", feature = "columnar"))]
 use crate::query::document_ops::purge::purge_columnar_derived;
 use crate::storage::engine::StorageEngine;
 
@@ -114,6 +118,7 @@ impl HtapBridge {
     /// the deletes below, so no commit publishes another view's ordinal.
     ///
     /// Each view row commits with its R-tree entries and vector nodes.
+    #[cfg(all(feature = "sql", feature = "columnar"))]
     pub(crate) async fn replicate_insert<S: StorageEngine>(
         &self,
         permit: &TextMutationPermit,
@@ -141,6 +146,7 @@ impl HtapBridge {
     ///
     /// Each view row's R-tree entries and vector nodes leave in the batch
     /// that ends the row.
+    #[cfg(all(feature = "sql", feature = "columnar"))]
     pub(crate) async fn replicate_delete<S: StorageEngine>(
         &self,
         permit: &TextMutationPermit,
@@ -178,6 +184,7 @@ impl HtapBridge {
     /// The current row's R-tree entries and vector nodes leave in the batch
     /// that ends it. A later batch removes every entry the row derived, its
     /// ended history included.
+    #[cfg(all(feature = "sql", feature = "columnar"))]
     pub(crate) async fn erase<S: StorageEngine>(
         &self,
         permit: &TextMutationPermit,

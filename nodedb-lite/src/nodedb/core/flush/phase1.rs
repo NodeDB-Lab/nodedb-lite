@@ -8,25 +8,35 @@ use nodedb_types::Namespace;
 use nodedb_types::error::NodeDbResult;
 
 use crate::engine::crdt::CrdtEngine;
+#[cfg(feature = "fts")]
 use crate::engine::fts::checkpoint::FtsFlushCapture;
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "graph")]
 use crate::engine::graph::tracker::CsrFlushCapture;
 use crate::engine::sparse_vector::dirty::SparseFlushCapture;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::dirty::SpatialFlushCapture;
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
 use super::super::types::NodeDbLite;
 use super::execute::{append_crdt_queue_metadata, append_crdt_state_write};
+#[cfg(feature = "vector")]
 use super::indexes::VectorFlushCapture;
 
 pub(super) struct FlushPlan {
     pub(super) source_seq: u64,
+    #[cfg(feature = "graph")]
     pub(super) csr: Option<CsrFlushCapture>,
+    #[cfg(feature = "graph")]
     pub(super) csr_serialized: Vec<(String, Vec<u8>, u64)>,
+    #[cfg(feature = "vector")]
     pub(super) vector: Option<VectorFlushCapture>,
+    #[cfg(feature = "spatial")]
     pub(super) spatial: Option<SpatialFlushCapture>,
+    #[cfg(feature = "fts")]
     pub(super) fts: Option<FtsFlushCapture>,
+    #[cfg(feature = "fts")]
     pub(super) fts_meta: Option<(u64, bool)>,
     pub(super) sparse: Option<SparseFlushCapture>,
     pub(super) flush_fts_outbound: bool,
@@ -132,7 +142,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 append_crdt_queue_metadata(&mut crdt_ops, deltas_bulk, max_mid);
             }
 
+            #[cfg(feature = "sql")]
             let index_flush = self.query_engine.indexes.stage_flush(&mut crdt_ops);
+            #[cfg(not(feature = "sql"))]
+            let index_flush = ();
             (persisted, written_deltas, retired_deltas, index_flush)
         };
 
@@ -148,14 +161,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 crdt.delta_storage_reconciled = true;
             }
         }
+        #[cfg(feature = "sql")]
         self.query_engine.indexes.mark_flushed(index_flush);
+        #[cfg(not(feature = "sql"))]
+        let _ = index_flush;
 
+        #[cfg(feature = "vector")]
         let vector = self.capture_vector_flush().await?;
+        #[cfg(feature = "graph")]
         let csr = {
             let csr_map = self.csr.lock_or_recover();
             self.csr_state.lock_or_recover().capture_flush(&csr_map)
         };
+        #[cfg(feature = "spatial")]
         let spatial = self.spatial.lock_or_recover().capture_selective_flush()?;
+        #[cfg(feature = "fts")]
         let fts = self
             .fts_state
             .manager
@@ -180,17 +200,36 @@ impl<S: StorageEngine> NodeDbLite<S> {
         #[cfg(target_arch = "wasm32")]
         let flush_spatial_outbound = false;
 
-        if csr.is_none()
-            && vector.is_none()
-            && spatial.is_none()
-            && fts.is_none()
+        #[cfg(feature = "graph")]
+        let csr_none = csr.is_none();
+        #[cfg(not(feature = "graph"))]
+        let csr_none = true;
+        #[cfg(feature = "vector")]
+        let vector_none = vector.is_none();
+        #[cfg(not(feature = "vector"))]
+        let vector_none = true;
+        #[cfg(feature = "spatial")]
+        let spatial_none = spatial.is_none();
+        #[cfg(not(feature = "spatial"))]
+        let spatial_none = true;
+        #[cfg(feature = "fts")]
+        let fts_none = fts.is_none();
+        #[cfg(not(feature = "fts"))]
+        let fts_none = true;
+
+        if csr_none
+            && vector_none
+            && spatial_none
+            && fts_none
             && sparse.is_none()
             && !flush_fts_outbound
             && !flush_spatial_outbound
         {
-            if !self.crdt.lock_or_recover().has_dirty_state()
-                && !self.query_engine.indexes.has_dirty()
-            {
+            #[cfg(feature = "sql")]
+            let indexes_clean = !self.query_engine.indexes.has_dirty();
+            #[cfg(not(feature = "sql"))]
+            let indexes_clean = true;
+            if !self.crdt.lock_or_recover().has_dirty_state() && indexes_clean {
                 self.last_flushed_source_seq
                     .store(source_seq, Ordering::Release);
             }
@@ -199,11 +238,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         Ok(Some(FlushPlan {
             source_seq,
+            #[cfg(feature = "graph")]
             csr,
+            #[cfg(feature = "graph")]
             csr_serialized: Vec::new(),
+            #[cfg(feature = "vector")]
             vector,
+            #[cfg(feature = "spatial")]
             spatial,
+            #[cfg(feature = "fts")]
             fts,
+            #[cfg(feature = "fts")]
             fts_meta: None,
             sparse,
             flush_fts_outbound,

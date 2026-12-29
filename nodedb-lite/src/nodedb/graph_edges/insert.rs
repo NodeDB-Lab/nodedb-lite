@@ -3,23 +3,38 @@
 //! Prepare edge insert candidates before one owned durable source publication.
 
 use nodedb_types::document::Document;
+#[cfg(feature = "sql")]
 use nodedb_types::error::NodeDbResult;
-use nodedb_types::id::{EdgeId, NodeId};
+#[cfg(feature = "sql")]
+use nodedb_types::id::EdgeId;
+use nodedb_types::id::NodeId;
 
+#[cfg(feature = "sql")]
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
+#[cfg(feature = "sql")]
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "sql")]
 use crate::engine::graph::csr_unit::{CsrEdge, CsrPass};
+#[cfg(feature = "sql")]
 use crate::engine::graph::edge::{
     edge_crdt_collection, edge_crdt_fields, edge_history_value, edge_weight_of,
 };
+#[cfg(feature = "sql")]
 use crate::engine::graph::history::{self, EdgeValidTime};
+#[cfg(feature = "sql")]
 use crate::error::LiteError;
+#[cfg(feature = "sql")]
 use crate::nodedb::{LockExt, NodeDbLite};
+#[cfg(feature = "sql")]
 use crate::runtime::next_system_ordinal;
+#[cfg(feature = "sql")]
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "sql")]
 use super::check::checked_edge_id;
+#[cfg(feature = "sql")]
 use super::handles::EdgeUnitHandles;
+#[cfg(feature = "sql")]
 use super::pending::PendingPasses;
 
 /// One edge of an insert unit.
@@ -36,6 +51,7 @@ pub(crate) struct EdgeInsert<'a> {
     pub valid_until_ms: Option<i64>,
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Insert `edges` into `collection` as one unit. Returns each edge's id,
     /// in input order.
@@ -57,6 +73,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 ///
 /// A named valid time needs a bitemporal collection: Lite keeps valid time
 /// only in edge history, which a plain collection does not write.
+#[cfg(feature = "sql")]
 pub(crate) async fn insert_edges<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
     statement: &str,
@@ -74,6 +91,7 @@ pub(crate) async fn insert_edges<S: StorageEngine>(
     guard.finish(result)
 }
 
+#[cfg(feature = "sql")]
 async fn insert_edges_admitted<S: StorageEngine>(
     handles: EdgeUnitHandles<'_, S>,
     permit: &TextMutationPermit,
@@ -190,6 +208,7 @@ async fn insert_edges_admitted<S: StorageEngine>(
 
 /// Refuse a named valid time on a collection that keeps no edge history.
 /// Storing the edge without it would lose the valid time.
+#[cfg(feature = "sql")]
 pub(super) fn refuse_valid_time_without_history(
     statement: &str,
     collection: &str,

@@ -14,6 +14,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
 use crate::nodedb::NodeDbLite;
+#[cfg(feature = "sql")]
 use crate::query::crdt_ops::list;
 use crate::storage::engine::StorageEngine;
 
@@ -41,17 +42,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
         index: usize,
         fields: &Value,
     ) -> NodeDbResult<()> {
-        let obj = require_object_fields(fields)?;
-        list::handle_list_insert(
-            &self.query_engine,
-            collection,
-            document_id,
-            list_path,
-            index,
-            obj,
-        )
-        .await?;
-        Ok(())
+        #[cfg(feature = "sql")]
+        {
+            let obj = require_object_fields(fields)?;
+            list::handle_list_insert(
+                &self.query_engine,
+                collection,
+                document_id,
+                list_path,
+                index,
+                obj,
+            )
+            .await?;
+            Ok(())
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, document_id, list_path, index, fields);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     pub(super) async fn list_delete_impl(
@@ -61,15 +74,27 @@ impl<S: StorageEngine> NodeDbLite<S> {
         list_path: &str,
         index: usize,
     ) -> NodeDbResult<()> {
-        list::handle_list_delete(
-            &self.query_engine,
-            collection,
-            document_id,
-            list_path,
-            index,
-        )
-        .await?;
-        Ok(())
+        #[cfg(feature = "sql")]
+        {
+            list::handle_list_delete(
+                &self.query_engine,
+                collection,
+                document_id,
+                list_path,
+                index,
+            )
+            .await?;
+            Ok(())
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, document_id, list_path, index);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     pub(super) async fn list_move_impl(
@@ -80,16 +105,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
         from_index: usize,
         to_index: usize,
     ) -> NodeDbResult<()> {
-        list::handle_list_move(
-            &self.query_engine,
-            collection,
-            document_id,
-            list_path,
-            from_index,
-            to_index,
-        )
-        .await?;
-        Ok(())
+        #[cfg(feature = "sql")]
+        {
+            list::handle_list_move(
+                &self.query_engine,
+                collection,
+                document_id,
+                list_path,
+                from_index,
+                to_index,
+            )
+            .await?;
+            Ok(())
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, document_id, list_path, from_index, to_index);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 mod adapter;
 mod aggregate;
+#[cfg(feature = "array")]
 mod array;
 mod cte;
 pub(in crate::query) mod dml;
@@ -28,6 +29,7 @@ mod set_ops;
 mod side_catalog;
 pub(in crate::query) mod subquery_envelope;
 mod timeseries;
+#[cfg(feature = "vector")]
 mod vector_primary;
 mod window_keys;
 mod window_post;

@@ -68,6 +68,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 
     async fn classify_alter_target(&self, table_name: &str) -> Result<AlterTarget, LiteError> {
+        #[cfg(feature = "array")]
         if crate::engine::array::published::array_exists_for_read(&self.array_state, table_name)
             .await?
         {
@@ -151,6 +152,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         meta: Option<&CollectionMeta>,
         descriptor: Option<&CollectionDescriptor>,
     ) -> Result<Option<&'static str>, LiteError> {
+        #[cfg(feature = "columnar")]
         if let Some(profile) = self.columnar.profile(table_name)? {
             return Ok(Some(profile_engine_name(&profile)));
         }

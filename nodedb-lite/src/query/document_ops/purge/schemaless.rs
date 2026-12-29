@@ -2,6 +2,7 @@
 //! One storage commit that removes every trace of one schemaless document.
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
@@ -13,6 +14,7 @@ use crate::storage::engine::StorageEngine;
 use super::derived::PurgeDerived;
 use super::history::document_history_deletes;
 use super::outcome::PurgeOutcome;
+#[cfg(feature = "vector")]
 use super::vectors::stage_vector_purge;
 
 /// Purge document `id` of schemaless collection `collection` in one storage commit.
@@ -35,23 +37,31 @@ pub(crate) async fn purge_schemaless<S: StorageEngine>(
     id: &str,
     sync: bool,
 ) -> Result<PurgeOutcome, LiteError> {
+    #[cfg(feature = "vector")]
     let mut vectors = PreparedVectorGroup::begin(&engine.vector_state).await;
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     let document = {
         let mut crdt = engine.crdt.lock_or_recover();
         history.stage_purge(&mut crdt, collection, id, sync)?
     };
-    let ordinal = next_system_ordinal(permit.ordinal_admission());
-    let purged = stage_vector_purge(engine, &mut vectors, collection, id, ordinal).await?;
+    #[cfg(feature = "vector")]
+    let purged = {
+        let ordinal = next_system_ordinal(permit.ordinal_admission());
+        stage_vector_purge(engine, &mut vectors, collection, id, ordinal).await?
+    };
     let (history_writes, history_versions) =
         document_history_deletes(&*engine.storage, collection, id).await?;
+    #[cfg(feature = "spatial")]
     let spatial_sources =
         crate::engine::spatial::source::document_deletes(&*engine.storage, collection, id).await?;
+    #[cfg(not(feature = "spatial"))]
+    let spatial_sources = Vec::new();
     let (derived, derived_writes, counts) = PurgeDerived::prepare(
         engine,
         collection,
         id,
         true,
+        #[cfg(feature = "vector")]
         purged.configured,
         spatial_sources,
     )?;
@@ -63,6 +73,7 @@ pub(crate) async fn purge_schemaless<S: StorageEngine>(
         let request = super::outbound::OutboundPurge {
             collection,
             doc_id: id,
+            #[cfg(feature = "vector")]
             held: &purged.held,
             sync,
             text: counts.text,
@@ -75,11 +86,15 @@ pub(crate) async fn purge_schemaless<S: StorageEngine>(
         let _ = sync;
         0
     };
+    #[cfg(feature = "vector")]
+    let vector_indexes = u64::try_from(purged.held.len()).unwrap_or(u64::MAX);
+    #[cfg(not(feature = "vector"))]
+    let vector_indexes = 0;
     let outcome = PurgeOutcome {
         document,
         history_versions,
         index_entries: counts.index_entries,
-        vector_indexes: u64::try_from(purged.held.len()).unwrap_or(u64::MAX),
+        vector_indexes,
         sparse_indexes: counts.sparse_indexes,
         spatial_entries: counts.spatial_entries,
         text: counts.text,
@@ -87,12 +102,17 @@ pub(crate) async fn purge_schemaless<S: StorageEngine>(
         outbound_entries,
         compaction: crate::storage::engine::CompactionOutcome::default(),
     };
-    let (vector_writes, sources, lease) = vectors.into_parts();
-    source.writes.extend(vector_writes);
-    source.retained_guards.push(Box::new(lease));
-    source
-        .with_publication((sources, derived))
-        .execute()
-        .await?;
+    #[cfg(feature = "vector")]
+    {
+        let (vector_writes, sources, lease) = vectors.into_parts();
+        source.writes.extend(vector_writes);
+        source.retained_guards.push(Box::new(lease));
+        source
+            .with_publication((sources, derived))
+            .execute()
+            .await?;
+    }
+    #[cfg(not(feature = "vector"))]
+    source.with_publication(derived).execute().await?;
     Ok(outcome)
 }

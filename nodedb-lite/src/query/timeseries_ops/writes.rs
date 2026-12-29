@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use nodedb_types::columnar::{ColumnDef, ColumnType, ColumnarProfile};
+#[cfg(feature = "columnar")]
+use nodedb_types::columnar::ColumnarProfile;
+use nodedb_types::columnar::{ColumnDef, ColumnType};
 use nodedb_types::datetime::NdbDateTime;
 use nodedb_types::result::QueryResult;
 #[cfg(test)]
@@ -72,35 +74,38 @@ pub(crate) async fn ingest_with_options<S: StorageEngine>(
         &engine.fts_state.commits,
     )
     .await?;
-    let (columns, rows): (Vec<String>, Vec<Vec<Value>>) =
-        match engine.columnar.schema(collection)? {
-            Some(schema) => (
-                schema
-                    .columns
-                    .iter()
-                    .map(|column| column.name.clone())
-                    .collect(),
-                samples_to_rows(&samples, &schema.columns, time_key.as_deref())?,
-            ),
-            None => (
-                vec!["ts".into(), "value".into(), "metric".into(), "tags".into()],
-                samples
-                    .iter()
-                    .map(|(metric, tags, sample)| {
-                        vec![
-                            Value::Integer(sample.timestamp_ms),
-                            Value::Float(sample.value),
-                            Value::String(metric.clone()),
-                            Value::Object(
-                                tags.iter()
-                                    .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-                                    .collect(),
-                            ),
-                        ]
-                    })
-                    .collect(),
-            ),
-        };
+    #[cfg(feature = "columnar")]
+    let schema = engine.columnar.schema(collection)?;
+    #[cfg(not(feature = "columnar"))]
+    let schema: Option<nodedb_types::columnar::ColumnarSchema> = None;
+    let (columns, rows): (Vec<String>, Vec<Vec<Value>>) = match schema {
+        Some(schema) => (
+            schema
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            samples_to_rows(&samples, &schema.columns, time_key.as_deref())?,
+        ),
+        None => (
+            vec!["ts".into(), "value".into(), "metric".into(), "tags".into()],
+            samples
+                .iter()
+                .map(|(metric, tags, sample)| {
+                    vec![
+                        Value::Integer(sample.timestamp_ms),
+                        Value::Float(sample.value),
+                        Value::String(metric.clone()),
+                        Value::Object(
+                            tags.iter()
+                                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                                .collect(),
+                        ),
+                    ]
+                })
+                .collect(),
+        ),
+    };
     let images = rows
         .iter()
         .map(|row| Value::Object(columns.iter().cloned().zip(row.iter().cloned()).collect()))
@@ -163,10 +168,18 @@ pub fn declared_time_key<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
 ) -> Result<Option<String>, LiteError> {
-    Ok(match engine.columnar.profile(collection)? {
-        Some(ColumnarProfile::Timeseries { time_key, .. }) => Some(time_key),
-        Some(ColumnarProfile::Plain | ColumnarProfile::Spatial { .. }) | None => None,
-    })
+    #[cfg(feature = "columnar")]
+    {
+        Ok(match engine.columnar.profile(collection)? {
+            Some(ColumnarProfile::Timeseries { time_key, .. }) => Some(time_key),
+            Some(ColumnarProfile::Plain | ColumnarProfile::Spatial { .. }) | None => None,
+        })
+    }
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (engine, collection);
+        Ok(None)
+    }
 }
 
 /// Is `column` the time column of the row being ingested? Matches only the

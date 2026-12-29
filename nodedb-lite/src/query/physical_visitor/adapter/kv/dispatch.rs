@@ -6,8 +6,17 @@ use nodedb_types::RlsWriteCheck;
 
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "columnar")]
 use crate::query::system_cut::kv_read_cut;
 use crate::storage::engine::StorageEngine;
+
+#[cfg(not(feature = "columnar"))]
+fn kv_read_cut(
+    _collection: &str,
+    _system_time: nodedb_types::SystemTimeScope,
+) -> Result<(), LiteError> {
+    Ok(())
+}
 
 use super::super::LitePhysicalFut;
 use super::super::policy::deny_policy;

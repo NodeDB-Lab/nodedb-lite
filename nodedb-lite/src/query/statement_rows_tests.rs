@@ -137,10 +137,20 @@ async fn indexed_document_definition_materializes_public_payload_fields() {
     ] {
         let range = SqlPlan::RangeScan(nodedb_sql::types::RangeScanPlan {
             collection: "indexed_docs".into(),
+            alias: None,
+            engine: nodedb_sql::types::EngineType::DocumentSchemaless,
             field: "id".into(),
             lower: None,
+            lower_inclusive: true,
             upper: None,
-            limit: 10,
+            upper_inclusive: false,
+            ascending: true,
+            filters: Vec::new(),
+            sort_keys: Vec::new(),
+            limit: Some(10),
+            offset: 0,
+            case_insensitive: false,
+            temporal: nodedb_sql::temporal::TemporalScope::default(),
             projection,
         });
         let result = engine

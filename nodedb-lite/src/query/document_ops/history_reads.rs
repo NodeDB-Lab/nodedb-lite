@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "columnar")]
 use nodedb_columnar::VersionCut;
 use nodedb_query::scan_filter::ScanFilter;
 use nodedb_types::columnar::schema::{TS_SYSTEM, TS_VALID_FROM, TS_VALID_UNTIL};
@@ -23,12 +24,14 @@ use crate::engine::document::history::value::{DecodedVersion, VersionTag, decode
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::query_ops::joins::common::decode_filters;
+#[cfg(feature = "columnar")]
 use crate::query::system_cut::read_cut;
 use crate::storage::engine::StorageEngine;
 
 use super::reads;
 
 /// The history versions a document read selects.
+#[cfg(feature = "columnar")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HistoryCut {
     /// `Current` selects the newest version of each document.
@@ -36,6 +39,11 @@ pub(crate) struct HistoryCut {
     /// The `FOR VALID_TIME CONTAINS` instant. `None` applies no filter.
     pub valid_at_ms: Option<i64>,
 }
+
+/// Uninhabited placeholder when the `columnar` feature is disabled.
+#[cfg(not(feature = "columnar"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryCut {}
 
 /// The history read a document read at `scope` needs, per [`read_cut`].
 ///
@@ -48,24 +56,38 @@ pub(crate) async fn history_cut<S: StorageEngine>(
     scope: SystemTimeScope,
     valid_at_ms: Option<i64>,
 ) -> Result<Option<HistoryCut>, LiteError> {
-    let strict = engine.strict.schema(collection);
-    let bitemporal = match &strict {
-        Some(schema) => schema.bitemporal,
-        None => is_bitemporal(&*engine.storage, collection).await?,
-    };
-    let cut = read_cut("document", collection, scope, bitemporal)?;
-    if cut == VersionCut::Current && valid_at_ms.is_none() {
-        return Ok(None);
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (engine, collection);
+        if scope == SystemTimeScope::Current && valid_at_ms.is_none() {
+            return Ok(None);
+        }
+        Err(LiteError::EngineNotCompiled {
+            engine: "bitemporal history reads",
+            feature: "columnar",
+        })
     }
-    if !bitemporal {
-        return Err(LiteError::Unsupported {
-            detail: format!(
-                "FOR VALID_TIME on document collection '{collection}': the collection is \
-                 not bitemporal, so Lite keeps no valid time for it"
-            ),
-        });
+    #[cfg(feature = "columnar")]
+    {
+        let strict = engine.strict.schema(collection);
+        let bitemporal = match &strict {
+            Some(schema) => schema.bitemporal,
+            None => is_bitemporal(&*engine.storage, collection).await?,
+        };
+        let cut = read_cut("document", collection, scope, bitemporal)?;
+        if cut == VersionCut::Current && valid_at_ms.is_none() {
+            return Ok(None);
+        }
+        if !bitemporal {
+            return Err(LiteError::Unsupported {
+                detail: format!(
+                    "FOR VALID_TIME on document collection '{collection}': the collection is \
+                     not bitemporal, so Lite keeps no valid time for it"
+                ),
+            });
+        }
+        Ok(Some(HistoryCut { cut, valid_at_ms }))
     }
-    Ok(Some(HistoryCut { cut, valid_at_ms }))
 }
 
 /// Scan `collection` at `scope`, keep the rows `filters` match, then apply
@@ -92,6 +114,7 @@ pub(crate) async fn scan_at<S: StorageEngine>(
     let result = match (history, filters.is_empty() && rls.is_empty()) {
         (None, true) => return reads::scan(engine, collection, limit, offset).await,
         (None, false) => reads::scan(engine, collection, usize::MAX, 0).await?,
+        #[cfg(feature = "columnar")]
         (Some(cut), _) => match engine.strict.schema(collection) {
             Some(schema) => QueryResult {
                 columns: schema.columns.iter().map(|c| c.name.clone()).collect(),
@@ -112,6 +135,8 @@ pub(crate) async fn scan_at<S: StorageEngine>(
                 )?
             }
         },
+        #[cfg(not(feature = "columnar"))]
+        (Some(cut), _) => match cut {},
     };
     let QueryResult { columns, rows, .. } = result;
     let mut kept = Vec::new();
@@ -175,46 +200,51 @@ pub(crate) async fn point_get_at<S: StorageEngine>(
     let Some(cut) = history_cut(engine, collection, scope, valid_at_ms).await? else {
         return reads::point_get(engine, collection, document_id).await;
     };
-    let ordinal = match cut.cut {
-        VersionCut::Current => i64::MAX,
-        VersionCut::At(ordinal) => ordinal,
-        VersionCut::All => {
-            return Err(LiteError::Unsupported {
-                detail: format!(
-                    "point get of '{document_id}' in '{collection}' at every system-time \
-                     version: a point get reads one version"
-                ),
+    #[cfg(not(feature = "columnar"))]
+    match cut {}
+    #[cfg(feature = "columnar")]
+    {
+        let ordinal = match cut.cut {
+            VersionCut::Current => i64::MAX,
+            VersionCut::At(ordinal) => ordinal,
+            VersionCut::All => {
+                return Err(LiteError::Unsupported {
+                    detail: format!(
+                        "point get of '{document_id}' in '{collection}' at every system-time \
+                         version: a point get reads one version"
+                    ),
+                });
+            }
+        };
+        if let Some(schema) = engine.strict.schema(collection) {
+            let pk = Value::String(document_id.to_string());
+            let row = engine
+                .strict
+                .get_at(collection, &pk, ordinal, cut.valid_at_ms)
+                .await?;
+            return Ok(QueryResult {
+                columns: schema.columns.iter().map(|c| c.name.clone()).collect(),
+                rows: row.into_iter().collect(),
+                rows_affected: 0,
+                command: None,
             });
         }
-    };
-    if let Some(schema) = engine.strict.schema(collection) {
-        let pk = Value::String(document_id.to_string());
-        let row = engine
-            .strict
-            .get_at(collection, &pk, ordinal, cut.valid_at_ms)
-            .await?;
-        return Ok(QueryResult {
-            columns: schema.columns.iter().map(|c| c.name.clone()).collect(),
-            rows: row.into_iter().collect(),
-            rows_affected: 0,
-            command: None,
-        });
+        let identity_col =
+            crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
+        let version = versioned_get_as_of(
+            &*engine.storage,
+            collection,
+            document_id,
+            ordinal,
+            cut.valid_at_ms,
+        )
+        .await?;
+        let rows = match version {
+            Some(v) => vec![(document_id.to_owned(), body_object(collection, &v.body)?)],
+            None => Vec::new(),
+        };
+        data_result(rows, &identity_col)
     }
-    let identity_col =
-        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
-    let version = versioned_get_as_of(
-        &*engine.storage,
-        collection,
-        document_id,
-        ordinal,
-        cut.valid_at_ms,
-    )
-    .await?;
-    let rows = match version {
-        Some(v) => vec![(document_id.to_owned(), body_object(collection, &v.body)?)],
-        None => Vec::new(),
-    };
-    data_result(rows, &identity_col)
 }
 
 /// The documents of `collection` the history cut `cut` selects.
@@ -231,19 +261,27 @@ pub(crate) async fn history_rows<S: StorageEngine>(
     collection: &str,
     cut: HistoryCut,
 ) -> Result<Vec<DocRow>, LiteError> {
-    let prefix = coll_prefix(collection);
-    let entries = storage
-        .scan_prefix(Namespace::DocumentHistory, &prefix)
-        .await?;
-    let mut versions = Vec::with_capacity(entries.len());
-    for (key, value) in &entries {
-        let (_, id, system_from) = decode_versioned_key(key)?;
-        versions.push((id, system_from, decode_value(value)?));
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (storage, collection);
+        match cut {}
     }
-    match cut.cut {
-        VersionCut::Current => visible_at(collection, versions, i64::MAX, cut.valid_at_ms),
-        VersionCut::At(ordinal) => visible_at(collection, versions, ordinal, cut.valid_at_ms),
-        VersionCut::All => every_version(collection, versions, cut.valid_at_ms),
+    #[cfg(feature = "columnar")]
+    {
+        let prefix = coll_prefix(collection);
+        let entries = storage
+            .scan_prefix(Namespace::DocumentHistory, &prefix)
+            .await?;
+        let mut versions = Vec::with_capacity(entries.len());
+        for (key, value) in &entries {
+            let (_, id, system_from) = decode_versioned_key(key)?;
+            versions.push((id, system_from, decode_value(value)?));
+        }
+        match cut.cut {
+            VersionCut::Current => visible_at(collection, versions, i64::MAX, cut.valid_at_ms),
+            VersionCut::At(ordinal) => visible_at(collection, versions, ordinal, cut.valid_at_ms),
+            VersionCut::All => every_version(collection, versions, cut.valid_at_ms),
+        }
     }
 }
 
@@ -256,20 +294,28 @@ pub(crate) async fn documents_at<S: StorageEngine>(
     collection: &str,
     cut: HistoryCut,
 ) -> Result<Vec<DocRow>, LiteError> {
-    let Some(schema) = engine.strict.schema(collection) else {
-        return history_rows(&*engine.storage, collection, cut).await;
-    };
-    let rows = engine
-        .strict
-        .rows_at(collection, cut.cut, cut.valid_at_ms)
-        .await?;
-    let mut documents = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id = engine.strict.storage_id_for_row(collection, &row)?;
-        let fields = schema.columns.iter().map(|c| c.name.clone()).zip(row);
-        documents.push((id, fields.collect()));
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (engine, collection);
+        match cut {}
     }
-    Ok(documents)
+    #[cfg(feature = "columnar")]
+    {
+        let Some(schema) = engine.strict.schema(collection) else {
+            return history_rows(&*engine.storage, collection, cut).await;
+        };
+        let rows = engine
+            .strict
+            .rows_at(collection, cut.cut, cut.valid_at_ms)
+            .await?;
+        let mut documents = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = engine.strict.storage_id_for_row(collection, &row)?;
+            let fields = schema.columns.iter().map(|c| c.name.clone()).zip(row);
+            documents.push((id, fields.collect()));
+        }
+        Ok(documents)
+    }
 }
 
 /// One stored version: document id, system-time ordinal, decoded value.

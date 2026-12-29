@@ -11,6 +11,7 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
         use nodedb_types::error::{ErrorCode, NodeDbError};
         match e {
             // The same public errors Origin builds for the same faults.
+            #[cfg(feature = "sql")]
             LiteError::CounterFault { collection, fault } => {
                 NodeDbError::kv_counter_fault(collection, fault, fault.is_out_of_range())
             }
@@ -131,6 +132,9 @@ impl From<LiteError> for nodedb_types::error::NodeDbError {
             // feature-not-supported refusal carries.
             LiteError::Unsupported { detail } => {
                 NodeDbError::from_wire(ErrorCode::SQL_NOT_ENABLED, detail)
+            }
+            e @ LiteError::EngineNotCompiled { .. } => {
+                NodeDbError::from_wire(ErrorCode::SQL_NOT_ENABLED, e.to_string())
             }
             LiteError::AlreadyExists { detail } => {
                 NodeDbError::from_wire(ErrorCode::ALREADY_EXISTS, detail)

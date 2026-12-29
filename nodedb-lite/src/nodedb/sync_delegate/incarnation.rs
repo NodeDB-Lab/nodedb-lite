@@ -16,9 +16,11 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::hlc::Hlc;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "graph")]
 use crate::engine::graph::label_clear::ClearLabels;
 use crate::nodedb::core::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
+#[cfg(all(feature = "sql", feature = "fts"))]
 use crate::query::text_index::PreparedTextPublication;
 use crate::storage::engine::StorageEngine;
 use crate::storage::snapshot::StructuralEpochBump;
@@ -142,6 +144,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub(crate) async fn drop_collection_sync_state(&self, collection: &str) -> NodeDbResult<usize> {
         let _flush_guard = self.flush_lock.lock().await;
         let guard = self.fts_state.admit_mutation().await?;
+        #[cfg(all(feature = "sql", feature = "graph"))]
         let _edge_guard = match collection.strip_prefix("__edges__") {
             Some(graph) => Some(self.query_engine.edge_write_gates.lock(graph).await),
             None => None,
@@ -152,65 +155,77 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .lock_or_recover()
                 .forget_collection(collection)
                 .map_err(NodeDbError::from)?;
+            #[cfg(feature = "graph")]
             self.refresh_remote_edge_index(collection)?;
+            #[cfg(feature = "graph")]
             if let Some(graph) = collection.strip_prefix("__edges__") {
                 self.drop_node_labels(guard.permit(), graph).await?;
             }
             // The forgotten rows store no document version, so their text keeps no history.
-            let stamp = crate::engine::fts::manager::TextStamp::transient(
-                crate::runtime::next_system_ordinal(guard.ordinal_admission()),
-            );
-            let logical = collection.strip_prefix("__edges__").unwrap_or(collection);
-            let rows: Vec<(&str, Option<nodedb_types::Value>)> = forgotten
-                .doc_ids
-                .iter()
-                .map(|id| (id.as_str(), None))
-                .collect();
-            let (writes, text_pub) = if rows.is_empty()
-                || crate::nodedb::collection::is_reserved_collection(collection)
+            #[cfg(feature = "fts")]
             {
-                (Vec::new(), None)
-            } else {
-                let (prepared, _) = self
-                    .fts_state
-                    .manager
-                    .lock_or_recover()
-                    .prepare_collection_documents_degradable(collection, &rows, stamp)
-                    .map_err(NodeDbError::from)?;
-                (
-                    vec![
-                        crate::engine::fts::checkpoint::checkpoint_incomplete_op()
-                            .map_err(NodeDbError::from)?,
-                    ],
-                    Some(PreparedTextPublication::new(
-                        Arc::clone(&self.fts_state),
-                        prepared,
-                    )),
-                )
-            };
-            OwnedPreparedSource {
-                storage: Arc::clone(&self.storage),
-                registry: Arc::clone(&self.fts_state.commits),
-                writes,
-                publication: (
-                    text_pub,
-                    StructuralEpochBump::new(&self.fts_state.commits.snapshots, logical),
-                ),
-                #[cfg(not(target_arch = "wasm32"))]
-                queues: Vec::new(),
-                guards: Vec::new(),
-            }
-            .execute_admitted(guard.permit())
-            .await?;
-            {
-                let mut manager = self.fts_state.manager.lock_or_recover();
-                if manager.is_suspended(collection) {
-                    manager
-                        .drop_collection(collection)
-                        .map_err(NodeDbError::from)?;
-                    manager
-                        .ensure_declaration_indices()
-                        .map_err(NodeDbError::from)?;
+                let stamp = crate::engine::fts::manager::TextStamp::transient(
+                    crate::runtime::next_system_ordinal(guard.ordinal_admission()),
+                );
+                let logical = collection.strip_prefix("__edges__").unwrap_or(collection);
+                let rows: Vec<(&str, Option<nodedb_types::Value>)> = forgotten
+                    .doc_ids
+                    .iter()
+                    .map(|id| (id.as_str(), None))
+                    .collect();
+                let (writes, text_pub) = if rows.is_empty()
+                    || crate::nodedb::collection::is_reserved_collection(collection)
+                {
+                    (Vec::new(), None)
+                } else {
+                    #[cfg(feature = "sql")]
+                    {
+                        let (prepared, _) = self
+                            .fts_state
+                            .manager
+                            .lock_or_recover()
+                            .prepare_collection_documents_degradable(collection, &rows, stamp)
+                            .map_err(NodeDbError::from)?;
+                        (
+                            vec![
+                                crate::engine::fts::checkpoint::checkpoint_incomplete_op()
+                                    .map_err(NodeDbError::from)?,
+                            ],
+                            Some(PreparedTextPublication::new(
+                                Arc::clone(&self.fts_state),
+                                prepared,
+                            )),
+                        )
+                    }
+                    #[cfg(not(feature = "sql"))]
+                    {
+                        (Vec::new(), None::<()>)
+                    }
+                };
+                OwnedPreparedSource {
+                    storage: Arc::clone(&self.storage),
+                    registry: Arc::clone(&self.fts_state.commits),
+                    writes,
+                    publication: (
+                        text_pub,
+                        StructuralEpochBump::new(&self.fts_state.commits.snapshots, logical),
+                    ),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    queues: Vec::new(),
+                    guards: Vec::new(),
+                }
+                .execute_admitted(guard.permit())
+                .await?;
+                {
+                    let mut manager = self.fts_state.manager.lock_or_recover();
+                    if manager.is_suspended(collection) {
+                        manager
+                            .drop_collection(collection)
+                            .map_err(NodeDbError::from)?;
+                        manager
+                            .ensure_declaration_indices()
+                            .map_err(NodeDbError::from)?;
+                    }
                 }
             }
             self.flush_admitted(guard.permit()).await?;
@@ -224,6 +239,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// in one batch, then its live labels once that batch commits. The
     /// caller holds `permit`, its source admission, and the edge gate of
     /// `graph`. The commit task holds the admission until the batch resolves.
+    #[cfg(feature = "graph")]
     async fn drop_node_labels(&self, permit: &TextMutationPermit, graph: &str) -> NodeDbResult<()> {
         let writes =
             crate::engine::graph::label_clear::collection_deletes(self.storage.as_ref(), graph)

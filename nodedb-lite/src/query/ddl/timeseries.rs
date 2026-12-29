@@ -85,9 +85,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             interval: interval.clone(),
         };
 
+        #[cfg(feature = "columnar")]
         self.columnar
             .create_collection(&name, schema, profile, bitemporal)
             .await?;
+        #[cfg(not(feature = "columnar"))]
+        {
+            let _ = (schema, profile);
+            return Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
+            });
+        }
 
         self.register_columnar_collection(&name);
 

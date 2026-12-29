@@ -4,6 +4,7 @@
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
+#[cfg(feature = "graph")]
 use crate::engine::graph::history as graph_history;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -21,19 +22,30 @@ pub async fn handle_temporal_purge_edge_store<S: StorageEngine>(
     collection: &str,
     cutoff_system_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let rows_affected = graph_history::purge_edge_history_before(
-        engine.storage.as_ref(),
-        collection,
-        ms_to_ordinal_floor(cutoff_system_ms),
-    )
-    .await?;
+    #[cfg(feature = "graph")]
+    {
+        let rows_affected = graph_history::purge_edge_history_before(
+            engine.storage.as_ref(),
+            collection,
+            ms_to_ordinal_floor(cutoff_system_ms),
+        )
+        .await?;
 
-    Ok(QueryResult {
-        columns: vec!["rows_affected".into()],
-        rows: vec![vec![Value::Integer(rows_affected as i64)]],
-        rows_affected,
-        command: None,
-    })
+        Ok(QueryResult {
+            columns: vec!["rows_affected".into()],
+            rows: vec![vec![Value::Integer(rows_affected as i64)]],
+            rows_affected,
+            command: None,
+        })
+    }
+    #[cfg(not(feature = "graph"))]
+    {
+        let _ = (engine, collection, cutoff_system_ms);
+        Err(LiteError::EngineNotCompiled {
+            engine: "graph",
+            feature: "graph",
+        })
+    }
 }
 
 /// `TemporalPurgeDocumentStrict` — purge superseded strict-document versions
@@ -88,21 +100,32 @@ pub(crate) async fn purge_columnar_admitted<S: StorageEngine>(
     collection: &str,
     cutoff_system_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let rows_affected = engine
-        .columnar
-        .purge_bitemporal_before_admitted(
-            collection,
-            nodedb_types::ms_to_ordinal_upper(cutoff_system_ms),
-            permit,
-        )
-        .await?;
+    #[cfg(feature = "columnar")]
+    {
+        let rows_affected = engine
+            .columnar
+            .purge_bitemporal_before_admitted(
+                collection,
+                nodedb_types::ms_to_ordinal_upper(cutoff_system_ms),
+                permit,
+            )
+            .await?;
 
-    Ok(QueryResult {
-        columns: vec!["rows_affected".into()],
-        rows: vec![vec![Value::Integer(rows_affected as i64)]],
-        rows_affected,
-        command: None,
-    })
+        Ok(QueryResult {
+            columns: vec!["rows_affected".into()],
+            rows: vec![vec![Value::Integer(rows_affected as i64)]],
+            rows_affected,
+            command: None,
+        })
+    }
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (engine, permit, collection, cutoff_system_ms);
+        Err(LiteError::EngineNotCompiled {
+            engine: "columnar",
+            feature: "columnar",
+        })
+    }
 }
 
 /// The first system-time ordinal of millisecond `ms`. A version that ended
@@ -171,15 +194,26 @@ pub async fn handle_temporal_purge_array<S: StorageEngine>(
     array_id: &str,
     cutoff_system_ms: i64,
 ) -> Result<QueryResult, LiteError> {
-    let retain_ms = (crate::runtime::now_millis_i64() - cutoff_system_ms).max(0);
-    crate::engine::array::ops::compact::compact(
-        &engine.array_state,
-        &engine.storage,
-        array_id,
-        Some(retain_ms),
-        Some(&engine.fts_state.commits.snapshots),
-    )
-    .await
+    #[cfg(feature = "array")]
+    {
+        let retain_ms = (crate::runtime::now_millis_i64() - cutoff_system_ms).max(0);
+        crate::engine::array::ops::compact::compact(
+            &engine.array_state,
+            &engine.storage,
+            array_id,
+            Some(retain_ms),
+            Some(&engine.fts_state.commits.snapshots),
+        )
+        .await
+    }
+    #[cfg(not(feature = "array"))]
+    {
+        let _ = (engine, array_id, cutoff_system_ms);
+        Err(LiteError::EngineNotCompiled {
+            engine: "array",
+            feature: "array",
+        })
+    }
 }
 
 /// `EnforceTimeseriesRetention` — drop the partitions of `collection` older

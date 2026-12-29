@@ -10,11 +10,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "array")]
 use nodedb_array::schema::ArraySchema;
 use nodedb_crs::{CrsContext, CustomCrsSet};
 use nodedb_sql::catalog::ArrayCatalogView;
 use nodedb_sql::types::*;
 
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::ColumnarEngine;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::strict::StrictEngine;
@@ -26,12 +28,14 @@ use crate::sequence::LiteSequenceRegistry;
 use crate::storage::engine::StorageEngine;
 use crate::storage::pinned_read::SharedPin;
 
+#[cfg(feature = "array")]
 use super::catalog_array::array_catalog_view;
 
 /// Catalog adapter for Lite that resolves collections from local engines.
 pub struct LiteCatalog<S: StorageEngine> {
     pub(super) crdt: Arc<Mutex<CrdtEngine>>,
     pub(super) strict: Arc<StrictEngine<S>>,
+    #[cfg(feature = "columnar")]
     pub(super) columnar: Arc<ColumnarEngine<S>>,
     /// Snapshot of persisted collection metadata, keyed by name. Loaded by the
     /// query engine (async) before planning, so `get_collection` can surface
@@ -41,6 +45,7 @@ pub struct LiteCatalog<S: StorageEngine> {
     /// snapshotted before planning. The array DML and `ALTER ARRAY`
     /// planners check a statement against them. The planner refuses
     /// table-shaped statements such as `TRUNCATE` on an array by name.
+    #[cfg(feature = "array")]
     arrays: HashMap<String, ArraySchema>,
     /// Secondary indexes the planner may rewrite equality lookups onto.
     indexes: Option<Arc<IndexCatalog>>,
@@ -65,14 +70,16 @@ impl<S: StorageEngine> LiteCatalog<S> {
     pub fn new(
         crdt: Arc<Mutex<CrdtEngine>>,
         strict: Arc<StrictEngine<S>>,
-        columnar: Arc<ColumnarEngine<S>>,
+        #[cfg(feature = "columnar")] columnar: Arc<ColumnarEngine<S>>,
         metas: HashMap<String, CollectionMeta>,
     ) -> Self {
         Self {
             crdt,
             strict,
+            #[cfg(feature = "columnar")]
             columnar,
             metas,
+            #[cfg(feature = "array")]
             arrays: HashMap::new(),
             indexes: None,
             crs: Arc::new(CustomCrsSet::new()),
@@ -160,6 +167,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
     }
 
     /// Register the array schemas the planner can see, keyed by name.
+    #[cfg(feature = "array")]
     pub fn with_arrays(mut self, arrays: HashMap<String, ArraySchema>) -> Self {
         self.arrays = arrays;
         self
@@ -175,14 +183,28 @@ impl<S: StorageEngine> SqlCatalog for LiteCatalog<S> {
         if self.touch_relation(name).is_err() {
             return false;
         }
-        self.arrays.contains_key(name)
+        #[cfg(feature = "array")]
+        {
+            self.arrays.contains_key(name)
+        }
+        #[cfg(not(feature = "array"))]
+        {
+            false
+        }
     }
 
     fn lookup_array(&self, name: &str) -> Option<ArrayCatalogView> {
         if self.touch_relation(name).is_err() {
             return None;
         }
-        self.arrays.get(name).map(array_catalog_view)
+        #[cfg(feature = "array")]
+        {
+            self.arrays.get(name).map(array_catalog_view)
+        }
+        #[cfg(not(feature = "array"))]
+        {
+            None
+        }
     }
 
     fn get_collection(

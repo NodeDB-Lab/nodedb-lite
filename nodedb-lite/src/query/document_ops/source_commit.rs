@@ -2,30 +2,47 @@
 
 //! Owned durable source publication, independent of caller cancellation.
 
+#[cfg(feature = "sql")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "sql")]
 use nodedb_mem::ScopedMemory;
+#[cfg(feature = "sql")]
 use nodedb_types::Namespace;
+#[cfg(feature = "sql")]
 use tokio::sync::OwnedRwLockReadGuard;
 
+#[cfg(feature = "sql")]
 use crate::engine::crdt::CrdtEngine;
+#[cfg(feature = "sql")]
 use crate::engine::crdt::engine::{BoundPreparedCrdtCommit, PreparedCrdtCommit};
+#[cfg(feature = "sql")]
 use crate::engine::fts::FtsState;
+#[cfg(feature = "sql")]
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(all(feature = "sql", feature = "graph"))]
 use crate::engine::graph::checkpoint::is_edge_collection;
+#[cfg(feature = "sql")]
 use crate::error::LiteError;
+#[cfg(feature = "sql")]
 use crate::nodedb::LockExt;
+#[cfg(feature = "sql")]
 use crate::query::text_index::PreparedDerivedPublication;
+#[cfg(feature = "sql")]
 use crate::storage::engine::{StorageEngine, WriteOp};
+#[cfg(feature = "sql")]
 use crate::storage::source_commit::{AnyPublication, PreparedSourcePublication};
+#[cfg(feature = "sql")]
 use crate::storage::source_receipt::{SourceOutcome, SourceReceipt};
 
 #[path = "source_commit_hook.rs"]
 mod hook;
 pub(crate) use hook::{SourceCommitFinalizer, expose_at_empty_commit};
+#[cfg(feature = "sql")]
 use hook::{SourceHook, SourceHookParts};
 
 /// Every payload and lock needed from storage handoff through publication.
+#[cfg(feature = "sql")]
 pub(crate) struct OwnedSourceCommit<S: StorageEngine, P: PreparedSourcePublication = ()> {
     pub(crate) storage: Arc<S>,
     pub(crate) publication: Option<P>,
@@ -46,6 +63,7 @@ pub(crate) struct OwnedSourceCommit<S: StorageEngine, P: PreparedSourcePublicati
     pub(crate) finalizer: Option<Box<dyn SourceCommitFinalizer>>,
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine> OwnedSourceCommit<S> {
     /// Attach another prepared source to the same receipt and publication lifetime.
     pub(crate) fn with_publication<P: PreparedSourcePublication>(
@@ -80,6 +98,7 @@ impl<S: StorageEngine> OwnedSourceCommit<S> {
     }
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine> OwnedSourceCommit<S, Vec<AnyPublication>> {
     /// Fold a prepared source with a publication of any type into this commit.
     ///
@@ -98,6 +117,7 @@ impl<S: StorageEngine> OwnedSourceCommit<S, Vec<AnyPublication>> {
     }
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
     /// Resolve `next` with this commit's batch, after any finalizer it holds.
     pub(crate) fn chain_finalizer(&mut self, next: Box<dyn SourceCommitFinalizer>) {
@@ -147,6 +167,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
     }
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
     /// Hand off only after all fallible preparation finishes.
     pub(crate) async fn execute(mut self) -> Result<(), LiteError> {
@@ -155,6 +176,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
             Err(error) => return Err(self.abort(error)),
         };
         let candidates = std::mem::take(&mut self.units);
+        #[cfg(feature = "graph")]
         let edge_units = candidates
             .iter()
             .any(|candidate| is_edge_collection(candidate.unit().collection()));
@@ -214,14 +236,17 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
             Err(error) => return Err(self.abort(error)),
         };
         // A batch that persists edge rows leaves the stored CSR checkpoints behind them.
-        let edge_prerequisites = captured.as_ref().is_some_and(|(durability, _)| {
-            let mut names = durability.prerequisite_collections().iter();
-            names.any(|name| is_edge_collection(name))
-        });
-        if edge_units || edge_prerequisites {
-            match crate::engine::graph::checkpoint::incomplete_op() {
-                Ok(op) => self.writes.push(op),
-                Err(error) => return Err(self.abort(error)),
+        #[cfg(feature = "graph")]
+        {
+            let edge_prerequisites = captured.as_ref().is_some_and(|(durability, _)| {
+                let mut names = durability.prerequisite_collections().iter();
+                names.any(|name| is_edge_collection(name))
+            });
+            if edge_units || edge_prerequisites {
+                match crate::engine::graph::checkpoint::incomplete_op() {
+                    Ok(op) => self.writes.push(op),
+                    Err(error) => return Err(self.abort(error)),
+                }
             }
         }
         // Candidates replace their live collections. Shared prerequisites exclude every candidate.
@@ -233,7 +258,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
         for derived in &mut self.derived {
             self.writes.extend(derived.take_writes());
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
         let mut outbound = {
             let contributions = self
                 .derived
@@ -245,7 +270,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
                 Err(error) => return Err(self.abort(error)),
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
         if let Some(participant) = &mut outbound {
             self.writes.extend(participant.take_writes());
         }
@@ -265,7 +290,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
             for queue in &mut self.native_queues {
                 queue.before_io();
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
             if let Some(participant) = &mut outbound {
                 participant.before_io();
             }
@@ -288,14 +313,14 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
                     for queue in self.native_queues.drain(..) {
                         queue.publish();
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
                     if let Some(participant) = outbound.take() {
                         participant.publish();
                     }
                     Ok(())
                 }
                 SourceOutcome::Absent(error) => {
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
                     if let Some(participant) = outbound.take() {
                         participant.abort();
                     }
@@ -308,7 +333,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
                     for queue in &mut self.native_queues {
                         queue.fence_unknown();
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
                     if let Some(participant) = &mut outbound {
                         participant.fence_unknown();
                     }
@@ -322,7 +347,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
                     if let Some(finalizer) = hook.finalizer.take() {
                         finalizer.abandon();
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
                     if let Some(participant) = outbound.take() {
                         participant.abandon();
                     }
@@ -363,6 +388,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> OwnedSourceCommit<S, P> {
 }
 
 /// Commit the native columnar candidate and its exact derived effects through one receipt.
+#[cfg(all(feature = "sql", feature = "columnar"))]
 pub(crate) async fn commit_prepared_columnar<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
     permit: &TextMutationPermit,
@@ -389,6 +415,7 @@ pub(crate) async fn commit_prepared_columnar<S: StorageEngine>(
 ///
 /// `guards` hold until publication. A transaction block passes none, since
 /// it holds the DDL guard from its first write to its end.
+#[cfg(all(feature = "sql", feature = "columnar"))]
 pub(crate) async fn prepare_columnar_commit<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
     permit: &TextMutationPermit,

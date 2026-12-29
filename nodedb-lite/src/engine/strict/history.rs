@@ -20,6 +20,7 @@
 //! `system_to` is below the ordinal `horizon`. A birth record of a current
 //! row is never deleted by purge.
 
+#[cfg(feature = "columnar")]
 use nodedb_columnar::VersionCut;
 use nodedb_types::Namespace;
 use nodedb_types::value::Value;
@@ -117,6 +118,7 @@ impl<S: StorageEngine> StrictEngine<S> {
     /// answers every version, ascending by system time, ties by primary key.
     /// With `valid_at_ms`, only a version whose valid interval holds that
     /// instant passes.
+    #[cfg(feature = "columnar")]
     pub async fn rows_at(
         &self,
         collection: &str,

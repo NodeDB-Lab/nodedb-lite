@@ -4,10 +4,13 @@
 
 use nodedb_types::value::Value;
 
+#[cfg(feature = "sql")]
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "sql")]
 use crate::storage::engine::StorageEngine;
 
 /// Check whether the strict engine has a schema for this collection.
+#[cfg(feature = "sql")]
 pub(crate) fn is_strict<S: StorageEngine>(engine: &LiteQueryEngine<S>, collection: &str) -> bool {
     engine.strict.schema(collection).is_some()
 }

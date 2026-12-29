@@ -16,8 +16,18 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "array")]
+use super::array;
+#[cfg(feature = "columnar")]
+use super::columnar;
+#[cfg(feature = "graph")]
+use super::graph;
 use super::read_visibility::read_operation;
-use super::{array, columnar, crdt, document, graph, kv, meta, query, spatial, timeseries};
+#[cfg(feature = "spatial")]
+use super::spatial;
+use super::timeseries;
+use super::{crdt, document};
+use super::{kv, meta, query};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type LitePhysicalFut<'a> =
@@ -48,51 +58,86 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     fn vector(&mut self, op: &VectorOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         self.engine.fts_state.commits.check_readable()?;
 
-        read_operation(
-            self.engine,
-            matches!(
-                op,
-                VectorOp::Search { .. }
-                    | VectorOp::MultiSearch { .. }
-                    | VectorOp::SparseSearch { .. }
-                    | VectorOp::MultiVectorScoreSearch { .. }
-                    | VectorOp::QueryStats { .. }
-            ),
-            || match self.permit {
-                Some(permit) => super::super::vector_op::execute_vector_op_admitted(
-                    self.engine,
-                    Some(permit),
+        #[cfg(feature = "vector")]
+        {
+            read_operation(
+                self.engine,
+                matches!(
                     op,
+                    VectorOp::Search { .. }
+                        | VectorOp::MultiSearch { .. }
+                        | VectorOp::SparseSearch { .. }
+                        | VectorOp::MultiVectorScoreSearch { .. }
+                        | VectorOp::QueryStats { .. }
                 ),
-                None => super::super::vector_op::execute_vector_op(self.engine, op),
-            },
-        )
+                || match self.permit {
+                    Some(permit) => super::super::vector_op::execute_vector_op_admitted(
+                        self.engine,
+                        Some(permit),
+                        op,
+                    ),
+                    None => super::super::vector_op::execute_vector_op(self.engine, op),
+                },
+            )
+        }
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = op;
+            Err(LiteError::EngineNotCompiled {
+                engine: "vector",
+                feature: "vector",
+            })
+        }
     }
 
     fn array(&mut self, op: &ArrayOp) -> Result<LitePhysicalFut<'a>, LiteError> {
-        array::dispatch(self.engine, op)
+        #[cfg(feature = "array")]
+        {
+            array::dispatch(self.engine, op)
+        }
+        #[cfg(not(feature = "array"))]
+        {
+            let _ = op;
+            Err(LiteError::EngineNotCompiled {
+                engine: "array",
+                feature: "array",
+            })
+        }
     }
 
     fn text(&mut self, op: &TextOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         self.engine.fts_state.commits.check_readable()?;
 
-        read_operation(
-            self.engine,
-            matches!(
-                op,
-                TextOp::Search { .. }
-                    | TextOp::BM25ScoreScan { .. }
-                    | TextOp::PhraseSearch { .. }
-                    | TextOp::HybridSearch { .. }
-                    | TextOp::HybridSearchTriple { .. }
-            ),
-            || match self.permit {
-                Some(permit) => {
-                    super::super::text_op::execute_text_op_admitted(self.engine, Some(permit), op)
-                }
-                None => super::super::text_op::execute_text_op(self.engine, op),
-            },
-        )
+        #[cfg(feature = "fts")]
+        {
+            read_operation(
+                self.engine,
+                matches!(
+                    op,
+                    TextOp::Search { .. }
+                        | TextOp::BM25ScoreScan { .. }
+                        | TextOp::PhraseSearch { .. }
+                        | TextOp::HybridSearch { .. }
+                        | TextOp::HybridSearchTriple { .. }
+                ),
+                || match self.permit {
+                    Some(permit) => super::super::text_op::execute_text_op_admitted(
+                        self.engine,
+                        Some(permit),
+                        op,
+                    ),
+                    None => super::super::text_op::execute_text_op(self.engine, op),
+                },
+            )
+        }
+        #[cfg(not(feature = "fts"))]
+        {
+            let _ = op;
+            Err(LiteError::EngineNotCompiled {
+                engine: "fts",
+                feature: "fts",
+            })
+        }
     }
 
     fn document(&mut self, op: &DocumentOp) -> Result<LitePhysicalFut<'a>, LiteError> {
@@ -129,14 +174,25 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn columnar(&mut self, op: &ColumnarOp) -> Result<LitePhysicalFut<'a>, LiteError> {
-        read_operation(
-            self.engine,
-            matches!(
-                op,
-                ColumnarOp::Scan { .. } | ColumnarOp::MaterializeScan { .. }
-            ),
-            || columnar::dispatch(self.engine, self.permit, op),
-        )
+        #[cfg(feature = "columnar")]
+        {
+            read_operation(
+                self.engine,
+                matches!(
+                    op,
+                    ColumnarOp::Scan { .. } | ColumnarOp::MaterializeScan { .. }
+                ),
+                || columnar::dispatch(self.engine, self.permit, op),
+            )
+        }
+        #[cfg(not(feature = "columnar"))]
+        {
+            let _ = op;
+            Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
+            })
+        }
     }
 
     fn timeseries(&mut self, op: &TimeseriesOp) -> Result<LitePhysicalFut<'a>, LiteError> {
@@ -144,34 +200,56 @@ impl<'a, S: StorageEngine + 'a> PhysicalTaskVisitor for LiteDataPlaneVisitor<'a,
     }
 
     fn spatial(&mut self, op: &SpatialOp) -> Result<LitePhysicalFut<'a>, LiteError> {
-        read_operation(self.engine, matches!(op, SpatialOp::Scan { .. }), || {
-            spatial::dispatch(self.engine, self.permit, op)
-        })
+        #[cfg(feature = "spatial")]
+        {
+            read_operation(self.engine, matches!(op, SpatialOp::Scan { .. }), || {
+                spatial::dispatch(self.engine, self.permit, op)
+            })
+        }
+        #[cfg(not(feature = "spatial"))]
+        {
+            let _ = op;
+            Err(LiteError::EngineNotCompiled {
+                engine: "spatial",
+                feature: "spatial",
+            })
+        }
     }
 
     fn graph(&mut self, op: &GraphOp) -> Result<LitePhysicalFut<'a>, LiteError> {
         self.engine.fts_state.commits.check_readable()?;
 
-        read_operation(
-            self.engine,
-            matches!(
-                op,
-                GraphOp::Hop { .. }
-                    | GraphOp::Neighbors { .. }
-                    | GraphOp::NeighborsMulti { .. }
-                    | GraphOp::Path { .. }
-                    | GraphOp::Subgraph { .. }
-                    | GraphOp::RagFusion { .. }
-                    | GraphOp::Algo { .. }
-                    | GraphOp::Match { .. }
-                    | GraphOp::MatchContinuation { .. }
-                    | GraphOp::MatchVarLenResume { .. }
-                    | GraphOp::TemporalNeighbors { .. }
-                    | GraphOp::Stats { .. }
-                    | GraphOp::NodePresenceRead { .. }
-            ),
-            || graph::dispatch_admitted(self.engine, self.permit, op),
-        )
+        #[cfg(feature = "graph")]
+        {
+            read_operation(
+                self.engine,
+                matches!(
+                    op,
+                    GraphOp::Hop { .. }
+                        | GraphOp::Neighbors { .. }
+                        | GraphOp::NeighborsMulti { .. }
+                        | GraphOp::Path { .. }
+                        | GraphOp::Subgraph { .. }
+                        | GraphOp::RagFusion { .. }
+                        | GraphOp::Algo { .. }
+                        | GraphOp::Match { .. }
+                        | GraphOp::MatchContinuation { .. }
+                        | GraphOp::MatchVarLenResume { .. }
+                        | GraphOp::TemporalNeighbors { .. }
+                        | GraphOp::Stats { .. }
+                        | GraphOp::NodePresenceRead { .. }
+                ),
+                || graph::dispatch_admitted(self.engine, self.permit, op),
+            )
+        }
+        #[cfg(not(feature = "graph"))]
+        {
+            let _ = op;
+            Err(LiteError::EngineNotCompiled {
+                engine: "graph",
+                feature: "graph",
+            })
+        }
     }
 
     fn query(&mut self, op: &QueryOp) -> Result<LitePhysicalFut<'a>, LiteError> {

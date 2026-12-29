@@ -25,8 +25,9 @@ use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_fields;
 use crate::query::document_ops::field_rules::PreparedFields;
+#[cfg(feature = "sql")]
 use crate::query::vector_source::{VectorChange, VectorSourceCommit};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
 use crate::query::vector_source::{outbound_delete, outbound_insert};
 use crate::storage::engine::StorageEngine;
 
@@ -127,6 +128,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             bm
         });
         // A filter judges a strict or columnar row by its stored fields.
+        #[cfg(feature = "sql")]
         let native = match filter {
             Some(_) => {
                 crate::query::text_index::native_index_fields(
@@ -138,6 +140,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
             None => None,
         };
+        #[cfg(not(feature = "sql"))]
+        let native = None;
         let result = run_vector_search(
             &self.vector_state,
             &self.crdt,
@@ -189,6 +193,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Tombstone the base embedding of `id` and detach it from its CRDT row.
     /// See [`Self::vector_delete_slot`].
     pub(super) async fn vector_delete_impl(&self, collection: &str, id: &str) -> NodeDbResult<()> {
+        #[cfg(feature = "sql")]
+        {
+            self.vector_delete_sql(collection, id).await
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, id);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
+    }
+
+    #[cfg(feature = "sql")]
+    async fn vector_delete_sql(&self, collection: &str, id: &str) -> NodeDbResult<()> {
         self.vector_delete_slot(collection, "", id).await
     }
 
@@ -215,6 +236,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// The row detach, the source row removal, the index config and the
     /// outbound entry commit in one storage batch.
     async fn vector_delete_slot(
+        &self,
+        collection: &str,
+        field_name: &str,
+        id: &str,
+    ) -> NodeDbResult<()> {
+        #[cfg(feature = "sql")]
+        {
+            self.vector_delete_slot_sql(collection, field_name, id)
+                .await
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, field_name, id);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
+    }
+
+    #[cfg(feature = "sql")]
+    async fn vector_delete_slot_sql(
         &self,
         collection: &str,
         field_name: &str,
@@ -290,6 +334,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Attach one vector to its row through one durable commit.
     async fn attach_vector(&self, attach: VectorAttach<'_>) -> NodeDbResult<()> {
+        #[cfg(feature = "sql")]
+        {
+            self.attach_vector_sql(attach).await
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = attach;
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
+    }
+
+    #[cfg(feature = "sql")]
+    async fn attach_vector_sql(&self, attach: VectorAttach<'_>) -> NodeDbResult<()> {
         self.check_pressure(
             &[nodedb_mem::EngineId::Vector, nodedb_mem::EngineId::Crdt],
             "vector insert",

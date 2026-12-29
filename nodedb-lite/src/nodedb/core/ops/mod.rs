@@ -2,14 +2,18 @@
 
 //! `NodeDbLite` runtime methods: index helpers, engine accessors, and CRDT ops.
 
+#[cfg(feature = "columnar")]
 mod columnar_rows;
 mod crdt;
+#[cfg(feature = "sql")]
 mod indexed_crud;
 mod memory_engines;
 mod peer_identity;
+#[cfg(feature = "spatial")]
 mod spatial;
+#[cfg(feature = "fts")]
 mod text_index;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
 mod timeseries;
 
 pub(crate) use memory_engines::check_write_pressure;

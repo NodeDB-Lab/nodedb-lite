@@ -6,15 +6,23 @@
 //! the block's native candidate. The block's COMMIT publishes them with
 //! every other write of the block in one storage batch.
 
+#[cfg(feature = "vector")]
 use loro::LoroValue;
+#[cfg(feature = "vector")]
 use nodedb_types::collection_config::VectorPrimaryConfig;
 use nodedb_types::document::Document;
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+#[cfg(feature = "vector")]
+use nodedb_types::error::NodeDbError;
+use nodedb_types::error::NodeDbResult;
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::VectorSourceMutation;
+#[cfg(feature = "vector")]
 use crate::engine::vector::resident::check_insert_widths;
+#[cfg(feature = "vector")]
 use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
 use crate::error::LiteError;
 use crate::nodedb::LockExt;
@@ -24,8 +32,9 @@ use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::physical_visitor::vector_direct::metadata::RowMetadata;
 use crate::query::txn::block::{BlockState, TxnBlock};
+#[cfg(feature = "vector")]
 use crate::query::txn::vector::StagedVectors;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "vector"))]
 use crate::query::vector_source::outbound_insert;
 use crate::storage::engine::StorageEngine;
 
@@ -56,6 +65,7 @@ pub(super) fn history<'s>(
 
 /// The vector-primary config of `collection`, which a staged vector of the
 /// collection carries to COMMIT. `None` for any other collection.
+#[cfg(feature = "vector")]
 pub(super) async fn primary_config<S: StorageEngine>(
     db: &NodeDbLite<S>,
     key: &VectorIndexKey,
@@ -69,6 +79,7 @@ pub(super) async fn primary_config<S: StorageEngine>(
 
 /// The staged vectors of index `key` in `vectors`, created with the
 /// collection's vector-primary config `primary`.
+#[cfg(feature = "vector")]
 pub(super) fn staged_index<'v>(
     vectors: &'v mut std::collections::BTreeMap<VectorIndexKey, StagedVectors>,
     key: &VectorIndexKey,
@@ -118,6 +129,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let with_vector = !embedding.is_empty();
         self.check_document_put_pressure(with_vector, "document put")?;
         let engine = &self.query_engine;
+        #[cfg(feature = "vector")]
         let vector_key = VectorIndexKey::new(vector_collection, "");
         let (doc_id, mut fields) =
             crate::query::document_ops::unit::resolve_owned_document_identity(
@@ -140,22 +152,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
         apply_next_cas_version(&mut fields, current_version);
         let (prepared, inferred) = engine.prepare_document(doc_collection, fields).await?;
         let doc_fields = loro_fields(&prepared)?;
-        let dim = i64::try_from(embedding.len()).map_err(|_| {
-            NodeDbError::bad_request(format!(
-                "embedding width {} exceeds i64; reduce the vector dimension",
-                embedding.len()
-            ))
-        })?;
-        let vector_fields = [(EMBEDDING_DIM_FIELD, LoroValue::I64(dim))];
+        #[cfg(feature = "vector")]
+        let vector_fields = {
+            let dim = i64::try_from(embedding.len()).map_err(|_| {
+                NodeDbError::bad_request(format!(
+                    "embedding width {} exceeds i64; reduce the vector dimension",
+                    embedding.len()
+                ))
+            })?;
+            [(EMBEDDING_DIM_FIELD, LoroValue::I64(dim))]
+        };
         let sync_doc = self.should_sync_doc(doc_collection, prepared.fields());
+        #[cfg(feature = "vector")]
         let primary = if with_vector {
             check_insert_widths(&self.vector_state, &vector_key, [embedding.len()]).await?;
             primary_config(self, &vector_key).await?
         } else {
             None
         };
+        #[cfg(not(feature = "vector"))]
+        let _ = embedding;
         let mut state = call.block.state()?;
         state.begin_write(engine, call.permit()?).await?;
+        #[cfg(feature = "vector")]
         if with_vector {
             state.hold_vector_lease(engine).await;
         }
@@ -172,6 +191,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 &[(doc_id.as_str(), CrdtUnitWrite::Upsert(&doc_fields))],
                 sync_doc,
             )?;
+            #[cfg(feature = "vector")]
             if with_vector {
                 let rows = [(id, CrdtUnitWrite::SetFields(&vector_fields))];
                 // The document write revives its own row. A vector merge
@@ -182,6 +202,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     history.attach(&mut crdt, vector_collection, &rows, sync_doc)?;
                 }
             }
+            #[cfg(not(feature = "vector"))]
+            let _ = id;
         }
         let keeps_history = history.keeps_history_of(doc_collection);
         let ordinal = history.ordinal();
@@ -191,6 +213,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .entry(doc_collection.to_owned())
             .or_insert_with(|| RowValidTimes::new(doc_collection, keeps_history))
             .all_time(&doc_id);
+        #[cfg(feature = "vector")]
         if with_vector {
             let staged = staged_index(&mut state.vectors, &vector_key, primary);
             staged.mutations.push(VectorSourceMutation::Upsert {
@@ -205,6 +228,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .push(outbound_insert(vector_collection, id, embedding, ""));
             }
         }
+        #[cfg(not(feature = "vector"))]
+        let _ = ordinal;
         if !inferred.is_empty() {
             state
                 .inferred_fields

@@ -40,6 +40,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             return self.describe_from_meta(&name, &meta).await;
         }
 
+        #[cfg(feature = "columnar")]
         if let Some(schema) = self.columnar.schema(&name)? {
             let engine = self
                 .columnar
@@ -65,6 +66,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             ));
         }
 
+        #[cfg(feature = "array")]
         if crate::engine::array::published::array_exists_for_read(&self.array_state, &name).await? {
             return Err(LiteError::Unsupported {
                 detail: format!(
@@ -104,6 +106,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 ))
             }
             kind @ ("columnar" | "timeseries" | "spatial") => {
+                #[cfg(feature = "columnar")]
                 if let Some(schema) = self.columnar.schema(name)? {
                     return Ok(describe_columns_result(
                         name,

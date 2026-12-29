@@ -239,7 +239,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 return Some(self.handle_convert_to_strict(sql).await);
             }
             if norm_upper.contains(" TO COLUMNAR") {
+                #[cfg(feature = "columnar")]
                 return Some(self.handle_convert_to_columnar(sql).await);
+                #[cfg(not(feature = "columnar"))]
+                return Some(Err(LiteError::EngineNotCompiled {
+                    engine: "columnar",
+                    feature: "columnar",
+                }));
             }
             if norm_upper.contains(" TO DOCUMENT") || norm_upper.contains(" TO DOC") {
                 return Some(self.handle_convert_to_document(sql).await);
@@ -342,6 +348,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 if self.strict.schema(&name).is_some() {
                     return Some(self.handle_drop_strict(&name).await);
                 }
+                #[cfg(feature = "columnar")]
                 match self.columnar.schema(&name) {
                     Ok(Some(_)) => return Some(self.handle_drop_columnar(&name).await),
                     Ok(None) => {}

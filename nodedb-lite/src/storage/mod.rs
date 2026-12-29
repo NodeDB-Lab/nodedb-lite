@@ -22,7 +22,7 @@ mod pagedb_storage_columnar;
 mod pagedb_storage_fts;
 #[cfg(not(target_arch = "wasm32"))]
 mod pagedb_storage_graph;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "spatial"))]
 mod pagedb_storage_spatial;
 pub mod pinned_read;
 pub mod publish_hook;
@@ -32,7 +32,7 @@ pub mod snapshot;
 pub(crate) mod snapshot_scope;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spatial_segment_ext;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "vector"))]
 pub mod vector_segment_ext;
 
 pub(crate) mod prefix_deletes;

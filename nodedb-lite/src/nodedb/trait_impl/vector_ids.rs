@@ -26,16 +26,24 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         allowed: Option<&HashSet<String>>,
     ) -> NodeDbResult<Option<HashSet<String>>> {
-        let native = crate::query::text_index::native_text_allowed_ids(
-            &self.query_engine,
-            collection,
-            allowed,
-        )
-        .await?;
-        Ok(native.map(|mut ids| {
-            ids.extend(allowed.into_iter().flatten().cloned());
-            ids
-        }))
+        #[cfg(feature = "sql")]
+        {
+            let native = crate::query::text_index::native_text_allowed_ids(
+                &self.query_engine,
+                collection,
+                allowed,
+            )
+            .await?;
+            Ok(native.map(|mut ids| {
+                ids.extend(allowed.into_iter().flatten().cloned());
+                ids
+            }))
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, allowed);
+            Ok(None)
+        }
     }
 
     /// Replace the storage identity of each of `hits` with its row's
@@ -45,21 +53,32 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         hits: &mut [SearchResult],
     ) -> NodeDbResult<()> {
-        let mut ids: Vec<String> = hits
-            .iter_mut()
-            .map(|hit| std::mem::take(&mut hit.id))
-            .collect();
-        let published =
-            crate::query::text_index::publish_native_ids(&self.query_engine, collection, &mut ids)
-                .await;
-        for (hit, id) in hits.iter_mut().zip(ids) {
-            hit.id = id;
+        #[cfg(feature = "sql")]
+        {
+            let mut ids: Vec<String> = hits
+                .iter_mut()
+                .map(|hit| std::mem::take(&mut hit.id))
+                .collect();
+            let published = crate::query::text_index::publish_native_ids(
+                &self.query_engine,
+                collection,
+                &mut ids,
+            )
+            .await;
+            for (hit, id) in hits.iter_mut().zip(ids) {
+                hit.id = id;
+            }
+            published.map_err(Into::into)
         }
-        published.map_err(Into::into)
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, hits);
+            Ok(())
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use nodedb_client::NodeDb;
     use nodedb_physical::physical_plan::{PhysicalPlan, VectorOp};

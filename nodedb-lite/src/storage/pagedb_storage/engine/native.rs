@@ -248,12 +248,14 @@ where
         self.store_access()
     }
 
+    #[cfg(feature = "vector")]
     fn as_vector_segment_ext(
         &self,
     ) -> Option<&dyn crate::storage::vector_segment_ext::VectorSegmentExt> {
         Some(self)
     }
 
+    #[cfg(feature = "array")]
     fn as_array_segment_ext(
         &self,
     ) -> Option<&dyn crate::storage::array_segment_ext::ArraySegmentExt> {
@@ -276,6 +278,7 @@ where
         Some(self)
     }
 
+    #[cfg(feature = "spatial")]
     fn as_spatial_segment_ext(
         &self,
     ) -> Option<&dyn crate::storage::spatial_segment_ext::SpatialSegmentExt> {

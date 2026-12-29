@@ -9,6 +9,8 @@ mod referrers;
 mod store;
 
 pub use catalog::CrsCatalog;
-pub(crate) use definition::{parse_definition, user_srid};
+#[cfg(feature = "sql")]
+pub(crate) use definition::parse_definition;
+pub(crate) use definition::user_srid;
 pub(crate) use named::NamedSrids;
 pub(crate) use referrers::{SridReferrers, dependents_message};

@@ -139,7 +139,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             Some(meta) => SchemalessFieldRules::compile(Some(meta)),
             None if !crate::nodedb::collection::is_reserved_collection(collection)
                 && self.strict.schema(collection).is_none()
-                && self.columnar.schema(collection)?.is_none() =>
+                && {
+                    #[cfg(feature = "columnar")]
+                    {
+                        self.columnar.schema(collection)?.is_none()
+                    }
+                    #[cfg(not(feature = "columnar"))]
+                    {
+                        true
+                    }
+                } =>
             {
                 Ok(SchemalessFieldRules::implicit(collection))
             }

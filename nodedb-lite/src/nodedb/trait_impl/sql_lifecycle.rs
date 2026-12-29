@@ -9,8 +9,10 @@ use nodedb_types::result::{QueryResult, SearchResult};
 use nodedb_types::text_search::TextSearchParams;
 use nodedb_types::value::Value;
 
+#[cfg(feature = "fts")]
 use crate::engine::fts::{TextSearchRequest, run_text_search};
 use crate::nodedb::NodeDbLite;
+#[cfg(feature = "fts")]
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::StorageEngine;
 
@@ -26,10 +28,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
         query: &str,
         params: &[Value],
     ) -> NodeDbResult<QueryResult> {
-        self.query_engine
-            .execute_sql_with_params(query, params)
-            .await
-            .map_err(NodeDbError::from)
+        #[cfg(feature = "sql")]
+        {
+            self.query_engine
+                .execute_sql_with_params(query, params)
+                .await
+                .map_err(NodeDbError::from)
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (query, params);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Run a BM25 text query against the FTS index for `field` of
@@ -55,47 +69,66 @@ impl<S: StorageEngine> NodeDbLite<S> {
         params: TextSearchParams,
         allowed_ids: Option<&HashSet<String>>,
     ) -> NodeDbResult<Vec<SearchResult>> {
-        let witness = self.fts_state.commits.scoped_read_witness()?;
-        if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
-            pin.check_collection(collection)?;
-        }
-        let indexed = self
-            .fts_state
-            .manager
-            .lock_or_recover()
-            .has_text_index(collection);
-        if !indexed && !self.collection_known(collection).await? {
-            return Err(NodeDbError::collection_not_found(collection));
-        }
-        let native_allowed = crate::query::text_index::native_text_allowed_ids(
-            &self.query_engine,
-            collection,
-            allowed_ids,
-        )
-        .await?;
-        let request = TextSearchRequest {
-            collection,
-            field,
-            query,
-            top_k,
-            params: &params,
-            allowed_ids: native_allowed.as_ref().or(allowed_ids),
-        };
-        let mut result = if self.strict.schema(collection).is_some()
-            || self.columnar.schema(collection)?.is_some()
+        #[cfg(feature = "fts")]
         {
-            crate::engine::fts::search::text_search_hits(&self.fts_state, &request)
-        } else {
-            run_text_search(&self.fts_state, &self.crdt, request)
+            let witness = self.fts_state.commits.scoped_read_witness()?;
+            if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
+                pin.check_collection(collection)?;
+            }
+            let indexed = self
+                .fts_state
+                .manager
+                .lock_or_recover()
+                .has_text_index(collection);
+            if !indexed && !self.collection_known(collection).await? {
+                return Err(NodeDbError::collection_not_found(collection));
+            }
+            #[cfg(feature = "sql")]
+            let native_allowed = crate::query::text_index::native_text_allowed_ids(
+                &self.query_engine,
+                collection,
+                allowed_ids,
+            )
+            .await?;
+            #[cfg(not(feature = "sql"))]
+            let native_allowed: Option<HashSet<String>> = None;
+            let request = TextSearchRequest {
+                collection,
+                field,
+                query,
+                top_k,
+                params: &params,
+                allowed_ids: native_allowed.as_ref().or(allowed_ids),
+            };
+            let is_strict = self.strict.schema(collection).is_some();
+            #[cfg(feature = "columnar")]
+            let is_columnar = self.columnar.schema(collection)?.is_some();
+            #[cfg(not(feature = "columnar"))]
+            let is_columnar = false;
+            let mut result = if is_strict || is_columnar {
+                crate::engine::fts::search::text_search_hits(&self.fts_state, &request)
+            } else {
+                run_text_search(&self.fts_state, &self.crdt, request)
+            }
+            .map_err(NodeDbError::from)?;
+            #[cfg(feature = "sql")]
+            crate::query::text_index::hydrate_native_text_hits(
+                &self.query_engine,
+                collection,
+                &mut result,
+            )
+            .await?;
+            self.fts_state.commits.check_scoped_witness(witness)?;
+            Ok(result)
         }
-        .map_err(NodeDbError::from)?;
-        crate::query::text_index::hydrate_native_text_hits(
-            &self.query_engine,
-            collection,
-            &mut result,
-        )
-        .await?;
-        self.fts_state.commits.check_scoped_witness(witness)?;
-        Ok(result)
+        #[cfg(not(feature = "fts"))]
+        {
+            let _ = (collection, field, query, top_k, params, allowed_ids);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "fts",
+                feature: "fts",
+            }
+            .into())
+        }
     }
 }

@@ -26,8 +26,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
             state: &self.array_state,
             storage: &self.storage,
             commits: &self.fts_state.commits,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
             outbound: self.query_engine.array_outbound.as_deref(),
+            #[cfg(all(not(target_arch = "wasm32"), not(feature = "sql")))]
+            outbound: None,
         }
     }
 

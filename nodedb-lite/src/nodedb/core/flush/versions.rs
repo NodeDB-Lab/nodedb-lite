@@ -28,6 +28,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::lock_ext::LockExt;
+#[cfg(all(feature = "sql", feature = "columnar"))]
 use crate::query::search_cut::collection_is_bitemporal;
 use crate::storage::engine::StorageEngine;
 
@@ -37,75 +38,108 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Purge ended vector, R-tree, text, and sparse versions of
     /// non-bitemporal collections at the snapshot horizon.
     pub(super) async fn purge_index_versions(&self) -> NodeDbResult<()> {
-        let vector_keys = self.vector_state.node_spans.lock_or_recover().index_keys();
-        let tree_keys = self.spatial.lock_or_recover().tree_keys();
-        let text_collections = self.fts_state.manager.lock_or_recover().text_collections();
-        let sparse_collections = self.sparse_state.manager.lock_or_recover().collections();
-        let names = vector_keys
-            .iter()
-            .map(|key| key.collection())
-            .chain(tree_keys.iter().map(|(collection, _)| collection.as_str()))
-            .chain(text_collections.iter().map(String::as_str))
-            .chain(sparse_collections.iter().map(String::as_str));
-        let collections = self.history_keepers(names).await?;
-        let horizon = self.fts_state.commits.snapshots.horizon();
-        let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
-        let vector_purged = self.purge_vector_spans(&vector_keys, &purges, horizon);
-        let mut tree_purged = 0;
+        #[cfg(feature = "sql")]
         {
-            let mut spatial = self.spatial.lock_or_recover();
-            for (collection, field) in tree_keys.iter().filter(|(c, _)| purges(c)) {
-                tree_purged += spatial.purge_versions_below(collection, field, horizon);
+            #[cfg(feature = "vector")]
+            let vector_keys = self.vector_state.node_spans.lock_or_recover().index_keys();
+            #[cfg(feature = "spatial")]
+            let tree_keys = self.spatial.lock_or_recover().tree_keys();
+            #[cfg(feature = "fts")]
+            let text_collections = self.fts_state.manager.lock_or_recover().text_collections();
+            let sparse_collections = self.sparse_state.manager.lock_or_recover().collections();
+            let mut names: Vec<&str> = sparse_collections.iter().map(String::as_str).collect();
+            #[cfg(feature = "vector")]
+            names.extend(vector_keys.iter().map(|key| key.collection()));
+            #[cfg(feature = "spatial")]
+            names.extend(tree_keys.iter().map(|(collection, _)| collection.as_str()));
+            #[cfg(feature = "fts")]
+            names.extend(text_collections.iter().map(String::as_str));
+            let collections = self.history_keepers(names.into_iter()).await?;
+            let horizon = self.fts_state.commits.snapshots.horizon();
+            let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
+            #[cfg(feature = "vector")]
+            let vector_purged = self.purge_vector_spans(&vector_keys, &purges, horizon);
+            #[cfg(not(feature = "vector"))]
+            let vector_purged = 0;
+            #[cfg(feature = "spatial")]
+            let mut tree_purged = 0;
+            #[cfg(not(feature = "spatial"))]
+            let tree_purged = 0;
+            #[cfg(feature = "spatial")]
+            {
+                let mut spatial = self.spatial.lock_or_recover();
+                for (collection, field) in tree_keys.iter().filter(|(c, _)| purges(c)) {
+                    tree_purged += spatial.purge_versions_below(collection, field, horizon);
+                }
             }
-        }
-        let (text_purged, _) = self
-            .fts_state
-            .manager
-            .lock_or_recover()
-            .purge_versions_below_collections(
-                &|collection| purges(collection).then_some(horizon),
-                horizon,
-            )
-            .map_err(NodeDbError::from)?;
-        let (sparse_purged, _) = self
-            .sparse_state
-            .manager
-            .lock_or_recover()
-            .purge_versions_below_collections(&|collection| purges(collection).then_some(horizon));
-        let has_remaining = {
-            let spans = self.vector_state.node_spans.lock_or_recover();
-            vector_keys
-                .iter()
-                .filter(|k| purges(k.collection()))
-                .any(|k| spans.index(k).is_some_and(|s| !s.is_empty()))
-        } || {
-            let spatial = self.spatial.lock_or_recover();
-            tree_keys
-                .iter()
-                .filter(|(c, _)| purges(c))
-                .any(|(c, f)| spatial.ended_len(c, f) > 0)
-        } || self
-            .fts_state
-            .manager
-            .lock_or_recover()
-            .has_pending_purge(&purges)
-            || self
+            #[cfg(feature = "fts")]
+            let (text_purged, _) = self
+                .fts_state
+                .manager
+                .lock_or_recover()
+                .purge_versions_below_collections(
+                    &|collection| purges(collection).then_some(horizon),
+                    horizon,
+                )
+                .map_err(NodeDbError::from)?;
+            #[cfg(not(feature = "fts"))]
+            let text_purged = 0;
+            let (sparse_purged, _) = self
                 .sparse_state
                 .manager
                 .lock_or_recover()
-                .has_ended_matching(&purges);
-        self.pending_purge_horizon.store(
-            if has_remaining { horizon } else { i64::MAX },
-            std::sync::atomic::Ordering::Release,
-        );
-        if vector_purged > 0 || tree_purged > 0 || text_purged > 0 || sparse_purged > 0 {
-            tracing::debug!(
-                vector_purged,
-                tree_purged,
-                text_purged,
-                sparse_purged,
-                "index version purge"
+                .purge_versions_below_collections(&|collection| {
+                    purges(collection).then_some(horizon)
+                });
+            #[cfg(feature = "vector")]
+            let vec_remaining = {
+                let spans = self.vector_state.node_spans.lock_or_recover();
+                vector_keys
+                    .iter()
+                    .filter(|k| purges(k.collection()))
+                    .any(|k| spans.index(k).is_some_and(|s| !s.is_empty()))
+            };
+            #[cfg(not(feature = "vector"))]
+            let vec_remaining = false;
+            #[cfg(feature = "spatial")]
+            let tree_remaining = {
+                let spatial = self.spatial.lock_or_recover();
+                tree_keys
+                    .iter()
+                    .filter(|(c, _)| purges(c))
+                    .any(|(c, f)| spatial.ended_len(c, f) > 0)
+            };
+            #[cfg(not(feature = "spatial"))]
+            let tree_remaining = false;
+            #[cfg(feature = "fts")]
+            let text_remaining = self
+                .fts_state
+                .manager
+                .lock_or_recover()
+                .has_pending_purge(&purges);
+            #[cfg(not(feature = "fts"))]
+            let text_remaining = false;
+            let has_remaining = vec_remaining
+                || tree_remaining
+                || text_remaining
+                || self
+                    .sparse_state
+                    .manager
+                    .lock_or_recover()
+                    .has_ended_matching(&purges);
+            self.pending_purge_horizon.store(
+                if has_remaining { horizon } else { i64::MAX },
+                std::sync::atomic::Ordering::Release,
             );
+            if vector_purged > 0 || tree_purged > 0 || text_purged > 0 || sparse_purged > 0 {
+                tracing::debug!(
+                    vector_purged,
+                    tree_purged,
+                    text_purged,
+                    sparse_purged,
+                    "index version purge"
+                );
+            }
         }
         Ok(())
     }
@@ -116,16 +150,24 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Returns the number of ended node versions dropped. Their nodes stay
     /// soft-deleted until a compaction removes them.
     pub(crate) async fn purge_vector_versions(&self) -> NodeDbResult<usize> {
-        let keys = self.vector_state.node_spans.lock_or_recover().index_keys();
-        let collections = self
-            .history_keepers(keys.iter().map(|key| key.collection()))
-            .await?;
-        let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
-        let horizon = self.fts_state.commits.snapshots.horizon();
-        Ok(self.purge_vector_spans(&keys, &purges, horizon))
+        #[cfg(all(feature = "sql", feature = "vector"))]
+        {
+            let keys = self.vector_state.node_spans.lock_or_recover().index_keys();
+            let collections = self
+                .history_keepers(keys.iter().map(|key| key.collection()))
+                .await?;
+            let purges = |name: &str| collections.get(name).is_some_and(|keeps| !keeps);
+            let horizon = self.fts_state.commits.snapshots.horizon();
+            Ok(self.purge_vector_spans(&keys, &purges, horizon))
+        }
+        #[cfg(not(all(feature = "sql", feature = "vector")))]
+        {
+            Ok(0)
+        }
     }
 
     /// Whether each named collection keeps its history: it is bitemporal.
+    #[cfg(feature = "sql")]
     async fn history_keepers<'a>(
         &self,
         names: impl Iterator<Item = &'a str>,
@@ -133,6 +175,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let mut collections: HashMap<String, bool> = HashMap::new();
         for name in names {
             if !collections.contains_key(name) {
+                #[cfg(feature = "columnar")]
                 let keeps = collection_is_bitemporal(
                     self.storage.as_ref(),
                     &self.strict,
@@ -141,6 +184,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )
                 .await
                 .map_err(NodeDbError::from)?;
+                #[cfg(not(feature = "columnar"))]
+                let keeps = self.strict.schema(name).is_some_and(|s| s.bitemporal);
                 collections.insert(name.to_owned(), keeps);
             }
         }
@@ -148,6 +193,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Purge the spans of `keys` whose collection `purges` names, below `horizon`.
+    #[cfg(feature = "vector")]
     fn purge_vector_spans(
         &self,
         keys: &[crate::engine::vector::VectorIndexKey],
@@ -174,6 +220,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Run one maintenance pass over every columnar collection, each commit under `permit`.
     pub(super) async fn maintain_columnar(&self, permit: &TextMutationPermit) -> NodeDbResult<()> {
+        #[cfg(feature = "columnar")]
         for name in self.columnar.collection_names()? {
             let outcome = self
                 .columnar
@@ -190,6 +237,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 );
             }
         }
+        #[cfg(not(feature = "columnar"))]
+        let _ = permit;
         Ok(())
     }
 }

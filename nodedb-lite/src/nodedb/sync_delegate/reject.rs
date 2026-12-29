@@ -6,6 +6,7 @@ use crate::engine::crdt::RejectRowChange;
 use crate::error::LiteError;
 use crate::nodedb::core::NodeDbLite;
 use crate::nodedb::lock_ext::LockExt;
+#[cfg(feature = "sql")]
 use crate::query::document_ops::reject_rollback::apply_reject_decision;
 use crate::storage::engine::StorageEngine;
 
@@ -89,7 +90,10 @@ pub(super) async fn handle_reject_with_policy_impl<S: StorageEngine>(
                 decision.retire = true;
             }
         }
+        #[cfg(feature = "sql")]
         apply_reject_decision(&db.query_engine, guard.permit(), mutation_id, &decision).await?;
+        #[cfg(not(feature = "sql"))]
+        let _ = (db, &decision);
         Ok::<(), LiteError>(())
     }
     .await

@@ -11,8 +11,10 @@ use nodedb_sql::types::query::EngineType;
 use nodedb_types::result::QueryResult;
 
 use crate::error::LiteError;
+#[cfg(feature = "columnar")]
+use crate::query::columnar_ops;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::{columnar_ops, document_ops, kv_ops, timeseries_ops};
+use crate::query::{document_ops, kv_ops, timeseries_ops};
 use crate::storage::engine::StorageEngine;
 
 /// The result every `TRUNCATE` answers with. A SQL `TRUNCATE` reports no
@@ -64,6 +66,7 @@ const ARRAY_REFUSAL: &str = "TRUNCATE is not supported on the array engine: \
 /// Clear `collection` through the engine `engine_type` names, outside any
 /// transaction block. `mode` applies to a columnar or spatial collection.
 /// Exhaustive over `EngineType`: a new engine is a compile error here.
+#[cfg(feature = "columnar")]
 pub(crate) async fn truncate_engine_coordinated<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&crate::engine::fts::coordinator::TextMutationPermit>,

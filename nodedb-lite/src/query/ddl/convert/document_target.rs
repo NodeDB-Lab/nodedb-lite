@@ -15,6 +15,7 @@ use nodedb_types::value::Value;
 
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::strict::forget::ForgetStrictCollection;
 use crate::error::LiteError;
@@ -69,6 +70,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         source_name: &str,
     ) -> Result<QueryResult, LiteError> {
         self.refuse_composite_source(source_name).await?;
+        #[cfg(feature = "fts")]
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         let mut converted: u64 = 0;
 
@@ -136,7 +138,9 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         };
         let SourceRemoval {
             mut sparse,
+            #[cfg(feature = "vector")]
             vectors,
+            #[cfg(feature = "spatial")]
             mut spatial,
             ..
         } = self
@@ -161,24 +165,40 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 written_ids.insert(doc_id);
             }
         }
-        let removal_stamp = TextStamp::transient(history.text_stamp_of(name).ordinal);
-        let text_removals: Vec<(&str, TextStamp)> = strict_ids
-            .iter()
-            .filter(|id| !written_ids.contains(id.as_str()))
-            .map(|id| (id.as_str(), removal_stamp))
-            .collect();
-        let mut commit = match history
-            .prepare_with_text_removals(self, name, &text_removals)
-            .await?
-        {
-            Some(commit) => commit,
-            None => history.prepare_without_derived(self, name)?,
+        #[cfg(feature = "fts")]
+        let mut commit = {
+            let removal_stamp = TextStamp::transient(history.text_stamp_of(name).ordinal);
+            let text_removals: Vec<(&str, TextStamp)> = strict_ids
+                .iter()
+                .filter(|id| !written_ids.contains(id.as_str()))
+                .map(|id| (id.as_str(), removal_stamp))
+                .collect();
+            match history
+                .prepare_with_text_removals(self, name, &text_removals)
+                .await?
+            {
+                Some(commit) => commit,
+                None => history.prepare_without_derived(self, name)?,
+            }
+        };
+        #[cfg(not(feature = "fts"))]
+        let mut commit = {
+            let _ = written_ids;
+            history.prepare_without_derived(self, name)?
         };
         commit.writes.extend(self.strict.drop_ops(name).await?);
+        #[cfg(feature = "vector")]
         let (vector_writes, vector_sources, lease) = vectors.into_parts();
+        #[cfg(feature = "vector")]
         commit.writes.extend(vector_writes);
+        #[cfg(feature = "vector")]
         commit.retained_guards.push(Box::new(lease));
+        #[cfg(not(feature = "vector"))]
+        let vector_sources: Option<()> = None;
+        #[cfg(feature = "spatial")]
         commit.writes.extend(spatial.take_writes()?);
+        #[cfg(not(feature = "spatial"))]
+        let spatial: Option<()> = None;
         commit.writes.extend(sparse.take_writes());
         commit.writes.extend(landing.metadata);
         // The sparse clear exposes before the documents' derived entries

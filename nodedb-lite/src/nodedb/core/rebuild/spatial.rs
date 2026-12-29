@@ -31,7 +31,10 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// A source row that does not decode or index fails the rebuild. A row
     /// that does not read as a document fails the rebuild.
     pub(crate) async fn rebuild_spatial_indices(&self) -> Result<(), LiteError> {
+        #[cfg(feature = "sql")]
         let crs = self.query_engine.crs_context();
+        #[cfg(not(feature = "sql"))]
+        let crs = nodedb_crs::CrsContext::builtin_only();
         let rows = crate::engine::spatial::source::read_all(self.storage.as_ref()).await?;
         let crdt = self.crdt.lock_or_recover();
         let collections = crdt.collection_names();

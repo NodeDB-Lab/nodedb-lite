@@ -19,6 +19,7 @@ pub async fn point_get<S: StorageEngine>(
     collection: &str,
     document_id: &str,
 ) -> Result<QueryResult, LiteError> {
+    #[cfg(feature = "vector")]
     if let Some(result) =
         super::reads_vector_primary::read(engine, collection, Some(document_id)).await?
     {
@@ -90,6 +91,7 @@ pub async fn scan<S: StorageEngine>(
     limit: usize,
     offset: usize,
 ) -> Result<QueryResult, LiteError> {
+    #[cfg(feature = "vector")]
     if let Some(mut result) = super::reads_vector_primary::read(engine, collection, None).await? {
         result.rows = result.rows.into_iter().skip(offset).take(limit).collect();
         return Ok(result);
@@ -140,6 +142,7 @@ pub async fn range_scan<S: StorageEngine>(
     upper: Option<&[u8]>,
     limit: usize,
 ) -> Result<QueryResult, LiteError> {
+    #[cfg(feature = "vector")]
     if let Some(mut result) = super::reads_vector_primary::read(engine, collection, None).await? {
         let mut candidates = result
             .rows

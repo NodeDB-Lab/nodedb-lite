@@ -4,19 +4,21 @@
 
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "sql")]
+use nodedb_graph::params::{AlgoParams, GraphAlgorithm};
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::graph::GraphStats;
 use nodedb_types::id::{EdgeId, NodeId};
+#[cfg(feature = "sql")]
 use nodedb_types::value::Value;
-
-use nodedb_graph::params::{AlgoParams, GraphAlgorithm};
 
 use crate::engine::graph::edge::{edge_crdt_collection, edge_id_with_id};
 use crate::engine::graph::published::csr_view_for_collection;
 use crate::nodedb::NodeDbLite;
 use crate::nodedb::convert::loro_value_to_document;
 use crate::nodedb::graph_edges::EdgeInsert;
+#[cfg(feature = "sql")]
 use crate::query::graph_ops::algorithms;
 use crate::storage::engine::StorageEngine;
 
@@ -57,9 +59,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
             valid_from_ms: None,
             valid_until_ms: None,
         };
-        self.insert_edge_unit("graph_insert_edge", collection, &[edge])
-            .await?;
-        Ok(id)
+        #[cfg(feature = "sql")]
+        {
+            self.insert_edge_unit("graph_insert_edge", collection, &[edge])
+                .await?;
+            Ok(id)
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (id, edge);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Delete one edge through the edge delete unit. An edge that is not
@@ -69,13 +83,25 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         edge_id: &EdgeId,
     ) -> NodeDbResult<()> {
-        self.delete_edge_unit(
-            "graph_delete_edge",
-            collection,
-            std::slice::from_ref(edge_id),
-        )
-        .await?;
-        Ok(())
+        #[cfg(feature = "sql")]
+        {
+            self.delete_edge_unit(
+                "graph_delete_edge",
+                collection,
+                std::slice::from_ref(edge_id),
+            )
+            .await?;
+            Ok(())
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, edge_id);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Return edge statistics for `collection`. When `collection` is `Some(name)`,
@@ -158,45 +184,57 @@ impl<S: StorageEngine> NodeDbLite<S> {
         damping: Option<f64>,
         max_iterations: Option<u32>,
     ) -> NodeDbResult<Vec<(String, f64)>> {
-        // Fast path: if the collection isn't in the CSR view it has no edges.
-        let Some(csr) = csr_view_for_collection(&self.csr, collection)? else {
-            return Ok(Vec::new());
-        };
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, damping, max_iterations, personalization);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
+        #[cfg(feature = "sql")]
+        {
+            // Fast path: if the collection isn't in the CSR view it has no edges.
+            let Some(csr) = csr_view_for_collection(&self.csr, collection)? else {
+                return Ok(Vec::new());
+            };
 
-        let params = AlgoParams {
-            collection: collection.to_string(),
-            damping,
-            max_iterations: max_iterations.map(|v| v as usize),
-            personalization_vector: personalization,
-            ..Default::default()
-        };
+            let params = AlgoParams {
+                collection: collection.to_string(),
+                damping,
+                max_iterations: max_iterations.map(|v| v as usize),
+                personalization_vector: personalization,
+                ..Default::default()
+            };
 
-        let result =
-            algorithms::run_algo_on(Some(csr.as_ref()), GraphAlgorithm::PageRank, &params)?;
+            let result =
+                algorithms::run_algo_on(Some(csr.as_ref()), GraphAlgorithm::PageRank, &params)?;
 
-        // `result.columns` == ["node_id", "rank"]; extract and sort descending.
-        let mut pairs: Vec<(String, f64)> = result
-            .rows
-            .into_iter()
-            .filter_map(|mut row| {
-                if row.len() < 2 {
-                    return None;
-                }
-                let rank = match row.pop() {
-                    Some(Value::Float(f)) => f,
-                    _ => return None,
-                };
-                let node_id = match row.pop() {
-                    Some(Value::String(s)) => s,
-                    _ => return None,
-                };
-                Some((node_id, rank))
-            })
-            .collect();
+            // `result.columns` == ["node_id", "rank"]; extract and sort descending.
+            let mut pairs: Vec<(String, f64)> = result
+                .rows
+                .into_iter()
+                .filter_map(|mut row| {
+                    if row.len() < 2 {
+                        return None;
+                    }
+                    let rank = match row.pop() {
+                        Some(Value::Float(f)) => f,
+                        _ => return None,
+                    };
+                    let node_id = match row.pop() {
+                        Some(Value::String(s)) => s,
+                        _ => return None,
+                    };
+                    Some((node_id, rank))
+                })
+                .collect();
 
-        pairs.sort_unstable_by(|(_, a), (_, b)| {
-            b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        Ok(pairs)
+            pairs.sort_unstable_by(|(_, a), (_, b)| {
+                b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            Ok(pairs)
+        }
     }
 }

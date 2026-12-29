@@ -49,28 +49,40 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                             });
                         }
                     };
-                    let cut = super::columnar_ops::reads::scan_cut(
-                        self,
-                        collection,
-                        temporal.system_time,
-                    )?;
-                    super::columnar_ops::reads::scan(
-                        self,
-                        collection,
-                        super::columnar_ops::reads::ScanParams {
-                            projection: Vec::new(),
-                            limit: 0,
-                            filters_bytes: Vec::new(),
-                            sort_keys: Vec::new(),
-                            cut,
-                            valid_at_ms,
-                            prefilter: None,
-                            computed_columns: Vec::new(),
-                        },
-                    )
-                    .await
+                    #[cfg(feature = "columnar")]
+                    {
+                        let cut = super::columnar_ops::reads::scan_cut(
+                            self,
+                            collection,
+                            temporal.system_time,
+                        )?;
+                        return super::columnar_ops::reads::scan(
+                            self,
+                            collection,
+                            super::columnar_ops::reads::ScanParams {
+                                projection: Vec::new(),
+                                limit: 0,
+                                filters_bytes: Vec::new(),
+                                sort_keys: Vec::new(),
+                                cut,
+                                valid_at_ms,
+                                prefilter: None,
+                                computed_columns: Vec::new(),
+                            },
+                        )
+                        .await;
+                    }
+                    #[cfg(not(feature = "columnar"))]
+                    {
+                        let _ = valid_at_ms;
+                        Err(LiteError::EngineNotCompiled {
+                            engine: "columnar",
+                            feature: "columnar",
+                        })
+                    }
                 }
                 EngineType::KeyValue => {
+                    #[cfg(feature = "columnar")]
                     super::system_cut::kv_read_cut(collection, temporal.system_time)?;
                     if temporal.valid_time != ValidTime::Any {
                         return Err(LiteError::Unsupported {
@@ -110,18 +122,26 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             return self.execute_scan(collection, engine).await;
         };
         if *engine == EngineType::DocumentStrict {
-            let schema = self
-                .strict
-                .schema(collection)
-                .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
-            return Ok(QueryResult {
-                columns: schema.columns.iter().map(|c| c.name.clone()).collect(),
-                rows: self
+            #[cfg(feature = "columnar")]
+            {
+                let schema = self
                     .strict
-                    .rows_at(collection, cut.cut, cut.valid_at_ms)
-                    .await?,
-                rows_affected: 0,
-                command: None,
+                    .schema(collection)
+                    .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
+                return Ok(QueryResult {
+                    columns: schema.columns.iter().map(|c| c.name.clone()).collect(),
+                    rows: self
+                        .strict
+                        .rows_at(collection, cut.cut, cut.valid_at_ms)
+                        .await?,
+                    rows_affected: 0,
+                    command: None,
+                });
+            }
+            #[cfg(not(feature = "columnar"))]
+            return Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
             });
         }
         let identity_col = document_rows::identity_column(&*self.storage, collection).await?;
@@ -143,6 +163,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         collection: &str,
         engine: &EngineType,
     ) -> Result<QueryResult, LiteError> {
+        #[cfg(feature = "vector")]
         if let Some(result) =
             super::document_ops::reads_vector_primary::read(self, collection, None).await?
         {
@@ -212,24 +233,33 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             // Every columnar-family profile keeps its rows in the columnar
             // engine, which applies the timeseries or spatial profile itself.
             EngineType::Columnar | EngineType::Timeseries | EngineType::Spatial => {
-                let schema = self
-                    .columnar
-                    .schema(collection)?
-                    .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
-                let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-                let rows = self.columnar.list_rows(collection).await?;
-                super::columnar_projection::public_storage_rows(
-                    self.storage.as_ref(),
-                    collection,
-                    &schema,
-                    QueryResult {
-                        columns,
-                        rows,
-                        rows_affected: 0,
-                        command: None,
-                    },
-                )
-                .await
+                #[cfg(feature = "columnar")]
+                {
+                    let schema = self
+                        .columnar
+                        .schema(collection)?
+                        .ok_or_else(|| LiteError::collection_not_found("columnar", collection))?;
+                    let columns: Vec<String> =
+                        schema.columns.iter().map(|c| c.name.clone()).collect();
+                    let rows = self.columnar.list_rows(collection).await?;
+                    super::columnar_projection::public_storage_rows(
+                        self.storage.as_ref(),
+                        collection,
+                        &schema,
+                        QueryResult {
+                            columns,
+                            rows,
+                            rows_affected: 0,
+                            command: None,
+                        },
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "columnar"))]
+                Err(LiteError::EngineNotCompiled {
+                    engine: "columnar",
+                    feature: "columnar",
+                })
             }
             EngineType::KeyValue => kv_select_all(self, collection).await,
             EngineType::Array => Err(array_refusal("scan")),
@@ -247,6 +277,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         key_column: &str,
         key: &SqlValue,
     ) -> Result<QueryResult, LiteError> {
+        #[cfg(feature = "vector")]
         if let Some(mut result) =
             super::document_ops::reads_vector_primary::read(self, collection, None).await?
         {

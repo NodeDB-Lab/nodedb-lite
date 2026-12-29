@@ -9,6 +9,7 @@ use crate::engine::crdt::CrdtEngine;
 use crate::engine::crdt::engine::{CrdtUnitWrite, PreparedCrdtUnit};
 use crate::engine::document::history::ops::is_bitemporal;
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
@@ -337,6 +338,7 @@ impl HistoryWrite {
 
     /// The stamp of `collection`'s derived text. Only a history-keeping
     /// collection keeps the ended text, as its history keeps the versions.
+    #[cfg(feature = "fts")]
     pub(crate) fn text_stamp_of(&self, collection: &str) -> TextStamp {
         TextStamp::new(self.ordinal, self.keeps_history_of(collection))
     }

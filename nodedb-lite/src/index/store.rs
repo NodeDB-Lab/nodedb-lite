@@ -459,6 +459,7 @@ impl IndexCatalog {
 
     /// What the planner sees for `collection`: its document and strict
     /// indexes, the engines whose equality lookups the planner rewrites.
+    #[cfg(feature = "sql")]
     pub(crate) fn planner_specs(&self, collection: &str) -> Vec<nodedb_sql::types::IndexSpec> {
         self.lock()
             .defs

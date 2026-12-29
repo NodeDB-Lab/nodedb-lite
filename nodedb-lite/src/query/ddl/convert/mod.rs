@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Conversion between document, strict, and columnar storage.
 
+#[cfg(feature = "columnar")]
 mod columnar;
 mod document_target;
 mod retire;

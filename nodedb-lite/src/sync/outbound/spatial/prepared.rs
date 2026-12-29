@@ -10,6 +10,7 @@
 //! by ID, so Origin receives the changes in commit order.
 
 use super::{PendingSpatialDelete, PendingSpatialInsert, SpatialOutbound};
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::prepared::SpatialStep;
 use crate::error::LiteError;
 use crate::storage::engine::StorageEngine;
@@ -45,6 +46,7 @@ impl<S: StorageEngine> SpatialOutbound<S> {
     /// Fails with `Backpressure` when a queue is at its cap, and with
     /// `Serialization` for a geometry that does not encode. A refusal
     /// prepares nothing.
+    #[cfg(feature = "spatial")]
     pub(crate) async fn prepare_steps(
         &self,
         steps: &[SpatialStep],

@@ -99,10 +99,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             _ => None,
         };
         let vector_primary = match vector_collection {
+            #[cfg(feature = "vector")]
             Some(collection) => {
                 super::document_ops::reads_vector_primary::declared(self, collection).await?
             }
-            None => false,
+            _ => false,
         };
         let mut shape = if vector_primary {
             RowShape::Relational

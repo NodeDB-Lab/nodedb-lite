@@ -27,7 +27,7 @@ pub(super) struct OutboundQueues<S: StorageEngine> {
 }
 
 /// Array CRDT sync state: send path and receive path.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
 pub(super) struct ArraySyncState<S: StorageEngine> {
     pub(super) array_schemas: Arc<crate::sync::array::SchemaRegistry<S>>,
     pub(super) array_outbound: Arc<crate::sync::array::ArrayOutbound<S>>,
@@ -85,7 +85,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Build array CRDT sync send and receive state on native targets.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
     pub(super) async fn build_array_sync_state(
         storage: &Arc<S>,
         array_state: &Arc<tokio::sync::Mutex<crate::engine::array::engine::ArrayEngineState>>,

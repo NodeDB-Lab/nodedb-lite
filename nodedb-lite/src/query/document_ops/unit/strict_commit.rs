@@ -18,23 +18,31 @@ use nodedb_types::{DatabaseId, TenantId, Value};
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard};
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "vector")]
 use crate::engine::index_integration::has_vector_column;
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictRowChange, public_row};
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::index::durable::{PreparedDurableRows, RowImage};
 use crate::index::{IndexCatalog, IndexEngine};
+#[cfg(feature = "columnar")]
 use crate::query::columnar_ops::writes::RowDerived;
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "vector")]
 use crate::query::physical_visitor::stage_collection_clear;
+#[cfg(feature = "spatial")]
 use crate::query::spatial_ops::writes::SpatialQueue;
+#[cfg(feature = "fts")]
 use crate::query::text_index::prepare_strict_derived_publication;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::OwnedPreparedSource;
 
 use super::super::source_commit::{OwnedSourceCommit, SourceCommitFinalizer};
+#[cfg(feature = "columnar")]
 use super::strict_derived::{DerivedEntries, derived_ordinal, strict_derived};
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
@@ -50,17 +58,22 @@ pub(crate) enum StrictVectorWrites {
 
 /// The locks a strict statement holds from staging through publication.
 pub(crate) struct StrictCommitLocks<S: StorageEngine> {
+    #[cfg(feature = "vector")]
     vectors: Option<PreparedVectorGroup<S>>,
     build: OwnedRwLockReadGuard<()>,
     ddl: OwnedRwLockReadGuard<()>,
     rows: OwnedMutexGuard<()>,
     /// The R-tree clear of a clear statement, applied after the batch. The
     /// R-tree entries of changed rows derive from the rows.
+    #[cfg(feature = "spatial")]
     spatial: Option<PreparedSpatialMutation>,
     /// The outbound entries of `spatial`, in the statement's batch.
+    #[cfg(feature = "spatial")]
     spatial_queues: Vec<SpatialQueue<S>>,
     /// The clear of the collection's sparse entries, applied after the batch.
     sparse: Option<PreparedSparseClear>,
+    #[cfg(not(any(feature = "vector", feature = "spatial")))]
+    _storage: std::marker::PhantomData<S>,
 }
 
 impl<S: StorageEngine> StrictCommitLocks<S> {
@@ -73,17 +86,22 @@ impl<S: StorageEngine> StrictCommitLocks<S> {
         vectors: StrictVectorWrites,
     ) -> Result<Self, LiteError> {
         engine.fts_state.commits.check_available()?;
-        let writes_vectors = match vectors {
-            StrictVectorWrites::Clear => true,
-            StrictVectorWrites::Rows => engine
-                .strict
-                .schema(collection)
-                .is_some_and(|schema| has_vector_column(&schema.columns)),
-        };
-        let vectors = if writes_vectors {
-            Some(PreparedVectorGroup::begin(&engine.vector_state).await)
-        } else {
-            None
+        #[cfg(not(feature = "vector"))]
+        let _ = (collection, vectors);
+        #[cfg(feature = "vector")]
+        let vectors = {
+            let writes_vectors = match vectors {
+                StrictVectorWrites::Clear => true,
+                StrictVectorWrites::Rows => engine
+                    .strict
+                    .schema(collection)
+                    .is_some_and(|schema| has_vector_column(&schema.columns)),
+            };
+            if writes_vectors {
+                Some(PreparedVectorGroup::begin(&engine.vector_state).await)
+            } else {
+                None
+            }
         };
         let build = Arc::clone(&engine.indexes.bitemporal_build)
             .read_owned()
@@ -91,19 +109,25 @@ impl<S: StorageEngine> StrictCommitLocks<S> {
         let ddl = Arc::clone(&engine.indexes.durable_ddl).read_owned().await;
         let rows = Arc::clone(&engine.indexes.durable_rows).lock_owned().await;
         Ok(Self {
+            #[cfg(feature = "vector")]
             vectors,
             build,
             ddl,
             rows,
+            #[cfg(feature = "spatial")]
             spatial: None,
+            #[cfg(feature = "spatial")]
             spatial_queues: Vec::new(),
             sparse: None,
+            #[cfg(not(any(feature = "vector", feature = "spatial")))]
+            _storage: std::marker::PhantomData,
         })
     }
 
     /// Commit `spatial`, the checked R-tree clear of a clear statement, with
     /// `queues`, the outbound deletes of its source rows, in the statement's
     /// batch. The live R-trees take the clear once the batch commits.
+    #[cfg(feature = "spatial")]
     pub(crate) fn with_spatial_clear(
         mut self,
         spatial: PreparedSpatialMutation,
@@ -224,16 +248,22 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
     vectors: StrictVectorWrites,
 ) -> Result<(), LiteError> {
     let StrictCommitLocks {
-        vectors: group,
+        #[cfg(feature = "vector")]
+            vectors: group,
         build,
         ddl,
         rows,
+        #[cfg(feature = "spatial")]
         spatial,
+        #[cfg(feature = "spatial")]
         spatial_queues,
         sparse,
+        #[cfg(not(any(feature = "vector", feature = "spatial")))]
+            _storage: _,
     } = locks;
-    let columns = source.schema().columns.clone();
-    if group.is_none() && has_vector_column(&columns) {
+    let _columns = source.schema().columns.clone();
+    #[cfg(feature = "vector")]
+    if group.is_none() && has_vector_column(&_columns) {
         return Err(LiteError::RetryableRefusal {
             detail: format!(
                 "strict schema '{collection}' gained a vector column during preparation; retry the statement"
@@ -245,6 +275,7 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         // and still removes the R-tree and sparse entries other writes
         // indexed under its name. All three commit in one batch, so no
         // commit publishes an ordinal drawn for another.
+        #[cfg(feature = "vector")]
         let cleared = match (vectors, group) {
             (StrictVectorWrites::Clear, Some(mut group)) => {
                 stage_collection_clear(
@@ -259,12 +290,18 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
             _ => None,
         };
         let clears = OverlayClears {
+            #[cfg(feature = "vector")]
             vectors: cleared,
+            #[cfg(feature = "spatial")]
             spatial,
+            #[cfg(feature = "spatial")]
             spatial_queues,
             sparse,
+            #[cfg(not(any(feature = "vector", feature = "spatial")))]
+            _storage: std::marker::PhantomData,
         };
         commit_overlay_clears(engine, permit, clears).await?;
+        #[cfg(feature = "fts")]
         if matches!(vectors, StrictVectorWrites::Clear) {
             use crate::nodedb::lock_ext::LockExt;
 
@@ -293,6 +330,7 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         .map(|row| (row.document_id.as_str(), row.after.clone()))
         .collect();
     // Raw strict writes do not enqueue automatic full-text sync entries.
+    #[cfg(feature = "fts")]
     let mut derived = prepare_strict_derived_publication(
         engine,
         collection,
@@ -301,10 +339,18 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         false,
     )
     .await?;
+    #[cfg(not(feature = "fts"))]
+    let mut derived = crate::query::text_index::prepare_strict_derived_publication_no_fts(
+        engine,
+        collection,
+        &public_changes,
+        source.ordinal(),
+    )?;
     let mut writes = scalar.take_writes();
     writes.extend(derived.take_writes());
     // Each changed row moves the R-tree entries and vector nodes it derives.
     // A clear resets the collection's overlays instead.
+    #[cfg(feature = "columnar")]
     let RowDerived {
         spatial: steps,
         vectors: nodes,
@@ -313,18 +359,26 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         StrictVectorWrites::Rows => strict_derived(
             &engine.crs_context(),
             collection,
-            &columns,
+            &_columns,
             &statement_rows,
             DerivedEntries::All,
             || derived_ordinal(&source, permit.ordinal_admission()),
         )?,
         StrictVectorWrites::Clear => RowDerived::default(),
     };
+    #[cfg(not(feature = "vector"))]
+    let publication: Vec<()> = Vec::new();
+    #[cfg(not(feature = "vector"))]
+    let retained_guards: Vec<Box<dyn Send>> = Vec::new();
+    #[cfg(feature = "vector")]
     let mut publication = Vec::new();
+    #[cfg(feature = "vector")]
     let mut retained_guards: Vec<Box<dyn Send>> = Vec::new();
+    #[cfg(feature = "vector")]
     if let Some(mut group) = group {
         match vectors {
             StrictVectorWrites::Rows => {
+                #[cfg(feature = "columnar")]
                 RowDerived::stage_vectors(&engine.vector_state, nodes, &mut group).await?;
             }
             StrictVectorWrites::Clear => {
@@ -343,6 +397,7 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
         retained_guards.push(Box::new(lease));
     }
     // A strict R-tree entry queues no sync entry: Origin derives it from the row.
+    #[cfg(all(feature = "columnar", feature = "spatial"))]
     let spatial = match (spatial, steps.is_empty()) {
         (spatial, true) => spatial,
         (Some(mut spatial), false) => {
@@ -355,6 +410,7 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
             Some(rows)
         }
     };
+    #[cfg(feature = "spatial")]
     let spatial = match spatial {
         Some(mut spatial) if !spatial.is_empty() => {
             writes.extend(spatial.take_writes()?);
@@ -370,11 +426,13 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
     let mut commit = OwnedSourceCommit {
         publication: Some(publication),
         retained_guards,
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "spatial"))]
         native_queues: spatial_queues
             .into_iter()
             .map(crate::storage::prepared_outbound::PreparedOutboundBatch::Native)
             .collect(),
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "spatial")))]
+        native_queues: Vec::new(),
         storage: Arc::clone(&engine.storage),
         crdt: Arc::clone(&engine.crdt),
         fts: Arc::clone(&engine.fts_state),
@@ -397,12 +455,14 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
             rows,
         ))),
     };
+    #[cfg(feature = "spatial")]
     if let Some(spatial) = spatial {
         commit.chain_finalizer(Box::new(spatial));
     }
     if let Some(sparse) = sparse {
         commit.chain_finalizer(Box::new(sparse));
     }
+    #[cfg(feature = "fts")]
     if matches!(vectors, StrictVectorWrites::Clear) {
         commit.chain_finalizer(Box::new(crate::query::text_index::ClearTextSuspended::new(
             Arc::clone(&engine.fts_state),
@@ -410,16 +470,23 @@ pub(crate) async fn commit_strict_unit<S: StorageEngine>(
             true,
         )));
     }
+    #[cfg(not(feature = "fts"))]
+    let _ = vectors;
     commit.execute().await
 }
 
 /// The clears of a strict clear that changed no row.
 struct OverlayClears<S: StorageEngine> {
     /// The reset of the collection's vector buckets.
+    #[cfg(feature = "vector")]
     vectors: Option<PreparedVectorGroup<S>>,
+    #[cfg(feature = "spatial")]
     spatial: Option<PreparedSpatialMutation>,
+    #[cfg(feature = "spatial")]
     spatial_queues: Vec<SpatialQueue<S>>,
     sparse: Option<PreparedSparseClear>,
+    #[cfg(not(any(feature = "vector", feature = "spatial")))]
+    _storage: std::marker::PhantomData<S>,
 }
 
 /// Commit the vector, R-tree and sparse clears of a strict clear that
@@ -431,15 +498,25 @@ async fn commit_overlay_clears<S: StorageEngine>(
     clears: OverlayClears<S>,
 ) -> Result<(), LiteError> {
     let OverlayClears {
+        #[cfg(feature = "vector")]
         vectors,
+        #[cfg(feature = "spatial")]
         spatial,
+        #[cfg(feature = "spatial")]
         spatial_queues,
         sparse,
+        #[cfg(not(any(feature = "vector", feature = "spatial")))]
+            _storage: _,
     } = clears;
+    #[cfg(feature = "spatial")]
     let spatial = spatial.filter(|spatial| !spatial.is_empty());
     let sparse = sparse.filter(|sparse| !sparse.is_empty());
     let mut writes = Vec::new();
+    #[cfg(any(feature = "vector", feature = "spatial"))]
     let mut guards: Vec<Box<dyn Send>> = Vec::new();
+    #[cfg(not(any(feature = "vector", feature = "spatial")))]
+    let guards: Vec<Box<dyn Send>> = Vec::new();
+    #[cfg(feature = "vector")]
     let vectors = match vectors.filter(|group| !group.is_empty()) {
         Some(group) => {
             let (vector_writes, sources, lease) = group.into_parts();
@@ -449,6 +526,9 @@ async fn commit_overlay_clears<S: StorageEngine>(
         }
         None => None,
     };
+    #[cfg(not(feature = "vector"))]
+    let vectors: Option<()> = None;
+    #[cfg(feature = "spatial")]
     let spatial = match spatial {
         Some(mut spatial) => {
             writes.extend(spatial.take_writes()?);
@@ -456,6 +536,8 @@ async fn commit_overlay_clears<S: StorageEngine>(
         }
         None => None,
     };
+    #[cfg(not(feature = "spatial"))]
+    let spatial: Option<()> = None;
     let sparse = sparse.map(|mut sparse| {
         writes.extend(sparse.take_writes());
         sparse
@@ -464,15 +546,17 @@ async fn commit_overlay_clears<S: StorageEngine>(
         return Ok(());
     }
     // Lite on wasm keeps no spatial outbound queue.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "spatial"))]
     drop(spatial_queues);
     OwnedPreparedSource {
         storage: Arc::clone(&engine.storage),
         registry: Arc::clone(&engine.fts_state.commits),
         writes,
         publication: (vectors, (spatial, sparse)),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "spatial"))]
         queues: spatial_queues,
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "spatial")))]
+        queues: Vec::new(),
         guards,
     }
     .execute_admitted(permit)

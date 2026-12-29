@@ -13,7 +13,9 @@
 
 mod basic;
 mod text_search;
+#[cfg(feature = "vector")]
 mod vector_rows;
+#[cfg(feature = "vector")]
 mod vector_search;
 mod visitor;
 

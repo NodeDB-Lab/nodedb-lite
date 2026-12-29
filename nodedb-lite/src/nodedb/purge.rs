@@ -87,13 +87,22 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let (mut outcome, pk) =
                 purge_strict(&self.query_engine, permit, collection, id).await?;
             // A materialized view holds a copy of the row and of its history.
-            outcome.view_rows = self
-                .htap
-                .erase(permit, collection, &pk, &self.query_engine)
-                .await?;
+            #[cfg(feature = "columnar")]
+            {
+                outcome.view_rows = self
+                    .htap
+                    .erase(permit, collection, &pk, &self.query_engine)
+                    .await?;
+            }
+            #[cfg(not(feature = "columnar"))]
+            let _ = &pk;
             return Ok(outcome);
         }
-        if self.columnar.schema(collection)?.is_some() || self.is_kv_collection(collection).await? {
+        #[cfg(feature = "columnar")]
+        let is_columnar = self.columnar.schema(collection)?.is_some();
+        #[cfg(not(feature = "columnar"))]
+        let is_columnar = false;
+        if is_columnar || self.is_kv_collection(collection).await? {
             return Err(LiteError::BadRequest {
                 detail: format!(
                     "document_purge removes a document or a strict row, and '{collection}' is a key-value or columnar collection. Delete its rows with SQL DELETE, then call compact()"

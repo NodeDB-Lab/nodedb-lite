@@ -3,6 +3,7 @@
 //! Freeze graph source candidates and history into one owned durable commit.
 
 use crate::engine::crdt::engine::PreparedCrdtUnit;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
 use crate::error::LiteError;
 use crate::index::document::row_value;
@@ -40,6 +41,7 @@ pub(super) async fn publish<S: StorageEngine>(
             .iter()
             .map(|id| Ok((id.as_str(), unit.read_deep(id).map(row_value).transpose()?)))
             .collect::<Result<Vec<_>, LiteError>>()?;
+        #[cfg(feature = "fts")]
         derived.push(
             crate::query::text_index::prepare_derived_publication(
                 handles.engine,
@@ -48,6 +50,26 @@ pub(super) async fn publish<S: StorageEngine>(
                 // Edge writes store their history versions at `ordinal`.
                 TextStamp::kept(ordinal),
                 sync_enabled,
+                |id| {
+                    handles
+                        .crdt
+                        .lock_or_recover()
+                        .read_document(&collection, id)
+                        .map(|row| row_value(&row))
+                        .transpose()
+                },
+            )
+            .await?,
+        );
+        #[cfg(not(feature = "fts"))]
+        derived.push(
+            crate::query::text_index::prepare_derived_no_fts(
+                handles.engine,
+                &collection,
+                &rows,
+                true,
+                ordinal,
+                false,
                 |id| {
                     handles
                         .crdt

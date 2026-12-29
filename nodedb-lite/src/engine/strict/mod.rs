@@ -1,3 +1,4 @@
+#[cfg(feature = "columnar")]
 pub mod arrow;
 mod candidate;
 pub mod crdt_adapter;
@@ -20,5 +21,6 @@ mod tests;
 mod text_index;
 mod text_source;
 
+#[cfg(feature = "columnar")]
 pub use arrow::{column_type_to_arrow, strict_schema_to_arrow};
 pub use engine::StrictEngine;

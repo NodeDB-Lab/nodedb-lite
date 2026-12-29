@@ -22,22 +22,34 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Returns whether a current row ended. A timeseries collection refuses
     /// with `BadRequest`: it is append-only.
     pub async fn columnar_delete(&self, collection: &str, pk: &Value) -> NodeDbResult<bool> {
-        crate::nodedb::collection::check_user_collection(collection)?;
-        let guard = self.fts_state.admit_mutation().await?;
-        let result: NodeDbResult<bool> = async {
-            let stamp = crate::runtime::next_system_ordinal(guard.ordinal_admission());
-            let ended = crate::query::columnar_ops::writes::delete_rows(
-                &self.query_engine,
-                guard.permit(),
-                collection,
-                std::slice::from_ref(pk),
-                stamp,
-            )
-            .await?;
-            Ok(ended > 0)
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, pk);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
         }
-        .await;
-        guard.finish(result)
+        #[cfg(feature = "sql")]
+        {
+            crate::nodedb::collection::check_user_collection(collection)?;
+            let guard = self.fts_state.admit_mutation().await?;
+            let result: NodeDbResult<bool> = async {
+                let stamp = crate::runtime::next_system_ordinal(guard.ordinal_admission());
+                let ended = crate::query::columnar_ops::writes::delete_rows(
+                    &self.query_engine,
+                    guard.permit(),
+                    collection,
+                    std::slice::from_ref(pk),
+                    stamp,
+                )
+                .await?;
+                Ok(ended > 0)
+            }
+            .await;
+            guard.finish(result)
+        }
     }
 }
 

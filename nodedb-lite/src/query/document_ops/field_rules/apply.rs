@@ -12,18 +12,26 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+#[cfg(feature = "sql")]
 use nodedb_crs::CrsContext;
 use nodedb_types::Value;
 
+#[cfg(feature = "sql")]
 use crate::error::LiteError;
+#[cfg(feature = "sql")]
 use crate::query::declared_value::coerce_declared_value;
+#[cfg(feature = "sql")]
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "sql")]
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "sql")]
 use super::generated::compute_generated;
+#[cfg(feature = "sql")]
 use super::rules::SchemalessFieldRules;
 
 /// Which fields of a write the rules judge.
+#[cfg(feature = "sql")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum FieldScope<'a> {
     /// A whole document: an INSERT, a PUT or an UPSERT body. Every declared
@@ -88,6 +96,7 @@ impl<'a> PreparedFields<'a> {
 ///    the wrong kind with `42804`.
 ///
 /// Every other field is stored as given.
+#[cfg(feature = "sql")]
 pub(crate) fn apply_field_rules(
     rules: &SchemalessFieldRules,
     prior: Option<&HashMap<String, Value>>,
@@ -100,6 +109,7 @@ pub(crate) fn apply_field_rules(
 
 /// [`apply_field_rules`] for a borrowed field set. The fields are copied
 /// only when a rule re-types or computes one of them.
+#[cfg(feature = "sql")]
 pub(crate) fn apply_field_rules_ref<'a>(
     rules: &SchemalessFieldRules,
     prior: Option<&HashMap<String, Value>>,
@@ -110,6 +120,7 @@ pub(crate) fn apply_field_rules_ref<'a>(
     judge(rules, prior, Cow::Borrowed(incoming), scope, crs)
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Judge the whole document `fields` of a write to `collection` by the
     /// collection's rules and return newly inferred field names.
@@ -131,6 +142,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     }
 }
 
+#[cfg(feature = "sql")]
 fn judge<'a>(
     rules: &SchemalessFieldRules,
     prior: Option<&HashMap<String, Value>>,

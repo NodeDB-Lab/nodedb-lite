@@ -111,6 +111,7 @@ pub(in crate::query::physical_visitor::adapter) fn dispatch<'a, S: StorageEngine
             limit,
             rls_filters,
             with_valid_time,
+            ..
         } => {
             if *with_valid_time {
                 return Err(LiteError::Unsupported {

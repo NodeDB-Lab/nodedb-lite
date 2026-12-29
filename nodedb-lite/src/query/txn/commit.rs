@@ -17,21 +17,28 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::strict::prepared::StrictCandidate;
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::{PreparedVectorGroup, VectorPreparationLease};
 use crate::error::LiteError;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::row_valid_time::RowValidTimes;
-use crate::query::document_ops::source_commit::{OwnedSourceCommit, prepare_columnar_commit};
+use crate::query::document_ops::source_commit::OwnedSourceCommit;
+#[cfg(feature = "columnar")]
+use crate::query::document_ops::source_commit::prepare_columnar_commit;
 use crate::query::document_ops::unit::{BlockStrict, prepare_block_strict};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::AnyPublication;
 
-use super::block::{BlockState, StagedColumnar};
+use super::block::BlockState;
+#[cfg(feature = "columnar")]
+use super::block::StagedColumnar;
 use super::kv::{StagedKv, prepare_kv_commit};
 use super::overlays::{OverlayParts, join_overlays};
 use super::truncate::commit::Retired;
+#[cfg(feature = "vector")]
 use super::vector::StagedVectors;
 
 /// Publish everything `staged` holds in one storage batch under one receipt.
@@ -56,14 +63,19 @@ pub(super) async fn publish<S: StorageEngine>(
         valid_times,
         mut inferred_fields,
         strict,
+        #[cfg(feature = "columnar")]
         columnar,
         index_rows,
         kv,
         kv_order,
+        #[cfg(feature = "vector")]
         vectors,
+        #[cfg(feature = "vector")]
         vector_lease,
         truncates,
+        #[cfg(feature = "graph")]
         graph,
+        #[cfg(feature = "spatial")]
         spatial,
         sparse,
     } = staged;
@@ -82,6 +94,7 @@ pub(super) async fn publish<S: StorageEngine>(
         &super::sparse::DocumentCandidates {
             history: &history,
             strict: &strict,
+            #[cfg(feature = "columnar")]
             columnar: &columnar,
         },
     )?;
@@ -91,10 +104,20 @@ pub(super) async fn publish<S: StorageEngine>(
         index_rows,
         strict,
         kv,
+        #[cfg(feature = "vector")]
         vector_lease,
     };
+    #[cfg(feature = "vector")]
     let mut group = join_kv_and_strict(engine, permit, &mut block, rows).await?;
+    #[cfg(not(feature = "vector"))]
+    join_kv_and_strict(engine, permit, &mut block, rows).await?;
+    #[cfg(all(feature = "columnar", feature = "vector"))]
     let retired = join_columnar(engine, permit, &mut block, columnar, group.as_mut()).await?;
+    #[cfg(all(feature = "columnar", not(feature = "vector")))]
+    let retired = join_columnar(engine, permit, &mut block, columnar).await?;
+    #[cfg(not(feature = "columnar"))]
+    let retired = Vec::new();
+    #[cfg(feature = "vector")]
     if let Some(group) = group.as_mut() {
         block.changed |= stage_vector_primary(engine, &mut block.merged, group, vectors).await?;
     }
@@ -102,10 +125,13 @@ pub(super) async fn publish<S: StorageEngine>(
         ordinal,
         truncates: &truncates,
         sparse_clear,
+        #[cfg(feature = "graph")]
         graph,
+        #[cfg(feature = "spatial")]
         spatial,
     };
     join_overlays(engine, &mut block, overlays).await?;
+    #[cfg(feature = "vector")]
     if let Some(group) = group {
         join_vector_group(&mut block, group);
     }
@@ -172,6 +198,7 @@ struct RowParts {
     index_rows: Option<OwnedMutexGuard<()>>,
     strict: BTreeMap<String, StrictCandidate>,
     kv: BTreeMap<String, StagedKv>,
+    #[cfg(feature = "vector")]
     vector_lease: Option<VectorPreparationLease>,
 }
 
@@ -180,6 +207,7 @@ struct RowParts {
 ///
 /// The row lock is taken before the KV part prepares. The vector group is
 /// built after the KV part and before the strict part.
+#[cfg(feature = "vector")]
 async fn join_kv_and_strict<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
@@ -222,42 +250,85 @@ async fn join_kv_and_strict<S: StorageEngine>(
     Ok(group)
 }
 
+#[cfg(not(feature = "vector"))]
+async fn join_kv_and_strict<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    permit: &TextMutationPermit,
+    block: &mut Assembly<S>,
+    parts: RowParts,
+) -> Result<(), LiteError> {
+    let RowParts {
+        index_rows,
+        strict,
+        kv,
+    } = parts;
+    let rows = match index_rows {
+        Some(rows) => Some(rows),
+        None if !strict.is_empty() || !kv.is_empty() => {
+            Some(Arc::clone(&engine.indexes.durable_rows).lock_owned().await)
+        }
+        None => None,
+    };
+    for commit in prepare_kv_commit(engine, permit, kv).await? {
+        block.merged.absorb_source(commit)?;
+        block.changed = true;
+    }
+    if let Some(rows) = rows {
+        if strict.is_empty() {
+            block.merged.retained_guards.push(Box::new(rows));
+        } else {
+            match prepare_block_strict(engine, permit, strict, rows).await? {
+                BlockStrict::Changed(commit) => {
+                    block.merged.absorb_source(*commit)?;
+                    block.changed = true;
+                }
+                BlockStrict::Unchanged(rows) => block.merged.retained_guards.push(Box::new(rows)),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Join every changed columnar-family candidate to `block`. Returns the
 /// segments the block's truncates retired, for removal once the batch is
 /// durable.
 ///
 /// The vector node changes each candidate's rows derive stage into
 /// `group`, which the block's vector lease backs.
+#[cfg(feature = "columnar")]
 async fn join_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
     block: &mut Assembly<S>,
     columnar: BTreeMap<String, StagedColumnar>,
-    mut group: Option<&mut PreparedVectorGroup<S>>,
+    #[cfg(feature = "vector")] mut group: Option<&mut PreparedVectorGroup<S>>,
 ) -> Result<Vec<Retired>, LiteError> {
     let mut retired = Vec::new();
     for (collection, mut staged) in columnar {
         if !staged.changed {
             continue;
         }
-        let derived_vectors = std::mem::take(&mut staged.derived_vectors);
-        if !derived_vectors.is_empty() {
-            // A write that stages a node change takes the block's vector lease.
-            let Some(group) = group.as_deref_mut() else {
-                return Err(LiteError::Corrupted {
-                    detail: format!(
-                        "columnar collection '{collection}' staged a vector node change \
-                         without the block's vector lease"
-                    ),
-                });
-            };
-            crate::query::columnar_ops::writes::RowDerived::stage_vectors(
-                &engine.vector_state,
-                derived_vectors,
-                group,
-            )
-            .await?;
-            block.changed = true;
+        #[cfg(feature = "vector")]
+        {
+            let derived_vectors = std::mem::take(&mut staged.derived_vectors);
+            if !derived_vectors.is_empty() {
+                // A write that stages a node change takes the block's vector lease.
+                let Some(group) = group.as_deref_mut() else {
+                    return Err(LiteError::Corrupted {
+                        detail: format!(
+                            "columnar collection '{collection}' staged a vector node change \
+                             without the block's vector lease"
+                        ),
+                    });
+                };
+                crate::query::columnar_ops::writes::RowDerived::stage_vectors(
+                    &engine.vector_state,
+                    derived_vectors,
+                    group,
+                )
+                .await?;
+                block.changed = true;
+            }
         }
         if !staged.retired.is_empty() {
             retired.push(Retired {
@@ -284,6 +355,7 @@ async fn join_columnar<S: StorageEngine>(
 
 /// Join the vector group's writes and publications to `block`. The commit
 /// keeps the group's lease until the batch resolves.
+#[cfg(feature = "vector")]
 fn join_vector_group<S: StorageEngine>(block: &mut Assembly<S>, group: PreparedVectorGroup<S>) {
     let (writes, sources, lease) = group.into_parts();
     if !sources.is_empty() {
@@ -298,6 +370,7 @@ fn join_vector_group<S: StorageEngine>(block: &mut Assembly<S>, group: PreparedV
 
 /// Prepare the staged changes of every vector-primary index into `group`,
 /// with their outbound queue entries. Returns whether any index changed.
+#[cfg(feature = "vector")]
 async fn stage_vector_primary<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     merged: &mut OwnedSourceCommit<S, Vec<AnyPublication>>,

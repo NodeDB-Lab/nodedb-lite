@@ -1,3 +1,4 @@
+#[cfg(feature = "array")]
 pub mod array;
 #[cfg(feature = "sync")]
 pub mod client;
@@ -20,6 +21,7 @@ pub mod transport;
 pub use constants::PUSH_DRAIN_LIMIT;
 
 pub use crate::nodedb::RemoteRow;
+#[cfg(feature = "array")]
 pub use array::KvOpLogStore;
 #[cfg(feature = "sync")]
 pub use client::{SyncClient, SyncConfig, SyncFault, SyncState};

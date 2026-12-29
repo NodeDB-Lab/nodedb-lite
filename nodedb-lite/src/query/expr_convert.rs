@@ -89,6 +89,7 @@ mod tests {
             pattern: Box::new(SExpr::Literal(SqlValue::String(pattern.into()))),
             negated,
             case_insensitive,
+            escape: None,
         };
         assert_eq!(eval(&like(false, false, "al%"), 0), Value::Bool(true));
         assert_eq!(eval(&like(true, false, "al%"), 0), Value::Bool(false));

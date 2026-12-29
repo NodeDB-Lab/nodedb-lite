@@ -53,6 +53,7 @@ impl<S: StorageEngine> ColumnarDefaults<S> {
         let catalog = LiteCatalog::new(
             Arc::clone(&engine.crdt),
             Arc::clone(&engine.strict),
+            #[cfg(feature = "columnar")]
             Arc::clone(&engine.columnar),
             HashMap::new(),
         )

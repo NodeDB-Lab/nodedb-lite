@@ -19,11 +19,14 @@ use nodedb_types::Namespace;
 use crate::engine::document::history::key::coll_prefix;
 use crate::engine::document::history::ops::flags;
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "graph")]
 use crate::engine::graph::label_clear::{self, DropCsr};
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
 use crate::engine::strict::forget::ForgetStrictCollection;
 use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::PreparedVectorDrop;
 use crate::error::LiteError;
 use crate::nodedb::KvLocalState;
@@ -69,16 +72,20 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ) -> Result<(), LiteError> {
         let order =
             crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits).await?;
+        #[cfg(feature = "columnar")]
         let columnar = match self.columnar.schema(name)? {
             Some(_) => Some(self.columnar.prepare_drop(name).await?),
             None => None,
         };
+        #[cfg(feature = "vector")]
         let vectors = PreparedVectorDrop::prepare(&self.vector_state, name).await?;
+        #[cfg(feature = "vector")]
         let has_vector_keys = vectors.has_keys();
         let metric = self.prepare_metric_clear(name).await?;
         let ddl = self.indexes.admit_ddl(&self.fts_state.commits).await?;
         // The edge gate keeps every label write of the collection out until
         // its CSR leaves.
+        #[cfg(feature = "graph")]
         let edge_gate = self.edge_write_gates.lock(name).await;
 
         let (mut writes, strict) = match self.strict.schema(name) {
@@ -88,6 +95,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             ),
             None => (Vec::new(), None),
         };
+        #[cfg(feature = "columnar")]
         let (catalog, segments) = match columnar {
             Some(columnar) => {
                 writes.extend(columnar.writes);
@@ -95,6 +103,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             }
             None => (None, None),
         };
+        #[cfg(not(feature = "columnar"))]
+        let catalog: Option<()> = None;
         let metric = match metric {
             Some(mut metric) => {
                 writes.extend(metric.source_writes(Arc::clone(&self.governor))?);
@@ -109,24 +119,49 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         writes.extend(index_writes);
         writes.extend(crate::query::kv_ops::indexes::kv_row_deletes(&*self.storage, name).await?);
         writes.extend(self.document_history_deletes(name).await?);
+        #[cfg(feature = "graph")]
         writes.extend(label_clear::collection_deletes(self.storage.as_ref(), name).await?);
+        #[cfg(feature = "fts")]
         let (text_writes, text) = self.fts_state.prepare_collection_drop(name)?;
+        #[cfg(feature = "fts")]
         writes.extend(text_writes);
+        #[cfg(not(feature = "fts"))]
+        let text: Option<()> = None;
         let mut sparse =
             PreparedSparseClear::prepare(&self.sparse_state, self.storage.as_ref(), &[name])
                 .await?;
         writes.extend(sparse.take_writes());
 
+        #[cfg(feature = "vector")]
         let (vector_writes, vector_sources, lease) = vectors.into_parts();
+        #[cfg(feature = "vector")]
         writes.extend(vector_writes);
+        #[cfg(not(feature = "vector"))]
+        let vector_sources: Option<()> = None;
+        #[cfg(feature = "spatial")]
         let mut spatial = PreparedSpatialMutation::new(
             self.spatial_handles(),
             crate::runtime::next_system_ordinal(permit.ordinal_admission()),
         );
         // A purge queues no spatial delete for Origin.
+        #[cfg(feature = "spatial")]
         drop(spatial.drop_collection(self.storage.as_ref(), name).await?);
+        #[cfg(feature = "spatial")]
         writes.extend(spatial.take_writes()?);
+        #[cfg(not(feature = "spatial"))]
+        let spatial: Option<()> = None;
         writes.extend(collection_meta_deletes(name));
+
+        #[cfg(feature = "graph")]
+        let csr_drop = DropCsr::new(
+            Arc::clone(&self.csr),
+            Arc::clone(&self.csr_published),
+            Arc::clone(&self.csr_state),
+            Arc::clone(&self.fts_state.commits.snapshots),
+            name,
+        );
+        #[cfg(not(feature = "graph"))]
+        let csr_drop: Option<()> = None;
 
         // The catalog change exposes first, then each engine in turn.
         let publication = (
@@ -142,13 +177,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                             (
                                 (metric, text),
                                 (
-                                    DropCsr::new(
-                                        Arc::clone(&self.csr),
-                                        Arc::clone(&self.csr_published),
-                                        Arc::clone(&self.csr_state),
-                                        Arc::clone(&self.fts_state.commits.snapshots),
-                                        name,
-                                    ),
+                                    csr_drop,
                                     (
                                         ForgetKvCollection {
                                             local: Arc::clone(&self.kv_local),
@@ -169,8 +198,10 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         // The locks hold until the batch resolves, and release in reverse
         // order of taking.
         let guards: Vec<Box<dyn Send>> = vec![
+            #[cfg(feature = "graph")]
             Box::new(edge_gate),
             Box::new(ddl),
+            #[cfg(feature = "vector")]
             Box::new(lease),
             Box::new(order),
         ];
@@ -184,14 +215,20 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
         .execute_admitted(permit)
         .await?;
+        #[cfg(feature = "vector")]
         if has_vector_keys {
             PreparedVectorDrop::drain_dropped(&self.vector_state).await?;
         }
         self.remove_schema_version(name);
         self.forget_field_rules(name)?;
+        #[cfg(feature = "columnar")]
         match segments {
             Some(segments) => self.columnar.remove_dropped_segments(segments).await,
             None => Ok(()),
+        }
+        #[cfg(not(feature = "columnar"))]
+        {
+            Ok(())
         }
     }
 

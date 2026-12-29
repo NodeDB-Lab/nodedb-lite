@@ -3,10 +3,15 @@
 //! Phase 2 of `NodeDbLite::flush`: heavy serialization and segment/storage I/O
 //! executed with `admit_exclusive` released.
 
-use nodedb_types::Namespace;
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+#[cfg(any(not(target_arch = "wasm32"), feature = "graph"))]
+use nodedb_types::error::NodeDbError;
+use nodedb_types::error::NodeDbResult;
 
-use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::engine::StorageEngine;
+#[cfg(feature = "graph")]
+use crate::storage::engine::WriteOp;
+#[cfg(feature = "graph")]
+use nodedb_types::Namespace;
 
 use super::super::types::NodeDbLite;
 use super::phase1::FlushPlan;
@@ -14,6 +19,7 @@ use super::phase1::FlushPlan;
 impl<S: StorageEngine> NodeDbLite<S> {
     /// Run heavy serialization and durable segment/payload writes outside `admit_exclusive`.
     pub(super) async fn execute_flush_io(&self, plan: &mut FlushPlan) -> NodeDbResult<()> {
+        #[cfg(feature = "graph")]
         if let Some(csr_cap) = &plan.csr {
             let mut serialized = Vec::with_capacity(csr_cap.dirty.len());
             for (name, index, epoch) in &csr_cap.dirty {
@@ -25,6 +31,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             plan.csr_serialized = serialized;
         }
 
+        #[cfg(feature = "graph")]
         if let Some(csr_cap) = &plan.csr {
             let mut batch_ops = Vec::new();
             let mutating_csr = !plan.csr_serialized.is_empty() || !csr_cap.removed.is_empty();
@@ -55,7 +62,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "graph"))]
         if let Some(csr_cap) = &plan.csr {
             super::segments::write_csr_segments(
                 self.storage.as_ref(),
@@ -65,6 +72,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
         }
 
+        #[cfg(feature = "vector")]
         if let Some(vector_cap) = &mut plan.vector {
             super::segments::write_vector_backings(
                 self.storage.as_ref(),
@@ -74,6 +82,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
         }
 
+        #[cfg(feature = "spatial")]
         if let Some(spatial_cap) = &plan.spatial {
             crate::engine::spatial::checkpoint::flush_spatial_selective(
                 self.storage.as_ref(),
@@ -82,6 +91,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
         }
 
+        #[cfg(feature = "fts")]
         if let Some(fts_cap) = plan.fts.take() {
             plan.fts_meta = Some((fts_cap.epoch, fts_cap.needs_complete));
             crate::engine::fts::checkpoint::write_serialized_fts_selective(

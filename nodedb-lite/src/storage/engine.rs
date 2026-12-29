@@ -368,7 +368,7 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// falling back to the legacy blob checkpoint path.
     ///
     /// Only available on non-WASM targets (mmap is required).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "vector"))]
     fn as_vector_segment_ext(
         &self,
     ) -> Option<&dyn crate::storage::vector_segment_ext::VectorSegmentExt> {
@@ -381,7 +381,7 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// falling back to the KV blob path.
     ///
     /// Only available on non-WASM targets.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
     fn as_array_segment_ext(
         &self,
     ) -> Option<&dyn crate::storage::array_segment_ext::ArraySegmentExt> {
@@ -434,7 +434,7 @@ pub trait StorageEngine: Send + Sync + 'static {
     /// checkpoint blobs.
     ///
     /// Only available on non-WASM targets.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "spatial"))]
     fn as_spatial_segment_ext(
         &self,
     ) -> Option<&dyn crate::storage::spatial_segment_ext::SpatialSegmentExt> {

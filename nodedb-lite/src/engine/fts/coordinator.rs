@@ -147,6 +147,7 @@ impl FtsState {
     }
 
     /// Persist collection deletion policy before its source metadata changes.
+    #[cfg(feature = "fts")]
     pub(crate) async fn persist_collection_tombstone<S: crate::storage::engine::StorageEngine>(
         &self,
         storage: &S,
@@ -179,17 +180,20 @@ impl FtsState {
         Ok(())
     }
 
+    #[cfg(feature = "fts")]
     pub(crate) fn checkpoint_trusted(&self) -> bool {
         self.checkpoint_trusted.load(Ordering::Acquire)
     }
 
     /// Keep the stored text checkpoint incomplete, so the next open rebuilds text from stored rows.
     pub(crate) fn distrust_checkpoint(&self) {
+        #[cfg(feature = "fts")]
         self.checkpoint_trusted.store(false, Ordering::Release);
     }
 
     /// Only successful full startup recovery restores trust.
     pub(crate) fn mark_checkpoint_trusted(&self) {
+        #[cfg(feature = "fts")]
         self.checkpoint_trusted.store(true, Ordering::Release);
     }
 }
@@ -210,6 +214,7 @@ impl TextMutationGuard {
 impl Drop for TextMutationGuard {
     fn drop(&mut self) {
         if self.armed {
+            #[cfg(feature = "fts")]
             self.state
                 .checkpoint_trusted
                 .store(false, Ordering::Release);

@@ -7,12 +7,42 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "columnar")]
 use super::composite_key::declared_key_columns;
+#[cfg(feature = "columnar")]
 use super::identity::with_columnar_identity;
+#[cfg(feature = "columnar")]
 use super::parser::parse_columns;
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Handle: CREATE COLLECTION <name> (<col_defs>) WITH storage = 'columnar'
+    #[cfg(not(feature = "columnar"))]
+    pub(in crate::query) async fn handle_create_columnar(
+        &self,
+        _sql: &str,
+        _name: &str,
+        _bitemporal: bool,
+    ) -> Result<QueryResult, LiteError> {
+        Err(LiteError::EngineNotCompiled {
+            engine: "columnar",
+            feature: "columnar",
+        })
+    }
+
+    /// Handle: DROP COLLECTION <name> (for columnar collections).
+    #[cfg(not(feature = "columnar"))]
+    pub(in crate::query) async fn handle_drop_columnar(
+        &self,
+        _name: &str,
+    ) -> Result<QueryResult, LiteError> {
+        Err(LiteError::EngineNotCompiled {
+            engine: "columnar",
+            feature: "columnar",
+        })
+    }
+
+    /// Handle: CREATE COLLECTION <name> (<col_defs>) WITH storage = 'columnar'
+    #[cfg(feature = "columnar")]
     pub(in crate::query) async fn handle_create_columnar(
         &self,
         sql: &str,
@@ -110,6 +140,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ///
     /// The drop runs under write admission. The collection's sparse entries
     /// with their source rows leave in the catalog removal's batch.
+    #[cfg(feature = "columnar")]
     pub(in crate::query) async fn handle_drop_columnar(
         &self,
         name: &str,

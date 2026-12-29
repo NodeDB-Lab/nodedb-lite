@@ -6,9 +6,12 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(feature = "array")]
 use crate::engine::array::ArrayPublished;
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::CollectionState;
 use crate::engine::crdt::CrdtPublished;
+#[cfg(feature = "graph")]
 use crate::engine::graph::CsrPublished;
 use crate::engine::timeseries::TimeseriesPublished;
 use crate::error::LiteError;
@@ -79,9 +82,12 @@ pub struct PinnedRead {
     structural_seq: Arc<HashMap<String, u64>>,
     kv_overlay: Arc<KvOverlay>,
     crdt: Option<Arc<CrdtPublished>>,
+    #[cfg(feature = "columnar")]
     columnar: HashMap<String, Arc<CollectionState>>,
     timeseries: Option<Arc<TimeseriesPublished>>,
+    #[cfg(feature = "graph")]
     csr: Option<Arc<CsrPublished>>,
+    #[cfg(feature = "array")]
     array: Option<Arc<ArrayPublished>>,
     /// Holds the purge horizon at or below `cut.ordinal`. It drops after the backend reader.
     lease: SnapshotLease,
@@ -99,9 +105,12 @@ impl PinnedRead {
             structural_seq: capture.structural_seq,
             kv_overlay: capture.kv_overlay,
             crdt: capture.crdt,
+            #[cfg(feature = "columnar")]
             columnar: capture.columnar,
             timeseries: capture.timeseries,
+            #[cfg(feature = "graph")]
             csr: capture.csr,
+            #[cfg(feature = "array")]
             array: capture.array,
             lease: capture.lease,
         }
@@ -115,9 +124,12 @@ impl PinnedRead {
             structural_seq: capture.structural_seq,
             kv_overlay: capture.kv_overlay,
             crdt: capture.crdt,
+            #[cfg(feature = "columnar")]
             columnar: capture.columnar,
             timeseries: capture.timeseries,
+            #[cfg(feature = "graph")]
             csr: capture.csr,
+            #[cfg(feature = "array")]
             array: capture.array,
             lease: capture.lease,
         }
@@ -144,11 +156,13 @@ impl PinnedRead {
     }
 
     /// The immutable columnar state for `collection` captured at this pin's commit.
+    #[cfg(feature = "columnar")]
     pub(crate) fn columnar_state(&self, collection: &str) -> Option<&Arc<CollectionState>> {
         self.columnar.get(collection)
     }
 
     /// Columnar collection names present when this pin was captured.
+    #[cfg(feature = "columnar")]
     pub(crate) fn columnar_collection_names(&self) -> Vec<String> {
         self.columnar.keys().cloned().collect()
     }
@@ -159,11 +173,13 @@ impl PinnedRead {
     }
 
     /// The CSR directory captured at this pin's commit, when wired.
+    #[cfg(feature = "graph")]
     pub(crate) fn csr(&self) -> Option<&Arc<CsrPublished>> {
         self.csr.as_ref()
     }
 
     /// The array state directory captured at this pin's commit, when wired.
+    #[cfg(feature = "array")]
     pub(crate) fn array(&self) -> Option<&Arc<ArrayPublished>> {
         self.array.as_ref()
     }

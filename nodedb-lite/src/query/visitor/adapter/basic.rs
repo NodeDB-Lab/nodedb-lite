@@ -66,8 +66,11 @@ pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
         let rls = engine.rls_read_filters(&collection)?;
         // A bounded indexed field lets the index list the candidate rows;
         // every filter below still applies to them.
+        #[cfg(feature = "vector")]
         let vector_primary =
             crate::query::document_ops::reads_vector_primary::declared(engine, &collection).await?;
+        #[cfg(not(feature = "vector"))]
+        let vector_primary = false;
         // A current schemaless scan inside a block merges the block's own
         // writes. The indexes hold published entries only, so it scans.
         let own_writes = if engine_type == EngineType::DocumentSchemaless

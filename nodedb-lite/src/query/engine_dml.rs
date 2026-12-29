@@ -19,7 +19,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         args: nodedb_sql::InsertVisitArgs<'_>,
     ) -> Result<QueryResult, LiteError> {
         if args.route == WriteRoute::ColumnarFamily {
+            #[cfg(feature = "columnar")]
             return crate::query::visitor::dml::columnar::insert(self, permit, args).await;
+            #[cfg(not(feature = "columnar"))]
+            return Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
+            });
         }
         let rows = args.rows.len();
         let mutations = args
@@ -69,7 +75,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         request: crate::query::visitor::dml::direct::DirectUpdate<'_>,
     ) -> Result<QueryResult, LiteError> {
         if is_columnar_family(engine) {
+            #[cfg(feature = "columnar")]
             return crate::query::visitor::dml::columnar::update(self, permit, request).await;
+            #[cfg(not(feature = "columnar"))]
+            return Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
+            });
         }
         crate::query::visitor::dml::direct::update(self, permit, request).await
     }
@@ -84,6 +96,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         returning: Option<&ResolvedReturning>,
     ) -> Result<QueryResult, LiteError> {
         if is_columnar_family(engine) {
+            #[cfg(feature = "columnar")]
             return crate::query::visitor::dml::columnar::delete(
                 self,
                 permit,
@@ -93,6 +106,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 returning,
             )
             .await;
+            #[cfg(not(feature = "columnar"))]
+            return Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
+            });
         }
         crate::query::visitor::dml::direct::delete(
             self,

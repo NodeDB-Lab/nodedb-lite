@@ -11,9 +11,15 @@
 //! - `graph` — CSR adjacency rebuild (CRDT + GraphHistory)
 //! - `graph_edge_migration` — one-time legacy edge CRDT key rewrite
 
+#[cfg(all(feature = "columnar", feature = "fts"))]
 mod columnar_text;
+#[cfg(feature = "graph")]
 pub(super) mod graph;
+#[cfg(feature = "graph")]
 pub(super) mod graph_edge_migration;
+#[cfg(feature = "fts")]
 mod sparse;
+#[cfg(feature = "spatial")]
 mod spatial;
+#[cfg(feature = "fts")]
 pub(super) mod text;

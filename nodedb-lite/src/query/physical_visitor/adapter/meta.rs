@@ -265,15 +265,31 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
             minimum_audit_retain_ms,
             schema_msgpack,
         } => {
-            let aid = array_id.clone();
-            let alter = crate::engine::array::alter::ArrayAlter {
-                audit_retain_ms: *audit_retain_ms,
-                minimum_audit_retain_ms: *minimum_audit_retain_ms,
-                schema: meta_ops::decode_altered_schema(&aid, schema_msgpack.as_deref())?,
-            };
-            Ok(Box::pin(async move {
-                meta_ops::handle_alter_array(engine, &aid, alter).await
-            }))
+            #[cfg(feature = "array")]
+            {
+                let aid = array_id.clone();
+                let alter = crate::engine::array::alter::ArrayAlter {
+                    audit_retain_ms: *audit_retain_ms,
+                    minimum_audit_retain_ms: *minimum_audit_retain_ms,
+                    schema: meta_ops::decode_altered_schema(&aid, schema_msgpack.as_deref())?,
+                };
+                Ok(Box::pin(async move {
+                    meta_ops::handle_alter_array(engine, &aid, alter).await
+                }))
+            }
+            #[cfg(not(feature = "array"))]
+            {
+                let _ = (
+                    array_id,
+                    audit_retain_ms,
+                    minimum_audit_retain_ms,
+                    schema_msgpack,
+                );
+                Err(LiteError::EngineNotCompiled {
+                    engine: "array",
+                    feature: "array",
+                })
+            }
         }
         MetaOp::PutSynonymGroup {
             tenant_id,

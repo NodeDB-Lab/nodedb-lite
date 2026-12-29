@@ -6,6 +6,7 @@
 //! through `vector_id_map`, and the payload row in the CRDT store, which is
 //! what `SELECT`, RETURNING, and predicate targeting read.
 
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
 use std::collections::HashMap;
 #[cfg(test)]
@@ -29,9 +30,13 @@ pub(super) use crate::query::on_conflict::apply_patch;
 pub(super) type StoredRow = (String, HashMap<String, Value>);
 
 /// The sidecar field that records the vector's dimension.
+#[cfg(feature = "vector")]
 pub(super) use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
+#[cfg(not(feature = "vector"))]
+pub(super) const EMBEDDING_DIM_FIELD: &str = "_embedding_dim";
 
 /// The HNSW bucket a `(collection, field)` pair writes into.
+#[cfg(feature = "vector")]
 pub(super) fn index_key(collection: &str, field: &str) -> VectorIndexKey {
     VectorIndexKey::new(collection, field)
 }

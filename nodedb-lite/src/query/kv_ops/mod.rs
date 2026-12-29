@@ -5,6 +5,9 @@ pub(crate) mod overlay;
 pub mod reads;
 pub mod sorted;
 pub(crate) mod source;
+#[cfg(feature = "sql")]
 pub mod sql_read;
+#[cfg(feature = "sql")]
 pub mod sync_capture;
+#[cfg(feature = "sql")]
 pub mod writes;

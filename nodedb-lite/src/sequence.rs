@@ -53,6 +53,7 @@ impl From<SequenceError> for LiteError {
     }
 }
 
+#[cfg(feature = "sql")]
 impl From<SequenceError> for nodedb_sql::SqlError {
     fn from(e: SequenceError) -> Self {
         let detail = e.to_string();

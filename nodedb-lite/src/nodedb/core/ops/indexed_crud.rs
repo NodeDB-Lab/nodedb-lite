@@ -12,6 +12,7 @@ use crate::engine::strict::crud::duplicate_primary_key;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::error::LiteError;
 use crate::nodedb::core::types::NodeDbLite;
+#[cfg(feature = "columnar")]
 use crate::query::columnar_ops::writes::{
     RowChange, RowDerived, RowImage, SourceParts, commit_derived,
 };
@@ -71,6 +72,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
 
             // Replicate to materialized columnar views (HTAP CDC).
+            #[cfg(feature = "columnar")]
             self.htap
                 .replicate_insert(guard.permit(), collection, values, engine)
                 .await?;
@@ -118,6 +120,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
 
             // Replicate delete to materialized columnar views (HTAP CDC).
+            #[cfg(feature = "columnar")]
             self.htap
                 .replicate_delete(guard.permit(), collection, pk, engine)
                 .await?;
@@ -128,6 +131,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Insert a row into a columnar collection and update secondary indexes.
+    #[cfg(feature = "columnar")]
     pub async fn columnar_insert(
         &self,
         collection: &str,

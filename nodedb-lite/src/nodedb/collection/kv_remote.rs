@@ -81,17 +81,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 key: rkey,
             },
         };
-        let source = crate::query::kv_ops::source::engine_source(&self.query_engine);
-        #[cfg(not(target_arch = "wasm32"))]
-        let source = {
-            let mut source = source;
-            source.queue = None;
+        #[cfg(feature = "sql")]
+        {
+            let source = crate::query::kv_ops::source::engine_source(&self.query_engine);
+            #[cfg(not(target_arch = "wasm32"))]
+            let source = {
+                let mut source = source;
+                source.queue = None;
+                source
+            };
             source
-        };
-        source
-            .commit(vec![write], order, None, false, 0)
-            .await
-            .map_err(NodeDbError::from)?;
+                .commit(vec![write], order, None, false, 0)
+                .await
+                .map_err(NodeDbError::from)?;
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (write, order);
+            return Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into());
+        }
         Ok(())
     }
 }
