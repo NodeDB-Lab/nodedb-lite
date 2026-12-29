@@ -117,24 +117,31 @@ mod tests {
         let db = open_db().await;
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_ref = Arc::clone(&attempts);
-        let value = retry_tx(db.as_ref(), &RetryConfig { max_attempts: 4 }, move |tx| {
-            let attempts_ref = Arc::clone(&attempts_ref);
-            Box::pin(async move {
-                let n = attempts_ref.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    return Err(NodeDbError::from_wire(
-                        nodedb_types::error::ErrorCode::WRITE_CONFLICT,
-                        "simulated conflict",
-                    ));
-                }
-                tx.execute_sql(
-                    "INSERT INTO items (id, val) VALUES ($1, $2)",
-                    &[Value::String("ok".into()), Value::Integer(42)],
-                )
-                .await?;
-                Ok(42_i64)
-            })
-        })
+        let value = retry_tx(
+            db.as_ref(),
+            &RetryConfig {
+                max_attempts: 4,
+                ..RetryConfig::default()
+            },
+            move |tx| {
+                let attempts_ref = Arc::clone(&attempts_ref);
+                Box::pin(async move {
+                    let n = attempts_ref.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Err(NodeDbError::from_wire(
+                            nodedb_types::error::ErrorCode::WRITE_CONFLICT,
+                            "simulated conflict",
+                        ));
+                    }
+                    tx.execute_sql(
+                        "INSERT INTO items (id, val) VALUES ($1, $2)",
+                        &[Value::String("ok".into()), Value::Integer(42)],
+                    )
+                    .await?;
+                    Ok(42_i64)
+                })
+            },
+        )
         .await
         .unwrap();
         assert_eq!(value, 42);
