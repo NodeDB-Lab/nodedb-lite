@@ -14,6 +14,7 @@ struct EngineCheck {
     feature: &'static str,
     namespaces: &'static [Namespace],
     meta_keys: &'static [&'static [u8]],
+    meta_prefixes: &'static [&'static [u8]],
 }
 
 const CHECK_VECTOR: EngineCheck = EngineCheck {
@@ -25,6 +26,7 @@ const CHECK_VECTOR: EngineCheck = EngineCheck {
         Namespace::VectorDeletePending,
     ],
     meta_keys: &[META_HNSW_COLLECTIONS],
+    meta_prefixes: &[],
 };
 
 const CHECK_FTS: EngineCheck = EngineCheck {
@@ -36,6 +38,7 @@ const CHECK_FTS: EngineCheck = EngineCheck {
         Namespace::FtsDeletePending,
     ],
     meta_keys: &[],
+    meta_prefixes: &[b"search_declaration:"],
 };
 
 const CHECK_GRAPH: EngineCheck = EngineCheck {
@@ -43,6 +46,7 @@ const CHECK_GRAPH: EngineCheck = EngineCheck {
     feature: "graph",
     namespaces: &[Namespace::Graph, Namespace::GraphHistory],
     meta_keys: &[META_CSR_COLLECTIONS, META_CSR_LEGACY],
+    meta_prefixes: &[b"graph_bitemporal:"],
 };
 
 const CHECK_SPATIAL: EngineCheck = EngineCheck {
@@ -54,13 +58,15 @@ const CHECK_SPATIAL: EngineCheck = EngineCheck {
         Namespace::SpatialDeletePending,
     ],
     meta_keys: &[],
+    meta_prefixes: &[],
 };
 
 const CHECK_COLUMNAR: EngineCheck = EngineCheck {
     engine: "columnar",
     feature: "columnar",
     namespaces: &[Namespace::Columnar, Namespace::ColumnarPending],
-    meta_keys: &[],
+    meta_keys: &[b"meta:columnar_collections"],
+    meta_prefixes: &[b"columnar_schema:"],
 };
 
 const CHECK_ARRAY: EngineCheck = EngineCheck {
@@ -72,6 +78,7 @@ const CHECK_ARRAY: EngineCheck = EngineCheck {
         Namespace::ArrayDelta,
     ],
     meta_keys: &[],
+    meta_prefixes: &[],
 };
 
 async fn has_engine_data<S: StorageEngine>(
@@ -85,6 +92,14 @@ async fn has_engine_data<S: StorageEngine>(
     }
     for &key in check.meta_keys {
         if storage.get(Namespace::Meta, key).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    for &prefix in check.meta_prefixes {
+        let scan = storage
+            .scan_prefix_from_budgeted(Namespace::Meta, prefix, None, 1, usize::MAX)
+            .await?;
+        if !scan.entries.is_empty() {
             return Ok(true);
         }
     }
@@ -170,12 +185,20 @@ mod tests {
             (Namespace::Vector, b"hnsw:c", &CHECK_VECTOR),
             (Namespace::Meta, META_HNSW_COLLECTIONS, &CHECK_VECTOR),
             (Namespace::Fts, b"fts:c", &CHECK_FTS),
+            (Namespace::Meta, b"search_declaration:c", &CHECK_FTS),
             (Namespace::Graph, b"csr:g", &CHECK_GRAPH),
             (Namespace::GraphHistory, b"g:1", &CHECK_GRAPH),
             (Namespace::Meta, META_CSR_COLLECTIONS, &CHECK_GRAPH),
             (Namespace::Meta, META_CSR_LEGACY, &CHECK_GRAPH),
+            (Namespace::Meta, b"graph_bitemporal:g", &CHECK_GRAPH),
             (Namespace::Spatial, b"sp:c", &CHECK_SPATIAL),
             (Namespace::Columnar, b"col:c", &CHECK_COLUMNAR),
+            (
+                Namespace::Meta,
+                b"meta:columnar_collections",
+                &CHECK_COLUMNAR,
+            ),
+            (Namespace::Meta, b"columnar_schema:c", &CHECK_COLUMNAR),
             (Namespace::Array, b"arr:a", &CHECK_ARRAY),
             (Namespace::ArrayOpLog, b"op:1", &CHECK_ARRAY),
             (Namespace::ArrayDelta, b"d:1", &CHECK_ARRAY),
