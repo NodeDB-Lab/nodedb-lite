@@ -21,24 +21,36 @@
 //! bytes and each `RESTART IDENTITY` sequence restarts.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "spatial")]
+use std::sync::Mutex;
 
 use tokio::sync::OwnedMutexGuard;
 
+#[cfg(all(feature = "fts", any(feature = "spatial", feature = "fts")))]
 use crate::engine::fts::FtsState;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::SpatialIndexManager;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::prepared::{SpatialStep, removals};
+#[cfg(feature = "columnar")]
 use crate::engine::timeseries::engine::prepared::PreparedTimeseriesMutation;
 use crate::error::LiteError;
+#[cfg(any(feature = "fts", feature = "spatial"))]
 use crate::nodedb::LockExt;
 use crate::query::document_ops::source_commit::OwnedSourceCommit;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
+#[cfg(any(feature = "fts", feature = "spatial"))]
 use crate::storage::publish_hook::CommitId;
+#[cfg(any(feature = "fts", feature = "spatial"))]
 use crate::storage::publish_notes::PublishNotes;
-use crate::storage::source_commit::{AnyPublication, PreparedSourcePublication};
+use crate::storage::source_commit::AnyPublication;
+#[cfg(any(feature = "fts", feature = "spatial"))]
+use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::marker::{Overlays, TruncateMarker};
 
@@ -72,14 +84,22 @@ pub(crate) async fn prepare_sparse_clear<S: StorageEngine>(
 /// Returns a removal step for each spatial source row the batch removes.
 /// The caller queues their deletes for Origin in the same batch, in one
 /// order with the block's spatial writes.
+#[cfg(feature = "spatial")]
+pub(crate) type PrepareRemoved = Vec<SpatialStep>;
+#[cfg(not(feature = "spatial"))]
+pub(crate) type PrepareRemoved = ();
+
 pub(crate) async fn prepare<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     merged: &mut OwnedSourceCommit<S, Vec<AnyPublication>>,
     truncates: &BTreeMap<String, TruncateMarker>,
-    stamp: TextStamp,
+    #[cfg(feature = "fts")] stamp: TextStamp,
     sparse: Option<PreparedSparseClear>,
-) -> Result<Vec<SpatialStep>, LiteError> {
+) -> Result<PrepareRemoved, LiteError> {
+    #[cfg(feature = "spatial")]
     let mut removed = Vec::new();
+    #[cfg(not(feature = "spatial"))]
+    let removed = ();
     if let Some(mut sparse) = sparse {
         merged.writes.extend(sparse.take_writes());
         merged
@@ -90,50 +110,61 @@ pub(crate) async fn prepare<S: StorageEngine>(
     if truncates.is_empty() {
         return Ok(removed);
     }
+    #[cfg(feature = "fts")]
     merged
         .writes
         .push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
-    let metric: Vec<&String> = truncates
-        .iter()
-        .filter(|(_, marker)| marker.metric)
-        .map(|(collection, _)| collection)
-        .collect();
-    if !metric.is_empty() {
-        let mut native = PreparedTimeseriesMutation::prepare(
-            Arc::clone(&engine.timeseries),
-            &engine.fts_state.commits,
-        )
-        .await?;
-        for collection in metric {
-            native.candidate.truncate_collection(collection);
+    #[cfg(feature = "columnar")]
+    {
+        let metric: Vec<&String> = truncates
+            .iter()
+            .filter(|(_, marker)| marker.metric)
+            .map(|(collection, _)| collection)
+            .collect();
+        if !metric.is_empty() {
+            let mut native = PreparedTimeseriesMutation::prepare(
+                Arc::clone(&engine.timeseries),
+                &engine.fts_state.commits,
+            )
+            .await?;
+            for collection in metric {
+                native.candidate.truncate_collection(collection);
+            }
+            merged
+                .writes
+                .extend(native.source_writes(Arc::clone(&engine.governor))?);
+            merged
+                .publication
+                .get_or_insert_with(Vec::new)
+                .push(AnyPublication::new(native));
         }
-        merged
-            .writes
-            .extend(native.source_writes(Arc::clone(&engine.governor))?);
-        merged
-            .publication
-            .get_or_insert_with(Vec::new)
-            .push(AnyPublication::new(native));
     }
+    #[cfg(not(feature = "columnar"))]
+    let _ = engine;
     let clears: Vec<(String, Overlays)> = truncates
         .iter()
         .filter(|(_, marker)| marker.overlays != Overlays::None)
         .map(|(collection, marker)| (collection.clone(), marker.overlays))
         .collect();
+    #[cfg(any(feature = "spatial", feature = "fts"))]
     if !clears.is_empty() {
         // Every spatial source row of a cleared collection leaves in the batch.
-        for (collection, _) in &clears {
-            let deletes = crate::engine::spatial::source::collection_deletes(
-                engine.storage.as_ref(),
-                collection,
-            )
-            .await?;
-            removed.extend(removals(&deletes));
-            merged.writes.extend(deletes);
+        #[cfg(feature = "spatial")]
+        {
+            for (collection, _) in &clears {
+                let deletes = crate::engine::spatial::source::collection_deletes(
+                    engine.storage.as_ref(),
+                    collection,
+                )
+                .await?;
+                removed.extend(removals(&deletes));
+                merged.writes.extend(deletes);
+            }
+            merged
+                .writes
+                .push(crate::engine::spatial::trust::incomplete_op()?);
         }
-        merged
-            .writes
-            .push(crate::engine::spatial::trust::incomplete_op()?);
+        #[cfg(feature = "fts")]
         {
             let mut manager = engine.fts_state.manager.lock_or_recover();
             for (collection, overlays) in &clears {
@@ -146,12 +177,17 @@ pub(crate) async fn prepare<S: StorageEngine>(
             .publication
             .get_or_insert_with(Vec::new)
             .push(AnyPublication::new(OverlayClear {
+                #[cfg(feature = "spatial")]
                 spatial: Arc::clone(&engine.spatial),
+                #[cfg(feature = "fts")]
                 fts: Arc::clone(&engine.fts_state),
                 clears,
+                #[cfg(feature = "fts")]
                 stamp,
             }));
     }
+    #[cfg(not(any(feature = "spatial", feature = "fts")))]
+    drop(clears);
     Ok(removed)
 }
 
@@ -166,6 +202,7 @@ pub(crate) async fn finish<S: StorageEngine>(
             engine.sequences.restart_collection_sequences(collection);
         }
     }
+    #[cfg(feature = "columnar")]
     for Retired {
         collection,
         segments,
@@ -178,82 +215,105 @@ pub(crate) async fn finish<S: StorageEngine>(
             .await?;
         drop(lease);
     }
+    #[cfg(not(feature = "columnar"))]
+    drop(retired);
     Ok(())
 }
 
 /// The publication that clears the overlays of every truncated collection.
 /// The R-tree clear queues no delete: the batch queued one for each
 /// removed source row.
+#[cfg(any(feature = "spatial", feature = "fts"))]
 struct OverlayClear {
+    #[cfg(feature = "spatial")]
     spatial: Arc<Mutex<SpatialIndexManager>>,
+    #[cfg(feature = "fts")]
     fts: Arc<FtsState>,
     clears: Vec<(String, Overlays)>,
     /// The stamp each cleared text ends at.
+    #[cfg(feature = "fts")]
     stamp: TextStamp,
 }
 
+#[cfg(any(feature = "spatial", feature = "fts"))]
 impl Drop for OverlayClear {
     fn drop(&mut self) {
-        let mut manager = self.fts.manager.lock_or_recover();
-        for (collection, overlays) in &self.clears {
-            if *overlays == Overlays::SpatialAndText {
-                manager.end_clear(collection);
+        #[cfg(feature = "fts")]
+        {
+            let mut manager = self.fts.manager.lock_or_recover();
+            for (collection, overlays) in &self.clears {
+                if *overlays == Overlays::SpatialAndText {
+                    manager.end_clear(collection);
+                }
             }
         }
     }
 }
 
+#[cfg(any(feature = "spatial", feature = "fts"))]
 impl PreparedSourcePublication for OverlayClear {
     /// The cleared trees drop after the gate. A text release error fences after the gate.
     fn expose(self, _commit: CommitId) -> PublishNotes {
         let Self {
+            #[cfg(feature = "spatial")]
             spatial,
+            #[cfg(feature = "fts")]
             fts,
             clears,
+            #[cfg(feature = "fts")]
             stamp,
         } = &self;
         let mut notes = PublishNotes::new();
+        #[cfg(feature = "spatial")]
         {
             let mut spatial = spatial.lock_or_recover();
             for (collection, _) in clears {
                 notes.defer_drop(spatial.clear_collection(collection));
             }
         }
-        let text: Vec<&String> = clears
-            .iter()
-            .filter(|(_, overlays)| *overlays == Overlays::SpatialAndText)
-            .map(|(collection, _)| collection)
-            .collect();
-        if text.is_empty() {
-            return notes;
+        #[cfg(not(feature = "fts"))]
+        {
+            let _ = clears;
+            notes
         }
-        let mut manager = fts.manager.lock_or_recover();
-        // Each collection's text ends even when an earlier one fails.
-        let mut released: Result<(), LiteError> = Ok(());
-        for collection in text {
-            let cleared = manager
-                .end_collection_text(collection, *stamp)
-                .and_then(|()| {
-                    if manager.is_suspended(collection) {
-                        manager.drop_collection(collection)?;
-                        manager.ensure_declaration_indices()?;
-                    }
-                    Ok(())
+        #[cfg(feature = "fts")]
+        {
+            let text: Vec<&String> = clears
+                .iter()
+                .filter(|(_, overlays)| *overlays == Overlays::SpatialAndText)
+                .map(|(collection, _)| collection)
+                .collect();
+            if text.is_empty() {
+                return notes;
+            }
+            let mut manager = fts.manager.lock_or_recover();
+            // Each collection's text ends even when an earlier one fails.
+            let mut released: Result<(), LiteError> = Ok(());
+            for collection in text {
+                let cleared = manager
+                    .end_collection_text(collection, *stamp)
+                    .and_then(|()| {
+                        if manager.is_suspended(collection) {
+                            manager.drop_collection(collection)?;
+                            manager.ensure_declaration_indices()?;
+                        }
+                        Ok(())
+                    });
+                released = released.and(cleared);
+            }
+            // The batch is durable and marked the text checkpoint incomplete, so
+            // a reopen rebuilds the index. The live index must not serve meanwhile.
+            drop(manager);
+            if let Err(error) = released {
+                let fts = Arc::clone(fts);
+                notes.after_gate(move || {
+                    fts.commits.fence(format!(
+                        "a committed TRUNCATE could not clear or restore its text indexes: {error}"
+                    ));
                 });
-            released = released.and(cleared);
+            }
+            notes
         }
-        // The batch is durable and marked the text checkpoint incomplete, so
-        // a reopen rebuilds the index. The live index must not serve meanwhile.
-        drop(manager);
-        if let Err(error) = released {
-            let fts = Arc::clone(fts);
-            notes.after_gate(move || {
-                fts.commits.fence(format!(
-                    "a committed TRUNCATE could not clear or restore its text indexes: {error}"
-                ));
-            });
-        }
-        notes
     }
 
     fn abort(self, error: LiteError) -> LiteError {

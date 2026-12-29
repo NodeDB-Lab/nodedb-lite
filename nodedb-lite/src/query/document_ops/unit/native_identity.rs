@@ -9,9 +9,11 @@ use nodedb_types::Value;
 
 use crate::error::LiteError;
 
+#[cfg(feature = "sql")]
 use super::materialize::protect_primary_key;
 
 /// Refuse an assignment that changes the key column `field`.
+#[cfg(feature = "sql")]
 pub(super) fn protect_assigned_key(
     collection: &str,
     field: &str,
@@ -43,7 +45,24 @@ pub(crate) async fn declared_primary_key_of<S: crate::storage::engine::StorageEn
     storage: &S,
     collection: &str,
 ) -> Result<Option<String>, LiteError> {
+    #[cfg(feature = "sql")]
     let metadata = super::super::field_rules::read_meta(storage, collection).await?;
+    #[cfg(not(feature = "sql"))]
+    let metadata = storage
+        .get(
+            nodedb_types::Namespace::Meta,
+            format!("collection:{collection}").as_bytes(),
+        )
+        .await?
+        .as_deref()
+        .map(|bytes| {
+            sonic_rs::from_slice::<crate::nodedb::CollectionMeta>(bytes).map_err(|error| {
+                LiteError::Corrupted {
+                    detail: format!("collection metadata for '{collection}' is invalid: {error}"),
+                }
+            })
+        })
+        .transpose()?;
     declared_primary_key(collection, metadata.as_ref())
 }
 
@@ -108,7 +127,18 @@ fn schemaless_fields_primary_key(
 ) -> Result<Option<String>, LiteError> {
     let keys: Vec<&str> = fields
         .iter()
-        .filter(|(_, type_hint)| crate::query::catalog_columns::declares_key(type_hint))
+        .filter(|(_, type_hint)| {
+            #[cfg(feature = "sql")]
+            {
+                crate::query::catalog_columns::declares_key(type_hint)
+            }
+            #[cfg(not(feature = "sql"))]
+            {
+                let upper = type_hint.to_ascii_uppercase();
+                let words: Vec<&str> = upper.split_whitespace().collect();
+                words.windows(2).any(|w| w == ["PRIMARY", "KEY"])
+            }
+        })
         .map(|(name, _)| name.as_str())
         .collect();
     match keys.as_slice() {
@@ -156,15 +186,46 @@ pub(crate) fn declared_key_identity(
         | Value::Float(_)
         | Value::Bool(_)
         | Value::Uuid(_) => Ok(crate::query::value_utils::value_to_string(value)),
-        Value::Decimal(value) => Ok(crate::query::coerce::sql_value_to_string(
-            &nodedb_sql::types::SqlValue::Decimal(*value),
-        )),
-        Value::DateTime(value) => Ok(crate::query::coerce::sql_value_to_string(
-            &nodedb_sql::types::SqlValue::Timestamptz(*value),
-        )),
-        Value::NaiveDateTime(value) => Ok(crate::query::coerce::sql_value_to_string(
-            &nodedb_sql::types::SqlValue::Timestamp(*value),
-        )),
+        Value::Decimal(value) => {
+            #[cfg(feature = "sql")]
+            {
+                Ok(crate::query::coerce::sql_value_to_string(
+                    &nodedb_sql::types::SqlValue::Decimal(*value),
+                ))
+            }
+            #[cfg(not(feature = "sql"))]
+            {
+                Ok(value.to_string())
+            }
+        }
+        Value::DateTime(value) => {
+            #[cfg(feature = "sql")]
+            {
+                Ok(crate::query::coerce::sql_value_to_string(
+                    &nodedb_sql::types::SqlValue::Timestamptz(*value),
+                ))
+            }
+            #[cfg(not(feature = "sql"))]
+            {
+                Ok(crate::query::value_utils::value_to_string(
+                    &Value::DateTime(*value),
+                ))
+            }
+        }
+        Value::NaiveDateTime(value) => {
+            #[cfg(feature = "sql")]
+            {
+                Ok(crate::query::coerce::sql_value_to_string(
+                    &nodedb_sql::types::SqlValue::Timestamp(*value),
+                ))
+            }
+            #[cfg(not(feature = "sql"))]
+            {
+                Ok(crate::query::value_utils::value_to_string(
+                    &Value::NaiveDateTime(*value),
+                ))
+            }
+        }
         Value::Null => Err(LiteError::BadRequest {
             detail: format!(
                 "declared primary-key column '{field}' in '{collection}' cannot be NULL"

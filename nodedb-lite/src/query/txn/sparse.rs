@@ -25,7 +25,9 @@ use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::AnyPublication;
 
-use super::block::{BlockState, StagedColumnar, TxnBlock};
+#[cfg(feature = "columnar")]
+use super::block::StagedColumnar;
+use super::block::{BlockState, TxnBlock};
 
 /// One public sparse write of a block, with the document-write mark of its
 /// collection when it staged.
@@ -82,6 +84,7 @@ fn document_mark<S: StorageEngine>(
             .get(collection)
             .map_or(0, |candidate| count(candidate.change_count())));
     }
+    #[cfg(feature = "columnar")]
     if engine.columnar.schema(collection)?.is_some() {
         return Ok(state
             .columnar
@@ -96,6 +99,7 @@ fn document_mark<S: StorageEngine>(
 pub(crate) struct DocumentCandidates<'a> {
     pub(crate) history: &'a HistoryWrite,
     pub(crate) strict: &'a BTreeMap<String, StrictCandidate>,
+    #[cfg(feature = "columnar")]
     pub(crate) columnar: &'a BTreeMap<String, StagedColumnar>,
 }
 
@@ -130,6 +134,7 @@ fn written_after<S: StorageEngine>(
             .get(collection)
             .is_some_and(|candidate| candidate.changed_from(from, step.doc_id())));
     }
+    #[cfg(feature = "columnar")]
     if engine.columnar.schema(collection)?.is_some() {
         return Ok(documents.columnar.get(collection).is_some_and(|staged| {
             staged.prepared.effects().iter().skip(from).any(|effect| {

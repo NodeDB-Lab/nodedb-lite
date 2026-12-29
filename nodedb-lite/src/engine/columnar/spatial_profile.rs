@@ -62,7 +62,17 @@ pub fn compute_geohash(
     }
     let [lng, lat] = *coordinates;
     if lng.is_finite() && lat.is_finite() {
-        Ok(Some(nodedb_spatial::geohash::geohash_encode(lng, lat, 8)))
+        #[cfg(feature = "spatial")]
+        {
+            Ok(Some(nodedb_spatial::geohash::geohash_encode(lng, lat, 8)))
+        }
+        #[cfg(not(feature = "spatial"))]
+        {
+            Err(LiteError::EngineNotCompiled {
+                engine: "spatial",
+                feature: "spatial",
+            })
+        }
     } else {
         Ok(None)
     }

@@ -60,10 +60,13 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
     let primary_key = args.primary_key.unwrap_or("id").to_string();
     Ok(Box::pin(async move {
         let columns = match route {
+            #[cfg(feature = "columnar")]
             WriteRoute::ColumnarFamily => engine
                 .columnar
                 .schema(&collection)?
                 .map(|schema| schema.columns),
+            #[cfg(not(feature = "columnar"))]
+            WriteRoute::ColumnarFamily => None,
             WriteRoute::Document => engine
                 .strict
                 .schema(&collection)
@@ -98,6 +101,7 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
             }
         }
         match route {
+            #[cfg(feature = "columnar")]
             WriteRoute::ColumnarFamily => {
                 columnar_upsert(
                     engine,
@@ -110,6 +114,11 @@ pub(in crate::query::visitor) fn lower_upsert<'a, S: StorageEngine + 'a>(
                 )
                 .await
             }
+            #[cfg(not(feature = "columnar"))]
+            WriteRoute::ColumnarFamily => Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
+            }),
             WriteRoute::Document => {
                 let updates = convert_typed_assignments(&assignments, &columns)?;
                 let mut mutations = Vec::with_capacity(rows.len());
@@ -206,6 +215,7 @@ fn check_primary_key_assignment(
     Ok(())
 }
 
+#[cfg(feature = "columnar")]
 async fn columnar_upsert<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &crate::engine::fts::coordinator::TextMutationPermit,

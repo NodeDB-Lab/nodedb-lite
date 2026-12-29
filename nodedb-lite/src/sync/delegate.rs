@@ -13,6 +13,7 @@ use super::delegate_array_catch_up::SyncArrayCatchUpDelegate;
 use super::delegate_catch_up::SyncCatchUpDelegate;
 use crate::engine::crdt::engine::PendingDelta;
 use crate::error::LiteError;
+#[cfg(feature = "array")]
 use crate::sync::array::PendingArrayOp;
 use crate::sync::outbound::columnar::PendingColumnarEntry;
 use crate::sync::outbound::fts::PendingFtsOperation;
@@ -156,6 +157,7 @@ pub trait SyncDelegate:
     /// applied (idempotent) or rejected (logged as a warning).
     ///
     /// Async because recording the high-water mark writes to storage.
+    #[cfg(feature = "array")]
     async fn handle_array_delta(
         &self,
         msg: &nodedb_types::sync::wire::ArrayDeltaMsg,
@@ -168,6 +170,7 @@ pub trait SyncDelegate:
     /// for again on the next catch-up. Returns the `ArrayAckMsg` for the
     /// highest HLC applied (or `None` if the batch was empty or all ops were
     /// idempotent/rejected).
+    #[cfg(feature = "array")]
     async fn handle_array_delta_batch(
         &self,
         msg: &nodedb_types::sync::wire::ArrayDeltaBatchMsg,
@@ -182,12 +185,14 @@ pub trait SyncDelegate:
     /// with a snapshot. Returns `None` for every other reason.
     ///
     /// [`RejectDisposition`]: crate::sync::array::RejectDisposition
+    #[cfg(feature = "array")]
     async fn handle_array_reject(
         &self,
         msg: &nodedb_types::sync::wire::ArrayRejectMsg,
     ) -> Option<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
 
     /// Buffer an `ArraySnapshot` header from Origin. Errors are logged.
+    #[cfg(feature = "array")]
     async fn handle_array_snapshot(&self, msg: &nodedb_types::sync::wire::ArraySnapshotMsg);
 
     /// Buffer an `ArraySnapshotChunk` from Origin.
@@ -198,6 +203,7 @@ pub trait SyncDelegate:
     /// Returns `None` while chunks remain. An assembly or apply error is
     /// logged and flags the array, so the next session asks for a snapshot
     /// again.
+    #[cfg(feature = "array")]
     async fn handle_array_snapshot_chunk(
         &self,
         msg: &nodedb_types::sync::wire::ArraySnapshotChunkMsg,
@@ -209,6 +215,7 @@ pub trait SyncDelegate:
     /// each starting at the array's catch-up high-water mark (or `Hlc::ZERO`
     /// when flagged for a snapshot). Drops partial snapshot assemblies from
     /// the previous session. Returns an empty list when no arrays exist.
+    #[cfg(feature = "array")]
     fn begin_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
 
     /// Apply an array frame from Origin whose body did not decode. It names
@@ -216,11 +223,13 @@ pub trait SyncDelegate:
     /// one catch-up request per array from its held mark, so this session
     /// asks Origin for the skipped op too. Each catch-up's end marker
     /// releases its array.
+    #[cfg(feature = "array")]
     fn hold_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg>;
 
     // ── Array push ───────────────────────────────────────────────────────────
     /// Up to `limit` queued local array ops with an HLC strictly greater than
     /// `after`, in HLC order. `None` starts at the head of the queue.
+    #[cfg(feature = "array")]
     async fn pending_array_ops(
         &self,
         after: Option<nodedb_array::sync::hlc::Hlc>,
@@ -231,10 +240,12 @@ pub trait SyncDelegate:
     ///
     /// On an error the caller does not send, and the op waits for a later
     /// tick.
+    #[cfg(feature = "array")]
     async fn persist_array_op_seq(&self, op: &PendingArrayOp) -> Result<(), LiteError>;
 
     /// Remove the queued array ops named in `hlcs`: ops Origin applied, and
     /// ops the push loop cannot encode. Ops no longer queued are skipped.
+    #[cfg(feature = "array")]
     async fn retire_array_ops(
         &self,
         hlcs: &[nodedb_array::sync::hlc::Hlc],
@@ -243,6 +254,7 @@ pub trait SyncDelegate:
     /// The `ArraySchema` body announcing `array`'s current schema to Origin:
     /// the schema HLC and Loro snapshot, read together. Returns `None` when
     /// `array` has no local schema.
+    #[cfg(feature = "array")]
     fn array_schema_announce(
         &self,
         array: &str,

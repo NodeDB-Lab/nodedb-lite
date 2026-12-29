@@ -11,6 +11,7 @@
 //! entries a read or a unique check counts.
 
 use nodedb_types::Namespace;
+#[cfg(feature = "sql")]
 use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
@@ -18,7 +19,9 @@ use crate::error::LiteError;
 use crate::index::durable::RowImage;
 use crate::index::key::{doc_id_of_key, key_of_doc_id};
 use crate::index::{IndexCatalog, IndexEngine};
+#[cfg(feature = "sql")]
 use crate::query::document_ops::indexes::{CreateIndexRequest, declare_index, drop_field_index};
+#[cfg(feature = "sql")]
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
@@ -141,6 +144,7 @@ pub(crate) async fn kv_row_deletes<S: StorageEngine>(
 /// build it from the rows the collection holds. The index is built whether
 /// or not `backfill` asks: an index missing existing rows would answer
 /// lookups without them.
+#[cfg(feature = "sql")]
 pub async fn kv_register_index<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -165,6 +169,7 @@ pub async fn kv_register_index<S: StorageEngine>(
 }
 
 /// DropIndex: remove the key-value index on `field` of `collection`.
+#[cfg(feature = "sql")]
 pub async fn kv_drop_index<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,

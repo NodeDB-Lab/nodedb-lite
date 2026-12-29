@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The outbound queue side of a purge.
 
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -14,6 +15,7 @@ pub(super) struct OutboundPurge<'a> {
     pub(super) collection: &'a str,
     pub(super) doc_id: &'a str,
     /// The vector indexes that held the document.
+    #[cfg(feature = "vector")]
     pub(super) held: &'a [VectorIndexKey],
     /// The document syncs, so Origin takes the deletes.
     pub(super) sync: bool,
@@ -36,6 +38,7 @@ pub(super) async fn stage_outbound_purge<S: StorageEngine>(
     purge: OutboundPurge<'_>,
 ) -> Result<u64, LiteError> {
     let mut dropped = 0u64;
+    #[cfg(feature = "vector")]
     if let Some(queue) = &engine.vector_outbound {
         let deletes = if purge.sync {
             super::vectors::outbound_deletes(purge.collection, purge.doc_id, purge.held)

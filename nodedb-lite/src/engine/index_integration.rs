@@ -26,9 +26,13 @@ use nodedb_types::columnar::ColumnType;
 use nodedb_types::geometry::SridGeometry;
 use nodedb_types::value::Value;
 
+#[cfg(feature = "fts")]
 use crate::engine::fts::FtsCollectionManager;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::SpatialIndexManager;
+#[cfg(feature = "vector")]
 pub(crate) use crate::engine::vector::prepared_source::has_vector_column;
 use crate::error::LiteError;
 use crate::nodedb::lock_ext::LockExt;
@@ -43,6 +47,7 @@ use crate::nodedb::lock_ext::LockExt;
 /// Fails with `MixedSrid` or `DataException` as `row_geometries` and
 /// `index_geometries` do. Every geometry column is checked before any
 /// index changes.
+#[cfg(all(feature = "spatial", feature = "fts"))]
 pub fn index_row(
     row: IndexedRow<'_>,
     spatial: &Mutex<SpatialIndexManager>,
@@ -95,6 +100,7 @@ pub struct IndexedRow<'a> {
 /// Fails with `MixedSrid` for a geometry in another SRID than its field's
 /// index. Every geometry is checked before any index changes, so a refusal
 /// changes no index. Every entry stamps `ordinal`.
+#[cfg(feature = "spatial")]
 pub(crate) fn index_geometries(
     collection: &str,
     row_id: &str,
@@ -157,6 +163,7 @@ pub(crate) fn row_geometries<'c>(
             continue;
         }
         if let Some(geom) = SridGeometry::from_value(val, crs)? {
+            #[cfg(feature = "spatial")]
             nodedb_spatial::TreeSrid::resolve(geom.srid, crs)?;
             out.push((col.name.as_str(), geom));
         }
@@ -171,6 +178,7 @@ pub(crate) fn row_geometries<'c>(
 ///
 /// Shares [`FtsCollectionManager::index_document_fields_at`] with schemaless
 /// documents, so a strict row and a document are searched the same way.
+#[cfg(feature = "fts")]
 pub(crate) fn index_row_text(
     collection: &str,
     row_id: &str,
@@ -214,6 +222,7 @@ pub(crate) struct GeohashRow<'a> {
 /// collection with no spatial profile, indexes nothing.
 ///
 /// Fails with `DataException` for an SRID `crs` does not define.
+#[cfg(all(feature = "fts", feature = "columnar"))]
 pub(crate) fn index_geohash(
     row: GeohashRow<'_>,
     fts: &Mutex<FtsCollectionManager>,
@@ -227,6 +236,7 @@ pub(crate) fn index_geohash(
         .index_field_at(row.collection, "_geohash", row.row_id, &hash, stamp)
 }
 
+#[cfg(feature = "columnar")]
 pub(crate) fn geohash_text(
     schema: &nodedb_types::columnar::ColumnarSchema,
     profile: Option<&nodedb_types::columnar::ColumnarProfile>,

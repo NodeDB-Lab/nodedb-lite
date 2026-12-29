@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+#[cfg(feature = "fts")]
 use nodedb_fts::index::analyzer_config::analyzer_exists;
 
 use crate::error::LiteError;
@@ -146,10 +147,15 @@ impl Parser<'_> {
                     Some(Token::String(name)) => name.trim().to_lowercase(),
                     _ => return Err(self.error("supply a single-quoted ANALYZER name")),
                 };
+                #[cfg(feature = "fts")]
                 if name.is_empty() || !analyzer_exists(&name) {
                     return Err(self.error(&format!(
                         "replace unknown ANALYZER '{name}' with a registered name"
                     )));
+                }
+                #[cfg(not(feature = "fts"))]
+                if name.is_empty() {
+                    return Err(self.error("supply a non-empty ANALYZER name"));
                 }
                 analyzer = Some(name);
             } else if self.peek().is_some_and(|token| token.keyword("FUZZY")) {

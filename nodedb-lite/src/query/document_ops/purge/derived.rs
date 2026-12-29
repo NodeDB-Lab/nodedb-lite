@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use crate::engine::fts::FtsState;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::PreparedCollectionMutation;
 use crate::engine::sparse_vector::SparseVectorState;
 use crate::engine::sparse_vector::prepared::PreparedSparseDocuments;
+#[cfg(feature = "vector")]
 use crate::engine::vector::{VectorIndexKey, VectorState};
 use crate::error::LiteError;
 use crate::index::IndexCatalog;
@@ -33,17 +35,26 @@ pub(super) struct DerivedCounts {
 /// after the vector sources publish, so it also drops the spans their
 /// deletes end.
 pub(super) struct PurgeDerived<S: StorageEngine> {
+    #[cfg(feature = "fts")]
     fts: Arc<FtsState>,
     indexes: Arc<IndexCatalog>,
     sparse_state: Arc<SparseVectorState>,
+    #[cfg(feature = "vector")]
     vector_state: Arc<VectorState<S>>,
+    #[cfg(feature = "spatial")]
     spatial: Arc<std::sync::Mutex<crate::engine::spatial::SpatialIndexManager>>,
     document: Option<PreparedDocumentIndexes>,
     sparse: PreparedSparseDocuments,
+    #[cfg(feature = "fts")]
     text: PreparedCollectionMutation,
+    #[cfg(feature = "vector")]
     spans: Vec<VectorIndexKey>,
+    #[cfg(feature = "spatial")]
     collection: String,
+    #[cfg(any(feature = "spatial", feature = "vector"))]
     doc_id: String,
+    #[cfg(not(feature = "vector"))]
+    _storage: std::marker::PhantomData<S>,
 }
 
 impl<S: StorageEngine> PurgeDerived<S> {
@@ -64,7 +75,7 @@ impl<S: StorageEngine> PurgeDerived<S> {
         collection: &str,
         doc_id: &str,
         document_indexes: bool,
-        spans: Vec<VectorIndexKey>,
+        #[cfg(feature = "vector")] spans: Vec<VectorIndexKey>,
         spatial_sources: Vec<WriteOp>,
     ) -> Result<(Self, Vec<WriteOp>, DerivedCounts), LiteError> {
         let removed = [(doc_id, None)];
@@ -87,38 +98,58 @@ impl<S: StorageEngine> PurgeDerived<S> {
             writes.extend(sparse.take_writes());
             sparse
         };
-        let text = engine
-            .fts_state
-            .manager
-            .lock_or_recover()
-            .purge_document(collection, doc_id)?;
-        counts.text = text.changes_text();
-        let spatial_entries = engine
-            .spatial
-            .lock_or_recover()
-            .document_entries(collection, doc_id);
-        counts.spatial_entries = u64::try_from(spatial_entries).unwrap_or(u64::MAX);
-        // The document's spatial source rows leave in the purge's batch. The
-        // stored checkpoint still holds the erased entries, so the batch
-        // marks it behind the source rows.
-        let spatial_changed = spatial_entries > 0 || !spatial_sources.is_empty();
-        writes.extend(spatial_sources);
-        if spatial_changed {
-            writes.push(crate::engine::spatial::trust::incomplete_op()?);
+        #[cfg(feature = "fts")]
+        let text = {
+            let text = engine
+                .fts_state
+                .manager
+                .lock_or_recover()
+                .purge_document(collection, doc_id)?;
+            counts.text = text.changes_text();
+            writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
+            text
+        };
+        #[cfg(feature = "spatial")]
+        {
+            let spatial_entries = engine
+                .spatial
+                .lock_or_recover()
+                .document_entries(collection, doc_id);
+            counts.spatial_entries = u64::try_from(spatial_entries).unwrap_or(u64::MAX);
+            // The document's spatial source rows leave in the purge's batch. The
+            // stored checkpoint still holds the erased entries, so the batch
+            // marks it behind the source rows.
+            let spatial_changed = spatial_entries > 0 || !spatial_sources.is_empty();
+            writes.extend(spatial_sources);
+            if spatial_changed {
+                writes.push(crate::engine::spatial::trust::incomplete_op()?);
+            }
         }
-        writes.push(crate::engine::fts::checkpoint::checkpoint_incomplete_op()?);
+        #[cfg(not(feature = "spatial"))]
+        writes.extend(spatial_sources);
+        #[cfg(not(any(feature = "fts", feature = "spatial", feature = "vector")))]
+        let _ = (collection, doc_id);
         let derived = Self {
+            #[cfg(feature = "fts")]
             fts: Arc::clone(&engine.fts_state),
             indexes: Arc::clone(&engine.indexes),
             sparse_state: Arc::clone(&engine.sparse_state),
+            #[cfg(feature = "vector")]
             vector_state: Arc::clone(&engine.vector_state),
+            #[cfg(feature = "spatial")]
             spatial: Arc::clone(&engine.spatial),
             document,
             sparse,
+            #[cfg(feature = "fts")]
             text,
+            #[cfg(feature = "vector")]
             spans,
+            #[cfg(feature = "spatial")]
             collection: collection.to_owned(),
+            #[cfg(any(feature = "spatial", feature = "vector"))]
             doc_id: doc_id.to_owned(),
+            #[cfg(not(feature = "vector"))]
+            _storage: std::marker::PhantomData,
         };
         Ok((derived, writes, counts))
     }
@@ -135,31 +166,38 @@ impl<S: StorageEngine> PreparedSourcePublication for PurgeDerived<S> {
             .manager
             .lock_or_recover()
             .publish_document_changes(self.sparse);
-        let published = self
-            .fts
-            .manager
-            .lock_or_recover()
-            .publish_collection_documents(self.text);
-        // The committed rows stay the truth. The checkpoint stays incomplete,
-        // so the next open rebuilds the text from stored rows.
-        if let Err(error) = published {
-            self.fts.distrust_checkpoint();
-            notes.after_gate(move || {
-                tracing::error!(
-                    %error,
-                    "text purge publication failed after commit; reopen rebuilds the collection's text from stored rows"
-                );
-            });
+        #[cfg(feature = "fts")]
+        {
+            let published = self
+                .fts
+                .manager
+                .lock_or_recover()
+                .publish_collection_documents(self.text);
+            // The committed rows stay the truth. The checkpoint stays incomplete,
+            // so the next open rebuilds the text from stored rows.
+            if let Err(error) = published {
+                self.fts.distrust_checkpoint();
+                notes.after_gate(move || {
+                    tracing::error!(
+                        %error,
+                        "text purge publication failed after commit; reopen rebuilds the collection's text from stored rows"
+                    );
+                });
+            }
         }
         // Each R-tree is derived state. The batch removed the document's
         // source rows, and the flush after the purge rewrites the checkpoint
         // without it.
+        #[cfg(feature = "spatial")]
         self.spatial
             .lock_or_recover()
             .purge_document(&self.collection, &self.doc_id);
-        let mut spans = self.vector_state.node_spans.lock_or_recover();
-        for key in &self.spans {
-            spans.forget_doc(key, &self.doc_id);
+        #[cfg(feature = "vector")]
+        {
+            let mut spans = self.vector_state.node_spans.lock_or_recover();
+            for key in &self.spans {
+                spans.forget_doc(key, &self.doc_id);
+            }
         }
         notes
     }

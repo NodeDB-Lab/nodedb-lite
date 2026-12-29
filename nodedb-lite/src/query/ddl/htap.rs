@@ -32,9 +32,20 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let columnar_schema = ColumnarSchema::new(source_schema.columns)
             .map_err(|e| LiteError::Query(e.to_string()))?;
 
-        self.columnar
-            .create_collection(&target, columnar_schema, ColumnarProfile::Plain, false)
-            .await?;
+        #[cfg(feature = "columnar")]
+        {
+            self.columnar
+                .create_collection(&target, columnar_schema, ColumnarProfile::Plain, false)
+                .await?;
+        }
+        #[cfg(not(feature = "columnar"))]
+        {
+            let _ = columnar_schema;
+            return Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
+            });
+        }
 
         // Register the CDC bridge.
         self.htap.register_view(&source, &target);
@@ -68,7 +79,13 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         self.htap.remove_view(&target);
 
         // Drop the underlying columnar collection.
+        #[cfg(feature = "columnar")]
         self.columnar.drop_collection(&target).await?;
+        #[cfg(not(feature = "columnar"))]
+        return Err(LiteError::EngineNotCompiled {
+            engine: "columnar",
+            feature: "columnar",
+        });
 
         Ok(QueryResult {
             columns: vec!["result".into()],

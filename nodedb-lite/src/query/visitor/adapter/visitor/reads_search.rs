@@ -14,6 +14,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::query::txn::block::TxnBlock;
 use crate::query::visitor::adapter::text_search::lower_text_search;
+#[cfg(feature = "vector")]
 use crate::query::visitor::adapter::vector_search::lower_vector_search;
 use crate::query::visitor::search::{
     lower_hybrid_search, lower_hybrid_search_triple, lower_multi_vector_search, lower_sparse_search,
@@ -27,7 +28,18 @@ pub(super) fn vector_search<'a, S: StorageEngine + 'a>(
     txn: Option<&'a TxnBlock>,
     args: VectorSearchVisitArgs<'_>,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_vector_search(engine, txn, args)
+    #[cfg(feature = "vector")]
+    {
+        lower_vector_search(engine, txn, args)
+    }
+    #[cfg(not(feature = "vector"))]
+    {
+        let _ = (engine, txn, args);
+        Err(LiteError::EngineNotCompiled {
+            engine: "vector",
+            feature: "vector",
+        })
+    }
 }
 
 pub(super) fn text_search<'a, S: StorageEngine + 'a>(

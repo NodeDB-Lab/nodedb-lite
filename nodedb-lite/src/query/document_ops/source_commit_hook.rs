@@ -4,17 +4,22 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "sql")]
 use crate::engine::crdt::engine::{
     BoundPreparedCrdtCommit, PreparedCrdtDurability, PublishedCrdtLease,
 };
 use crate::error::LiteError;
+#[cfg(feature = "sql")]
 use crate::index::IndexCatalog;
+#[cfg(feature = "sql")]
 use crate::index::store::IndexFlush;
+#[cfg(feature = "sql")]
 use crate::query::text_index::PreparedDerivedPublication;
 use crate::storage::engine::StorageEngine;
 use crate::storage::publish_hook::{CommitId, PublishHook};
 use crate::storage::publish_notes::PublishNotes;
 use crate::storage::snapshot::OrdinalDraws;
+#[cfg(feature = "sql")]
 use crate::storage::source_commit::PreparedSourcePublication;
 
 /// Owned secondary state that resolves with the source batch.
@@ -64,6 +69,7 @@ impl SourceCommitFinalizer for Vec<Box<dyn SourceCommitFinalizer>> {
 /// `at_publish` exposes them in this order: the prepared source, the CRDT
 /// units, the CRDT durability with its index flush, the derived state, then
 /// the finalizer.
+#[cfg(feature = "sql")]
 pub(super) struct SourceHook<S: StorageEngine, P: PreparedSourcePublication> {
     pub(super) publication: Option<P>,
     pub(super) units: Vec<BoundPreparedCrdtCommit>,
@@ -82,6 +88,7 @@ pub(super) struct SourceHook<S: StorageEngine, P: PreparedSourcePublication> {
 }
 
 /// The parts a [`SourceHook`] publishes.
+#[cfg(feature = "sql")]
 pub(super) struct SourceHookParts<S: StorageEngine, P: PreparedSourcePublication> {
     pub(super) publication: Option<P>,
     pub(super) units: Vec<BoundPreparedCrdtCommit>,
@@ -92,6 +99,7 @@ pub(super) struct SourceHookParts<S: StorageEngine, P: PreparedSourcePublication
     pub(super) draws: Arc<OrdinalDraws>,
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine, P: PreparedSourcePublication> SourceHook<S, P> {
     pub(super) fn new(parts: SourceHookParts<S, P>) -> Self {
         let leases = Vec::with_capacity(parts.units.len());
@@ -119,6 +127,7 @@ impl<S: StorageEngine, P: PreparedSourcePublication> SourceHook<S, P> {
     }
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine, P: PreparedSourcePublication> PublishHook for SourceHook<S, P> {
     fn after_durable(&mut self, commit: CommitId) {
         if let Some(publication) = &mut self.publication {

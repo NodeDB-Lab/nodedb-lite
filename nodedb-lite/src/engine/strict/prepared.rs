@@ -9,6 +9,7 @@ use nodedb_types::columnar::StrictSchema;
 use nodedb_types::columnar::schema::is_reserved_bitemporal_column;
 use nodedb_types::{Namespace, Value};
 
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::error::LiteError;
@@ -144,6 +145,7 @@ impl<S: StorageEngine> PreparedStrictUnit<S> {
 
     /// The stamp of the candidate's derived text. Only a bitemporal
     /// collection keeps the ended text, as its row history keeps the rows.
+    #[cfg(feature = "fts")]
     pub(crate) fn text_stamp(&self) -> TextStamp {
         TextStamp::new(self.ordinal, self.state.schema.bitemporal)
     }

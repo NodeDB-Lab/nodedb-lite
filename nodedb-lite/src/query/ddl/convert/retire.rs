@@ -17,27 +17,34 @@
 
 use std::collections::HashSet;
 
+#[cfg(feature = "vector")]
 use nodedb_types::Namespace;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::sparse_vector::clear::{PreparedSparseClear, PreparedSparseReplacement};
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::prepared::{PreparedSpatialMutation, removals};
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::{
     PreparedVectorDrop, PreparedVectorGroup, VectorPreparationLease, VectorSourceMutation,
 };
 use crate::error::LiteError;
 use crate::index::PreparedIndexDrop;
+#[cfg(any(feature = "fts", feature = "vector"))]
 use crate::nodedb::LockExt;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "fts")]
 use crate::query::text_index::PreparedTextPublication;
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::{StorageEngine, WriteOp};
 use crate::storage::source_commit::PreparedSourcePublication;
 
 use super::super::strict_retire::StrictRetirement;
+#[cfg(feature = "columnar")]
 use super::source::{ConvertSource, SourceKind};
 
 /// What a retirement moves to the converted rows. A drop moves nothing.
@@ -57,13 +64,19 @@ struct SchemalessRetirementArgs<'a, V, P> {
     landed: &'a HashSet<&'a str>,
     ordinal: i64,
     order: crate::query::kv_ops::source::WriteOrderLease,
+    #[cfg(feature = "vector")]
     vector_writes: Vec<WriteOp>,
+    #[cfg(feature = "vector")]
     vector_pub: V,
+    #[cfg(feature = "vector")]
     vector_lease: VectorPreparationLease,
+    #[cfg(feature = "spatial")]
     spatial: PreparedSpatialMutation,
     sparse_writes: Vec<WriteOp>,
     sparse_pub: P,
     metadata: Vec<WriteOp>,
+    #[cfg(not(feature = "vector"))]
+    _phantom: std::marker::PhantomData<V>,
 }
 
 /// The removals a retirement stages beside the source rows.
@@ -71,11 +84,15 @@ pub(super) struct SourceRemoval<S: StorageEngine> {
     /// The replacement of every sparse entry of the collection.
     pub(super) sparse: PreparedSparseReplacement,
     /// The vector node removals. The group holds the vector lease.
+    #[cfg(feature = "vector")]
     pub(super) vectors: PreparedVectorGroup<S>,
     /// The R-tree entry removals.
+    #[cfg(feature = "spatial")]
     pub(super) spatial: PreparedSpatialMutation,
     /// The ordinal the removals stamp.
     pub(super) ordinal: i64,
+    #[cfg(not(feature = "vector"))]
+    _phantom: std::marker::PhantomData<S>,
 }
 
 impl<S: StorageEngine> LiteQueryEngine<S> {
@@ -85,6 +102,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ///
     /// Returns the ordinal the batch publishes. A failed batch changes
     /// nothing, so the source stays whole.
+    #[cfg(feature = "columnar")]
     pub(super) async fn retire_converted_source(
         &self,
         permit: &TextMutationPermit,
@@ -116,25 +134,47 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ) -> Result<i64, LiteError> {
         let SourceRemoval {
             mut sparse,
+            #[cfg(feature = "vector")]
             vectors,
+            #[cfg(feature = "spatial")]
             spatial,
             ordinal,
+            ..
         } = self
             .stage_source_removal(permit, name, ids, &landing)
             .await?;
+        #[cfg(feature = "fts")]
         let (text_writes, text_pub) =
             self.stage_source_text_removal(name, ids, &landing.ids, ordinal)?;
+        #[cfg(not(feature = "fts"))]
+        let text_writes: Vec<WriteOp> = Vec::new();
+        #[cfg(feature = "vector")]
         let (vector_writes, vector_pub, vector_lease) = vectors.into_parts();
         let mut sparse_writes = sparse.take_writes();
         sparse_writes.extend(text_writes);
+        #[cfg(feature = "fts")]
+        let sparse_pub = (sparse, text_pub);
+        #[cfg(not(feature = "fts"))]
+        let sparse_pub = sparse;
+        #[cfg(feature = "vector")]
         let retirement = StrictRetirement {
             vector_writes,
             vector_pub,
             vector_lease,
+            #[cfg(feature = "spatial")]
             spatial,
-            sparse: (sparse, text_pub),
+            sparse: sparse_pub,
             sparse_writes,
             metadata: landing.metadata,
+        };
+        #[cfg(not(feature = "vector"))]
+        let retirement: StrictRetirement<(), _> = StrictRetirement {
+            #[cfg(feature = "spatial")]
+            spatial,
+            sparse: sparse_pub,
+            sparse_writes,
+            metadata: landing.metadata,
+            _phantom: std::marker::PhantomData,
         };
         self.commit_strict_retirement(permit, name, retirement)
             .await?;
@@ -157,11 +197,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let mut sparse =
             PreparedSparseClear::prepare(&self.sparse_state, self.storage.as_ref(), &[name])
                 .await?;
+        #[cfg(feature = "vector")]
         let vectors = PreparedVectorDrop::prepare(&self.vector_state, name).await?;
+        #[cfg(feature = "vector")]
         let has_vector_keys = vectors.has_keys();
+        #[cfg(feature = "vector")]
         let (vector_writes, vector_pub, vector_lease) = vectors.into_parts();
         let ordinal = next_system_ordinal(permit.ordinal_admission());
+        #[cfg(feature = "spatial")]
         let mut spatial = PreparedSpatialMutation::new(self.spatial_handles(), ordinal);
+        #[cfg(feature = "spatial")]
         drop(spatial.drop_collection(self.storage.as_ref(), name).await?);
         let sparse_writes = sparse.take_writes();
         let landed = HashSet::new();
@@ -172,15 +217,22 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             landed: &landed,
             ordinal,
             order,
+            #[cfg(feature = "vector")]
             vector_writes,
+            #[cfg(feature = "vector")]
             vector_pub,
+            #[cfg(feature = "vector")]
             vector_lease,
+            #[cfg(feature = "spatial")]
             spatial,
             sparse_writes,
             sparse_pub: sparse,
             metadata,
+            #[cfg(not(feature = "vector"))]
+            _phantom: std::marker::PhantomData::<()>,
         })
         .await?;
+        #[cfg(feature = "vector")]
         if has_vector_keys {
             PreparedVectorDrop::drain_dropped(&self.vector_state).await?;
         }
@@ -206,12 +258,16 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         self.kv_local.forget_collection(name);
         let SourceRemoval {
             mut sparse,
+            #[cfg(feature = "vector")]
             vectors,
+            #[cfg(feature = "spatial")]
             spatial,
             ordinal,
+            ..
         } = self
             .stage_source_removal(permit, name, ids, &landing)
             .await?;
+        #[cfg(feature = "vector")]
         let (vector_writes, vector_pub, vector_lease) = vectors.into_parts();
         let sparse_writes = sparse.take_writes();
         self.finish_schemaless_retirement(SchemalessRetirementArgs {
@@ -221,13 +277,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             landed: &landing.ids,
             ordinal,
             order,
+            #[cfg(feature = "vector")]
             vector_writes,
+            #[cfg(feature = "vector")]
             vector_pub,
+            #[cfg(feature = "vector")]
             vector_lease,
+            #[cfg(feature = "spatial")]
             spatial,
             sparse_writes,
             sparse_pub: sparse,
             metadata: landing.metadata,
+            #[cfg(not(feature = "vector"))]
+            _phantom: std::marker::PhantomData::<()>,
         })
         .await?;
         Ok(ordinal)
@@ -247,15 +309,23 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             landed,
             ordinal,
             order,
+            #[cfg(feature = "vector")]
             vector_writes,
+            #[cfg(feature = "vector")]
             vector_pub,
+            #[cfg(feature = "vector")]
             vector_lease,
+            #[cfg(feature = "spatial")]
             mut spatial,
             sparse_writes,
             sparse_pub,
             metadata,
+            ..
         } = args;
+        #[cfg(feature = "fts")]
         let (text_writes, text_pub) = self.stage_source_text_removal(name, ids, landed, ordinal)?;
+        #[cfg(not(feature = "fts"))]
+        let _ = (ids, landed, ordinal);
         let (mut history, ddl) = HistoryWrite::begin_exclusive(self, permit, name).await?;
         {
             let mut crdt = self.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
@@ -270,24 +340,35 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         commit
             .writes
             .extend(crate::query::kv_ops::indexes::kv_row_deletes(&*self.storage, name).await?);
+        #[cfg(feature = "vector")]
         commit.writes.extend(vector_writes);
+        #[cfg(feature = "vector")]
         commit.retained_guards.push(Box::new(vector_lease));
+        #[cfg(feature = "spatial")]
         commit.writes.extend(spatial.take_writes()?);
+        #[cfg(feature = "spatial")]
         commit.chain_finalizer(Box::new(spatial));
         commit.writes.extend(sparse_writes);
+        #[cfg(feature = "fts")]
         commit.writes.extend(text_writes);
         commit.writes.extend(metadata);
         commit.retained_guards.push(Box::new(ddl));
         commit.retained_guards.push(Box::new(order));
-        commit
-            .with_publication((vector_pub, (sparse_pub, (text_pub, dropped))))
-            .execute()
-            .await?;
+        #[cfg(all(feature = "vector", feature = "fts"))]
+        let publication = (vector_pub, (sparse_pub, (text_pub, dropped)));
+        #[cfg(all(feature = "vector", not(feature = "fts")))]
+        let publication = (vector_pub, (sparse_pub, dropped));
+        #[cfg(all(not(feature = "vector"), feature = "fts"))]
+        let publication = (sparse_pub, (text_pub, dropped));
+        #[cfg(all(not(feature = "vector"), not(feature = "fts")))]
+        let publication = (sparse_pub, dropped);
+        commit.with_publication(publication).execute().await?;
         self.remove_schema_version(name);
         self.forget_field_rules(name)?;
         Ok(())
     }
 
+    #[cfg(feature = "fts")]
     fn stage_source_text_removal(
         &self,
         name: &str,
@@ -343,23 +424,33 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             landing.sparse_rows,
         )
         .await?;
+        #[cfg(feature = "vector")]
         let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
         let ordinal = next_system_ordinal(permit.ordinal_admission());
+        #[cfg(feature = "spatial")]
         let spatial = self
             .stage_source_spatial_removal(name, &landing.ids, ordinal)
             .await?;
+        #[cfg(feature = "vector")]
         self.stage_source_vector_removal(&mut vectors, name, ids, &landing.ids, ordinal)
             .await?;
+        #[cfg(not(feature = "vector"))]
+        let _ = ids;
         Ok(SourceRemoval {
             sparse,
+            #[cfg(feature = "vector")]
             vectors,
+            #[cfg(feature = "spatial")]
             spatial,
             ordinal,
+            #[cfg(not(feature = "vector"))]
+            _phantom: std::marker::PhantomData,
         })
     }
 
     /// Stage at `ordinal` the removal of every R-tree entry `name` holds
     /// under an id no row of `landed` carries.
+    #[cfg(feature = "spatial")]
     async fn stage_source_spatial_removal(
         &self,
         name: &str,
@@ -380,6 +471,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     /// Stage into `group` at `ordinal` the removal of each source row of
     /// `ids` from every vector index of `name` that holds it. A row whose
     /// id a row of `landed` carries stays.
+    #[cfg(feature = "vector")]
     async fn stage_source_vector_removal(
         &self,
         group: &mut PreparedVectorGroup<S>,

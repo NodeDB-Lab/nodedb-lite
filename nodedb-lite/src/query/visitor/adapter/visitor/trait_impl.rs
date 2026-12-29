@@ -169,22 +169,15 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
         reads_scan::document_index_lookup(self.engine, self.context.txn, args)
     }
 
-    fn range_scan(
-        &mut self,
-        collection: &str,
-        field: &str,
-        lower: Option<&SqlValue>,
-        upper: Option<&SqlValue>,
-        limit: usize,
-    ) -> Result<LiteFut<'a>, LiteError> {
+    fn range_scan(&mut self, plan: &nodedb_sql::RangeScanPlan) -> Result<LiteFut<'a>, LiteError> {
         reads_scan::range_scan(
             self.engine,
             self.context.txn,
-            collection,
-            field,
-            lower,
-            upper,
-            limit,
+            &plan.collection,
+            &plan.field,
+            plan.lower.as_ref(),
+            plan.upper.as_ref(),
+            plan.limit.unwrap_or(usize::MAX),
         )
     }
 

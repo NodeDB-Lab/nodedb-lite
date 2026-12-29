@@ -22,11 +22,13 @@ use std::sync::{Arc, Mutex};
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
 use crate::config::LiteConfig;
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::ColumnarEngine;
 use crate::engine::fts::FtsState;
 use crate::engine::htap::HtapBridge;
 use crate::engine::sparse_vector::SparseVectorState;
 use crate::engine::strict::StrictEngine;
+#[cfg(feature = "vector")]
 use crate::engine::vector::{RestoredVectorState, VectorState};
 use crate::storage::access::StoreAccess;
 use crate::storage::engine::StorageEngine;
@@ -108,6 +110,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         let storage = Arc::new(storage);
         let checked_strict = StrictEngine::check_stored_keys(Arc::clone(&storage)).await?;
+        super::engine_gate::check_compiled_engines(storage.as_ref()).await?;
         #[cfg(not(target_arch = "wasm32"))]
         let vector_outbound = {
             let queue = Arc::new(
@@ -156,14 +159,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
         crate::engine::document::history::validate_storage_keys(storage.as_ref()).await?;
         let (sparse_manager, sparse_checkpoint_present) =
             Self::restore_sparse_indices(&storage).await?;
+        #[cfg(feature = "fts")]
         let (fts_manager, fts_checkpoint_complete) =
             Self::restore_fts_indices(&storage, &governor).await?;
+        #[cfg(feature = "fts")]
         let fts_state = Arc::new(FtsState::from_restored(fts_manager));
+        #[cfg(not(feature = "fts"))]
+        let fts_state = Arc::new(FtsState::new(Arc::clone(&governor)));
+        #[cfg(not(feature = "fts"))]
+        let fts_checkpoint_complete = true;
         fts_state.commits.snapshots.set_kv_local(&kv_local);
         fts_state
             .commits
             .snapshots
             .set_limits(config.snapshot_limits);
+        #[cfg(feature = "vector")]
         let (
             hnsw_map,
             hnsw_id_map,
@@ -172,15 +182,20 @@ impl<S: StorageEngine> NodeDbLite<S> {
             hnsw_flushed_stamps,
             hnsw_metadata_dirty,
         ) = Self::restore_hnsw_indices(&storage).await?;
+        #[cfg(feature = "spatial")]
         let spatial_memory = nodedb_mem::ScopedMemory::new(
             Arc::clone(&governor),
             nodedb_types::DatabaseId::DEFAULT,
             nodedb_types::TenantId::new(0),
             nodedb_mem::EngineId::Spatial,
         );
+        #[cfg(feature = "spatial")]
         let (spatial_manager, spatial_checkpoint_present) =
             Self::restore_spatial_indices(&storage, &spatial_memory).await?;
+        #[cfg(feature = "spatial")]
         let spatial = Arc::new(Mutex::new(spatial_manager));
+        #[cfg(not(feature = "spatial"))]
+        let spatial_checkpoint_present = true;
 
         // ── Restore Lite identity + CRDT state (snapshots, bitemporal
         // backfill, pending deltas, partial-flush safety, legacy CSR cleanup) ──
@@ -192,32 +207,37 @@ impl<S: StorageEngine> NodeDbLite<S> {
         .await?;
 
         // ── Restore per-collection CSR indices ──
+        #[cfg(feature = "graph")]
         let graph_memory = nodedb_mem::ScopedMemory::new(
             Arc::clone(&governor),
             nodedb_types::DatabaseId::DEFAULT,
             nodedb_types::TenantId::new(0),
             nodedb_mem::EngineId::Graph,
         );
+        #[cfg(feature = "graph")]
         let (csr, csr_restored) = Self::restore_csr_indices(&storage, &graph_memory).await?;
+        #[cfg(not(feature = "graph"))]
+        let csr_restored = true;
 
         // ── Restore strict document engine ──
         let strict = StrictEngine::restore_checked(checked_strict);
 
         // ── Restore columnar engine ──
+        #[cfg(feature = "columnar")]
         let columnar_memory = nodedb_mem::ScopedMemory::new(
             Arc::clone(&governor),
             nodedb_types::DatabaseId::DEFAULT,
             nodedb_types::TenantId::new(0),
             nodedb_mem::EngineId::Columnar,
         );
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "columnar"))]
         let mut columnar = ColumnarEngine::restore_with_commits(
             Arc::clone(&storage),
             columnar_memory.clone(),
             Arc::clone(&fts_state.commits),
         )
         .await?;
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "columnar"))]
         let columnar = ColumnarEngine::restore_with_commits(
             Arc::clone(&storage),
             columnar_memory.clone(),
@@ -225,7 +245,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         )
         .await?;
 
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "columnar"))]
         {
             if let Some(queue) = &columnar_outbound {
                 columnar.set_outbound(Arc::clone(queue));
@@ -238,9 +258,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let snapshots = &fts_state.commits.snapshots;
         crdt.set_snapshots(snapshots);
         snapshots.set_crdt_published(&crdt.published_handle());
+        #[cfg(feature = "columnar")]
         snapshots.set_columnar_collections(&columnar.collections_handle());
         let crdt = Arc::new(Mutex::new(crdt));
         let strict = Arc::new(strict);
+        #[cfg(feature = "columnar")]
         let columnar = Arc::new(columnar);
         let htap = Arc::new(HtapBridge::new());
         let mut restored_timeseries =
@@ -250,12 +272,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map_err(NodeDbError::from)?;
         snapshots.set_timeseries_published(&restored_timeseries.published_handle());
         let timeseries = Arc::new(Mutex::new(restored_timeseries));
+        #[cfg(feature = "vector")]
         let vector_memory = nodedb_mem::ScopedMemory::new(
             Arc::clone(&governor),
             nodedb_types::DatabaseId::DEFAULT,
             nodedb_types::TenantId::new(0),
             nodedb_mem::EngineId::Vector,
         );
+        #[cfg(feature = "vector")]
         let vector_state = Arc::new(VectorState::from_restored(RestoredVectorState {
             storage: Arc::clone(&storage),
             search_ef: 128,
@@ -268,39 +292,50 @@ impl<S: StorageEngine> NodeDbLite<S> {
             memory: vector_memory,
         }));
         let sparse_state = Arc::new(SparseVectorState::from_restored(sparse_manager));
+        #[cfg(feature = "array")]
         let mut array_engine = crate::engine::array::ArrayEngineState::open(&storage).await?;
+        #[cfg(feature = "array")]
         array_engine.set_snapshots(snapshots);
+        #[cfg(feature = "array")]
         snapshots.set_array_published(&array_engine.published_handle());
+        #[cfg(feature = "array")]
         let array_state = Arc::new(tokio::sync::Mutex::new(array_engine));
 
         // ── Array CRDT sync state (send path and receive path) — native only ──
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
         let array_sync =
             Self::build_array_sync_state(&storage, &array_state, access, config.sync_enabled)
                 .await?;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
         let array_schemas = array_sync.array_schemas;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
         let array_outbound = array_sync.array_outbound;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
         let array_outbound_writer = array_sync.array_outbound_writer;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
         let array_inbound = array_sync.array_inbound;
 
+        #[cfg(feature = "graph")]
         let csr_arc = Arc::new(Mutex::new(csr));
+        #[cfg(feature = "sql")]
         let query_engine =
             crate::query::LiteQueryEngine::new(crate::query::LiteQueryEngineParams {
                 crdt: Arc::clone(&crdt),
                 strict: Arc::clone(&strict),
+                #[cfg(feature = "columnar")]
                 columnar: Arc::clone(&columnar),
                 htap: Arc::clone(&htap),
                 storage: Arc::clone(&storage),
                 timeseries: Arc::clone(&timeseries),
+                #[cfg(feature = "vector")]
                 vector_state: Arc::clone(&vector_state),
+                #[cfg(feature = "array")]
                 array_state: Arc::clone(&array_state),
                 fts_state: Arc::clone(&fts_state),
                 sparse_state: Arc::clone(&sparse_state),
+                #[cfg(feature = "spatial")]
                 spatial: Arc::clone(&spatial),
+                #[cfg(feature = "graph")]
                 csr: Arc::clone(&csr_arc),
                 governor: Arc::clone(&governor),
                 kv_local: Arc::clone(&kv_local),
@@ -308,6 +343,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         // Load the stored user-defined CRS set before any rebuild below
         // resolves an SRID. An index on a custom SRID then rebuilds.
+        #[cfg(feature = "sql")]
         query_engine
             .crs()
             .load(&*storage)
@@ -318,7 +354,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // writes (SpatialOp::Insert, FtsIndexOp, KV, array) also enqueue for sync.
         // The queues exist only on native targets, so only native rebinds the
         // engine as mutable.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
         let query_engine = {
             let mut query_engine = query_engine;
             if let Some(ref q) = vector_outbound {
@@ -337,46 +373,72 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 query_engine.set_kv_outbound(Arc::clone(q));
             }
             // SQL and API array writes record through the same emitter when sync is enabled.
+            #[cfg(feature = "array")]
             if let Some(ref q) = array_outbound_writer {
                 query_engine.set_array_outbound(Arc::clone(q));
             }
             query_engine
         };
 
+        #[cfg(feature = "sql")]
         let sync_gate = Arc::clone(&query_engine.sync_gate);
+        #[cfg(not(feature = "sql"))]
+        let sync_gate = Arc::new(std::sync::RwLock::new(None));
+        #[cfg(feature = "sql")]
         let auth_context = query_engine.auth_context.clone();
+        #[cfg(not(feature = "sql"))]
+        let auth_context = crate::auth::AuthContextSlot::default();
+        #[cfg(feature = "sql")]
         let rls_policies = query_engine.rls_policies.clone();
+        #[cfg(not(feature = "sql"))]
+        let rls_policies = crate::auth::RlsPolicyRegistry::default();
         crdt.lock_or_recover()
             .set_rls(auth_context.clone(), rls_policies.clone());
+        #[cfg(all(feature = "sql", feature = "graph"))]
         let csr_published = Arc::clone(&query_engine.csr_published);
+        #[cfg(all(feature = "sql", feature = "graph"))]
         let csr_state = Arc::clone(&query_engine.csr_state);
+        #[cfg(all(not(feature = "sql"), feature = "graph"))]
+        let csr_published = Arc::new(Mutex::new(Arc::new(
+            crate::engine::graph::published::CsrPublished::default(),
+        )));
+        #[cfg(all(not(feature = "sql"), feature = "graph"))]
+        let csr_state = crate::engine::graph::tracker::CsrTrackerHandle::default();
         let last_flushed_source_seq =
             std::sync::atomic::AtomicU64::new(fts_state.commits.snapshots.source_seq());
         let db = Self {
             storage,
+            #[cfg(feature = "vector")]
             vector_state,
+            #[cfg(feature = "graph")]
             csr: csr_arc,
+            #[cfg(feature = "graph")]
             csr_published,
+            #[cfg(feature = "graph")]
             csr_state,
             crdt,
             governor,
             vector_mem_token: Mutex::new(None),
             graph_mem_token: Mutex::new(None),
             crdt_mem_token: Mutex::new(None),
+            #[cfg(feature = "sql")]
             query_engine,
             fts_state,
             sparse_state,
+            #[cfg(feature = "spatial")]
             spatial,
             strict,
+            #[cfg(feature = "columnar")]
             columnar,
             htap,
             timeseries,
+            #[cfg(feature = "array")]
             array_state,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
             array_schemas,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
             array_outbound,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
             array_inbound,
             #[cfg(not(target_arch = "wasm32"))]
             stream_seq,

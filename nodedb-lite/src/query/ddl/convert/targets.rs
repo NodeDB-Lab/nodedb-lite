@@ -21,15 +21,17 @@ use nodedb_types::result::QueryResult;
 use nodedb_types::value::Value;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictPutMode};
 use crate::error::LiteError;
 use crate::index::IndexEngine;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::unit::{
-    BlockStrict, DerivedEntries, derives, prepare_block_strict_with_removals, statement_rows,
-    strict_derived,
+    BlockStrict, prepare_block_strict_with_removals, statement_rows,
 };
+#[cfg(feature = "columnar")]
+use crate::query::document_ops::unit::{DerivedEntries, derives, strict_derived};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 use crate::storage::source_commit::AnyPublication;
@@ -94,6 +96,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         self.refuse_composite_source(source_name).await?;
         // A strict collection keys a row by one column.
         refuse_unsupported_composite_key(false, &declared_key_columns(&target_schema.columns))?;
+        #[cfg(feature = "fts")]
         crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
         // Read all documents from the source (CRDT/schemaless).
         let docs: Vec<Document> = {
@@ -196,9 +199,12 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         };
         let SourceRemoval {
             mut sparse,
+            #[cfg(feature = "vector")]
             mut vectors,
+            #[cfg(feature = "spatial")]
             mut spatial,
             ordinal,
+            ..
         } = self
             .stage_source_removal(permit, name, &doc_ids, &landing)
             .await?;
@@ -214,8 +220,11 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         let mut source =
             PreparedStrictUnit::begin(Arc::clone(&self.strict), permit.ordinal_admission(), name)?;
+        #[cfg(feature = "columnar")]
         let crs = self.crs_context();
+        #[cfg(feature = "columnar")]
         let geometry = derives(&schema.columns, DerivedEntries::Spatial);
+        #[cfg(feature = "spatial")]
         let mut steps = Vec::new();
         for (doc, values) in docs.iter().zip(rows) {
             let landed = source
@@ -224,39 +233,49 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 .map_err(|e| conversion_refused(name, "strict", &doc.id, e))?;
             // The row's R-tree entries derive as every strict write derives
             // them. Its vector nodes derive with the candidate below.
-            if !geometry {
-                continue;
+            #[cfg(all(feature = "columnar", feature = "spatial"))]
+            if geometry {
+                let derived = strict_derived(
+                    &crs,
+                    name,
+                    &schema.columns,
+                    &statement_rows(landed.as_slice()),
+                    DerivedEntries::Spatial,
+                    || ordinal,
+                )
+                .map_err(|e| conversion_refused(name, "strict", &doc.id, e))?;
+                steps.extend(derived.spatial);
             }
-            let derived = strict_derived(
-                &crs,
-                name,
-                &schema.columns,
-                &statement_rows(landed.as_slice()),
-                DerivedEntries::Spatial,
-                || ordinal,
-            )
-            .map_err(|e| conversion_refused(name, "strict", &doc.id, e))?;
-            steps.extend(derived.spatial);
+            #[cfg(not(all(feature = "columnar", feature = "spatial")))]
+            let _ = landed;
         }
         // The R-tree takes each row's geometries after the documents' entries leave.
+        #[cfg(feature = "spatial")]
         spatial.stage(steps)?;
-        let text_removals: Vec<(String, TextStamp)> = docs
-            .iter()
-            .filter(|doc| !landing.ids.contains(doc.id.as_str()))
-            .map(|doc| (doc.id.clone(), TextStamp::transient(ordinal)))
-            .collect();
-        let extra_text = if text_removals.is_empty() {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(name.to_owned(), text_removals)])
+        #[cfg(feature = "fts")]
+        let extra_text = {
+            let text_removals: Vec<(String, TextStamp)> = docs
+                .iter()
+                .filter(|doc| !landing.ids.contains(doc.id.as_str()))
+                .map(|doc| (doc.id.clone(), TextStamp::transient(ordinal)))
+                .collect();
+            if text_removals.is_empty() {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(name.to_owned(), text_removals)])
+            }
         };
+        #[cfg(not(feature = "fts"))]
+        let _ = ordinal;
         let candidates = BTreeMap::from([(name.to_owned(), source.into_candidate())]);
         let strict_rows = prepare_block_strict_with_removals(
             self,
             permit,
             candidates,
             row_lock,
+            #[cfg(feature = "vector")]
             Some(&mut vectors),
+            #[cfg(feature = "fts")]
             extra_text,
         )
         .await?;
@@ -264,11 +283,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         let mut commit = history.prepare_without_derived(self, name)?;
         // The sparse clear comes first, so the rows' sparse writes land after it.
         commit.writes.extend(sparse.take_writes());
+        #[cfg(feature = "vector")]
         let (vector_writes, vector_sources, lease) = vectors.into_parts();
+        #[cfg(feature = "vector")]
         commit.writes.extend(vector_writes);
+        #[cfg(feature = "vector")]
         commit.retained_guards.push(Box::new(lease));
+        #[cfg(not(feature = "vector"))]
+        let vector_sources: Option<()> = None;
         commit.guards.push(build);
+        #[cfg(feature = "spatial")]
         commit.writes.extend(spatial.take_writes()?);
+        #[cfg(feature = "spatial")]
         commit.chain_finalizer(Box::new(spatial));
         commit.writes.extend(landing.metadata);
         drop(landing.ids);

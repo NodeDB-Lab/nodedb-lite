@@ -12,23 +12,32 @@
 //! bitemporal collections the history table is authoritative for reads and
 //! `document_delete` appends a tombstone and removes the current CRDT row.
 
+#[cfg(feature = "sql")]
 use nodedb_sql::types::ValidInterval;
+#[cfg(feature = "sql")]
 use nodedb_sql::valid_time::ValidTimeWriteError;
+#[cfg(feature = "sql")]
 use nodedb_types::columnar::schema::TS_VALID_FROM;
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+#[cfg(feature = "sql")]
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::document::history::ops::{
     is_bitemporal, versioned_get_as_of, versioned_get_current,
 };
+#[cfg(all(feature = "sql", feature = "vector"))]
 use std::sync::Arc;
 
+#[cfg(all(feature = "sql", feature = "vector"))]
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
+#[cfg(feature = "sql")]
 use crate::query::document_ops::history_writes::HistoryWrite;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "sql", feature = "vector"))]
 use crate::query::document_ops::purge::outbound_deletes;
+#[cfg(all(feature = "sql", feature = "vector"))]
 use crate::query::document_ops::purge::stage_vector_removal;
+#[cfg(feature = "sql")]
 use crate::runtime::next_system_ordinal;
 // Note: versioned_get_current is used only for the non-as_of path of document_get.
 use crate::engine::document::history::value::DecodedVersion;
@@ -51,6 +60,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
             pin.check_collection(collection)?;
         }
+        #[cfg(feature = "sql")]
         let rls = self
             .query_engine
             .rls_read_filters(collection)
@@ -72,6 +82,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             return Ok(None);
         };
         super::document_cas::strip_cas_version(&mut doc);
+        #[cfg(feature = "sql")]
         if !rls_admits_doc(&doc, &rls, &self.query_engine.crs_context()) {
             return Ok(None);
         }
@@ -101,79 +112,94 @@ impl<S: StorageEngine> NodeDbLite<S> {
         collection: &str,
         id: &str,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await?;
-        let result = async {
-            let write_check = self
-                .query_engine
-                .rls_write_check(collection, crate::auth::RlsOp::Delete)?;
-            let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
-                collection,
-                &write_check,
-            )?;
-            if !matches!(write_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
-                && let Some(existing) = self.read_existing_doc_fields(collection, id).await?
-            {
-                policy.admit(
-                    &nodedb_types::Value::Object(existing),
-                    &self.query_engine.crs_context(),
-                )?;
-            }
-            // The vector lease comes first, as every vector source takes it.
-            let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
-            let mut history =
-                HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
-            let sync = {
-                let mut crdt = self.crdt.lock_or_recover();
-                let sync = match crdt.read_document(collection, id) {
-                    Some(stored) => self
-                        .should_sync_doc(collection, &loro_value_to_document(id, &stored)?.fields),
-                    None => true,
-                };
-                history.apply_with_sync(
-                    &mut crdt,
+        #[cfg(all(feature = "sql", feature = "vector"))]
+        {
+            let guard = self.fts_state.admit_mutation().await?;
+            let result = async {
+                let write_check = self
+                    .query_engine
+                    .rls_write_check(collection, crate::auth::RlsOp::Delete)?;
+                let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
                     collection,
-                    &[(id, CrdtUnitWrite::Delete)],
-                    sync,
+                    &write_check,
                 )?;
-                sync
-            };
-            let ordinal = if history.keeps_history() {
-                history.ordinal()
-            } else {
-                next_system_ordinal(guard.ordinal_admission())
-            };
-            let removed =
-                stage_vector_removal(&self.query_engine, &mut vectors, collection, id, ordinal)
-                    .await?;
-            let Some(mut source) = history.prepare(&self.query_engine, collection).await? else {
-                return vectors
-                    .commit(Arc::clone(&self.fts_state.commits), guard.permit())
-                    .await
-                    .map_err(NodeDbError::from);
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            if sync
-                && !removed.held.is_empty()
-                && let Some(queue) = &self.query_engine.vector_outbound
-            {
-                let batch = queue
-                    .prepare_entries(outbound_deletes(collection, id, &removed.held))
-                    .await?;
-                source
-                    .native_queues
-                    .push(crate::storage::prepared_outbound::PreparedOutboundBatch::Vector(batch));
+                if !matches!(write_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
+                    && let Some(existing) = self.read_existing_doc_fields(collection, id).await?
+                {
+                    policy.admit(
+                        &nodedb_types::Value::Object(existing),
+                        &self.query_engine.crs_context(),
+                    )?;
+                }
+                // The vector lease comes first, as every vector source takes it.
+                let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
+                let mut history =
+                    HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
+                let sync = {
+                    let mut crdt = self.crdt.lock_or_recover();
+                    let sync = match crdt.read_document(collection, id) {
+                        Some(stored) => self.should_sync_doc(
+                            collection,
+                            &loro_value_to_document(id, &stored)?.fields,
+                        ),
+                        None => true,
+                    };
+                    history.apply_with_sync(
+                        &mut crdt,
+                        collection,
+                        &[(id, CrdtUnitWrite::Delete)],
+                        sync,
+                    )?;
+                    sync
+                };
+                let ordinal = if history.keeps_history() {
+                    history.ordinal()
+                } else {
+                    next_system_ordinal(guard.ordinal_admission())
+                };
+                let removed =
+                    stage_vector_removal(&self.query_engine, &mut vectors, collection, id, ordinal)
+                        .await?;
+                let Some(mut source) = history.prepare(&self.query_engine, collection).await?
+                else {
+                    return vectors
+                        .commit(Arc::clone(&self.fts_state.commits), guard.permit())
+                        .await
+                        .map_err(NodeDbError::from);
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if sync
+                    && !removed.held.is_empty()
+                    && let Some(queue) = &self.query_engine.vector_outbound
+                {
+                    let batch = queue
+                        .prepare_entries(outbound_deletes(collection, id, &removed.held))
+                        .await?;
+                    source.native_queues.push(
+                        crate::storage::prepared_outbound::PreparedOutboundBatch::Vector(batch),
+                    );
+                }
+                // Lite on wasm keeps no vector outbound queue.
+                #[cfg(target_arch = "wasm32")]
+                let _ = (sync, &removed);
+                let (writes, sources, lease) = vectors.into_parts();
+                source.writes.extend(writes);
+                source.retained_guards.push(Box::new(lease));
+                source.with_publication(sources).execute().await?;
+                Ok(())
             }
-            // Lite on wasm keeps no vector outbound queue.
-            #[cfg(target_arch = "wasm32")]
-            let _ = (sync, &removed);
-            let (writes, sources, lease) = vectors.into_parts();
-            source.writes.extend(writes);
-            source.retained_guards.push(Box::new(lease));
-            source.with_publication(sources).execute().await?;
-            Ok(())
+            .await;
+            guard.finish(result)
         }
-        .await;
-        guard.finish(result)
+        #[cfg(not(all(feature = "sql", feature = "vector")))]
+        {
+            let _ = (collection, id);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Read a document as-of a system time, optionally filtered by valid_time.
@@ -199,6 +225,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 "document_get_as_of requires a collection created WITH (bitemporal=true)",
             ));
         }
+        #[cfg(feature = "sql")]
         let rls = self
             .query_engine
             .rls_read_filters(collection)
@@ -219,6 +246,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             return Ok(None);
         };
         super::document_cas::strip_cas_version(&mut doc);
+        #[cfg(feature = "sql")]
         if !rls_admits_doc(&doc, &rls, &self.query_engine.crs_context()) {
             return Ok(None);
         }
@@ -238,88 +266,100 @@ impl<S: StorageEngine> NodeDbLite<S> {
         valid_from_ms: Option<i64>,
         valid_until_ms: Option<i64>,
     ) -> NodeDbResult<()> {
-        let interval =
-            nodedb_sql::valid_time::row_interval(collection, valid_from_ms, valid_until_ms)
-                .map_err(valid_time_refusal)?;
-        let Some(interval) = interval else {
-            return self.document_put_impl(collection, doc).await;
-        };
-        self.check_document_put_pressure(false, "document put")?;
-        let (from_ms, until_ms) = ValidInterval::stored_bounds(Some(interval));
-        let guard = self.fts_state.admit_mutation().await?;
-        let result = async {
-            if !is_bitemporal(&*self.storage, collection).await? {
-                return Err(valid_time_refusal(ValidTimeWriteError::NotBitemporal {
-                    collection: collection.to_string(),
-                    column: TS_VALID_FROM.to_string(),
-                }));
-            }
-
-            let (doc_id, mut fields) =
-                crate::query::document_ops::unit::resolve_owned_document_identity(
-                    &*self.storage,
-                    collection,
-                    doc,
-                )
-                .await?;
-            fields.remove(super::document_cas::DOC_CAS_VERSION_FIELD);
-            let (current_version, body_unchanged) =
-                match versioned_get_current(&*self.storage, collection, &doc_id).await? {
-                    Some(v) => {
-                        let mut existing =
-                            decoded_version_to_document(&doc_id, &v).map_err(NodeDbError::from)?;
-                        let ver = super::document_cas::extract_cas_version(&mut existing);
-                        (ver, existing.fields == fields)
-                    }
-                    None => (0, false),
-                };
-            let next_version = if body_unchanged {
-                current_version.max(1)
-            } else {
-                current_version
-                    .saturating_add(1)
-                    .max(1)
-                    .min(i64::MAX as u64)
+        #[cfg(feature = "sql")]
+        {
+            let interval =
+                nodedb_sql::valid_time::row_interval(collection, valid_from_ms, valid_until_ms)
+                    .map_err(valid_time_refusal)?;
+            let Some(interval) = interval else {
+                return self.document_put_impl(collection, doc).await;
             };
-            fields.insert(
-                super::document_cas::DOC_CAS_VERSION_FIELD.to_owned(),
-                nodedb_types::value::Value::Integer(next_version as i64),
-            );
-            let mut history =
-                HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
-            let (prepared, inferred) = self
-                .query_engine
-                .prepare_document(collection, fields)
-                .await?;
-            self.admit_document_put(collection, &doc_id, prepared.fields())
-                .await?;
-            let fields = loro_fields(&prepared)?;
-            {
-                // The outbound delta carries the interval, since a CRDT row
-                // body never holds valid time.
-                let mut crdt = self.crdt.lock_or_recover();
-                history.apply_with_valid_time(
-                    &mut crdt,
-                    collection,
-                    &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
-                    self.should_sync_doc(collection, prepared.fields()),
-                    interval,
-                )?;
-            }
-            history
-                .record_with_valid_time_and_inferred(
-                    &self.query_engine,
-                    collection,
-                    from_ms,
-                    until_ms,
-                    inferred,
-                )
-                .await?;
+            self.check_document_put_pressure(false, "document put")?;
+            let (from_ms, until_ms) = ValidInterval::stored_bounds(Some(interval));
+            let guard = self.fts_state.admit_mutation().await?;
+            let result = async {
+                if !is_bitemporal(&*self.storage, collection).await? {
+                    return Err(valid_time_refusal(ValidTimeWriteError::NotBitemporal {
+                        collection: collection.to_string(),
+                        column: TS_VALID_FROM.to_string(),
+                    }));
+                }
 
-            Ok(())
+                let (doc_id, mut fields) =
+                    crate::query::document_ops::unit::resolve_owned_document_identity(
+                        &*self.storage,
+                        collection,
+                        doc,
+                    )
+                    .await?;
+                fields.remove(super::document_cas::DOC_CAS_VERSION_FIELD);
+                let (current_version, body_unchanged) =
+                    match versioned_get_current(&*self.storage, collection, &doc_id).await? {
+                        Some(v) => {
+                            let mut existing = decoded_version_to_document(&doc_id, &v)
+                                .map_err(NodeDbError::from)?;
+                            let ver = super::document_cas::extract_cas_version(&mut existing);
+                            (ver, existing.fields == fields)
+                        }
+                        None => (0, false),
+                    };
+                let next_version = if body_unchanged {
+                    current_version.max(1)
+                } else {
+                    current_version
+                        .saturating_add(1)
+                        .max(1)
+                        .min(i64::MAX as u64)
+                };
+                fields.insert(
+                    super::document_cas::DOC_CAS_VERSION_FIELD.to_owned(),
+                    nodedb_types::value::Value::Integer(next_version as i64),
+                );
+                let mut history =
+                    HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
+                let (prepared, inferred) = self
+                    .query_engine
+                    .prepare_document(collection, fields)
+                    .await?;
+                self.admit_document_put(collection, &doc_id, prepared.fields())
+                    .await?;
+                let fields = loro_fields(&prepared)?;
+                {
+                    // The outbound delta carries the interval, since a CRDT row
+                    // body never holds valid time.
+                    let mut crdt = self.crdt.lock_or_recover();
+                    history.apply_with_valid_time(
+                        &mut crdt,
+                        collection,
+                        &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
+                        self.should_sync_doc(collection, prepared.fields()),
+                        interval,
+                    )?;
+                }
+                history
+                    .record_with_valid_time_and_inferred(
+                        &self.query_engine,
+                        collection,
+                        from_ms,
+                        until_ms,
+                        inferred,
+                    )
+                    .await?;
+
+                Ok(())
+            }
+            .await;
+            guard.finish(result)
         }
-        .await;
-        guard.finish(result)
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, doc, valid_from_ms, valid_until_ms);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Read the current stored fields of `id` (with `id` populated), if present.
@@ -353,6 +393,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Enforce `RlsOp::Update` on both existing and incoming images when
     /// overwriting an existing document, or `RlsOp::Insert` for new documents.
+    #[cfg(feature = "sql")]
     pub(super) async fn admit_document_put(
         &self,
         collection: &str,
@@ -425,6 +466,7 @@ pub(in crate::nodedb) fn rls_admits_doc(
 
 /// The public error of a refused valid-time write, in the class Origin gives
 /// it.
+#[cfg(feature = "sql")]
 fn valid_time_refusal(fault: ValidTimeWriteError) -> NodeDbError {
     NodeDbError::from(crate::error::LiteError::from(nodedb_sql::SqlError::from(
         fault,

@@ -61,11 +61,23 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Commit `step` as one sparse write under a new write admission.
     async fn write_sparse_step(&self, step: SparseStep) -> NodeDbResult<bool> {
-        let guard = self.fts_state.admit_mutation().await?;
-        let result =
-            crate::query::sparse_writes::write_sparse(&self.query_engine, guard.permit(), step)
-                .await;
-        guard.finish(result).map_err(Into::into)
+        #[cfg(feature = "sql")]
+        {
+            let guard = self.fts_state.admit_mutation().await?;
+            let result =
+                crate::query::sparse_writes::write_sparse(&self.query_engine, guard.permit(), step)
+                    .await;
+            guard.finish(result).map_err(Into::into)
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = step;
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Top-`k` documents in `(collection, field)` by sparse dot product.
@@ -102,6 +114,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         };
         let (mut ids, scores): (Vec<String>, Vec<f32>) =
             hits.into_iter().map(|hit| (hit.doc_id, hit.score)).unzip();
+        #[cfg(feature = "sql")]
         crate::query::text_index::publish_native_ids(&self.query_engine, collection, &mut ids)
             .await?;
         Ok(ids.into_iter().zip(scores).collect())

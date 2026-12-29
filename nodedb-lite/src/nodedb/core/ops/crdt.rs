@@ -3,22 +3,29 @@
 //! CRDT sync gate, pending-delta bookkeeping, remote-delta import/apply, and
 //! background sync startup.
 
+#[cfg(all(feature = "sql", feature = "graph"))]
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 
+#[cfg(all(feature = "sql", feature = "graph"))]
 use crate::engine::crdt::engine::CrdtUnitWrite;
+#[cfg(all(feature = "sql", feature = "graph"))]
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::RemoteRow;
 use crate::nodedb::core::types::{NodeDbLite, SyncGate};
+#[cfg(all(feature = "sql", feature = "graph"))]
 use crate::nodedb::graph_edges::EdgeWriteGuard;
 use crate::nodedb::lock_ext::LockExt;
+#[cfg(all(feature = "sql", feature = "graph"))]
 use crate::query::document_ops::history_writes::HistoryWrite;
+#[cfg(all(feature = "sql", feature = "graph"))]
 use crate::query::document_ops::remote_intervals;
 use crate::storage::engine::StorageEngine;
 use nodedb_types::sync::wire::RowValidInterval;
 
+#[cfg(all(feature = "sql", feature = "graph"))]
 use crate::nodedb::graph_edges::{check_remote_edge_key, remote_edge_prior};
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -101,22 +108,35 @@ impl<S: StorageEngine> NodeDbLite<S> {
         data: &[u8],
         row_intervals: &[RowValidInterval],
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await?;
-        let edge_gate = self.edge_unit_handles().remote_edge_gate(collection).await;
-        let result = self
-            .import_remote_deltas_admitted(
-                guard.permit(),
-                edge_gate,
-                collection,
-                data,
-                row_intervals,
-            )
-            .await;
-        guard.finish(result)
+        #[cfg(all(feature = "sql", feature = "graph"))]
+        {
+            let guard = self.fts_state.admit_mutation().await?;
+            let edge_gate = self.edge_unit_handles().remote_edge_gate(collection).await;
+            let result = self
+                .import_remote_deltas_admitted(
+                    guard.permit(),
+                    edge_gate,
+                    collection,
+                    data,
+                    row_intervals,
+                )
+                .await;
+            guard.finish(result)
+        }
+        #[cfg(not(all(feature = "sql", feature = "graph")))]
+        {
+            let _ = (collection, data, row_intervals);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// `edge_gate` holds the graph collection's edge gate until the import's
     /// batch resolves.
+    #[cfg(all(feature = "sql", feature = "graph"))]
     async fn import_remote_deltas_admitted(
         &self,
         permit: &TextMutationPermit,
@@ -168,23 +188,41 @@ impl<S: StorageEngine> NodeDbLite<S> {
         document_id: &str,
         row: RemoteRow<'_>,
     ) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await?;
-        let edge_gate = self.edge_unit_handles().remote_edge_gate(collection).await;
-        let result = async {
-            if self.is_kv_collection(collection).await? {
-                let (payload, delete) = match row {
-                    RemoteRow::Upsert { payload, .. } => (payload, false),
-                    RemoteRow::Delete => (&[][..], true),
-                };
-                return self
-                    .kv_apply_remote_row(collection, document_id, payload, delete)
-                    .await;
-            }
-            self.apply_remote_document_row(guard.permit(), edge_gate, collection, document_id, row)
+        #[cfg(all(feature = "sql", feature = "graph"))]
+        {
+            let guard = self.fts_state.admit_mutation().await?;
+            let edge_gate = self.edge_unit_handles().remote_edge_gate(collection).await;
+            let result = async {
+                if self.is_kv_collection(collection).await? {
+                    let (payload, delete) = match row {
+                        RemoteRow::Upsert { payload, .. } => (payload, false),
+                        RemoteRow::Delete => (&[][..], true),
+                    };
+                    return self
+                        .kv_apply_remote_row(collection, document_id, payload, delete)
+                        .await;
+                }
+                self.apply_remote_document_row(
+                    guard.permit(),
+                    edge_gate,
+                    collection,
+                    document_id,
+                    row,
+                )
                 .await
+            }
+            .await;
+            guard.finish(result)
         }
-        .await;
-        guard.finish(result)
+        #[cfg(not(all(feature = "sql", feature = "graph")))]
+        {
+            let _ = (collection, document_id, row);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Apply a remote row post-image to `collection`'s Loro document.
@@ -196,6 +234,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// when Origin moved its interval. Origin already judged the row, so no
     /// local unique index refuses it. `edge_gate` holds the graph
     /// collection's edge gate until the batch resolves.
+    #[cfg(all(feature = "sql", feature = "graph"))]
     async fn apply_remote_document_row(
         &self,
         permit: &TextMutationPermit,
@@ -273,16 +312,28 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// queue. A failed commit leaves the row and the queue unchanged. An id
     /// no pending delta has changes nothing.
     pub async fn reject_delta(&self, mutation_id: u64) -> NodeDbResult<()> {
-        let guard = self.fts_state.admit_mutation().await?;
-        let result = crate::query::document_ops::reject_rollback::roll_back_rejected(
-            &self.query_engine,
-            guard.permit(),
-            mutation_id,
-        )
-        .await
-        .map(|_| ())
-        .map_err(NodeDbError::from);
-        guard.finish(result)
+        #[cfg(feature = "sql")]
+        {
+            let guard = self.fts_state.admit_mutation().await?;
+            let result = crate::query::document_ops::reject_rollback::roll_back_rejected(
+                &self.query_engine,
+                guard.permit(),
+                mutation_id,
+            )
+            .await
+            .map(|_| ())
+            .map_err(NodeDbError::from);
+            guard.finish(result)
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = mutation_id;
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Start background sync to Origin.

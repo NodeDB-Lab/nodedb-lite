@@ -14,6 +14,7 @@ use nodedb_sql::temporal::{TemporalScope, ValidTime};
 use nodedb_types::SystemTimeScope;
 use nodedb_types::value::Value;
 
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::ColumnarEngine;
 use crate::engine::document::history::ops::{is_bitemporal, versioned_get_as_of};
 use crate::engine::strict::StrictEngine;
@@ -76,7 +77,11 @@ pub(crate) async fn search_cut<S: StorageEngine>(
             if strict_bitemporal || is_bitemporal(&*engine.storage, collection).await? {
                 return Ok(scope.as_of_ordinal());
             }
-            let detail = if engine.columnar.is_bitemporal(collection)? {
+            #[cfg(feature = "columnar")]
+            let is_col_bt = engine.columnar.is_bitemporal(collection)?;
+            #[cfg(not(feature = "columnar"))]
+            let is_col_bt = false;
+            let detail = if is_col_bt {
                 format!(
                     "{what} on '{collection}' at {scope:?}: Lite reads no columnar row body \
                      at a cut for an index search"
@@ -96,6 +101,7 @@ pub(crate) async fn search_cut<S: StorageEngine>(
 /// Whether `collection` keeps its whole history: a bitemporal schemaless,
 /// strict, or columnar collection. The version purge keeps every version
 /// of such a collection's index entries.
+#[cfg(feature = "columnar")]
 pub(crate) async fn collection_is_bitemporal<S: StorageEngine>(
     storage: &S,
     strict: &StrictEngine<S>,
@@ -105,6 +111,16 @@ pub(crate) async fn collection_is_bitemporal<S: StorageEngine>(
     Ok(is_bitemporal(storage, collection).await?
         || strict.schema(collection).is_some_and(|s| s.bitemporal)
         || columnar.is_bitemporal(collection)?)
+}
+
+#[cfg(not(feature = "columnar"))]
+pub(crate) async fn collection_is_bitemporal<S: StorageEngine>(
+    storage: &S,
+    strict: &StrictEngine<S>,
+    collection: &str,
+) -> Result<bool, LiteError> {
+    Ok(is_bitemporal(storage, collection).await?
+        || strict.schema(collection).is_some_and(|s| s.bitemporal))
 }
 
 /// The fields of document `doc_id` of `collection` visible at ordinal `at`.

@@ -98,7 +98,9 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
     // and its text entries commit in one storage batch, as a local write does.
     // Nothing is staged back to the peer. The edge gate of an `__edges__`
     // collection holds until the batch resolves.
+    #[cfg(feature = "graph")]
     let edges = engine.edge_unit_handles();
+    #[cfg(feature = "graph")]
     let edge_gate = edges.remote_edge_gate(collection).await;
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     let named = if history.keeps_history() {
@@ -118,15 +120,29 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
         Ok(changed) => {
             // The CSR takes the imported edges as the batch's last publication step.
             let changed: BTreeSet<String> = changed.into_iter().collect();
-            let (refresh, outcome) = edges
-                .remote_edge_publication(edges.remote_edge_delta(collection, &changed), edge_gate);
-            history
-                .record_remote_then(engine, collection, &named, refresh)
-                .await?;
-            let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-            crdt.acknowledge(mutation_id);
-            drop(crdt);
-            outcome.into_result()?;
+            #[cfg(feature = "graph")]
+            {
+                let (refresh, outcome) = edges.remote_edge_publication(
+                    edges.remote_edge_delta(collection, &changed),
+                    edge_gate,
+                );
+                history
+                    .record_remote_then(engine, collection, &named, refresh)
+                    .await?;
+                let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+                crdt.acknowledge(mutation_id);
+                drop(crdt);
+                outcome.into_result()?;
+            }
+            #[cfg(not(feature = "graph"))]
+            {
+                let _ = changed;
+                history
+                    .record_remote_then(engine, collection, &named, Box::new(NoopFinalizer))
+                    .await?;
+                let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+                crdt.acknowledge(mutation_id);
+            }
             Ok(QueryResult {
                 columns: vec![],
                 rows: vec![],
@@ -138,6 +154,7 @@ pub(crate) async fn handle_apply_admitted<S: StorageEngine>(
             // The import staged nothing. Its guards are released before the
             // rollback takes its own.
             drop(history);
+            #[cfg(feature = "graph")]
             drop(edge_gate);
             crate::query::document_ops::reject_rollback::roll_back_rejected(
                 engine,
@@ -190,7 +207,9 @@ pub(crate) async fn handle_import_snapshot_admitted<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     // The edge gate of an `__edges__` collection holds until the CSR takes the
     // imported edges, so no edge unit runs between its check and its apply.
+    #[cfg(feature = "graph")]
     let edges = engine.edge_unit_handles();
+    #[cfg(feature = "graph")]
     let edge_gate = edges.remote_edge_gate(collection).await;
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     // The snapshot is this device's own state, so nothing is staged for Origin.
@@ -208,18 +227,52 @@ pub(crate) async fn handle_import_snapshot_admitted<S: StorageEngine>(
             .await?;
     }
     // The CSR takes the imported edges as the batch's last publication step.
-    let (refresh, outcome) =
-        edges.remote_edge_publication(edges.remote_edge_delta(collection, &changed), edge_gate);
-    history
-        .record_remote_then(engine, collection, valid_times.intervals(), refresh)
-        .await?;
-    outcome.into_result()?;
+    #[cfg(feature = "graph")]
+    {
+        let (refresh, outcome) =
+            edges.remote_edge_publication(edges.remote_edge_delta(collection, &changed), edge_gate);
+        history
+            .record_remote_then(engine, collection, valid_times.intervals(), refresh)
+            .await?;
+        outcome.into_result()?;
+    }
+    #[cfg(not(feature = "graph"))]
+    {
+        let _ = changed;
+        history
+            .record_remote_then(
+                engine,
+                collection,
+                valid_times.intervals(),
+                Box::new(NoopFinalizer),
+            )
+            .await?;
+    }
     Ok(QueryResult {
         columns: vec![],
         rows: vec![],
         rows_affected: 1,
         command: None,
     })
+}
+
+#[cfg(not(feature = "graph"))]
+struct NoopFinalizer;
+
+#[cfg(not(feature = "graph"))]
+impl crate::query::document_ops::source_commit::SourceCommitFinalizer for NoopFinalizer {
+    fn expose(
+        self: Box<Self>,
+        _commit: crate::storage::publish_hook::CommitId,
+    ) -> crate::storage::publish_notes::PublishNotes {
+        crate::storage::publish_notes::PublishNotes::new()
+    }
+
+    fn abandon(self: Box<Self>) {}
+
+    fn abort(self: Box<Self>, error: LiteError) -> LiteError {
+        error
+    }
 }
 
 /// Set the conflict resolution policy for a CRDT collection.

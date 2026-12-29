@@ -42,10 +42,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        #[cfg(feature = "sql")]
         let rls = self
             .query_engine
             .rls_read_filters(collection)
             .map_err(NodeDbError::from)?;
+        #[cfg(feature = "sql")]
         let crs = self.query_engine.crs_context();
         let after_bytes = after.map(str::as_bytes);
 
@@ -57,6 +59,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 if after_bytes.is_some_and(|cursor| id.as_bytes() <= cursor) {
                     continue;
                 }
+                #[cfg(feature = "sql")]
                 if !rls.is_empty() {
                     let mut fields = decode_document_fields(&body)
                         .map_err(|e| NodeDbError::serialization("msgpack", e.to_string()))?;
@@ -69,6 +72,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         continue;
                     }
                 }
+                #[cfg(not(feature = "sql"))]
+                let _ = &body;
                 out.push(id);
                 if out.len() >= limit {
                     break;
@@ -85,6 +90,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             if after_bytes.is_some_and(|cursor| id.as_bytes() <= cursor) {
                 continue;
             }
+            #[cfg(feature = "sql")]
             if !rls.is_empty() {
                 let Some(value) = crdt.read_document(collection, &id) else {
                     continue;

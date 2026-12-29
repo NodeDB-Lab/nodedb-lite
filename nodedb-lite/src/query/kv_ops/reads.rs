@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read operations for the KV engine physical visitor.
 
+#[cfg(feature = "sql")]
 use nodedb_types::Namespace;
+#[cfg(feature = "sql")]
 use nodedb_types::result::QueryResult;
+#[cfg(feature = "sql")]
 use nodedb_types::value::Value;
 
+#[cfg(feature = "sql")]
 use crate::error::LiteError;
+#[cfg(feature = "sql")]
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "sql")]
 use crate::query::msgpack_helpers::{write_array_header, write_bin};
+#[cfg(feature = "sql")]
 use crate::query::txn::kv::StagedState;
+#[cfg(feature = "sql")]
 use crate::storage::engine::StorageEngine;
 
 // ─── Encoding helpers ────────────────────────────────────────────────────────
@@ -56,6 +64,7 @@ pub(crate) fn split_kv_key(composite: &[u8]) -> Option<(&str, &[u8])> {
 /// `surrogate_ceiling` is accepted for plan-shape compatibility with Origin
 /// but unused: Lite is single-node and has no clone-resolver delegation that
 /// would attach a surrogate to KV values.
+#[cfg(feature = "sql")]
 pub async fn kv_get<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -109,6 +118,7 @@ pub async fn kv_get<S: StorageEngine>(
 /// - `-2` = key does not exist
 /// - `-1` = key exists but has no TTL
 /// - `>= 0` = remaining ms
+#[cfg(feature = "sql")]
 pub async fn kv_get_ttl<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -145,6 +155,7 @@ pub async fn kv_get_ttl<S: StorageEngine>(
 }
 
 /// BatchGet: fetch multiple keys in one pass.
+#[cfg(feature = "sql")]
 pub async fn kv_batch_get<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -181,6 +192,7 @@ pub async fn kv_batch_get<S: StorageEngine>(
 }
 
 /// FieldGet: extract named fields from a typed row.
+#[cfg(feature = "sql")]
 pub async fn kv_field_get<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -228,6 +240,7 @@ pub async fn kv_field_get<S: StorageEngine>(
 ///
 /// `surrogate_ceiling` is accepted for plan-shape compatibility with Origin
 /// but unused — see [`kv_get`] for the rationale.
+#[cfg(feature = "sql")]
 pub async fn kv_scan<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -313,6 +326,7 @@ pub async fn kv_scan<S: StorageEngine>(
 ///
 /// `surrogate_ceiling` is accepted for plan-shape compatibility with Origin
 /// but unused — see [`kv_get`] for the rationale.
+#[cfg(feature = "sql")]
 pub async fn kv_materialize_scan<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -391,6 +405,7 @@ pub async fn kv_materialize_scan<S: StorageEngine>(
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+#[cfg(feature = "sql")]
 fn encode_materialize_payload(next_cursor: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     write_array_header(&mut out, 2);
@@ -404,6 +419,7 @@ fn encode_materialize_payload(next_cursor: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) 
     out
 }
 
+#[cfg(feature = "sql")]
 fn glob_matches(pattern: &str, input: &str) -> bool {
     let pat = pattern.as_bytes();
     let inp = input.as_bytes();
@@ -434,6 +450,6 @@ fn glob_matches(pattern: &str, input: &str) -> bool {
     pi == pat.len()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 #[path = "reads_tests.rs"]
 mod tests;

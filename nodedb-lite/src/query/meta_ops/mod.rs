@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#[cfg(feature = "array")]
 pub mod array;
 pub mod continuous_agg;
 pub mod distributed;
@@ -8,6 +9,7 @@ pub mod lifecycle;
 pub mod synonyms;
 pub mod temporal;
 
+#[cfg(feature = "array")]
 pub use array::{decode_altered_schema, handle_alter_array};
 pub(crate) use continuous_agg::require_registered_aggregates;
 pub use continuous_agg::{

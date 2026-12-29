@@ -68,6 +68,7 @@ impl<S: StorageEngine> StrictEngine<S> {
     }
 
     /// Scan all rows and extract a single column into an Arrow array.
+    #[cfg(feature = "columnar")]
     pub async fn scan_column_to_arrow(
         &self,
         collection: &str,
@@ -82,6 +83,7 @@ impl<S: StorageEngine> StrictEngine<S> {
     }
 
     /// Scan all rows and extract multiple columns into Arrow arrays.
+    #[cfg(feature = "columnar")]
     pub async fn scan_columns_to_arrow(
         &self,
         collection: &str,

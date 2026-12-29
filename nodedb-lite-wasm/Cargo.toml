@@ -20,7 +20,7 @@ opfs = ["pagedb/opfs"]
 epsg = ["nodedb-lite/epsg"]
 
 [dependencies]
-nodedb-lite = { workspace = true }
+nodedb-lite = { workspace = true, features = ["sql", "vector", "fts", "graph", "spatial", "columnar", "array"] }
 nodedb-types = { workspace = true }
 nodedb-client = { workspace = true }
 wasm-bindgen = { workspace = true }

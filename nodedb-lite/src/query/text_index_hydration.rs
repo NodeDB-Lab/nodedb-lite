@@ -33,6 +33,7 @@ pub(crate) async fn native_text_allowed_ids<S: StorageEngine>(
         }
         return Ok(Some(identities));
     }
+    #[cfg(feature = "columnar")]
     if let Some(schema) = engine.columnar.schema(collection)? {
         for values in engine.columnar.list_rows(collection).await? {
             if allowed.contains(&row_id(&schema.columns, &values)) {
@@ -86,43 +87,51 @@ pub(crate) async fn native_rows<S: StorageEngine>(
         }
         return Ok(Some(rows));
     }
-    let Some(schema) = engine.columnar.schema(collection)? else {
-        return Ok(None);
-    };
-    let descriptor =
-        crate::nodedb::collection::identity::load_descriptor(engine.storage.as_ref(), collection)
-            .await?;
-    let private = descriptor.as_ref().and_then(|descriptor| {
-        crate::nodedb::collection::identity::private_storage_index(descriptor, &schema)
-    });
-    let mut rows = Vec::with_capacity(ids.len());
-    for id in ids {
-        let values = if is_identity(id) {
-            engine.columnar.get_by_storage_id(collection, id).await?
-        } else {
-            None
+    #[cfg(not(feature = "columnar"))]
+    return Ok(None);
+    #[cfg(feature = "columnar")]
+    {
+        let Some(schema) = engine.columnar.schema(collection)? else {
+            return Ok(None);
         };
-        rows.push(values.map(|values| {
-            NativeRow {
-                id: row_id(&schema.columns, &values),
-                fields: schema
-                    .columns
-                    .iter()
-                    .zip(values)
-                    .enumerate()
-                    .filter(|(index, _)| Some(*index) != private)
-                    .map(|(_, (column, value))| (column.name.clone(), value))
-                    .collect(),
-            }
-        }));
+        let descriptor = crate::nodedb::collection::identity::load_descriptor(
+            engine.storage.as_ref(),
+            collection,
+        )
+        .await?;
+        let private = descriptor.as_ref().and_then(|descriptor| {
+            crate::nodedb::collection::identity::private_storage_index(descriptor, &schema)
+        });
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let values = if is_identity(id) {
+                engine.columnar.get_by_storage_id(collection, id).await?
+            } else {
+                None
+            };
+            rows.push(values.map(|values| {
+                NativeRow {
+                    id: row_id(&schema.columns, &values),
+                    fields: schema
+                        .columns
+                        .iter()
+                        .zip(values)
+                        .enumerate()
+                        .filter(|(index, _)| Some(*index) != private)
+                        .map(|(_, (column, value))| (column.name.clone(), value))
+                        .collect(),
+                }
+            }));
+        }
+        Ok(Some(rows))
     }
-    Ok(Some(rows))
 }
 
 /// The stored fields of every row the vector index `key` of `collection`
 /// holds, by storage identity, for a metadata-filtered vector search.
 /// `None` for a collection neither the strict nor the columnar engine holds:
 /// its rows are CRDT documents.
+#[cfg(feature = "vector")]
 pub(crate) async fn native_index_fields<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     key: &crate::engine::vector::VectorIndexKey,
@@ -130,7 +139,16 @@ pub(crate) async fn native_index_fields<S: StorageEngine>(
 ) -> Result<Option<crate::engine::vector::search::NativeFields>, LiteError> {
     use crate::nodedb::lock_ext::LockExt;
 
-    if engine.strict.schema(collection).is_none() && engine.columnar.schema(collection)?.is_none() {
+    if engine.strict.schema(collection).is_none() && {
+        #[cfg(feature = "columnar")]
+        {
+            engine.columnar.schema(collection)?.is_none()
+        }
+        #[cfg(not(feature = "columnar"))]
+        {
+            true
+        }
+    } {
         return Ok(None);
     }
     let scoped = crate::storage::snapshot_scope::scoped_pin();
@@ -251,23 +269,28 @@ async fn staged_public_ids<S: StorageEngine>(
         }
         return Ok(Some(ids));
     }
-    let Some(schema) = engine.columnar.schema(collection)? else {
-        return Ok(None);
-    };
-    let Some(rows) = block
-        .columnar_rows(engine.storage.as_ref(), collection)
-        .await?
-    else {
-        return Ok(None);
-    };
-    let mut ids = std::collections::HashMap::with_capacity(rows.len());
-    for values in rows {
-        ids.insert(
-            engine.columnar.storage_id_for_row(collection, &values)?,
-            row_id(&schema.columns, &values),
-        );
+    #[cfg(not(feature = "columnar"))]
+    return Ok(None);
+    #[cfg(feature = "columnar")]
+    {
+        let Some(schema) = engine.columnar.schema(collection)? else {
+            return Ok(None);
+        };
+        let Some(rows) = block
+            .columnar_rows(engine.storage.as_ref(), collection)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut ids = std::collections::HashMap::with_capacity(rows.len());
+        for values in rows {
+            ids.insert(
+                engine.columnar.storage_id_for_row(collection, &values)?,
+                row_id(&schema.columns, &values),
+            );
+        }
+        Ok(Some(ids))
     }
-    Ok(Some(ids))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -156,6 +156,7 @@ pub(super) fn dispatch<'a, S: StorageEngine + 'a>(
                     crate::query::txn::truncate::stage::TruncateTarget {
                         collection: col.as_str(),
                         engine: nodedb_sql::types::query::EngineType::Timeseries,
+                        #[cfg(feature = "columnar")]
                         mode: crate::engine::columnar::TruncateMode::Now,
                         restart_identity: restart,
                     },

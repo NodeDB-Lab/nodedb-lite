@@ -5,11 +5,13 @@
 //! Both enums are `#[non_exhaustive]`, so a variant added upstream takes the
 //! class of its kind's fallback arm until it gets its own.
 
+#[cfg(feature = "graph")]
 use nodedb_graph::GraphError;
 use nodedb_strict::StrictError;
 
 use super::LiteError;
 
+#[cfg(feature = "graph")]
 impl From<GraphError> for LiteError {
     fn from(e: GraphError) -> Self {
         let detail = e.to_string();
@@ -68,6 +70,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "graph")]
     #[test]
     fn graph_errors_keep_their_class() {
         let limit = NodeDbError::from(LiteError::from(GraphError::NodeOverflow { used: 1 }));

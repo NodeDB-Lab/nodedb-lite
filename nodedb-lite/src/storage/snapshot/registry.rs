@@ -9,9 +9,12 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use super::clock::PublishedClock;
 use super::limits::SnapshotLimits;
+#[cfg(feature = "array")]
 use crate::engine::array::ArrayPublished;
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::{CollectionMap, CollectionState};
 use crate::engine::crdt::CrdtPublished;
+#[cfg(feature = "graph")]
 use crate::engine::graph::CsrPublished;
 use crate::engine::timeseries::TimeseriesPublished;
 use crate::error::LiteError;
@@ -30,7 +33,9 @@ pub struct SnapshotCore {
     kv_local: OnceLock<Weak<KvLocalState>>,
     crdt_published: OnceLock<Weak<Mutex<Arc<CrdtPublished>>>>,
     timeseries_published: OnceLock<Weak<Mutex<Arc<TimeseriesPublished>>>>,
+    #[cfg(feature = "graph")]
     csr_published: OnceLock<Weak<Mutex<Arc<CsrPublished>>>>,
+    #[cfg(feature = "array")]
     array_published: OnceLock<Weak<Mutex<Arc<ArrayPublished>>>>,
 }
 
@@ -42,6 +47,7 @@ struct CoreState {
     open: BTreeMap<u64, PinRecord>,
     /// Open pins by the ordinal they read at, with the count at each ordinal.
     pins: BTreeMap<i64, usize>,
+    #[cfg(feature = "columnar")]
     columnar_collections: Option<Weak<RwLock<CollectionMap>>>,
     structural_seq: Arc<HashMap<String, u64>>,
 }
@@ -58,9 +64,12 @@ pub struct SnapshotCapture {
     pub(crate) structural_seq: Arc<HashMap<String, u64>>,
     pub(crate) kv_overlay: Arc<KvOverlay>,
     pub(crate) crdt: Option<Arc<CrdtPublished>>,
+    #[cfg(feature = "columnar")]
     pub(crate) columnar: HashMap<String, Arc<CollectionState>>,
     pub(crate) timeseries: Option<Arc<TimeseriesPublished>>,
+    #[cfg(feature = "graph")]
     pub(crate) csr: Option<Arc<CsrPublished>>,
+    #[cfg(feature = "array")]
     pub(crate) array: Option<Arc<ArrayPublished>>,
 }
 
@@ -149,13 +158,16 @@ impl SnapshotCore {
                 next_id: 0,
                 open: BTreeMap::new(),
                 pins: BTreeMap::new(),
+                #[cfg(feature = "columnar")]
                 columnar_collections: None,
                 structural_seq: Arc::new(HashMap::new()),
             }),
             kv_local: OnceLock::new(),
             crdt_published: OnceLock::new(),
             timeseries_published: OnceLock::new(),
+            #[cfg(feature = "graph")]
             csr_published: OnceLock::new(),
+            #[cfg(feature = "array")]
             array_published: OnceLock::new(),
         }
     }
@@ -171,6 +183,7 @@ impl SnapshotCore {
     }
 
     /// Wire the columnar collection map so snapshot captures freeze each collection's state.
+    #[cfg(feature = "columnar")]
     pub(crate) fn set_columnar_collections(&self, collections: &Arc<RwLock<CollectionMap>>) {
         self.state.lock_or_recover().columnar_collections = Some(Arc::downgrade(collections));
     }
@@ -186,11 +199,13 @@ impl SnapshotCore {
     }
 
     /// Wire the CSR published handle so snapshot captures freeze `CsrPublished`.
+    #[cfg(feature = "graph")]
     pub(crate) fn set_csr_published(&self, csr_published: &Arc<Mutex<Arc<CsrPublished>>>) {
         let _ = self.csr_published.set(Arc::downgrade(csr_published));
     }
 
     /// Wire the array published handle so snapshot captures freeze `ArrayPublished`.
+    #[cfg(feature = "array")]
     pub(crate) fn set_array_published(&self, array_published: &Arc<Mutex<Arc<ArrayPublished>>>) {
         let _ = self.array_published.set(Arc::downgrade(array_published));
     }
@@ -212,6 +227,7 @@ impl SnapshotCore {
             .map(|handle| Arc::clone(&*handle.lock_or_recover()))
     }
 
+    #[cfg(feature = "columnar")]
     fn capture_columnar(&self) -> HashMap<String, Arc<CollectionState>> {
         let collections = self
             .state
@@ -239,6 +255,7 @@ impl SnapshotCore {
             .map(|handle| Arc::clone(&*handle.lock_or_recover()))
     }
 
+    #[cfg(feature = "graph")]
     fn capture_csr(&self) -> Option<Arc<CsrPublished>> {
         self.csr_published
             .get()
@@ -246,6 +263,7 @@ impl SnapshotCore {
             .map(|handle| Arc::clone(&*handle.lock_or_recover()))
     }
 
+    #[cfg(feature = "array")]
     fn capture_array(&self) -> Option<Arc<ArrayPublished>> {
         self.array_published
             .get()
@@ -402,9 +420,12 @@ impl SnapshotCore {
         };
         let kv_overlay = self.capture_kv_overlay();
         let crdt = self.capture_crdt();
+        #[cfg(feature = "columnar")]
         let columnar = self.capture_columnar();
         let timeseries = self.capture_timeseries();
+        #[cfg(feature = "graph")]
         let csr = self.capture_csr();
+        #[cfg(feature = "array")]
         let array = self.capture_array();
         SnapshotCapture {
             cut: SnapshotCut {
@@ -423,9 +444,12 @@ impl SnapshotCore {
             structural_seq,
             kv_overlay,
             crdt,
+            #[cfg(feature = "columnar")]
             columnar,
             timeseries,
+            #[cfg(feature = "graph")]
             csr,
+            #[cfg(feature = "array")]
             array,
         }
     }

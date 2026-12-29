@@ -61,11 +61,17 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         collection: &str,
     ) -> Result<Option<CollectionMeta>, LiteError> {
-        if self.strict.schema(collection).is_some()
-            || self.columnar.schema(collection)?.is_some()
-            || crate::engine::array::published::array_exists_for_read(&self.array_state, collection)
-                .await?
-        {
+        let is_non_doc = self.strict.schema(collection).is_some();
+        #[cfg(feature = "columnar")]
+        let is_non_doc = is_non_doc || self.columnar.schema(collection)?.is_some();
+        #[cfg(feature = "array")]
+        let is_non_doc = is_non_doc
+            || crate::engine::array::published::array_exists_for_read(
+                &self.array_state,
+                collection,
+            )
+            .await?;
+        if is_non_doc {
             return Err(LiteError::Unsupported {
                 detail: format!(
                     "typeguards are only supported on schemaless document collections, not '{collection}'"

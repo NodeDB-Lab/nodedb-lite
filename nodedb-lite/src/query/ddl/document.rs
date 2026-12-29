@@ -33,6 +33,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         super::schemaless_columns::check_schemaless_columns(columns, crdt)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
+            #[cfg(feature = "fts")]
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
             set_bitemporal(&*self.storage, name, true)
                 .await
@@ -75,6 +76,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         super::schemaless_columns::check_schemaless_columns(columns, crdt)?;
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
+            #[cfg(feature = "fts")]
             crate::engine::fts::checkpoint::persist_checkpoint_incomplete(&*self.storage).await?;
             self.register_document_collection(name, false, crdt, columns)
                 .await?;
@@ -104,6 +106,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     ) -> Result<QueryResult, LiteError> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = async {
+            #[cfg(feature = "fts")]
             self.fts_state
                 .persist_collection_tombstone(&*self.storage, name, guard.permit())
                 .await?;
@@ -146,11 +149,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .list_ids(name);
         self.drop_schemaless_source(permit, name, &ids, metadata)
             .await?;
-        self.fts_state
-            .manager
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .drop_collection(name)
+        #[cfg(feature = "fts")]
+        {
+            self.fts_state
+                .manager
+                .lock()
+                .map_err(|_| LiteError::LockPoisoned)?
+                .drop_collection(name)
+        }
+        #[cfg(not(feature = "fts"))]
+        {
+            Ok(())
+        }
     }
 
     /// Persist collection metadata and register the name with the CRDT engine.

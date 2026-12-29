@@ -15,17 +15,24 @@ use nodedb_types::{DatabaseId, TenantId};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::TextStamp;
+#[cfg(feature = "vector")]
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
+#[cfg(feature = "vector")]
 use crate::engine::index_integration::has_vector_column;
 use crate::engine::strict::prepared::{PreparedStrictUnit, StrictCandidate};
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::{PreparedVectorGroup, vector_value};
 use crate::error::LiteError;
 use crate::index::IndexEngine;
+#[cfg(all(feature = "columnar", feature = "vector"))]
 use crate::query::columnar_ops::writes::RowDerived;
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "fts")]
 use crate::query::text_index::prepare_strict_derived_with_removals;
 use crate::query::txn::block::TxnBlock;
+#[cfg(feature = "vector")]
 use crate::query::txn::vector::FieldVectors;
 use crate::storage::engine::StorageEngine;
 
@@ -35,7 +42,12 @@ use super::request::{DocumentMutation, DocumentWriteOptions};
 use super::strict_commit::{
     StatementRow, StrictPublication, published_row, row_images, statement_rows,
 };
-use super::strict_derived::{DerivedEntries, derived_ordinal, derives, strict_derived};
+#[cfg(all(feature = "columnar", feature = "vector"))]
+use super::strict_derived::derived_ordinal;
+#[cfg(any(feature = "vector", all(feature = "columnar", feature = "spatial")))]
+use super::strict_derived::derives;
+#[cfg(feature = "columnar")]
+use super::strict_derived::{DerivedEntries, strict_derived};
 
 /// The rows and policy of one strict statement.
 pub(super) struct StrictStatement<'a> {
@@ -59,14 +71,15 @@ pub(super) async fn stage<S: StorageEngine>(
     collection: &str,
     statement: StrictStatement<'_>,
 ) -> Result<QueryResult, LiteError> {
-    let schema = engine
+    let _schema = engine
         .strict
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
     let mut state = block.state()?;
     state.begin_write(engine, permit).await?;
     // A VECTOR column stages its changes at COMMIT, under the block's lease.
-    if has_vector_column(&schema.columns) {
+    #[cfg(feature = "vector")]
+    if has_vector_column(&_schema.columns) {
         state.hold_vector_lease(engine).await;
     }
     state.hold_index_rows(engine).await;
@@ -81,12 +94,14 @@ pub(super) async fn stage<S: StorageEngine>(
     };
     let mut source = PreparedStrictUnit::resume(Arc::clone(&engine.strict), candidate);
     let mark = source.changes().len();
+    let _ = mark;
     let projected =
         super::strict::apply(engine, &mut source, statement.mutations, &statement.policy).await?;
     check_unique(engine, collection, &source).await?;
     // Each change of the statement starts from the image the candidate held,
     // so its steps move the entries the block's earlier steps left.
     // A collection without a GEOMETRY column copies no row image.
+    #[cfg(all(feature = "columnar", feature = "spatial"))]
     let spatial = if derives(&source.schema().columns, DerivedEntries::Spatial) {
         strict_derived(
             &engine.crs_context(),
@@ -105,6 +120,7 @@ pub(super) async fn stage<S: StorageEngine>(
     state
         .strict
         .insert(collection.to_owned(), source.into_candidate());
+    #[cfg(all(feature = "columnar", feature = "spatial"))]
     state.spatial.extend(spatial);
     Ok(result)
 }
@@ -151,10 +167,19 @@ pub(crate) async fn prepare_block_strict<S: StorageEngine>(
     permit: &TextMutationPermit,
     candidates: BTreeMap<String, StrictCandidate>,
     rows: OwnedMutexGuard<()>,
-    vectors: Option<&mut PreparedVectorGroup<S>>,
+    #[cfg(feature = "vector")] vectors: Option<&mut PreparedVectorGroup<S>>,
 ) -> Result<BlockStrict<S>, LiteError> {
-    prepare_block_strict_with_removals(engine, permit, candidates, rows, vectors, BTreeMap::new())
-        .await
+    prepare_block_strict_with_removals(
+        engine,
+        permit,
+        candidates,
+        rows,
+        #[cfg(feature = "vector")]
+        vectors,
+        #[cfg(feature = "fts")]
+        BTreeMap::new(),
+    )
+    .await
 }
 
 /// [`prepare_block_strict`] with additional collection text removals
@@ -164,8 +189,8 @@ pub(crate) async fn prepare_block_strict_with_removals<S: StorageEngine>(
     permit: &TextMutationPermit,
     candidates: BTreeMap<String, StrictCandidate>,
     rows: OwnedMutexGuard<()>,
-    mut vectors: Option<&mut PreparedVectorGroup<S>>,
-    mut extra_text_removals: BTreeMap<String, Vec<(String, TextStamp)>>,
+    #[cfg(feature = "vector")] mut vectors: Option<&mut PreparedVectorGroup<S>>,
+    #[cfg(feature = "fts")] mut extra_text_removals: BTreeMap<String, Vec<(String, TextStamp)>>,
 ) -> Result<BlockStrict<S>, LiteError> {
     let mut writes = Vec::new();
     let mut images = Vec::new();
@@ -177,6 +202,7 @@ pub(crate) async fn prepare_block_strict_with_removals<S: StorageEngine>(
         }
         source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
         let changed = statement_rows(source.changes());
+        #[cfg(feature = "vector")]
         stage_vectors(
             engine,
             permit.ordinal_admission(),
@@ -191,20 +217,32 @@ pub(crate) async fn prepare_block_strict_with_removals<S: StorageEngine>(
             .values()
             .map(|row| (row.document_id.as_str(), row.after.clone()))
             .collect();
-        let removals = extra_text_removals.remove(&collection).unwrap_or_default();
-        let removal_refs: Vec<(&str, TextStamp)> =
-            removals.iter().map(|(id, s)| (id.as_str(), *s)).collect();
-        // Raw strict writes do not enqueue automatic full-text sync entries.
+        #[cfg(feature = "fts")]
+        {
+            let removals = extra_text_removals.remove(&collection).unwrap_or_default();
+            let removal_refs: Vec<(&str, TextStamp)> =
+                removals.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+            // Raw strict writes do not enqueue automatic full-text sync entries.
+            derived.push(
+                prepare_strict_derived_with_removals(
+                    engine,
+                    &collection,
+                    &public_changes,
+                    source.text_stamp(),
+                    false,
+                    &removal_refs,
+                )
+                .await?,
+            );
+        }
+        #[cfg(not(feature = "fts"))]
         derived.push(
-            prepare_strict_derived_with_removals(
+            crate::query::text_index::prepare_strict_derived_publication_no_fts(
                 engine,
                 &collection,
                 &public_changes,
-                source.text_stamp(),
-                false,
-                &removal_refs,
-            )
-            .await?,
+                source.ordinal(),
+            )?,
         );
         writes.extend(source.take_writes());
     }
@@ -254,6 +292,7 @@ pub(crate) async fn prepare_block_strict_with_removals<S: StorageEngine>(
 /// `vectors`.
 ///
 /// A bitemporal collection versions its vectors at the candidate's ordinal.
+#[cfg(feature = "vector")]
 async fn stage_vectors<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     admission: OrdinalAdmission<'_>,
@@ -262,35 +301,43 @@ async fn stage_vectors<S: StorageEngine>(
     source: &PreparedStrictUnit<S>,
     changed: &BTreeMap<String, StatementRow>,
 ) -> Result<(), LiteError> {
-    let columns = &source.schema().columns;
-    if !derives(columns, DerivedEntries::Vectors) {
-        return Ok(());
+    #[cfg(not(feature = "columnar"))]
+    let _ = (engine, admission, vectors, collection, source, changed);
+    #[cfg(feature = "columnar")]
+    {
+        let columns = &source.schema().columns;
+        if !derives(columns, DerivedEntries::Vectors) {
+            return Ok(());
+        }
+        // A write to a VECTOR column takes the block's vector lease when it stages.
+        let Some(vectors) = vectors else {
+            return Err(LiteError::Corrupted {
+                detail: format!(
+                    "strict collection '{collection}' staged a VECTOR column write without the \
+                     block's vector lease"
+                ),
+            });
+        };
+        let nodes = strict_derived(
+            &engine.crs_context(),
+            collection,
+            columns,
+            changed,
+            DerivedEntries::Vectors,
+            || derived_ordinal(source, admission),
+        )?
+        .vectors;
+        RowDerived::stage_vectors(&engine.vector_state, nodes, vectors).await
     }
-    // A write to a VECTOR column takes the block's vector lease when it stages.
-    let Some(vectors) = vectors else {
-        return Err(LiteError::Corrupted {
-            detail: format!(
-                "strict collection '{collection}' staged a VECTOR column write without the \
-                 block's vector lease"
-            ),
-        });
-    };
-    let nodes = strict_derived(
-        &engine.crs_context(),
-        collection,
-        columns,
-        changed,
-        DerivedEntries::Vectors,
-        || derived_ordinal(source, admission),
-    )?
-    .vectors;
-    RowDerived::stage_vectors(&engine.vector_state, nodes, vectors).await
+    #[cfg(not(feature = "columnar"))]
+    Ok(())
 }
 
 /// The final vector in VECTOR column `column` of each row `candidate` wrote.
 /// `None` names a row the candidate deleted or whose vector it cleared.
 ///
 /// `Ok(None)` when the collection has no VECTOR column `column`.
+#[cfg(feature = "vector")]
 pub(crate) fn staged_row_vectors<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,

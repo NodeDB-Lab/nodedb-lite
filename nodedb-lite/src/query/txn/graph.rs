@@ -12,7 +12,10 @@
 //! as a single edge write does. A traversal inside the block walks a
 //! private copy of the live CSR with the staged changes on it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(feature = "sql")]
+use std::collections::HashMap;
+#[cfg(feature = "sql")]
 use std::sync::{Arc, Mutex};
 
 use nodedb_mem::ScopedMemory;
@@ -20,12 +23,19 @@ use nodedb_mem::ScopedMemory;
 use crate::engine::graph::csr_unit::{CsrEdge, CsrPass, StagedPass};
 use crate::engine::graph::index::CsrIndex;
 pub(crate) use crate::engine::graph::published::CsrMap;
-use crate::engine::graph::published::{csr_collections_view, fork_csr};
+#[cfg(feature = "sql")]
+use crate::engine::graph::published::csr_collections_view;
+use crate::engine::graph::published::fork_csr;
 use crate::error::LiteError;
+#[cfg(feature = "sql")]
 use crate::query::document_ops::source_commit::SourceCommitFinalizer;
+#[cfg(feature = "sql")]
 use crate::query::engine::LiteQueryEngine;
-use crate::storage::engine::{StorageEngine, WriteOp};
+#[cfg(feature = "sql")]
+use crate::storage::engine::StorageEngine;
+use crate::storage::engine::WriteOp;
 
+#[cfg(feature = "sql")]
 use super::block::TxnBlock;
 
 /// One node label change. Its batch stores the node's label source row.
@@ -96,6 +106,7 @@ impl StagedGraph {
     /// The CSR passes and node label changes are checked now, under the
     /// edge gates of every written collection. The returned finalizer
     /// applies them once the batch commits, and drops them otherwise.
+    #[cfg(feature = "sql")]
     pub(crate) async fn prepare_commit<S: StorageEngine>(
         self,
         engine: &LiteQueryEngine<S>,
@@ -148,6 +159,7 @@ impl StagedGraph {
     }
 
     /// Every graph collection the block changed.
+    #[cfg(feature = "sql")]
     fn collections(&self) -> impl Iterator<Item = &String> {
         self.passes
             .iter()
@@ -157,6 +169,7 @@ impl StagedGraph {
 }
 
 /// The parts of a block's COMMIT its edge and node label writes add.
+#[cfg(feature = "sql")]
 pub(crate) struct GraphCommit {
     /// The edge history writes and node label source rows the batch carries.
     pub(crate) writes: Vec<WriteOp>,
@@ -197,6 +210,7 @@ pub(crate) fn apply_labels(csr: &mut CsrIndex, change: &StagedLabels) -> Result<
 ///
 /// A read can name several collections, as a MATCH pattern does, so every
 /// collection of `live` copies.
+#[cfg(feature = "sql")]
 pub(crate) fn overlay_map(
     block: &TxnBlock,
     live: &CsrMap,
@@ -229,6 +243,7 @@ pub(crate) fn overlay_map(
 
 /// The CSR map a live graph read on this task walks: the overlay of the
 /// task's block, else `live`.
+#[cfg(feature = "sql")]
 pub(crate) fn live_view(live: &CsrMap, memory: &ScopedMemory) -> Result<CsrMap, LiteError> {
     match super::scope::scoped_block() {
         Some(block) => Ok(overlay_map(&block, live, memory)?.unwrap_or_else(|| Arc::clone(live))),

@@ -11,16 +11,21 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "columnar")]
 use nodedb_crs::CrsContext;
 use nodedb_types::columnar::{ColumnDef, ColumnType};
+#[cfg(feature = "columnar")]
 use nodedb_types::value::Value;
 
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
 use crate::engine::strict::prepared::PreparedStrictUnit;
+#[cfg(feature = "columnar")]
 use crate::error::LiteError;
+#[cfg(feature = "columnar")]
 use crate::query::columnar_ops::writes::{RowChange, RowDerived, RowImage};
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "columnar")]
 use super::strict_commit::StatementRow;
 
 /// The derived entries a strict write stages.
@@ -76,6 +81,7 @@ pub(crate) fn derived_ordinal<S: StorageEngine>(
 /// Fails with `DataException` for a geometry in an SRID `crs` does not
 /// define, or for a value that is not a vector of its column's width. Fails
 /// with `Corrupted` for a row image that is not an object.
+#[cfg(feature = "columnar")]
 pub(crate) fn strict_derived(
     crs: &CrsContext<'_>,
     collection: &str,
@@ -119,6 +125,7 @@ pub(crate) fn strict_derived(
 
 /// The cells of row object `image` in schema column order. Each column that
 /// derives an entry `entries` names holds its value. Every other cell is NULL.
+#[cfg(feature = "columnar")]
 fn derived_cells(
     collection: &str,
     columns: &[ColumnDef],
@@ -139,7 +146,7 @@ fn derived_cells(
         .collect())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "columnar", feature = "spatial", feature = "vector"))]
 mod tests {
     use std::sync::Arc;
 

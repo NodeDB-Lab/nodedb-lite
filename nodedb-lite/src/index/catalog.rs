@@ -96,6 +96,7 @@ impl IndexDef {
 
     /// The planner's view of this index. Only document indexes drive query
     /// rewrites: strict and key-value indexes hold no entries yet.
+    #[cfg(feature = "sql")]
     pub(crate) fn planner_spec(&self) -> nodedb_sql::types::IndexSpec {
         nodedb_sql::types::IndexSpec {
             name: self.name.clone(),

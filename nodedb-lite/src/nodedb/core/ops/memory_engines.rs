@@ -86,6 +86,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     pub(crate) fn update_memory_stats_for(&self, engines: &[EngineId]) {
         for &engine in engines {
             match engine {
+                #[cfg(feature = "vector")]
                 EngineId::Vector => {
                     if let Ok(indices) = self.vector_state.hnsw_indices.lock() {
                         let prepared = self.vector_state.prepared_memory.lock_or_recover();
@@ -105,6 +106,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                         );
                     }
                 }
+                #[cfg(feature = "graph")]
                 EngineId::Graph => {
                     if let Ok(csr_state) = self.csr_state.lock() {
                         self.charge_engine_usage(
@@ -154,14 +156,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// List currently loaded HNSW collections.
     pub fn loaded_collections(&self) -> NodeDbResult<Vec<String>> {
-        let indices = self.vector_state.hnsw_indices.lock_or_recover();
-        Ok(indices
-            .keys()
-            .map(|key| key.collection())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(str::to_owned)
-            .collect())
+        #[cfg(feature = "vector")]
+        {
+            let indices = self.vector_state.hnsw_indices.lock_or_recover();
+            Ok(indices
+                .keys()
+                .map(|key| key.collection())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect())
+        }
+        #[cfg(not(feature = "vector"))]
+        {
+            Ok(Vec::new())
+        }
     }
 
     /// Access the memory governor.
@@ -171,6 +180,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Access the user-defined CRS catalog every expression and filter
     /// evaluation resolves against. Open loads the stored set into it.
+    #[cfg(feature = "sql")]
     pub fn crs_catalog(&self) -> &Arc<crate::crs::CrsCatalog> {
         self.query_engine.crs()
     }
@@ -178,6 +188,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Access the sequence registry that `nextval` / `currval` / `setval`
     /// in a SELECT list read. Register a `LiteSequenceDef` here before
     /// querying it.
+    #[cfg(feature = "sql")]
     pub fn sequences(&self) -> &Arc<crate::sequence::LiteSequenceRegistry> {
         self.query_engine.sequences()
     }
@@ -188,6 +199,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Access the columnar analytics engine (for direct segment operations).
+    #[cfg(feature = "columnar")]
     pub fn columnar_engine(&self) -> &Arc<crate::engine::columnar::ColumnarEngine<S>> {
         &self.columnar
     }

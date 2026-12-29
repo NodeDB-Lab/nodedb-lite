@@ -7,14 +7,18 @@ use std::sync::{Arc, Mutex};
 
 use nodedb_mem::{MemoryGovernor, ReservationToken};
 
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::ColumnarEngine;
 use crate::engine::crdt::CrdtEngine;
 use crate::engine::fts::FtsState;
+#[cfg(feature = "graph")]
 use crate::engine::graph::published::{CsrMap, CsrPublished};
+#[cfg(feature = "graph")]
 use crate::engine::graph::tracker::CsrTrackerHandle;
 use crate::engine::htap::HtapBridge;
 use crate::engine::sparse_vector::SparseVectorState;
 use crate::engine::strict::StrictEngine;
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorState;
 use crate::storage::engine::StorageEngine;
 
@@ -37,12 +41,16 @@ pub(crate) const META_LAST_FLUSHED_MID: &[u8] = b"meta:last_flushed_mid";
 pub struct NodeDbLite<S: StorageEngine> {
     pub(crate) storage: Arc<S>,
     /// Shared HNSW runtime state (indices, ID map, search_ef).
+    #[cfg(feature = "vector")]
     pub(crate) vector_state: Arc<VectorState<S>>,
     /// Per-collection CSR graph indices, keyed by collection name.
+    #[cfg(feature = "graph")]
     pub(crate) csr: CsrMap,
     /// Immutable published CSR directory captured at snapshot cuts.
+    #[cfg(feature = "graph")]
     pub(crate) csr_published: Arc<Mutex<Arc<CsrPublished>>>,
     /// Incremental CSR memory accounting and dirty-flush state.
+    #[cfg(feature = "graph")]
     pub(crate) csr_state: CsrTrackerHandle,
     /// CRDT engine for delta generation and sync.
     /// Arc-wrapped for sharing with the query engine's TableProvider.
@@ -61,18 +69,21 @@ pub struct NodeDbLite<S: StorageEngine> {
     /// discipline as `vector_mem_token`.
     pub(crate) crdt_mem_token: Mutex<Option<ReservationToken>>,
     /// SQL query engine (DataFusion over Loro documents and strict collections).
+    #[cfg(feature = "sql")]
     pub(crate) query_engine: crate::query::LiteQueryEngine<S>,
     /// Shared FTS runtime state.
     pub(crate) fts_state: Arc<FtsState>,
     /// Shared sparse-vector inverted index state.
     pub(crate) sparse_state: Arc<SparseVectorState>,
     /// Spatial R-tree indexes for geometry fields.
+    #[cfg(feature = "spatial")]
     pub(crate) spatial: Arc<Mutex<crate::engine::spatial::SpatialIndexManager>>,
     /// Strict document engine (Binary Tuple collections).
     /// Arc-wrapped for sharing with the query engine's StrictTableProvider.
     pub(crate) strict: Arc<StrictEngine<S>>,
     /// Columnar engine (compressed segment collections).
     /// Arc-wrapped for sharing with the query engine's ColumnarTableProvider.
+    #[cfg(feature = "columnar")]
     pub(crate) columnar: Arc<ColumnarEngine<S>>,
     /// HTAP bridge: CDC from strict → columnar materialized views.
     pub(crate) htap: Arc<HtapBridge>,
@@ -82,17 +93,18 @@ pub struct NodeDbLite<S: StorageEngine> {
     ///
     /// `Arc`-wrapped so it can be shared with [`crate::sync::array::LiteApplyEngine`]
     /// for the inbound receive path without borrowing `NodeDbLite`.
+    #[cfg(feature = "array")]
     pub(crate) array_state: Arc<tokio::sync::Mutex<crate::engine::array::engine::ArrayEngineState>>,
     /// Per-array [`SchemaDoc`] registry (persisted Loro snapshots).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
     pub(crate) array_schemas: Arc<crate::sync::array::SchemaRegistry<S>>,
     /// Array CRDT send path: op-log + pending queue emitters.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
     pub(crate) array_outbound: Arc<crate::sync::array::ArrayOutbound<S>>,
     /// Array CRDT receive path: applies inbound wire messages from Origin.
     ///
     /// Owns the shared replica identity and the per-array catch-up tracker.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
     pub(crate) array_inbound: Arc<crate::sync::array::ArrayInbound<S>>,
     /// Per-stream monotonic sequence frontier for outbound frame stamping.
     ///
@@ -208,9 +220,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if self.crdt.lock_or_recover().has_dirty_state() {
             return true;
         }
+        #[cfg(feature = "sql")]
         if self.query_engine.indexes.has_dirty() {
             return true;
         }
+        #[cfg(feature = "columnar")]
         if self.columnar.has_dirty() {
             return true;
         }
@@ -222,15 +236,19 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if self.has_pending_version_purge() {
             return true;
         }
+        #[cfg(feature = "graph")]
         if self.csr_state.lock_or_recover().is_dirty() {
             return true;
         }
+        #[cfg(feature = "vector")]
         if self.vector_state.has_dirty() {
             return true;
         }
+        #[cfg(feature = "spatial")]
         if self.spatial.lock_or_recover().is_dirty() {
             return true;
         }
+        #[cfg(feature = "fts")]
         if self.fts_state.manager.lock_or_recover().is_dirty() {
             return true;
         }

@@ -8,8 +8,11 @@
 //!   file per domain.
 
 mod document;
+#[cfg(feature = "graph")]
 mod graph;
 mod handle;
 mod scoped;
+#[cfg(feature = "fts")]
 mod search;
+#[cfg(feature = "vector")]
 mod vector;

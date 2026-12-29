@@ -2,24 +2,38 @@
 
 //! Combined document and vector source mutations.
 
+#[cfg(feature = "sql")]
 use std::sync::Arc;
 
+#[cfg(feature = "sql")]
 use loro::LoroValue;
 use nodedb_types::document::Document;
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+#[cfg(feature = "sql")]
+use nodedb_types::error::NodeDbError;
+use nodedb_types::error::NodeDbResult;
 
+#[cfg(feature = "sql")]
 use crate::engine::crdt::engine::CrdtUnitWrite;
+#[cfg(feature = "sql")]
 use crate::engine::vector::VectorIndexKey;
+#[cfg(feature = "sql")]
 use crate::engine::vector::prepared_source::{PreparedVectorSource, VectorSourceMutation};
+#[cfg(feature = "sql")]
 use crate::engine::vector::resident::check_insert_widths;
+#[cfg(feature = "sql")]
 use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
+#[cfg(feature = "sql")]
 use crate::error::LiteError;
+#[cfg(feature = "sql")]
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
+#[cfg(feature = "sql")]
 use crate::nodedb::convert::loro_fields;
+#[cfg(feature = "sql")]
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "sql")]
 use super::document_cas::apply_next_cas_version;
 
 impl<S: StorageEngine> NodeDbLite<S> {
@@ -40,6 +54,31 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// entry. An empty `embedding` writes the document alone. An empty
     /// document id takes a fresh UUID v7.
     pub(super) async fn document_put_with_vector_impl(
+        &self,
+        doc_collection: &str,
+        doc: Document,
+        vector_collection: &str,
+        id: &str,
+        embedding: &[f32],
+    ) -> NodeDbResult<()> {
+        #[cfg(feature = "sql")]
+        {
+            self.document_put_with_vector_sql(doc_collection, doc, vector_collection, id, embedding)
+                .await
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (doc_collection, doc, vector_collection, id, embedding);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
+    }
+
+    #[cfg(feature = "sql")]
+    async fn document_put_with_vector_sql(
         &self,
         doc_collection: &str,
         doc: Document,

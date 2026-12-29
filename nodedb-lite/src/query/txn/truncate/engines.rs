@@ -7,26 +7,39 @@
 //! row the block wrote before the truncate goes too. Each returns the
 //! marker its COMMIT applies.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "vector")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::TruncateMode;
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "vector")]
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
+#[cfg(feature = "vector")]
 use crate::engine::index_integration::has_vector_column;
 use crate::engine::strict::prepared::PreparedStrictUnit;
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::VectorSourceMutation;
 use crate::error::LiteError;
+#[cfg(feature = "vector")]
 use crate::nodedb::LockExt;
+#[cfg(all(feature = "columnar", feature = "vector"))]
 use crate::query::columnar_ops::writes::RowDerived;
 use crate::query::document_ops::row_valid_time::RowValidTimes;
 use crate::query::engine::LiteQueryEngine;
+#[cfg(all(feature = "columnar", feature = "vector"))]
 use crate::query::timeseries_ops::truncate::ended_rows;
 use crate::storage::engine::{StorageEngine, WriteOp};
 
-use super::super::block::{BlockState, StagedColumnar, TxnBlock};
+#[cfg(feature = "columnar")]
+use super::super::block::StagedColumnar;
+use super::super::block::{BlockState, TxnBlock};
+#[cfg(feature = "vector")]
 use super::super::vector::StagedVectors;
 use super::marker::{Overlays, TruncateMarker};
 
@@ -60,10 +73,12 @@ pub(super) async fn schemaless<S: StorageEngine>(
 ) -> Result<TruncateMarker, LiteError> {
     let mut state = block.state()?;
     begin(&mut state, engine, permit).await?;
+    #[cfg(feature = "vector")]
     state.hold_vector_lease(engine).await;
     let BlockState {
         history,
         valid_times,
+        #[cfg(feature = "vector")]
         vectors,
         ..
     } = &mut *state;
@@ -99,6 +114,7 @@ pub(super) async fn schemaless<S: StorageEngine>(
     for id in &ids {
         valid_times.end(id);
     }
+    #[cfg(feature = "vector")]
     clear_buckets(engine, history.ordinal_admission(), vectors, collection).await?;
     Ok(TruncateMarker {
         overlays: Overlays::Spatial,
@@ -109,6 +125,7 @@ pub(super) async fn schemaless<S: StorageEngine>(
 /// Stage the delete of every vector of each configured bucket `collection`
 /// owns: the durable ones and the ones the block staged. COMMIT restarts a
 /// bucket's graph empty when no later write leaves a vector in it.
+#[cfg(feature = "vector")]
 async fn clear_buckets<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     admission: OrdinalAdmission<'_>,
@@ -168,6 +185,7 @@ pub(super) async fn strict<S: StorageEngine>(
         .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
     let mut state = block.state()?;
     begin(&mut state, engine, permit).await?;
+    #[cfg(feature = "vector")]
     if has_vector_column(&schema.columns) {
         state.hold_vector_lease(engine).await;
     }
@@ -227,6 +245,7 @@ pub(super) async fn kv<S: StorageEngine>(
 /// Clear the block's candidate of columnar or spatial collection
 /// `collection`. A bitemporal collection closes every current key at the
 /// ordinal `mode` resolves to and keeps its history.
+#[cfg(feature = "columnar")]
 pub(super) async fn columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&TextMutationPermit>,
@@ -248,6 +267,7 @@ pub(super) async fn columnar<S: StorageEngine>(
 
 /// Clear timeseries collection `collection`: its columnar candidate when it
 /// has a columnar schema, and at COMMIT its metric samples.
+#[cfg(feature = "columnar")]
 pub(super) async fn timeseries<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: Option<&TextMutationPermit>,
@@ -266,6 +286,7 @@ pub(super) async fn timeseries<S: StorageEngine>(
     })
 }
 
+#[cfg(feature = "columnar")]
 async fn clear_columnar<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     state: &mut BlockState,
@@ -277,6 +298,7 @@ async fn clear_columnar<S: StorageEngine>(
         Some(staged) => staged,
         None => StagedColumnar::new(engine.columnar.prepare_mutation(collection).await?),
     };
+    #[cfg(feature = "vector")]
     let ended = match ended_vectors(engine, state, collection, end).await {
         Ok(ended) => ended,
         Err(error) => {
@@ -295,7 +317,10 @@ async fn clear_columnar<S: StorageEngine>(
         staged.changed = true;
         // No row the block wrote before the truncate keeps a vector node,
         // and every published node of the collection leaves.
-        staged.derived_vectors = ended;
+        #[cfg(feature = "vector")]
+        {
+            staged.derived_vectors = ended;
+        }
     }
     state.columnar.insert(collection.to_owned(), staged);
     retired.map(drop)
@@ -308,6 +333,7 @@ async fn clear_columnar<S: StorageEngine>(
 /// collection. A delete stamps the truncate's close ordinal, or an ordinal
 /// drawn under the block's admission for a truncate that erases history.
 /// A delete that stages takes the block's vector lease.
+#[cfg(all(feature = "columnar", feature = "vector"))]
 async fn ended_vectors<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     state: &mut BlockState,

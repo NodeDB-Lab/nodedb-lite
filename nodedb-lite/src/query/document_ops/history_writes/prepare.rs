@@ -21,12 +21,19 @@ impl HistoryWrite {
         engine: &LiteQueryEngine<S>,
         collection: &str,
     ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
-        self.prepare_with_intervals_and_removals(engine, collection, ALL_TIME, &[])
-            .await
+        self.prepare_with_intervals_and_removals(
+            engine,
+            collection,
+            ALL_TIME,
+            #[cfg(feature = "fts")]
+            &[],
+        )
+        .await
     }
 
     /// [`Self::prepare`] with additional collection text removals
     /// (such as retired strict storage identities during conversion).
+    #[cfg(feature = "fts")]
     pub(crate) async fn prepare_with_text_removals<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
@@ -157,8 +164,14 @@ impl HistoryWrite {
         collection: &str,
         intervals: VersionIntervals<'_>,
     ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
-        self.prepare_with_intervals_and_removals(engine, collection, intervals, &[])
-            .await
+        self.prepare_with_intervals_and_removals(
+            engine,
+            collection,
+            intervals,
+            #[cfg(feature = "fts")]
+            &[],
+        )
+        .await
     }
 
     async fn prepare_with_intervals_and_removals<S: StorageEngine>(
@@ -166,7 +179,10 @@ impl HistoryWrite {
         engine: &LiteQueryEngine<S>,
         collection: &str,
         intervals: VersionIntervals<'_>,
-        extra_text_removals: &[(&str, crate::engine::fts::manager::TextStamp)],
+        #[cfg(feature = "fts")] extra_text_removals: &[(
+            &str,
+            crate::engine::fts::manager::TextStamp,
+        )],
     ) -> Result<Option<OwnedSourceCommit<S>>, LiteError> {
         let Some(position) = self
             .units
@@ -178,6 +194,7 @@ impl HistoryWrite {
         let mut unit = self.units.remove(position);
         let keeps_history = self.keeps_history_of(collection);
         let ordinal = self.ordinal;
+        #[cfg(feature = "fts")]
         let stamp = self.text_stamp_of(collection);
         if keeps_history {
             unit.name_history_ordinal(ordinal);
@@ -233,6 +250,7 @@ impl HistoryWrite {
             Vec::new()
         };
         let writes = version_write_ops(collection, ordinal, &versions)?;
+        #[cfg(feature = "fts")]
         let derived = if self.authoritative {
             crate::query::text_index::prepare_authoritative_derived_publication(
                 engine,
@@ -258,6 +276,27 @@ impl HistoryWrite {
                         .transpose()
                 },
                 extra_text_removals,
+            )
+            .await?
+        };
+        #[cfg(not(feature = "fts"))]
+        let derived = {
+            let _ = sync_enabled;
+            crate::query::text_index::prepare_derived_no_fts(
+                engine,
+                collection,
+                &rows,
+                keeps_history,
+                ordinal,
+                self.authoritative,
+                |id| {
+                    engine
+                        .crdt
+                        .lock_or_recover()
+                        .read_document(collection, id)
+                        .map(|row| row_value(&row))
+                        .transpose()
+                },
             )
             .await?
         };

@@ -5,15 +5,22 @@
 
 use std::collections::HashMap;
 
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+#[cfg(feature = "sql")]
+use nodedb_types::error::NodeDbError;
+use nodedb_types::error::NodeDbResult;
 use nodedb_types::value::Value;
 
 use super::super::{LockExt, NodeDbLite};
+#[cfg(feature = "sql")]
 use super::reserved::check_user_collection;
-use crate::error::{LiteError, TxnError};
+use crate::error::LiteError;
+#[cfg(feature = "sql")]
+use crate::error::TxnError;
+#[cfg(feature = "sql")]
 use crate::query::document_ops::unit::{
     DocumentMutation, DocumentTarget, DocumentWriteOptions, execute_admitted,
 };
+#[cfg(feature = "sql")]
 use crate::query::txn::stage::TxnStage;
 use crate::storage::engine::StorageEngine;
 
@@ -51,6 +58,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// changes nothing. Each operation names a schemaless or strict document
     /// collection. A strict operation's `doc_id` is the row's primary key.
     /// Returns the number of operations.
+    #[cfg(feature = "sql")]
     pub async fn transaction(&self, ops: &[TransactionOp]) -> NodeDbResult<u64> {
         validate(ops)?;
         if ops.is_empty() {
@@ -59,6 +67,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let engine = &self.query_engine;
         // A put or delete names a document by id, which only the document
         // unit resolves. A columnar collection takes its writes through SQL.
+        #[cfg(feature = "columnar")]
         for op in ops {
             let collection = op.collection();
             if self.columnar.schema(collection)?.is_some() {
@@ -126,6 +135,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 }
 
 /// Refuse a batch with an operation that names no document.
+#[cfg(feature = "sql")]
 fn validate(ops: &[TransactionOp]) -> NodeDbResult<()> {
     for (i, op) in ops.iter().enumerate() {
         check_user_collection(op.collection())?;

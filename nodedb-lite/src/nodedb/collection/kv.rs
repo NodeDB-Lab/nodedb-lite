@@ -68,7 +68,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
             .await
             .map_err(NodeDbError::from)?;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
         if self.kv_outbound.is_some() {
             self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
             return self
@@ -83,6 +83,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )
                 .await;
         }
+        #[cfg(feature = "sql")]
         if self.kv_local.is_indexed(collection) {
             self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
             return self
@@ -329,9 +330,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .map_err(NodeDbError::from)?;
         // Capture prior presence so the returned bool means "a live value was
         // removed" rather than an unconditional `true`.
+        #[cfg(feature = "sql")]
         let existed = self.kv_live_entry(collection, key).await?.0.is_some();
+        #[cfg(not(feature = "sql"))]
+        let existed = self.kv_get(collection, key).await?.is_some();
         let rkey = kv_key(collection, key.as_bytes());
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
         if self.kv_outbound.is_some() {
             self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
             self.kv_source_commit(
@@ -391,9 +395,17 @@ impl<S: StorageEngine> NodeDbLite<S> {
         &self,
         order: crate::query::kv_ops::source::WriteOrderLease,
     ) -> NodeDbResult<usize> {
-        crate::query::kv_ops::source::flush_engine(&self.query_engine, order)
-            .await
-            .map_err(NodeDbError::from)
+        #[cfg(feature = "sql")]
+        {
+            crate::query::kv_ops::source::flush_engine(&self.query_engine, order)
+                .await
+                .map_err(NodeDbError::from)
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = order;
+            Ok(0)
+        }
     }
 
     /// Internal: flush the write buffer to storage.

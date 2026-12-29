@@ -178,10 +178,20 @@ async fn a_range_scan_side_lists_its_declared_order() {
     // collection name.
     **right = nodedb_sql::types::SqlPlan::RangeScan(nodedb_sql::types::RangeScanPlan {
         collection: "tags".into(),
+        alias: None,
+        engine: nodedb_sql::types::EngineType::DocumentSchemaless,
         field: "tid".into(),
         lower: None,
+        lower_inclusive: true,
         upper: None,
-        limit: 10,
+        upper_inclusive: false,
+        ascending: true,
+        filters: Vec::new(),
+        sort_keys: Vec::new(),
+        limit: Some(10),
+        offset: 0,
+        case_insensitive: false,
+        temporal: nodedb_sql::temporal::TemporalScope::default(),
         projection: Vec::new(),
     });
     *on = vec![("i.id".into(), "tags.item_id".into())];

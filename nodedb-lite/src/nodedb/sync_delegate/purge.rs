@@ -74,6 +74,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         self.drop_collection_sync_state(collection).await?;
         self.drop_collection_sync_state(&format!("__edges__{collection}"))
             .await?;
+        #[cfg(feature = "sql")]
         self.query_engine
             .purge_collection_local(collection)
             .await

@@ -3,6 +3,7 @@
 //! Parse a `CREATE SPATIAL_REF_SYS` definition, as Origin parses it.
 
 use nodedb_crs::{CrsDef, CustomCrsError, Srid, parse_proj_string, parse_projjson, parse_wkt2};
+#[cfg(feature = "sql")]
 use nodedb_sql::ddl_ast::CrsTextFormat;
 
 use crate::error::LiteError;
@@ -15,6 +16,7 @@ pub(crate) fn user_srid(code: u64) -> Result<Srid, LiteError> {
 
 /// Parse `text` in `format` as the CRS `srid` named `name`. Text that does
 /// not parse refuses with `DATA_EXCEPTION` (SQLSTATE `22023`).
+#[cfg(feature = "sql")]
 pub(crate) fn parse_definition(
     srid: Srid,
     name: &str,

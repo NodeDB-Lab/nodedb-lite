@@ -2,9 +2,9 @@
 
 //! Segment-backed trait impls carried by `PagedbStorage`.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
 pub(crate) mod array;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod read;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "vector"))]
 pub(crate) mod vector;

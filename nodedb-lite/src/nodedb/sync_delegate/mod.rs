@@ -1,8 +1,11 @@
 //! `SyncDelegate` implementation — bridges the sync transport to NodeDbLite's engines.
 
+#[cfg(feature = "array")]
 mod array;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "array"))]
 mod array_catch_up_impl;
+#[cfg(not(feature = "array"))]
+mod array_disabled;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::nodedb) mod catch_up_impl;
 mod columnar_handlers;

@@ -231,25 +231,34 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// Returns the nodes removed.
     async fn compact_vector_pass(&self) -> NodeDbResult<usize> {
-        self.require_writable("compact")?;
-        if self.fts_state.block_owner.is_caller() {
-            return Err(
-                crate::error::LiteError::from(crate::error::TxnError::WriteOutsideBlock).into(),
-            );
+        #[cfg(feature = "vector")]
+        {
+            self.require_writable("compact")?;
+            if self.fts_state.block_owner.is_caller() {
+                return Err(crate::error::LiteError::from(
+                    crate::error::TxnError::WriteOutsideBlock,
+                )
+                .into());
+            }
+            if !crate::engine::vector::compact::has_tombstones(&self.vector_state) {
+                return Ok(0);
+            }
+            let permit = self.fts_state.admit_exclusive().await?;
+            let removed = self.compact_vectors().await?;
+            drop(permit);
+            Ok(removed)
         }
-        if !crate::engine::vector::compact::has_tombstones(&self.vector_state) {
-            return Ok(0);
+        #[cfg(not(feature = "vector"))]
+        {
+            Ok(0)
         }
-        let permit = self.fts_state.admit_exclusive().await?;
-        let removed = self.compact_vectors().await?;
-        drop(permit);
-        Ok(removed)
     }
 
     /// Remove the soft-deleted HNSW nodes no retained cut reads, and persist the compacted graphs.
     ///
     /// The caller holds the text mutation admission, which every writer takes before the vector lease.
     /// Returns the nodes removed.
+    #[cfg(feature = "vector")]
     async fn compact_vectors(&self) -> NodeDbResult<usize> {
         self.purge_vector_versions().await?;
         let compaction =
@@ -289,25 +298,32 @@ impl<S: StorageEngine> NodeDbLite<S> {
             },
         };
 
+        #[cfg(feature = "vector")]
         let (hnsw_count, hnsw_vectors) = {
             let indices = self.vector_state.hnsw_indices.lock_or_recover();
             let count = indices.len();
             let vectors: usize = indices.values().map(|idx| idx.len()).sum();
             (count, vectors)
         };
+        #[cfg(not(feature = "vector"))]
+        let (hnsw_count, hnsw_vectors) = (0usize, 0usize);
 
+        #[cfg(feature = "graph")]
         let (csr_nodes, csr_edges) = {
             let csr_map = self.csr.lock_or_recover();
             let nodes: usize = csr_map.values().map(|c| c.node_count()).sum();
             let edges: usize = csr_map.values().map(|c| c.edge_count()).sum();
             (nodes, edges)
         };
+        #[cfg(not(feature = "graph"))]
+        let (csr_nodes, csr_edges) = (0usize, 0usize);
 
         let (crdt_collections, pending_deltas) = {
             let crdt = self.crdt.lock_or_recover();
             (crdt.collection_names().len(), crdt.pending_count())
         };
 
+        #[cfg(feature = "fts")]
         let (text_count, text_suspended_count, text_stale_count, fts_degraded_collections) = {
             let fts = self.fts_state.manager.lock_or_recover();
             let suspended = fts.suspended_collections();
@@ -324,6 +340,13 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 degraded.into_iter().collect(),
             )
         };
+        #[cfg(not(feature = "fts"))]
+        let (text_count, text_suspended_count, text_stale_count, fts_degraded_collections): (
+            usize,
+            usize,
+            usize,
+            Vec<String>,
+        ) = (0, 0, 0, Vec::new());
 
         let mut outbound_full_queues = Vec::new();
         #[cfg(not(target_arch = "wasm32"))]

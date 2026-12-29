@@ -10,6 +10,7 @@
 use nodedb_sql::types::query::EngineType;
 use nodedb_types::result::QueryResult;
 
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::TruncateMode;
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::{LiteError, TxnError};
@@ -25,6 +26,7 @@ pub(crate) struct TruncateTarget<'a> {
     pub(crate) collection: &'a str,
     pub(crate) engine: EngineType,
     /// How a columnar-family collection treats its history.
+    #[cfg(feature = "columnar")]
     pub(crate) mode: TruncateMode,
     pub(crate) restart_identity: bool,
 }
@@ -43,6 +45,7 @@ pub(crate) async fn truncate<S: StorageEngine>(
         .and_then(|permit| engine.txn_blocks.block_for(permit))
         .or_else(super::super::scope::scoped_block);
     let Some(block) = block else {
+        #[cfg(feature = "columnar")]
         let result = crate::query::truncate::truncate_engine_coordinated(
             engine,
             permit,
@@ -51,6 +54,39 @@ pub(crate) async fn truncate<S: StorageEngine>(
             target.mode,
         )
         .await?;
+        #[cfg(not(feature = "columnar"))]
+        let result = match target.engine {
+            EngineType::DocumentSchemaless | EngineType::DocumentStrict => {
+                crate::query::document_ops::writes::truncate_coordinated(
+                    engine,
+                    permit,
+                    target.collection,
+                )
+                .await?
+            }
+            EngineType::KeyValue => {
+                crate::query::kv_ops::sync_capture::truncate_recorded(
+                    engine,
+                    permit,
+                    target.collection,
+                )
+                .await?
+            }
+            EngineType::Columnar | EngineType::Spatial | EngineType::Timeseries => {
+                return Err(LiteError::EngineNotCompiled {
+                    engine: "columnar",
+                    feature: "columnar",
+                });
+            }
+            EngineType::Array
+            | EngineType::ContinuousAggregate
+            | EngineType::StreamingMaterializedView => {
+                return Err(TxnError::NotInTransactionBlock {
+                    statement: format!("TRUNCATE of '{}'", target.collection),
+                }
+                .into());
+            }
+        };
         restart_identity_under(engine, permit, target.collection, target.restart_identity)?;
         return Ok(result);
     };
@@ -68,6 +104,7 @@ async fn stage<S: StorageEngine>(
     let TruncateTarget {
         collection,
         engine: engine_type,
+        #[cfg(feature = "columnar")]
         mode,
         restart_identity,
     } = target;
@@ -80,10 +117,19 @@ async fn stage<S: StorageEngine>(
             }
         }
         EngineType::KeyValue => engines::kv(engine, permit, block, collection).await?,
+        #[cfg(feature = "columnar")]
         EngineType::Columnar | EngineType::Spatial => {
             engines::columnar(engine, permit, block, collection, mode).await?
         }
+        #[cfg(feature = "columnar")]
         EngineType::Timeseries => engines::timeseries(engine, permit, block, collection).await?,
+        #[cfg(not(feature = "columnar"))]
+        EngineType::Columnar | EngineType::Spatial | EngineType::Timeseries => {
+            return Err(LiteError::EngineNotCompiled {
+                engine: "columnar",
+                feature: "columnar",
+            });
+        }
         EngineType::Array
         | EngineType::ContinuousAggregate
         | EngineType::StreamingMaterializedView => {

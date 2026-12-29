@@ -31,6 +31,7 @@ use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
 
 use super::gate::EdgeWriteGuard;
+#[cfg(feature = "sql")]
 use super::handles::EdgeUnitHandles;
 
 /// The CSR refresh of one remote write to an `__edges__` collection.
@@ -330,6 +331,7 @@ impl SourceCommitFinalizer for RemoteEdgePublication {
     }
 }
 
+#[cfg(feature = "sql")]
 impl<S: StorageEngine> EdgeUnitHandles<'_, S> {
     fn remote_edge_refresh(&self, collection: &str, scope: RefreshScope) -> RemoteEdgeRefresh {
         RemoteEdgeRefresh {
@@ -423,10 +425,16 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// Replace adjacency from current remote rows while the collection's edge gate remains held.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn refresh_remote_edge_index(&self, collection: &str) -> NodeDbResult<()> {
-        Ok(self
-            .edge_unit_handles()
-            .remote_edge_refresh(collection, RefreshScope::Whole)
-            .run_fencing(&self.fts_state)?)
+        let refresh = RemoteEdgeRefresh {
+            crdt: Arc::clone(&self.crdt),
+            csr: Arc::clone(&self.csr),
+            csr_published: Arc::clone(&self.csr_published),
+            csr_state: self.csr_state.clone(),
+            memory: self.memory_for(nodedb_mem::EngineId::Graph),
+            collection: collection.to_owned(),
+            scope: RefreshScope::Whole,
+        };
+        Ok(refresh.run_fencing(&self.fts_state)?)
     }
 }
 

@@ -57,6 +57,7 @@ impl<S: StorageEngine> LiteCatalog<S> {
         // through the columnar DML path and the columnar engine applies the
         // profile internally. Columns come from the live engine schema; the
         // bitemporal flag is surfaced from the engine.
+        #[cfg(feature = "columnar")]
         if let Some(schema) = self.columnar.schema(name)? {
             let (columns, primary_key) = columns_from_columnar_schema(&schema);
             return Ok(Some(CollectionInfo {
@@ -141,17 +142,27 @@ impl<S: StorageEngine> LiteCatalog<S> {
         fields: &[(String, String)],
         descriptor: Option<&CollectionDescriptor>,
     ) -> Result<(Vec<ColumnInfo>, Option<String>), LiteError> {
-        Ok(match self.columnar.schema(name)? {
-            Some(mut schema) => {
-                if let Some(index) = descriptor.and_then(|descriptor| {
-                    crate::nodedb::collection::identity::private_storage_index(descriptor, &schema)
-                }) {
-                    schema.columns.remove(index);
+        #[cfg(feature = "columnar")]
+        {
+            Ok(match self.columnar.schema(name)? {
+                Some(mut schema) => {
+                    if let Some(index) = descriptor.and_then(|descriptor| {
+                        crate::nodedb::collection::identity::private_storage_index(
+                            descriptor, &schema,
+                        )
+                    }) {
+                        schema.columns.remove(index);
+                    }
+                    columns_from_columnar_schema(&schema)
                 }
-                columns_from_columnar_schema(&schema)
-            }
-            None => (columns_from_fields(fields), None),
-        })
+                None => (columns_from_fields(fields), None),
+            })
+        }
+        #[cfg(not(feature = "columnar"))]
+        {
+            let _ = (name, descriptor);
+            Ok((columns_from_fields(fields), None))
+        }
     }
 
     /// Build from a full descriptor. Exhaustive over `CollectionType`.

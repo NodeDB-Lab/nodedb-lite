@@ -5,10 +5,13 @@ use nodedb_types::value::Value;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::sparse_vector::clear::PreparedSparseClear;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::prepared::PreparedSpatialMutation;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::PreparedVectorDrop;
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
+#[cfg(feature = "spatial")]
 use crate::runtime::next_system_ordinal;
 use crate::storage::engine::StorageEngine;
 
@@ -74,6 +77,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         permit: &TextMutationPermit,
         name: &str,
     ) -> Result<(), LiteError> {
+        #[cfg(feature = "fts")]
         self.fts_state
             .persist_collection_tombstone(&*self.storage, name, permit)
             .await?;
@@ -81,34 +85,58 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             PreparedSparseClear::prepare(&self.sparse_state, self.storage.as_ref(), &[name])
                 .await?;
         let sparse_writes = sparse.take_writes();
+        #[cfg(feature = "vector")]
         let vectors = PreparedVectorDrop::prepare(&self.vector_state, name).await?;
+        #[cfg(feature = "vector")]
         let has_vector_keys = vectors.has_keys();
+        #[cfg(feature = "vector")]
         let (vector_writes, vector_pub, vector_lease) = vectors.into_parts();
+        #[cfg(feature = "spatial")]
         let mut spatial = PreparedSpatialMutation::new(
             self.spatial_handles(),
             next_system_ordinal(permit.ordinal_admission()),
         );
         // The removed entries queue no delete: the drop queues nothing.
+        #[cfg(feature = "spatial")]
         drop(spatial.drop_collection(self.storage.as_ref(), name).await?);
+        #[cfg(feature = "vector")]
         let retirement = StrictRetirement {
             vector_writes,
             vector_pub,
             vector_lease,
+            #[cfg(feature = "spatial")]
             spatial,
             sparse,
             sparse_writes,
             metadata: collection_meta_deletes(name),
         };
+        #[cfg(not(feature = "vector"))]
+        let retirement: StrictRetirement<(), _> = StrictRetirement {
+            #[cfg(feature = "spatial")]
+            spatial,
+            sparse,
+            sparse_writes,
+            metadata: collection_meta_deletes(name),
+            _phantom: std::marker::PhantomData,
+        };
         self.commit_strict_retirement(permit, name, retirement)
             .await?;
+        #[cfg(feature = "vector")]
         if has_vector_keys {
             PreparedVectorDrop::drain_dropped(&self.vector_state).await?;
         }
-        self.fts_state
-            .manager
-            .lock()
-            .map_err(|_| LiteError::LockPoisoned)?
-            .drop_collection(name)
+        #[cfg(feature = "fts")]
+        {
+            self.fts_state
+                .manager
+                .lock()
+                .map_err(|_| LiteError::LockPoisoned)?
+                .drop_collection(name)
+        }
+        #[cfg(not(feature = "fts"))]
+        {
+            Ok(())
+        }
     }
 }
 

@@ -5,14 +5,22 @@
 
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "graph")]
 use nodedb_types::Namespace;
-use nodedb_types::error::{NodeDbError, NodeDbResult};
+#[cfg(any(feature = "graph", feature = "fts", feature = "spatial"))]
+use nodedb_types::error::NodeDbError;
+use nodedb_types::error::NodeDbResult;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::nodedb::lock_ext::LockExt;
-use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::engine::StorageEngine;
+#[cfg(feature = "graph")]
+use crate::storage::engine::WriteOp;
 
-use super::super::types::{META_CSR_COLLECTIONS, NodeDbLite};
+#[cfg(feature = "graph")]
+use super::super::types::META_CSR_COLLECTIONS;
+use super::super::types::NodeDbLite;
+#[cfg(feature = "vector")]
 use super::indexes::VectorFlushKind;
 use super::phase1::FlushPlan;
 
@@ -23,6 +31,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         mut plan: FlushPlan,
         _permit: &TextMutationPermit,
     ) -> NodeDbResult<()> {
+        #[cfg(feature = "vector")]
         if let Some(vector_cap) = plan.vector.take() {
             let mut commit_ops = Vec::new();
             let mut committed_stamps = Vec::new();
@@ -97,6 +106,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             let _ = drain_keys;
         }
 
+        #[cfg(feature = "graph")]
         if let Some(csr_cap) = plan.csr.take() {
             let available = self.fts_state.commits.check_available().is_ok();
             let flushed_dirty: Vec<(String, u64)> = plan
@@ -133,6 +143,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 false,
             );
             if all_clean && csr_cap.needs_complete && available {
+                #[cfg(feature = "graph")]
                 crate::engine::graph::checkpoint::persist_complete(self.storage.as_ref())
                     .await
                     .map_err(NodeDbError::from)?;
@@ -142,6 +153,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
+        #[cfg(feature = "spatial")]
         if let Some(spatial_cap) = plan.spatial.take() {
             let available = self.fts_state.commits.check_available().is_ok();
             let committed = self
@@ -158,6 +170,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
+        #[cfg(feature = "fts")]
         if let Some((fts_epoch, fts_needs_complete)) = plan.fts_meta.take() {
             let revisions = {
                 let mut manager = self.fts_state.manager.lock_or_recover();
@@ -210,13 +223,33 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
         }
 
-        let all_subsystems_clean = !self.csr_state.lock_or_recover().is_dirty()
-            && !self.vector_state.has_dirty()
-            && !self.spatial.lock_or_recover().is_dirty()
-            && !self.fts_state.manager.lock_or_recover().is_dirty()
+        #[cfg(feature = "graph")]
+        let csr_clean = !self.csr_state.lock_or_recover().is_dirty();
+        #[cfg(not(feature = "graph"))]
+        let csr_clean = true;
+        #[cfg(feature = "vector")]
+        let vector_clean = !self.vector_state.has_dirty();
+        #[cfg(not(feature = "vector"))]
+        let vector_clean = true;
+        #[cfg(feature = "spatial")]
+        let spatial_clean = !self.spatial.lock_or_recover().is_dirty();
+        #[cfg(not(feature = "spatial"))]
+        let spatial_clean = true;
+        #[cfg(feature = "fts")]
+        let fts_clean = !self.fts_state.manager.lock_or_recover().is_dirty();
+        #[cfg(not(feature = "fts"))]
+        let fts_clean = true;
+        #[cfg(feature = "sql")]
+        let indexes_clean = !self.query_engine.indexes.has_dirty();
+        #[cfg(not(feature = "sql"))]
+        let indexes_clean = true;
+        let all_subsystems_clean = csr_clean
+            && vector_clean
+            && spatial_clean
+            && fts_clean
             && !self.sparse_state.manager.lock_or_recover().is_dirty()
             && !self.crdt.lock_or_recover().has_dirty_state()
-            && !self.query_engine.indexes.has_dirty();
+            && indexes_clean;
         if all_subsystems_clean {
             self.last_flushed_source_seq
                 .store(plan.source_seq, Ordering::Release);

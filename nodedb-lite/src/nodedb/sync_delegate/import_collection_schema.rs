@@ -75,7 +75,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 self.storage
                     .put(nodedb_types::Namespace::Meta, key.as_bytes(), &bytes)
                     .await?;
+                #[cfg(feature = "sql")]
                 self.query_engine.forget_field_rules(name)?;
+                #[cfg(feature = "sql")]
                 self.query_engine.set_schema_version(name, version);
                 self.fts_state.commits.snapshots.bump_structural(name);
                 return Ok(());
@@ -145,7 +147,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 });
             }
             self.storage.batch_write(&writes).await?;
+            #[cfg(feature = "sql")]
             self.query_engine.forget_field_rules(name)?;
+            #[cfg(feature = "sql")]
             self.query_engine.set_schema_version(name, version);
             self.fts_state.commits.snapshots.bump_structural(name);
             Ok(())

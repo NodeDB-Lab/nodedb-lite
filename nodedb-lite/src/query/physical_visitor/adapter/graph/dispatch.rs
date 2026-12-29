@@ -85,6 +85,7 @@ pub(crate) fn dispatch_admitted<'a, S: StorageEngine + 'a>(
             src_surrogate: _,
             dst_surrogate: _,
             rls_write_check,
+            ..
         } => edges::edge_delete(
             engine,
             permit,

@@ -1,17 +1,28 @@
 //! Batch operations and memory eviction for NodeDbLite.
 
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
+#[cfg(feature = "graph")]
 use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
+#[cfg(feature = "graph")]
 use nodedb_types::id::{EdgeId, NodeId};
 
+#[cfg(all(feature = "vector", feature = "sql"))]
 use crate::engine::crdt::CrdtField;
+#[cfg(all(feature = "vector", feature = "sql"))]
 use crate::engine::crdt::engine::CrdtUnitWrite;
+#[cfg(all(feature = "vector", feature = "sql"))]
 use crate::engine::vector::resident::check_insert_widths;
+#[cfg(all(feature = "vector", feature = "sql"))]
 use crate::engine::vector::row::EMBEDDING_DIM_FIELD;
 
+#[cfg(any(feature = "vector", feature = "graph"))]
+use super::LockExt;
+use super::NodeDbLite;
+#[cfg(feature = "graph")]
 use super::graph_edges::EdgeInsert;
-use super::{LockExt, NodeDbLite};
+#[cfg(all(feature = "vector", feature = "sql"))]
 use crate::query::vector_source::{VectorChange, VectorSourceCommit};
 use crate::storage::engine::StorageEngine;
 
@@ -24,6 +35,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// vector. Each id's embedding dimension merges into its CRDT row, whose
     /// other fields are kept. The rows, the vector source rows and the index
     /// config commit in one storage batch. The batch queues no outbound entry.
+    #[cfg(all(feature = "vector", feature = "sql"))]
     pub async fn batch_vector_insert(
         &self,
         collection: &str,
@@ -112,6 +124,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// The per-statement edge cap does not apply to a bulk load. Each edge
     /// is valid for all time. Returns each edge's `EdgeId`, in input order.
+    #[cfg(feature = "graph")]
     pub async fn batch_graph_insert_edges(
         &self,
         collection: &str,
@@ -129,11 +142,24 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 valid_until_ms: None,
             })
             .collect();
-        self.insert_edge_unit("batch_graph_insert_edges", collection, &inserts)
-            .await
+        #[cfg(feature = "sql")]
+        {
+            self.insert_edge_unit("batch_graph_insert_edges", collection, &inserts)
+                .await
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = inserts;
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Compact all per-collection CSR graph indices (merge buffer into dense arrays).
+    #[cfg(feature = "graph")]
     pub fn compact_graph(&self) -> NodeDbResult<()> {
         let memory = self.memory_for(nodedb_mem::EngineId::Graph);
         let mut notes = crate::storage::publish_notes::PublishNotes::new();
@@ -183,12 +209,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ///
     /// Persists each evicted collection to storage first, then drops
     /// it from memory. Collections are evicted smallest-first.
+    #[cfg(feature = "vector")]
     pub async fn evict_collections(&self, max_to_evict: usize) -> NodeDbResult<usize> {
         let guard = self.fts_state.admit_mutation().await?;
         let result = self.evict_collections_admitted(max_to_evict).await;
         guard.finish(result)
     }
 
+    #[cfg(feature = "vector")]
     async fn evict_collections_admitted(&self, max_to_evict: usize) -> NodeDbResult<usize> {
         let mut evicted = 0;
         let candidates = {
@@ -301,6 +329,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// - Emergency (above 95%): evicts 2 collections.
     /// - Critical (85-95%): evicts 1 collection.
     /// - Warning (70-85%) and Normal: evict nothing.
+    #[cfg(feature = "vector")]
     pub async fn check_and_evict(&self) -> NodeDbResult<usize> {
         use nodedb_mem::{EngineId, PressureLevel};
 

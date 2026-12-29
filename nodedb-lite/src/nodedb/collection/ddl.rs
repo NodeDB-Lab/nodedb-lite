@@ -101,7 +101,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 },
             ])
             .await?;
+        #[cfg(feature = "sql")]
         self.query_engine.forget_field_rules(name)?;
+        #[cfg(feature = "sql")]
         self.query_engine.set_schema_version(name, 1);
         self.fts_state.commits.snapshots.bump_structural(name);
         Ok(())
@@ -167,7 +169,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 },
             ])
             .await?;
+        #[cfg(feature = "sql")]
         self.query_engine.forget_field_rules(name)?;
+        #[cfg(feature = "sql")]
         self.query_engine.set_schema_version(name, 1);
         self.fts_state.commits.snapshots.bump_structural(name);
         Ok(())
@@ -199,34 +203,50 @@ impl<S: StorageEngine> NodeDbLite<S> {
     /// after that batch.
     pub async fn drop_collection(&self, name: &str) -> NodeDbResult<()> {
         check_user_collection(name)?;
-        let guard = self.fts_state.admit_mutation().await?;
-        let result = async {
-            self.fts_state
-                .persist_collection_tombstone(&*self.storage, name, guard.permit())
-                .await
-                .map_err(NodeDbError::from)?;
-            self.query_engine
-                .drop_document_collection_admitted(
-                    guard.permit(),
-                    name,
-                    crate::query::ddl::engine_meta::collection_meta_deletes(name),
-                )
-                .await?;
-            Ok(())
+        #[cfg(feature = "sql")]
+        {
+            let guard = self.fts_state.admit_mutation().await?;
+            let result = async {
+                #[cfg(feature = "fts")]
+                self.fts_state
+                    .persist_collection_tombstone(&*self.storage, name, guard.permit())
+                    .await
+                    .map_err(NodeDbError::from)?;
+                self.query_engine
+                    .drop_document_collection_admitted(
+                        guard.permit(),
+                        name,
+                        crate::query::ddl::engine_meta::collection_meta_deletes(name),
+                    )
+                    .await?;
+                Ok(())
+            }
+            .await;
+            guard.finish(result)
         }
-        .await;
-        guard.finish(result)
+        #[cfg(not(feature = "sql"))]
+        {
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Whether `name` is a collection any engine or the catalog knows: a
     /// CRDT (schemaless) collection, a strict or columnar collection, or one
     /// with persisted metadata.
     pub(crate) async fn collection_known(&self, name: &str) -> NodeDbResult<bool> {
+        #[cfg(feature = "columnar")]
+        let is_columnar = self.columnar.schema(name)?.is_some();
+        #[cfg(not(feature = "columnar"))]
+        let is_columnar = false;
         if crate::engine::crdt::crdt_view_for_collection(&self.crdt, name)
             .map_err(NodeDbError::from)?
             .has_collection(name)
             || self.strict.schema(name).is_some()
-            || self.columnar.schema(name)?.is_some()
+            || is_columnar
         {
             return Ok(true);
         }

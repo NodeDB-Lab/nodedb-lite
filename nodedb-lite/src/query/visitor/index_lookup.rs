@@ -49,8 +49,11 @@ pub(super) fn lower_document_index_lookup<'a, S: StorageEngine + 'a>(
     // The fetch returns every indexed match in full: residual filters,
     // ORDER BY, projection, OFFSET and LIMIT all run in post-processing.
     Ok(Box::pin(async move {
+        #[cfg(feature = "vector")]
         let vector_primary =
             crate::query::document_ops::reads_vector_primary::declared(engine, &collection).await?;
+        #[cfg(not(feature = "vector"))]
+        let vector_primary = false;
         let shape = if vector_primary {
             crate::query::statement_rows::RowShape::Relational
         } else {

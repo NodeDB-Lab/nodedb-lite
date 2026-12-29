@@ -11,11 +11,16 @@ use nodedb_types::document::Document;
 use nodedb_types::error::{NodeDbError, NodeDbResult};
 use nodedb_types::value::Value;
 
+#[cfg(feature = "sql")]
 use crate::engine::crdt::engine::CrdtUnitWrite;
 use crate::engine::document::history::ops::{is_bitemporal, versioned_get_current};
+#[cfg(feature = "sql")]
 use crate::nodedb::LockExt;
 use crate::nodedb::NodeDbLite;
-use crate::nodedb::convert::{loro_fields, loro_value_to_document};
+#[cfg(feature = "sql")]
+use crate::nodedb::convert::loro_fields;
+use crate::nodedb::convert::loro_value_to_document;
+#[cfg(feature = "sql")]
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::storage::engine::StorageEngine;
 
@@ -106,6 +111,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         if let Some(pin) = crate::storage::snapshot_scope::scoped_pin() {
             pin.check_collection(collection)?;
         }
+        #[cfg(feature = "sql")]
         let rls = self
             .query_engine
             .rls_read_filters(collection)
@@ -129,6 +135,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             return Ok(None);
         };
         let version = extract_cas_version(&mut doc);
+        #[cfg(feature = "sql")]
         if !rls_admits_doc(&doc, &rls, &self.query_engine.crs_context()) {
             return Ok(None);
         }
@@ -158,59 +165,71 @@ impl<S: StorageEngine> NodeDbLite<S> {
         doc: Document,
         expected_version: Option<u64>,
     ) -> NodeDbResult<bool> {
-        self.check_document_put_pressure(false, "document put")?;
-        let guard = self.fts_state.admit_mutation().await?;
-        let result = async {
-            let (doc_id, mut fields) =
-                crate::query::document_ops::unit::resolve_owned_document_identity(
-                    &*self.storage,
-                    collection,
-                    doc,
-                )
-                .await?;
-            // Never trust a caller-supplied version field.
-            fields.remove(DOC_CAS_VERSION_FIELD);
+        #[cfg(feature = "sql")]
+        {
+            self.check_document_put_pressure(false, "document put")?;
+            let guard = self.fts_state.admit_mutation().await?;
+            let result = async {
+                let (doc_id, mut fields) =
+                    crate::query::document_ops::unit::resolve_owned_document_identity(
+                        &*self.storage,
+                        collection,
+                        doc,
+                    )
+                    .await?;
+                // Never trust a caller-supplied version field.
+                fields.remove(DOC_CAS_VERSION_FIELD);
 
-            let current_version = self.read_current_cas_version(collection, &doc_id).await?;
-            if let Some(expected) = expected_version {
-                if expected == 0 {
-                    if current_version > 0 {
+                let current_version = self.read_current_cas_version(collection, &doc_id).await?;
+                if let Some(expected) = expected_version {
+                    if expected == 0 {
+                        if current_version > 0 {
+                            return Ok(false);
+                        }
+                    } else if current_version == 0 || current_version != expected {
                         return Ok(false);
                     }
-                } else if current_version == 0 || current_version != expected {
-                    return Ok(false);
                 }
+
+                apply_next_cas_version(&mut fields, current_version);
+
+                let mut history =
+                    HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
+                let (prepared, inferred) = self
+                    .query_engine
+                    .prepare_document(collection, fields)
+                    .await?;
+                self.admit_document_put(collection, &doc_id, prepared.fields())
+                    .await?;
+                let fields = loro_fields(&prepared)?;
+                {
+                    let mut crdt = self.crdt.lock_or_recover();
+                    history.apply_with_sync(
+                        &mut crdt,
+                        collection,
+                        &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
+                        self.should_sync_doc(collection, prepared.fields()),
+                    )?;
+                }
+                // The put replaces the whole document, so the row is valid for all time.
+                history
+                    .record_with_inferred(&self.query_engine, collection, inferred)
+                    .await?;
+
+                Ok(true)
             }
-
-            apply_next_cas_version(&mut fields, current_version);
-
-            let mut history =
-                HistoryWrite::begin(&self.query_engine, guard.permit(), collection).await?;
-            let (prepared, inferred) = self
-                .query_engine
-                .prepare_document(collection, fields)
-                .await?;
-            self.admit_document_put(collection, &doc_id, prepared.fields())
-                .await?;
-            let fields = loro_fields(&prepared)?;
-            {
-                let mut crdt = self.crdt.lock_or_recover();
-                history.apply_with_sync(
-                    &mut crdt,
-                    collection,
-                    &[(&doc_id, CrdtUnitWrite::Upsert(&fields))],
-                    self.should_sync_doc(collection, prepared.fields()),
-                )?;
-            }
-            // The put replaces the whole document, so the row is valid for all time.
-            history
-                .record_with_inferred(&self.query_engine, collection, inferred)
-                .await?;
-
-            Ok(true)
+            .await;
+            guard.finish(result)
         }
-        .await;
-        guard.finish(result)
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, doc, expected_version);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 }
 

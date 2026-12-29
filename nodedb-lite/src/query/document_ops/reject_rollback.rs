@@ -17,6 +17,7 @@ use crate::engine::crdt::{RejectDecision, RejectRowChange};
 use crate::engine::document::history::ops::{versioned_get_as_of, versioned_get_current};
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::error::LiteError;
+#[cfg(feature = "graph")]
 use crate::nodedb::graph_edges::remote_edge_prior;
 use crate::query::document_ops::history_writes::HistoryWrite;
 use crate::query::document_ops::remote_intervals::RowIntervals;
@@ -42,9 +43,12 @@ pub(crate) async fn roll_back_rejected<S: StorageEngine>(
     let collection = rejected.collection.as_str();
     let document_id = rejected.document_id.as_str();
     // The edge gate of an `__edges__` collection holds until the batch resolves.
+    #[cfg(feature = "graph")]
     let edges = engine.edge_unit_handles();
+    #[cfg(feature = "graph")]
     let edge_gate = edges.remote_edge_gate(collection).await;
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+    #[cfg(feature = "graph")]
     let (staged, prior_edge) = {
         let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
         let prior_edge = remote_edge_prior(&crdt, collection, document_id);
@@ -53,23 +57,46 @@ pub(crate) async fn roll_back_rejected<S: StorageEngine>(
             prior_edge,
         )
     };
+    #[cfg(not(feature = "graph"))]
+    let staged = {
+        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        history.reject_local(&mut crdt, collection, mutation_id)?
+    };
     if !staged {
         return Ok(false);
     }
     // The CSR takes the restored edge as the batch's last publication step.
+    #[cfg(feature = "graph")]
     let (refresh, outcome) = edges.remote_edge_publication(
         edges.remote_edge_row(collection, document_id, prior_edge),
         edge_gate,
     );
-    if history.keeps_history() {
-        let restored = prior_interval(&*engine.storage, &rejected).await?;
-        history
-            .record_remote_then(engine, collection, &restored, refresh)
-            .await?;
-    } else {
-        history.record_then(engine, collection, refresh).await?;
+    #[cfg(feature = "graph")]
+    {
+        if history.keeps_history() {
+            let restored = prior_interval(&*engine.storage, &rejected).await?;
+            history
+                .record_remote_then(engine, collection, &restored, refresh)
+                .await?;
+        } else {
+            history.record_then(engine, collection, refresh).await?;
+        }
+    }
+    #[cfg(not(feature = "graph"))]
+    {
+        let noop: Box<dyn crate::query::document_ops::source_commit::SourceCommitFinalizer> =
+            Box::new(NoopFinalizer);
+        if history.keeps_history() {
+            let restored = prior_interval(&*engine.storage, &rejected).await?;
+            history
+                .record_remote_then(engine, collection, &restored, noop)
+                .await?;
+        } else {
+            history.record_then(engine, collection, noop).await?;
+        }
     }
     retire(engine, mutation_id)?;
+    #[cfg(feature = "graph")]
     outcome.into_result()?;
     Ok(true)
 }
@@ -153,9 +180,12 @@ pub(crate) async fn apply_reject_decision<S: StorageEngine>(
             let (collection, document_id) = (&decision.collection, &decision.document_id);
             let fields = [(field.as_str(), LoroValue::String(value.clone().into()))];
             // The edge gate of an `__edges__` collection holds until the batch resolves.
+            #[cfg(feature = "graph")]
             let edges = engine.edge_unit_handles();
+            #[cfg(feature = "graph")]
             let edge_gate = edges.remote_edge_gate(collection).await;
             let mut history = HistoryWrite::begin(engine, permit, collection).await?;
+            #[cfg(feature = "graph")]
             let prior_edge = {
                 let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
                 let prior_edge = remote_edge_prior(&crdt, collection, document_id);
@@ -166,12 +196,23 @@ pub(crate) async fn apply_reject_decision<S: StorageEngine>(
                 )?;
                 prior_edge
             };
+            #[cfg(not(feature = "graph"))]
+            {
+                let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+                history.apply_remote(
+                    &mut crdt,
+                    collection,
+                    &[(document_id.as_str(), CrdtUnitWrite::SetFields(&fields))],
+                )?;
+            }
             // The CSR takes the renamed edge as the batch's last publication step.
+            #[cfg(feature = "graph")]
             let (refresh, outcome) = edges.remote_edge_publication(
                 edges.remote_edge_row(collection, document_id, prior_edge),
                 edge_gate,
             );
             // A rename changes one field and keeps the row's interval.
+            #[cfg(feature = "graph")]
             if history.keeps_history() {
                 let kept = current_interval(&*engine.storage, collection, document_id).await?;
                 history
@@ -180,10 +221,27 @@ pub(crate) async fn apply_reject_decision<S: StorageEngine>(
             } else {
                 history.record_then(engine, collection, refresh).await?;
             }
+            #[cfg(not(feature = "graph"))]
+            {
+                let noop: Box<
+                    dyn crate::query::document_ops::source_commit::SourceCommitFinalizer,
+                > = Box::new(NoopFinalizer);
+                if history.keeps_history() {
+                    let kept = current_interval(&*engine.storage, collection, document_id).await?;
+                    history
+                        .record_remote_then(engine, collection, &kept, noop)
+                        .await?;
+                } else {
+                    history.record_then(engine, collection, noop).await?;
+                }
+            }
             if decision.retire {
                 retire(engine, mutation_id)?;
             }
+            #[cfg(feature = "graph")]
             return outcome.into_result();
+            #[cfg(not(feature = "graph"))]
+            return Ok(());
         }
     }
     if decision.retire {
@@ -219,4 +277,21 @@ fn retire<S: StorageEngine>(
         .map_err(|_| LiteError::LockPoisoned)?
         .drop_pending(mutation_id);
     Ok(())
+}
+
+#[cfg(not(feature = "graph"))]
+struct NoopFinalizer;
+
+#[cfg(not(feature = "graph"))]
+impl crate::query::document_ops::source_commit::SourceCommitFinalizer for NoopFinalizer {
+    fn expose(
+        self: Box<Self>,
+        _commit: crate::storage::publish_hook::CommitId,
+    ) -> crate::storage::publish_notes::PublishNotes {
+        crate::storage::publish_notes::PublishNotes::new()
+    }
+    fn abandon(self: Box<Self>) {}
+    fn abort(self: Box<Self>, error: LiteError) -> LiteError {
+        error
+    }
 }

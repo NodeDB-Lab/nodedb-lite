@@ -10,6 +10,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::engine::fts::coordinator::TextMutationPermit;
 use crate::engine::strict::prepared::PreparedStrictUnit;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::PreparedVectorGroup;
 use crate::error::LiteError;
 use crate::index::durable::{PreparedDurableRows, RowImage};
@@ -20,6 +21,7 @@ use crate::storage::engine::StorageEngine;
 use super::super::source_commit::{OwnedSourceCommit, SourceCommitFinalizer};
 use super::derived::PurgeDerived;
 use super::outcome::PurgeOutcome;
+#[cfg(feature = "vector")]
 use super::vectors::stage_vector_purge;
 use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
@@ -75,6 +77,7 @@ pub(crate) async fn purge_strict<S: StorageEngine>(
         .schema(collection)
         .ok_or_else(|| LiteError::collection_not_found("strict", collection))?;
     let pk = primary_key(&schema, collection, id)?;
+    #[cfg(feature = "vector")]
     let mut vectors = PreparedVectorGroup::begin(&engine.vector_state).await;
     let build = Arc::clone(&engine.indexes.bitemporal_build)
         .read_owned()
@@ -107,6 +110,7 @@ pub(crate) async fn purge_strict<S: StorageEngine>(
             },
         )
         .await?;
+    #[cfg(feature = "vector")]
     let purged = stage_vector_purge(
         engine,
         &mut vectors,
@@ -115,22 +119,30 @@ pub(crate) async fn purge_strict<S: StorageEngine>(
         crate::runtime::next_system_ordinal(permit.ordinal_admission()),
     )
     .await?;
+    #[cfg(feature = "spatial")]
     let spatial_sources =
         crate::engine::spatial::source::document_deletes(&*engine.storage, collection, &doc_id)
             .await?;
+    #[cfg(not(feature = "spatial"))]
+    let spatial_sources = Vec::new();
     let (derived, derived_writes, counts) = PurgeDerived::prepare(
         engine,
         collection,
         &doc_id,
         false,
+        #[cfg(feature = "vector")]
         purged.configured,
         spatial_sources,
     )?;
+    #[cfg(feature = "vector")]
+    let vector_indexes = u64::try_from(purged.held.len()).unwrap_or(u64::MAX);
+    #[cfg(not(feature = "vector"))]
+    let vector_indexes = 0;
     let outcome = PurgeOutcome {
         document: removed.is_some(),
         history_versions,
         index_entries: scalar.removed_entries(),
-        vector_indexes: u64::try_from(purged.held.len()).unwrap_or(u64::MAX),
+        vector_indexes,
         sparse_indexes: counts.sparse_indexes,
         spatial_entries: counts.spatial_entries,
         text: counts.text,
@@ -140,12 +152,22 @@ pub(crate) async fn purge_strict<S: StorageEngine>(
     };
     let mut writes = scalar.take_writes();
     writes.extend(derived_writes);
+    #[cfg(feature = "vector")]
     let (vector_writes, sources, lease) = vectors.into_parts();
+    #[cfg(feature = "vector")]
     writes.extend(vector_writes);
     source.check_owner(&engine.strict, &engine.storage, &engine.indexes)?;
+    #[cfg(feature = "vector")]
+    let publication = Some((sources, derived));
+    #[cfg(not(feature = "vector"))]
+    let publication = Some(derived);
+    #[cfg(feature = "vector")]
+    let retained_guards: Vec<Box<dyn Send>> = vec![Box::new(lease)];
+    #[cfg(not(feature = "vector"))]
+    let retained_guards: Vec<Box<dyn Send>> = Vec::new();
     OwnedSourceCommit {
-        publication: Some((sources, derived)),
-        retained_guards: vec![Box::new(lease)],
+        publication,
+        retained_guards,
         #[cfg(not(target_arch = "wasm32"))]
         native_queues: Vec::new(),
         storage: Arc::clone(&engine.storage),

@@ -2,28 +2,40 @@
 
 //! Declaration tasks retain admission through durable storage and publication.
 
+#[cfg(feature = "fts")]
 use std::sync::{Arc, Mutex};
 
 use nodedb_types::result::QueryResult;
+#[cfg(feature = "fts")]
 use nodedb_types::value::Value;
 
 use super::SearchIndexStatement;
+#[cfg(all(feature = "fts", feature = "columnar"))]
 use crate::engine::columnar::ColumnarEngine;
+#[cfg(feature = "fts")]
 use crate::engine::crdt::CrdtEngine;
+#[cfg(feature = "fts")]
 use crate::engine::fts::FtsState;
+#[cfg(feature = "fts")]
 use crate::engine::fts::catalog::{SearchDeclaration, persist_declaration};
+#[cfg(feature = "fts")]
 use crate::engine::fts::coordinator::TextMutationPermit;
+#[cfg(feature = "fts")]
 use crate::engine::fts::rebuild::build_collection_replacement;
+#[cfg(feature = "fts")]
 use crate::engine::strict::StrictEngine;
 use crate::error::LiteError;
+#[cfg(feature = "fts")]
 use crate::nodedb::LockExt;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "fts")]
 struct DeclarationContext<S: StorageEngine> {
     storage: Arc<S>,
     crdt: Arc<Mutex<CrdtEngine>>,
     strict: Arc<StrictEngine<S>>,
+    #[cfg(feature = "columnar")]
     columnar: Arc<ColumnarEngine<S>>,
     fts: Arc<FtsState>,
 }
@@ -33,30 +45,43 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         &self,
         statement: SearchIndexStatement,
     ) -> Result<QueryResult, LiteError> {
-        let context = DeclarationContext {
-            storage: Arc::clone(&self.storage),
-            crdt: Arc::clone(&self.crdt),
-            strict: Arc::clone(&self.strict),
-            columnar: Arc::clone(&self.columnar),
-            fts: Arc::clone(&self.fts_state),
-        };
-        let permit = self.fts_state.admit_exclusive().await?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        // Caller cancellation cannot interrupt a committed declaration's publication.
-        crate::runtime::spawn(async move {
-            let guard = context.fts.mutation_guard(permit);
-            let result = context.execute(statement, guard.permit()).await;
-            let result = guard.finish(result);
-            if let Err(Err(error)) = sender.send(result) {
-                tracing::error!(%error, "detached SEARCH INDEX declaration returned an error");
-            }
-        });
-        receiver.await.map_err(|error| LiteError::JoinError {
-            detail: format!("SEARCH INDEX task ended before its result: {error}; reopen the database before retrying"),
-        })?
+        #[cfg(not(feature = "fts"))]
+        {
+            let _ = statement;
+            Err(LiteError::EngineNotCompiled {
+                engine: "fts",
+                feature: "fts",
+            })
+        }
+        #[cfg(feature = "fts")]
+        {
+            let context = DeclarationContext {
+                storage: Arc::clone(&self.storage),
+                crdt: Arc::clone(&self.crdt),
+                strict: Arc::clone(&self.strict),
+                #[cfg(feature = "columnar")]
+                columnar: Arc::clone(&self.columnar),
+                fts: Arc::clone(&self.fts_state),
+            };
+            let permit = self.fts_state.admit_exclusive().await?;
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            // Caller cancellation cannot interrupt a committed declaration's publication.
+            crate::runtime::spawn(async move {
+                let guard = context.fts.mutation_guard(permit);
+                let result = context.execute(statement, guard.permit()).await;
+                let result = guard.finish(result);
+                if let Err(Err(error)) = sender.send(result) {
+                    tracing::error!(%error, "detached SEARCH INDEX declaration returned an error");
+                }
+            });
+            receiver.await.map_err(|error| LiteError::JoinError {
+                detail: format!("SEARCH INDEX task ended before its result: {error}; reopen the database before retrying"),
+            })?
+        }
     }
 }
 
+#[cfg(feature = "fts")]
 impl<S: StorageEngine> DeclarationContext<S> {
     async fn execute(
         self,
@@ -143,6 +168,7 @@ impl<S: StorageEngine> DeclarationContext<S> {
     }
 }
 
+#[cfg(feature = "fts")]
 fn result(message: String) -> QueryResult {
     QueryResult {
         columns: vec!["result".into()],
@@ -152,6 +178,6 @@ fn result(message: String) -> QueryResult {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "fts", not(target_arch = "wasm32")))]
 #[path = "execute_tests.rs"]
 mod tests;

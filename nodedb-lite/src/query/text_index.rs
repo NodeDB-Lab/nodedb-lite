@@ -8,8 +8,9 @@
 
 use nodedb_types::value::Value;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
 use crate::engine::fts::maintain::FtsOutbound;
+#[cfg(feature = "fts")]
 use crate::engine::fts::manager::{TextPreparation, TextStamp};
 use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
@@ -18,32 +19,41 @@ use crate::storage::publish_hook::CommitId;
 use crate::storage::publish_notes::PublishNotes;
 use crate::storage::source_commit::PreparedSourcePublication;
 
+#[cfg(feature = "columnar")]
 #[path = "text_index_columnar.rs"]
 mod columnar;
 #[path = "text_index_hydration.rs"]
 mod hydration;
 #[path = "text_index_strict.rs"]
 mod strict;
+#[cfg(feature = "columnar")]
 pub(crate) use columnar::{
     ColumnarDerivedContext, prepare_columnar_derived_publication, prepare_columnar_derived_with,
 };
+#[cfg(feature = "vector")]
+pub(crate) use hydration::native_index_fields;
 pub(crate) use hydration::{
-    NativeRow, hydrate_native_text_hits, native_index_fields, native_rows, native_text_allowed_ids,
-    publish_native_ids,
+    NativeRow, hydrate_native_text_hits, native_rows, native_text_allowed_ids, publish_native_ids,
 };
+#[cfg(feature = "fts")]
 pub(crate) use strict::prepare_strict_derived_publication;
+#[cfg(not(feature = "fts"))]
+pub(crate) use strict::prepare_strict_derived_publication_no_fts;
 
 pub(crate) struct PreparedDerivedPublication<S: StorageEngine> {
+    #[cfg(feature = "fts")]
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
     indexes: std::sync::Arc<crate::index::IndexCatalog>,
+    #[cfg(feature = "fts")]
     text: Option<crate::engine::fts::manager::TextPreparation>,
+    #[cfg(feature = "fts")]
     text_error: Option<LiteError>,
     document: Option<crate::index::prepared::PreparedDocumentIndexes>,
     sparse_state: std::sync::Arc<crate::engine::sparse_vector::SparseVectorState>,
     sparse: crate::engine::sparse_vector::prepared::PreparedSparseDocuments,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
     outbound: Option<crate::sync::outbound::fts::PreparedFtsEntries<S>>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", not(feature = "fts")))]
     storage_type: std::marker::PhantomData<S>,
     writes: Vec<crate::storage::engine::WriteOp>,
 }
@@ -56,16 +66,19 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
         sparse: crate::engine::sparse_vector::prepared::PreparedSparseDocuments,
     ) -> Self {
         Self {
+            #[cfg(feature = "fts")]
             fts: std::sync::Arc::clone(&engine.fts_state),
             indexes: std::sync::Arc::clone(&engine.indexes),
+            #[cfg(feature = "fts")]
             text: None,
+            #[cfg(feature = "fts")]
             text_error: None,
             document: None,
             sparse_state: std::sync::Arc::clone(&engine.sparse_state),
             sparse,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
             outbound: None,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", not(feature = "fts")))]
             storage_type: std::marker::PhantomData,
             writes: Vec::new(),
         }
@@ -80,7 +93,7 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
         self.writes.extend(writes);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
     pub(crate) fn take_outbound(
         &mut self,
     ) -> Option<crate::sync::outbound::fts::PreparedFtsEntries<S>> {
@@ -101,6 +114,7 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
                 break;
             }
         }
+        #[cfg(feature = "fts")]
         apply_text_chunks(&self.fts, &mut self.text, &mut self.text_error);
     }
 
@@ -110,6 +124,9 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
     pub(crate) fn expose(self, _commit: CommitId) -> PublishNotes {
         use crate::nodedb::lock_ext::LockExt;
 
+        #[cfg(not(feature = "fts"))]
+        let notes = PublishNotes::new();
+        #[cfg(feature = "fts")]
         let mut notes = PublishNotes::new();
 
         if let Some(document) = self.document {
@@ -119,18 +136,21 @@ impl<S: StorageEngine> PreparedDerivedPublication<S> {
             .manager
             .lock_or_recover()
             .publish_document_changes(self.sparse);
+        #[cfg(feature = "fts")]
         expose_text_stage(&self.fts, self.text_error, self.text, &mut notes);
         notes
     }
 }
 
 /// Staged FTS document mutation without sparse or secondary-index coupling.
+#[cfg(feature = "fts")]
 pub(crate) struct PreparedTextPublication {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
     text: Option<TextPreparation>,
     error: Option<LiteError>,
 }
 
+#[cfg(feature = "fts")]
 impl PreparedTextPublication {
     pub(crate) fn new(
         fts: std::sync::Arc<crate::engine::fts::FtsState>,
@@ -145,12 +165,14 @@ impl PreparedTextPublication {
 }
 
 /// Clears a collection's FTS suspension once a committed `TRUNCATE` clears its rows.
+#[cfg(feature = "fts")]
 pub(crate) struct ClearTextSuspended {
     fts: std::sync::Arc<crate::engine::fts::FtsState>,
     collection: String,
     recreate_declared: bool,
 }
 
+#[cfg(feature = "fts")]
 impl ClearTextSuspended {
     pub(crate) fn new(
         fts: std::sync::Arc<crate::engine::fts::FtsState>,
@@ -165,6 +187,7 @@ impl ClearTextSuspended {
     }
 }
 
+#[cfg(feature = "fts")]
 impl crate::query::document_ops::source_commit::SourceCommitFinalizer for ClearTextSuspended {
     fn expose(self: Box<Self>, _commit: CommitId) -> PublishNotes {
         use crate::nodedb::lock_ext::LockExt;
@@ -202,6 +225,7 @@ impl crate::query::document_ops::source_commit::SourceCommitFinalizer for ClearT
     }
 }
 
+#[cfg(feature = "fts")]
 impl PreparedSourcePublication for PreparedTextPublication {
     fn apply(&mut self, _commit: CommitId) {
         apply_text_chunks(&self.fts, &mut self.text, &mut self.error);
@@ -220,6 +244,7 @@ impl PreparedSourcePublication for PreparedTextPublication {
     fn abandon(self) {}
 }
 
+#[cfg(feature = "fts")]
 fn apply_text_chunks(
     fts: &crate::engine::fts::FtsState,
     text: &mut Option<TextPreparation>,
@@ -247,6 +272,7 @@ fn apply_text_chunks(
     }
 }
 
+#[cfg(feature = "fts")]
 fn expose_text_stage(
     fts: &crate::engine::fts::FtsState,
     text_error: Option<LiteError>,
@@ -306,6 +332,7 @@ fn expose_text_stage(
 }
 
 /// Hold source admission, the collection lease, and `durable_ddl` through publication.
+#[cfg(feature = "fts")]
 pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -328,6 +355,7 @@ pub(crate) async fn prepare_derived_publication<S: StorageEngine>(
 
 /// [`prepare_derived_publication`] with additional collection text removals
 /// (such as retired storage identities during format conversion).
+#[cfg(feature = "fts")]
 pub(crate) async fn prepare_derived_with_removals<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -359,6 +387,7 @@ pub(crate) async fn prepare_derived_with_removals<S: StorageEngine>(
 ///
 /// Secondary, unique and sparse-vector entries follow the merged rows, and no
 /// unique refusal runs.
+#[cfg(feature = "fts")]
 pub(crate) async fn prepare_authoritative_derived_publication<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -384,6 +413,7 @@ pub(crate) async fn prepare_authoritative_derived_publication<S: StorageEngine>(
 
 /// Prepare strict source overlays while its scalar candidate owns strict indexes.
 /// [`prepare_strict_derived_publication`] with additional collection text removals.
+#[cfg(feature = "fts")]
 pub(crate) async fn prepare_strict_derived_with_removals<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -404,6 +434,7 @@ pub(crate) async fn prepare_strict_derived_with_removals<S: StorageEngine>(
     .await
 }
 
+#[cfg(feature = "fts")]
 async fn prepare_collection_publication<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     collection: &str,
@@ -490,9 +521,62 @@ async fn prepare_collection_publication<S: StorageEngine>(
 
 /// The queue a SQL write's text is staged on for Origin, like the CRDT delta
 /// the same write produces.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "fts"))]
 fn outbound<S: StorageEngine>(engine: &LiteQueryEngine<S>) -> Option<&FtsOutbound<S>> {
     engine.fts_outbound.as_deref()
+}
+
+/// Prepare document secondary indexes and sparse vectors without FTS.
+#[cfg(not(feature = "fts"))]
+pub(crate) async fn prepare_derived_no_fts<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    keep_history: bool,
+    ordinal: i64,
+    authoritative: bool,
+    read_current: impl Fn(&str) -> Result<Option<Value>, LiteError>,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    let document = if authoritative {
+        engine
+            .indexes
+            .prepare_authoritative_document_changes(collection, rows, keep_history)
+    } else {
+        engine
+            .indexes
+            .prepare_document_changes(collection, rows, keep_history, read_current)?
+    };
+    prepare_collection_no_fts(engine, collection, rows, ordinal, Some(document))
+}
+
+#[cfg(not(feature = "fts"))]
+pub(super) fn prepare_collection_no_fts<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    collection: &str,
+    rows: &[(&str, Option<Value>)],
+    ordinal: i64,
+    mut document: Option<crate::index::prepared::PreparedDocumentIndexes>,
+) -> Result<PreparedDerivedPublication<S>, LiteError> {
+    use crate::nodedb::lock_ext::LockExt;
+
+    let mut writes = document
+        .as_mut()
+        .map(crate::index::prepared::PreparedDocumentIndexes::take_writes)
+        .unwrap_or_default();
+    let mut sparse = engine
+        .sparse_state
+        .manager
+        .lock_or_recover()
+        .prepare_document_changes_at(collection, rows, ordinal)?;
+    writes.extend(sparse.take_writes());
+    Ok(PreparedDerivedPublication {
+        indexes: std::sync::Arc::clone(&engine.indexes),
+        document,
+        sparse_state: std::sync::Arc::clone(&engine.sparse_state),
+        sparse,
+        storage_type: std::marker::PhantomData,
+        writes,
+    })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

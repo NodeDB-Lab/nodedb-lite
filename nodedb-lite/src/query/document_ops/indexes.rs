@@ -73,6 +73,7 @@ async fn index_engine_for<S: StorageEngine>(
     if engine.strict.schema(collection).is_some() {
         return Ok(IndexEngine::Strict);
     }
+    #[cfg(feature = "columnar")]
     if engine.columnar.schema(collection)?.is_some() {
         return Err(LiteError::Unsupported {
             detail: format!(

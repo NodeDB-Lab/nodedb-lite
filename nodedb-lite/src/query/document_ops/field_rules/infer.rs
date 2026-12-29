@@ -78,7 +78,16 @@ pub(crate) async fn prepare_meta_infer_op<S: StorageEngine>(
     if names.is_empty() || is_reserved_collection(collection) {
         return Ok(None);
     }
-    if engine.strict.schema(collection).is_some() || engine.columnar.schema(collection)?.is_some() {
+    if engine.strict.schema(collection).is_some() || {
+        #[cfg(feature = "columnar")]
+        {
+            engine.columnar.schema(collection)?.is_some()
+        }
+        #[cfg(not(feature = "columnar"))]
+        {
+            false
+        }
+    } {
         return Ok(None);
     }
     let existing = super::cache::read_meta(&*engine.storage, collection).await?;

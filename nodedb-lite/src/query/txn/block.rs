@@ -17,12 +17,16 @@ use loro::LoroValue;
 use nodedb_types::value::Value;
 use tokio::sync::{MutexGuard, OwnedMutexGuard};
 
+#[cfg(feature = "columnar")]
 use crate::engine::columnar::store::PreparedColumnarMutation;
 use crate::engine::fts::coordinator::{AdmissionRef, TextMutationPermit};
 use crate::engine::fts::ordinal_admission::OrdinalAdmission;
+#[cfg(feature = "spatial")]
 use crate::engine::spatial::prepared::SpatialStep;
 use crate::engine::strict::prepared::StrictCandidate;
+#[cfg(feature = "vector")]
 use crate::engine::vector::VectorIndexKey;
+#[cfg(feature = "vector")]
 use crate::engine::vector::prepared_source::{VectorPreparationLease, VectorSourceMutation};
 use crate::error::{LiteError, TxnError};
 use crate::nodedb::LockExt;
@@ -32,14 +36,17 @@ use crate::query::engine::LiteQueryEngine;
 use crate::query::kv_ops::source::{WriteOrderLease, block_order, flush_engine};
 use crate::storage::engine::StorageEngine;
 
+#[cfg(feature = "graph")]
 use super::graph::StagedGraph;
 use super::kv::StagedKv;
 use super::sparse::StagedSparse;
 use super::truncate::marker::TruncateMarker;
+#[cfg(feature = "vector")]
 use super::vector::StagedVectors;
 use super::view::CandidateRows;
 
 /// The staged candidate of one columnar-family collection of a block.
+#[cfg(feature = "columnar")]
 pub(crate) struct StagedColumnar {
     /// The candidate state. It holds the collection's preparation lease.
     pub(crate) prepared: PreparedColumnarMutation,
@@ -53,9 +60,11 @@ pub(crate) struct StagedColumnar {
     /// The vector node changes of the rows the block's statements wrote and
     /// ended, per index, in statement order. COMMIT stages them into the
     /// block's vector group.
+    #[cfg(feature = "vector")]
     pub(crate) derived_vectors: BTreeMap<VectorIndexKey, Vec<VectorSourceMutation>>,
 }
 
+#[cfg(feature = "columnar")]
 impl StagedColumnar {
     /// A candidate with nothing staged yet.
     pub(crate) fn new(prepared: PreparedColumnarMutation) -> Self {
@@ -64,6 +73,7 @@ impl StagedColumnar {
             written: Vec::new(),
             changed: false,
             retired: Vec::new(),
+            #[cfg(feature = "vector")]
             derived_vectors: BTreeMap::new(),
         }
     }
@@ -74,6 +84,7 @@ impl StagedColumnar {
             written: self.written.clone(),
             changed: self.changed,
             retired: self.retired.clone(),
+            #[cfg(feature = "vector")]
             derived_vectors: self.derived_vectors.clone(),
         })
     }
@@ -93,6 +104,7 @@ pub(crate) struct BlockState {
     /// The candidate of every strict collection the block wrote.
     pub(crate) strict: BTreeMap<String, StrictCandidate>,
     /// The candidate of every columnar-family collection the block wrote.
+    #[cfg(feature = "columnar")]
     pub(crate) columnar: BTreeMap<String, StagedColumnar>,
     /// The secondary-index row lock, from the block's first strict write.
     /// Unique checks of strict rows run under it.
@@ -102,15 +114,19 @@ pub(crate) struct BlockState {
     /// The KV write-order lock, from the block's first write.
     pub(crate) kv_order: Option<WriteOrderLease>,
     /// The staged vector changes of every vector-primary index the block wrote.
+    #[cfg(feature = "vector")]
     pub(crate) vectors: BTreeMap<VectorIndexKey, StagedVectors>,
     /// The vector preparation lease, from the block's first vector write.
+    #[cfg(feature = "vector")]
     pub(crate) vector_lease: Option<VectorPreparationLease>,
     /// The marker of every collection a `TRUNCATE` of the block cleared.
     pub(crate) truncates: BTreeMap<String, TruncateMarker>,
     /// The CSR passes and edge history of the block's edge writes.
+    #[cfg(feature = "graph")]
     pub(crate) graph: StagedGraph,
     /// The R-tree changes of the block's spatial writes and columnar rows,
     /// in statement order.
+    #[cfg(feature = "spatial")]
     pub(crate) spatial: Vec<SpatialStep>,
     /// The block's public sparse writes, in statement order.
     pub(crate) sparse: Vec<StagedSparse>,
@@ -122,11 +138,15 @@ pub(crate) struct BlockCheckpoint {
     valid_times: HashMap<String, RowValidTimes>,
     inferred_fields: BTreeMap<String, BTreeSet<String>>,
     strict: BTreeMap<String, StrictCandidate>,
+    #[cfg(feature = "columnar")]
     columnar: BTreeMap<String, StagedColumnar>,
     kv: BTreeMap<String, StagedKv>,
+    #[cfg(feature = "vector")]
     vectors: BTreeMap<VectorIndexKey, StagedVectors>,
     truncates: BTreeMap<String, TruncateMarker>,
+    #[cfg(feature = "graph")]
     graph: StagedGraph,
+    #[cfg(feature = "spatial")]
     spatial: Vec<SpatialStep>,
     sparse: Vec<StagedSparse>,
 }
@@ -172,6 +192,7 @@ impl BlockState {
     /// Only a holder of the text mutation admission takes the lease, and the
     /// block holds that admission. So the lease cannot wait on a guard the
     /// block holds.
+    #[cfg(feature = "vector")]
     pub(crate) async fn hold_vector_lease<S: StorageEngine>(
         &mut self,
         engine: &LiteQueryEngine<S>,
@@ -201,15 +222,19 @@ impl BlockState {
             valid_times: self.valid_times.clone(),
             inferred_fields: self.inferred_fields.clone(),
             strict: self.strict.clone(),
+            #[cfg(feature = "columnar")]
             columnar: self
                 .columnar
                 .iter()
                 .map(|(name, staged)| Ok((name.clone(), staged.fork()?)))
                 .collect::<Result<_, LiteError>>()?,
             kv: self.kv.clone(),
+            #[cfg(feature = "vector")]
             vectors: self.vectors.clone(),
             truncates: self.truncates.clone(),
+            #[cfg(feature = "graph")]
             graph: self.graph.clone(),
+            #[cfg(feature = "spatial")]
             spatial: self.spatial.clone(),
             sparse: self.sparse.clone(),
         })
@@ -225,6 +250,7 @@ impl BlockState {
     /// A candidate staged after the checkpoint drops, and its collection
     /// lease releases. The checkpoint stays usable for a later restore.
     pub(crate) fn restore(&mut self, checkpoint: &BlockCheckpoint) -> Result<(), LiteError> {
+        #[cfg(feature = "columnar")]
         let columnar = checkpoint
             .columnar
             .iter()
@@ -240,7 +266,10 @@ impl BlockState {
                 // Every write begins the history write, so this block holds
                 // no candidate. The locks go in reverse order of taking.
                 self.index_rows = None;
-                self.vector_lease = None;
+                #[cfg(feature = "vector")]
+                {
+                    self.vector_lease = None;
+                }
                 self.history = None;
                 self.kv_order = None;
             }
@@ -248,12 +277,24 @@ impl BlockState {
         self.valid_times = checkpoint.valid_times.clone();
         self.inferred_fields = checkpoint.inferred_fields.clone();
         self.strict = checkpoint.strict.clone();
-        self.columnar = columnar;
+        #[cfg(feature = "columnar")]
+        {
+            self.columnar = columnar;
+        }
         self.kv = checkpoint.kv.clone();
-        self.vectors = checkpoint.vectors.clone();
+        #[cfg(feature = "vector")]
+        {
+            self.vectors = checkpoint.vectors.clone();
+        }
         self.truncates = checkpoint.truncates.clone();
-        self.graph = checkpoint.graph.clone();
-        self.spatial = checkpoint.spatial.clone();
+        #[cfg(feature = "graph")]
+        {
+            self.graph = checkpoint.graph.clone();
+        }
+        #[cfg(feature = "spatial")]
+        {
+            self.spatial = checkpoint.spatial.clone();
+        }
         self.sparse = checkpoint.sparse.clone();
         Ok(())
     }
@@ -263,6 +304,7 @@ impl BlockState {
     /// the block staged before it on `collection`. Every truncate drops the
     /// sparse writes the block staged before it on `collection`.
     pub(crate) fn mark_truncated(&mut self, collection: &str, marker: TruncateMarker) {
+        #[cfg(feature = "spatial")]
         if marker.overlays != super::truncate::marker::Overlays::None {
             self.spatial.retain(|step| step.collection != collection);
         }
@@ -350,6 +392,7 @@ impl TxnBlock {
     /// Every current row of columnar-family collection `collection` in the
     /// block's candidate, in schema column order. `None` when the block never
     /// wrote `collection`.
+    #[cfg(feature = "columnar")]
     pub(crate) async fn columnar_rows<S: StorageEngine>(
         &self,
         storage: &S,

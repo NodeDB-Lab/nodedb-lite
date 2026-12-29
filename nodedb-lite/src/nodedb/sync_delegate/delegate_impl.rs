@@ -118,10 +118,12 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         .await
     }
 
+    #[cfg(feature = "array")]
     async fn handle_array_delta(&self, msg: &wire::ArrayDeltaMsg) -> Option<wire::ArrayAckMsg> {
         super::array::handle_array_delta_impl(self, msg).await
     }
 
+    #[cfg(feature = "array")]
     async fn handle_array_delta_batch(
         &self,
         msg: &nodedb_types::sync::wire::ArrayDeltaBatchMsg,
@@ -129,6 +131,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::array::handle_array_delta_batch_impl(self, msg).await
     }
 
+    #[cfg(feature = "array")]
     async fn handle_array_reject(
         &self,
         msg: &nodedb_types::sync::wire::ArrayRejectMsg,
@@ -136,10 +139,12 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::array::handle_array_reject_impl(self, msg).await
     }
 
+    #[cfg(feature = "array")]
     async fn handle_array_snapshot(&self, msg: &nodedb_types::sync::wire::ArraySnapshotMsg) {
         super::array::handle_array_snapshot_impl(self, msg).await
     }
 
+    #[cfg(feature = "array")]
     async fn handle_array_snapshot_chunk(
         &self,
         msg: &nodedb_types::sync::wire::ArraySnapshotChunkMsg,
@@ -147,14 +152,17 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::array::handle_array_snapshot_chunk_impl(self, msg).await
     }
 
+    #[cfg(feature = "array")]
     fn begin_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg> {
         super::array::begin_array_catchup_impl(self)
     }
 
+    #[cfg(feature = "array")]
     fn hold_array_catchup(&self) -> Vec<nodedb_types::sync::wire::ArrayCatchupRequestMsg> {
         super::array::hold_array_catchup_impl(self)
     }
 
+    #[cfg(feature = "array")]
     async fn pending_array_ops(
         &self,
         after: Option<nodedb_array::sync::hlc::Hlc>,
@@ -163,6 +171,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::array::pending_array_ops_impl(self, after, limit).await
     }
 
+    #[cfg(feature = "array")]
     async fn persist_array_op_seq(
         &self,
         op: &crate::sync::array::PendingArrayOp,
@@ -170,6 +179,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::array::persist_array_op_seq_impl(self, op).await
     }
 
+    #[cfg(feature = "array")]
     async fn retire_array_ops(
         &self,
         hlcs: &[nodedb_array::sync::hlc::Hlc],
@@ -177,6 +187,7 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::array::retire_array_ops_impl(self, hlcs).await
     }
 
+    #[cfg(feature = "array")]
     fn array_schema_announce(
         &self,
         array: &str,
@@ -455,7 +466,14 @@ impl<S: StorageEngine> crate::sync::SyncDelegate for NodeDbLite<S> {
         super::producer_state::get_collection_meta_impl(self, name).await
     }
     fn collection_schema_versions(&self) -> std::collections::HashMap<String, u64> {
-        self.query_engine.snapshot_schema_versions()
+        #[cfg(feature = "sql")]
+        {
+            self.query_engine.snapshot_schema_versions()
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            std::collections::HashMap::new()
+        }
     }
 
     async fn load_collection_incarnations(&self) -> std::collections::HashMap<String, Hlc> {

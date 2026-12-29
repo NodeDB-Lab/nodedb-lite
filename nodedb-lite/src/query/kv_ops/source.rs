@@ -67,6 +67,7 @@ pub(crate) async fn write_gate(
     Ok(guard)
 }
 
+#[cfg(feature = "sql")]
 pub(crate) async fn ordered<S, F>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
     write: F,
@@ -375,6 +376,7 @@ impl<S: StorageEngine> KvSource<S> {
     }
 }
 
+#[cfg(feature = "sql")]
 pub(crate) fn engine_source<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
 ) -> KvSource<S> {
@@ -388,6 +390,7 @@ pub(crate) fn engine_source<S: StorageEngine>(
     }
 }
 
+#[cfg(feature = "sql")]
 pub(crate) async fn commit_engine<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
     writes: Vec<WriteOp>,
@@ -405,6 +408,7 @@ pub(crate) async fn commit_engine<S: StorageEngine>(
         .await
 }
 
+#[cfg(feature = "sql")]
 pub(crate) async fn flush_engine<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
     lease: WriteOrderLease,
@@ -425,10 +429,11 @@ pub(crate) async fn flush_engine<S: StorageEngine>(
     Ok(count)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "sql", not(target_arch = "wasm32")))]
 #[path = "source_tests.rs"]
 mod tests;
 
+#[cfg(feature = "sql")]
 pub(crate) async fn flush<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
 ) -> Result<usize, LiteError> {
@@ -447,6 +452,7 @@ pub(crate) async fn flush<S: StorageEngine>(
     flush_engine(engine, lease).await
 }
 
+#[cfg(feature = "sql")]
 pub(crate) async fn read<S: StorageEngine>(
     engine: &crate::query::engine::LiteQueryEngine<S>,
 ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, LiteError> {

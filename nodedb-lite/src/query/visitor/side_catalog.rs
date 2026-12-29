@@ -127,6 +127,7 @@ async fn schema_declared<S: StorageEngine>(
                 .collect(),
         )));
     }
+    #[cfg(feature = "columnar")]
     if let Some(schema) = engine.columnar.schema(collection)? {
         return Ok(Some(Declared::of(
             schema

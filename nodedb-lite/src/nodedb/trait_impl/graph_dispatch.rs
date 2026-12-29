@@ -126,10 +126,22 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
                 valid_until_ms: e.valid_until_ms,
             })
             .collect();
-        let written = self
-            .insert_edge_unit("graph_insert_edges", collection, &inserts)
-            .await?;
-        Ok(written.len() as u64)
+        #[cfg(feature = "sql")]
+        {
+            let written = self
+                .insert_edge_unit("graph_insert_edges", collection, &inserts)
+                .await?;
+            Ok(written.len() as u64)
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = inserts;
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Deletes every edge through the edge delete unit and counts the edges
@@ -137,8 +149,20 @@ impl<S: StorageEngine> NodeDbGraph for NodeDbLite<S> {
     /// read or deleted.
     async fn graph_delete_edges(&self, collection: &str, edges: &[EdgeId]) -> NodeDbResult<u64> {
         check_edge_count("graph_delete_edges", edges.len())?;
-        self.delete_edge_unit("graph_delete_edges", collection, edges)
-            .await
+        #[cfg(feature = "sql")]
+        {
+            self.delete_edge_unit("graph_delete_edges", collection, edges)
+                .await
+        }
+        #[cfg(not(feature = "sql"))]
+        {
+            let _ = (collection, edges);
+            Err(crate::error::LiteError::EngineNotCompiled {
+                engine: "sql",
+                feature: "sql",
+            }
+            .into())
+        }
     }
 
     /// Overrides the trait's default (which chunks through `graph_insert_edges`)
