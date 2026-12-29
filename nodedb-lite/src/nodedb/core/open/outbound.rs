@@ -45,12 +45,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
         vector_outbound: Option<Arc<crate::sync::VectorOutbound<S>>>,
         fts_outbound: Option<Arc<crate::sync::FtsOutbound<S>>>,
     ) -> NodeDbResult<OutboundQueues<S>> {
-        let columnar_queue = Arc::new(
-            crate::sync::ColumnarOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
+        #[cfg(feature = "columnar")]
+        let columnar_outbound = {
+            let columnar_queue = Arc::new(
+                crate::sync::ColumnarOutbound::open_with_cap(
+                    Arc::clone(storage),
+                    outbound_queue_cap,
+                )
                 .await?,
-        );
-        let columnar_outbound = sync_enabled.then_some(columnar_queue);
+            );
+            sync_enabled.then_some(columnar_queue)
+        };
+        #[cfg(not(feature = "columnar"))]
+        let columnar_outbound = None;
 
+        #[cfg(feature = "spatial")]
         let spatial_outbound_init: Option<Arc<crate::sync::SpatialOutbound<S>>> = if sync_enabled {
             let q = Arc::new(
                 crate::sync::SpatialOutbound::open_with_cap(
@@ -63,6 +72,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
         } else {
             None
         };
+        #[cfg(not(feature = "spatial"))]
+        let spatial_outbound_init = None;
 
         let timeseries_queue = Arc::new(
             crate::sync::TimeseriesOutbound::open_with_cap(Arc::clone(storage), outbound_queue_cap)
