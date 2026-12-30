@@ -179,7 +179,7 @@ async fn a_range_scan_side_lists_its_declared_order() {
     **right = nodedb_sql::types::SqlPlan::RangeScan(nodedb_sql::types::RangeScanPlan {
         collection: "tags".into(),
         alias: None,
-        engine: nodedb_sql::types::EngineType::DocumentSchemaless,
+        engine: nodedb_sql::types::EngineType::DocumentStrict,
         field: "tid".into(),
         lower: None,
         lower_inclusive: true,
