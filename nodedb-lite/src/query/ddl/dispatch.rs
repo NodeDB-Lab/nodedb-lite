@@ -28,12 +28,10 @@ enum DefaultEngine {
 
 /// The clauses of a parsed `CREATE COLLECTION` / `CREATE TABLE`.
 struct CreateClauses<'a> {
-    /// `(name, type)` pairs of the column list.
     columns: &'a [(String, String)],
-    /// `WITH (...)` pairs, `engine=` excluded.
     options: &'a [(String, String)],
-    /// Free-standing modifier keywords.
     flags: &'a [String],
+    if_not_exists: bool,
 }
 
 /// The storage engine a `CREATE COLLECTION` asked for, however it was spelled.
@@ -213,23 +211,18 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         if upper.starts_with("CREATE MATERIALIZED VIEW ") {
             return Some(self.handle_create_materialized_view(sql).await);
         }
-
         if upper.starts_with("DROP MATERIALIZED VIEW ") {
             return Some(self.handle_drop_materialized_view(sql).await);
         }
-
         if upper.starts_with("CREATE CONTINUOUS AGGREGATE ") {
             return Some(self.handle_create_continuous_aggregate(sql).await);
         }
-
         if upper.starts_with("DROP CONTINUOUS AGGREGATE ") {
             return Some(self.handle_drop_continuous_aggregate(sql).await);
         }
-
         if upper.starts_with("SHOW CONTINUOUS AGGREGATES") {
             return Some(self.handle_show_continuous_aggregates(sql).await);
         }
-
         if upper.starts_with("CREATE TIMESERIES ") {
             return Some(self.handle_create_timeseries_shortcut(sql).await);
         }
@@ -291,52 +284,53 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
         }
 
         match collection {
-            // `CREATE COLLECTION` with no engine is the schemaless document
-            // engine; `CREATE TABLE` with no engine is strict relational. The
-            // two statements differ only in that default.
-            CollectionStmt::CreateCollection {
-                name,
-                engine,
-                columns,
-                options,
-                flags,
-                ..
-            } => Some(
-                self.dispatch_create_collection(
-                    sql,
-                    &name,
-                    engine.as_deref(),
-                    CreateClauses {
-                        columns: &columns,
-                        options: &options,
-                        flags: &flags,
-                    },
-                    DefaultEngine::Document,
+            // `CREATE COLLECTION` defaults to schemaless document;
+            // `CREATE TABLE` defaults to strict relational.
+            stmt @ (CollectionStmt::CreateCollection { .. }
+            | CollectionStmt::CreateTable { .. }) => {
+                let default_engine = if matches!(stmt, CollectionStmt::CreateTable { .. }) {
+                    DefaultEngine::Strict
+                } else {
+                    DefaultEngine::Document
+                };
+                let (CollectionStmt::CreateCollection {
+                    name,
+                    if_not_exists,
+                    engine,
+                    columns,
+                    options,
+                    flags,
+                    ..
+                }
+                | CollectionStmt::CreateTable {
+                    name,
+                    if_not_exists,
+                    engine,
+                    columns,
+                    options,
+                    flags,
+                    ..
+                }) = stmt
+                else {
+                    return None;
+                };
+                let clauses = CreateClauses {
+                    columns: &columns,
+                    options: &options,
+                    flags: &flags,
+                    if_not_exists,
+                };
+                Some(
+                    self.dispatch_create_collection(
+                        sql,
+                        &name,
+                        engine.as_deref(),
+                        clauses,
+                        default_engine,
+                    )
+                    .await,
                 )
-                .await,
-            ),
-
-            CollectionStmt::CreateTable {
-                name,
-                engine,
-                columns,
-                options,
-                flags,
-                ..
-            } => Some(
-                self.dispatch_create_collection(
-                    sql,
-                    &name,
-                    engine.as_deref(),
-                    CreateClauses {
-                        columns: &columns,
-                        options: &options,
-                        flags: &flags,
-                    },
-                    DefaultEngine::Strict,
-                )
-                .await,
-            ),
+            }
 
             // The engine a collection was created on decides how it is dropped.
             // Anything not held by the strict or columnar engines is a document
@@ -422,6 +416,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             columns,
             options,
             flags,
+            if_not_exists,
         } = clauses;
         let name = name.to_lowercase();
         let bitemporal = wants_bitemporal(options, flags);
@@ -451,7 +446,8 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
                 }
                 "timeseries" => {
                     refuse_crdt_on_engine(crdt, &engine, &name)?;
-                    self.handle_create_timeseries(sql, bitemporal).await
+                    self.handle_create_timeseries(sql, &name, if_not_exists, bitemporal)
+                        .await
                 }
                 "document" | "document_schemaless" => {
                     self.create_schemaless(&name, columns, bitemporal, crdt)
