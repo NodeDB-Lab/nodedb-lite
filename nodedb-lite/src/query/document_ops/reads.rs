@@ -8,7 +8,6 @@ use crate::engine::crdt::crdt_view_for_collection;
 use crate::error::LiteError;
 use crate::nodedb::convert::loro_value_to_value;
 use crate::query::engine::LiteQueryEngine;
-use crate::query::txn::block::TxnBlock;
 use crate::storage::engine::StorageEngine;
 
 use super::is_strict;
@@ -234,45 +233,6 @@ pub async fn range_scan<S: StorageEngine>(
         crate::query::document_rows::data_columns_for(&identity_col)
     };
     Ok(ranged(columns, candidates, limit))
-}
-
-/// One range read: the rows of `collection` whose `field` lies in `[lower, upper)`.
-pub(crate) struct RangeRequest<'r> {
-    pub(crate) collection: &'r str,
-    pub(crate) field: &'r str,
-    pub(crate) lower: Option<&'r [u8]>,
-    pub(crate) upper: Option<&'r [u8]>,
-    pub(crate) limit: usize,
-}
-
-/// [`range_scan`] inside transaction block `block`.
-///
-/// A collection the block wrote ranges over the block's own writes merged
-/// over its published rows. Any other collection ranges over published rows.
-pub(crate) async fn range_scan_in_block<S: StorageEngine>(
-    engine: &LiteQueryEngine<S>,
-    block: &TxnBlock,
-    request: RangeRequest<'_>,
-) -> Result<QueryResult, LiteError> {
-    let RangeRequest {
-        collection,
-        field,
-        lower,
-        upper,
-        limit,
-    } = request;
-    let Some(own_writes) = block.candidate_rows(collection)? else {
-        return range_scan(engine, collection, field, lower, upper, limit).await;
-    };
-    let identity_col =
-        crate::query::document_rows::identity_column(&*engine.storage, collection).await?;
-    let published = crdt_view_for_collection(&engine.crdt, collection)?.scan_documents(collection);
-    let candidates = document_range(own_writes.overlay_documents(published), field, lower, upper)?;
-    Ok(ranged(
-        crate::query::document_rows::data_columns_for(&identity_col),
-        candidates,
-        limit,
-    ))
 }
 
 /// The documents of `documents` whose `field` lies in `[lower, upper)`, each

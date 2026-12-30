@@ -19,4 +19,5 @@ mod vector_rows;
 mod vector_search;
 mod visitor;
 
+pub(in crate::query::visitor) use basic::lower_scan;
 pub(crate) use visitor::{LiteFut, LiteVisitor};

@@ -170,15 +170,7 @@ impl<'a, S: StorageEngine + 'a> PlanVisitor for LiteVisitor<'a, S> {
     }
 
     fn range_scan(&mut self, plan: &nodedb_sql::RangeScanPlan) -> Result<LiteFut<'a>, LiteError> {
-        reads_scan::range_scan(
-            self.engine,
-            self.context.txn,
-            &plan.collection,
-            &plan.field,
-            plan.lower.as_ref(),
-            plan.upper.as_ref(),
-            plan.limit.unwrap_or(usize::MAX),
-        )
+        reads_scan::range_scan(self.engine, self.context.txn, plan)
     }
 
     fn insert_select(

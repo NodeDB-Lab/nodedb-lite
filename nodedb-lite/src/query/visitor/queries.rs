@@ -2,17 +2,13 @@
 //! SQL-visitor lowering for query-shaped SqlPlan variants:
 //! Join, RangeScan, Cte, Subquery.
 
-use nodedb_physical::PhysicalTaskVisitor;
-use nodedb_physical::physical_plan::document::DocumentOp;
-use nodedb_sql::types::SqlPlan;
-use nodedb_sql::types_expr::SqlValue;
-use nodedb_sql::{JoinVisitArgs, SubqueryVisitArgs};
+use nodedb_sql::types::filter::{CompareOp, Filter, FilterExpr};
+use nodedb_sql::types::{SortKey, SqlPlan};
+use nodedb_sql::types_expr::{BinaryOp, SqlExpr, SqlValue};
+use nodedb_sql::{JoinVisitArgs, RangeScanPlan, ScanVisitArgs, SubqueryVisitArgs};
 
 use crate::error::LiteError;
-use crate::query::document_ops::reads::{RangeRequest, range_scan_in_block};
 use crate::query::engine::LiteQueryEngine;
-use crate::query::filter_convert::sql_value_to_value;
-use crate::query::physical_visitor::LiteDataPlaneVisitor;
 use crate::query::query_ops::joins::inline_hash::execute_inline_hash_join;
 use crate::query::query_ops::joins::spec::JoinSpec;
 use crate::query::query_ops::lateral_columns::{InnerColumns, unpruned_scan};
@@ -138,66 +134,111 @@ fn split_side(side: &SqlPlan) -> Result<(SqlPlan, Option<InnerColumns>), LiteErr
 pub(super) fn lower_range_scan<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     txn: Option<&'a TxnBlock>,
-    collection: &str,
-    field: &str,
-    lower: Option<&SqlValue>,
-    upper: Option<&SqlValue>,
-    limit: usize,
+    plan: &RangeScanPlan,
 ) -> Result<LiteFut<'a>, LiteError> {
-    // Lite holds a bare collection name; DatabaseId::DEFAULT keeps it unqualified.
-    let col = nodedb_types::QualifiedCollection::new(nodedb_types::DatabaseId::DEFAULT, collection);
-    let fld = field.to_string();
-
-    let encode_bound = |v: &SqlValue| -> Result<Vec<u8>, LiteError> {
-        let ndb_val = sql_value_to_value(v)?;
-        zerompk::to_msgpack_vec(&ndb_val).map_err(|e| LiteError::Serialization {
-            detail: format!("encode range bound: {e}"),
-        })
-    };
-
-    let lo_bytes: Option<Vec<u8>> = lower.map(encode_bound).transpose()?;
-    let hi_bytes: Option<Vec<u8>> = upper.map(encode_bound).transpose()?;
-
-    // A block's reads range over its own writes merged over published rows.
-    if let Some(block) = txn {
-        let collection = collection.to_owned();
-        return Ok(Box::pin(async move {
-            let request = RangeRequest {
-                collection: &collection,
-                field: &fld,
-                lower: lo_bytes.as_deref(),
-                upper: hi_bytes.as_deref(),
-                limit,
-            };
-            range_scan_in_block(engine, block, request).await
-        }));
+    // `nodedb-sql` stores `plan.field` in canonical JSON-path form (`$.n`),
+    // while `MetadataFilter` / `SortKey` look up bare field names (`n`).
+    let field = plan.field.strip_prefix("$.").unwrap_or(&plan.field);
+    let mut filters = Vec::with_capacity(plan.filters.len() + 2);
+    if let Some(lower) = &plan.lower {
+        filters.push(range_bound_filter(
+            field,
+            if plan.lower_inclusive {
+                CompareOp::Ge
+            } else {
+                CompareOp::Gt
+            },
+            lower,
+            plan.case_insensitive,
+        ));
     }
+    if let Some(upper) = &plan.upper {
+        filters.push(range_bound_filter(
+            field,
+            if plan.upper_inclusive {
+                CompareOp::Le
+            } else {
+                CompareOp::Lt
+            },
+            upper,
+            plan.case_insensitive,
+        ));
+    }
+    filters.extend(plan.filters.iter().cloned());
 
-    let op = DocumentOp::RangeScan {
-        collection: col,
-        field: fld,
-        lower: lo_bytes,
-        upper: hi_bytes,
-        limit,
-        // Lite lowers this scan itself and applies no row-level security, so it
-        // declares none rather than inventing filters it cannot enforce.
-        rls_filters: Vec::new(),
-        // A SQL range read answers row bodies, never their stored intervals.
-        with_valid_time: false,
-        lower_inclusive: true,
-        upper_inclusive: false,
-        ascending: true,
-        codec_encoded: false,
-        filters: Vec::new(),
-        offset: 0,
-        sys_cutoff: None,
-        projection: Vec::new(),
+    let default_sort = [SortKey {
+        expr: SqlExpr::Column {
+            table: None,
+            name: field.to_owned(),
+        },
+        ascending: plan.ascending,
+        nulls_first: false,
+    }];
+    let sort_keys = if plan.sort_keys.is_empty() {
+        default_sort.as_slice()
+    } else {
+        plan.sort_keys.as_slice()
     };
 
-    let mut phys = LiteDataPlaneVisitor::new(engine);
-    let fut = phys.document(&op)?;
+    // Leave `projection` empty here because `engine_execute` projects
+    // `SqlPlan::RangeScan` once against its source shape.
+    super::adapter::lower_scan(
+        engine,
+        txn,
+        &ScanVisitArgs {
+            collection: &plan.collection,
+            alias: plan.alias.as_deref(),
+            engine: plan.engine,
+            filters: &filters,
+            projection: &[],
+            sort_keys,
+            limit: plan.limit,
+            offset: plan.offset,
+            distinct: false,
+            window_functions: &[],
+            temporal: &plan.temporal,
+        },
+    )
+}
 
-    Ok(Box::pin(fut))
+fn range_bound_filter(
+    field: &str,
+    op: CompareOp,
+    value: &SqlValue,
+    case_insensitive: bool,
+) -> Filter {
+    if !case_insensitive {
+        return Filter {
+            expr: FilterExpr::Comparison {
+                field: field.to_owned(),
+                op,
+                value: value.clone(),
+            },
+        };
+    }
+    let bin_op = match op {
+        CompareOp::Ge => BinaryOp::Ge,
+        CompareOp::Gt => BinaryOp::Gt,
+        CompareOp::Le => BinaryOp::Le,
+        CompareOp::Lt => BinaryOp::Lt,
+        CompareOp::Eq => BinaryOp::Eq,
+        CompareOp::Ne => BinaryOp::Ne,
+    };
+    let lower_fn = |expr: SqlExpr| SqlExpr::Function {
+        name: "LOWER".to_owned(),
+        args: vec![expr],
+        distinct: false,
+    };
+    Filter {
+        expr: FilterExpr::Expr(SqlExpr::BinaryOp {
+            left: Box::new(lower_fn(SqlExpr::Column {
+                table: None,
+                name: field.to_owned(),
+            })),
+            op: bin_op,
+            right: Box::new(lower_fn(SqlExpr::Literal(value.clone()))),
+        }),
+    }
 }
 
 // ── Subquery ─────────────────────────────────────────────────────────────────

@@ -64,13 +64,9 @@ pub(super) fn document_index_lookup<'a, S: StorageEngine + 'a>(
 pub(super) fn range_scan<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     txn: Option<&'a TxnBlock>,
-    collection: &str,
-    field: &str,
-    lower: Option<&SqlValue>,
-    upper: Option<&SqlValue>,
-    limit: usize,
+    plan: &nodedb_sql::RangeScanPlan,
 ) -> Result<LiteFut<'a>, LiteError> {
-    lower_range_scan(engine, txn, collection, field, lower, upper, limit)
+    lower_range_scan(engine, txn, plan)
 }
 
 pub(super) fn spatial_scan<'a, S: StorageEngine + 'a>(
