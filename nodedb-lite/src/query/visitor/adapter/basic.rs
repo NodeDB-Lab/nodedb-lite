@@ -35,7 +35,7 @@ pub(super) fn lower_constant_result<'a, S: StorageEngine + 'a>(
     }))
 }
 
-pub(super) fn lower_scan<'a, S: StorageEngine + 'a>(
+pub(in crate::query::visitor) fn lower_scan<'a, S: StorageEngine + 'a>(
     engine: &'a LiteQueryEngine<S>,
     txn: Option<&'a TxnBlock>,
     args: &ScanVisitArgs<'_>,
