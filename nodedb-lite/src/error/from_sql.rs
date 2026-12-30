@@ -56,7 +56,9 @@ impl From<SqlError> for LiteError {
             }
             // A statement the object's kind does not take, such as a write to
             // a continuous aggregate. Origin gives it the bad-request class.
-            SqlError::WrongObjectType { detail } => Self::BadRequest { detail },
+            SqlError::WrongObjectType { detail } | SqlError::DuplicateColumn { detail } => {
+                Self::BadRequest { detail }
+            }
             // A position outside the SELECT list, or a key DISTINCT ON cannot
             // take. `42P10`. Lite errors carry no DETAIL line.
             SqlError::InvalidColumnReference { detail, .. } => Self::InvalidReference { detail },
