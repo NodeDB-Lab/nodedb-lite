@@ -9,7 +9,7 @@ mod live;
 pub mod manager;
 pub(crate) mod mutation;
 pub(crate) mod prepared;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod snapshot_tests;
 pub(crate) mod source;
 mod source_rows;

@@ -204,7 +204,7 @@ fn judge<'a>(
     Ok(PreparedFields { fields })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use super::*;
     use crate::nodedb::CollectionMeta;

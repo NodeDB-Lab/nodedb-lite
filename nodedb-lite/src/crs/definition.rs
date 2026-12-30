@@ -33,7 +33,7 @@ pub(crate) fn parse_definition(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "spatial"))]
 mod tests {
     use super::*;
 

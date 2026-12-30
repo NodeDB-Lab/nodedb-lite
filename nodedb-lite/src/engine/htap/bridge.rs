@@ -234,7 +234,7 @@ impl Default for HtapBridge {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use super::*;
 

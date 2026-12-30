@@ -315,7 +315,7 @@ impl Drop for CommitRegistration {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use super::CriticalCommits;
     use std::sync::Arc;

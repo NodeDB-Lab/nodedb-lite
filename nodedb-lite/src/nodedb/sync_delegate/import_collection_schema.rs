@@ -171,7 +171,7 @@ fn collection_type_compatible(existing: &CollectionMeta, incoming: &CollectionTy
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "columnar", feature = "sql"))]
 mod tests {
     use nodedb_types::collection::CollectionType;
     use nodedb_types::collection_config::{PartitionStrategy, PrimaryEngine};

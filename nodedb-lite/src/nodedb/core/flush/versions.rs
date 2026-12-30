@@ -243,6 +243,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vector", feature = "fts"))]
 #[path = "versions_tests.rs"]
 mod tests;

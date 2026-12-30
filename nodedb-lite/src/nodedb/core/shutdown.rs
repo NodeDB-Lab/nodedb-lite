@@ -120,6 +120,6 @@ impl<S: StorageEngine> Drop for NodeDbLite<S> {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "sql"))]
 #[path = "shutdown_tests.rs"]
 mod tests;

@@ -136,7 +136,7 @@ impl CrdtEngine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use loro::LoroValue;
 

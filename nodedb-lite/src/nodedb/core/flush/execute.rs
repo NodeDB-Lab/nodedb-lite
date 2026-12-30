@@ -172,7 +172,7 @@ pub(crate) fn append_incremental_crdt_queue_metadata(ops: &mut Vec<WriteOp>, max
     append_crdt_queue_metadata(ops, None, max_mutation_id);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fts"))]
 mod tests {
     use crate::nodedb::LockExt;
     use crate::{LiteConfig, NodeDbLite, PagedbStorageMem};
@@ -210,6 +210,12 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "graph",
+    feature = "vector",
+    feature = "spatial"
+))]
 #[path = "flush_dirty_tests.rs"]
 mod flush_dirty_tests;

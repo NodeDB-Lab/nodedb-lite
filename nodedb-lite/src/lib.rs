@@ -38,6 +38,19 @@
 //! Set `auto_flush_ms` to 0 for manual flushing. Call [`NodeDbLite::flush`] before dropping buffered state.
 //!
 //! For at-rest encryption see [`Encryption`].
+
+#![cfg_attr(
+    not(all(
+        feature = "sql",
+        feature = "vector",
+        feature = "fts",
+        feature = "graph",
+        feature = "spatial",
+        feature = "columnar",
+        feature = "array",
+    )),
+    allow(dead_code, unused_imports)
+)]
 //!
 //! ## Snapshot isolation and limits
 //!

@@ -453,6 +453,6 @@ mod tests;
 #[path = "spatial/persistence_tests.rs"]
 mod persistence_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "spatial"))]
 #[path = "spatial/ordering_tests.rs"]
 mod ordering_tests;

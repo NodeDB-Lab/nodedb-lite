@@ -120,7 +120,7 @@ impl<S: StorageEngine> StrictEngine<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fts"))]
 mod tests {
     use super::*;
     use crate::storage::pagedb_storage::PagedbStorageMem;

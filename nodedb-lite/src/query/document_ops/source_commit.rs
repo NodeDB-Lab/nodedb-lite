@@ -473,7 +473,7 @@ pub(crate) async fn prepare_columnar_commit<S: StorageEngine>(
     })
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "fts"))]
 #[path = "source_commit_durability_tests.rs"]
 mod durability_tests;
 
@@ -481,14 +481,19 @@ mod durability_tests;
 #[path = "source_queue_io_tests.rs"]
 mod queue_io_tests;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "fts"))]
 #[path = "source_fts_tests.rs"]
 mod fts_tests;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "columnar",
+    feature = "sql"
+))]
 #[path = "source_commit_columnar_tests.rs"]
 mod columnar_tests;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "sql"))]
 #[path = "source_commit_lifecycle_tests.rs"]
 mod lifecycle_tests;

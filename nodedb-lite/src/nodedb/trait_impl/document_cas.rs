@@ -233,7 +233,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use super::*;
     use crate::nodedb::trait_impl::document_batch::BatchItem;

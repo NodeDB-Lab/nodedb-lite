@@ -422,6 +422,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
 #[path = "kv_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 #[path = "kv_snapshot_tests.rs"]
 mod snapshot_tests;

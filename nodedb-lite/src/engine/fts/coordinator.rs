@@ -222,7 +222,7 @@ impl Drop for TextMutationGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fts"))]
 mod tests {
     use super::FtsState;
     use crate::error::LiteError;

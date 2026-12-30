@@ -292,6 +292,6 @@ pub trait SyncGate: Send + Sync {
     fn should_sync(&self, collection: &str, fields: &HashMap<String, nodedb_types::Value>) -> bool;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vector"))]
 #[path = "types_tests.rs"]
 mod tests;

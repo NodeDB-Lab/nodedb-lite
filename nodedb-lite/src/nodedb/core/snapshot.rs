@@ -67,7 +67,7 @@ impl NodeDbLite<PagedbStorageDefault> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vector"))]
 mod tests {
     use super::*;
     use nodedb_client::NodeDb;
