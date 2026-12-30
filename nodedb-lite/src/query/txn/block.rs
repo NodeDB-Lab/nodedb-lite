@@ -374,6 +374,22 @@ impl TxnBlock {
             .and_then(|history| history.touched_document(collection, id)))
     }
 
+    /// The current row of strict collection `collection` for primary key `pk`
+    /// with the block's writes merged. `None` when the block never wrote
+    /// `collection`; `Some(None)` when the row is absent or staged-deleted.
+    pub(crate) async fn strict_point_row<S: StorageEngine>(
+        &self,
+        storage: &S,
+        collection: &str,
+        pk: &crate::engine::strict::key::StrictKey,
+    ) -> Result<Option<Option<Vec<Value>>>, LiteError> {
+        let state = self.state()?;
+        match state.strict.get(collection) {
+            Some(candidate) => candidate.point_row(storage, pk).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Every current row of strict collection `collection` with the block's
     /// writes merged, in storage key order. `None` when the block never
     /// wrote `collection`.

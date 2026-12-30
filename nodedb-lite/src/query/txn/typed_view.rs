@@ -107,6 +107,44 @@ pub(crate) async fn staged_point<S: StorageEngine>(
     if engine_type == EngineType::KeyValue {
         return Ok(None);
     }
+    let Some(block) = txn else {
+        return Ok(None);
+    };
+    if engine_type == EngineType::DocumentStrict
+        && let Some(schema) = engine.strict.schema(collection)
+    {
+        let pk_cols: Vec<_> = schema
+            .columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .collect();
+        if pk_cols.len() == 1 && pk_cols[0].name == key_column {
+            let wanted = crate::query::coerce::coerce_sql_value(key, &pk_cols[0].column_type)?;
+            let columns = || schema.columns.iter().map(|c| c.name.clone()).collect();
+            if matches!(wanted, nodedb_types::Value::Null) {
+                return Ok(Some(QueryResult {
+                    columns: columns(),
+                    rows: Vec::new(),
+                    rows_affected: 0,
+                    command: None,
+                }));
+            }
+            if let Ok(pk) = engine.strict.key_from_value(collection, &wanted) {
+                return match block
+                    .strict_point_row(engine.storage.as_ref(), collection, &pk)
+                    .await?
+                {
+                    None => Ok(None),
+                    Some(row) => Ok(Some(QueryResult {
+                        columns: columns(),
+                        rows: row.into_iter().collect(),
+                        rows_affected: 0,
+                        command: None,
+                    })),
+                };
+            }
+        }
+    }
     let Some(mut result) = staged_scan(engine, txn, collection, engine_type).await? else {
         return Ok(None);
     };

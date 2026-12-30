@@ -28,6 +28,27 @@ impl StrictCandidate {
             .any(|change| change.document_id == document_id)
     }
 
+    /// The current row for primary key `pk` with the candidate's writes merged
+    /// over storage. Checks `pending` first, falling back to a single
+    /// `storage.get` when untouched.
+    pub(crate) async fn point_row<S: StorageEngine>(
+        &self,
+        storage: &S,
+        pk: &super::key::StrictKey,
+    ) -> Result<Option<Vec<Value>>, LiteError> {
+        let key = self.state.storage_key_for_key(&self.collection, pk)?;
+        if let Some(entry) = self.pending.get(&key) {
+            return entry
+                .as_deref()
+                .map(|bytes| decode_tuple(&self.state, bytes))
+                .transpose();
+        }
+        let Some(bytes) = storage.get(Namespace::Strict, &key).await? else {
+            return Ok(None);
+        };
+        checked_row(&self.state, &self.collection, &key, &bytes).map(Some)
+    }
+
     /// The current rows of the collection with the candidate's writes merged
     /// over the stored rows, in storage key order, as a published scan lists them.
     ///

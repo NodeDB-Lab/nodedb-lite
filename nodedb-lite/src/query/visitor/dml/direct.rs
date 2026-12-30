@@ -41,6 +41,43 @@ pub(crate) async fn selected_targets<S: StorageEngine>(
         if pk.len() == 1 && !keys.is_empty() && named.is_empty() {
             return Ok(Vec::new());
         }
+        if pk.len() == 1 && !named.is_empty() {
+            let target_keys = named
+                .iter()
+                .map(|value| engine.strict.key_from_value(collection, value))
+                .collect::<Result<Vec<_>, _>>()?;
+            if filters.is_empty() {
+                return Ok(target_keys
+                    .into_iter()
+                    .map(DocumentTarget::StrictKey)
+                    .collect());
+            }
+            let mut rows = Vec::with_capacity(target_keys.len());
+            for (value, key) in named.iter().zip(&target_keys) {
+                let row = match &block {
+                    Some(block) => match block
+                        .strict_point_row(engine.storage.as_ref(), collection, key)
+                        .await?
+                    {
+                        Some(row) => row,
+                        None => engine.strict.get(collection, value).await?,
+                    },
+                    None => engine.strict.get(collection, value).await?,
+                };
+                if let Some(row) = row {
+                    rows.push(row);
+                }
+            }
+            return crate::query::dml_targets::strict_targets_in(
+                engine,
+                collection,
+                filters,
+                Vec::new(),
+                Some(rows),
+            )
+            .await
+            .map(|keys| keys.into_iter().map(DocumentTarget::StrictKey).collect());
+        }
         let staged = match &block {
             Some(block) => {
                 block
@@ -221,5 +258,90 @@ mod tests {
                 .list_ids("docs")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn strict_pk_select_update_delete_inside_txn_block() {
+        use crate::nodedb::NodeDbLite;
+        use crate::storage::pagedb_storage::PagedbStorageMem;
+
+        let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
+        let db = NodeDbLite::open(storage).await.expect("open db");
+        let mut session = db.session();
+        session
+            .execute_sql(
+                "CREATE COLLECTION items (id TEXT PRIMARY KEY, val TEXT NOT NULL, tag INT NOT NULL) WITH (engine='document_strict')",
+                &[],
+            )
+            .await
+            .expect("create");
+        session
+            .execute_sql(
+                "INSERT INTO items (id, val, tag) VALUES ('k1', 'v1', 1), ('k2', 'v2', 2), ('k3', 'v3', 3)",
+                &[],
+            )
+            .await
+            .expect("seed");
+
+        session.execute_sql("BEGIN", &[]).await.expect("begin");
+
+        // Staged insert.
+        session
+            .execute_sql(
+                "INSERT INTO items (id, val, tag) VALUES ('k4', 'v4', 4)",
+                &[],
+            )
+            .await
+            .expect("staged insert");
+
+        // Untouched row PK SELECT sees published row.
+        let r1 = session
+            .execute_sql("SELECT val FROM items WHERE id = 'k1'", &[])
+            .await
+            .expect("select untouched");
+        assert_eq!(r1.rows, vec![vec![Value::String("v1".into())]]);
+
+        // Staged insert PK SELECT sees staged row.
+        let r4 = session
+            .execute_sql("SELECT val FROM items WHERE id = 'k4'", &[])
+            .await
+            .expect("select staged insert");
+        assert_eq!(r4.rows, vec![vec![Value::String("v4".into())]]);
+
+        // PK UPDATE with non-matching residual filter leaves row unchanged.
+        let u_miss = session
+            .execute_sql(
+                "UPDATE items SET val = 'wrong' WHERE id = 'k2' AND tag = 99",
+                &[],
+            )
+            .await
+            .expect("update miss");
+        assert_eq!(u_miss.rows_affected, 0);
+
+        // PK UPDATE on untouched row + verify PK SELECT sees staged update.
+        let u_hit = session
+            .execute_sql("UPDATE items SET val = 'v2-new' WHERE id = 'k2'", &[])
+            .await
+            .expect("update hit");
+        assert_eq!(u_hit.rows_affected, 1);
+        let r2 = session
+            .execute_sql("SELECT val FROM items WHERE id = 'k2'", &[])
+            .await
+            .expect("select updated");
+        assert_eq!(r2.rows, vec![vec![Value::String("v2-new".into())]]);
+
+        // PK DELETE on untouched row + verify PK SELECT sees absence.
+        let d_hit = session
+            .execute_sql("DELETE FROM items WHERE id = 'k3'", &[])
+            .await
+            .expect("delete hit");
+        assert_eq!(d_hit.rows_affected, 1);
+        let r3 = session
+            .execute_sql("SELECT val FROM items WHERE id = 'k3'", &[])
+            .await
+            .expect("select deleted");
+        assert!(r3.rows.is_empty());
+
+        session.execute_sql("COMMIT", &[]).await.expect("commit");
     }
 }
