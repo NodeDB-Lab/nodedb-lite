@@ -25,15 +25,22 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             .ok_or_else(|| LiteError::Query("expected CREATE TIMESERIES statement".into()))?
             .map_err(|error| LiteError::Query(error.to_string()))?;
         let NodedbStatement::Collection(CollectionStmt::CreateCollection {
-            options, flags, ..
+            name,
+            if_not_exists,
+            options,
+            flags,
+            ..
         }) = statement
         else {
             return Err(LiteError::Query(
                 "expected CREATE TIMESERIES statement".into(),
             ));
         };
+        let name = name.to_lowercase();
         self.handle_create_timeseries(
             &normalized,
+            &name,
+            if_not_exists,
             super::dispatch::wants_bitemporal(&options, &flags),
         )
         .await
@@ -46,20 +53,42 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
     pub(in crate::query) async fn handle_create_timeseries(
         &self,
         sql: &str,
+        name: &str,
+        if_not_exists: bool,
         bitemporal: bool,
     ) -> Result<QueryResult, LiteError> {
-        let (name, schema, interval, declared_primary_key) = parse_timeseries_create(sql)?;
-        crate::nodedb::collection::check_user_collection(&name)?;
+        let (_, schema, interval, declared_primary_key) = parse_timeseries_create(sql)?;
+        crate::nodedb::collection::check_user_collection(name)?;
 
-        // Find the time key column (first TIMESTAMP column).
+        #[cfg(feature = "columnar")]
+        if if_not_exists && self.columnar.schema(name)?.is_some() {
+            return Ok(QueryResult {
+                columns: vec!["result".into()],
+                rows: vec![vec![Value::String(format!(
+                    "timeseries collection '{name}' already exists"
+                ))]],
+                rows_affected: 0,
+                command: None,
+            });
+        }
+        #[cfg(not(feature = "columnar"))]
+        let _ = if_not_exists;
+
+        // Find the time key column (first TIMESTAMP or TIMESTAMPTZ column).
         let time_key = schema
             .columns
             .iter()
-            .find(|c| matches!(c.column_type, ColumnType::Timestamp))
+            .find(|c| {
+                matches!(
+                    c.column_type,
+                    ColumnType::Timestamp | ColumnType::Timestamptz
+                )
+            })
             .map(|c| c.name.clone())
             .ok_or_else(|| {
                 LiteError::Query(
-                    "timeseries collection requires at least one TIMESTAMP column".into(),
+                    "timeseries collection requires at least one TIMESTAMP or TIMESTAMPTZ column"
+                        .into(),
                 )
             })?;
 
@@ -87,7 +116,7 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
 
         #[cfg(feature = "columnar")]
         self.columnar
-            .create_collection(&name, schema, profile, bitemporal)
+            .create_collection(name, schema, profile, bitemporal)
             .await?;
         #[cfg(not(feature = "columnar"))]
         {
@@ -98,19 +127,19 @@ impl<S: StorageEngine> LiteQueryEngine<S> {
             });
         }
 
-        self.register_columnar_collection(&name);
+        self.register_columnar_collection(name);
 
         // Persist a CollectionMeta so the sync layer can announce this
         // lite-only timeseries collection to Origin.
         self.persist_engine_collection_meta(
-            &name,
+            name,
             collection_type,
             fields,
             bitemporal,
             declared_primary_key,
         )
         .await?;
-        self.fts_state.commits.snapshots.bump_structural(&name);
+        self.fts_state.commits.snapshots.bump_structural(name);
 
         Ok(QueryResult {
             columns: vec!["result".into()],
@@ -138,10 +167,23 @@ pub(super) fn parse_timeseries_create(
     } else {
         "CREATE COLLECTION"
     };
-    let after_keyword = sql
+    let mut after_keyword = sql
         .get(keyword.len()..)
         .ok_or_else(|| LiteError::Query("expected CREATE TIMESERIES statement".into()))?
         .trim();
+    let mut words = after_keyword.split_whitespace();
+    if words.next().is_some_and(|w| w.eq_ignore_ascii_case("IF"))
+        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("NOT"))
+        && words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("EXISTS"))
+    {
+        let Some(rest_word) = words.next() else {
+            return Err(LiteError::Query("missing collection name".into()));
+        };
+        let offset = rest_word.as_ptr() as usize - after_keyword.as_ptr() as usize;
+        after_keyword = &after_keyword[offset..];
+    }
 
     let name_end = after_keyword
         .find(|c: char| c == '(' || c.is_whitespace())
@@ -214,13 +256,15 @@ fn parse_ts_columns(sql: &str) -> Result<Vec<ColumnDef>, LiteError> {
         return Ok(default_timeseries_columns());
     }
 
-    // Validate: must have at least one TIMESTAMP column.
-    if !columns
-        .iter()
-        .any(|c| matches!(c.column_type, ColumnType::Timestamp))
-    {
+    // Validate: must have at least one TIMESTAMP or TIMESTAMPTZ column.
+    if !columns.iter().any(|c| {
+        matches!(
+            c.column_type,
+            ColumnType::Timestamp | ColumnType::Timestamptz
+        )
+    }) {
         return Err(LiteError::Query(
-            "timeseries collection requires at least one TIMESTAMP column".into(),
+            "timeseries collection requires at least one TIMESTAMP or TIMESTAMPTZ column".into(),
         ));
     }
 
@@ -307,6 +351,42 @@ mod tests {
         )";
 
         assert!(parse_timeseries_create(sql).is_err());
+    }
+
+    #[test]
+    fn parse_timeseries_if_not_exists_and_timestamptz() {
+        let sql = "CREATE COLLECTION IF NOT EXISTS aa (
+            p TEXT NOT NULL,
+            at TIMESTAMPTZ NOT NULL TIME_KEY
+        ) WITH (engine='timeseries')";
+        let (name, schema, _, _) = parse_timeseries_create(sql).expect("parse");
+        assert_eq!(name, "aa");
+        assert_eq!(schema.columns.len(), 2);
+        assert!(matches!(
+            schema.columns[1].column_type,
+            ColumnType::Timestamptz
+        ));
+    }
+
+    #[cfg(feature = "columnar")]
+    #[tokio::test]
+    async fn create_collection_if_not_exists_timeseries_timestamptz_and_noop() {
+        let engine = crate::query::engine::test_engine().await;
+        let sql = "CREATE COLLECTION IF NOT EXISTS aa (p TEXT NOT NULL, at TIMESTAMPTZ NOT NULL TIME_KEY) WITH (engine='timeseries')";
+        engine.execute_sql(sql).await.expect("first create");
+        assert!(engine.columnar.schema("aa").expect("schema").is_some());
+        assert!(engine.columnar.schema("if").expect("schema").is_none());
+
+        // Repeat IF NOT EXISTS is a no-op and does not error.
+        engine.execute_sql(sql).await.expect("repeat create");
+        assert!(engine.columnar.schema("aa").expect("schema").is_some());
+        assert!(engine.columnar.schema("if").expect("schema").is_none());
+
+        // Different name with IF NOT EXISTS succeeds cleanly.
+        let sql_b = "CREATE COLLECTION IF NOT EXISTS bb (p TEXT NOT NULL, at TIMESTAMPTZ NOT NULL TIME_KEY) WITH (engine='timeseries')";
+        engine.execute_sql(sql_b).await.expect("second create");
+        assert!(engine.columnar.schema("bb").expect("schema").is_some());
+        assert!(engine.columnar.schema("if").expect("schema").is_none());
     }
 }
 
