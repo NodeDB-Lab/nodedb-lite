@@ -102,7 +102,7 @@ impl PreparedCrdtUnit {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use crate::engine::crdt::CrdtEngine;
     use crate::engine::crdt::engine::CrdtUnitWrite;

@@ -29,5 +29,5 @@ pub use policy::{RlsOp, RlsPolicy, RlsPolicyRegistry};
 mod jwks_cache_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod jwks_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests;

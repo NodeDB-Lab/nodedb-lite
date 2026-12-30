@@ -8,15 +8,15 @@ pub(crate) mod forget;
 pub mod history;
 pub mod indexed;
 pub(crate) mod key;
-#[cfg(test)]
+#[cfg(all(test, feature = "columnar", feature = "sql"))]
 mod key_tests;
 mod key_validation;
 pub(crate) mod prepared;
 mod reads;
 pub mod schema;
-#[cfg(test)]
+#[cfg(all(test, feature = "fts"))]
 mod test_writes;
-#[cfg(test)]
+#[cfg(all(test, feature = "fts"))]
 mod tests;
 mod text_index;
 mod text_source;

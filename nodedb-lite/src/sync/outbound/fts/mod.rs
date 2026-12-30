@@ -16,7 +16,7 @@ mod prepared;
 mod prepared_tests;
 mod purge;
 mod recovery;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod source_publication_tests;
 mod spill;
 mod staging;

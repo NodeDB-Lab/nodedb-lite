@@ -471,6 +471,6 @@ impl CrdtEngine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 #[path = "lifecycle_tests.rs"]
 mod tests;

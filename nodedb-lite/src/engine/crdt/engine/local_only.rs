@@ -195,7 +195,7 @@ impl CrdtEngine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use super::CrdtEngine;
     use crate::engine::crdt::engine::CrdtUnitWrite;

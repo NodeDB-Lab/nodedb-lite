@@ -29,7 +29,7 @@ pub use wal::WalEntry;
 #[path = "engine_tests.rs"]
 mod tests;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "sql"))]
 mod prepared_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "sql"))]
 mod snapshot_tests;

@@ -32,7 +32,7 @@ pub fn check_user_collection(name: &str) -> Result<(), LiteError> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "graph"))]
 mod tests {
     use super::*;
     use crate::engine::graph::edge::{EDGE_CRDT_PREFIX, edge_crdt_collection};

@@ -125,7 +125,7 @@ pub(crate) fn index_geometries(
 /// stored row is always indexed. A refused geometry runs no `store`. A
 /// failed `store` changes no index. `store` must not block on the spatial
 /// lock. A row with no geometry runs `store` without the lock.
-#[cfg(test)]
+#[cfg(all(test, feature = "spatial"))]
 pub(crate) fn store_with_geometries<T>(
     collection: &str,
     row_id: &str,
@@ -276,6 +276,6 @@ pub(crate) fn pk_row_id(pk: &Value) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fts", feature = "spatial"))]
 #[path = "index_integration_tests.rs"]
 mod tests;

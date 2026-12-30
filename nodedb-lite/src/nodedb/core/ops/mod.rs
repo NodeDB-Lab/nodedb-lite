@@ -18,21 +18,33 @@ mod timeseries;
 
 pub(crate) use memory_engines::check_write_pressure;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "columnar", feature = "vector"))]
 mod columnar_derived_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(
+    test,
+    not(target_arch = "wasm32"),
+    feature = "columnar",
+    feature = "sql"
+))]
 mod columnar_outbound_tests;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "sql",
+    feature = "vector",
+    feature = "fts",
+    feature = "spatial",
+    feature = "columnar"
+))]
 mod derived_sources_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod reject_history_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod remote_history_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql", feature = "graph"))]
 mod remote_import_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod remote_valid_time_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "vector"))]
 mod strict_derived_tests;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "sync"))]
 mod sync_tests;

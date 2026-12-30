@@ -112,6 +112,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 None => manager.search(collection, field, &query, top_k),
             }
         };
+        #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
         let (mut ids, scores): (Vec<String>, Vec<f32>) =
             hits.into_iter().map(|hit| (hit.doc_id, hit.score)).unzip();
         #[cfg(feature = "sql")]

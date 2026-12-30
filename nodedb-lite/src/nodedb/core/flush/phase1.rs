@@ -85,6 +85,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let crdt_scanned_deltas = persisted_delta_keys.is_some();
 
         let mut crdt_ops = Vec::new();
+        #[cfg_attr(not(feature = "sql"), allow(unused_variables))]
         let (crdt_persisted, crdt_written_deltas, crdt_retired_deltas, index_flush) = {
             let crdt = self.crdt.lock_or_recover();
             let plan = crdt.plan_persistence()?;
@@ -163,8 +164,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         #[cfg(feature = "sql")]
         self.query_engine.indexes.mark_flushed(index_flush);
-        #[cfg(not(feature = "sql"))]
-        let _ = index_flush;
 
         #[cfg(feature = "vector")]
         let vector = self.capture_vector_flush().await?;

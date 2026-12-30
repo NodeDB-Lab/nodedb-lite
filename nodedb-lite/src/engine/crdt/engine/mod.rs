@@ -40,7 +40,7 @@ mod persist;
 mod prepared;
 mod prepared_fork;
 mod prepared_import;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod prepared_import_rls_tests;
 mod prepared_interval;
 mod prepared_native;
@@ -56,12 +56,12 @@ mod reserved_fields;
 mod rollback;
 mod rotate;
 mod row_write;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod snapshot_tests;
 mod sync_checkpoint;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod sync_isolation_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod test_support;
 pub mod types;
 

@@ -101,3 +101,260 @@ tokio-postgres = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
+
+# Integration tests that directly reference optional engine or SQL crates.
+[[test]]
+name = "array_lite"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_basic"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_bitemporal"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_catchup"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_catchup_delegate"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_catchup_transport"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_concurrent_writers"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_gdpr_erase"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_interop"
+required-features = ["array", "sync"]
+
+[[test]]
+name = "array_sync_interop_real"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_push_transport"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_reject"
+required-features = ["array"]
+
+[[test]]
+name = "array_sync_schema"
+required-features = ["array"]
+
+[[test]]
+name = "graph_edge_unit"
+required-features = ["graph"]
+
+[[test]]
+name = "graph_persistence_bitemporal"
+required-features = ["graph"]
+
+[[test]]
+name = "read_snapshot_cross_engine"
+required-features = ["array"]
+
+[[test]]
+name = "spatial_engine_gate"
+required-features = ["spatial"]
+
+[[test]]
+name = "sync_interop_columnar_delete"
+required-features = ["columnar", "sync"]
+
+[[test]]
+name = "timeseries_visitor"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_from_less_select"
+required-features = ["sql"]
+
+[[test]]
+name = "text_search_as_of"
+required-features = ["sql", "vector"]
+
+[[test]]
+name = "native_vector_filter"
+required-features = ["sql", "vector"]
+
+[[test]]
+name = "eviction"
+required-features = ["vector"]
+
+[[test]]
+name = "truncate_engines"
+required-features = ["sql", "vector", "spatial", "fts", "graph", "columnar", "array"]
+
+[[test]]
+name = "strict_spatial_srid"
+required-features = ["sql", "spatial"]
+
+[[test]]
+name = "vector_compaction"
+required-features = ["vector"]
+
+[[test]]
+name = "vector_durability"
+required-features = ["vector"]
+
+[[test]]
+name = "local_write_scaling"
+required-features = ["sql"]
+
+[[test]]
+name = "fts_budget_resilience"
+required-features = ["sql", "fts", "vector"]
+
+[[test]]
+name = "alter_add_column_engines"
+required-features = ["sql"]
+
+[[test]]
+name = "columnar_composite_key"
+required-features = ["sql"]
+
+[[test]]
+name = "concurrency"
+required-features = ["sql", "columnar"]
+
+[[test]]
+name = "crash_recovery"
+required-features = ["sql", "columnar"]
+
+[[test]]
+name = "ddl_typmod_default_gates"
+required-features = ["columnar"]
+
+[[test]]
+name = "e2e"
+required-features = ["graph"]
+
+[[test]]
+name = "error_classes"
+required-features = ["sql"]
+
+[[test]]
+name = "graph_direction_and_filters"
+required-features = ["graph"]
+
+[[test]]
+name = "graph_engine_gate"
+required-features = ["graph"]
+
+[[test]]
+name = "graph_pagerank_api"
+required-features = ["graph"]
+
+[[test]]
+name = "graph_rag_search_api"
+required-features = ["graph"]
+
+[[test]]
+name = "htap"
+required-features = ["sql", "columnar"]
+
+[[test]]
+name = "hybrid_search_api"
+required-features = ["vector", "fts"]
+
+[[test]]
+name = "index_search_as_of"
+required-features = ["vector", "spatial"]
+
+[[test]]
+name = "integration"
+required-features = ["graph"]
+
+[[test]]
+name = "open_modes"
+required-features = ["sql"]
+
+[[test]]
+name = "purge"
+required-features = ["sql"]
+
+[[test]]
+name = "reserved_collections"
+required-features = ["graph"]
+
+[[test]]
+name = "search_index_ddl"
+required-features = ["sql", "columnar"]
+
+[[test]]
+name = "snapshot_restore"
+required-features = ["graph"]
+
+[[test]]
+name = "spatial_ref_sys"
+required-features = ["spatial"]
+
+[[test]]
+name = "sql_null_safe_comparison"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_parity"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_schemaless_fields"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_schemaless_inference"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_schemaless_primary_key"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_transactions"
+required-features = ["sql", "graph"]
+
+[[test]]
+name = "sql_typeguard_defaults"
+required-features = ["sql"]
+
+[[test]]
+name = "sql_update_keeps_field_types"
+required-features = ["sql"]
+
+[[test]]
+name = "sync_interop_spatial"
+required-features = ["spatial"]
+
+[[test]]
+name = "vector_engine_gate"
+required-features = ["vector"]
+
+[[test]]
+name = "vector_id_map_persistence"
+required-features = ["vector"]
+
+[[test]]
+name = "vector_identity"
+required-features = ["vector"]
+
+[[test]]
+name = "document_batch_ingest"
+required-features = ["sql", "vector"]
+
+[[test]]
+name = "transaction_cancel"
+required-features = ["sql"]

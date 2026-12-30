@@ -94,21 +94,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 .commit(vec![write], order, None, false, 0)
                 .await
                 .map_err(NodeDbError::from)?;
+            Ok(())
         }
         #[cfg(not(feature = "sql"))]
         {
             let _ = (write, order);
-            return Err(crate::error::LiteError::EngineNotCompiled {
+            Err(crate::error::LiteError::EngineNotCompiled {
                 engine: "sql",
                 feature: "sql",
             }
-            .into());
+            .into())
         }
-        Ok(())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sql"))]
 mod tests {
     use nodedb_query::msgpack_scan::kv_row_msgpack;
     use nodedb_types::KvConfig;
