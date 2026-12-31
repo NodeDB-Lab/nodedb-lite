@@ -162,16 +162,49 @@ impl CrdtEngine {
                         .and_then(|cell| cell.read_row_deep(collection, id)),
                     PreparedBacking::Local(local) => local.base.read_row_deep(id),
                 };
-                let (op, candidate) = match (body.as_ref(), prior.as_ref()) {
-                    (Some(after), Some(_)) => (RlsOp::Update, after),
-                    (Some(after), None) => (RlsOp::Insert, after),
-                    (None, Some(before)) => (RlsOp::Delete, before),
+                match (body.as_ref(), prior.as_ref()) {
+                    (Some(after), Some(before)) => {
+                        let prior_row = crate::query::document_ops::policy::native_public_row(
+                            id, before, "id",
+                        )?;
+                        self.rls_policies.admit_write(
+                            collection,
+                            RlsOp::Update,
+                            Some(&auth),
+                            &prior_row,
+                        )?;
+                        let after_row =
+                            crate::query::document_ops::policy::native_public_row(id, after, "id")?;
+                        self.rls_policies.admit_write(
+                            collection,
+                            RlsOp::Update,
+                            Some(&auth),
+                            &after_row,
+                        )?;
+                    }
+                    (Some(after), None) => {
+                        let row =
+                            crate::query::document_ops::policy::native_public_row(id, after, "id")?;
+                        self.rls_policies.admit_write(
+                            collection,
+                            RlsOp::Insert,
+                            Some(&auth),
+                            &row,
+                        )?;
+                    }
+                    (None, Some(before)) => {
+                        let row = crate::query::document_ops::policy::native_public_row(
+                            id, before, "id",
+                        )?;
+                        self.rls_policies.admit_write(
+                            collection,
+                            RlsOp::Delete,
+                            Some(&auth),
+                            &row,
+                        )?;
+                    }
                     (None, None) => continue,
-                };
-                let row =
-                    crate::query::document_ops::policy::native_public_row(id, candidate, "id")?;
-                self.rls_policies
-                    .admit_write(collection, op, Some(&auth), &row)?;
+                }
             }
         }
         unit.valid = true;
