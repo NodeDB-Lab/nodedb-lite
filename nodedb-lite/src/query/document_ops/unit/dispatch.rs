@@ -9,7 +9,7 @@ use crate::error::LiteError;
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use super::super::policy::DocumentWritePolicy;
+use super::super::policy::{DocumentWritePolicy, RowWritePolicies};
 use super::request::{DocumentMutation, DocumentWriteOptions};
 
 pub(crate) async fn execute_coordinated<S: StorageEngine>(
@@ -38,11 +38,30 @@ pub(crate) async fn execute_admitted<S: StorageEngine>(
     check_unit_pressure(engine, collection, &mutations, options.command)?;
     refuse_valid_time_only_conflict(collection, &mutations)?;
     let policy = DocumentWritePolicy::compile(collection, options.write_check)?;
+    let row_policies = RowWritePolicies::compile(engine, collection)?;
     if super::super::is_strict(engine, collection) {
         refuse_strict_valid_time(collection, &mutations)?;
-        super::strict::execute(engine, permit, collection, mutations, options, policy).await
+        super::strict::execute(
+            engine,
+            permit,
+            collection,
+            mutations,
+            options,
+            policy,
+            row_policies,
+        )
+        .await
     } else {
-        super::native::execute(engine, permit, collection, mutations, options, policy).await
+        super::native::execute(
+            engine,
+            permit,
+            collection,
+            mutations,
+            options,
+            policy,
+            row_policies,
+        )
+        .await
     }
 }
 

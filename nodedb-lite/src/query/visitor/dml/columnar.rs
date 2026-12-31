@@ -55,23 +55,18 @@ pub(crate) async fn insert<S: StorageEngine>(
     let priors = prepared
         .current_images(engine.storage.as_ref(), args.collection, &rows)
         .await?;
-    if !priors.is_empty() {
-        let prior_rows: Vec<Vec<Value>> = priors.values().cloned().collect();
-        admit_columnar_rows(
-            engine,
-            args.collection,
-            crate::auth::RlsOp::Update,
-            &schema,
-            &prior_rows,
-        )?;
+    let row_policies =
+        crate::query::document_ops::policy::RowWritePolicies::compile(engine, args.collection)?;
+    let crs = engine.crs_context();
+    let mut staged_priors = priors.clone();
+    for row in &rows {
+        let row_id = prepared.storage_id_for_row(args.collection, row)?;
+        let prior = staged_priors
+            .get(&row_id)
+            .map(|r| row_object(&schema.columns, r));
+        row_policies.admit_write(prior.as_ref(), &row_object(&schema.columns, row), &crs)?;
+        staged_priors.insert(row_id, row.clone());
     }
-    admit_columnar_rows(
-        engine,
-        args.collection,
-        crate::auth::RlsOp::Insert,
-        &schema,
-        &rows,
-    )?;
     let mark = write.mark();
     let written = write.prepared().insert_rows(
         args.collection,

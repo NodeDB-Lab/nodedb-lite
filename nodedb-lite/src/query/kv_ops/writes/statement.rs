@@ -3,7 +3,9 @@
 
 use crate::error::LiteError;
 use crate::query::document_ops::{
-    policy::DocumentWritePolicy, returning::prepare_result_ordered, unit::DocumentWriteOptions,
+    policy::{DocumentWritePolicy, RowWritePolicies},
+    returning::prepare_result_ordered,
+    unit::DocumentWriteOptions,
 };
 use crate::query::engine::LiteQueryEngine;
 use crate::query::kv_ops::{
@@ -182,7 +184,8 @@ pub(crate) async fn insert<S: StorageEngine>(
     options: DocumentWriteOptions<'_>,
 ) -> Result<QueryResult, LiteError> {
     source::ordered(engine, async {
-        let policy = DocumentWritePolicy::compile(collection, options.write_check)?;
+        let explicit_policy = DocumentWritePolicy::compile(collection, options.write_check)?;
+        let row_policies = RowWritePolicies::compile(engine, collection)?;
         let crs = engine.crs_context();
         let now = crate::runtime::now_millis();
         let mut planned: Vec<(Vec<u8>, u64, Vec<u8>)> = Vec::new();
@@ -216,6 +219,13 @@ pub(crate) async fn insert<S: StorageEngine>(
                 }
             }
             inserted |= current.is_none();
+            let prior_image = match &current {
+                Some((_, stored)) => Some(Value::Object(kv_read_row(key, stored)?)),
+                None => None,
+            };
+            if let Some(before) = &prior_image {
+                explicit_policy.admit(before, &crs)?;
+            }
             let (expiry, body) = match (intent, current) {
                 (KvBatchIntent::Merge { updates, .. }, Some((old_expiry, stored))) => {
                     let (mut row, shape) = kv_body_columns(&stored)?;
@@ -233,7 +243,8 @@ pub(crate) async fn insert<S: StorageEngine>(
                 _ => (deadline, incoming.clone()),
             };
             let image = Value::Object(kv_read_row(key, &body)?);
-            policy.admit(&image, &crs)?;
+            explicit_policy.admit(&image, &crs)?;
+            row_policies.admit_write(prior_image.as_ref(), &image, &crs)?;
             images.push(image);
             match position.and_then(|position| planned.get_mut(position)) {
                 Some(entry) => {
@@ -288,6 +299,7 @@ pub(crate) async fn modify<S: StorageEngine>(
 ) -> Result<QueryResult, LiteError> {
     source::ordered(engine, async {
         let policy = DocumentWritePolicy::compile(collection, options.write_check)?;
+        let row_policies = RowWritePolicies::compile(engine, collection)?;
         let crs = engine.crs_context();
         let keys = match targets {
             Targets::Keys(keys) => keys,
@@ -318,8 +330,10 @@ pub(crate) async fn modify<S: StorageEngine>(
                     let Some((_, body)) = current else {
                         continue;
                     };
+                    let before = Value::Object(kv_read_row(&key, &body)?);
+                    policy.admit(&before, &crs)?;
                     (
-                        Value::Object(kv_read_row(&key, &body)?),
+                        before,
                         WriteOp::Delete {
                             ns: Namespace::Kv,
                             key: storage_key,
@@ -327,6 +341,10 @@ pub(crate) async fn modify<S: StorageEngine>(
                     )
                 }
                 Some(updates) => {
+                    let prior = match &current {
+                        Some((_, stored)) => Some(Value::Object(kv_read_row(&key, stored)?)),
+                        None => None,
+                    };
                     let expiry = current.as_ref().map_or(0, |(expiry, _)| *expiry);
                     let body = super::row_merge::merge_field_updates(
                         collection,
@@ -335,8 +353,14 @@ pub(crate) async fn modify<S: StorageEngine>(
                         updates,
                         &crs,
                     )?;
+                    let after = Value::Object(kv_read_row(&key, &body)?);
+                    if let Some(before) = &prior {
+                        policy.admit(before, &crs)?;
+                    }
+                    policy.admit(&after, &crs)?;
+                    row_policies.admit_write(prior.as_ref(), &after, &crs)?;
                     (
-                        Value::Object(kv_read_row(&key, &body)?),
+                        after,
                         WriteOp::Put {
                             ns: Namespace::Kv,
                             key: storage_key,
@@ -345,7 +369,6 @@ pub(crate) async fn modify<S: StorageEngine>(
                     )
                 }
             };
-            policy.admit(&image, &crs)?;
             images.push(image);
             writes.push(write);
         }

@@ -2,7 +2,6 @@
 
 //! Private native document mutations for one collection statement.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use nodedb_types::{Value, result::QueryResult};
@@ -14,16 +13,17 @@ use crate::query::assignments::{resolve_updates, resolve_updates_with_excluded};
 use crate::query::engine::LiteQueryEngine;
 use crate::storage::engine::StorageEngine;
 
-use nodedb_physical::physical_plan::{UpdateValue, ValidTimeChange};
+use nodedb_physical::physical_plan::ValidTimeChange;
 
 use super::super::field_rules::{
     FieldScope, SchemalessFieldRules, apply_field_rules, new_inferred_names,
 };
 use super::super::history_writes::HistoryWrite;
-use super::super::policy::{DocumentWritePolicy, native_public_row};
+use super::super::policy::{DocumentWritePolicy, RowWritePolicies, native_public_row};
 use super::super::returning::prepare_result;
 use super::super::row_valid_time::RowValidTimes;
 use super::materialize::decode_fields;
+use super::native_helpers::{assigned_names, object_fields, refuse_generated_assignments};
 use super::native_identity::{declared_key_identity, declared_primary_key, protect_assigned_key};
 use super::request::{DocumentMutation, DocumentTarget, DocumentWriteOptions};
 use crate::query::txn::block::BlockState;
@@ -33,6 +33,11 @@ use crate::query::txn::block::BlockState;
 /// Inside a transaction block, the block owning `permit` collects the rows,
 /// and its COMMIT publishes them. Otherwise the statement commits its own
 /// rows in one storage batch.
+struct NativePolicies {
+    delete: DocumentWritePolicy,
+    write: RowWritePolicies,
+}
+
 pub(super) async fn execute<S: StorageEngine>(
     engine: &LiteQueryEngine<S>,
     permit: &TextMutationPermit,
@@ -40,7 +45,12 @@ pub(super) async fn execute<S: StorageEngine>(
     mutations: Vec<DocumentMutation>,
     options: DocumentWriteOptions<'_>,
     policy: DocumentWritePolicy,
+    row_policies: RowWritePolicies,
 ) -> Result<QueryResult, LiteError> {
+    let policies = NativePolicies {
+        delete: policy,
+        write: row_policies,
+    };
     let target = NativeTarget::resolve(engine, collection).await?;
     if let Some(block) = engine.txn_blocks.block_for(permit) {
         let mut state = block.state()?;
@@ -66,7 +76,7 @@ pub(super) async fn execute<S: StorageEngine>(
             &target,
             mutations,
             options,
-            policy,
+            policies,
         )
         .await?;
         if !staged.inferred.is_empty() {
@@ -86,7 +96,7 @@ pub(super) async fn execute<S: StorageEngine>(
         &target,
         mutations,
         options,
-        policy,
+        policies,
     )
     .await?;
     if staged.changed {
@@ -144,7 +154,7 @@ async fn stage<S: StorageEngine>(
     target: &NativeTarget<'_>,
     mutations: Vec<DocumentMutation>,
     options: DocumentWriteOptions<'_>,
-    policy: DocumentWritePolicy,
+    policies: NativePolicies,
 ) -> Result<Staged, LiteError> {
     let NativeTarget {
         collection,
@@ -370,7 +380,7 @@ async fn stage<S: StorageEngine>(
                     continue;
                 };
                 let row = native_public_row(&id, &previous, primary_key)?;
-                policy.admit(&row, &crs)?;
+                policies.delete.admit(&row, &crs)?;
                 {
                     let mut native = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
                     history.apply(&mut native, collection, &[(&id, CrdtUnitWrite::Delete)])?;
@@ -429,8 +439,16 @@ async fn stage<S: StorageEngine>(
                 .ok_or_else(|| LiteError::Corrupted {
                     detail: format!("prepared document '{collection}/{id}' has no postimage"),
                 })?;
+        let prior_row = match &previous {
+            Some(prev) => Some(native_public_row(&id, prev, primary_key)?),
+            None => None,
+        };
         let row = native_public_row(&id, &candidate, primary_key)?;
-        policy.admit(&row, &crs)?;
+        if let Some(before) = &prior_row {
+            policies.delete.admit(before, &crs)?;
+        }
+        policies.delete.admit(&row, &crs)?;
+        policies.write.admit_write(prior_row.as_ref(), &row, &crs)?;
         inferred.extend(new_inferred_names(rules, &fields));
         changed_ids.push(id);
         projected.push(row);
@@ -444,51 +462,6 @@ async fn stage<S: StorageEngine>(
         changed: !changed_ids.is_empty(),
         inferred: inferred.into_iter().collect(),
     })
-}
-
-/// The names an assignment list assigns. Empty when `rules` judge no field,
-/// so a collection with no declared column allocates nothing.
-fn assigned_names<'a>(
-    rules: &SchemalessFieldRules,
-    updates: &'a [(String, UpdateValue)],
-) -> Vec<&'a str> {
-    if rules.is_empty() {
-        return Vec::new();
-    }
-    updates.iter().map(|(name, _)| name.as_str()).collect()
-}
-
-/// Refuse a statement that assigns a generated column, whether or not a row
-/// matches it.
-fn refuse_generated_assignments(
-    rules: &SchemalessFieldRules,
-    mutations: &[DocumentMutation],
-) -> Result<(), LiteError> {
-    if !rules.has_generated() {
-        return Ok(());
-    }
-    for mutation in mutations {
-        let updates = match mutation {
-            DocumentMutation::Update { updates, .. } => updates,
-            DocumentMutation::Upsert {
-                on_conflict_updates,
-                ..
-            } => on_conflict_updates,
-            DocumentMutation::Put { .. }
-            | DocumentMutation::Insert { .. }
-            | DocumentMutation::Delete { .. } => continue,
-        };
-        rules.refuse_assigned_generated(updates.iter().map(|(name, _)| name.as_str()))?;
-    }
-    Ok(())
-}
-
-/// The fields of a public row object.
-fn object_fields(row: &Value) -> Option<&HashMap<String, Value>> {
-    match row {
-        Value::Object(fields) => Some(fields),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

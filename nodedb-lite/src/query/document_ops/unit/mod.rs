@@ -6,6 +6,8 @@ mod dispatch;
 mod materialize;
 #[cfg(feature = "sql")]
 mod native;
+#[cfg(feature = "sql")]
+mod native_helpers;
 mod native_identity;
 #[cfg(feature = "sql")]
 mod request;

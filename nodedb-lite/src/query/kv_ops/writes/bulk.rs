@@ -63,14 +63,12 @@ pub(super) async fn kv_batch_put_checked_in_order<S: StorageEngine>(
     ttl_ms: u64,
     rls_write_check: &nodedb_types::RlsWriteCheck,
 ) -> Result<QueryResult, LiteError> {
-    let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+    let explicit_policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
         collection,
         rls_write_check,
     )?;
-    let enforced = !matches!(
-        rls_write_check,
-        nodedb_types::RlsWriteCheck::NoPolicyApplies
-    );
+    let row_policies =
+        crate::query::document_ops::policy::RowWritePolicies::compile(engine, collection)?;
     let crs = engine.crs_context();
     let deadline = if ttl_ms > 0 {
         crate::runtime::now_millis().saturating_add(ttl_ms)
@@ -78,28 +76,39 @@ pub(super) async fn kv_batch_put_checked_in_order<S: StorageEngine>(
         0
     };
     let mut ops: Vec<WriteOp> = Vec::with_capacity(entries.len());
+    let mut staged: std::collections::HashMap<Vec<u8>, nodedb_types::Value> =
+        std::collections::HashMap::with_capacity(entries.len());
     for (k, v) in entries {
         let rkey = kv_key(collection, k);
-        if enforced {
-            if let Some(raw) = engine
+        let prior = match staged.get(&rkey) {
+            Some(prev) => Some(prev.clone()),
+            None => match engine
                 .storage
                 .get(Namespace::Kv, &rkey)
                 .await
                 .map_err(|e| LiteError::Storage {
                     detail: e.to_string(),
-                })?
-                && let Some((existing_deadline, existing_body)) =
-                    super::super::reads::decode_value(&raw)
-                && !super::super::reads::is_expired(existing_deadline)
-            {
-                let existing = nodedb_types::Value::Object(
-                    crate::query::kv_ops::body::kv_read_row(k, existing_body)?,
-                );
-                policy.admit(&existing, &crs)?;
-            }
-            let image = nodedb_types::Value::Object(crate::query::kv_ops::body::kv_read_row(k, v)?);
-            policy.admit(&image, &crs)?;
+                })? {
+                Some(raw) => match super::super::reads::decode_value(&raw) {
+                    Some((existing_deadline, existing_body))
+                        if !super::super::reads::is_expired(existing_deadline) =>
+                    {
+                        Some(nodedb_types::Value::Object(
+                            crate::query::kv_ops::body::kv_read_row(k, existing_body)?,
+                        ))
+                    }
+                    _ => None,
+                },
+                None => None,
+            },
+        };
+        if let Some(before) = &prior {
+            explicit_policy.admit(before, &crs)?;
         }
+        let image = nodedb_types::Value::Object(crate::query::kv_ops::body::kv_read_row(k, v)?);
+        explicit_policy.admit(&image, &crs)?;
+        row_policies.admit_write(prior.as_ref(), &image, &crs)?;
+        staged.insert(rkey.clone(), image);
         ops.push(WriteOp::Put {
             ns: Namespace::Kv,
             key: rkey,
