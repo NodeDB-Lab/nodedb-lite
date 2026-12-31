@@ -61,12 +61,16 @@ impl NodeDbLite<PagedbStorageDefault> {
     ) -> NodeDbResult<Arc<Self>> {
         let path = path.as_ref();
         let policy = config.corruption_policy;
-        let storage = PagedbStorageDefault::open_with_mode(
+        let open_config = crate::storage::pagedb_storage::PagedbOpenConfig {
+            secure_delete: config.secure_delete,
+            buffer_pool_pages: config.buffer_pool_pages,
+        };
+        let storage = PagedbStorageDefault::open_with_mode_config(
             path,
             encryption.clone(),
             policy,
-            config.secure_delete,
             config.open_mode,
+            open_config,
         )
         .await?;
         match Self::open_with_config(storage, config.clone()).await {
@@ -82,12 +86,9 @@ impl NodeDbLite<PagedbStorageDefault> {
                     "post-open corruption detected after storage opened cleanly — the caller \
                      opted into discarding the store, renaming it aside and retrying once"
                 );
-                let storage = PagedbStorageDefault::discard_and_recreate(
-                    path,
-                    &encryption,
-                    config.secure_delete,
-                )
-                .await?;
+                let storage =
+                    PagedbStorageDefault::discard_and_recreate(path, &encryption, open_config)
+                        .await?;
                 Self::open_with_config(storage, config).await
             }
             Err(e) => Err(e),

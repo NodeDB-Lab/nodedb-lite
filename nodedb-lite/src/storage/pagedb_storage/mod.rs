@@ -20,4 +20,4 @@ pub(crate) use keys::prefix_key;
 pub use types::PagedbStorageDefault;
 #[cfg(target_arch = "wasm32")]
 pub use types::PagedbStorageOpfs;
-pub use types::{PagedbStorage, PagedbStorageMem};
+pub use types::{PagedbOpenConfig, PagedbStorage, PagedbStorageMem};

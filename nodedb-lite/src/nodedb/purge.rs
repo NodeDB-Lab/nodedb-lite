@@ -203,8 +203,13 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     async fn unencrypted_store(path: &std::path::Path) -> crate::PagedbStorageDefault {
         let vfs = pagedb::vfs::open_default(path).unwrap();
-        let options = crate::storage::pagedb_storage::types::lite_open_options(true)
-            .with_cipher(pagedb::CipherId::PlaintextMac);
+        let options = crate::storage::pagedb_storage::types::lite_open_options(
+            crate::storage::pagedb_storage::PagedbOpenConfig {
+                secure_delete: true,
+                ..crate::storage::pagedb_storage::PagedbOpenConfig::default()
+            },
+        )
+        .with_cipher(pagedb::CipherId::PlaintextMac);
         let db = pagedb::Db::open(
             vfs,
             [0u8; 32],

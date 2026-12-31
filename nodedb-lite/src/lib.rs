@@ -146,6 +146,6 @@ pub use storage::engine::{StorageEngine, WriteOp};
 pub use storage::pagedb_storage::PagedbStorageDefault;
 #[cfg(target_arch = "wasm32")]
 pub use storage::pagedb_storage::PagedbStorageOpfs;
-pub use storage::pagedb_storage::{PagedbStorage, PagedbStorageMem};
+pub use storage::pagedb_storage::{PagedbOpenConfig, PagedbStorage, PagedbStorageMem};
 pub use storage::pinned_read::SnapshotCut;
 pub use storage::snapshot::SnapshotLimits;
