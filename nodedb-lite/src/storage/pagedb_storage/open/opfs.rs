@@ -7,7 +7,7 @@ use pagedb::{Db, PagedbError, RealmId};
 use crate::config::OpenMode;
 use crate::error::LiteError;
 use crate::storage::encryption::{Encryption, SaltSource};
-use crate::storage::pagedb_storage::types::{PagedbStorage, lite_open_options};
+use crate::storage::pagedb_storage::types::{PagedbOpenConfig, PagedbStorage, lite_open_options};
 
 /// Validate an OPFS database name before it is used as the VFS root directory.
 ///
@@ -116,6 +116,27 @@ impl PagedbStorage<pagedb::vfs::opfs::OpfsVfs> {
         secure_delete: bool,
         mode: OpenMode,
     ) -> Result<Self, LiteError> {
+        Self::open_opfs_with_mode_config(
+            db_name,
+            worker_url,
+            encryption,
+            mode,
+            PagedbOpenConfig {
+                secure_delete,
+                ..PagedbOpenConfig::default()
+            },
+        )
+        .await
+    }
+
+    /// Open the OPFS database `db_name` as `mode` says with explicit [`PagedbOpenConfig`].
+    pub async fn open_opfs_with_mode_config(
+        db_name: &str,
+        worker_url: &str,
+        encryption: Encryption,
+        mode: OpenMode,
+        open_config: PagedbOpenConfig,
+    ) -> Result<Self, LiteError> {
         validate_opfs_db_name(db_name)?;
 
         let realm = RealmId::new([0u8; 16]);
@@ -145,7 +166,7 @@ impl PagedbStorage<pagedb::vfs::opfs::OpfsVfs> {
             crate::storage::encryption::resolve_kek_opfs(&encryption, &vfs.clone(), salt_source)
                 .await?;
 
-        let options = lite_open_options(secure_delete).with_create_if_missing(mode.creates());
+        let options = lite_open_options(open_config).with_create_if_missing(mode.creates());
         let opened = if mode.writes() {
             Db::open(vfs, *kek, 4096, realm, options).await
         } else {

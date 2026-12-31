@@ -4,7 +4,7 @@ use pagedb::{Db, RealmId, vfs::memory::MemVfs};
 
 use super::*;
 use crate::storage::engine::{StorageEngine, WriteOp};
-use crate::storage::pagedb_storage::types::lite_open_options;
+use crate::storage::pagedb_storage::types::{PagedbOpenConfig, lite_open_options};
 
 async fn open(vfs: MemVfs) -> PagedbStorage<MemVfs> {
     let db = Db::open(
@@ -12,7 +12,7 @@ async fn open(vfs: MemVfs) -> PagedbStorage<MemVfs> {
         [0; 32],
         4096,
         RealmId::new([0; 16]),
-        lite_open_options(false),
+        lite_open_options(PagedbOpenConfig::default()),
     )
     .await
     .unwrap();

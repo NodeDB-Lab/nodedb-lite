@@ -245,7 +245,9 @@ mod tests {
     }
 
     async fn tight_store() -> PagedbStorage<MemVfs> {
-        let options = lite_open_options(false).with_reader_stall_threshold_pages(1);
+        let options =
+            lite_open_options(crate::storage::pagedb_storage::PagedbOpenConfig::default())
+                .with_reader_stall_threshold_pages(1);
         let db = Db::open(MemVfs::new(), [0; 32], 4096, RealmId::new([0; 16]), options)
             .await
             .unwrap();

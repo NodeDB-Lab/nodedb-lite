@@ -25,16 +25,38 @@ pub type PagedbStorageMem = PagedbStorage<MemVfs>;
 #[cfg(target_arch = "wasm32")]
 pub type PagedbStorageOpfs = PagedbStorage<pagedb::vfs::opfs::OpfsVfs>;
 
+/// Open-time configuration passed to pagedb when opening a store.
+///
+/// Both fields are read once when pagedb opens the database; pagedb cannot
+/// resize its buffer pool or change `secure_delete` after open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagedbOpenConfig {
+    /// Overwrite freed storage so deleted values do not remain in store files.
+    pub secure_delete: bool,
+    /// Number of pages held in pagedb's in-memory buffer pool. Must be >= 1.
+    pub buffer_pool_pages: usize,
+}
+
+impl Default for PagedbOpenConfig {
+    fn default() -> Self {
+        Self {
+            secure_delete: false,
+            buffer_pool_pages: 1_024,
+        }
+    }
+}
+
 /// Build the `OpenOptions` used for all `PagedbStorage` instances.
 ///
 /// `RetainPolicy::Disabled` is selected because Lite does not need
 /// point-in-time reads; skipping commit-history tracking shaves latency
 /// from every `WriteTxn::commit`. No retained history then holds a freed
 /// page, so `secure_delete` wipes it once no reader holds it.
-pub(crate) fn lite_open_options(secure_delete: bool) -> OpenOptions {
+pub(crate) fn lite_open_options(cfg: PagedbOpenConfig) -> OpenOptions {
     OpenOptions::default()
         .with_commit_history_retain(RetainPolicy::Disabled)
-        .with_secure_delete(secure_delete)
+        .with_secure_delete(cfg.secure_delete)
+        .with_buffer_pool_pages(cfg.buffer_pool_pages)
 }
 
 /// pagedb-backed KV storage.

@@ -12,7 +12,7 @@ use crate::error::LiteError;
 use crate::storage::corruption::CorruptionPolicy;
 use crate::storage::encryption::{Encryption, SaltSource};
 use crate::storage::pagedb_storage::errors::is_corruption;
-use crate::storage::pagedb_storage::types::{PagedbStorage, lite_open_options};
+use crate::storage::pagedb_storage::types::{PagedbOpenConfig, PagedbStorage, lite_open_options};
 
 impl PagedbStorage<DefaultVfs> {
     /// Open or create a database at `path` using the platform-native async VFS.
@@ -62,7 +62,27 @@ impl PagedbStorage<DefaultVfs> {
         policy: CorruptionPolicy,
         secure_delete: bool,
     ) -> Result<Self, LiteError> {
-        Self::open_with_mode(path, encryption, policy, secure_delete, OpenMode::Create).await
+        Self::open_with_mode_config(
+            path,
+            encryption,
+            policy,
+            OpenMode::Create,
+            PagedbOpenConfig {
+                secure_delete,
+                ..PagedbOpenConfig::default()
+            },
+        )
+        .await
+    }
+
+    /// Open or create the store at `path` with explicit [`PagedbOpenConfig`].
+    pub async fn open_with_config(
+        path: impl AsRef<Path>,
+        encryption: Encryption,
+        policy: CorruptionPolicy,
+        open_config: PagedbOpenConfig,
+    ) -> Result<Self, LiteError> {
+        Self::open_with_mode_config(path, encryption, policy, OpenMode::Create, open_config).await
     }
 
     /// Open the store at `path` for reads only.
@@ -104,6 +124,27 @@ impl PagedbStorage<DefaultVfs> {
         secure_delete: bool,
         mode: OpenMode,
     ) -> Result<Self, LiteError> {
+        Self::open_with_mode_config(
+            path,
+            encryption,
+            policy,
+            mode,
+            PagedbOpenConfig {
+                secure_delete,
+                ..PagedbOpenConfig::default()
+            },
+        )
+        .await
+    }
+
+    /// Open the store at `path` as `mode` says with explicit [`PagedbOpenConfig`].
+    pub async fn open_with_mode_config(
+        path: impl AsRef<Path>,
+        encryption: Encryption,
+        policy: CorruptionPolicy,
+        mode: OpenMode,
+        open_config: PagedbOpenConfig,
+    ) -> Result<Self, LiteError> {
         let path = path.as_ref();
         let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
         let salt_source = if mode.creates() {
@@ -125,7 +166,7 @@ impl PagedbStorage<DefaultVfs> {
             )?,
         );
         let realm = RealmId::new([0u8; 16]);
-        let options = lite_open_options(secure_delete).with_create_if_missing(mode.creates());
+        let options = lite_open_options(open_config).with_create_if_missing(mode.creates());
 
         let opened = if mode.writes() {
             Db::open(vfs, *kek, 4096, realm, options).await
@@ -151,7 +192,7 @@ impl PagedbStorage<DefaultVfs> {
                     "pagedb open detected corruption — the caller opted into discarding the \
                      store (rename aside, recreate fresh). The new database is empty."
                 );
-                Self::discard_and_recreate(path, &encryption, secure_delete).await
+                Self::discard_and_recreate(path, &encryption, open_config).await
             }
             Err(e) => Err(LiteError::from(e)),
         }
@@ -170,7 +211,7 @@ impl PagedbStorage<DefaultVfs> {
     pub(crate) async fn discard_and_recreate(
         path: &Path,
         encryption: &Encryption,
-        secure_delete: bool,
+        open_config: PagedbOpenConfig,
     ) -> Result<Self, LiteError> {
         let kek = crate::storage::encryption::resolve_kek_native(
             encryption,
@@ -203,7 +244,7 @@ impl PagedbStorage<DefaultVfs> {
         }
 
         let vfs = pagedb::vfs::open_default(path).map_err(LiteError::from)?;
-        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options(secure_delete))
+        let db = Db::open(vfs, *kek, 4096, realm, lite_open_options(open_config))
             .await
             .map_err(|e2| LiteError::Storage {
                 detail: format!(

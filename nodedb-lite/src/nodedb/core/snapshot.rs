@@ -45,11 +45,15 @@ impl NodeDbLite<PagedbStorageDefault> {
     ) -> NodeDbResult<Arc<Self>> {
         config.corruption_policy = crate::storage::corruption::CorruptionPolicy::FailClosed;
         let destination = destination.as_ref();
+        let open_config = crate::storage::pagedb_storage::PagedbOpenConfig {
+            secure_delete: config.secure_delete,
+            buffer_pool_pages: config.buffer_pool_pages,
+        };
         let storage = PagedbStorageDefault::restore_snapshot(
             source.as_ref(),
             destination,
             encryption,
-            config.secure_delete,
+            open_config,
         )
         .await
         .map_err(NodeDbError::from)?;

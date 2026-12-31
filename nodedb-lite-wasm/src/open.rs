@@ -295,12 +295,15 @@ async fn open_opfs_as(
     } else {
         Encryption::passphrase(passphrase)
     };
-    let storage = PagedbStorageOpfs::open_opfs_with_mode(
+    let storage = PagedbStorageOpfs::open_opfs_with_mode_config(
         filename,
         worker_url,
         enc,
-        config.secure_delete,
         config.open_mode,
+        nodedb_lite::PagedbOpenConfig {
+            secure_delete: config.secure_delete,
+            buffer_pool_pages: config.buffer_pool_pages,
+        },
     )
     .await
     .map_err(|e| JsError::new(&e.to_string()))?;

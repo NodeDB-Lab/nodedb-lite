@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::error::LiteError;
 use crate::storage::encryption::Encryption;
 use crate::storage::pagedb_storage::PagedbStorageDefault;
-use crate::storage::pagedb_storage::types::lite_open_options;
+use crate::storage::pagedb_storage::types::{PagedbOpenConfig, lite_open_options};
 
 use super::metadata::SnapshotDescriptor;
 use super::ownership::OwnedDirectory;
@@ -21,7 +21,7 @@ impl PagedbStorageDefault {
         source: &Path,
         destination: &Path,
         encryption: Encryption,
-        secure_delete: bool,
+        open_config: PagedbOpenConfig,
     ) -> Result<Self, LiteError> {
         let descriptor = SnapshotDescriptor::read(source)?;
         let source_key = descriptor.source_key(&encryption)?;
@@ -30,7 +30,7 @@ impl PagedbStorageDefault {
             let restored = Db::<TokioVfs>::restore_from(
                 source,
                 destination,
-                lite_open_options(secure_delete),
+                lite_open_options(open_config),
                 *source_key,
             )
             .await
@@ -56,11 +56,11 @@ impl PagedbStorageDefault {
                 .map_err(LiteError::from)?;
             ownership.preserve();
             drop(writer);
-            Self::open_configured(
+            Self::open_with_config(
                 destination,
                 encryption,
                 crate::storage::corruption::CorruptionPolicy::FailClosed,
-                secure_delete,
+                open_config,
             )
             .await
             .map_err(|error| LiteError::Storage {
