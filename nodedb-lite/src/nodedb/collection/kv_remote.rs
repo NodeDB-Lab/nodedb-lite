@@ -50,7 +50,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         delete: bool,
     ) -> NodeDbResult<()> {
         let rkey = kv_key(collection, key.as_bytes());
-        let entry = if delete {
+        let body_opt = if delete {
             None
         } else {
             let body = crate::query::kv_ops::body::kv_body_from_row(key, row).map_err(|e| {
@@ -59,7 +59,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     format!("KV row push for '{collection}': {e}"),
                 )
             })?;
-            Some(encode_value(0, &body))
+            Some(body)
         };
 
         self.fts_state
@@ -70,6 +70,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await
             .map_err(NodeDbError::from)?;
         self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
+        #[cfg(feature = "sql")]
+        match &body_opt {
+            Some(body) => self.admit_kv_put(collection, key, body).await?,
+            None => self.admit_kv_delete(collection, key).await?,
+        }
+        let entry = body_opt.map(|body| encode_value(0, &body));
         let write = match entry {
             Some(value) => WriteOp::Put {
                 ns: Namespace::Kv,
@@ -105,6 +111,87 @@ impl<S: StorageEngine> NodeDbLite<S> {
             }
             .into())
         }
+    }
+
+    /// Enforce `RlsOp::Update` on both existing and incoming KV rows when
+    /// overwriting an existing key, or `RlsOp::Insert` for new keys.
+    #[cfg(feature = "sql")]
+    pub(super) async fn admit_kv_put(
+        &self,
+        collection: &str,
+        key: &str,
+        incoming: &[u8],
+    ) -> NodeDbResult<()> {
+        let update_check = self
+            .query_engine
+            .rls_write_check(collection, crate::auth::RlsOp::Update)
+            .map_err(NodeDbError::from)?;
+        let insert_check = self
+            .query_engine
+            .rls_write_check(collection, crate::auth::RlsOp::Insert)
+            .map_err(NodeDbError::from)?;
+        if matches!(update_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
+            && matches!(insert_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
+        {
+            return Ok(());
+        }
+        let existing = self.kv_live_entry(collection, key).await?.0;
+        let crs = self.query_engine.crs_context();
+        let after = nodedb_types::Value::Object(
+            crate::query::kv_ops::body::kv_read_row(key.as_bytes(), incoming)
+                .map_err(NodeDbError::from)?,
+        );
+        match existing {
+            Some(prior_bytes) => {
+                let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+                    collection,
+                    &update_check,
+                )
+                .map_err(NodeDbError::from)?;
+                let before = nodedb_types::Value::Object(
+                    crate::query::kv_ops::body::kv_read_row(key.as_bytes(), &prior_bytes)
+                        .map_err(NodeDbError::from)?,
+                );
+                policy.admit(&before, &crs).map_err(NodeDbError::from)?;
+                policy.admit(&after, &crs).map_err(NodeDbError::from)?;
+            }
+            None => {
+                let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+                    collection,
+                    &insert_check,
+                )
+                .map_err(NodeDbError::from)?;
+                policy.admit(&after, &crs).map_err(NodeDbError::from)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce `RlsOp::Delete` on an existing live KV row before deleting it.
+    #[cfg(feature = "sql")]
+    pub(super) async fn admit_kv_delete(&self, collection: &str, key: &str) -> NodeDbResult<()> {
+        let delete_check = self
+            .query_engine
+            .rls_write_check(collection, crate::auth::RlsOp::Delete)
+            .map_err(NodeDbError::from)?;
+        if matches!(delete_check, nodedb_types::RlsWriteCheck::NoPolicyApplies) {
+            return Ok(());
+        }
+        if let Some(prior_bytes) = self.kv_live_entry(collection, key).await?.0 {
+            let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+                collection,
+                &delete_check,
+            )
+            .map_err(NodeDbError::from)?;
+            let before = nodedb_types::Value::Object(
+                crate::query::kv_ops::body::kv_read_row(key.as_bytes(), &prior_bytes)
+                    .map_err(NodeDbError::from)?,
+            );
+            policy
+                .admit(&before, &self.query_engine.crs_context())
+                .map_err(NodeDbError::from)?;
+        }
+        Ok(())
     }
 }
 
@@ -236,5 +323,79 @@ mod tests {
             .expect("apply row");
 
         assert!(db.pending_crdt_deltas().expect("pending").is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_kv_put_and_delete_enforce_rls_case1_and_case2() {
+        use crate::auth::{AuthContext, RlsOp, RlsPolicy};
+        use nodedb_types::Value;
+        use std::collections::HashMap;
+
+        let auth_for = |sub: &str, org_id: &str| AuthContext {
+            sub: Some(sub.into()),
+            org_id: Some(org_id.into()),
+            roles: Vec::new(),
+            permissions: Vec::new(),
+            act: None,
+            impersonated_by: None,
+            custom: HashMap::new(),
+        };
+        let encode = |org_id: &str| {
+            nodedb_types::value_to_msgpack(&Value::Object(HashMap::from([(
+                "org_id".to_string(),
+                Value::String(org_id.into()),
+            )])))
+            .expect("msgpack")
+        };
+
+        let db = open_db_with_kv("cfg").await;
+        db.query_engine.rls_policies.add(RlsPolicy::for_ops(
+            "kv_ins",
+            "cfg",
+            vec![RlsOp::Insert],
+            None,
+            Some("org_id = $auth.org_id".into()),
+        ));
+        db.query_engine.rls_policies.add(RlsPolicy::for_ops(
+            "kv_upd",
+            "cfg",
+            vec![RlsOp::Update],
+            Some("org_id = $auth.org_id AND $auth.id = 'editor'".into()),
+            Some("org_id = $auth.org_id AND $auth.id = 'editor'".into()),
+        ));
+        db.query_engine.rls_policies.add(RlsPolicy::for_ops(
+            "kv_del",
+            "cfg",
+            vec![RlsOp::Delete],
+            Some("org_id = $auth.org_id".into()),
+            None,
+        ));
+
+        // Seed key owned by org-b.
+        db.set_auth_context(auth_for("inserter", "org-b"));
+        db.kv_put("cfg", "k1", &encode("org-b"))
+            .await
+            .expect("org-b insert");
+
+        // Case 1: org-a cannot overwrite or delete org-b's key.
+        db.set_auth_context(auth_for("editor", "org-a"));
+        assert!(db.kv_put("cfg", "k1", &encode("org-a")).await.is_err());
+        assert!(db.kv_delete("cfg", "k1").await.is_err());
+
+        // Case 2: org-b inserter (passes INSERT, fails UPDATE) cannot overwrite existing key.
+        db.set_auth_context(auth_for("inserter", "org-b"));
+        assert!(db.kv_put("cfg", "k1", &encode("org-b")).await.is_err());
+
+        // Stored row remains owned by org-b after all denied writes.
+        let stored = db.kv_get("cfg", "k1").await.expect("get").expect("stays");
+        let row = crate::query::kv_ops::body::kv_read_row(b"k1", &stored).expect("decode");
+        assert_eq!(row.get("org_id"), Some(&Value::String("org-b".into())));
+
+        // Control: org-b editor can update and org-b can delete its own key.
+        db.set_auth_context(auth_for("editor", "org-b"));
+        db.kv_put("cfg", "k1", &encode("org-b"))
+            .await
+            .expect("org-b editor update");
+        assert!(db.kv_delete("cfg", "k1").await.expect("org-b delete"));
     }
 }
