@@ -71,6 +71,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         #[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
         if self.kv_outbound.is_some() {
             self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
+            self.admit_kv_put(collection, key, value).await?;
             return self
                 .kv_source_commit(
                     vec![WriteOp::Put {
@@ -86,6 +87,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         #[cfg(feature = "sql")]
         if self.kv_local.is_indexed(collection) {
             self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
+            self.admit_kv_put(collection, key, value).await?;
             return self
                 .kv_source_commit(
                     vec![WriteOp::Put {
@@ -98,6 +100,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 )
                 .await;
         }
+        #[cfg(feature = "sql")]
+        self.admit_kv_put(collection, key, value).await?;
         self.kv_buffer_put(collection, key, value, deadline_ms, order)
             .await
     }
@@ -338,6 +342,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         #[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
         if self.kv_outbound.is_some() {
             self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
+            self.admit_kv_delete(collection, key).await?;
             self.kv_source_commit(
                 vec![WriteOp::Delete {
                     ns: Namespace::Kv,
@@ -349,6 +354,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
             .await?;
             return Ok(existed);
         }
+        #[cfg(feature = "sql")]
+        self.admit_kv_delete(collection, key).await?;
         let _source =
             crate::query::kv_ops::source::write_gate(&self.kv_local, &self.fts_state.commits)
                 .await
