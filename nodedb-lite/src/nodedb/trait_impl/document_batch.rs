@@ -95,6 +95,8 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
             let mut declared_pks: HashMap<&str, Option<String>> = HashMap::new();
             let mut cas_versions: HashMap<(&str, String), u64> = HashMap::new();
+            let mut staged_docs: HashMap<(&str, String), HashMap<String, nodedb_types::Value>> =
+                HashMap::new();
             let mut doc_ids = Vec::with_capacity(items.len());
             let mut prepared = Vec::with_capacity(items.len());
             let mut inferred_by_collection: std::collections::BTreeMap<
@@ -141,6 +143,33 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     .query_engine
                     .prepare_document(item.doc_collection, owned)
                     .await?;
+                let pk_col = declared_pk.unwrap_or("id");
+                if let Some(prev_in_batch) = staged_docs.get(&(item.doc_collection, doc_id.clone()))
+                {
+                    let update_check = self
+                        .query_engine
+                        .rls_write_check(item.doc_collection, crate::auth::RlsOp::Update)?;
+                    let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
+                        item.doc_collection,
+                        &update_check,
+                    )?;
+                    let crs = self.query_engine.crs_context();
+                    let mut incoming_row = fields.fields().clone();
+                    incoming_row
+                        .entry(pk_col.to_owned())
+                        .or_insert_with(|| nodedb_types::Value::String(doc_id.clone()));
+                    policy.admit(&nodedb_types::Value::Object(prev_in_batch.clone()), &crs)?;
+                    policy.admit(&nodedb_types::Value::Object(incoming_row.clone()), &crs)?;
+                    staged_docs.insert((item.doc_collection, doc_id.clone()), incoming_row);
+                } else {
+                    self.admit_document_put(item.doc_collection, &doc_id, fields.fields())
+                        .await?;
+                    let mut incoming_row = fields.fields().clone();
+                    incoming_row
+                        .entry(pk_col.to_owned())
+                        .or_insert_with(|| nodedb_types::Value::String(doc_id.clone()));
+                    staged_docs.insert((item.doc_collection, doc_id.clone()), incoming_row);
+                }
                 if !inferred.is_empty() {
                     inferred_by_collection
                         .entry(item.doc_collection)
@@ -283,4 +312,115 @@ impl<S: StorageEngine> NodeDbLite<S> {
 /// The item's embedding, or `None` when it has none or it is empty.
 fn nonempty_embedding<'a>(item: &BatchItem<'a>) -> Option<&'a [f32]> {
     item.embedding.filter(|e| !e.is_empty())
+}
+
+#[cfg(all(test, feature = "sql"))]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthContext, RlsOp, RlsPolicy};
+    use crate::storage::pagedb_storage::PagedbStorageMem;
+    use nodedb_client::NodeDb;
+    use nodedb_types::Value;
+
+    fn auth_for(sub: &str, org_id: &str) -> AuthContext {
+        AuthContext {
+            sub: Some(sub.into()),
+            org_id: Some(org_id.into()),
+            roles: Vec::new(),
+            permissions: Vec::new(),
+            act: None,
+            impersonated_by: None,
+            custom: HashMap::new(),
+        }
+    }
+
+    fn doc(id: &str, org_id: &str) -> Document {
+        let mut d = Document::new(id);
+        d.set("org_id", Value::String(org_id.into()));
+        d
+    }
+
+    #[tokio::test]
+    async fn batch_put_enforces_rls_case1_and_case2() {
+        let storage = PagedbStorageMem::open_in_memory().await.expect("storage");
+        let db = NodeDbLite::open(storage).await.expect("open");
+        db.execute_sql("CREATE COLLECTION docs", &[])
+            .await
+            .expect("create");
+        db.query_engine.rls_policies.add(RlsPolicy::for_ops(
+            "docs_ins",
+            "docs",
+            vec![RlsOp::Insert],
+            None,
+            Some("org_id = $auth.org_id".into()),
+        ));
+        db.query_engine.rls_policies.add(RlsPolicy::for_ops(
+            "docs_upd",
+            "docs",
+            vec![RlsOp::Update],
+            Some("org_id = $auth.org_id AND $auth.id = 'editor'".into()),
+            Some("org_id = $auth.org_id AND $auth.id = 'editor'".into()),
+        ));
+
+        // Seed doc owned by org-b.
+        db.set_auth_context(auth_for("inserter", "org-b"));
+        db.document_put_with_vector_batch_impl(&[BatchItem {
+            doc_collection: "docs",
+            vector_collection: "docs",
+            id: "d1",
+            doc: doc("d1", "org-b"),
+            embedding: None,
+        }])
+        .await
+        .expect("org-b insert");
+
+        // Case 1: org-a cannot overwrite org-b's row via batch put even as editor.
+        db.set_auth_context(auth_for("editor", "org-a"));
+        assert!(
+            db.document_put_with_vector_batch_impl(&[BatchItem {
+                doc_collection: "docs",
+                vector_collection: "docs",
+                id: "d1",
+                doc: doc("d1", "org-a"),
+                embedding: None,
+            }])
+            .await
+            .is_err()
+        );
+
+        // Case 2: org-b inserter (passes INSERT, fails UPDATE) cannot overwrite existing org-b row.
+        db.set_auth_context(auth_for("inserter", "org-b"));
+        assert!(
+            db.document_put_with_vector_batch_impl(&[BatchItem {
+                doc_collection: "docs",
+                vector_collection: "docs",
+                id: "d1",
+                doc: doc("d1", "org-b"),
+                embedding: None,
+            }])
+            .await
+            .is_err()
+        );
+
+        // Stored document remains owned by org-b after all denied writes.
+        db.set_auth_context(auth_for("editor", "org-b"));
+        let stayed = db
+            .document_get("docs", "d1")
+            .await
+            .expect("get")
+            .expect("stays");
+        assert_eq!(stayed.get("org_id"), Some(&Value::String("org-b".into())));
+
+        // Control: org-b editor can update existing org-b row.
+        db.set_auth_context(auth_for("editor", "org-b"));
+        db.document_put_with_vector_batch_impl(&[BatchItem {
+            doc_collection: "docs",
+            vector_collection: "docs",
+            id: "d1",
+            doc: doc("d1", "org-b"),
+            embedding: None,
+        }])
+        .await
+        .expect("org-b editor update");
+    }
 }

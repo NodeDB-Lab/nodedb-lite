@@ -123,13 +123,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     collection,
                     &write_check,
                 )?;
-                if !matches!(write_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
-                    && let Some(existing) = self.read_existing_doc_fields(collection, id).await?
-                {
-                    policy.admit(
-                        &nodedb_types::Value::Object(existing),
-                        &self.query_engine.crs_context(),
-                    )?;
+                if !matches!(write_check, nodedb_types::RlsWriteCheck::NoPolicyApplies) {
+                    let pk = crate::query::document_ops::unit::declared_primary_key_of(
+                        &*self.storage,
+                        collection,
+                    )
+                    .await?;
+                    if let Some(existing) = self
+                        .read_existing_doc_fields(collection, id, pk.as_deref().unwrap_or("id"))
+                        .await?
+                    {
+                        policy.admit(
+                            &nodedb_types::Value::Object(existing),
+                            &self.query_engine.crs_context(),
+                        )?;
+                    }
                 }
                 // The vector lease comes first, as every vector source takes it.
                 let mut vectors = PreparedVectorGroup::begin(&self.vector_state).await;
@@ -362,11 +370,12 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
     }
 
-    /// Read the current stored fields of `id` (with `id` populated), if present.
+    /// Read the current stored fields of `id` (with `pk_col` populated), if present.
     async fn read_existing_doc_fields(
         &self,
         collection: &str,
         id: &str,
+        pk_col: &str,
     ) -> Result<
         Option<std::collections::HashMap<String, nodedb_types::Value>>,
         crate::error::LiteError,
@@ -385,7 +394,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         Ok(doc.map(|doc| {
             let mut fields = doc.fields;
             fields
-                .entry("id".to_owned())
+                .entry(pk_col.to_owned())
                 .or_insert_with(|| nodedb_types::Value::String(doc.id));
             fields
         }))
@@ -400,26 +409,30 @@ impl<S: StorageEngine> NodeDbLite<S> {
         doc_id: &str,
         incoming: &std::collections::HashMap<String, nodedb_types::Value>,
     ) -> Result<(), crate::error::LiteError> {
-        let mut incoming_row = incoming.clone();
-        incoming_row
-            .entry("id".to_owned())
-            .or_insert_with(|| nodedb_types::Value::String(doc_id.to_owned()));
-        let crs = self.query_engine.crs_context();
-        let incoming_val = nodedb_types::Value::Object(incoming_row);
-
         let update_check = self
             .query_engine
             .rls_write_check(collection, crate::auth::RlsOp::Update)?;
         let insert_check = self
             .query_engine
             .rls_write_check(collection, crate::auth::RlsOp::Insert)?;
-        let existing = if !matches!(update_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
-            || !matches!(insert_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
+        if matches!(update_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
+            && matches!(insert_check, nodedb_types::RlsWriteCheck::NoPolicyApplies)
         {
-            self.read_existing_doc_fields(collection, doc_id).await?
-        } else {
-            None
-        };
+            return Ok(());
+        }
+        let declared_pk =
+            crate::query::document_ops::unit::declared_primary_key_of(&*self.storage, collection)
+                .await?;
+        let pk_col = declared_pk.as_deref().unwrap_or("id");
+        let mut incoming_row = incoming.clone();
+        incoming_row
+            .entry(pk_col.to_owned())
+            .or_insert_with(|| nodedb_types::Value::String(doc_id.to_owned()));
+        let crs = self.query_engine.crs_context();
+        let incoming_val = nodedb_types::Value::Object(incoming_row);
+        let existing = self
+            .read_existing_doc_fields(collection, doc_id, pk_col)
+            .await?;
         match existing {
             Some(old_fields) => {
                 let policy = crate::query::document_ops::policy::DocumentWritePolicy::compile(
