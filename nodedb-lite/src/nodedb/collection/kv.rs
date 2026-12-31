@@ -107,7 +107,29 @@ impl<S: StorageEngine> NodeDbLite<S> {
     }
 
     /// Refuse a KV write while the global or KV memory budget is at Emergency pressure.
+    ///
+    /// If `EngineId::Kv` is at Emergency pressure because of evictable read-cache
+    /// entries, evict LRU cache entries below 80% of the KV budget first. Only
+    /// un-evictable KV memory (the write buffer) or global Emergency pressure
+    /// rejects the write.
     pub(super) fn kv_check_pressure(&self) -> NodeDbResult<()> {
+        self.sync_kv_memory_charge();
+        if self.governor.engine_pressure(nodedb_mem::EngineId::Kv)
+            == nodedb_mem::PressureLevel::Emergency
+        {
+            let budget = self.kv_local.kv_budget_bytes();
+            let target = budget.saturating_mul(80) / 100;
+            let write_buf_bytes = self.kv_local.write_buf_bytes();
+            let cache_target = target.saturating_sub(write_buf_bytes);
+            let freed = self
+                .kv_local
+                .cache
+                .lock_or_recover()
+                .evict_to_bytes(cache_target);
+            if freed > 0 {
+                self.sync_kv_memory_charge();
+            }
+        }
         self.check_pressure(&[nodedb_mem::EngineId::Kv], "KV write")
     }
 
@@ -131,12 +153,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // Scope all mutex work so no guard is live at the await point.
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
-            std::sync::Arc::make_mut(&mut buf.overlay).insert(rkey.clone(), Some(encoded.clone()));
-            buf.ops.push(WriteOp::Put {
-                ns: Namespace::Kv,
-                key: rkey.clone(),
-                value: encoded,
-            });
+            buf.record_put(rkey.clone(), encoded);
             buf.ops.len() >= KV_FLUSH_THRESHOLD
         };
 
@@ -144,6 +161,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         {
             self.kv_local.cache.lock_or_recover().pop(&rkey);
         }
+        self.sync_kv_memory_charge();
 
         self.fts_state.commits.snapshots.bump_source_seq();
         drop(_source);
@@ -251,7 +269,18 @@ impl<S: StorageEngine> NodeDbLite<S> {
                             // A snapshot read leaves the cache alone: it holds the latest commit.
                             // Guard scoped to block; no await follows inside this branch.
                             if pin.is_none() {
-                                self.kv_local.cache.lock_or_recover().put(rkey, raw);
+                                let byte_limit = self
+                                    .kv_local
+                                    .cache_byte_limit()
+                                    .saturating_sub(self.kv_local.write_buf_bytes());
+                                let inserted = self
+                                    .kv_local
+                                    .cache
+                                    .lock_or_recover()
+                                    .put_bounded(rkey, raw, byte_limit);
+                                if inserted {
+                                    self.sync_kv_memory_charge();
+                                }
                             }
                             Ok(Some(result))
                         }
@@ -298,17 +327,14 @@ impl<S: StorageEngine> NodeDbLite<S> {
         }
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
-            std::sync::Arc::make_mut(&mut buf.overlay).insert(rkey.clone(), None);
-            buf.ops.push(WriteOp::Delete {
-                ns: Namespace::Kv,
-                key: rkey.clone(),
-            });
+            buf.record_delete(rkey.clone());
             buf.ops.len() >= KV_FLUSH_THRESHOLD
         };
         // Evict the expired entry so future reads don't serve stale data.
         {
             self.kv_local.cache.lock_or_recover().pop(&rkey);
         }
+        self.sync_kv_memory_charge();
         drop(_source);
         if should_flush {
             self.kv_flush_ordered(order).await?;
@@ -363,11 +389,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
         let should_flush = {
             let mut buf = self.kv_local.write_buf.lock_or_recover();
-            std::sync::Arc::make_mut(&mut buf.overlay).insert(rkey.clone(), None);
-            buf.ops.push(WriteOp::Delete {
-                ns: Namespace::Kv,
-                key: rkey.clone(),
-            });
+            buf.record_delete(rkey.clone());
             buf.ops.len() >= KV_FLUSH_THRESHOLD
         };
 
@@ -375,6 +397,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
         {
             self.kv_local.cache.lock_or_recover().pop(&rkey);
         }
+        self.sync_kv_memory_charge();
 
         self.fts_state.commits.snapshots.bump_source_seq();
         drop(_source);
@@ -404,9 +427,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
     ) -> NodeDbResult<usize> {
         #[cfg(feature = "sql")]
         {
-            crate::query::kv_ops::source::flush_engine(&self.query_engine, order)
+            let flushed = crate::query::kv_ops::source::flush_engine(&self.query_engine, order)
                 .await
-                .map_err(NodeDbError::from)
+                .map_err(NodeDbError::from)?;
+            self.sync_kv_memory_charge();
+            Ok(flushed)
         }
         #[cfg(not(feature = "sql"))]
         {

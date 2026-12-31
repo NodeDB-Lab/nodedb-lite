@@ -7,10 +7,13 @@ pub(crate) mod identity;
 #[cfg(feature = "sql")]
 pub mod import;
 pub mod kv;
+#[cfg(test)]
+mod kv_budget_ttl_tests;
 pub mod kv_remote;
 pub mod kv_scan;
 #[cfg(feature = "sql")]
 pub mod kv_sync;
+pub mod kv_ttl;
 pub mod reserved;
 pub mod transaction;
 

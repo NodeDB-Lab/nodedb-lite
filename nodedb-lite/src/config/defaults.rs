@@ -19,6 +19,14 @@ pub(crate) fn default_kv_cache_capacity() -> usize {
     10_000
 }
 
+pub(crate) fn default_buffer_pool_pages() -> usize {
+    1_024
+}
+
+pub(crate) fn default_kv_ttl_sweep_ms() -> u64 {
+    60_000
+}
+
 pub(crate) fn default_auto_flush_ms() -> u64 {
     1_000
 }

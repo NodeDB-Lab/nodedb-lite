@@ -58,6 +58,12 @@ impl LiteConfig {
             )));
         }
 
+        if self.buffer_pool_pages == 0 {
+            return Err(NodeDbError::config(
+                "buffer_pool_pages must be at least 1, got 0",
+            ));
+        }
+
         Ok(())
     }
 }
@@ -90,6 +96,15 @@ mod tests {
             ..LiteConfig::default()
         };
         // Sum = 105 > 99.
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_zero_buffer_pool_pages() {
+        let cfg = LiteConfig {
+            buffer_pool_pages: 0,
+            ..LiteConfig::default()
+        };
         assert!(cfg.validate().is_err());
     }
 }

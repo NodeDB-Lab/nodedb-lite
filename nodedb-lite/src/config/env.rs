@@ -18,6 +18,10 @@ impl LiteConfig {
     ///   0 = disabled)
     /// - `NODEDB_LITE_AUTO_COMPACT_MS` — auto-compact interval in milliseconds (parsed as `u64`;
     ///   0 = disabled, the default)
+    /// - `NODEDB_LITE_BUFFER_POOL_PAGES` — pagedb buffer pool size in pages (parsed as `usize`;
+    ///   must be >= 1, default 1024)
+    /// - `NODEDB_LITE_KV_TTL_SWEEP_MS` — background KV TTL sweep interval in milliseconds
+    ///   (parsed as `u64`; 0 = disabled, default 60_000)
     /// - `NODEDB_LITE_OUTBOUND_QUEUE_CAP` — max pending entries per durable outbound queue
     ///   (parsed as `usize`; must be > 0)
     pub fn from_env() -> Self {
@@ -110,6 +114,54 @@ impl LiteConfig {
                         value = %val,
                         "ignoring malformed environment variable (expected unsigned integer), \
                          using default 0 (disabled)"
+                    );
+                }
+            }
+        }
+
+        if let Ok(val) = std::env::var("NODEDB_LITE_BUFFER_POOL_PAGES") {
+            match val.trim().parse::<usize>() {
+                Ok(pages) if pages >= 1 => {
+                    tracing::info!(
+                        env_var = "NODEDB_LITE_BUFFER_POOL_PAGES",
+                        value = pages,
+                        "environment variable override applied"
+                    );
+                    cfg.buffer_pool_pages = pages;
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        env_var = "NODEDB_LITE_BUFFER_POOL_PAGES",
+                        "value must be >= 1; using default 1024"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        env_var = "NODEDB_LITE_BUFFER_POOL_PAGES",
+                        value = %val,
+                        "ignoring malformed environment variable (expected unsigned integer), \
+                         using default 1024"
+                    );
+                }
+            }
+        }
+
+        if let Ok(val) = std::env::var("NODEDB_LITE_KV_TTL_SWEEP_MS") {
+            match val.trim().parse::<u64>() {
+                Ok(ms) => {
+                    tracing::info!(
+                        env_var = "NODEDB_LITE_KV_TTL_SWEEP_MS",
+                        value = ms,
+                        "environment variable override applied"
+                    );
+                    cfg.kv_ttl_sweep_ms = ms;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        env_var = "NODEDB_LITE_KV_TTL_SWEEP_MS",
+                        value = %val,
+                        "ignoring malformed environment variable (expected unsigned integer), \
+                         using default 60000 ms"
                     );
                 }
             }
@@ -229,5 +281,27 @@ mod tests {
 
         // Cleanup.
         unsafe { std::env::remove_var("NODEDB_LITE_AUTO_COMPACT_MS") };
+
+        // NODEDB_LITE_BUFFER_POOL_PAGES cases.
+        unsafe { std::env::remove_var("NODEDB_LITE_BUFFER_POOL_PAGES") };
+        assert_eq!(LiteConfig::from_env().buffer_pool_pages, 1_024);
+        unsafe { std::env::set_var("NODEDB_LITE_BUFFER_POOL_PAGES", "256") };
+        assert_eq!(LiteConfig::from_env().buffer_pool_pages, 256);
+        unsafe { std::env::set_var("NODEDB_LITE_BUFFER_POOL_PAGES", "0") };
+        assert_eq!(LiteConfig::from_env().buffer_pool_pages, 1_024);
+        unsafe { std::env::set_var("NODEDB_LITE_BUFFER_POOL_PAGES", "bad") };
+        assert_eq!(LiteConfig::from_env().buffer_pool_pages, 1_024);
+        unsafe { std::env::remove_var("NODEDB_LITE_BUFFER_POOL_PAGES") };
+
+        // NODEDB_LITE_KV_TTL_SWEEP_MS cases.
+        unsafe { std::env::remove_var("NODEDB_LITE_KV_TTL_SWEEP_MS") };
+        assert_eq!(LiteConfig::from_env().kv_ttl_sweep_ms, 60_000);
+        unsafe { std::env::set_var("NODEDB_LITE_KV_TTL_SWEEP_MS", "5000") };
+        assert_eq!(LiteConfig::from_env().kv_ttl_sweep_ms, 5_000);
+        unsafe { std::env::set_var("NODEDB_LITE_KV_TTL_SWEEP_MS", "0") };
+        assert_eq!(LiteConfig::from_env().kv_ttl_sweep_ms, 0);
+        unsafe { std::env::set_var("NODEDB_LITE_KV_TTL_SWEEP_MS", "bad") };
+        assert_eq!(LiteConfig::from_env().kv_ttl_sweep_ms, 60_000);
+        unsafe { std::env::remove_var("NODEDB_LITE_KV_TTL_SWEEP_MS") };
     }
 }

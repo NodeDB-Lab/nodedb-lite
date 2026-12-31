@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use super::defaults::{
     default_argon2_m_cost, default_argon2_p_cost, default_argon2_t_cost, default_array_percent,
-    default_auto_compact_ms, default_auto_flush_ms, default_columnar_percent,
-    default_document_percent, default_fts_percent, default_kv_cache_capacity, default_kv_percent,
+    default_auto_compact_ms, default_auto_flush_ms, default_buffer_pool_pages,
+    default_columnar_percent, default_document_percent, default_fts_percent,
+    default_kv_cache_capacity, default_kv_percent, default_kv_ttl_sweep_ms,
     default_outbound_queue_cap, default_query_percent, default_sparse_percent,
     default_spatial_percent, default_strict_percent, default_sync_enabled,
     default_timeseries_percent,
@@ -133,6 +134,29 @@ pub struct LiteConfig {
     #[serde(default = "default_kv_cache_capacity")]
     pub kv_cache_capacity: usize,
 
+    /// Number of pages held in pagedb's in-memory buffer pool. Default: 1024 (4 MiB at 4 KiB pages).
+    ///
+    /// A value of 0 is rejected by [`LiteConfig::validate`]. Can also be set via
+    /// the `NODEDB_LITE_BUFFER_POOL_PAGES` environment variable.
+    ///
+    /// Scope:
+    /// - Read once when storage opens. Path/OPFS constructors, snapshot restore,
+    ///   and corruption recovery pass this value to pagedb.
+    /// - A caller that opens storage itself passes it through
+    ///   [`PagedbOpenConfig`](crate::PagedbOpenConfig).
+    #[serde(default = "default_buffer_pool_pages")]
+    pub buffer_pool_pages: usize,
+
+    /// Interval between background KV TTL expiration sweeps, in milliseconds.
+    /// Default: 60_000 (one minute).
+    ///
+    /// When non-zero, opening a writable database spawns a background task that
+    /// removes expired KV entries in bounded batches across ticks. Set to 0 to
+    /// disable background sweeps and rely on lazy expiry or manual
+    /// `kv_compact_expired`. Can also be set via `NODEDB_LITE_KV_TTL_SWEEP_MS`.
+    #[serde(default = "default_kv_ttl_sweep_ms")]
+    pub kv_ttl_sweep_ms: u64,
+
     /// Maximum number of pending entries in each durable outbound queue
     /// (columnar and timeseries). Default: 100_000.
     ///
@@ -257,6 +281,8 @@ impl Default for LiteConfig {
             argon2_t_cost: default_argon2_t_cost(),
             argon2_p_cost: default_argon2_p_cost(),
             kv_cache_capacity: default_kv_cache_capacity(),
+            buffer_pool_pages: default_buffer_pool_pages(),
+            kv_ttl_sweep_ms: default_kv_ttl_sweep_ms(),
             auto_flush_ms: default_auto_flush_ms(),
             auto_compact_ms: default_auto_compact_ms(),
             corruption_policy: CorruptionPolicy::FailClosed,
@@ -294,6 +320,8 @@ mod tests {
         assert_eq!(cfg.auto_flush_ms, 1_000);
         // Auto-compaction is opt-in: disabled by default.
         assert_eq!(cfg.auto_compact_ms, 0);
+        assert_eq!(cfg.buffer_pool_pages, 1_024);
+        assert_eq!(cfg.kv_ttl_sweep_ms, 60_000);
         assert!(!cfg.secure_delete);
         assert_eq!(cfg.open_mode, OpenMode::Create);
         assert_eq!(cfg.snapshot_limits, SnapshotLimits::default());
