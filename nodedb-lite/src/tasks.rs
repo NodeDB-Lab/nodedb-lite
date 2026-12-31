@@ -32,6 +32,7 @@ pub const TASK_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum TaskKind {
     AutoFlush,
     AutoCompact,
+    KvTtlSweep,
     Sync,
 }
 

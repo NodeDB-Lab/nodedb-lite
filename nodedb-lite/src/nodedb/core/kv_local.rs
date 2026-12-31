@@ -17,6 +17,117 @@ use std::sync::{Arc, Mutex};
 use crate::nodedb::lock_ext::LockExt;
 use crate::storage::engine::WriteOp;
 
+/// Approximate fixed overhead per cached KV entry (LRU node + Vec headers).
+pub(crate) const KV_CACHE_ENTRY_OVERHEAD: usize = 64;
+
+fn kv_entry_bytes(key: &[u8], value: &[u8]) -> usize {
+    key.len()
+        .saturating_add(value.len())
+        .saturating_add(KV_CACHE_ENTRY_OVERHEAD)
+}
+
+fn kv_overlay_entry_bytes(key: &[u8], value: &Option<Vec<u8>>) -> usize {
+    let val_len = value.as_ref().map_or(0, Vec::len);
+    key.len()
+        .saturating_add(val_len)
+        .saturating_add(KV_CACHE_ENTRY_OVERHEAD)
+}
+
+fn write_op_bytes(op: &WriteOp) -> usize {
+    match op {
+        WriteOp::Put { key, value, .. } => kv_entry_bytes(key, value),
+        WriteOp::Delete { key, .. } => key.len().saturating_add(KV_CACHE_ENTRY_OVERHEAD),
+    }
+}
+
+/// Byte-accounted LRU cache for the KV get hot path.
+pub(crate) struct KvReadCache {
+    lru: lru::LruCache<Vec<u8>, Vec<u8>>,
+    bytes: usize,
+}
+
+impl KvReadCache {
+    pub(crate) fn new(cache_capacity: NonZeroUsize) -> Self {
+        Self {
+            lru: lru::LruCache::new(cache_capacity),
+            bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.lru.len()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn get(&mut self, key: &[u8]) -> Option<&Vec<u8>> {
+        self.lru.get(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peek(&self, key: &[u8]) -> Option<&Vec<u8>> {
+        self.lru.peek(key)
+    }
+
+    pub(crate) fn pop(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        let val = self.lru.pop(key)?;
+        self.bytes = self.bytes.saturating_sub(kv_entry_bytes(key, &val));
+        Some(val)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.put_bounded(key, value, usize::MAX);
+    }
+
+    /// Insert `(key, value)` and evict LRU entries until `bytes <= byte_limit`.
+    ///
+    /// Returns `false` (and skips inserting) when the single entry exceeds
+    /// `byte_limit`, preventing one oversized value from wiping the whole cache.
+    pub(crate) fn put_bounded(&mut self, key: Vec<u8>, value: Vec<u8>, byte_limit: usize) -> bool {
+        let added = kv_entry_bytes(&key, &value);
+        if added > byte_limit {
+            let _ = self.pop(&key);
+            return false;
+        }
+        if let Some((old_k, old_v)) = self.lru.push(key, value) {
+            self.bytes = self.bytes.saturating_sub(kv_entry_bytes(&old_k, &old_v));
+        }
+        self.bytes = self.bytes.saturating_add(added);
+        self.evict_to_bytes(byte_limit);
+        true
+    }
+
+    /// Evict least-recently-used entries until `bytes <= target_bytes`.
+    /// Returns the number of bytes freed.
+    pub(crate) fn evict_to_bytes(&mut self, target_bytes: usize) -> usize {
+        let before = self.bytes;
+        while self.bytes > target_bytes {
+            let Some((k, v)) = self.lru.pop_lru() else {
+                self.bytes = 0;
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(kv_entry_bytes(&k, &v));
+        }
+        before.saturating_sub(self.bytes)
+    }
+
+    pub(crate) fn remove_prefix(&mut self, prefix: &[u8]) {
+        let stale: Vec<Vec<u8>> = self
+            .lru
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            let _ = self.pop(&key);
+        }
+    }
+}
+
 /// Read overlay mapping composite KV keys to encoded values (`None` = tombstone).
 pub(crate) type KvOverlay = HashMap<Vec<u8>, Option<Vec<u8>>>;
 
@@ -33,6 +144,58 @@ pub(crate) struct KvWriteBuffer {
     /// Lets `kv_get` see uncommitted writes without hitting storage and lets
     /// snapshot capture clone the overlay in O(1).
     pub overlay: Arc<KvOverlay>,
+    /// Approximate live bytes held by `ops`.
+    pub ops_bytes: usize,
+    /// Approximate live bytes held by `overlay`.
+    pub overlay_bytes: usize,
+}
+
+impl KvWriteBuffer {
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.ops_bytes.saturating_add(self.overlay_bytes)
+    }
+
+    pub(crate) fn record_put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.set_overlay(key.clone(), Some(value.clone()));
+        let op = WriteOp::Put {
+            ns: nodedb_types::Namespace::Kv,
+            key,
+            value,
+        };
+        self.ops_bytes = self.ops_bytes.saturating_add(write_op_bytes(&op));
+        self.ops.push(op);
+    }
+
+    pub(crate) fn record_delete(&mut self, key: Vec<u8>) {
+        self.set_overlay(key.clone(), None);
+        let op = WriteOp::Delete {
+            ns: nodedb_types::Namespace::Kv,
+            key,
+        };
+        self.ops_bytes = self.ops_bytes.saturating_add(write_op_bytes(&op));
+        self.ops.push(op);
+    }
+
+    pub(crate) fn set_overlay(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        let added = kv_overlay_entry_bytes(&key, &value);
+        let old = Arc::make_mut(&mut self.overlay).insert(key.clone(), value);
+        if let Some(old_val) = old {
+            self.overlay_bytes = self
+                .overlay_bytes
+                .saturating_sub(kv_overlay_entry_bytes(&key, &old_val));
+        }
+        self.overlay_bytes = self.overlay_bytes.saturating_add(added);
+    }
+
+    pub(crate) fn recompute_bytes(&mut self) {
+        self.ops_bytes = self
+            .ops
+            .iter()
+            .fold(0usize, |acc, op| acc.saturating_add(write_op_bytes(op)));
+        self.overlay_bytes = self.overlay.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(kv_overlay_entry_bytes(k, v))
+        });
+    }
 }
 
 /// The write buffer and read cache of the public KV API.
@@ -47,8 +210,11 @@ pub struct KvLocalState {
     /// composite KV key (`{collection}\0{user_key}`). TTL expiry is re-checked
     /// on every cache hit so no entry is served past its deadline.
     ///
-    /// Capacity is controlled by [`crate::config::LiteConfig::kv_cache_capacity`].
-    pub(crate) cache: Mutex<lru::LruCache<Vec<u8>, Vec<u8>>>,
+    /// Capacity is controlled by [`crate::config::LiteConfig::kv_cache_capacity`]
+    /// and bounded in bytes by the KV engine memory budget.
+    pub(crate) cache: Mutex<KvReadCache>,
+    /// Byte budget assigned to `EngineId::Kv` (0 = uncapped for standalone tests).
+    kv_budget_bytes: usize,
     /// Serializes public, SQL, and inbound KV writes through durable publication.
     pub(crate) write_order: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) source_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
@@ -61,18 +227,53 @@ pub struct KvLocalState {
 }
 
 impl KvLocalState {
+    #[cfg(test)]
     pub(crate) fn new(cache_capacity: NonZeroUsize) -> Self {
+        Self::with_budget(cache_capacity, 0)
+    }
+
+    pub(crate) fn with_budget(cache_capacity: NonZeroUsize, kv_budget_bytes: usize) -> Self {
         Self {
             write_buf: Mutex::new(KvWriteBuffer {
                 ops: Vec::with_capacity(1024),
                 overlay: Arc::new(HashMap::new()),
+                ops_bytes: 0,
+                overlay_bytes: 0,
             }),
-            cache: Mutex::new(lru::LruCache::new(cache_capacity)),
+            cache: Mutex::new(KvReadCache::new(cache_capacity)),
+            kv_budget_bytes,
             write_order: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             source_gate: std::sync::Arc::new(tokio::sync::RwLock::new(())),
             block_driver: crate::engine::fts::writer_owner::BlockOwner::default(),
             indexes: std::sync::OnceLock::new(),
         }
+    }
+
+    pub(crate) fn kv_budget_bytes(&self) -> usize {
+        self.kv_budget_bytes
+    }
+
+    /// Maximum bytes the read cache may hold (85% of the KV budget to leave
+    /// headroom below the 95% Emergency pressure threshold). Returns
+    /// `usize::MAX` when no budget is configured.
+    pub(crate) fn cache_byte_limit(&self) -> usize {
+        if self.kv_budget_bytes == 0 {
+            usize::MAX
+        } else {
+            self.kv_budget_bytes.saturating_mul(85) / 100
+        }
+    }
+
+    pub(crate) fn write_buf_bytes(&self) -> usize {
+        self.write_buf.lock_or_recover().total_bytes()
+    }
+
+    pub(crate) fn cache_bytes(&self) -> usize {
+        self.cache.lock_or_recover().bytes()
+    }
+
+    pub(crate) fn kv_memory_bytes(&self) -> usize {
+        self.write_buf_bytes().saturating_add(self.cache_bytes())
     }
 
     /// Maintain `catalog`'s key-value indexes from every buffer commit.
@@ -106,17 +307,10 @@ impl KvLocalState {
                 !key.starts_with(&prefix)
             });
             Arc::make_mut(&mut buf.overlay).retain(|key, _| !key.starts_with(&prefix));
+            buf.recompute_bytes();
             before - buf.ops.len()
         };
-        let mut cache = self.cache.lock_or_recover();
-        let stale: Vec<Vec<u8>> = cache
-            .iter()
-            .filter(|(key, _)| key.starts_with(&prefix))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in stale {
-            cache.pop(&key);
-        }
+        self.cache.lock_or_recover().remove_prefix(&prefix);
         dropped
     }
 }

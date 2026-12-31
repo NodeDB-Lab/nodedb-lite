@@ -123,6 +123,7 @@ impl PreparedSourcePublication for KvPublication {
                 Arc::new(overlay)
             };
             let old_overlay = std::mem::replace(&mut buffer.overlay, new_overlay);
+            buffer.recompute_bytes();
             drop(guard);
             notes.defer_drop((flushed, old_overlay));
         }

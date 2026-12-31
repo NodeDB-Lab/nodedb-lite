@@ -102,7 +102,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         let sync_enabled = config.sync_enabled;
         let kv_cache_capacity = NonZeroUsize::new(config.kv_cache_capacity)
             .ok_or_else(|| NodeDbError::config("kv_cache_capacity must be greater than 0"))?;
-        let kv_local = Arc::new(KvLocalState::new(kv_cache_capacity));
+        let kv_budget_bytes = governor.budget(nodedb_mem::EngineId::Kv).limit();
+        let kv_local = Arc::new(KvLocalState::with_budget(
+            kv_cache_capacity,
+            kv_budget_bytes,
+        ));
 
         // Only the outbound sync queues (compiled out on wasm32) consume the cap.
         #[cfg(not(target_arch = "wasm32"))]
@@ -425,6 +429,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             vector_mem_token: Mutex::new(None),
             graph_mem_token: Mutex::new(None),
             crdt_mem_token: Mutex::new(None),
+            kv_mem_token: Mutex::new(None),
             #[cfg(feature = "sql")]
             query_engine,
             fts_state,
@@ -477,7 +482,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
             shape_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
-        db.run_post_open_rebuilds(
+        db.finalize_open(
             &replayed_rows,
             super::post_open::PostOpenFlags {
                 sparse_checkpoint_present,
@@ -485,22 +490,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 spatial_checkpoint_present,
                 csr_restored,
             },
+            &config,
             access,
         )
-        .await?;
-
-        // ── Spawn the background maintenance tasks the config asked for ──
-        // Both hold a `Weak` handle, so they stop when the last `Arc` returned
-        // from here is dropped. A zero interval spawns nothing. A read-only
-        // database starts neither, and refuses every write from here on.
-        let db = Arc::new(db);
-        if access.persists() {
-            db.start_auto_flush(config.auto_flush_ms);
-            db.start_auto_compact(config.auto_compact_ms);
-        } else {
-            db.fts_state.commits.refuse_writes();
-        }
-
-        Ok(db)
+        .await
     }
 }

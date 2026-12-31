@@ -9,7 +9,7 @@ use nodedb_types::error::{NodeDbError, NodeDbResult};
 use super::super::{LockExt, NodeDbLite};
 use super::kv::{KV_FLUSH_THRESHOLD, decode_value, is_expired, kv_key, split_kv_key};
 use super::reserved::check_user_collection;
-use crate::storage::engine::{StorageEngine, WriteOp};
+use crate::storage::engine::StorageEngine;
 
 impl<S: StorageEngine> NodeDbLite<S> {
     /// KV RANGE SCAN: ordered key scan with optional bounds and limit.
@@ -92,15 +92,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
             && !crate::storage::snapshot_scope::in_snapshot_scope()
         {
             let should_flush = {
-                let mut guard = self.kv_local.write_buf.lock_or_recover();
-                let buf = &mut *guard;
-                let overlay = std::sync::Arc::make_mut(&mut buf.overlay);
+                let mut buf = self.kv_local.write_buf.lock_or_recover();
                 for rkey in &expired_keys {
-                    overlay.insert(rkey.clone(), None);
-                    buf.ops.push(WriteOp::Delete {
-                        ns: Namespace::Kv,
-                        key: rkey.clone(),
-                    });
+                    buf.record_delete(rkey.clone());
                 }
                 buf.ops.len() >= KV_FLUSH_THRESHOLD
             };
@@ -111,6 +105,7 @@ impl<S: StorageEngine> NodeDbLite<S> {
                     cache.pop(rkey);
                 }
             }
+            self.sync_kv_memory_charge();
             if should_flush {
                 self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
             }
@@ -153,87 +148,6 @@ impl<S: StorageEngine> NodeDbLite<S> {
             results.truncate(limit);
         }
         Ok(results)
-    }
-
-    /// KV COMPACT EXPIRED: eagerly remove all expired keys in a collection.
-    ///
-    /// Flushes the write buffer, then scans all keys in the collection and
-    /// deletes any whose TTL deadline has passed. Returns the count of keys
-    /// removed.
-    pub async fn kv_compact_expired(&self, collection: &str) -> NodeDbResult<usize> {
-        check_user_collection(collection)?;
-        self.fts_state
-            .commits
-            .check_writable("kv_compact_expired")
-            .map_err(NodeDbError::from)?;
-        let order = crate::query::kv_ops::source::order(&self.kv_local, &self.fts_state.commits)
-            .await
-            .map_err(NodeDbError::from)?;
-        self.kv_flush_ordered(std::sync::Arc::clone(&order)).await?;
-
-        let col_prefix = {
-            let mut p = collection.as_bytes().to_vec();
-            p.push(0);
-            p
-        };
-
-        let entries = self
-            .storage
-            .scan_range_bounded(Namespace::Kv, Some(&col_prefix), None, None)
-            .await?;
-
-        let now = crate::runtime::now_millis();
-        let mut delete_ops: Vec<WriteOp> = Vec::new();
-
-        for (composite_key, raw_value) in entries {
-            let Some((coll, _user_key_bytes)) = split_kv_key(&composite_key) else {
-                continue;
-            };
-            if coll != collection {
-                break;
-            }
-            if let Some((deadline, _)) = decode_value(&raw_value)
-                && deadline != 0
-                && now >= deadline
-            {
-                // composite_key is the user-key (namespace byte
-                // already stripped by scan_range_bounded). WriteOp
-                // re-prepends the namespace byte via make_key internally.
-                delete_ops.push(WriteOp::Delete {
-                    ns: Namespace::Kv,
-                    key: composite_key,
-                });
-            }
-        }
-
-        let count = delete_ops.len();
-        if count > 0 {
-            #[cfg(feature = "sql")]
-            {
-                let source = crate::query::kv_ops::source::engine_source(&self.query_engine);
-                #[cfg(not(target_arch = "wasm32"))]
-                let source = {
-                    let mut source = source;
-                    source.queue = None;
-                    source
-                };
-                source
-                    .commit(delete_ops, order, None, false, 0)
-                    .await
-                    .map_err(NodeDbError::from)?;
-            }
-            #[cfg(not(feature = "sql"))]
-            {
-                let _ = (delete_ops, order);
-                return Err(crate::error::LiteError::EngineNotCompiled {
-                    engine: "sql",
-                    feature: "sql",
-                }
-                .into());
-            }
-        }
-
-        Ok(count)
     }
 
     /// KV SCAN: iterate keys in sorted order starting from `cursor`.

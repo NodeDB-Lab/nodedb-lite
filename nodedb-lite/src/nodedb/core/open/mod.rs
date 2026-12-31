@@ -2,6 +2,7 @@
 
 //! `NodeDbLite` constructors and cold-start restore helpers.
 
+mod background;
 mod constructors;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "graph"))]
 mod csr_checkpoint_tests;

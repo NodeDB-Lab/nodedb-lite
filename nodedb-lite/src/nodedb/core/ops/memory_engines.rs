@@ -79,7 +79,21 @@ impl<S: StorageEngine> NodeDbLite<S> {
 
     /// Update memory governor with current engine usage.
     pub fn update_memory_stats(&self) {
-        self.update_memory_stats_for(&[EngineId::Vector, EngineId::Graph, EngineId::Crdt]);
+        self.update_memory_stats_for(&[
+            EngineId::Vector,
+            EngineId::Graph,
+            EngineId::Crdt,
+            EngineId::Kv,
+        ]);
+    }
+
+    /// Report current KV read-cache and write-buffer bytes to the memory governor.
+    pub(crate) fn sync_kv_memory_charge(&self) {
+        self.charge_engine_usage(
+            &self.kv_mem_token,
+            EngineId::Kv,
+            self.kv_local.kv_memory_bytes(),
+        );
     }
 
     /// Update memory governor for the specified `engines` in O(1) per collection.
@@ -124,6 +138,9 @@ impl<S: StorageEngine> NodeDbLite<S> {
                             crdt.estimated_memory_bytes(),
                         );
                     }
+                }
+                EngineId::Kv => {
+                    self.sync_kv_memory_charge();
                 }
                 _ => {}
             }

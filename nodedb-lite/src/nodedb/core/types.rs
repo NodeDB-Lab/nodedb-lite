@@ -68,6 +68,9 @@ pub struct NodeDbLite<S: StorageEngine> {
     /// Held reservation for CRDT/Loro memory. Same replace-on-report
     /// discipline as `vector_mem_token`.
     pub(crate) crdt_mem_token: Mutex<Option<ReservationToken>>,
+    /// Held reservation for KV read-cache + write-buffer memory. Same
+    /// replace-on-report discipline as `vector_mem_token`.
+    pub(crate) kv_mem_token: Mutex<Option<ReservationToken>>,
     /// SQL query engine (DataFusion over Loro documents and strict collections).
     #[cfg(feature = "sql")]
     pub(crate) query_engine: crate::query::LiteQueryEngine<S>,

@@ -15,6 +15,7 @@ mod spatial;
 mod text_index;
 #[cfg(all(not(target_arch = "wasm32"), feature = "sql"))]
 mod timeseries;
+mod ttl_sweep;
 
 pub(crate) use memory_engines::check_write_pressure;
 
@@ -42,6 +43,8 @@ mod reject_history_tests;
 mod remote_history_tests;
 #[cfg(all(test, feature = "sql", feature = "graph"))]
 mod remote_import_tests;
+#[cfg(all(test, feature = "sql", feature = "graph"))]
+mod remote_sync_70_71_tests;
 #[cfg(all(test, feature = "sql"))]
 mod remote_valid_time_tests;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "vector"))]
