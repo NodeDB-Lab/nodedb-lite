@@ -250,10 +250,11 @@ impl<S: StorageEngine> NodeDbLite<S> {
         // Origin writes a row post-image as a native tagged object, or as a
         // plain msgpack map. Either keeps every field's type.
         let mut named = remote_intervals::RowIntervals::new();
-        let fields = if let RemoteRow::Upsert {
+        let (fields, crdt_bytes, remote_interval) = if let RemoteRow::Upsert {
             payload,
             valid_from_ms,
             valid_until_ms,
+            crdt_bytes,
         } = row
         {
             named.insert(document_id.to_owned(), (valid_from_ms, valid_until_ms));
@@ -275,21 +276,39 @@ impl<S: StorageEngine> NodeDbLite<S> {
                 }
             }
             // Origin already judged the row against its declared fields.
-            Some(PreparedFields::derived(fields))
+            (
+                Some(PreparedFields::derived(fields)),
+                crdt_bytes,
+                (valid_from_ms, valid_until_ms),
+            )
         } else {
-            None
+            (None, None, (i64::MIN, i64::MAX))
         };
-        let loro_fields = fields.as_ref().map(loro_fields).transpose()?;
-        let write = match &loro_fields {
-            Some(fields) => CrdtUnitWrite::Upsert(fields),
-            None => CrdtUnitWrite::Delete,
-        };
-
+        let loro_owned = fields.as_ref().map(loro_fields).transpose()?;
         let mut history = HistoryWrite::begin(&self.query_engine, permit, collection).await?;
         let prior_edge = {
             let mut crdt = self.crdt.lock_or_recover();
             let prior_edge = remote_edge_prior(&crdt, collection, document_id);
-            history.apply_remote(&mut crdt, collection, &[(document_id, write)])?;
+            let base =
+                loro_owned.map(|fs| fs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
+            let (effective_owned, local_interval) =
+                crdt.merge_remote_with_pending(collection, document_id, base, remote_interval)?;
+            if let Some(interval) = local_interval {
+                named.insert(document_id.to_owned(), interval);
+            }
+            let effective_refs: Option<Vec<(&str, loro::LoroValue)>> = effective_owned
+                .as_ref()
+                .map(|fs| fs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect());
+            let write = match &effective_refs {
+                Some(refs) => CrdtUnitWrite::Upsert(refs),
+                None => CrdtUnitWrite::Delete,
+            };
+            history.apply_remote_with_crdt(
+                &mut crdt,
+                collection,
+                &[(document_id, write)],
+                crdt_bytes,
+            )?;
             prior_edge
         };
         // The row came from Origin, so nothing is staged back to it. The CSR

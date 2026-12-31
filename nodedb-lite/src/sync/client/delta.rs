@@ -232,6 +232,7 @@ mod tests {
                 valid_until_ms: None,
                 interval_only: false,
                 history_ordinal: None,
+                local_intent: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -243,6 +244,7 @@ mod tests {
                 valid_until_ms: None,
                 interval_only: false,
                 history_ordinal: None,
+                local_intent: None,
             },
         ];
         let incarnations = HashMap::from([("orders".to_string(), Hlc::new(7_000, 3))]);
@@ -272,6 +274,7 @@ mod tests {
                 valid_until_ms: Some(200),
                 interval_only: false,
                 history_ordinal: None,
+                local_intent: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -283,6 +286,7 @@ mod tests {
                 valid_until_ms: None,
                 interval_only: false,
                 history_ordinal: None,
+                local_intent: None,
             },
         ];
 
@@ -319,6 +323,7 @@ mod tests {
             valid_until_ms: Some(300),
             interval_only: true,
             history_ordinal: Some(7),
+            local_intent: None,
         }];
 
         let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
@@ -390,6 +395,7 @@ mod tests {
             valid_until_ms: None,
             interval_only: false,
             history_ordinal: None,
+            local_intent: None,
         }];
         let msgs = client.build_delta_pushes(&pending, 42, &known()).await;
         assert_eq!(msgs[0].checksum, expected_crc);
@@ -417,6 +423,7 @@ mod tests {
                 valid_until_ms: None,
                 interval_only: false,
                 history_ordinal: None,
+                local_intent: None,
             },
             PendingDelta {
                 mutation_id: 2,
@@ -428,6 +435,7 @@ mod tests {
                 valid_until_ms: None,
                 interval_only: false,
                 history_ordinal: None,
+                local_intent: None,
             },
             PendingDelta {
                 mutation_id: 3,
@@ -439,6 +447,7 @@ mod tests {
                 valid_until_ms: None,
                 interval_only: false,
                 history_ordinal: None,
+                local_intent: None,
             },
         ];
 

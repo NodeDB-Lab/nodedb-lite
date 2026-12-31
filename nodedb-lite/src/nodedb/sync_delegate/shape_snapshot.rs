@@ -336,6 +336,7 @@ mod tests {
                 body: kv_row("kept", "synced"),
                 valid_from_ms: i64::MIN,
                 valid_until_ms: i64::MAX,
+                crdt_bytes: None,
             }],
             &ShapeRowScope::whole_collection(),
         )

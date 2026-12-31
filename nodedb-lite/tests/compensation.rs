@@ -239,6 +239,7 @@ async fn compensation_event_names_the_rejected_collection_and_document() {
                 valid_until_ms: None,
                 interval_only: false,
                 history_ordinal: None,
+                local_intent: None,
             }],
             42,
             &std::collections::HashMap::from([(

@@ -188,8 +188,38 @@ impl HistoryWrite {
         collection: &str,
         rows: &[(&str, CrdtUnitWrite<'_>)],
     ) -> Result<(), LiteError> {
+        self.apply_remote_with_crdt(crdt, collection, rows, None)
+    }
+
+    /// [`Self::apply_remote`], additionally fork-checking and importing Origin's
+    /// remote Loro op bytes into `sync_states` so subsequent local edits write
+    /// into the existing row container without advancing Lite's own peer ID.
+    pub(crate) fn apply_remote_with_crdt(
+        &mut self,
+        crdt: &mut CrdtEngine,
+        collection: &str,
+        rows: &[(&str, CrdtUnitWrite<'_>)],
+        crdt_bytes: Option<&[u8]>,
+    ) -> Result<(), LiteError> {
         self.authoritative = true;
-        self.apply_with_sync(crdt, collection, rows, false)
+        self.apply_with_sync(crdt, collection, rows, false)?;
+        let imported = if let Some(bytes) = crdt_bytes
+            && !bytes.is_empty()
+            && let Some(unit) = self
+                .units
+                .iter_mut()
+                .find(|unit| unit.collection() == collection)
+        {
+            crdt.stage_remote_crdt_bytes(unit, bytes)?
+        } else {
+            false
+        };
+        if imported {
+            // Re-apply the effective view row on top of the imported remote
+            // ops so `#71` pending local edits are never overwritten in `states`.
+            self.apply_with_sync(crdt, collection, rows, false)?;
+        }
+        Ok(())
     }
 
     /// Apply assignments to private native state, preserving authoritative container identities.

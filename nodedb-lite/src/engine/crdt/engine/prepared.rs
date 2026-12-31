@@ -365,15 +365,22 @@ impl CrdtEngine {
                                 "CRDT candidate '{collection}' is missing its sync-authoring state"
                             ),
                         })?;
+                        let before_deep = state.read_row_deep(&collection, id);
                         let before = target.local_op_counter();
                         mirror::apply_to_sync_state(state, target, &collection, id, write)?;
                         let after = target.local_op_counter();
-                        self.stage_local_range(
+                        let after_deep = target.read_row_deep(&collection, id);
+                        let local_intent = super::remote_intent::compute_row_intent(
+                            before_deep.as_ref(),
+                            after_deep.as_ref(),
+                        )?;
+                        self.stage_local_range_with_intent(
                             unit,
                             id,
                             before,
                             after,
                             "prepared row delta export",
+                            local_intent,
                         )?;
                     } else {
                         match write {
@@ -406,6 +413,18 @@ impl CrdtEngine {
         before: i32,
         after: i32,
         what: &str,
+    ) -> Result<(), LiteError> {
+        self.stage_local_range_with_intent(unit, id, before, after, what, None)
+    }
+
+    pub(super) fn stage_local_range_with_intent(
+        &self,
+        unit: &mut PreparedCrdtUnit,
+        id: &str,
+        before: i32,
+        after: i32,
+        what: &str,
+        local_intent: Option<super::remote_intent::PendingRowIntent>,
     ) -> Result<(), LiteError> {
         if !unit.sync || after == before {
             return Ok(());
@@ -451,6 +470,7 @@ impl CrdtEngine {
             valid_until_ms: None,
             interval_only: false,
             history_ordinal: None,
+            local_intent,
         });
         Ok(())
     }

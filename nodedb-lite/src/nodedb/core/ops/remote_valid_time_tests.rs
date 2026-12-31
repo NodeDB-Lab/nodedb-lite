@@ -67,6 +67,7 @@ async fn a_pushed_row_lands_at_its_named_interval() {
             payload: &body,
             valid_from_ms: 100,
             valid_until_ms: 200,
+            crdt_bytes: None,
         },
     )
     .await
@@ -98,6 +99,7 @@ async fn a_moved_interval_versions_an_unchanged_row() {
                 payload: &body,
                 valid_from_ms: from,
                 valid_until_ms: until,
+                crdt_bytes: None,
             },
         )
         .await

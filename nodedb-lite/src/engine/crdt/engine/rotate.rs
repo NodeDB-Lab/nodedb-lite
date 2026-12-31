@@ -136,6 +136,7 @@ impl CrdtEngine {
                         valid_until_ms,
                         interval_only: false,
                         history_ordinal: None,
+                        local_intent: None,
                     });
                     next_mutation_id += 1;
                 }

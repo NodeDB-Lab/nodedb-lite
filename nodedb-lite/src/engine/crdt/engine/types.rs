@@ -137,6 +137,10 @@ pub struct CrdtEngine {
     pub(in crate::engine::crdt) pending_deltas: Vec<PendingDelta>,
     /// Cached sum of `delta_bytes.len()` across `pending_deltas` for O(1) memory reporting.
     pub(super) pending_delta_bytes: usize,
+    /// Latest remote base image and valid interval per `(collection, document_id)`
+    /// while one or more local deltas for that row remain pending at Origin.
+    pub(in crate::engine::crdt) pending_remote_bases:
+        HashMap<(String, String), super::remote_intent::RemoteBaseEntry>,
     /// Whether `Namespace::Crdt` `delta:` keys on disk have been reconciled against `pending_deltas`.
     pub(crate) delta_storage_reconciled: bool,
     /// Per-collection version: highest mutation_id that's been ACK'd by Origin.
@@ -291,4 +295,8 @@ pub struct PendingDelta {
     /// when the write recorded no history version. A rollback of this delta
     /// restores the interval of the row's version just before it.
     pub history_ordinal: Option<i64>,
+    /// Field-level local intent of this write so incoming remote pushes can
+    /// preserve unsent local edits without emitting echo deltas.
+    #[serde(default)]
+    pub local_intent: Option<super::remote_intent::PendingRowIntent>,
 }

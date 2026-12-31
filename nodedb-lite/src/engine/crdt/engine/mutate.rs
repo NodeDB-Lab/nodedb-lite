@@ -357,6 +357,7 @@ impl CrdtEngine {
             valid_until_ms: None,
             interval_only: false,
             history_ordinal: None,
+            local_intent: None,
         });
         self.mark_delta_unpersisted(mutation_id);
         mutation_id

@@ -194,6 +194,7 @@ mod tests {
             lsn: 9,
             peer_id: 4,
             sequence: 12,
+            crdt_bytes: Vec::new(),
         }
     }
 
