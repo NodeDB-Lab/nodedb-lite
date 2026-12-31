@@ -543,6 +543,7 @@ async fn dispatch_row_push_applies_the_row() {
         lsn: 7,
         peer_id: 1,
         sequence: 3,
+        crdt_bytes: Vec::new(),
     };
     send_frame(&mut ws, SyncMessageType::RowPush, &msg).await;
 
@@ -584,6 +585,7 @@ async fn dispatch_row_push_carries_delete_explicitly() {
         lsn: 8,
         peer_id: 1,
         sequence: 4,
+        crdt_bytes: Vec::new(),
     };
     send_frame(&mut ws, SyncMessageType::RowPush, &msg).await;
 
@@ -635,6 +637,7 @@ async fn collection_schema_announced_before_first_delta_and_deduped() {
         valid_until_ms: None,
         interval_only: false,
         history_ordinal: None,
+        local_intent: None,
     }]);
 
     let _guard = spawn_loop(&client, &mock);

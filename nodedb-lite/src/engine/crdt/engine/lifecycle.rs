@@ -83,6 +83,7 @@ impl CrdtEngine {
             next_mutation_id: AtomicU64::new(1),
             pending_deltas: Vec::new(),
             pending_delta_bytes: 0,
+            pending_remote_bases: HashMap::new(),
             delta_storage_reconciled: false,
             acked_versions: HashMap::new(),
             policies: nodedb_crdt::PolicyRegistry::new(),

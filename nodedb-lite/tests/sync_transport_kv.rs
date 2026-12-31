@@ -198,6 +198,7 @@ async fn a_refused_row_push_goes_back_as_a_row_push_reject() {
         lsn: 5,
         peer_id: 2,
         sequence: 1,
+        crdt_bytes: Vec::new(),
     };
     send_frame(&mut ws, SyncMessageType::RowPush, &row).await;
 

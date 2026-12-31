@@ -36,6 +36,14 @@ impl CrdtEngine {
             .pending_delta_bytes
             .saturating_sub(delta.delta_bytes.len());
         self.mark_deltas_retired([delta.mutation_id]);
+        if !self
+            .pending_deltas
+            .iter()
+            .any(|d| d.collection == delta.collection && d.document_id == delta.document_id)
+        {
+            self.pending_remote_bases
+                .remove(&(delta.collection.clone(), delta.document_id.clone()));
+        }
         delta
     }
 

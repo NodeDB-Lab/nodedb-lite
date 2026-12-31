@@ -47,6 +47,7 @@ pub struct SnapshotRow {
     pub body: Vec<u8>,
     pub valid_from_ms: i64,
     pub valid_until_ms: i64,
+    pub crdt_bytes: Option<Vec<u8>>,
 }
 
 impl SnapshotRow {
@@ -56,6 +57,7 @@ impl SnapshotRow {
             payload: &self.body,
             valid_from_ms: self.valid_from_ms,
             valid_until_ms: self.valid_until_ms,
+            crdt_bytes: self.crdt_bytes.as_deref().filter(|b| !b.is_empty()),
         }
     }
 }
@@ -97,17 +99,45 @@ pub fn decode_snapshot_rows(bytes: &[u8]) -> NodeDbResult<Vec<SnapshotRow>> {
                     .and_then(|(start, _)| read_i64(row, start))
                     .ok_or_else(|| shape_error(at, "an envelope with no integer valid bound"))
             };
+            let crdt_bytes = extract_field(row, 0, "crdt_bytes")
+                .and_then(|(start, _)| read_msgpack_bin(row, start))
+                .filter(|b| !b.is_empty());
             rows.push(SnapshotRow {
                 id: id.to_owned(),
                 body: body.to_vec(),
                 valid_from_ms: bound("valid_from_ms")?,
                 valid_until_ms: bound("valid_until_ms")?,
+                crdt_bytes,
             });
             at = end;
         }
         pos = at;
     }
     Ok(rows)
+}
+
+/// Decode a MessagePack bin8/bin16/bin32 value at `offset`, returning `None`
+/// if the byte tag is not binary or truncated.
+fn read_msgpack_bin(bytes: &[u8], offset: usize) -> Option<Vec<u8>> {
+    let tag = *bytes.get(offset)?;
+    let (len, start) = match tag {
+        0xc4 => (usize::from(*bytes.get(offset + 1)?), offset + 2),
+        0xc5 => (
+            usize::from(u16::from_be_bytes(
+                bytes.get(offset + 1..offset + 3)?.try_into().ok()?,
+            )),
+            offset + 3,
+        ),
+        0xc6 => (
+            usize::try_from(u32::from_be_bytes(
+                bytes.get(offset + 1..offset + 5)?.try_into().ok()?,
+            ))
+            .ok()?,
+            offset + 5,
+        ),
+        _ => return None,
+    };
+    Some(bytes.get(start..start.checked_add(len)?)?.to_vec())
 }
 
 /// Which local rows of a collection one shape snapshot speaks for.

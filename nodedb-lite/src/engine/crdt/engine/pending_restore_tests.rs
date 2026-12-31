@@ -50,6 +50,7 @@ fn saved_delta(mutation_id: u64) -> PendingDelta {
         valid_until_ms: None,
         interval_only: false,
         history_ordinal: None,
+        local_intent: None,
     }
 }
 

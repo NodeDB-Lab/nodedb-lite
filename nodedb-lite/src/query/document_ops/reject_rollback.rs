@@ -49,19 +49,12 @@ pub(crate) async fn roll_back_rejected<S: StorageEngine>(
     let edge_gate = edges.remote_edge_gate(collection).await;
     let mut history = HistoryWrite::begin(engine, permit, collection).await?;
     #[cfg(feature = "graph")]
-    let (staged, prior_edge) = {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        let prior_edge = remote_edge_prior(&crdt, collection, document_id);
-        (
-            history.reject_local(&mut crdt, collection, mutation_id)?,
-            prior_edge,
-        )
+    let prior_edge = {
+        let crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+        remote_edge_prior(&crdt, collection, document_id)
     };
-    #[cfg(not(feature = "graph"))]
-    let staged = {
-        let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
-        history.reject_local(&mut crdt, collection, mutation_id)?
-    };
+    let (staged, remote_base_interval) =
+        stage_reject_or_refold(engine, &mut history, collection, document_id, mutation_id)?;
     if !staged {
         return Ok(false);
     }
@@ -74,7 +67,10 @@ pub(crate) async fn roll_back_rejected<S: StorageEngine>(
     #[cfg(feature = "graph")]
     {
         if history.keeps_history() {
-            let restored = prior_interval(&*engine.storage, &rejected).await?;
+            let restored = match remote_base_interval {
+                Some(interval) => RowIntervals::from([(document_id.to_owned(), interval)]),
+                None => prior_interval(&*engine.storage, &rejected).await?,
+            };
             history
                 .record_remote_then(engine, collection, &restored, refresh)
                 .await?;
@@ -87,7 +83,10 @@ pub(crate) async fn roll_back_rejected<S: StorageEngine>(
         let noop: Box<dyn crate::query::document_ops::source_commit::SourceCommitFinalizer> =
             Box::new(NoopFinalizer);
         if history.keeps_history() {
-            let restored = prior_interval(&*engine.storage, &rejected).await?;
+            let restored = match remote_base_interval {
+                Some(interval) => RowIntervals::from([(document_id.to_owned(), interval)]),
+                None => prior_interval(&*engine.storage, &rejected).await?,
+            };
             history
                 .record_remote_then(engine, collection, &restored, noop)
                 .await?;
@@ -99,6 +98,55 @@ pub(crate) async fn roll_back_rejected<S: StorageEngine>(
     #[cfg(feature = "graph")]
     outcome.into_result()?;
     Ok(true)
+}
+
+/// Stage the rollback of `mutation_id`: when a newer remote base exists for
+/// `(collection, document_id)`, refold all remaining pending deltas onto it;
+/// otherwise fall back to `reject_local`.
+fn stage_reject_or_refold<S: StorageEngine>(
+    engine: &LiteQueryEngine<S>,
+    history: &mut HistoryWrite,
+    collection: &str,
+    document_id: &str,
+    mutation_id: u64,
+) -> Result<(bool, Option<(i64, i64)>), LiteError> {
+    let mut crdt = engine.crdt.lock().map_err(|_| LiteError::LockPoisoned)?;
+    let Some(base) = crdt.pending_remote_base(collection, document_id).cloned() else {
+        return Ok((
+            history.reject_local(&mut crdt, collection, mutation_id)?,
+            None,
+        ));
+    };
+    let remaining: Vec<_> = crdt
+        .pending_for_row(collection, document_id)
+        .into_iter()
+        .filter(|d| d.mutation_id != mutation_id)
+        .collect();
+    let current_local = crdt.read_document(collection, document_id);
+    let target_owned = crate::engine::crdt::engine::fold_pending_onto_base(
+        base.fields,
+        current_local.as_ref(),
+        &remaining,
+        collection,
+        document_id,
+    )?;
+    let interval = remaining
+        .iter()
+        .rev()
+        .find_map(|d| {
+            d.valid_from_ms
+                .map(|from| (from, d.valid_until_ms.unwrap_or(i64::MAX)))
+        })
+        .unwrap_or(base.valid_interval);
+    let target_refs: Option<Vec<(&str, loro::LoroValue)>> = target_owned
+        .as_ref()
+        .map(|fs| fs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect());
+    let write = match &target_refs {
+        Some(refs) => crate::engine::crdt::engine::CrdtUnitWrite::Upsert(refs),
+        None => crate::engine::crdt::engine::CrdtUnitWrite::Delete,
+    };
+    history.apply_remote(&mut crdt, collection, &[(document_id, write)])?;
+    Ok((true, Some(interval)))
 }
 
 /// The row a rejected pending delta wrote, and the history version it

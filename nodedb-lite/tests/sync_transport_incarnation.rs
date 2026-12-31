@@ -79,6 +79,7 @@ fn mock_with_pending() -> Arc<MockDelegate> {
         valid_until_ms: None,
         interval_only: false,
         history_ordinal: None,
+        local_intent: None,
     }]);
     mock
 }

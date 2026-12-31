@@ -58,6 +58,7 @@ impl CrdtEngine {
                 valid_until_ms,
                 interval_only: true,
                 history_ordinal: None,
+                local_intent: None,
             });
         }
         Ok(())

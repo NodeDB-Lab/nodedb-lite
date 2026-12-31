@@ -25,6 +25,7 @@ fn invalid_blobs() -> Vec<Vec<u8>> {
             valid_until_ms: None,
             interval_only: false,
             history_ordinal: None,
+            local_intent: None,
         }])
         .unwrap(),
     ]

@@ -51,6 +51,7 @@ mod prepared_reject;
 mod purge_clear;
 mod queue_tracking;
 mod read;
+mod remote_intent;
 mod reserved_fields;
 #[cfg(test)]
 mod rollback;
@@ -75,6 +76,8 @@ pub use prepared::PreparedCrdtUnit;
 pub(crate) use prepared::touch_mark;
 pub use prepared_native::CrdtListEdit;
 pub use prepared_persist::PreparedCrdtCommit;
+pub use remote_intent::PendingRowIntent;
+pub(crate) use remote_intent::fold_pending_onto_base;
 pub use row_write::CrdtUnitWrite;
 pub use sync_checkpoint::{SyncStatePersisted, SyncStateWrite, SyncWriteKind};
 pub use types::{CrdtBatchOp, CrdtEngine, CrdtField, CrdtRowOp, CrdtRowWrite, PendingDelta};
